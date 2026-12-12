@@ -1109,7 +1109,7 @@ impl HashAggExec {
         self.ingest_driver_batch(state, batch, None)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn ingest_driver_batch(
         &self,
         state: &mut DriverAggState,

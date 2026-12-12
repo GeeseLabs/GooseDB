@@ -13,14 +13,14 @@
 // limitations under the License.
 
 mod adaptive;
+#[cfg(feature = "bench-internals")]
+pub mod bench_support;
 mod count_distinct;
 mod exec;
 mod extended;
 mod filtered;
 mod fused_decimal;
 mod index_budget;
-#[cfg(test)]
-mod index_budget_bench;
 mod moments;
 mod numeric;
 mod ordered;

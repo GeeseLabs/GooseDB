@@ -69,6 +69,20 @@ Filter by group (`functions`, `patterns` or `dictionary`) or by case name. Use `
 
 Use the same toolchain, benchmark sources and Divan settings on both revisions. When benchmarking an older revision, also bring over the benchmark target and its development dependency. Compare the two hash files with `diff` before comparing timings. Alternate run order across five pairs and report the median for each revision. Rebuild the baseline with Divan when replacing old measurements of thread CPU time per row.
 
+The [operator benchmarks](crates/goose-exec/benches/operators/main.rs) use `bench-internals` to access hash aggregation state. The feature is off by default. Divan is a development dependency of both benchmark crates.
+
+```sh
+cargo bench -p goose-exec --features bench-internals --bench operators
+GOOSE_BENCH_SMOKE=1 cargo bench -p goose-exec --features bench-internals --bench operators -- --test --include-ignored
+cargo bench -p goose-exec --features bench-internals --bench operators -- --ignored ds04
+```
+
+The default operator run measures dictionary grouping and 20 million probe keys. In `packed_rows`, block size 0 selects the scalar reference and 32 and 64 select block probes. The smoke command checks every configuration with smaller inputs. Leave `GOOSE_BENCH_SMOKE` unset for measurements.
+
+The 16-driver experiments require `--ignored` and can use several GiB per case. Select `ds04` for repeated customer keys, `ds59` for seven sparse sums or `width` for the key and accumulator width sweep. The width strategies 0, 1 and 2 select partitioning, preaggregation and preaggregation with an 8 MiB compaction threshold. Each large case defaults to one sample and one iteration. Increase `--sample-count` for repeated measurements. Inputs are prepared before timing and every run checks the output group count against the generated keys.
+
+Set `GOOSE_BENCH_STATS=1` and redirect stderr to a file for diagnostic runs. Aggregation cases report peak reserved bytes where metered. Multi-driver cases also report the last iteration's ingest and finalize times, output group count and radix statistics. Leave diagnostics off when comparing timings.
+
 For complete queries, reuse the generated fact table to measure scalar expressions, grouped and filtered aggregates, and window offsets. Keep the same manifest and data directory for both binaries.
 
 ```sh
