@@ -35,7 +35,7 @@ name = "goose"
 path = "src/main.rs"
 
 [dependencies]
-annotate-snippets = "0.12"
+annotate-snippets = { workspace = true }
 asyncband = { workspace = true }
 clap = { workspace = true }
 exn = { workspace = true }
@@ -53,14 +53,14 @@ reqwest = { workspace = true }
 rustyline = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-strsim = "0.11"
-tempfile = "3"
+strsim = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
-toml = "1"
+toml = { workspace = true }
 unicode-width = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-tikv-jemalloc-sys = "0.7"
+tikv-jemalloc-sys = { workspace = true }

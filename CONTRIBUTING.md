@@ -193,11 +193,15 @@ difference.
 
 ## Crate Dependency Boundaries
 
+Declare dependency versions, paths and sources once in `[workspace.dependencies]` in the root `Cargo.toml`. Every member, including `xtask`, inherits them with `workspace = true`. Keep target conditions and member-specific features in the member manifest. `cargo x policy` checks inheritance for normal, build and development dependencies, including target-specific sections.
+
+Use `[dev-dependencies]` for libraries needed only by tests, examples or Cargo benchmarks. A library or binary that runs outside the test harness needs its imports in `[dependencies]`, including the benchmark executables in `goose-bench` and the reusable fixtures in `goose-test-utils`. The fuzz targets have their own workspace root and lockfile in `fuzz/`.
+
 Enforced mechanically across all 13 workspace crates by `xtask/src/policy.rs`. `IO_ONLY` is `apache-avro`, `arrow-ipc`, `cache2`, `crc32fast`, `flate2`, `lz4_flex`, `opendal`, `opendal-http-transport-reqwest`, `roaring`, `snap`, and `zstd`.
 
 - `goose-ir`: `hashcrew`, `stacksafe` only.
 - `goose-vector`: `goose-ir`, `exn`, `macroweave` only.
-- `goose-function`: `goose-ir`, `goose-vector`, `exn`, `macroweave`, `regex`, `stacksafe` only.
+- `goose-function`: `goose-ir`, `goose-vector`, `exn`, `regex`, `stacksafe` only.
 - `goose-optimizer`: `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` only.
 - `goose-sql`: `goose-function`, `goose-ir`, `exn`, `nom`, `nom-rule`, `stacksafe` only.
 - `goose-exec`: `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.

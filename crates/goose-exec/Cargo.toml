@@ -43,4 +43,4 @@ goose-dataframe = { workspace = true }
 goose-io = { workspace = true }
 goose-optimizer = { workspace = true }
 proptest.workspace = true
-tempfile = "3"
+tempfile = { workspace = true }
