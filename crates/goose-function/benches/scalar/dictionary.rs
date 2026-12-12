@@ -12,12 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Run with `cargo run --release -p goose-function --example dictionary`.
-
-use common::ROWS;
-use common::column;
-use common::literal;
-use common::measure;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
@@ -25,10 +19,16 @@ use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
 use goose_vector::Vector;
 
-mod common;
+use super::Case;
+use super::Cases;
+use super::ROWS;
+use super::column;
+use super::literal;
 
-fn main() {
+pub(super) fn cases() -> Vec<Case> {
     use ScalarFunc::*;
+
+    let mut cases = Cases::default();
 
     let text = column(|i| format!("event:{i:04}:请求 from tenant {}", i % 11));
     let json = column(|i| format!(r#"{{"key":"value","id":{i}}}"#));
@@ -73,7 +73,8 @@ fn main() {
                 DataType::TimestampMicros,
             ),
         ] {
-            measure(&format!("{name}_{size}"), func, &args, dt);
+            cases.add(format!("{name}_{size}"), func, &args, dt);
         }
     }
+    cases.0
 }

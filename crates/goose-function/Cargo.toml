@@ -35,3 +35,10 @@ goose-vector = { workspace = true }
 macroweave = { workspace = true }
 regex = { workspace = true }
 stacksafe = { workspace = true }
+
+[dev-dependencies]
+divan = { workspace = true }
+
+[[bench]]
+harness = false
+name = "scalar"

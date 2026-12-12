@@ -55,17 +55,19 @@ cargo x bench --save-baseline target/bench-before.json
 cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 10
 ```
 
-Use the function examples to isolate CPU time spent evaluating prebuilt batches of 4,096 rows on one thread. Run the same examples with the same toolchain on both revisions. If a revision lacks the examples, copy the example sources and their shared `common/` directory into it before building.
+Run the [Divan microbenchmarks](crates/goose-function/benches/scalar/main.rs) to measure the function registry on one thread. Each iteration evaluates one prebuilt batch of 4,096 rows and drops its output. Divan reports elapsed time per batch and throughput in rows per second (one item per row). Input construction, validation and hashing are outside the timed loop.
 
 ```sh
-cargo run --release -p goose-function --example functions
-cargo run --release -p goose-function --example dictionary
-cargo run --release -p goose-function --example patterns
+cargo bench -p goose-function --bench scalar
+cargo bench -p goose-function --bench scalar -- patterns
+cargo bench -p goose-function --bench scalar -- 'dictionary::upper_16$'
+cargo bench -p goose-function --bench scalar -- --test
+GOOSE_BENCH_CHECKSUM=1 cargo bench -q -p goose-function --bench scalar > hashes.txt
 ```
 
-Check the output hashes before comparing timings. Each line reports the median of seven samples in nanoseconds per row. For performance changes, alternate the order of the two binaries across five paired runs and report the median for each revision.
+Filter by group (`functions`, `patterns` or `dictionary`) or by case name. Use `--test` for a smoke run. Checksum mode prints one hash per case and skips timing. The dictionary group varies the number of entries from 16 to 4,096. The 4,096-entry case exercises the fallback when every row has a distinct code. Use `length` as a control and check `plain_scan` in the SQL suite for the cost of summing lengths after a Parquet scan.
 
-The dictionary example varies the number of entries from 16 to 4,096. The 4,096-entry case measures the fallback when every row has a distinct code. Use `length` as a control and check `plain_scan` in the query suite for the cost of summing lengths after a Parquet scan.
+Use the same toolchain, benchmark sources and Divan settings on both revisions. When benchmarking an older revision, also bring over the benchmark target and its development dependency. Compare the two hash files with `diff` before comparing timings. Alternate run order across five pairs and report the median for each revision. Rebuild the baseline with Divan when replacing old measurements of thread CPU time per row.
 
 For complete queries, reuse the generated fact table to measure scalar expressions, grouped and filtered aggregates, and window offsets. Keep the same manifest and data directory for both binaries.
 
