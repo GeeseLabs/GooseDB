@@ -212,6 +212,129 @@ fn top_n_uses_candidate_heap_for_small_limits_and_columnar_sort_for_large_limits
 }
 
 #[test]
+fn union_topn_maps_by_slot_and_keeps_final_order() {
+    let out = fields(&["k", "v"]);
+    let left = fields(&["a", "b"]);
+    let right = fields(&["b", "a"]);
+    let catalog = HashMap::from([
+        (
+            "l".to_owned(),
+            Arc::new(Stats(left.clone())) as Arc<dyn TableSource>,
+        ),
+        (
+            "r".to_owned(),
+            Arc::new(Stats(right.clone())) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let build = |limit, key: Expr, projection: Option<Vec<Expr>>| {
+        let cfg = ExecutionConfig::default()
+            .with_num_drivers(4)
+            .with_memory_limit_bytes(limit);
+        let input = L::Union {
+            inputs: vec![
+                L::TableScan(TableScanSpec::new("l", left.clone())),
+                L::TableScan(TableScanSpec::new("r", right.clone())),
+            ],
+            all: true,
+            schema: out.clone(),
+        };
+        let input = match projection {
+            Some(exprs) => L::Project {
+                input: Box::new(L::SubqueryAlias {
+                    input: Box::new(input),
+                    alias: "q".into(),
+                    schema: out.with_qualifier("q"),
+                }),
+                exprs,
+                schema: fields(&["v", "k"]),
+            },
+            None => input,
+        };
+        PhysicalPlanner::new(&cfg, &catalog)
+            .plan_for_workers(
+                &L::TopN {
+                    input: Box::new(input),
+                    exprs: vec![SortExpr::new(key, false, true)],
+                    fetch: 16,
+                },
+                1,
+            )
+            .unwrap()
+    };
+    let limit = Some(256 * 1024 * 1024);
+    let PhysicalPlan::TopN {
+        input,
+        exprs,
+        fetch,
+    } = build(limit, col("v"), None)
+    else {
+        panic!("expected global top n")
+    };
+    assert_eq!(fetch, 16);
+    assert_eq!(exprs, vec![SortExpr::new(col("v"), false, true)]);
+    let PhysicalPlan::Union { inputs, .. } = *input else {
+        panic!("expected union")
+    };
+    assert_eq!(inputs.len(), 2);
+    for (branch, expected) in inputs.iter().zip(["b", "a"]) {
+        let PhysicalPlan::TopN {
+            exprs, fetch: 16, ..
+        } = branch
+        else {
+            panic!("expected local top n")
+        };
+        assert_eq!(*exprs, vec![SortExpr::new(col(expected), false, true)]);
+    }
+    for plan in [
+        build(None, col("v"), None),
+        build(Some(1024), col("v"), None),
+        build(limit, goose_ir::cast(col("v"), DataType::Int8), None),
+    ] {
+        let PhysicalPlan::TopN { input, .. } = plan else {
+            panic!()
+        };
+        let PhysicalPlan::Union { inputs, .. } = *input else {
+            panic!()
+        };
+        assert!(
+            inputs
+                .iter()
+                .all(|b| !matches!(b, PhysicalPlan::TopN { .. }))
+        );
+    }
+
+    // Cross only direct projections. A fallible expression on a discarded
+    // row still has to be evaluated even when it isn't an ordering key.
+    for (payload, expected) in [
+        (col("k"), true),
+        (
+            goose_ir::cast(goose_ir::cast(col("k"), DataType::Int8), DataType::Int64),
+            false,
+        ),
+    ] {
+        let plan = build(limit, col("v"), Some(vec![col("v"), payload]));
+        let PhysicalPlan::TopN { input, .. } = plan else {
+            panic!()
+        };
+        let PhysicalPlan::Project { input, .. } = *input else {
+            panic!()
+        };
+        let PhysicalPlan::Union { inputs, .. } = *input else {
+            panic!()
+        };
+        for (branch, name) in inputs.iter().zip(["b", "a"]) {
+            match branch {
+                PhysicalPlan::TopN { exprs, .. } => {
+                    assert!(expected);
+                    assert_eq!(*exprs, vec![SortExpr::new(col(name), false, true)]);
+                }
+                _ => assert!(!expected),
+            }
+        }
+    }
+}
+
+#[test]
 fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
     let schema = fields(&["k", "v"]);
     let catalog = HashMap::from([(
