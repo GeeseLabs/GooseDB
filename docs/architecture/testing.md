@@ -29,6 +29,7 @@ The behavior layer runs each standard suite with one and four local drivers. The
 - The Python tests (`python/tests/test_goose.py`) run with `python3 -m unittest discover -s python/tests`. They cover the standard-library path and the PyArrow Arrow C Stream path.
 - `goose-test-s3` runs interoperability tests against a pinned S3 test service.
 - `goose-bench` is a fixed-seed benchmark suite, run with `cargo x bench`. It includes SSB and sink benchmarks.
+- Divan measures function and operator kernels on prepared inputs. Run `cargo bench -p goose-function --bench scalar` or `cargo bench -p goose-exec --features bench-internals --bench operators`. The [benchmark guide](https://github.com/GeeseLabs/GooseDB/blob/main/CONTRIBUTING.md#regression-benchmarks) covers checksum comparisons, smoke runs and the opt-in multi-driver sweeps.
 - `cargo test --release -p goose-control --test it aqe_study -- --ignored --nocapture` compares distributed adaptive execution (off, on, and on with build-side swap) across TPC-H and three synthetic joins on four local workers. `GOOSE_AQE_STUDY_SF` and `GOOSE_AQE_STUDY_REPS` configure the scale factor and repetition count.
 
 ## Check commands

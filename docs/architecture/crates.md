@@ -8,7 +8,7 @@ The minimum supported Rust version is 1.98 (`rust-version` in the workspace `Car
 
 ## How the rules are enforced
 
-`cargo x lint` checks every crate's normal dependencies against a policy in `xtask/src/policy.rs`. A normal dependency is one that is not a dev- or build-dependency; only these shape the shipped code.
+`cargo x lint` checks that all workspace members inherit their dependency versions and sources from the root `Cargo.toml`. The policy in `xtask/src/policy.rs` also checks each crate's normal dependencies against the boundaries below. Test, example and benchmark targets can add development dependencies.
 
 For most crates the policy is an exact list: adding or removing a dependency fails the check until the policy is updated. Other crates are checked only against a forbidden list.
 
@@ -18,7 +18,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 | --- | --- | --- |
 | `goose-ir` | `hashcrew`, `stacksafe` | Exact |
 | `goose-vector` | `goose-ir`, `exn`, `macroweave` | Exact |
-| `goose-function` | `goose-ir`, `goose-vector`, `exn`, `macroweave`, `regex`, `stacksafe` | Exact |
+| `goose-function` | `goose-ir`, `goose-vector`, `exn`, `regex`, `stacksafe` | Exact |
 | `goose-optimizer` | `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` | Exact |
 | `goose-sql` | `goose-function`, `goose-ir`, `exn`, `nom`, `nom-rule`, `stacksafe` | Exact |
 | `goose-exec` | `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` | Exact |
@@ -26,8 +26,8 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 | `goose-control` | `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` | Exact |
 | `goose-io` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
 | `goose-cli` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
-| `goose-test-utils` | Workspace crates plus `exn` and `stacksafe` | Not checked |
-| `goose-bench` | Workspace crates plus `exn`, `fastant`, `serde` and `serde_json` | Not checked |
+| `goose-test-utils` | Workspace crates plus `exn`, `stacksafe` and `tempfile` | Not checked |
+| `goose-bench` | Workspace crates plus `exn`, `fastant`, `parking_lot`, `serde` and `serde_json` | Not checked |
 | `goose-test-s3` | Dev-dependencies only | Not checked |
 
 ## Forbidden dependencies

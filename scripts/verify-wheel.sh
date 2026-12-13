@@ -67,7 +67,7 @@ GOOSE_TEST_INSTALLED=1 venv/bin/python -m unittest discover -s "$repo/python/tes
 # S3, so a release cannot quietly start taking more round trips than promised.
 store="${GOOSE_TEST_S3_BIN:-}"
 if [ -z "$store" ]; then
-    # Keep this tag in sync with crates/goose-test-s3/Cargo.toml.
+    # Keep this tag in sync with s1 in the root Cargo.toml.
     cargo install --quiet --locked --git https://github.com/leiysky/s1.git \
         --tag v0.1.2 --root "$scratch/s1" s1
     store="$scratch/s1/bin/s1"

@@ -27,6 +27,9 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+bench-internals = []
+
 [dependencies]
 crossbeam-deque = { workspace = true }
 datasketches = { workspace = true }
@@ -39,8 +42,14 @@ parking_lot = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]
+divan = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-io = { workspace = true }
 goose-optimizer = { workspace = true }
 proptest.workspace = true
-tempfile = "3"
+tempfile = { workspace = true }
+
+[[bench]]
+harness = false
+name = "operators"
+required-features = ["bench-internals"]

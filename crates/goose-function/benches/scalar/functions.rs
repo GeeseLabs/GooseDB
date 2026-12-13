@@ -12,22 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Run with `cargo run --release -p goose-function --example functions`.
-//! Each case times the public function registry over a prebuilt column.
-
-use common::ROWS;
-use common::column;
-use common::literal;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_vector::Vector;
 
-mod common;
+use super::Case;
+use super::Cases;
+use super::ROWS;
+use super::column;
+use super::literal;
 
-fn main() {
+pub(super) fn cases() -> Vec<Case> {
     use ScalarFunc::*;
-    use common::measure;
+
+    let mut cases = Cases::default();
+
     let integer = |n| Vector::new_constant(ScalarValue::Int64(n), ROWS);
     let values = |dt, f: fn(i64) -> ScalarValue| {
         Vector::from_scalars(&dt, &(0..ROWS as i64).map(f).collect::<Vec<_>>()).unwrap()
@@ -64,17 +64,17 @@ fn main() {
         (Log10, "log10"),
         (Log2, "log2"),
     ] {
-        measure(name, func, &[&floats], DataType::Float64);
+        cases.add(name, func, &[&floats], DataType::Float64);
     }
-    measure("floor_i64", Floor, &[&ints], DataType::Int64);
-    measure(
+    cases.add("floor_i64", Floor, &[&ints], DataType::Int64);
+    cases.add(
         "floor_decimal",
         Floor,
         &[&decimal],
         DataType::Decimal(12, 0),
     );
-    measure("sign", Sign, &[&ints], DataType::Int32);
-    measure(
+    cases.add("sign", Sign, &[&ints], DataType::Int32);
+    cases.add(
         "power",
         Power,
         &[
@@ -83,70 +83,69 @@ fn main() {
         ],
         DataType::Float64,
     );
-    measure(
+    cases.add(
         "greatest",
         Greatest,
         &[&ints, &nullable, &integer(1)],
         DataType::Int64,
     );
-    measure(
+    cases.add(
         "least_text",
         Least,
         &[&text, &literal("log")],
         DataType::Utf8,
     );
-    measure("nullif", NullIf, &[&ints, &integer(0)], DataType::Int64);
-    measure(
+    cases.add("nullif", NullIf, &[&ints, &integer(0)], DataType::Int64);
+    cases.add(
         "nullif_text",
         NullIf,
         &[&text, &literal("")],
         DataType::Utf8,
     );
     let kinds = column(|i| ["event", "请求", "error", "log"][i % 4].to_owned());
-    measure(
+    cases.add(
         "nullif_text_hits",
         NullIf,
         &[&kinds, &literal("event")],
         DataType::Utf8,
     );
-    measure("coalesce", Coalesce, &[&nullable, &ints], DataType::Int64);
+    cases.add("coalesce", Coalesce, &[&nullable, &ints], DataType::Int64);
     for (func, name, needle) in [
         (Contains, "contains", "error"),
         (StartsWith, "starts_with", "eve"),
         (EndsWith, "ends_with", "ok"),
     ] {
-        measure(name, func, &[&text, &literal(needle)], DataType::Boolean);
+        cases.add(name, func, &[&text, &literal(needle)], DataType::Boolean);
     }
-    measure(
+    cases.add(
         "strpos",
         Strpos,
         &[&text, &literal("status")],
         DataType::Int64,
     );
-    let string = |name, func, args: &[&Vector]| measure(name, func, args, DataType::Utf8);
     for (func, name) in [(Left, "left"), (Right, "right")] {
-        string(name, func, &[&text, &integer(4)]);
+        cases.string(name, func, &[&text, &integer(4)]);
     }
-    string("substring", Substring, &[&text, &integer(2), &integer(10)]);
-    string(
+    cases.string("substring", Substring, &[&text, &integer(2), &integer(10)]);
+    cases.string(
         "split_part",
         SplitPart,
         &[&text, &literal(":"), &integer(-1)],
     );
-    string(
+    cases.string(
         "replace",
         Replace,
         &[&text, &literal("ok"), &literal("good")],
     );
-    string("reverse", Reverse, &[&text]);
-    string("lpad", Lpad, &[&code, &integer(16), &literal("0")]);
-    string("rpad", Rpad, &[&code, &integer(16)]);
-    string("repeat", Repeat, &[&code, &integer(5)]);
-    string("concat_ws", ConcatWs, &[&literal("-"), &text, &code]);
-    string("concat", Concat, &[&text, &code]);
-    string("lower", Lower, &[&text]);
-    string("trim", Trim, &[&text]);
-    measure(
+    cases.string("reverse", Reverse, &[&text]);
+    cases.string("lpad", Lpad, &[&code, &integer(16), &literal("0")]);
+    cases.string("rpad", Rpad, &[&code, &integer(16)]);
+    cases.string("repeat", Repeat, &[&code, &integer(5)]);
+    cases.string("concat_ws", ConcatWs, &[&literal("-"), &text, &code]);
+    cases.string("concat", Concat, &[&text, &code]);
+    cases.string("lower", Lower, &[&text]);
+    cases.string("trim", Trim, &[&text]);
+    cases.add(
         "string_split",
         StringSplit,
         &[&text, &literal(":")],
@@ -156,33 +155,33 @@ fn main() {
     let parsed = goose_function::FuncRegistry::get()
         .eval_scalar(ParseJson, &[&json], None, &DataType::Variant, ROWS)
         .unwrap();
-    measure("parse_json", ParseJson, &[&json], DataType::Variant);
-    string("to_json", ToJson, &[&parsed]);
-    string(
+    cases.add("parse_json", ParseJson, &[&json], DataType::Variant);
+    cases.string("to_json", ToJson, &[&parsed]);
+    cases.string(
         "json_scalar",
         JsonExtractScalar,
         &[&parsed, &literal("$.kind")],
     );
-    string("hex", Hex, &[&text]);
-    measure("unhex", Unhex, &[&code], DataType::Binary);
+    cases.string("hex", Hex, &[&text]);
+    cases.add("unhex", Unhex, &[&code], DataType::Binary);
     let hex_text = column(|i| format!("{i:08x}AAff1234deADbEEf0011aAbB"));
-    measure("unhex_32", Unhex, &[&hex_text], DataType::Binary);
-    measure("length", Length, &[&text], DataType::Int32);
-    measure("round", Round, &[&floats, &integer(1)], DataType::Float64);
+    cases.add("unhex_32", Unhex, &[&hex_text], DataType::Binary);
+    cases.add("length", Length, &[&text], DataType::Int32);
+    cases.add("round", Round, &[&floats, &integer(1)], DataType::Float64);
     let hour = literal("hour");
     let ts = DataType::TimestampMicros;
-    measure(
+    cases.add(
         "date_part",
         DatePart,
         &[&hour, &timestamps],
         DataType::Int64,
     );
-    string(
+    cases.string(
         "strftime",
         Strftime,
         &[&timestamps, &literal("%Y-%m-%d %H:%M:%S")],
     );
-    measure(
+    cases.add(
         "date_diff",
         DateDiff,
         &[
@@ -192,26 +191,26 @@ fn main() {
         ],
         DataType::Int64,
     );
-    measure("date_trunc", DateTrunc, &[&hour, &timestamps], ts.clone());
-    measure(
+    cases.add("date_trunc", DateTrunc, &[&hour, &timestamps], ts.clone());
+    cases.add(
         "date_add",
         DateAdd,
         &[&hour, &integer(7), &timestamps],
         ts.clone(),
     );
-    measure(
+    cases.add(
         "time_bucket",
         TimeBucket,
         &[&hour, &integer(3), &timestamps],
         ts.clone(),
     );
-    measure(
+    cases.add(
         "month_bucket",
         TimeBucket,
         &[&literal("month"), &integer(2), &timestamps],
         ts.clone(),
     );
-    measure(
+    cases.add(
         "date_bin",
         DateBin,
         &[
@@ -229,12 +228,12 @@ fn main() {
         (Rtrim, "rtrim"),
         (TypeOf, "typeof"),
     ] {
-        string(name, func, &[&text]);
+        cases.string(name, func, &[&text]);
     }
-    string("concat_strict", ConcatStrict, &[&text, &code]);
-    measure("octet_length", OctetLength, &[&text], DataType::Int32);
-    measure("abs", Abs, &[&ints], DataType::Int64);
-    measure(
+    cases.string("concat_strict", ConcatStrict, &[&text, &code]);
+    cases.add("octet_length", OctetLength, &[&text], DataType::Int32);
+    cases.add("abs", Abs, &[&ints], DataType::Int64);
+    cases.add(
         "sample_priority",
         SamplePriority,
         &[&ints, &integer(32), &integer(42)],
@@ -246,10 +245,10 @@ fn main() {
         (ExtractMonth, "month"),
         (ExtractDay, "day"),
     ] {
-        measure(name, func, &[&dates], DataType::Int32);
+        cases.add(name, func, &[&dates], DataType::Int32);
     }
-    measure("epoch", ExtractEpoch, &[&timestamps], DataType::Float64);
-    measure(
+    cases.add("epoch", ExtractEpoch, &[&timestamps], DataType::Float64);
+    cases.add(
         "from_unixtime",
         FromUnixtime,
         &[&ints],
@@ -261,31 +260,30 @@ fn main() {
         (TryStrptime, "try_strptime"),
         (DateParse, "date_parse"),
     ] {
-        measure(
+        cases.add(
             name,
             func,
             &[&date_text, &literal("%Y-%m-%d")],
             DataType::TimestampMicros,
         );
     }
-    let variant = |name, func, args: &[&Vector]| measure(name, func, args, DataType::Variant);
-    variant("try_parse_json", TryParseJson, &[&json]);
-    variant("object_keys", ObjectKeys, &[&parsed]);
-    string("variant_typeof", VariantTypeof, &[&parsed]);
-    measure("is_null_value", IsNullValue, &[&parsed], DataType::Boolean);
+    cases.variant("try_parse_json", TryParseJson, &[&json]);
+    cases.variant("object_keys", ObjectKeys, &[&parsed]);
+    cases.string("variant_typeof", VariantTypeof, &[&parsed]);
+    cases.add("is_null_value", IsNullValue, &[&parsed], DataType::Boolean);
     for (func, name, key) in [
         (VariantGet, "variant_get", "kind"),
         (VariantGetField, "variant_get_field", "kind"),
         (JsonExtract, "json_extract", "$.kind"),
     ] {
-        variant(name, func, &[&parsed, &literal(key)]);
+        cases.variant(name, func, &[&parsed, &literal(key)]);
     }
     for (func, name, key) in [
         (VariantGetStr, "variant_get_str", "kind"),
         (VariantGetFieldStr, "variant_field_str", "kind"),
         (JsonExtractString, "json_extract_string", "$.kind"),
     ] {
-        string(name, func, &[&parsed, &literal(key)]);
+        cases.string(name, func, &[&parsed, &literal(key)]);
     }
     let arrays = goose_function::FuncRegistry::get()
         .eval_scalar(MakeArray, &[&text, &ints], None, &DataType::Variant, ROWS)
@@ -299,16 +297,17 @@ fn main() {
             ROWS,
         )
         .unwrap();
-    variant("make_array", MakeArray, &[&text, &ints]);
-    variant("make_map", MakeMap, &[&keys, &arrays]);
-    variant("array_element", ArrayElement, &[&arrays, &integer(1)]);
-    variant(
+    cases.variant("make_array", MakeArray, &[&text, &ints]);
+    cases.variant("make_map", MakeMap, &[&keys, &arrays]);
+    cases.variant("array_element", ArrayElement, &[&arrays, &integer(1)]);
+    cases.variant(
         "array_slice",
         ArraySlice,
         &[&arrays, &integer(1), &integer(2)],
     );
-    measure("array_length", ArrayLength, &[&arrays], DataType::Int64);
+    cases.add("array_length", ArrayLength, &[&arrays], DataType::Int64);
     let ends = values(DataType::Int64, |i| ScalarValue::Int64(i - 2044));
-    variant("generate_series", GenerateSeries, &[&ints, &ends]);
-    variant("range", Range, &[&ints, &ends]);
+    cases.variant("generate_series", GenerateSeries, &[&ints, &ends]);
+    cases.variant("range", Range, &[&ints, &ends]);
+    cases.0
 }

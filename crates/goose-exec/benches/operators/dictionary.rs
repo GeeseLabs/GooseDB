@@ -16,7 +16,10 @@
 
 use std::sync::Arc;
 
-use fastant::Instant;
+use divan::Bencher;
+use divan::counter::ItemsCount;
+use goose_exec::MemoryPool;
+use goose_exec::bench_support::Aggregation;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -27,17 +30,10 @@ use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::HashAggExec;
-use super::HashAggMode;
-use crate::MemoryPool;
-use crate::MemoryReservation;
-use crate::OperatorMetrics;
-
-#[test]
-#[ignore = "release-mode metered dictionary GROUP BY microbenchmark"]
-fn group_by_ten_dictionary_values() {
+#[divan::bench(sample_count = 7, sample_size = 1)]
+fn group_by_ten_dictionary_values(bencher: Bencher) {
     const ROWS: usize = 1024;
-    const BATCHES: usize = 8192;
+    let batches = if super::smoke() { 8 } else { 8192 };
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
     let output = Arc::new(Schema::new(vec![
         schema.field(0).clone(),
@@ -59,29 +55,28 @@ fn group_by_ten_dictionary_values() {
         }))],
     )
     .unwrap();
-    let pool = MemoryPool::new(64 << 20);
-    let agg = HashAggExec::new(
-        vec![col("k")],
-        &[count_star()],
-        &schema,
-        HashAggMode::Single,
-        output,
-        1,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap()
-    .with_memory_pool(Some(&pool));
-    let mut state = agg.new_driver_state();
-    let mut driver = MemoryReservation::new(Some(pool.clone()), "dictionary benchmark");
-    let start = Instant::now();
-    for _ in 0..BATCHES {
-        agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
-            .unwrap();
-        let (private, slabs) = state.memory_breakdown();
-        driver.resize_state(private, slabs).unwrap();
-    }
-    let elapsed = start.elapsed();
-    let out = agg.finalize_parallel(vec![state], 1, ROWS).unwrap();
+    let setup = || {
+        let pool = MemoryPool::new(64 << 20);
+        let agg = Aggregation::new(
+            vec![col("k")],
+            &[count_star()],
+            &schema,
+            output.clone(),
+            1,
+            Some(pool.clone()),
+        );
+        let driver = agg.driver();
+        (agg, driver, pool)
+    };
+    let ingest = |(agg, driver, _): &mut (Aggregation, _, _)| {
+        for _ in 0..batches {
+            agg.ingest(driver, &batch);
+        }
+    };
+    let mut input = setup();
+    ingest(&mut input);
+    let (agg, driver, pool) = input;
+    let out = agg.finalize(vec![driver], ROWS);
     let mut counts = std::collections::HashMap::new();
     for batch in out {
         for row in 0..batch.num_rows {
@@ -97,13 +92,15 @@ fn group_by_ten_dictionary_values() {
     }
     assert_eq!(counts.len(), keys.len());
     for (index, key) in keys.iter().enumerate() {
-        let n = (ROWS / keys.len() + usize::from(index < ROWS % keys.len())) * BATCHES;
+        let n = (ROWS / keys.len() + usize::from(index < ROWS % keys.len())) * batches;
         assert_eq!(counts[key], ScalarValue::Int64(n as i64));
     }
-    println!(
-        "{} rows, {:.3} ns/row, {} peak reserved bytes",
-        ROWS * BATCHES,
-        elapsed.as_secs_f64() * 1e9 / (ROWS * BATCHES) as f64,
-        pool.peak_bytes()
-    );
+    assert!(pool.peak_bytes() <= 64 << 20);
+    if super::enabled("GOOSE_BENCH_STATS") {
+        eprintln!("dictionary peak_bytes={}", pool.peak_bytes());
+    }
+    bencher
+        .counter(ItemsCount::new(ROWS * batches))
+        .with_inputs(setup)
+        .bench_local_refs(ingest);
 }

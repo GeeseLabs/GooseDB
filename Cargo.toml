@@ -63,6 +63,7 @@ goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
+annotate-snippets = "0.12"
 apache-avro = "0.23"
 arrow-array = "60.2"
 arrow-buffer = "60.2"
@@ -77,24 +78,42 @@ asyncband = { version = "0.8", features = [
   "mutex",
   "rwlock",
 ] }
+aws-lc-rs = { version = "1", default-features = false, features = [
+  "aws-lc-sys",
+] }
+base64 = "0.23"
+blake3 = "1"
 bytes = "1"
+cache2 = "=0.6.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
+crc32fast = "1.5"
 crossbeam-deque = "0.8"
 datasketches = { version = "0.7.0", default-features = false, features = [
   "hll",
 ] }
+divan = { version = "0.1.21", default-features = false, features = ["help"] }
 exn = "0.4.0-rc.1"
 fastant = "0.1"
 fastrace = { version = "0.7", features = ["enable"] }
+flatbuffers = "25.12.19"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+futures-core = "0.3"
 hashcrew = { version = "0.3", features = ["xxhash"] }
+http = "1"
+icu_normalizer = { version = "2", default-features = false, features = [
+  "compiled_data",
+] }
 insta = { version = "1", default-features = false }
+io-uring = "0.7"
+libc = "0.2"
 log = "0.4"
 logforth = { version = "0.30", features = ["starter-log"] }
+lz4_flex = "0.14"
 macroweave = "0.1.1"
 nom = { version = "8", default-features = false, features = ["std"] }
 nom-rule = "0.5.2"
+num-integer = "0.1"
 opendal = { version = "0.59.1", default-features = false }
 opendal-http-transport-reqwest = { version = "0.59.1", default-features = false, features = [
   "rustls",
@@ -102,12 +121,20 @@ opendal-http-transport-reqwest = { version = "0.59.1", default-features = false,
 parking_lot = "0.13"
 parquet = { version = "60.2", features = ["arrow", "crc"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
+rand = { version = "0.10", default-features = false }
+rand_pcg = "0.10"
 regex = "1"
+# Pin to the reqsign versions used by OpenDAL S3 and upgrade these together.
+reqsign-aliyun-oss = "=3.1.5"
+reqsign-aws-v4 = "=3.5.0"
+reqsign-core = "=3.3.4"
 reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
   "json",
 ] }
 roaring = "0.11.5"
+rustix = { version = "1", features = ["thread"] }
 rustyline = { version = "19.0", default-features = false, features = [
   "with-file-history",
 ] }
@@ -115,7 +142,16 @@ rustyline = { version = "19.0", default-features = false, features = [
 s1 = { git = "https://github.com/leiysky/s1.git", tag = "v0.1.2", version = "0.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+snap = "1"
 stacksafe = { version = "1", default-features = false }
+strsim = "0.11"
+subtle = "2"
+tempfile = "3"
+tikv-jemalloc-sys = "0.7"
+tikv-jemallocator = { version = "0.7", features = [
+  "disable_initial_exec_tls",
+  "stats",
+] }
 tokio = { version = "1", features = [
   "rt-multi-thread",
   "time",
@@ -125,7 +161,11 @@ tokio = { version = "1", features = [
   "io-util",
   "signal",
 ] }
+toml = "1"
+tpchgen = "4"
+tpchgen-arrow = "4"
 unicode-width = "0.2"
+zstd = "0.14"
 
 [profile.dev]
 debug = "line-tables-only"
