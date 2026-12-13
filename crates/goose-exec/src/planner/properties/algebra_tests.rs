@@ -970,3 +970,138 @@ fn layout_property_logical_join_reorder_and_physical_planner_consistency() {
         }
     }
 }
+
+#[test]
+fn composite_key_logical_reorder_matches_physical_colocation_and_parity() {
+    let make_table =
+        |name: &str, prefix: &str, shift: i64| -> (String, Arc<dyn TableSource>, LogicalPlan) {
+            let schema = Schema::new(vec![
+                Field::new(format!("{prefix}_k1"), DataType::Int64, true),
+                Field::new(format!("{prefix}_k2"), DataType::Int64, true),
+                Field::new(format!("{prefix}_v"), DataType::Int64, true),
+            ]);
+            let mut batches = Vec::new();
+            for chunk in (0..48i64).collect::<Vec<_>>().chunks(8) {
+                let mut k1 = Vec::with_capacity(chunk.len());
+                let mut k2 = Vec::with_capacity(chunk.len());
+                let mut v = Vec::with_capacity(chunk.len());
+                for &i in chunk {
+                    k1.push(if i % 11 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64((i + shift) % 6)
+                    });
+                    k2.push(if i % 13 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64((i * 3 + shift) % 4)
+                    });
+                    v.push(ScalarValue::Int64(i * 10 + shift));
+                }
+                let batch = RowVector::new(
+                    Arc::new(schema.clone()),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &k1).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
+                    ],
+                )
+                .unwrap();
+                batches.push(batch);
+            }
+            let src: Arc<dyn TableSource> =
+                Arc::new(MemoryTableSource::new(name, schema.clone(), batches));
+            let scan = LogicalPlan::TableScan(TableScanSpec::new(name, schema));
+            (name.to_owned(), src, scan)
+        };
+
+    let (n_f, s_f, fact) = make_table("fact", "f", 0);
+    let (n_d1, s_d1, d1) = make_table("d1", "d1", 1);
+    let (n_d2, s_d2, d2) = make_table("d2", "d2", 2);
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(n_f, s_f);
+    catalog.insert(n_d1, s_d1);
+    catalog.insert(n_d2, s_d2);
+    let stats = CatalogStats(&catalog);
+
+    let inner = |left: LogicalPlan, right: LogicalPlan, on: Vec<(Expr, Expr)>| -> LogicalPlan {
+        let schema = left.schema().merge(&right.schema());
+        LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type: JoinType::Inner,
+            on,
+            filter: None,
+            schema,
+        }
+    };
+
+    // Case A: 3-way composite join (fact ⋈ d1) ⋈ d2 on (k1, k2).
+    let comp_first = inner(
+        fact.clone(),
+        d1.clone(),
+        vec![(col("f_k1"), col("d1_k1")), (col("f_k2"), col("d1_k2"))],
+    );
+    let three_way_comp = inner(
+        comp_first.clone(),
+        d2.clone(),
+        vec![(col("d1_k1"), col("d2_k1")), (col("d1_k2"), col("d2_k2"))],
+    );
+
+    // Case B: composite join (fact ⋈ d1) followed by single-key join on d1_k1 = d2_k1.
+    // Un-reordered, this requires 4 Hash exchanges because Hash([k1, k2]) does not align
+    // with single-key d1_k1 = d2_k1. Reordering to fact ⋈ (d1 ⋈ d2) reuses Hash([d1_k1])
+    // by subset alignment on the composite join, dropping Hash exchanges from 4 to 3.
+    let subset_comp = inner(comp_first, d2, vec![(col("d1_k1"), col("d2_k1"))]);
+
+    let cfg_1w = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::Local);
+    let mut cfg_4w = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_4w.broadcast_threshold_bytes = 0;
+
+    // Confirm un-reordered Case B indeed incurs 4 Hash exchanges before logical reorder.
+    let unoptimized_subset_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_for_workers(&subset_comp, 4)
+        .unwrap();
+    assert_eq!(count_exchanges_by_kind(&unoptimized_subset_4w), (0, 4));
+
+    for (label, logical) in [
+        ("three_way_comp", three_way_comp),
+        ("subset_comp", subset_comp),
+    ] {
+        let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+            .plan_for_workers(&logical, 1)
+            .unwrap();
+        assert_eq!(count_exchanges(&plan_1w), 0);
+        let (batches_1w, _) = Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap();
+        let expected = extract_sorted_rows(&batches_1w);
+
+        let opt = goose_optimizer::Optimizer::for_worker_pool(4, 0);
+        let optimized = opt
+            .optimize_with_stats(logical.clone(), Some(&stats))
+            .unwrap();
+
+        let plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+            .plan_for_workers(&optimized, 4)
+            .unwrap();
+        crate::distributed::verify_plan_layouts(&plan_4w, 4, &catalog)
+            .unwrap_or_else(|e| panic!("{label}: verify_plan_layouts failed: {e}"));
+        let (bcast, hash) = count_exchanges_by_kind(&plan_4w);
+        assert_eq!(
+            (bcast, hash),
+            (0, 3),
+            "{label}: expected 3 co-located Hash exchanges and 0 Broadcast:\n{}",
+            plan_4w.display_tree()
+        );
+
+        let (batches_4w, _) = Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap();
+        let actual = extract_sorted_rows(&batches_4w);
+        assert_eq!(
+            actual, expected,
+            "{label}: logical JoinReorder + 4w physical execution parity mismatch"
+        );
+    }
+}

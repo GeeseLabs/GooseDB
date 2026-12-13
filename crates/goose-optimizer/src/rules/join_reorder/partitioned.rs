@@ -20,9 +20,123 @@ use super::*;
 // At most 32 edges, each contributing at most two distinct column slots.
 type HashKeys = u64;
 
+/// Maximum composite hash-key width tracked per DP witness. Joins with more
+/// keys still price repartition/broadcast accurately and degrade their output
+/// layout to unpartitioned (`HashLayout::ANY`) if neither input already aligns.
+const MAX_HASH_COMPONENTS: usize = 4;
+
+/// Ordered sequence of key equivalence classes matching physical
+/// `Distribution::Hash(classes, workers)`.
+///
+/// Invariants:
+/// - `len as usize <= MAX_HASH_COMPONENTS`
+/// - `classes[..len]` are non-zero bitmasks
+/// - `classes[len..]` are `0` so derived `Eq`/`Ord` are canonical
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
+struct HashLayout {
+    len: u8,
+    classes: [HashKeys; MAX_HASH_COMPONENTS],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Positions {
+    len: u8,
+    indices: [u8; MAX_HASH_COMPONENTS],
+}
+
+impl HashLayout {
+    const ANY: Self = Self {
+        len: 0,
+        classes: [0; MAX_HASH_COMPONENTS],
+    };
+
+    #[cfg(test)]
+    fn single(mask: HashKeys) -> Self {
+        Self::from_classes(&[mask])
+    }
+
+    #[cfg(test)]
+    fn from_classes(classes: &[HashKeys]) -> Self {
+        if classes.is_empty() || classes.len() > MAX_HASH_COMPONENTS || classes.contains(&0) {
+            return Self::ANY;
+        }
+        let mut out = [0; MAX_HASH_COMPONENTS];
+        out[..classes.len()].copy_from_slice(classes);
+        Self {
+            len: classes.len() as u8,
+            classes: out,
+        }
+    }
+
+    /// Retain only slots referenced by edges leaving the current subset.
+    /// Mirrors physical `remap`: dropping any composite component invalidates
+    /// the entire hash layout.
+    fn project(self, future: HashKeys) -> Self {
+        if self.len == 0 {
+            return Self::ANY;
+        }
+        let mut out = [0; MAX_HASH_COMPONENTS];
+        for (dst, &class) in out.iter_mut().zip(&self.classes[..self.len as usize]) {
+            let kept = class & future;
+            if kept == 0 {
+                return Self::ANY;
+            }
+            *dst = kept;
+        }
+        Self {
+            len: self.len,
+            classes: out,
+        }
+    }
+
+    /// Locate each ordered hash component in `crossing`, mirroring physical
+    /// `Distribution::positions`.
+    fn positions(self, crossing: &[(HashKeys, HashKeys)], on_left: bool) -> Option<Positions> {
+        if self.len == 0 || crossing.is_empty() {
+            return None;
+        }
+        let mut indices = [0u8; MAX_HASH_COMPONENTS];
+        for (dst, &class) in indices.iter_mut().zip(&self.classes[..self.len as usize]) {
+            let pos = crossing.iter().position(|&(lk, rk)| {
+                let side = if on_left { lk } else { rk };
+                class & side != 0
+            })?;
+            *dst = pos as u8;
+        }
+        Some(Positions {
+            len: self.len,
+            indices,
+        })
+    }
+
+    /// Propagate a preserved probe hash layout across inner-join equalities,
+    /// mirroring physical `distribution_from_children` for `HashJoin(Inner)`.
+    fn expand(self, crossing: &[(HashKeys, HashKeys)], from_left: bool) -> Self {
+        if self.len == 0 {
+            return Self::ANY;
+        }
+        let mut out = self.classes;
+        for class in &mut out[..self.len as usize] {
+            for &(lk, rk) in crossing {
+                if from_left {
+                    if *class & lk != 0 {
+                        *class |= rk;
+                    }
+                } else if *class & rk != 0 {
+                    *class |= lk;
+                }
+            }
+        }
+        Self {
+            len: self.len,
+            classes: out,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Witness {
-    hash: HashKeys,
+    hash: HashLayout,
     traffic: f64,
     left_set: usize,
     left_variant: usize,
@@ -31,7 +145,7 @@ struct Witness {
 
 impl Witness {
     const EMPTY: Self = Self {
-        hash: 0,
+        hash: HashLayout::ANY,
         traffic: f64::INFINITY,
         left_set: 0,
         left_variant: 0,
@@ -76,32 +190,77 @@ fn retain<const N: usize>(front: &mut [Witness; N], candidate: Witness, local: b
     }
 }
 
-/// Estimate which input layout survives the pairwise physical join choice. Actual
-/// worker routing is never inferred from this estimate.
+/// Estimate which input layout survives the pairwise physical join choice and
+/// its exchange cost under the shared `goose_ir::stats` contract. Actual worker
+/// routing is never inferred from this estimate.
 fn estimated_delivery(
-    left: HashKeys,
-    right: HashKeys,
-    lk: HashKeys,
-    rk: HashKeys,
+    left: HashLayout,
+    right: HashLayout,
+    crossing: &[(HashKeys, HashKeys)],
     left_bytes: u64,
     right_bytes: u64,
     network: JoinReorder,
-) -> (HashKeys, u64) {
-    let left_aligned = left & lk != 0;
-    let right_aligned = right & rk != 0;
+) -> (HashLayout, u64) {
+    let l_pos = left.positions(crossing, true);
+    let r_pos = right.positions(crossing, false);
+    // Mirror physical `JoinAlignment::from_layouts`: when both inputs satisfy
+    // different ordered key subsets, retain the larger side.
+    let chosen = if left_bytes >= right_bytes {
+        l_pos.or(r_pos)
+    } else {
+        r_pos.or(l_pos)
+    };
+    let left_aligned = chosen.is_some() && l_pos == chosen;
+    let right_aligned = chosen.is_some() && r_pos == chosen;
     let repart = (if left_aligned { 0 } else { left_bytes }).saturating_add(if right_aligned {
         0
     } else {
         right_bytes
     });
     // Inner-join equality makes both names usable only after this join.
-    let mut delivered = lk | rk;
-    if left_aligned {
-        delivered |= left;
-    }
-    if right_aligned {
-        delivered |= right;
-    }
+    let delivered = if let Some(idx) = chosen {
+        let mut classes = [0; MAX_HASH_COMPONENTS];
+        for (j, dst) in classes.iter_mut().take(idx.len as usize).enumerate() {
+            let (lk, rk) = crossing[idx.indices[j] as usize];
+            let mut class = lk | rk;
+            if left_aligned {
+                class |= left.classes[j];
+            }
+            if right_aligned {
+                class |= right.classes[j];
+            }
+            for &(lm, rm) in crossing {
+                if class & lm != 0 {
+                    class |= rm;
+                }
+                if right_aligned && class & rm != 0 {
+                    class |= lm;
+                }
+            }
+            *dst = class;
+        }
+        HashLayout {
+            len: idx.len,
+            classes,
+        }
+    } else if !crossing.is_empty() && crossing.len() <= MAX_HASH_COMPONENTS {
+        let mut classes = [0; MAX_HASH_COMPONENTS];
+        for (j, &(lk, rk)) in crossing.iter().enumerate() {
+            let mut class = lk | rk;
+            for &(lm, rm) in crossing {
+                if class & lm != 0 {
+                    class |= rm;
+                }
+            }
+            classes[j] = class;
+        }
+        HashLayout {
+            len: crossing.len() as u8,
+            classes,
+        }
+    } else {
+        HashLayout::ANY
+    };
     let repart_cost = goose_ir::stats::repartition_exchange_cost(
         repart,
         network.broadcast_threshold,
@@ -120,11 +279,11 @@ fn estimated_delivery(
     let left_bcast = broadcast(left_bytes, right_bytes);
     if let Some(b) = right_bcast.filter(|&b| b <= repart_cost && left_bcast.is_none_or(|l| b <= l))
     {
-        (if left_aligned { delivered } else { left }, b)
+        (left.expand(crossing, true), b)
     } else if let Some(b) = left_bcast.filter(|&b| b <= repart_cost) {
-        (if right_aligned { delivered } else { right }, b)
+        (right.expand(crossing, false), b)
     } else {
-        (delivered, repart)
+        (delivered, repart_cost)
     }
 }
 
@@ -183,14 +342,21 @@ impl Layout {
             return None;
         }
         let mut indices = HashMap::new();
-        let mut bit = |slot| {
+        let mut bit = |slot| -> Option<HashKeys> {
+            if let Some(&idx) = indices.get(&slot) {
+                return Some(1u64 << idx);
+            }
             let next = indices.len();
-            1u64 << *indices.entry(slot).or_insert(next)
+            if next >= 64 {
+                return None;
+            }
+            indices.insert(slot, next);
+            Some(1u64 << next)
         };
         let keys: Vec<_> = slots
             .iter()
-            .map(|&(a, b)| ((a.0, bit(a)), (b.0, bit(b))))
-            .collect();
+            .map(|&(a, b)| Some(((a.0, bit(a)?), (b.0, bit(b)?))))
+            .collect::<Option<_>>()?;
         let mut widths = vec![0usize; rows.len()];
         let mut bytes = vec![0u64; rows.len()];
         // The existing build/probe work model is in rows. A typical leaf row width
@@ -239,17 +405,23 @@ pub(super) fn search<const N: usize>(
         let mut winners = [Witness::EMPTY; N];
         for (left, right) in connected_splits(set, neighbors) {
             if front[left][0].traffic.is_finite() && front[right][0].traffic.is_finite() {
-                let mut crossing = keys.iter().filter_map(|&(a, b)| {
+                let mut crossing = [(0u64, 0u64); 32];
+                let mut crossing_len = 0usize;
+                for &(a, b) in keys {
                     if !inside(a.0) || !inside(b.0) {
-                        return None;
+                        continue;
                     }
-                    match (left & (1 << a.0) != 0, left & (1 << b.0) != 0) {
+                    let pair = match (left & (1 << a.0) != 0, left & (1 << b.0) != 0) {
                         (true, false) => Some((a.1, b.1)),
                         (false, true) => Some((b.1, a.1)),
                         _ => None,
+                    };
+                    if let Some(pair) = pair {
+                        crossing[crossing_len] = pair;
+                        crossing_len += 1;
                     }
-                });
-                let pair = crossing.next().filter(|_| crossing.next().is_none());
+                }
+                let crossing = &crossing[..crossing_len];
                 let work = join_work(rows, left, right) * row_width;
                 for (li, l) in front[left]
                     .iter()
@@ -261,13 +433,11 @@ pub(super) fn search<const N: usize>(
                         .take_while(|w| w.traffic.is_finite())
                         .enumerate()
                     {
-                        let (lk, rk) = pair.unwrap_or_default();
-                        let (hash, net) = layout.map_or((0, 0), |layout| {
+                        let (hash, net) = layout.map_or((HashLayout::ANY, 0), |layout| {
                             estimated_delivery(
                                 l.hash,
                                 r.hash,
-                                lk,
-                                rk,
+                                crossing,
                                 layout.bytes[left],
                                 layout.bytes[right],
                                 layout.pool,
@@ -276,7 +446,7 @@ pub(super) fn search<const N: usize>(
                         retain(
                             &mut winners,
                             Witness {
-                                hash: hash & future,
+                                hash: hash.project(future),
                                 traffic: l.traffic + r.traffic + work + net as f64,
                                 left_set: left,
                                 left_variant: li,
@@ -309,17 +479,24 @@ mod tests {
             workers: 3,
             broadcast_threshold: 0,
         };
-        let (ab, first_cost) = estimated_delivery(0, 0, 1, 2, 800, 600, network);
-        assert_eq!((ab, first_cost), (3, 1400));
+        let (ab, first_cost) = estimated_delivery(
+            HashLayout::ANY,
+            HashLayout::ANY,
+            &[(1, 2)],
+            800,
+            600,
+            network,
+        );
+        assert_eq!((ab, first_cost), (HashLayout::single(3), 1400));
         // Join the third input on B's key after repartitioning the first pair on A = B.
         assert_eq!(
-            estimated_delivery(ab, 0, 2, 4, 1000, 700, network),
-            (7, 700)
+            estimated_delivery(ab, HashLayout::ANY, &[(2, 4)], 1000, 700, network),
+            (HashLayout::single(7), 700)
         );
         // A different key on B still needs to repartition both inputs.
         assert_eq!(
-            estimated_delivery(ab, 0, 8, 4, 1000, 700, network),
-            (12, 1700)
+            estimated_delivery(ab, HashLayout::ANY, &[(8, 4)], 1000, 700, network),
+            (HashLayout::single(12), 1700)
         );
     }
 
@@ -471,7 +648,7 @@ mod tests {
             };
 
             // Small right input below broadcast threshold: preserves left hash alignment.
-            let left_hash: HashKeys = 0b0001;
+            let left_hash = HashLayout::single(0b0001);
             let lk: HashKeys = 0b0010;
             let rk: HashKeys = 0b0100;
             let left_bytes = 1_000_000u64;
@@ -488,8 +665,14 @@ mod tests {
                 threshold,
                 workers,
             );
-            let (delivered, cost) =
-                estimated_delivery(left_hash, 0, lk, rk, left_bytes, right_bytes, network);
+            let (delivered, cost) = estimated_delivery(
+                left_hash,
+                HashLayout::ANY,
+                &[(lk, rk)],
+                left_bytes,
+                right_bytes,
+                network,
+            );
             if let Some(b) = expected_bcast.filter(|&b| b <= repart_cost) {
                 assert_eq!(
                     delivered, left_hash,
@@ -500,28 +683,56 @@ mod tests {
                     "workers={workers} broadcast cost must match shared stats contract"
                 );
             } else {
-                assert_eq!(delivered, lk | rk);
-                assert_eq!(cost, left_bytes + right_bytes);
+                assert_eq!(delivered, HashLayout::single(lk | rk));
+                assert_eq!(cost, repart_cost);
             }
 
-            // Both inputs over broadcast threshold: repartition pays only unaligned sides.
+            // Both inputs over broadcast threshold: repartition pays only unaligned sides
+            // using the exact shared `repartition_exchange_cost` contract.
             let big_l = 500_000u64;
             let big_r = 400_000u64;
             assert_eq!(
-                estimated_delivery(0, 0, lk, rk, big_l, big_r, network),
-                (lk | rk, big_l + big_r)
+                estimated_delivery(
+                    HashLayout::ANY,
+                    HashLayout::ANY,
+                    &[(lk, rk)],
+                    big_l,
+                    big_r,
+                    network,
+                ),
+                (
+                    HashLayout::single(lk | rk),
+                    goose_ir::stats::repartition_exchange_cost(big_l + big_r, threshold, workers),
+                )
             );
             assert_eq!(
-                estimated_delivery(lk, 0, lk, rk, big_l, big_r, network),
-                (lk | rk, big_r)
+                estimated_delivery(
+                    HashLayout::single(lk),
+                    HashLayout::ANY,
+                    &[(lk, rk)],
+                    big_l,
+                    big_r,
+                    network,
+                ),
+                (
+                    HashLayout::single(lk | rk),
+                    goose_ir::stats::repartition_exchange_cost(big_r, threshold, workers),
+                )
             );
             assert_eq!(
-                estimated_delivery(lk, rk, lk, rk, big_l, big_r, network),
-                (lk | rk, 0)
+                estimated_delivery(
+                    HashLayout::single(lk),
+                    HashLayout::single(rk),
+                    &[(lk, rk)],
+                    big_l,
+                    big_r,
+                    network,
+                ),
+                (HashLayout::single(lk | rk), 0)
             );
 
             // Small left input below threshold with aligned right preserves right hash layout.
-            let right_hash: HashKeys = 0b1000;
+            let right_hash = HashLayout::single(0b1000);
             let small_l = 256u64;
             let big_probe = 2_000_000u64;
             let repart_lr =
@@ -533,8 +744,14 @@ mod tests {
                 threshold,
                 workers,
             );
-            let (del_l, cost_l) =
-                estimated_delivery(0, right_hash, lk, rk, small_l, big_probe, network);
+            let (del_l, cost_l) = estimated_delivery(
+                HashLayout::ANY,
+                right_hash,
+                &[(lk, rk)],
+                small_l,
+                big_probe,
+                network,
+            );
             if let Some(b) = left_bcast.filter(|&b| b <= repart_lr) {
                 assert_eq!(del_l, right_hash);
                 assert_eq!(cost_l, b);
@@ -972,5 +1189,326 @@ mod tests {
         orig_scans.sort();
         new_scans.sort();
         assert_eq!(new_scans, orig_scans);
+    }
+
+    #[test]
+    fn composite_key_alignment_matches_physical_distribution_semantics() {
+        let a: HashKeys = 1 << 0;
+        let b: HashKeys = 1 << 1;
+        let x: HashKeys = 1 << 2;
+        let y: HashKeys = 1 << 3;
+        let network = JoinReorder {
+            workers: 4,
+            broadcast_threshold: 4_096,
+        };
+        let big_l = 500_000u64;
+        let big_r = 300_000u64;
+        let repart_both = goose_ir::stats::repartition_exchange_cost(
+            big_l + big_r,
+            network.broadcast_threshold,
+            network.workers,
+        );
+        let repart_r = goose_ir::stats::repartition_exchange_cost(
+            big_r,
+            network.broadcast_threshold,
+            network.workers,
+        );
+        let repart_l = goose_ir::stats::repartition_exchange_cost(
+            big_l,
+            network.broadcast_threshold,
+            network.workers,
+        );
+
+        // 1. Composite Hash([a, b]) does NOT satisfy single-key join a = x: both sides repartition.
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::from_classes(&[a, b]),
+                HashLayout::ANY,
+                &[(a, x)],
+                big_l,
+                big_r,
+                network,
+            ),
+            (HashLayout::single(a | x), repart_both)
+        );
+
+        // 2. Single-key Hash([a]) DOES satisfy composite join (a = x, b = y) by subset alignment:
+        //    only right repartitions on x, delivering Hash([a | x]).
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::single(a),
+                HashLayout::ANY,
+                &[(a, x), (b, y)],
+                big_l,
+                big_r,
+                network,
+            ),
+            (HashLayout::single(a | x), repart_r)
+        );
+
+        // 3. Matching composite order Hash([a, b]) vs Hash([x, y]) is co-located at zero cost.
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::from_classes(&[a, b]),
+                HashLayout::from_classes(&[x, y]),
+                &[(a, x), (b, y)],
+                big_l,
+                big_r,
+                network,
+            ),
+            (HashLayout::from_classes(&[a | x, b | y]), 0)
+        );
+
+        // 4. Reversed composite order Hash([a, b]) vs Hash([y, x]) is NOT co-located: retains the
+        //    larger side and repartitions the smaller side to match its key order.
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::from_classes(&[a, b]),
+                HashLayout::from_classes(&[y, x]),
+                &[(a, x), (b, y)],
+                big_l,
+                big_r,
+                network,
+            ),
+            (HashLayout::from_classes(&[a | x, b | y]), repart_r)
+        );
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::from_classes(&[a, b]),
+                HashLayout::from_classes(&[y, x]),
+                &[(a, x), (b, y)],
+                big_r,
+                big_l,
+                network,
+            ),
+            (HashLayout::from_classes(&[b | y, a | x]), repart_r)
+        );
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::from_classes(&[a, b]),
+                HashLayout::ANY,
+                &[(b, y), (a, x)],
+                big_l,
+                big_r,
+                network,
+            ),
+            (HashLayout::from_classes(&[a | x, b | y]), repart_r)
+        );
+
+        // 5. Right-side subset alignment when left is unpartitioned repartitions only left.
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::ANY,
+                HashLayout::single(y),
+                &[(a, x), (b, y)],
+                big_l,
+                big_r,
+                network,
+            ),
+            (HashLayout::single(b | y), repart_l)
+        );
+
+        // 6. Projecting out any component of a composite HashLayout invalidates the whole layout.
+        let comp = HashLayout::from_classes(&[a | x, b | y]);
+        assert_eq!(comp.project(a | b), HashLayout::from_classes(&[a, b]));
+        assert_eq!(comp.project(a | x), HashLayout::ANY);
+
+        // 7. Broadcast preserves probe's composite layout and expands matched equalities.
+        let small_bcast = 128u64;
+        let expected_bcast = goose_ir::stats::broadcast_exchange_cost(
+            small_bcast,
+            big_l,
+            Some(goose_ir::stats::repartition_exchange_cost(
+                big_l + small_bcast,
+                network.broadcast_threshold,
+                network.workers,
+            )),
+            network.broadcast_threshold,
+            network.workers,
+        )
+        .unwrap();
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::from_classes(&[a, b]),
+                HashLayout::ANY,
+                &[(a, x)],
+                big_l,
+                small_bcast,
+                network,
+            ),
+            (HashLayout::from_classes(&[a | x, b]), expected_bcast)
+        );
+        assert_eq!(
+            estimated_delivery(
+                HashLayout::ANY,
+                HashLayout::from_classes(&[x, y]),
+                &[(a, x)],
+                small_bcast,
+                big_l,
+                network,
+            ),
+            (HashLayout::from_classes(&[a | x, y]), expected_bcast)
+        );
+
+        // 8. Unified repartition cost contract: when repart < bcast <= repart_cost, broadcast cost
+        //    is strictly bounded by an equivalent non-broadcastable repartition.
+        let wide = JoinReorder {
+            workers: 16,
+            broadcast_threshold: 65_536,
+        };
+        let wide_repart = goose_ir::stats::repartition_exchange_cost(
+            2_000,
+            wide.broadcast_threshold,
+            wide.workers,
+        );
+        let expected_wide_bcast = goose_ir::stats::broadcast_exchange_cost(
+            200,
+            1_800,
+            Some(wide_repart),
+            wide.broadcast_threshold,
+            wide.workers,
+        )
+        .unwrap();
+        assert!(expected_wide_bcast > 2_000 && expected_wide_bcast <= wide_repart);
+        let (bcast_layout, bcast_cost) = estimated_delivery(
+            HashLayout::ANY,
+            HashLayout::ANY,
+            &[(a, x)],
+            1_800,
+            200,
+            wide,
+        );
+        assert_eq!(bcast_layout, HashLayout::ANY);
+        assert_eq!(bcast_cost, expected_wide_bcast);
+        let (repart_layout, repart_only_cost) = estimated_delivery(
+            HashLayout::ANY,
+            HashLayout::ANY,
+            &[(a, x)],
+            1_000,
+            1_000,
+            wide,
+        );
+        assert_eq!(repart_layout, HashLayout::single(a | x));
+        assert_eq!(repart_only_cost, wide_repart);
+        assert!(bcast_cost <= repart_only_cost);
+    }
+
+    #[test]
+    fn composite_three_way_and_subset_joins_exploit_hash_colocation_in_dp() {
+        let network = JoinReorder {
+            workers: 4,
+            broadcast_threshold: 0,
+        };
+
+        // Case 1: 3-way composite join A.(k1,k2) = B.(k1,k2) = C.(k1,k2).
+        // The second join reuses Hash([k1, k2]) from the first join, saving a full repartition
+        // of the intermediate result.
+        let leaves_comp = vec![
+            scan_plan("a", &[("a1", DataType::Int64), ("a2", DataType::Int64)]),
+            scan_plan("b", &[("b1", DataType::Int64), ("b2", DataType::Int64)]),
+            scan_plan("c", &[("c1", DataType::Int64), ("c2", DataType::Int64)]),
+        ];
+        let edges_comp = vec![
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: col("a1"),
+                right_expr: col("b1"),
+            },
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: col("a2"),
+                right_expr: col("b2"),
+            },
+            EquiEdge {
+                left_leaf: 1,
+                right_leaf: 2,
+                left_expr: col("b1"),
+                right_expr: col("c1"),
+            },
+            EquiEdge {
+                left_leaf: 1,
+                right_leaf: 2,
+                left_expr: col("b2"),
+                right_expr: col("c2"),
+            },
+        ];
+        let ests_comp: Vec<_> = [10_000., 10_000., 10_000.]
+            .into_iter()
+            .map(|n| CardinalityEstimate {
+                est_rows: n,
+                base_rows: n,
+            })
+            .collect();
+        let (neighbors_comp, rows_comp) = subset_estimates(&ests_comp, &edges_comp);
+        let layout_comp = Layout::new(&leaves_comp, &edges_comp, &rows_comp, network).unwrap();
+        let (_, cost_comp) = search::<4>(&neighbors_comp, &rows_comp, Some(&layout_comp)).unwrap();
+        // If the composite join did not deliver Hash([k1, k2]), both joins would repartition
+        // both inputs: (bytes[0]+bytes[1]) + (bytes[0|1]+bytes[2]). Reusing Hash([k1, k2])
+        // saves the entire intermediate repartition `bytes[0|1]` (or `bytes[1|2]`).
+        let unaligned_min_net = layout_comp.bytes[0b001]
+            + layout_comp.bytes[0b010]
+            + layout_comp.bytes[0b011]
+            + layout_comp.bytes[0b100];
+        let local_only_cost =
+            search::<1>(&neighbors_comp, &rows_comp, None).unwrap().1 * layout_comp.row_width;
+        assert!(
+            cost_comp < local_only_cost + unaligned_min_net as f64,
+            "3-way composite join must reuse Hash([k1, k2]): cost={cost_comp}, unaligned_floor={}",
+            local_only_cost + unaligned_min_net as f64
+        );
+
+        // Case 2: fact.(k1, k2) = d1.(a1, a2) and d1.a1 = d2.b1.
+        // Joining (d1 ⋈ d2) first delivers Hash([a1 | b1]), which subset-aligns with the
+        // composite join against fact, avoiding repartitioning the (d1 ⋈ d2) intermediate.
+        // Joining (fact ⋈ d1) first delivers Hash([k1|a1, k2|a2]), which drops to ANY before
+        // single-key join d1.a1 = d2.b1 and forces both sides to repartition.
+        let leaves_sub = vec![
+            scan_plan("fact", &[("k1", DataType::Int64), ("k2", DataType::Int64)]),
+            scan_plan("d1", &[("a1", DataType::Int64), ("a2", DataType::Int64)]),
+            scan_plan("d2", &[("b1", DataType::Int64)]),
+        ];
+        let edges_sub = vec![
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: col("k1"),
+                right_expr: col("a1"),
+            },
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: col("k2"),
+                right_expr: col("a2"),
+            },
+            EquiEdge {
+                left_leaf: 1,
+                right_leaf: 2,
+                left_expr: col("a1"),
+                right_expr: col("b1"),
+            },
+        ];
+        // Equal-sized leaves make (fact ⋈ d1) and (d1 ⋈ d2) identical on local join_work,
+        // so subset hash alignment decisively picks the tree that joins d1 and d2 first.
+        let ests_sub: Vec<_> = [10_000., 10_000., 10_000.]
+            .into_iter()
+            .map(|n| CardinalityEstimate {
+                est_rows: n,
+                base_rows: n,
+            })
+            .collect();
+        let (neighbors_sub, rows_sub) = subset_estimates(&ests_sub, &edges_sub);
+        let layout_sub = Layout::new(&leaves_sub, &edges_sub, &rows_sub, network).unwrap();
+        let (tree_sub, _) = search::<4>(&neighbors_sub, &rows_sub, Some(&layout_sub)).unwrap();
+        let JoinTree::Join(root_l, root_r) = &tree_sub else {
+            panic!("expected 3-leaf join tree");
+        };
+        let is_fact_outside = matches!(root_l.as_ref(), JoinTree::Leaf(0))
+            || matches!(root_r.as_ref(), JoinTree::Leaf(0));
+        assert!(
+            is_fact_outside,
+            "subset alignment must join (d1 ⋈ d2) before composite join with fact, got {tree_sub}"
+        );
     }
 }
