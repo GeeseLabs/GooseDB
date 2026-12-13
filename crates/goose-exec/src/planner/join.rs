@@ -61,8 +61,9 @@ impl PhysicalPlanner<'_> {
         if workers > 1 {
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
-            if r_est.broadcast_bytes <= self.config.broadcast_threshold_bytes
-                && (r_est.broadcast_bytes <= self.config.broadcast_threshold_bytes / 8
+            let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(workers);
+            if r_est.broadcast_bytes <= broadcast_threshold
+                && (r_est.broadcast_bytes <= broadcast_threshold / 8
                     || l_est.est_bytes >= r_est.broadcast_bytes.saturating_mul(2))
             {
                 build = Required::partition(Partitioning::Broadcast, workers, false).enforce(build);
@@ -263,19 +264,16 @@ impl PhysicalPlanner<'_> {
                 align.right = Some(rk);
             }
             let hash_bytes = alignment.as_ref().map(|a| a.shuffle_bytes(lbytes, rbytes));
+            let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(num_workers);
             let repart_cost = hash_bytes.map(|h| {
-                goose_ir::stats::repartition_exchange_cost(
-                    h,
-                    self.config.broadcast_threshold_bytes,
-                    num_workers,
-                )
+                goose_ir::stats::repartition_exchange_cost(h, broadcast_threshold, num_workers)
             });
             let broadcast_cost = |build: u64, probe: u64| {
                 goose_ir::stats::broadcast_exchange_cost(
                     build,
                     probe,
                     repart_cost,
-                    self.config.broadcast_threshold_bytes,
+                    broadcast_threshold,
                     num_workers,
                 )
             };
@@ -312,15 +310,19 @@ impl PhysicalPlanner<'_> {
                     &[
                         (
                             size::Strategy::BroadcastRight,
-                            right_cost.map(size::Cost::exchange),
+                            right_cost.map(|c| {
+                                size::Cost::broadcast(c, r_est.broadcast_bytes, num_workers)
+                            }),
                         ),
                         (
                             size::Strategy::BroadcastLeft,
-                            flipped.as_ref().and(left_cost).map(size::Cost::exchange),
+                            flipped.as_ref().and(left_cost).map(|c| {
+                                size::Cost::broadcast(c, l_est.broadcast_bytes, num_workers)
+                            }),
                         ),
                         (
                             size::Strategy::Repartition,
-                            repart_cost.map(size::Cost::exchange),
+                            repart_cost.map(|c| size::Cost::repartition(c, rbytes)),
                         ),
                     ],
                 )

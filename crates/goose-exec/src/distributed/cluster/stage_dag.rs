@@ -903,10 +903,12 @@ impl StageDag {
                 }
                 let promoted = if let Some(i) = stage.promote_from {
                     let eid = ids[i];
-                    let limit = env
-                        .config
-                        .aqe_broadcast_join_threshold_bytes
-                        .min(env.replication_budget());
+                    let limit = goose_ir::stats::effective_broadcast_threshold(
+                        env.config.aqe_broadcast_join_threshold_bytes,
+                        env.memory_limit_bytes,
+                        env.worker_addrs.len(),
+                    )
+                    .min(env.replication_budget());
                     let small = limit > 0
                         && env
                             .stages
@@ -1312,10 +1314,14 @@ impl StageDag {
 }
 
 /// Checks whether replicating a completed hash exchange to all workers is
-/// cheaper than hash-repartitioning the probe stage. Tiny builds (at most
-/// `limit / 8`) always promote to eliminate the probe exchange barrier;
-/// larger builds must not exceed the estimated probe volume in fan-out wire
-/// traffic (`build_wire_bytes * (workers - 1) <= probe_bytes`).
+/// cheaper than hash-repartitioning the probe stage, accounting for both wire
+/// fan-out and N-copy hash-table build amplification.
+///
+/// Tiny builds (at most `limit / 8`) always promote to eliminate the probe
+/// exchange barrier. Larger builds require a known `probe_bytes` estimate that
+/// covers wire fan-out plus redundant build amplification; when probe
+/// cardinality is unknown (`None`), medium builds stay hash-partitioned rather
+/// than blindly broadcasting.
 fn aqe_broadcast_worthwhile(
     build_wire_bytes: u64,
     build_est_bytes: u64,
@@ -1323,14 +1329,18 @@ fn aqe_broadcast_worthwhile(
     workers: usize,
     probe_bytes: Option<u64>,
 ) -> bool {
+    if limit == 0 {
+        return false;
+    }
     if workers <= 1 || build_est_bytes <= limit / 8 {
         return true;
     }
-    let bcast_transfer = build_wire_bytes.saturating_mul((workers - 1) as u64);
     let Some(probe_bytes) = probe_bytes else {
-        return true;
+        return false;
     };
-    bcast_transfer <= probe_bytes
+    let bcast_transfer = build_wire_bytes.saturating_mul((workers - 1) as u64);
+    let build_amp = goose_ir::stats::broadcast_build_amplification(build_est_bytes, workers);
+    bcast_transfer.saturating_add(build_amp) <= probe_bytes
 }
 
 #[cfg(test)]
@@ -1338,9 +1348,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aqe_broadcast_worthwhile_guards_medium_build_fanout_against_probe() {
+    fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         let limit = 32 * 1024 * 1024;
-        // Tiny builds (<= limit / 8) always promote to eliminate the probe exchange barrier.
+        // Zero limit disables promotion unconditionally.
+        assert!(!aqe_broadcast_worthwhile(1024, 1024, 0, 4, Some(1 << 30)));
+        // Tiny builds (<= limit / 8) always promote even when probe cardinality is unknown.
         assert!(aqe_broadcast_worthwhile(
             512 * 1024,
             1024 * 1024,
@@ -1348,8 +1360,16 @@ mod tests {
             8,
             Some(2 * 1024 * 1024)
         ));
-        // A 13 MiB build fanned out across 8 workers (91 MiB wire) must not promote
-        // over a 32 MiB probe, whereas 2 workers (13 MiB <= 32 MiB) or a 256 MiB probe does.
+        assert!(aqe_broadcast_worthwhile(
+            512 * 1024,
+            4 * 1024 * 1024,
+            limit,
+            64,
+            None
+        ));
+        // A 13 MiB wire / 20 MiB build fanned out across 8 workers (91 MiB wire + 70 MiB build
+        // amplification = 161 MiB) must not promote over a 32 MiB or 120 MiB probe, whereas
+        // 2 workers (13 + 10 = 23 MiB <= 32 MiB) or a 256 MiB probe does.
         let build_wire = 13 * 1024 * 1024;
         let build_est = 20 * 1024 * 1024;
         assert!(!aqe_broadcast_worthwhile(
@@ -1358,6 +1378,13 @@ mod tests {
             limit,
             8,
             Some(32 * 1024 * 1024)
+        ));
+        assert!(!aqe_broadcast_worthwhile(
+            build_wire,
+            build_est,
+            limit,
+            8,
+            Some(120 * 1024 * 1024)
         ));
         assert!(aqe_broadcast_worthwhile(
             build_wire,
@@ -1380,9 +1407,13 @@ mod tests {
             1,
             Some(1024)
         ));
-        assert!(aqe_broadcast_worthwhile(
-            build_wire, build_est, limit, 8, None
-        ));
+        // Unknown probe cardinality (`None`) must reject medium builds (> limit / 8).
+        for workers in [4, 16, 64] {
+            assert!(
+                !aqe_broadcast_worthwhile(build_wire, build_est, limit, workers, None),
+                "workers={workers}: unknown probe must not blindly broadcast medium build"
+            );
+        }
     }
 
     fn empty_stage(exchange: u64) -> StageSpec {

@@ -956,12 +956,13 @@ impl ControlPlane {
                     emit: log_dispatch,
                 });
             }
+            let workers = exec_cfg.planning_workers(target_workers);
             let mut opt_res = guard
                 .optimizer()
                 .finalize_for_topology(
                     opt_res,
-                    exec_cfg.planning_workers(target_workers),
-                    exec_cfg.broadcast_threshold_bytes,
+                    workers,
+                    exec_cfg.effective_broadcast_threshold_bytes(workers),
                     Some(guard),
                 )
                 .map_err(ControlError::from)?;

@@ -118,8 +118,51 @@ pub fn repartition_exchange_cost(hash_bytes: u64, threshold: u64, workers: usize
     hash_bytes.saturating_add(overhead)
 }
 
-/// Estimated transfer cost of a legal broadcast. Physical planning independently
-/// checks join type, key coercion and whether a flipped build is representable.
+/// Effective broadcast build threshold bounded by both the worker memory pool
+/// and cluster width.
+///
+/// - `config_limit == 0` stays disabled (`0`).
+/// - When `memory_limit_bytes` is bounded (`< u64::MAX`), caps single-build broadcast state at
+///   `memory_limit_bytes / 8` so replicating a build table leaves headroom for hash-table overhead,
+///   probe state, and concurrent stages.
+/// - Above 16 workers, scales down smoothly as `1 / sqrt(workers / 16)` using deterministic
+///   fixed-point integer arithmetic (`<=16w -> 1.0x`, `32w -> ~0.71x`, `64w -> 0.50x`, `128w ->
+///   ~0.35x`, `256w -> 0.25x`) to curb wide-cluster egress fan-out and N-copy build memory
+///   amplification without forcing huge fact shuffles on 16-node clusters.
+pub fn effective_broadcast_threshold(
+    config_limit: u64,
+    memory_limit_bytes: Option<u64>,
+    workers: usize,
+) -> u64 {
+    if config_limit == 0 || workers <= 1 {
+        return config_limit;
+    }
+    let pool_cap = match memory_limit_bytes.filter(|&limit| limit < u64::MAX) {
+        Some(limit) => config_limit.min(limit / 8),
+        None => config_limit,
+    };
+    if workers <= 16 || pool_cap == 0 {
+        return pool_cap;
+    }
+    const SCALE_SHIFT: u32 = 10;
+    const SCALE_UNIT: u128 = 1u128 << SCALE_SHIFT;
+    let denom = (u128::from(workers as u64) * ((SCALE_UNIT * SCALE_UNIT) / 16)).isqrt();
+    ((u128::from(pool_cap) * SCALE_UNIT) / denom.max(SCALE_UNIT)) as u64
+}
+
+/// Additional cluster-wide CPU and memory amplification from constructing
+/// `workers` redundant hash tables for a broadcast build instead of a single
+/// hash-partitioned build (`(workers - 1)` extra copies weighted at half a wire
+/// byte per duplicated build byte).
+pub fn broadcast_build_amplification(build: u64, workers: usize) -> u64 {
+    build.saturating_mul(workers.saturating_sub(1) as u64) / 2
+}
+
+/// Estimated total distributed cost of a legal broadcast, combining wire
+/// fan-out bytes (`build * (workers - 1)`) with N-copy hash-table build
+/// CPU/memory amplification ([`broadcast_build_amplification`]). Physical
+/// planning independently checks join type, key coercion and whether a flipped
+/// build is representable.
 pub fn broadcast_exchange_cost(
     build: u64,
     probe: u64,
@@ -127,12 +170,13 @@ pub fn broadcast_exchange_cost(
     threshold: u64,
     workers: usize,
 ) -> Option<u64> {
-    let bytes = build.saturating_mul(workers.saturating_sub(1) as u64);
+    let wire = build.saturating_mul(workers.saturating_sub(1) as u64);
+    let cost = wire.saturating_add(broadcast_build_amplification(build, workers));
     let allowed =
         build <= threshold && (build <= threshold / 8 || probe >= build.saturating_mul(2));
     let eligible_tie =
-        hash != Some(bytes) || (bytes > 0 && build <= (threshold / 64).min(256 * 1024));
-    (allowed && eligible_tie).then_some(bytes)
+        hash != Some(cost) || (cost > 0 && build <= (threshold / 64).min(256 * 1024));
+    (allowed && eligible_tie).then_some(cost)
 }
 
 #[stacksafe]
@@ -568,6 +612,93 @@ mod domain_tests {
             8,
         );
         assert!(big_bcast.is_none_or(|b| big_repart < b));
+    }
+
+    #[test]
+    fn effective_broadcast_threshold_scales_with_memory_pool_and_worker_width() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = 32 * MIB;
+
+        // Zero stays disabled regardless of memory or cluster size.
+        for workers in [1, 4, 16, 64] {
+            assert_eq!(effective_broadcast_threshold(0, None, workers), 0);
+            assert_eq!(effective_broadcast_threshold(0, Some(64 * MIB), workers), 0);
+        }
+
+        // Unbounded memory keeps full config up to 16 workers, then decays monotonically as
+        // 1 / sqrt(workers / 16).
+        let w4 = effective_broadcast_threshold(cfg, None, 4);
+        let w16 = effective_broadcast_threshold(cfg, None, 16);
+        let w32 = effective_broadcast_threshold(cfg, None, 32);
+        let w64 = effective_broadcast_threshold(cfg, None, 64);
+        let w128 = effective_broadcast_threshold(cfg, None, 128);
+        let w256 = effective_broadcast_threshold(cfg, None, 256);
+        assert_eq!(w4, cfg);
+        assert_eq!(w16, cfg);
+        assert!(w32 < w16 && w32 > 22 * MIB && w32 < 23 * MIB, "w32={w32}");
+        assert_eq!(w64, 16 * MIB);
+        assert!(
+            w128 < w64 && w128 > 11 * MIB && w128 < 12 * MIB,
+            "w128={w128}"
+        );
+        assert_eq!(w256, 8 * MIB);
+
+        // Tight worker memory pool caps broadcast build below config_limit and decays above 16w.
+        let mem64_w4 = effective_broadcast_threshold(cfg, Some(64 * MIB), 4);
+        let mem64_w16 = effective_broadcast_threshold(cfg, Some(64 * MIB), 16);
+        let mem64_w32 = effective_broadcast_threshold(cfg, Some(64 * MIB), 32);
+        let mem64_w64 = effective_broadcast_threshold(cfg, Some(64 * MIB), 64);
+        assert_eq!(mem64_w4, 8 * MIB);
+        assert_eq!(mem64_w16, 8 * MIB);
+        assert!(mem64_w32 < mem64_w16 && mem64_w32 > 5 * MIB);
+        assert_eq!(mem64_w64, 4 * MIB);
+
+        // Ample worker memory (4 GiB -> 512 MiB cap) does not alter the 32 MiB config limit.
+        assert_eq!(
+            effective_broadcast_threshold(cfg, Some(4 * 1024 * MIB), 4),
+            cfg
+        );
+        assert_eq!(
+            effective_broadcast_threshold(cfg, Some(4 * 1024 * MIB), 64),
+            w64
+        );
+    }
+
+    #[test]
+    fn broadcast_cost_penalizes_n_copy_build_amplification_across_4_16_64_workers() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = 32 * MIB;
+
+        // 16 MiB build vs 300 MiB probe:
+        // - At 4 workers: 16 * 3 * 1.5 = 72 MiB << 316 MiB repartition -> broadcasts.
+        // - At 16 workers: wire alone would be 240 MiB < 317 MiB, but N-copy build amplification
+        //   pushes total cost to 360 MiB > 317 MiB -> switches to hash repartition.
+        // - At 64 workers: dynamic threshold drops to 16 MiB, so a 20 MiB build is rejected even
+        //   against a 10 GiB probe, while 16 MiB vs 300 MiB also loses by cost (1512 MiB > 317
+        //   MiB).
+        let build = 16 * MIB;
+        let probe = 300 * MIB;
+
+        let t4 = effective_broadcast_threshold(cfg, None, 4);
+        let r4 = repartition_exchange_cost(build + probe, t4, 4);
+        let b4 = broadcast_exchange_cost(build, probe, Some(r4), t4, 4).unwrap();
+        assert_eq!(b4, build * 3 + (build * 3) / 2);
+        assert!(b4 < r4, "4w should still broadcast: b4={b4}, r4={r4}");
+
+        let t16 = effective_broadcast_threshold(cfg, None, 16);
+        let r16 = repartition_exchange_cost(build + probe, t16, 16);
+        let b16 = broadcast_exchange_cost(build, probe, Some(r16), t16, 16).unwrap();
+        assert!(
+            b16 > r16,
+            "16w build amplification must beat wire-only estimate and prefer repartition: b16={b16}, r16={r16}"
+        );
+
+        let t64 = effective_broadcast_threshold(cfg, None, 64);
+        let r64_huge = repartition_exchange_cost(20 * MIB + 10 * 1024 * MIB, t64, 64);
+        assert!(
+            broadcast_exchange_cost(20 * MIB, 10 * 1024 * MIB, Some(r64_huge), t64, 64).is_none(),
+            "64w dynamic threshold ({t64}) must reject 20 MiB broadcast even against 10 GiB probe"
+        );
     }
 
     #[test]

@@ -80,7 +80,7 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+Scan(fact_web)), LSemi(k=1,b=R,Join+Scan(dim_customer)), Inner(k=1,b=R,Join+Scan(dim_date)), Left(k=2,b=R,Scan(fact_store)+Scan(fact_returns))] aggs=[S]
   w=4  ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[F,P]
   w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[F,P]
-  w=64 ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[F,P]
+  w=64 ex=6(H:4,B:2,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,H(1):Join+H(1):dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[S]
 === A17_cross_side_or_disjunction ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_store)+Join), Inner(k=1,b=R,Scan(dim_customer)+Scan(dim_address))] aggs=[S]
   w=4  ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,H(1):fact_store+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]

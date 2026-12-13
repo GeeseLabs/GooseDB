@@ -339,12 +339,13 @@ impl ControlPlane {
                 control.preview_route(&opt_res.plan, est_bytes, &state, session, None);
             let effective_cat = control.catalog_for_plan(session, &opt_res.plan, true)?;
             let exec_cfg = session.config().clone().with_execution_mode(mode);
+            let workers = exec_cfg.planning_workers(1);
             let finalized = session
                 .optimizer()
                 .finalize_for_topology(
                     opt_res,
-                    exec_cfg.planning_workers(1),
-                    exec_cfg.broadcast_threshold_bytes,
+                    workers,
+                    exec_cfg.effective_broadcast_threshold_bytes(workers),
                     Some(session),
                 )
                 .map_err(ControlError::from)?;

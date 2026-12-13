@@ -650,17 +650,36 @@ fn aqe_broadcast_promotes_small_build_and_declines_oversized_or_medium_build() {
     assert!(prof.exchange_profiles.len() >= 2);
     assert_eq!(sorted_canonical_rows(&rows), small_oracle);
 
-    // 4. Same medium build and 1 MiB threshold promotes when paired with the large probe because
-    //    fan-out wire traffic stays below estimated probe bytes.
+    // 4. Same medium build and 1 MiB threshold declines when `large_probe` projects only narrow
+    //    `(p.pid, p.k)` (~1.28 MiB < wire + N-copy build amplification ~1.56 MiB), and promotes
+    //    when projecting wide `p.ppad` (~3.2 MiB > 1.56 MiB).
+    let wide_large_sql = "SELECT p.pid, p.k, p.ppad, b.bid, b.bpad \
+                          FROM large_probe p JOIN med_build b ON p.k = b.k";
+    let wide_large_oracle = run_oracle(&tables, wide_large_sql);
     let mut med_promote_cfg = base;
     med_promote_cfg.aqe_broadcast_join_threshold_bytes = 1024 * 1024;
-    let (rows, prof, trace) =
-        run_observed(med_promote_cfg, &tables, large_sql, "bcast_med_promote");
+    let (rows, prof, trace) = run_observed(
+        med_promote_cfg.clone(),
+        &tables,
+        large_sql,
+        "bcast_med_amp_decline",
+    );
+    trace.assert_healthy("bcast_med_amp_decline");
+    assert_eq!(prof.aqe.broadcast_promotions, 0);
+    assert_eq!(prof.aqe.broadcast_declines, 1);
+    assert_eq!(sorted_canonical_rows(&rows), large_oracle);
+
+    let (rows, prof, trace) = run_observed(
+        med_promote_cfg,
+        &tables,
+        wide_large_sql,
+        "bcast_med_promote",
+    );
     trace.assert_healthy("bcast_med_promote");
     assert_eq!(prof.aqe.broadcast_promotions, 1);
     assert_eq!(prof.aqe.broadcast_declines, 0);
     assert_eq!(prof.exchange_profiles.len(), 1);
-    assert_eq!(sorted_canonical_rows(&rows), large_oracle);
+    assert_eq!(sorted_canonical_rows(&rows), wide_large_oracle);
 
     stop_cluster(workers);
 }
@@ -705,12 +724,25 @@ fn aqe_broadcast_unknown_probe_cardinality_baseline_regression() {
         pipeline_overlap_enabled: false,
         ..worker_cfg
     };
-    let (rows, prof, trace) = run_observed(cfg, &tables, &sql, "bcast_unknown_probe");
-    trace.assert_healthy("bcast_unknown_probe");
+    let (rows, prof, trace) = run_observed(cfg.clone(), &tables, &sql, "bcast_unknown_probe_med");
+    trace.assert_healthy("bcast_unknown_probe_med");
     assert_eq!(sorted_canonical_rows(&rows), oracle_rows);
-    // Current baseline: `aqe_broadcast_worthwhile` promotes medium builds when `probe_bytes`
-    // is `None` as long as `build_est <= limit`. Tighten this assertion when unknown-probe
-    // medium-build guarding is introduced.
+    // Medium build (> limit / 8) with unknown probe cardinality (`probe_bytes == None`) must
+    // decline broadcast rather than blindly replicating across workers.
+    assert_eq!(prof.aqe.broadcast_promotions, 0);
+    assert_eq!(prof.aqe.broadcast_declines, 1);
+
+    // Tiny filtered build (<= limit / 8) still promotes even when probe cardinality is unknown.
+    let tiny_sql = format!(
+        "SELECT p.pid, p.k, b.bid \
+         FROM read_csv('{}') AS p \
+         LEFT JOIN (SELECT * FROM med_build WHERE flag = 'TINY') b ON p.k = b.k",
+        csv_probe.display()
+    );
+    let tiny_oracle = run_oracle(&tables, &tiny_sql);
+    let (rows, prof, trace) = run_observed(cfg, &tables, &tiny_sql, "bcast_unknown_probe_tiny");
+    trace.assert_healthy("bcast_unknown_probe_tiny");
+    assert_eq!(sorted_canonical_rows(&rows), tiny_oracle);
     assert_eq!(prof.aqe.broadcast_promotions, 1);
     assert_eq!(prof.aqe.broadcast_declines, 0);
 
@@ -1351,8 +1383,10 @@ fn aqe_tight_memory_spill_across_stage_modes_and_transports() {
     let tables = vec![("fact", fact_path), ("dim", dim_path)];
 
     // Co-partitioned HashJoin + HashAgg(Single) over 24,000 wide string groups under a 2 MiB
-    // per-worker memory cap, forcing real disk spill across all stage modes and shuffle transports.
-    let sql = "SELECT f.k, f.g_str, d.d_tag, COUNT(*) AS cnt, SUM(f.v_i64) AS total \
+    // per-worker memory cap, referencing both sides in the aggregate so the scan stages stay
+    // streaming while the co-partitioned join+agg stage forces real disk spill across all stage
+    // modes and shuffle transports.
+    let sql = "SELECT f.k, f.g_str, d.d_tag, COUNT(*) AS cnt, SUM(f.v_i64 + d.k) AS total \
                FROM fact f JOIN dim d ON f.k = d.k \
                GROUP BY f.k, f.g_str, d.d_tag";
     let oracle = run_oracle(&tables, sql);

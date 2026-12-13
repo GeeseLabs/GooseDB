@@ -580,7 +580,8 @@ impl SessionContext {
     }
 
     fn optimizer_for(config: &ExecutionConfig) -> Optimizer {
-        Optimizer::for_worker_pool(config.planning_workers(1), config.broadcast_threshold_bytes)
+        let workers = config.planning_workers(1);
+        Optimizer::for_worker_pool(workers, config.effective_broadcast_threshold_bytes(workers))
     }
 
     pub fn with_config(config: ExecutionConfig) -> Self {

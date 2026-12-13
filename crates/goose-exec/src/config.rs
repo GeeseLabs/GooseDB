@@ -327,6 +327,21 @@ impl ExecutionConfig {
         self.memory_limit_bytes = limit;
         self
     }
+
+    /// Dynamic broadcast threshold capped by the configured stage/query memory
+    /// pool and cluster worker width.
+    pub fn effective_broadcast_threshold_bytes(&self, workers: usize) -> u64 {
+        let mem_limit = self
+            .remote_stage_memory_limit_bytes
+            .or(self.memory_limit_bytes)
+            .filter(|&limit| limit < usize::MAX)
+            .map(|limit| limit as u64);
+        goose_ir::stats::effective_broadcast_threshold(
+            self.broadcast_threshold_bytes,
+            mem_limit,
+            workers,
+        )
+    }
 }
 
 #[cfg(test)]
