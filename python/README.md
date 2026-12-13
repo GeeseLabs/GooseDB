@@ -116,7 +116,7 @@ To keep local tables in Python and send reads of one catalog to a remote service
 
 ## API Reference
 
-Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `GooseError`, `Database`, `Job`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `sql`, `version`.
+Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `GooseError`, `Job`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `Size`, `connect`, `sql`, `version`.
 
 | Symbol | Contract |
 | --- | --- |

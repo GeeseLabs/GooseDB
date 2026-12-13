@@ -119,6 +119,14 @@ fn ident(s: &str) -> bool {
         .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
         && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
+
+fn compute_ident(s: &str) -> bool {
+    s.as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
 fn parse_workspace_byte_size(raw: &str) -> Option<u64> {
     let s = raw.trim().replace('_', "");
     if s.is_empty() {
@@ -632,9 +640,9 @@ impl WorkspaceSpec {
                         "Remote catalog bindings are client-only"
                     ));
                 }
-                if !ident(compute) || mount.auth.is_some() || !mount.options.is_empty() {
+                if !compute_ident(compute) || mount.auth.is_some() || !mount.options.is_empty() {
                     exn::bail!(IoError::invalid_sql(format!(
-                        "Remote mount '{name}' expects a named connection without credentials or options"
+                        "Remote mount '{name}' expects a named connection ([a-zA-Z_][a-zA-Z0-9_-]*) without credentials or options"
                     )));
                 }
                 if matches!(name.as_str(), "information_schema" | "sample") {

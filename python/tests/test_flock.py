@@ -14,7 +14,9 @@
 
 """Exercise process-local Flock bindings with real loopback coordinator processes."""
 
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -278,3 +280,42 @@ class LocalFlockTest(unittest.TestCase):
                     db.sql("SELECT 1")
             self.assertEqual(pool.status().state, "Suspended")
             self.assertEqual(db.sql("SELECT 2").fetchone(), (2,))
+
+    def test_python_connect_joins_cli_managed_local_flock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, GOOSE_FLOCK_DIR=tmp)
+            started = subprocess.run(
+                [
+                    self.binary,
+                    "flock",
+                    "up",
+                    "cli-shared",
+                    "--size",
+                    "1:128MiB",
+                    "--idle-secs",
+                    "30",
+                    "--format",
+                    "json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            info = json.loads(started.stdout)
+            try:
+                with patch.dict(os.environ, {"GOOSE_FLOCK_DIR": tmp}):
+                    with pygoose.connect(flock="cli-shared", read_only=True) as db:
+                        job = db.submit("SELECT sum(x) AS total FROM range(0, 10) t(x)")
+                        self.assertEqual(job.result().fetchone(), (45,))
+                        self.assertEqual(job.reference["coordinator_id"], info["coordinator_id"])
+                        with self.assertRaisesRegex(pygoose.GooseError, "409"):
+                            db.resume(job.job_id, coordinator_id="wrong-coordinator")
+            finally:
+                subprocess.run(
+                    [self.binary, "flock", "down", "cli-shared", "--format", "json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )

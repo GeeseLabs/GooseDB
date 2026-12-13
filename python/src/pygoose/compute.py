@@ -18,8 +18,15 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager, ExitStack
 from contextvars import ContextVar
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import tempfile
 from threading import Lock
 from typing import Callable, Protocol, runtime_checkable
+from urllib.parse import urlparse
 
 from ._cursor import Cursor
 from ._ffi import GooseError
@@ -126,6 +133,86 @@ def _connection(target, name, *, coordinator_id=None) -> RemoteSession:
     raise GooseError(f"Configure compute {name!r} with a coordinator URL, RemoteSession or ComputeProvider")
 
 
+_CLI_FLOCK_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+
+
+def _cli_flocks_root() -> Path:
+    for env_key, suffix in (
+        ("GOOSE_FLOCK_DIR", ()),
+        ("XDG_CACHE_HOME", ("goose", "flocks")),
+        ("HOME", (".cache", "goose", "flocks")),
+    ):
+        value = os.environ.get(env_key, "").strip()
+        if value:
+            return Path(value).joinpath(*suffix)
+    return Path(tempfile.gettempdir()) / "goose-flocks"
+
+
+def _endpoint_reachable(endpoint: str) -> bool:
+    parsed = urlparse(endpoint)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _read_cli_flock_record(name: str) -> dict | None:
+    if not _CLI_FLOCK_NAME.match(name):
+        return None
+    state_path = _cli_flocks_root() / name / "state.json"
+    try:
+        record = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    endpoint = record.get("endpoint")
+    token_file = record.get("reader_token_file")
+    if not isinstance(endpoint, str) or not isinstance(token_file, str):
+        return None
+    if not _endpoint_reachable(endpoint):
+        return None
+    return record
+
+
+class _ManagedCliFlock:
+    """Attach to a running local Flock started by `goose flock up <name>`."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def _open(self, record: dict) -> RemoteSession:
+        try:
+            token = Path(record["reader_token_file"]).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise GooseError(f"Cannot read token for local Flock {self.name!r}: {exc}") from exc
+        return RemoteSession(record["endpoint"], token=token or None)
+
+    def acquire(self) -> RemoteSession:
+        record = _read_cli_flock_record(self.name)
+        if record is None:
+            raise GooseError(
+                f"Local Flock {self.name!r} is not running. Start it with 'goose flock up {self.name} --size ...'."
+            )
+        return self._open(record)
+
+    def attach(self, coordinator_id: str) -> RemoteSession:
+        record = _read_cli_flock_record(self.name)
+        if record is None:
+            raise GooseError(f"Local Flock {self.name!r} is not running")
+        active = record.get("coordinator_id")
+        if active and active != coordinator_id:
+            raise GooseError(
+                f"HTTP 409: Flock {self.name!r} coordinator changed "
+                f"(expected {coordinator_id!r}, active {active!r}). "
+                "Re-run the query on the current coordinator."
+            )
+        return self._open(record)
+
+
 class FlockSession:
     """Route every statement to one trusted binding, including catalog-free SQL."""
 
@@ -134,9 +221,12 @@ class FlockSession:
             if not flock.strip():
                 raise ValueError("Expected a non-empty Flock name")
             bindings = _flocks.get() if compute is None else compute
-            if flock not in bindings:
+            if flock in bindings:
+                self.name, self._target = flock, bindings[flock]
+            elif compute is None and _read_cli_flock_record(flock) is not None:
+                self.name, self._target = flock, _ManagedCliFlock(flock)
+            else:
                 raise GooseError(f"No compute binding for Flock {flock!r}")
-            self.name, self._target = flock, bindings[flock]
         else:
             from .flock import Flock
 

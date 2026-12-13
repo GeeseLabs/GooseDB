@@ -41,6 +41,7 @@ use super::LocalProvisioner;
 use super::LocalWorkers;
 use crate::cli::FlockArgs;
 use crate::cli::FlockCommand;
+use crate::cli::FlockOutputFormat;
 use crate::client::Remote;
 use crate::config;
 use crate::config::CoordinatorTarget;
@@ -171,6 +172,10 @@ pub(crate) fn lookup_live(name: &str) -> Option<(String, PathBuf)> {
     Some((record.endpoint, record.reader_token_file))
 }
 
+fn wants_json(json: bool, format: Option<FlockOutputFormat>) -> bool {
+    json || matches!(format, Some(FlockOutputFormat::Json))
+}
+
 pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliError> {
     match cmd {
         FlockCommand::Up {
@@ -180,10 +185,25 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             idle_secs,
             workspace,
             json,
-        } => start_flock(name, size, max_nodes, idle_secs, workspace, json).await,
-        FlockCommand::Ls { json } => list_flocks(json),
-        FlockCommand::Status { name, json } => status_flock(&name, json).await,
-        FlockCommand::Down { name } => stop_flock(&name).await,
+            format,
+        } => {
+            start_flock(
+                name,
+                size,
+                max_nodes,
+                idle_secs,
+                workspace,
+                wants_json(json, format),
+            )
+            .await
+        }
+        FlockCommand::Ls { json, format } => list_flocks(wants_json(json, format)),
+        FlockCommand::Status { name, json, format } => {
+            status_flock(&name, wants_json(json, format)).await
+        }
+        FlockCommand::Down { name, json, format } => {
+            stop_flock(&name, wants_json(json, format)).await
+        }
         FlockCommand::ServeInternal {
             name,
             size,
@@ -245,6 +265,13 @@ async fn start_flock(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the managed coordinator in its own process group so it survives
+        // when the invoking shell, subshell, or agent tool call exits.
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(CliError::from_output)?;
 
     let state_path = dir.join("state.json");
@@ -415,7 +442,7 @@ async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
     ))
 }
 
-async fn stop_flock(name: &str) -> exn::Result<(), CliError> {
+async fn stop_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
     validate_name(name)?;
     let dir = flock_dir(name);
     let Some(record) = read_live_record(name) else {
@@ -429,6 +456,16 @@ async fn stop_flock(name: &str) -> exn::Result<(), CliError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = fs::remove_dir_all(&dir);
+    if json {
+        return stdout_line(format_args!(
+            "{}",
+            serde_json::json!({
+                "name": name,
+                "state": "Stopped",
+                "coordinator_id": record.coordinator_id,
+            })
+        ));
+    }
     stdout_line(format_args!("Stopped local Flock '{name}'."))
 }
 
@@ -586,6 +623,10 @@ async fn serve_internal_inner(
         &serde_json::to_string(&record).expect("flock record serializes"),
     )?;
     fs::rename(&tmp_state, &state_path).map_err(CliError::from_output)?;
+
+    // Ignore SIGHUP so closing the spawning shell or PTY does not stop the background Flock.
+    #[cfg(unix)]
+    let _hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
     let stop_file = state_dir.join("stop");
     tokio::select! {

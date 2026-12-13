@@ -351,8 +351,9 @@ class Flock:
 
     status = describe
 
-    def connect(self):
+    def connect(self, *, read_only=False):
         """Open a borrowed session against this Flock."""
+        del read_only
         from .compute import FlockSession
 
         return FlockSession(self)
@@ -368,8 +369,14 @@ class Flock:
     def attach(self, coordinator_id):
         with self._lock:
             pool = self._current()
-            if not pool or pool.coordinator_id != coordinator_id:
+            if not pool:
                 raise GooseError("Original Flock coordinator is no longer running")
+            if pool.coordinator_id != coordinator_id:
+                raise GooseError(
+                    f"HTTP 409: Original Flock coordinator is no longer running "
+                    f"(expected {coordinator_id!r}, active {pool.coordinator_id!r}). "
+                    "Re-run the query on the current coordinator."
+                )
             return pool.reader
 
     def close(self):

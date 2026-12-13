@@ -288,6 +288,12 @@ pub enum Command {
     Workspace(crate::workspace_tools::Tools),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FlockOutputFormat {
+    Table,
+    Json,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum FlockCommand {
     /// Start a shared local Flock that scales workers on demand and exits after idle timeout
@@ -309,12 +315,18 @@ pub enum FlockCommand {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
     },
     /// List running local Flocks
     Ls {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
     },
     /// Show live coordinator and worker status for a local Flock
     Status {
@@ -322,9 +334,20 @@ pub enum FlockCommand {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
     },
     /// Stop a running local Flock and clean up its scratch state
-    Down { name: String },
+    Down {
+        name: String,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
+    },
     #[command(hide = true, name = "_serve")]
     ServeInternal {
         #[arg(long)]
@@ -539,6 +562,9 @@ pub struct JobArgs {
     /// Pin job requests to this coordinator ID (returns 409 if the coordinator changed)
     #[arg(long, global = true, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,
+    /// Include full query plans and execution profiles in job JSON output
+    #[arg(short = 'v', long, global = true, help_heading = "Output")]
+    pub verbose: bool,
     #[command(subcommand)]
     pub operation: JobCommand,
 }

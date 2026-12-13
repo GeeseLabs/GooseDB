@@ -45,7 +45,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         )
     })?;
     let remote = Remote::from_target(&target)?;
-    let record = match args.operation {
+    let mut record = match args.operation {
         JobCommand::Ls => remote.call(Method::GET, "/api/v1/jobs", None).await?,
         JobCommand::Show { id } => {
             remote
@@ -103,5 +103,39 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
             return settings.report_time(elapsed);
         }
     };
+    if !args.verbose {
+        compact_job_json(&mut record);
+    }
     crate::output::stdout_line(format_args!("{record}"))
+}
+
+fn strip_verbose_fields(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    obj.remove("logical_plan");
+    obj.remove("optimized_plan");
+    obj.remove("physical_plan");
+    obj.remove("profile");
+}
+
+fn compact_job_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(jobs)) = map.get_mut("jobs") {
+                for job in jobs {
+                    if let serde_json::Value::Object(job_map) = job {
+                        strip_verbose_fields(job_map);
+                    }
+                }
+            } else {
+                strip_verbose_fields(map);
+            }
+        }
+        serde_json::Value::Array(jobs) => {
+            for job in jobs {
+                if let serde_json::Value::Object(job_map) = job {
+                    strip_verbose_fields(job_map);
+                }
+            }
+        }
+        _ => {}
+    }
 }

@@ -203,6 +203,20 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             out.flush().map_err(CliError::from_output)?;
             return mode.report_time(elapsed);
         }
+        if let Some(sql) = script.as_deref()
+            && is_explain_placement_only(sql)
+        {
+            let compute = settings
+                .connection_label
+                .split(" (")
+                .next()
+                .unwrap_or(&settings.connection_label);
+            let placement = serde_json::json!({
+                "compute": compute,
+                "workspace": {},
+            });
+            return crate::output::stdout_line(format_args!("{placement}"));
+        }
         return run_remote_sql(
             &target,
             workspace::load(
@@ -279,6 +293,42 @@ fn parse_job_inputs(
         }
     }
     Ok(map)
+}
+
+fn strip_leading_sql_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            sql = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            let Some((_, tail)) = rest.split_once("*/") else {
+                return "";
+            };
+            sql = tail;
+        } else {
+            return sql;
+        }
+    }
+}
+
+fn is_explain_placement_only(script: &str) -> bool {
+    let statements = split_sql_statement_ranges(script);
+    let [range] = statements.as_slice() else {
+        return false;
+    };
+    let mut rest = strip_leading_sql_comments(&script[range.clone()]);
+    for keyword in ["explain", "placement"] {
+        let Some((word, tail)) = rest.split_at_checked(keyword.len()) else {
+            return false;
+        };
+        if !word.eq_ignore_ascii_case(keyword)
+            || tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            return false;
+        }
+        rest = strip_leading_sql_comments(tail);
+    }
+    !rest.trim().is_empty()
 }
 
 pub(crate) async fn run_remote_sql(
@@ -476,20 +526,26 @@ impl LocalSql {
         else {
             return Ok(None);
         };
-        let connection = self.compute.get(&route.compute).ok_or_else(|| {
-            CliError::invalid_arg(format!(
-                "Compute '{}' requires an explicit workspace (-w) and a trusted named connection in user config or --config",
-                route.compute
-            ))
-        })?;
-        let token = connection
-            .token_file
-            .as_deref()
-            .map(config::read_token)
-            .transpose()?;
-        let remote = client::Remote::from_endpoint_and_token(&connection.endpoint, token)?
-            .with_workspace(route.workspace)?;
-        Ok(Some(remote))
+        if let Some(connection) = self.compute.get(&route.compute) {
+            let token = connection
+                .token_file
+                .as_deref()
+                .map(config::read_token)
+                .transpose()?;
+            let remote = client::Remote::from_endpoint_and_token(&connection.endpoint, token)?
+                .with_workspace(route.workspace)?;
+            return Ok(Some(remote));
+        }
+        if let Some((endpoint, token_file)) = crate::flock::lookup_live(&route.compute) {
+            let token = config::read_token(&token_file)?;
+            let remote = client::Remote::from_endpoint_and_token(&endpoint, Some(token))?
+                .with_workspace(route.workspace)?;
+            return Ok(Some(remote));
+        }
+        exn::bail!(CliError::invalid_arg(format!(
+            "Compute '{}' requires an explicit workspace (-w) and either a trusted named connection in user config/--config or a running local Flock ('goose flock up {}')",
+            route.compute, route.compute
+        )));
     }
 
     fn execute(

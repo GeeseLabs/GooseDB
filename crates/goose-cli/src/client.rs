@@ -125,9 +125,10 @@ fn check_affinity(
         && let Some(actual) = response.headers().get(COORDINATOR_HEADER)
         && actual != expected
     {
-        exn::bail!(CliError::transport(
-            "Coordinator changed while accessing a job"
-        ));
+        let active = actual.to_str().unwrap_or("<non-utf8>");
+        exn::bail!(CliError::transport(format!(
+            "HTTP 409: Coordinator changed while accessing a job (expected '{expected}', active '{active}'). Re-run the query on the active coordinator or check 'goose flock status'."
+        )));
     }
     Ok(())
 }
@@ -653,8 +654,38 @@ impl Remote {
             .await
             .map_err(|e| CliError::internal(e.to_string()))?
             .map_err(CliError::from_io)?;
+        let total_job_rows = job.total_rows;
+        let job_coordinator = job.coordinator_id.clone();
         let stored_sql = std::mem::take(&mut job.sql);
         let result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
+        if let Some((offset, limit)) = page
+            && settings.render.format == crate::cli::OutputFormat::Json
+        {
+            let (cols, rows, returned_rows, _) =
+                goose_control::batches_to_json_rows(&result.schema, &result.batches, usize::MAX);
+            let has_more = offset.saturating_add(returned_rows) < total_job_rows;
+            let payload = serde_json::json!({
+                "job_id": reference.id,
+                "coordinator_id": job_coordinator,
+                "offset": offset,
+                "limit": limit,
+                "returned_rows": returned_rows,
+                "total_rows": returned_rows,
+                "total_job_rows": total_job_rows,
+                "has_more": has_more,
+                "wall_ms": result.wall_ms,
+                "columns": cols,
+                "rows": rows,
+            });
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| CliError::internal(e.to_string()))?
+            )
+            .map_err(repl::output_error)?;
+            return Ok(Some(result.wall_ms));
+        }
         crate::output::render_sql_output(
             &result,
             &settings.render,

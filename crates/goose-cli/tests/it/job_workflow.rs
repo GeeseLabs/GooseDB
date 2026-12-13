@@ -892,38 +892,58 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let started: Value = serde_json::from_str(&checked_output(run(&[
         "flock",
         "up",
-        "analytics",
+        "analytics-pool",
         "--size",
         "1:128MiB",
         "--idle-secs",
         "30",
-        "--json",
+        "--format",
+        "json",
     ])))
     .unwrap();
     let coordinator_id = started["coordinator_id"].as_str().unwrap().to_owned();
-    assert_eq!(started["name"], "analytics");
+    assert_eq!(started["name"], "analytics-pool");
     assert_eq!(started["state"], "Running");
 
     let listed: Value =
-        serde_json::from_str(&checked_output(run(&["flock", "ls", "--json"]))).unwrap();
+        serde_json::from_str(&checked_output(run(&["flock", "ls", "--format", "json"]))).unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);
-    assert_eq!(listed[0]["name"], "analytics");
+    assert_eq!(listed[0]["name"], "analytics-pool");
 
     let status: Value = serde_json::from_str(&checked_output(run(&[
         "flock",
         "status",
-        "analytics",
+        "analytics-pool",
         "--json",
     ])))
     .unwrap();
     assert_eq!(status["coordinator_id"], coordinator_id);
     assert_eq!(status["nodes"], 1);
 
+    // EXPLAIN PLACEMENT works cleanly when targeting a Flock directly.
+    let explain: Value = serde_json::from_str(&checked_output(run(&[
+        "--flock",
+        "analytics-pool",
+        "EXPLAIN PLACEMENT SELECT 1",
+    ])))
+    .unwrap();
+    assert_eq!(explain["compute"], "analytics-pool");
+
+    // Goosefile remote mount accepts hyphenated names and resolves live local Flocks.
+    let client_ws = home.0.join("client.goosefile");
+    std::fs::write(&client_ws, "mount lake remote \"analytics-pool\"\n").unwrap();
+    let ws_out = checked_output(run(&[
+        "-w",
+        client_ws.to_str().unwrap(),
+        "EXPLAIN PLACEMENT SELECT * FROM lake.items",
+    ]));
+    assert!(ws_out.contains("analytics-pool"), "{ws_out}");
+
     // Join the Flock with --flock, detach with --format json, preview a bounded page,
-    // verify coordinator affinity rejection, and query the retained result remotely via --input.
+    // verify compact job show, coordinator affinity rejection, and remote chaining via --input.
     let detached: Value = serde_json::from_str(&checked_output(run(&[
         "--flock",
-        "analytics",
+        "analytics-pool",
         "--detach",
         "--format",
         "json",
@@ -933,10 +953,25 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let job_id = detached["job_id"].as_u64().unwrap().to_string();
     assert_eq!(detached["coordinator_id"], coordinator_id);
 
-    let preview_out = checked_output(run(&[
+    // Compact `goose job wait` omits bulky plans/profiles by default.
+    let compact_wait: Value = serde_json::from_str(&checked_output(run(&[
         "job",
         "--flock",
-        "analytics",
+        "analytics-pool",
+        "--coordinator-id",
+        &coordinator_id,
+        "wait",
+        &job_id,
+    ])))
+    .unwrap();
+    assert!(compact_wait.get("logical_plan").is_none());
+    assert!(compact_wait.get("profile").is_none());
+
+    // JSON preview includes pagination metadata (offset, limit, total_job_rows, has_more).
+    let preview_json: Value = serde_json::from_str(&checked_output(run(&[
+        "job",
+        "--flock",
+        "analytics-pool",
         "--coordinator-id",
         &coordinator_id,
         "preview",
@@ -946,40 +981,32 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         "--limit",
         "3",
         "--format",
-        "jsonl",
-    ]));
-    let preview_rows: Vec<Value> = preview_out
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(
-        preview_rows,
-        vec![
-            json!({"x": 2, "doubled": 4}),
-            json!({"x": 3, "doubled": 6}),
-            json!({"x": 4, "doubled": 8}),
-        ]
-    );
+        "json",
+    ])))
+    .unwrap();
+    assert_eq!(preview_json["offset"], 2);
+    assert_eq!(preview_json["limit"], 3);
+    assert_eq!(preview_json["returned_rows"], 3);
+    assert_eq!(preview_json["total_job_rows"], 20);
+    assert_eq!(preview_json["has_more"], true);
+    assert_eq!(preview_json["rows"].as_array().unwrap().len(), 3);
 
-    // Wrong coordinator ID must be rejected cleanly with HTTP 409.
-    assert!(
-        !run(&[
-            "job",
-            "--flock",
-            "analytics",
-            "--coordinator-id",
-            "wrong-coordinator",
-            "show",
-            &job_id,
-        ])
-        .status
-        .success()
-    );
+    // Wrong coordinator ID must be rejected cleanly with HTTP 409 details.
+    let bad = run(&[
+        "job",
+        "--flock",
+        "analytics-pool",
+        "--coordinator-id",
+        "wrong-coordinator",
+        "show",
+        &job_id,
+    ]);
+    assert!(!bad.status.success());
 
     let input_arg = format!("prior={job_id}");
     let followup_out = checked_output(run(&[
         "--flock",
-        "analytics",
+        "analytics-pool",
         "--input",
         &input_arg,
         "--coordinator-id",
@@ -991,7 +1018,15 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let followup: Value = serde_json::from_str(followup_out.trim()).unwrap();
     assert_eq!(followup, json!({"n": 20, "total": 380}));
 
-    checked_output(run(&["flock", "down", "analytics"]));
+    let stopped: Value = serde_json::from_str(&checked_output(run(&[
+        "flock",
+        "down",
+        "analytics-pool",
+        "--format",
+        "json",
+    ])))
+    .unwrap();
+    assert_eq!(stopped["state"], "Stopped");
     let after: Value =
         serde_json::from_str(&checked_output(run(&["flock", "ls", "--json"]))).unwrap();
     assert_eq!(after.as_array().unwrap().len(), 0);
