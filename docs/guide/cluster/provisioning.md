@@ -15,44 +15,51 @@ An embedded client needs a coordinator only when it reads a remote catalog. The 
 
 ## Run a local Flock
 
-A [Flock](/architecture/compute-control-plane) is a temporary compute group. Give it a name to share it across sessions. Use this single-terminal example to send a query to a separate process even when it has no remote catalog. From the repository root, build the CLI and use the Python package from the same checkout.
+A [Flock](/architecture/compute-control-plane) is a shared, managed compute pool. Pool operations (starting, sizing, scaling workers, and idle shutdown) are separated from user sessions: any Goose CLI or Python client can join a Flock, run queries or inspect retained jobs, and leave while the pool manages its own lifecycle.
+
+For local development or single-host isolation, manage a shared local Flock with `goose flock`:
 
 ```sh
 cargo build --locked --bin goose
 export GOOSE_BIN="$PWD/target/debug/goose"
 export PYTHONPATH="$PWD/python/src"
 "$GOOSE_BIN" config sizes
-"$GOOSE_BIN" --size 1:1GiB "SELECT 42"
+
+# Operator side: start a shared local Flock (auto-stops after idle_secs)
+"$GOOSE_BIN" flock up analytics --size 1:1GiB --idle-secs 300
+
+# User / Agent side: join, detach, preview, query retained results, and leave
+ref=$("$GOOSE_BIN" --flock analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
+"$GOOSE_BIN" job --flock analytics preview 1 --limit 5
+"$GOOSE_BIN" --flock analytics --input prior=1 "SELECT count(*), sum(d) FROM prior"
+
+# Operator side: inspect or stop early
+"$GOOSE_BIN" flock status analytics
+"$GOOSE_BIN" flock down analytics
 ```
 
-Start with one node. XS sets 4 execution threads and a 16 GiB execution memory limit. Each step up doubles both. Choose a larger size to scale up, or set the thread count and memory directly.
+Start with one node. XS sets 4 execution threads and a 16 GiB execution memory limit. Each step up doubles both. Choose a larger size to scale up, or set the thread count and memory directly. `max_nodes` defaults to 1 and counts the coordinator. A cap of 3 allows up to two more workers of the same size on demand. A cold query that runs on the coordinator does not prewarm workers in a sized Flock. The local provider checks the full request against available CPUs and detected host or container memory. Oversized requests fail. Execution limits do not reserve physical resources. All nodes share the host.
 
 ```python
 import pygoose
 from pygoose import compute
 
 print(compute.sizes())
-with pygoose.connect(size=pygoose.Size(cpu=1, memory="1GiB")) as db:
-    print(db.describe().nodes)  # 0
-    print(db.sql("SELECT 42").fetchone())  # (42,)
-    print(db.describe().nodes)  # 1
-```
-
-`max_nodes` defaults to 1 and counts the coordinator. A cap of 3 allows up to two more workers of the same size on demand. A cold query that runs on the coordinator does not prewarm workers in a sized Flock. The local provider checks the full request against available CPUs and detected host or container memory. Oversized requests fail. Execution limits do not reserve physical resources. All nodes share the host.
-
-```python
 with pygoose.Flock("analytics", size="XS") as pool:
     with pygoose.connect(flock=pool) as db:
         job = db.submit("SELECT sum(x) FROM range(0, 34000000) t(x)")
-        print(job.result().fetchone())  # (577999983000000,)
+        print(job.preview(limit=5).fetchall())  # [(577999983000000,)]
         print(pool.describe().size)  # Size(cpu=4, memory='16GiB')
         ref = job.reference
-    with pygoose.connect(flock="analytics") as db:
-        print(db.resume(**ref).result().fetchone())
+    # Another Goose joins the same Flock, resumes the job, or explicitly pulls a bounded result locally
+    with pygoose.connect(flock="analytics") as db, pygoose.connect() as local:
+        resumed = db.resume(**ref)
+        resumed.to_local(local, "summary", max_bytes=1 << 20, max_rows=1000)
+        print(local.sql("SELECT * FROM summary").fetchone())
 print(pool.describe().state)  # Closed
 ```
 
-Closing the anonymous connection releases its group. For a named group, pass the object across threads or use the name inside its context. The first query starts a read-only coordinator. It exits after 60 idle seconds by default. A new query can restart compute. Resume only reads results retained by the original coordinator.
+Closing a borrowed session leaves the Flock alive. The first query starts a read-only coordinator, which suspends after `idle_secs` (default 60s in Python, 300s in `goose flock up`). A new query can wake compute; `resume` only reads results retained by the original coordinator.
 
 For catalog routing, set the server workspace with `pygoose.flock.LocalProvisioner(workspace="Goosefile")`. Pass it to the Flock as `provider`, then use the group in the embedded connection map below.
 

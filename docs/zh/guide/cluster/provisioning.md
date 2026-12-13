@@ -14,46 +14,53 @@ source: /guide/cluster/provisioning
 | 恢复已提交的作业 | `attach(coordinator_id)` 只查找原实例，禁止拉起替代实例或重放 SQL | 原作业所有者的身份 |
 | 调整 Worker 数量 | 运维侧通过 `WorkerController` 调用 Worker 提供方 | 读取计划的管理员令牌和独立的基础设施凭据 |
 
-## 在本机运行 Flock
+## 在本机运行共享 Flock
 
-[Flock](/zh/architecture/compute-control-plane) 是临时计算组，可以命名并在多个会话间复用。即使查询没有引用远端目录，也可以显式交给 Flock 执行。下面的例子只需一个终端。在仓库根目录构建命令行程序并使用同一份源码的 Python 包。
+[Flock](/zh/architecture/compute-control-plane) 是共享的托管计算池，把**算力运维**与**客户端使用**彻底分开：运维/平台负责启停、定容和弹性扩缩容；任意一只本地 Goose（CLI 或 Python）随时可以加入一个 Flock 执行查询、预览或二次钻取保留结果，用完即离开，不绑死计算池生命周期。
+
+本机开发或单机隔离时，可以用 `goose flock` 管理一个共享本地 Flock：
 
 ```sh
 cargo build --locked --bin goose
 export GOOSE_BIN="$PWD/target/debug/goose"
 export PYTHONPATH="$PWD/python/src"
 "$GOOSE_BIN" config sizes
-"$GOOSE_BIN" --size 1:1GiB "SELECT 42"
+
+# 运维侧：启动共享本地 Flock（空闲超过 idle_secs 自动退出回收）
+"$GOOSE_BIN" flock up analytics --size 1:1GiB --idle-secs 300
+
+# 用户 / Agent 侧：随时加入、后台提交、分页预览、二次查询，用完直接离开
+ref=$("$GOOSE_BIN" --flock analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
+"$GOOSE_BIN" job --flock analytics preview 1 --limit 5
+"$GOOSE_BIN" --flock analytics --input prior=1 "SELECT count(*), sum(d) FROM prior"
+
+# 运维侧：查看状态或提前停止
+"$GOOSE_BIN" flock status analytics
+"$GOOSE_BIN" flock down analytics
 ```
 
-先用单节点。XS 提供 4 个执行线程和 16 GiB 执行内存上限。每升一档，两项翻倍。需要更多单机资源时，先调整 `size`。也可以按需指定每个节点的线程数和内存。
+先用单节点。XS 提供 4 个执行线程和 16 GiB 执行内存上限，每升一档两项翻倍；也可以按需指定每个节点的线程数和内存。`max_nodes` 默认是 1（包含 Coordinator）；设为 3 时按需最多增加两个同规格 Worker。指定规格后，冷启动时由 Coordinator 独立执行的查询不会额外预热 Worker。本机提供方按节点上限校验总线程数和可检测的物理或容器内存，所有节点共享宿主机，执行上限不预留物理资源。
 
 ```python
 import pygoose
 from pygoose import compute
 
 print(compute.sizes())
-with pygoose.connect(size=pygoose.Size(cpu=1, memory="1GiB")) as db:
-    print(db.describe().nodes)  # 0
-    print(db.sql("SELECT 42").fetchone())  # (42,)
-    print(db.describe().nodes)  # 1
-```
-
-`max_nodes` 默认是 1，包含 Coordinator。设为 3 时，按需最多增加两个同规格 Worker。指定规格后，冷启动时由 Coordinator 独立执行的查询不会额外预热 Worker。本机提供方按节点上限校验总线程数和可检测的物理内存或容器内存。超过容量会直接报错。所有节点共享宿主机，执行上限不预留物理资源。
-
-```python
 with pygoose.Flock("analytics", size="XS") as pool:
     with pygoose.connect(flock=pool) as db:
         job = db.submit("SELECT sum(x) FROM range(0, 34000000) t(x)")
-        print(job.result().fetchone())  # (577999983000000,)
+        print(job.preview(limit=5).fetchall())  # [(577999983000000,)]
         print(pool.describe().size)  # Size(cpu=4, memory='16GiB')
         ref = job.reference
-    with pygoose.connect(flock="analytics") as db:
-        print(db.resume(**ref).result().fetchone())
+    # 另一只 Goose 随时加入同一个 Flock，恢复作业或显式把有界结果拉回本地表
+    with pygoose.connect(flock="analytics") as db, pygoose.connect() as local:
+        resumed = db.resume(**ref)
+        resumed.to_local(local, "summary", max_bytes=1 << 20, max_rows=1000)
+        print(local.sql("SELECT * FROM summary").fetchone())
 print(pool.describe().state)  # Closed
 ```
 
-匿名连接关闭时回收计算组。命名计算组可通过对象或上下文内的名称复用，直到退出外层上下文。跨线程可直接传入对象。首条查询按需启动 Coordinator，查询仅有只读权限。默认空闲 60 秒后退出。新查询可唤醒计算组，恢复作业只能访问原 Coordinator 仍保留的结果。
+关闭连接会话不会停止共享 Flock。首条查询按需启动只读 Coordinator，空闲超时（Python 默认 60 秒，`goose flock up` 默认 300 秒）后自动退出回收。新查询可重新唤醒，恢复作业只能访问原 Coordinator 仍保留的结果。
 
 要按目录路由，使用 `pygoose.flock.LocalProvisioner(workspace="Goosefile")` 指定服务端工作区。把它作为 `provider` 传给 Flock，再把计算组放入下节的连接映射。
 

@@ -49,6 +49,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "profile",
     "config",
     "job",
+    "flock",
     "workspace",
 ];
 
@@ -91,6 +92,8 @@ where
                 | "--flock"
                 | "--size"
                 | "--max-nodes"
+                | "--input"
+                | "--coordinator-id"
         ) {
             index += 2;
         } else if [
@@ -102,6 +105,8 @@ where
             "--flock=",
             "--size=",
             "--max-nodes=",
+            "--input=",
+            "--coordinator-id=",
         ]
         .iter()
         .any(|flag| arg.starts_with(flag))
@@ -149,6 +154,8 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "--flock",
         "--size",
         "--max-nodes",
+        "--input",
+        "--coordinator-id",
         "--token",
         "--token-file",
         "--format",
@@ -260,7 +267,7 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
 pub enum Command {
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = CONFIG_ORDER)]
-    Sql(SqlArgs),
+    Sql(Box<SqlArgs>),
     /// Profile a single local query with a timeline and CPU samples
     Profile(crate::profile::Args),
     /// Serve SQL over HTTP with an embedded console
@@ -270,12 +277,69 @@ pub enum Command {
     Worker(WorkerArgs),
     /// Manage jobs on a remote coordinator
     Job(JobArgs),
+    /// Manage shared local Flocks (start, inspect, stop)
+    #[command(subcommand)]
+    Flock(FlockCommand),
     /// Inspect the effective client configuration
     #[command(subcommand)]
     Config(ConfigCommand),
     /// Check, format, or inspect a Goosefile offline
     #[command(subcommand)]
     Workspace(crate::workspace_tools::Tools),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FlockCommand {
+    /// Start a shared local Flock that scales workers on demand and exits after idle timeout
+    Up {
+        /// Lowercase Flock name (used with `--flock <NAME>`)
+        name: String,
+        /// Per-node size from `goose config sizes` or CPU:MEMORY (e.g. XS or 2:4GiB)
+        #[arg(long)]
+        size: String,
+        /// Maximum nodes including the coordinator (default 1)
+        #[arg(long)]
+        max_nodes: Option<std::num::NonZeroUsize>,
+        /// Idle shutdown timeout in seconds (default 300)
+        #[arg(long, default_value_t = 300)]
+        idle_secs: u64,
+        /// Optional server Goosefile loaded by the coordinator
+        #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
+        workspace: Option<String>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List running local Flocks
+    Ls {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show live coordinator and worker status for a local Flock
+    Status {
+        name: String,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a running local Flock and clean up its scratch state
+    Down { name: String },
+    #[command(hide = true, name = "_serve")]
+    ServeInternal {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        size: String,
+        #[arg(long)]
+        max_nodes: std::num::NonZeroUsize,
+        #[arg(long)]
+        idle_secs: u64,
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        workspace: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -472,6 +536,9 @@ pub struct ConnectionArgs {
 pub struct JobArgs {
     #[command(flatten)]
     pub remote: ConnectionArgs,
+    /// Pin job requests to this coordinator ID (returns 409 if the coordinator changed)
+    #[arg(long, global = true, value_name = "ID", help_heading = "Connection")]
+    pub coordinator_id: Option<String>,
     #[command(subcommand)]
     pub operation: JobCommand,
 }
@@ -497,6 +564,18 @@ pub enum JobCommand {
     /// Wait for the result and write it in the selected format
     Result {
         id: u64,
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+    /// Fetch a bounded page of a retained job result
+    Preview {
+        id: u64,
+        /// Maximum rows to return (default 10)
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Starting row offset (default 0)
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
     },
@@ -558,9 +637,16 @@ pub struct FlockArgs {
 pub struct SqlArgs {
     #[command(flatten)]
     pub sizing: FlockArgs,
-    /// Submit one SQL statement to the coordinator, print its job ID, and exit.
+    /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
+    /// and exit.
     #[arg(long, conflicts_with_all=["size", "init_workspace", "explain", "profile", "export", "timing"])]
     pub detach: bool,
+    /// Bind a retained remote job result as a table input (`ALIAS=JOB_ID`; repeatable)
+    #[arg(long = "input", value_name = "ALIAS=JOB_ID", conflicts_with_all = ["size", "init_workspace"], help_heading = "Connection")]
+    pub inputs: Vec<String>,
+    /// Pin submitted remote queries (and `--input` bindings) to a specific coordinator ID
+    #[arg(long, value_name = "ID", conflicts_with_all = ["size", "init_workspace"], help_heading = "Connection")]
+    pub coordinator_id: Option<String>,
     #[arg(skip)]
     pub shorthand_directory: bool,
     /// Write a starter workspace (default: ./Goosefile), then exit.

@@ -105,7 +105,7 @@ const COORDINATOR_HEADER: &str = "X-Goose-Coordinator-Id";
 
 pub(crate) struct JobRef {
     pub id: u64,
-    coordinator: Option<String>,
+    pub coordinator: Option<String>,
 }
 
 impl From<u64> for JobRef {
@@ -202,7 +202,7 @@ impl Remote {
         self.call_on(method, path, body, None).await
     }
 
-    async fn call_on(
+    pub(crate) async fn call_on(
         &self,
         method: Method,
         path: &str,
@@ -419,8 +419,23 @@ impl Remote {
     }
 
     pub(crate) async fn submit(&self, sql: &str) -> exn::Result<JobRef, CliError> {
-        let body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
-        let record = self.call(Method::POST, "/api/v1/jobs", Some(&body)).await?;
+        self.submit_with_inputs(sql, &std::collections::BTreeMap::new(), None)
+            .await
+    }
+
+    pub(crate) async fn submit_with_inputs(
+        &self,
+        sql: &str,
+        inputs: &std::collections::BTreeMap<String, u64>,
+        coordinator_id: Option<&str>,
+    ) -> exn::Result<JobRef, CliError> {
+        let mut body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
+        if !inputs.is_empty() {
+            body["inputs"] = json!(inputs);
+        }
+        let record = self
+            .call_on(Method::POST, "/api/v1/jobs", Some(&body), coordinator_id)
+            .await?;
         Ok(JobRef {
             id: record["job_id"]
                 .as_u64()
@@ -430,6 +445,48 @@ impl Remote {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
         })
+    }
+
+    pub(crate) async fn query_timed_with_inputs(
+        &self,
+        sql: &str,
+        inputs: &std::collections::BTreeMap<String, u64>,
+        coordinator_id: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+        interrupt: Option<&mut repl::Interrupt>,
+    ) -> exn::Result<Option<f64>, CliError> {
+        let submitted = self.submit_with_inputs(sql, inputs, coordinator_id);
+        tokio::pin!(submitted);
+        let Some(interrupt) = interrupt else {
+            let reference = submitted.await?;
+            return self
+                .render_waited_job(&reference, Some(sql), settings, out)
+                .await;
+        };
+        let reference = tokio::select! {
+            biased;
+            received = interrupt.recv() => {
+                received?;
+                if let Ok(Ok(reference)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2), &mut submitted
+                ).await {
+                    self.cancel_interrupted_job(&reference).await;
+                }
+                exn::bail!(CliError::interrupted());
+            }
+            response = &mut submitted => response?,
+        };
+
+        tokio::select! {
+            biased;
+            received = interrupt.recv() => {
+                received?;
+                self.cancel_interrupted_job(&reference).await;
+                exn::bail!(CliError::interrupted());
+            }
+            result = self.render_waited_job(&reference, Some(sql), settings, out) => result,
+        }
     }
 
     async fn run_query(
@@ -495,15 +552,43 @@ impl Remote {
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
     ) -> exn::Result<Option<f64>, CliError> {
+        self.render_job_results(reference, None, submitted_sql, settings, out)
+            .await
+    }
+
+    pub(crate) async fn render_preview(
+        &self,
+        reference: &JobRef,
+        offset: usize,
+        limit: usize,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+    ) -> exn::Result<Option<f64>, CliError> {
+        self.render_job_results(reference, Some((offset, limit)), None, settings, out)
+            .await
+    }
+
+    async fn render_job_results(
+        &self,
+        reference: &JobRef,
+        page: Option<(usize, usize)>,
+        submitted_sql: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+    ) -> exn::Result<Option<f64>, CliError> {
         let mut job: goose_control::JobRecord =
             serde_json::from_value(self.wait(reference, settings.editor.color).await?)
                 .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
+        let url = match page {
+            Some((offset, limit)) => format!(
+                "{}/api/v1/jobs/{}/results?offset={offset}&limit={limit}",
+                self.base, reference.id
+            ),
+            None => format!("{}/api/v1/jobs/{}/results", self.base, reference.id),
+        };
         let mut request = self
             .http
-            .get(format!(
-                "{}/api/v1/jobs/{}/results",
-                self.base, reference.id
-            ))
+            .get(url)
             .header("Accept", "application/vnd.apache.arrow.stream");
         let coordinator = (!job.coordinator_id.is_empty()).then_some(job.coordinator_id.as_str());
         if let Some(id) = coordinator {

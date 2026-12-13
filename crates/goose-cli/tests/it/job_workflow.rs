@@ -877,3 +877,122 @@ fn temporary_flock_resolves_before_running_read_only_sql() {
         assert!(!run(options).status.success(), "{options:?}");
     }
 }
+
+#[test]
+fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
+    let home = CliFixture::new();
+    let run = |args: &[&str]| {
+        command(&home.0)
+            .env_remove("GOOSE_CONNECTION")
+            .current_dir(&home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let started: Value = serde_json::from_str(&checked_output(run(&[
+        "flock",
+        "up",
+        "analytics",
+        "--size",
+        "1:128MiB",
+        "--idle-secs",
+        "30",
+        "--json",
+    ])))
+    .unwrap();
+    let coordinator_id = started["coordinator_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["name"], "analytics");
+    assert_eq!(started["state"], "Running");
+
+    let listed: Value =
+        serde_json::from_str(&checked_output(run(&["flock", "ls", "--json"]))).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["name"], "analytics");
+
+    let status: Value = serde_json::from_str(&checked_output(run(&[
+        "flock",
+        "status",
+        "analytics",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(status["coordinator_id"], coordinator_id);
+    assert_eq!(status["nodes"], 1);
+
+    // Join the Flock with --flock, detach with --format json, preview a bounded page,
+    // verify coordinator affinity rejection, and query the retained result remotely via --input.
+    let detached: Value = serde_json::from_str(&checked_output(run(&[
+        "--flock",
+        "analytics",
+        "--detach",
+        "--format",
+        "json",
+        "SELECT x, x * 2 AS doubled FROM range(0, 20) t(x) ORDER BY x",
+    ])))
+    .unwrap();
+    let job_id = detached["job_id"].as_u64().unwrap().to_string();
+    assert_eq!(detached["coordinator_id"], coordinator_id);
+
+    let preview_out = checked_output(run(&[
+        "job",
+        "--flock",
+        "analytics",
+        "--coordinator-id",
+        &coordinator_id,
+        "preview",
+        &job_id,
+        "--offset",
+        "2",
+        "--limit",
+        "3",
+        "--format",
+        "jsonl",
+    ]));
+    let preview_rows: Vec<Value> = preview_out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        preview_rows,
+        vec![
+            json!({"x": 2, "doubled": 4}),
+            json!({"x": 3, "doubled": 6}),
+            json!({"x": 4, "doubled": 8}),
+        ]
+    );
+
+    // Wrong coordinator ID must be rejected cleanly with HTTP 409.
+    assert!(
+        !run(&[
+            "job",
+            "--flock",
+            "analytics",
+            "--coordinator-id",
+            "wrong-coordinator",
+            "show",
+            &job_id,
+        ])
+        .status
+        .success()
+    );
+
+    let input_arg = format!("prior={job_id}");
+    let followup_out = checked_output(run(&[
+        "--flock",
+        "analytics",
+        "--input",
+        &input_arg,
+        "--coordinator-id",
+        &coordinator_id,
+        "--format",
+        "jsonl",
+        "SELECT count(*) AS n, sum(doubled) AS total FROM prior",
+    ]));
+    let followup: Value = serde_json::from_str(followup_out.trim()).unwrap();
+    assert_eq!(followup, json!({"n": 20, "total": 380}));
+
+    checked_output(run(&["flock", "down", "analytics"]));
+    let after: Value =
+        serde_json::from_str(&checked_output(run(&["flock", "ls", "--json"]))).unwrap();
+    assert_eq!(after.as_array().unwrap().len(), 0);
+}

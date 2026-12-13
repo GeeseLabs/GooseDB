@@ -36,26 +36,25 @@ For a remote-only installation from source, run `GOOSE_NO_BUNDLE_LIB=1 python3 -
 
 The library lookup order is `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
 
-## Run queries on a local Flock
+## Join a shared Flock
 
-With a matching `goose` CLI on your path or specified by `GOOSE_BIN`, start a read-only coordinator on the first query. Closing the Flock stops its processes. Keep the original coordinator alive while reading results.
+A Flock is a managed compute pool (hosted by an operator or started locally with a matching `goose` CLI / `GOOSE_BIN`). Clients join a Flock with `pygoose.connect(flock=...)` and leave when done without owning the pool's lifecycle.
 
 ```python
 import pygoose
 from pygoose import compute
 
 print(compute.sizes())  # Sizes that fit on this host
-with pygoose.connect(size=pygoose.Size(cpu=1, memory="1GiB")) as db:
-    print(db.sql("SELECT 42").fetchone())  # (42,)
-
-# On a host with at least 4 logical CPUs and 16 GiB of memory
-with pygoose.Flock("analytics", size="XS") as pool:
-    print(pool.describe())
+# Operator / pool owner manages the Flock lifecycle (scales on demand, suspends on idle)
+with pygoose.Flock("analytics", size=pygoose.Size(cpu=1, memory="1GiB")) as pool:
+    # Any Goose session can join, run queries, and leave while the Flock stays alive
     with pygoose.connect(flock="analytics") as db:
-        print(db.sql("SELECT sum(x) FROM range(0, 10) t(x)").fetchone())  # (45,)
+        job = db.submit("SELECT sum(x) FROM range(0, 10) t(x)")
+        print(job.preview(limit=5).fetchall())  # [(45,)]
+        print(pool.describe())
 ```
 
-Size sets execution threads and the memory limit per node. The default is one node. Increase the size to run on a larger node, or set `max_nodes` to allow more nodes of the same size. The cap includes the coordinator. All local nodes share the host. Closing the owner connection releases an anonymous Flock. A named Flock lasts until its context exits and can suspend while idle.
+`size` sets per-node execution threads and memory limits; `max_nodes` defaults to 1 (including the coordinator) and allows workers on demand when > 1. Use `job.to_local(local_db, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Database` for local joins.
 
 ## Local Database, `Goosefile` & Sessions
 

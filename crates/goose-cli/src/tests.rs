@@ -65,6 +65,7 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
             "serve",
             "worker",
             "job",
+            "flock",
             "config",
             "workspace"
         ]

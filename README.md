@@ -53,15 +53,12 @@ goose job --endpoint http://127.0.0.1:8080 result "$job_id" --format jsonl
 
 Press Ctrl+C in the server terminal to stop it. For a shared service, configure [authentication and shared storage](docs/guide/cluster/security-and-deployment.md) near the data. Client files stay on the client.
 
-### Keep one embedded connection
+### Keep one embedded connection, join a Flock when needed
 
-The current source tree also lets you choose where a read runs by catalog. In the client `Goosefile`, `mount prod remote "sg"` sends reads of `prod` to the named connection `sg`. The coordinator supplies its own `prod` catalog. Other local reads stay in your process.
+The current source tree separates **client sessions** from **managed compute pools (Flocks)**. Your local Goose runs embedded with zero server overhead; whenever you need shared compute or a remote catalog, join a Flock and leave when done:
 
-[Try the two-terminal walkthrough](docs/guide/local-to-cluster.md) to check placement, quit Python after submission, fetch two rows in a new process and count the full result remotely. Use the CLI, Python bindings and native library from the same checkout for this example.
-
-Use `goose config sizes` to see what fits on this host. Run `goose --size XS "SELECT 42"` or use `pygoose.connect(size="XS")` with a matching CLI to start a [temporary local Flock](docs/guide/cluster/provisioning.md#run-a-local-flock). XS gives one node 4 execution threads and a 16 GiB memory limit. Increase the size for more capacity on that node. Set `max_nodes` in Python or `--max-nodes` on the CLI to allow additional nodes.
-
-Reuse a named group with `pygoose.connect(flock="analytics")`, or [bind a catalog](docs/guide/cluster/provisioning.md#open-a-coordinator-on-demand) to keep local reads in your process. Retained results expire with the coordinator.
+- **Catalog placement**: In a client `Goosefile`, `mount prod remote "sg"` sends reads of `prod` to the named connection `sg` while keeping local reads in process. [Try the two-terminal walkthrough](docs/guide/local-to-cluster.md) to check placement with `EXPLAIN PLACEMENT`, detach a job, preview rows in a new process, query the retained result remotely, or materialize a bounded subset locally with `job.to_local(...)`.
+- **Shared Flocks (managed or local)**: Operators manage elastic pools with `goose serve` + `WorkerController` (or start a shared local pool with `goose flock up analytics --size XS --max-nodes 2` / `pygoose.Flock("analytics", size="XS")`). Any CLI or Python session joins with `goose --flock analytics` or `pygoose.connect(flock="analytics")` and leaves without stopping the pool. See [Connect a compute provider](docs/guide/cluster/provisioning.md#run-a-local-flock) for sizing (`goose config sizes`), `goose job preview`, `--input prior=<job_id>`, and idle shutdown.
 
 ### See workers start and stop
 

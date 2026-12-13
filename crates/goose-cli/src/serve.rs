@@ -311,7 +311,7 @@ async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) {
     }
 }
 
-async fn wait_for_coordinator_idle(idle_exit_secs: Option<u64>, control: ControlPlane) {
+pub(crate) async fn wait_for_coordinator_idle(idle_exit_secs: Option<u64>, control: ControlPlane) {
     let Some(exit_after) = idle_exit_secs.map(Duration::from_secs) else {
         return std::future::pending().await;
     };

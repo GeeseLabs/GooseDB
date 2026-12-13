@@ -13,8 +13,7 @@ Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib
 | Function / Signature | Return Type | Description |
 | --- | --- | --- |
 | `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None, compute=None)` | `Database` \| `RemoteSession` | Opens an embedded `Database` (`:memory:`, `.goose` path, directory, or `sample://`) or returns a `RemoteSession` when `uri` starts with `http://` or `https://`. |
-| `pygoose.connect(*, size, max_nodes=1, provider=None)` | `FlockSession` | Own an anonymous group until the connection closes. |
-| `pygoose.connect(*, flock, compute=None)` | `FlockSession` | Send all statements to one named binding. Opening the session never starts compute. |
+| `pygoose.connect(*, flock, compute=None, read_only=False)` | `FlockSession` | Join a shared/managed Flock by object or name. Opening or closing the session does not own the Flock lifecycle. |
 | `pygoose.sql(sql, params=None)` | `QueryResult` | Executes `sql` in an isolated in-memory `Database` and returns the final statement's streaming `QueryResult`. |
 | `pygoose.version()` | `str` | Returns the linked `libgoose_dataframe` semantic version string (for example `"0.1.0"`). |
 
@@ -173,6 +172,7 @@ Both `connect` and `RemoteSession` accept a bearer token string or a zero-argume
 | `.reference` | `dict` | Remote | JSON-compatible job ID and coordinator ID. |
 | `preview(limit=10, *, offset=0)` | `QueryResult` | Remote | Fetch one page of a retained result. Offsets start at zero. |
 | `sql(sql, params=None, *, alias="prior")` | `QueryResult` | Remote | Execute a read query using the retained result as a table. The coordinator enforces input size and ownership checks. |
+| `to_local(target, alias, *, max_bytes=64<<20, max_rows=None)` | `dict` | Remote | Explicitly materialize a bounded retained result into an embedded `Database` or `Session` as table `alias`; rejects oversized results before transfer and on the wire. |
 | `.job_id` | `int` | Local & Remote | Coordinator or local session job identifier. |
 | `.state` | `str` | Local & Remote | Last observed lifecycle state (`"QUEUED"`, `"PROVISIONING"`, `"RUNNING"`, `"SUCCEEDED"`, `"FAILED"`, or `"CANCELLED"`). |
 | `.elapsed_ms` | `int \| None` | Remote | Total milliseconds from job submission until completion (or current wall clock while running). |

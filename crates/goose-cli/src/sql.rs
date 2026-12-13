@@ -78,6 +78,8 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     if flock.is_some() {
         settings.validate_flock(&args.options)?;
     }
+    let parsed_inputs = parse_job_inputs(&args.inputs)?;
+    let coordinator_id = args.coordinator_id.clone();
     if args.detach {
         let target = settings.target()?;
         let sql = match script {
@@ -122,9 +124,22 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             })?
         };
         let reference = remote
-            .submit(&sql[range.clone()])
+            .submit_with_inputs(
+                &sql[range.clone()],
+                &parsed_inputs,
+                coordinator_id.as_deref(),
+            )
             .await
             .map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
+        if args.options.format == Some(crate::cli::OutputFormat::Json) {
+            return crate::output::stdout_line(format_args!(
+                "{}",
+                serde_json::json!({
+                    "job_id": reference.id,
+                    "coordinator_id": reference.coordinator,
+                })
+            ));
+        }
         return crate::output::stdout_line(format_args!("{}", reference.id));
     }
     let mut mode =
@@ -157,6 +172,37 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                 "Using the remote coordinator selected by GOOSE_ENDPOINT. Unset GOOSE_ENDPOINT to run locally."
             ))?;
         }
+        if !parsed_inputs.is_empty() || coordinator_id.is_some() {
+            let sql = script.as_deref().ok_or_else(|| {
+                CliError::invalid_arg("--input and --coordinator-id require a single SQL statement")
+            })?;
+            let statements = split_sql_statement_ranges(sql);
+            let [range] = statements.as_slice() else {
+                exn::bail!(CliError::invalid_arg(
+                    "--input and --coordinator-id require exactly one SQL statement"
+                ));
+            };
+            let spec = workspace::load(
+                settings.workspace.as_deref(),
+                WorkspacePosture::RemoteUntrusted,
+            )
+            .await?;
+            let remote = client::Remote::from_target(&target)?.with_workspace(spec)?;
+            let mut out = io::BufWriter::new(io::stdout());
+            let elapsed = remote
+                .query_timed_with_inputs(
+                    &sql[range.clone()],
+                    &parsed_inputs,
+                    coordinator_id.as_deref(),
+                    &mode,
+                    &mut out,
+                    None,
+                )
+                .await
+                .map_err(|e| CliError::at_source(e, sql, range.clone(), &source_name))?;
+            out.flush().map_err(CliError::from_output)?;
+            return mode.report_time(elapsed);
+        }
         return run_remote_sql(
             &target,
             workspace::load(
@@ -170,6 +216,11 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             mode,
         )
         .await;
+    }
+    if !parsed_inputs.is_empty() || coordinator_id.is_some() {
+        exn::bail!(CliError::invalid_arg(
+            "--input and --coordinator-id require a coordinator (--endpoint, --connection, or --flock)"
+        ));
     }
 
     run_local_sql(LocalSqlConfig {
@@ -186,6 +237,48 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         mode,
     })
     .await
+}
+
+fn parse_job_inputs(
+    raw: &[String],
+) -> exn::Result<std::collections::BTreeMap<String, u64>, CliError> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in raw {
+        let Some((alias, id_str)) = entry.split_once('=') else {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Invalid --input '{entry}'. Expected ALIAS=JOB_ID"
+            )));
+        };
+        let valid_alias = !alias.is_empty()
+            && alias
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid_alias {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Invalid --input alias '{alias}'. Expected an SQL identifier"
+            )));
+        }
+        let job_id: u64 = id_str.parse().map_err(|_| {
+            CliError::invalid_arg(format!(
+                "Invalid --input job ID '{id_str}'. Expected a positive integer"
+            ))
+        })?;
+        if job_id == 0 {
+            exn::bail!(CliError::invalid_arg(
+                "Invalid --input job ID '0'. Expected a positive integer"
+            ));
+        }
+        if map.insert(alias.to_owned(), job_id).is_some() {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Duplicate --input alias '{alias}'"
+            )));
+        }
+    }
+    Ok(map)
 }
 
 pub(crate) async fn run_remote_sql(

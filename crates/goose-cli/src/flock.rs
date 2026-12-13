@@ -14,9 +14,11 @@
 
 //! An invocation-scoped, read-only SQL target.
 
+mod managed;
 mod size;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +36,8 @@ use goose_io::auth::generate_dev_token;
 use goose_io::workspace::WorkspaceSpec;
 use parking_lot::Mutex;
 
+pub(crate) use self::managed::handle_command;
+pub(crate) use self::managed::lookup_live;
 pub(crate) use self::size::LocalConfig;
 use self::size::Size;
 pub(crate) use self::size::show_sizes;
@@ -41,11 +45,13 @@ use crate::config::CoordinatorTarget;
 use crate::error::CliError;
 
 // The CLI owns all registrations on its private loopback server. Workers use
-// the same RPC path as external nodes and leave when the pool drains them.
+// the same RPC path as external nodes and leave only after the pool confirms
+// they are draining with no active leases or tasks.
 struct LocalWorkers {
     control: ControlPlane,
     auth: RpcAuthToken,
     size: Size,
+    spill_dir: PathBuf,
     workers: Mutex<BTreeMap<String, WorkerNode>>,
 }
 
@@ -53,7 +59,9 @@ impl LocalWorkers {
     fn apply(&self, desired: &DesiredPoolState) -> exn::Result<(), ControlError> {
         let mut workers = self.workers.lock();
         for id in &desired.drain_worker_ids {
-            if workers.get(id).is_some_and(|w| w.active_tasks() == 0) {
+            if workers.get(id).is_some_and(|w| w.active_tasks() == 0)
+                && self.control.cluster.is_worker_releasable(id)
+            {
                 workers.remove(id);
             }
         }
@@ -80,7 +88,7 @@ impl LocalWorkers {
             let worker = WorkerNode::start_with_storage_and_token(
                 "127.0.0.1:0",
                 config,
-                goose_io::io_storage_provider_with_spill_dir(None),
+                goose_io::io_storage_provider_with_spill_dir(Some(self.spill_dir.clone())),
                 Some(self.auth.clone()),
             )
             .map_err(ControlError::from_distributed)?;
@@ -166,6 +174,7 @@ pub(crate) async fn run(
         control: control.clone(),
         auth: RpcAuthToken::new(secret),
         size: spec.size,
+        spill_dir: scratch.path().join("spill"),
         workers: Mutex::default(),
     };
     let _pool = control
@@ -218,6 +227,7 @@ mod tests {
                 },
             )
             .unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let nodes = LocalWorkers {
             control: control.clone(),
             auth: RpcAuthToken::new(secret),
@@ -225,6 +235,7 @@ mod tests {
                 cpu: 1,
                 memory_bytes: 128 << 20,
             },
+            spill_dir: dir.path().join("spill"),
             workers: Mutex::default(),
         };
         let mut desired = DesiredPoolState {

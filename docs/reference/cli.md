@@ -11,7 +11,8 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | `goose worker` | Starts a stateless distributed execution worker and registers it with a coordinator. |
 | `goose profile` | Captures an offline HTML/SVG execution, CPU, and memory timeline for one query, or re-exports a saved capture. |
 | `goose config` | Displays effective client settings and their configuration sources (`goose config show`). |
-| `goose job` | Lists, inspects, waits on, cancels, or downloads results for remote coordinator jobs. |
+| `goose job` | Lists, inspects, waits on, previews, cancels, or downloads results for remote coordinator jobs. |
+| `goose flock` | Manages shared local Flocks (`up`, `ls`, `status`, `down`) that clients join via `--flock <NAME>`. |
 | `goose workspace` | Validates (`check`), summarizes (`plan`), or formats (`fmt`) a declarative `Goosefile`. |
 
 ## Global Flags
@@ -46,7 +47,9 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--init-workspace [PATH]` | — | — | `Goosefile` | Write a starter `Goosefile` without overwriting existing files and exit. |
 | `--command <SQL>` | `-c`, `<SQL>` | — | Interactive REPL | Execute SQL string and exit. |
 | `--file <FILE>` | `-f` | — | none | Execute SQL statements from `FILE` (`-f -` reads `stdin`). |
-| `--detach` | — | — | `false` | Submit a remote job with `--endpoint` and print its job ID without waiting. |
+| `--detach` | — | — | `false` | Submit a remote job and print its job ID (or `{job_id, coordinator_id}` with `--format json`) without waiting. |
+| `--input <ALIAS=JOB_ID>` | — | — | none | Bind a retained remote job result as table `ALIAS` on the coordinator (repeatable). |
+| `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
 | `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, or `line`. |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING=1` | `false` | Enable or suppress elapsed `Time: <ms> ms` output on `stderr`. |
 | `--explain` | — | — | `false` | Print logical and physical plans to `stderr`. |
@@ -143,10 +146,15 @@ goose profile export ./capture-dir --out report.html [--no-sql]
 | --- | --- | --- |
 | `goose config show` | Global config/connection flags + `goose sql` option overrides | Prints effective client settings and their resolved sources without reading token contents. |
 | `goose job ls` | `--endpoint`/`--connection`, `--token*` | Prints caller job records from `/api/v1/jobs` as JSON. |
-| `goose job show <ID>` | `<ID>` (`u64`), auth flags | Prints the current JSON job record and progress counters for `<ID>`. |
-| `goose job wait <ID>` | `<ID>` (`u64`), auth flags | Long-polls until `<ID>` finishes; exits non-zero if `FAILED` or `CANCELLED`. |
-| `goose job cancel <ID>` | `<ID>` (`u64`), auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
-| `goose job result <ID>` | `--format <FMT>`, auth flags | Streams and formats results for a `SUCCEEDED` job (`box`, `csv`, `jsonl`, etc.). |
+| `goose job show <ID>` | `<ID>` (`u64`), `--coordinator-id`, auth flags | Prints the current JSON job record and progress counters for `<ID>`. |
+| `goose job wait <ID>` | `<ID>` (`u64`), `--coordinator-id`, auth flags | Long-polls until `<ID>` finishes; exits non-zero if `FAILED` or `CANCELLED`. |
+| `goose job cancel <ID>` | `<ID>` (`u64`), `--coordinator-id`, auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
+| `goose job result <ID>` | `--format <FMT>`, `--coordinator-id`, auth flags | Streams and formats results for a `SUCCEEDED` job (`box`, `csv`, `jsonl`, etc.). |
+| `goose job preview <ID>` | `--limit <N>`, `--offset <N>`, `--format <FMT>`, `--coordinator-id` | Fetches a bounded page of a retained job result without downloading the full table. |
+| `goose flock up <NAME>` | `--size <SIZE>`, `--max-nodes <N>`, `--idle-secs <S>`, `-w <FILE>`, `--json` | Starts a shared local Flock in the background (auto-exits on idle) that any session can join with `--flock <NAME>`. |
+| `goose flock ls` | `--json` | Lists running shared local Flocks. |
+| `goose flock status <NAME>` | `--json` | Queries live coordinator and healthy worker counts for a local Flock. |
+| `goose flock down <NAME>` | — | Drains and stops a running local Flock and cleans up its state directory. |
 | `goose workspace check [FILE]` | `--posture trusted\|remote`, `--format text\|json` | Validates syntax, secret references, scopes, and endpoint posture offline (`FILE` defaults to `Goosefile`). |
 | `goose workspace plan [FILE]` | `--posture trusted\|remote`, `--format text\|json` | Lists declared mounts, static sample tables, and redacted credential sources. |
 | `goose workspace fmt [FILE]` | `--check` or `--write` | Prints canonical formatting to `stdout`, verifies formatting (`--check`), or rewrites `FILE` atomically (`--write`). |
