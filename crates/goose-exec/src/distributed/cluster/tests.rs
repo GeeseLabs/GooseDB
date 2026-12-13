@@ -1494,3 +1494,16 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
     drop(workers);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn filter_summary_sizing_is_independent_of_inbox_credits() {
+    use super::coordinator::filter_summary_budget;
+    let mut cfg = ExecutionConfig::default().with_memory_limit_bytes(Some(192 << 20));
+    cfg.remote_stage_memory_limit_bytes = None;
+    cfg.worker_inbox_limit_bytes = 64 << 10;
+    assert_eq!(filter_summary_budget(&cfg), 48 << 20);
+    cfg.worker_inbox_limit_bytes = 2 << 30;
+    assert_eq!(filter_summary_budget(&cfg), 48 << 20);
+    cfg.remote_stage_memory_limit_bytes = Some(32 << 20);
+    assert_eq!(filter_summary_budget(&cfg), 8 << 20);
+}

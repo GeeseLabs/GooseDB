@@ -559,6 +559,34 @@ impl StreamingShuffle<'_> {
         self.exchange.attempt.is_some() && self.exchange.object_store.is_none()
     }
 
+    /// Committed hash buckets replay by row multiset. Keep order-dependent
+    /// partitioners and live exchanges on their existing single writer.
+    pub(crate) fn concurrent_writers(&self) -> bool {
+        self.needs_reproducible_output()
+            && !self.exchange.stream_overlap
+            && matches!(self.exchange.partitioning, Partitioning::Hash(..))
+    }
+
+    pub(crate) fn writer_capacity(&self) -> usize {
+        // Allow a chunk per bucket plus staging and encoding space. Actual
+        // allocations are still subject to the shared pool's reservations.
+        let keys = self.membership_words.iter().fold(0usize, |n, &words| {
+            n.saturating_add(words.saturating_mul(8))
+        });
+        let bytes = self
+            .chunk_max_bytes
+            .saturating_mul(self.num_buckets.saturating_add(2))
+            .saturating_add(keys)
+            .saturating_add(
+                self.shared_blooms
+                    .iter()
+                    .filter(|b| !b.is_empty())
+                    .count()
+                    .saturating_mul(EXACT_REPLAY_KEYS * 8),
+            );
+        self.pool.available_bytes() / bytes.max(1)
+    }
+
     fn should_compress_bucket(&self, bucket: usize) -> bool {
         match self.exchange.wire_compression {
             crate::ShuffleWireCompression::Always => true,

@@ -114,6 +114,14 @@ fn blocking_sort_preserves_profile_and_streams_its_ordered_output() {
         |s| crate::engine::execute_streaming_stage(&plan, &ctx, s),
     )
     .unwrap();
+    let output = profile
+        .metrics
+        .output_schedule
+        .as_ref()
+        .expect("ordered output");
+    assert_eq!((output.admitted, output.active, output.finishes), (1, 1, 1));
+    assert_eq!(output.finish_only_runs, 0);
+    assert!(output.batches > 0);
     assert!(profile.operator.contains("Sort"));
     assert_eq!(profile.metrics.rows_out, 3);
     assert_eq!(stats.len(), 1);
@@ -431,6 +439,13 @@ fn partial_passthrough_shuffle_preserves_reproducible_bucket_digests_across_atte
 
     let (p1, s1) = run_attempt(1, 1);
     let (p2, s2) = run_attempt(2, 4);
+    for (p, n) in [(&p1, 1), (&p2, 4)] {
+        let schedule = p.metrics.output_schedule.as_ref().expect("stream finish");
+        assert_eq!(schedule.finish_only_runs, 1);
+        assert_eq!(schedule.requested, n);
+        assert!(schedule.finishes > 0 && schedule.finishes <= n);
+        assert!(schedule.active > 0 && schedule.active <= schedule.admitted);
+    }
     assert!(
         p1.operator.contains("PartialPassthrough"),
         "expected PartialPassthrough, got {}",
@@ -627,7 +642,7 @@ fn committed_scatter_forms_dense_decoded_batches_with_replayable_buckets() {
         crate::ShuffleWireCompression::Never,
     );
     exchange.attempt = Some(1);
-    let run = |limit, memory_only| {
+    let run = |limit, memory_only, writers| {
         let driver = std::thread::current().id();
         let pool = MemoryPool::new(limit);
         let decoded = AtomicUsize::new(0);
@@ -645,7 +660,9 @@ fn committed_scatter_forms_dense_decoded_batches_with_replayable_buckets() {
                 pool: &pool,
                 retain_local: None,
                 retain: Some(&|_, _, frame| {
-                    assert_eq!(std::thread::current().id() == driver, memory_only);
+                    if writers == 1 {
+                        assert_eq!(std::thread::current().id() == driver, memory_only);
+                    }
                     for b in decode_row_vector_chunk(&frame).unwrap() {
                         decoded.fetch_add(1, Ordering::Relaxed);
                         rows.fetch_add(b.num_rows, Ordering::Relaxed);
@@ -666,11 +683,25 @@ fn committed_scatter_forms_dense_decoded_batches_with_replayable_buckets() {
             },
             |_, _| unreachable!(),
             |s| {
-                let mut writer = s.writer();
-                for _ in 0..128 {
-                    writer.push(batch.clone())?;
+                assert!(s.concurrent_writers());
+                assert_eq!(
+                    s.writer_capacity().clamp(1, 2),
+                    if limit == 1 << 20 { 1 } else { 2 }
+                );
+                let write = |_| {
+                    let mut writer = s.writer();
+                    for _ in 0..128 / writers {
+                        writer.push(batch.clone())?;
+                    }
+                    writer.finish()
+                };
+                if writers == 1 {
+                    return write(0);
                 }
-                writer.finish()
+                for result in crate::pool::MorselThreadPool::global().map(writers, writers, write) {
+                    result?;
+                }
+                Ok(())
             },
         )
         .unwrap();
@@ -685,12 +716,14 @@ fn committed_scatter_forms_dense_decoded_batches_with_replayable_buckets() {
                 .collect::<Vec<_>>(),
         )
     };
-    let (dense, expected) = run(128 << 20, true);
-    let (narrow, replayed) = run(1 << 20, false);
+    let (dense, expected) = run(128 << 20, true, 1);
+    let (narrow, replayed) = run(1 << 20, false, 1);
     assert_eq!(expected.len(), 64);
     assert_eq!(dense, 64);
     assert!(narrow > dense);
     assert_eq!(expected, replayed);
+    let (_, parallel) = run(128 << 20, false, 2);
+    assert_eq!(expected, parallel);
 }
 
 #[test]

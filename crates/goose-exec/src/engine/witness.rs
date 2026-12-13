@@ -22,6 +22,7 @@ use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
+pub(super) mod final_extrema;
 mod groups;
 mod stacked;
 #[cfg(test)]

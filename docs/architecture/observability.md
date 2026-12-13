@@ -68,6 +68,28 @@ the same coordinator binary started with `GOOSE_SHUFFLE_PROFILE=0` to measure
 collection overhead. A disabled or incomplete capture has no CPU percentage.
 A concurrent production workload needs independent query-level CPU attribution.
 
+### Output scheduling
+
+A materialized shuffle root reports `metrics.output_schedule` on its producing
+operator. Ordinary streaming pipelines report just the work left after the
+last probe, including pending writer buffers. In that case `finish_only_runs`
+counts the phase and `batches` excludes batches already sent inside the pipeline.
+A missing field means this boundary was not scheduled here. Rust callers can
+inspect each worker's `WorkerStageSample.output_schedule` before tree merging.
+
+- Compare `requested`, `admitted` and `active`. They count driver slots, admitted
+  drivers and drivers that took at least one batch or standalone finish task.
+  Active drivers can run at different times. Small inputs may have fewer units
+  than requested. The order, exchange and memory counters count constrained runs.
+- `wall_ns` sums elapsed time across worker phases. `finish_wall_ns` sums individual
+  close calls, which may overlap. Neither value can be subtracted from query time.
+- When `cpu_samples == admitted` and `wall_ns > 0`, dividing `cpu_ns` by `wall_ns`
+  estimates mean busy cores per worker weighted by phase duration.
+  `finish_cpu_ns` is included in `cpu_ns`. Missing thread clocks omit both readings
+  for the affected driver. Use task waits to separate backpressure from CPU work.
+
+Worker and coordinator builds must agree on the profile layout at job admission.
+
 ### Fragment long tails
 
 The offline report shows fragment dispatch attempts by stage. Start and end are offsets from one monotonic coordinator clock. Input rows sum the rows emitted by the fragment's leaf operators. A failed attempt with no reply has unknown input rows. A replay counts as another dispatch. A whole-query restart marks the surviving capture as incomplete.

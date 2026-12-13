@@ -85,4 +85,4 @@ kubectl apply -f deploy/k8s/worker.yaml
 
 `coordinator.yaml` mounts both `token` and `cluster-token`; `worker.yaml` mounts only `cluster-token`. Default `--provisioner manual` pairs with KEDA (`GET /api/v1/autoscaler/metrics` + `deploy/k8s/keda-scaledobject.yaml`) or `--provisioner webhook`.
 
-On `4Gi` pods, omitting `--memory-limit` budgets `512MiB` per slot across `4` slots inside the `2048MiB` (50%) container envelope (or set `--memory-limit` explicitly up to `2048MiB`). Mount a disk-backed `emptyDir` (`8Gi`) on `--scratch-dir /scratch` rather than `Memory`-medium `tmpfs` so external spills stay outside the RAM envelope.
+On `4Gi` pods, omitting `--memory-limit` gives concurrent worker stages a shared `2048MiB` pool. Mount a disk-backed `emptyDir` (`8Gi`) on `--scratch-dir /scratch` rather than `Memory`-medium `tmpfs` so external spills stay outside the RAM envelope.

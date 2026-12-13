@@ -136,7 +136,20 @@ pub struct MemoryPool {
 
 impl MemoryPool {
     pub fn new(limit_bytes: usize) -> Arc<Self> {
-        let container = goose_vector::ContainerMemory::current();
+        Self::with_container(limit_bytes, goose_vector::ContainerMemory::current())
+    }
+
+    pub(crate) fn worker_root(limit_bytes: usize) -> Arc<Self> {
+        Self::with_container(
+            limit_bytes,
+            goose_vector::ContainerMemory::for_worker(limit_bytes),
+        )
+    }
+
+    fn with_container(
+        limit_bytes: usize,
+        container: Option<goose_vector::ContainerMemory>,
+    ) -> Arc<Self> {
         let limit_bytes = container
             .as_ref()
             .map_or(limit_bytes, |budget| limit_bytes.min(budget.limit()));

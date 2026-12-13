@@ -25,6 +25,7 @@ mod decompose;
 mod driver_source;
 mod join_build;
 mod join_filters;
+pub(super) mod output;
 mod scan_timer;
 mod scheduling;
 mod sink;

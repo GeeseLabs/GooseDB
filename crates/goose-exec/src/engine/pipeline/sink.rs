@@ -164,15 +164,15 @@ pub(super) fn build_driver_sink<'a>(
 pub(super) fn collect_global_sink_result(
     sink_kind: PipelineSinkKind,
     sinks: Vec<DriverSink>,
+    ordered: bool,
+    schedule: &mut Option<Box<crate::metrics::OutputSchedule>>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<GlobalSinkResult, ExecError> {
     match sink_kind {
-        PipelineSinkKind::Stream(_) => {
-            for sink in sinks {
-                if let DriverSink::Stream(w) = sink {
-                    w.finish()?;
-                }
-            }
+        PipelineSinkKind::Stream(stream) => {
+            *schedule = Some(Box::new(super::output::finish_stream(
+                sinks, ordered, stream, ctx,
+            )?));
             Ok(GlobalSinkResult::Batches(BatchStream::default()))
         }
         PipelineSinkKind::Pull(pull) | PipelineSinkKind::GracePull(pull) => {

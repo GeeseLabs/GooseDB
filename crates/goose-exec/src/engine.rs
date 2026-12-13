@@ -238,6 +238,8 @@ pub struct ExecutionContext<'a> {
     /// Optional `(num_virtual_buckets, assigned_buckets)` for stages consuming virtual-bucketed
     /// hash shuffles (used to synthesize missing `GROUPING SETS` default rows on exact owners).
     pub virtual_bucket_assignment: Option<(usize, Arc<Vec<u16>>)>,
+    /// Two sealed inputs with the same virtual bucket ownership and no skew slices.
+    pub(crate) paired_exchanges: Option<[u64; 2]>,
     /// Every worker derives this from the common stage plan, before a join can spill.
     pub(crate) stage_can_subdivide_scan_ranges: bool,
     /// Shared split enumeration policy for distributed scans.
@@ -303,6 +305,7 @@ impl<'a> ExecutionContext<'a> {
             cte_results: None,
             worker_shard: None,
             virtual_bucket_assignment: None,
+            paired_exchanges: None,
 
             stage_can_subdivide_scan_ranges: false,
             stage_split_policy: None,
@@ -547,17 +550,11 @@ fn execute_streaming_stage_inner(
         return Ok(run_streaming_pipeline(plan, PipelineSinkKind::Stream(stream), &ctx)?.profile);
     }
     let result = RootBatches::open(plan, &ctx, &mut None)?;
-    let mut writer = stream.writer();
-    while let Some((batch, _)) =
-        result
-            .rows
-            .next_charged_batch_checking(None, "Shuffle root", &|| ctx.check_cancelled())?
-    {
-        ctx.check_cancelled()?;
-        writer.push(batch)?;
-    }
-    writer.finish()?;
-    Ok(result.finish())
+    let schedule =
+        pipeline::output::drain(&result.rows, plan.produces_ordered_rows(), stream, &ctx)?;
+    let mut profile = result.finish();
+    profile.metrics.output_schedule = Some(Box::new(schedule));
+    Ok(profile)
 }
 
 fn union_streams(plan: &PhysicalPlan) -> bool {

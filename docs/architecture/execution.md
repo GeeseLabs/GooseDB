@@ -29,6 +29,21 @@ The pool shares CPU fairly between queries with weighted fair queuing. *Weighted
 
 The same fair-share idea applies at three levels: CPU in this pool, I/O in the [I/O scheduler](storage.md#io-scheduling), and admission in the coordinator's pool. Each level knows the tenant through a tenant tag (`TenantTag`).
 
+## Output boundaries
+
+A completed aggregation and a materialized root expose batches to the same
+output scheduler. The producer supplies the order requirement and the exchange
+supplies its concurrency and memory limits. The scheduler admits drivers,
+hands out batches, checks cancellation and preserves the calling driver’s credit checkpoints.
+A committed hash exchange can distribute unordered batches among writers.
+Ordered output, live transfers and order-dependent partitioners keep one
+writer for materialized results.
+
+For a streaming pipeline, unmatched join rows are emitted before the scheduler
+takes ownership of its open writers. It then schedules the remaining flushes
+within the same constraints. Closing a writer does not commit the exchange.
+See [output scheduling](observability.md#output-scheduling) for profile counters.
+
 ## Scan work stealing
 
 When a scan is nearly done, idle drivers can take part of the remaining work. The table source provides this through `scan_tail_rows` and `split_scan_tail`. Splits happen at aligned Parquet page boundaries. The memory already reserved for the split part moves with it (`MemoryReservation` handoff), so the stealing driver does not reserve twice.

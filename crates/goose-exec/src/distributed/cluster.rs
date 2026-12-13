@@ -429,6 +429,7 @@ fn worker_stage_sample(
     peak_memory_bytes: u64,
 ) -> WorkerStageSample {
     WorkerStageSample {
+        output_schedule: profile.metrics.output_schedule.clone(),
         remote_memory: None,
         worker_addr,
         wall_ms,

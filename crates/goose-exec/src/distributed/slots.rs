@@ -33,16 +33,19 @@ use crate::pool::DriverUsage;
 /// Stage admission is bounded by the handler pool and the worker's execution memory budget.
 pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usize {
     let transport = super::transport::pool_sizes(drivers.min(super::transport::host_cpus())).0;
-    match (worker_memory_budget(), stage_memory_bytes) {
+    match (worker_memory_budget(stage_memory_bytes), stage_memory_bytes) {
         (Some(bytes), Some(per_stage)) => transport.min((bytes / per_stage.max(1)).max(1)),
         _ => transport,
     }
 }
 
-pub(super) fn worker_memory_budget() -> Option<usize> {
+pub(super) fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<usize> {
+    // Keep automatic sizing conservative. An operator who budgets more than
+    // half a host for a single stage also opts into that shared pool size.
+    // It still admits only one slot and cannot exceed the container limit.
     goose_ir::GlobalContext::current()
         .memory_capacity_bytes()
-        .map(|n| n / 2)
+        .map(|n| (n / 2).max(stage_memory_bytes.unwrap_or(0).min(n)))
 }
 
 pub(crate) const EVENT_HISTORY: usize = 4096;
@@ -470,7 +473,7 @@ mod tests {
             .build();
         let _host = host.enter();
         assert_eq!(worker_capacity(8, Some(256 << 20)), 2);
-        assert_eq!(worker_memory_budget(), Some(512 << 20));
+        assert_eq!(worker_memory_budget(None), Some(512 << 20));
         assert_eq!(worker_capacity(8, Some(1 << 30)), 1);
         assert!(worker_capacity(8, None) > 2);
     }
