@@ -1903,3 +1903,308 @@ fn auto_stage_mode_isolates_tight_memory_unlocks_aqe_and_preserves_light_pipelin
         assert_dir_empty_or_missing(spill);
     }
 }
+
+fn write_nested_zipf_skew_inputs(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let probe_path = dir.join("zipf_probe.parquet");
+    let build1_path = dir.join("zipf_build1.parquet");
+    let build2_path = dir.join("zipf_build2.parquet");
+    let dim_path = dir.join("tiny_dim.parquet");
+
+    let p_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("pid", DataType::Int64, false),
+        Field::new("p_val", DataType::Int64, false),
+        Field::new("ppad", DataType::Utf8, false),
+    ]);
+    let p_rows = 24_000usize;
+    let mut p_batches = Vec::new();
+    let chunk = 6_000usize;
+    let mut off = 0usize;
+    while off < p_rows {
+        let len = (p_rows - off).min(chunk);
+        let ks: Vec<ScalarValue> = (off..off + len)
+            .map(|i| {
+                let slot = i % 100;
+                if slot < 60 {
+                    ScalarValue::Int64(0)
+                } else if slot < 72 {
+                    ScalarValue::Int64(1)
+                } else if slot < 80 {
+                    ScalarValue::Int64(2)
+                } else if slot == 80 || slot == 81 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64(((i % 380) + 3) as i64)
+                }
+            })
+            .collect();
+        let pids: Vec<ScalarValue> = (off..off + len)
+            .map(|i| ScalarValue::Int64(i as i64))
+            .collect();
+        let pvals: Vec<ScalarValue> = (off..off + len)
+            .map(|i| ScalarValue::Int64((i % 100) as i64))
+            .collect();
+        let ppads: Vec<ScalarValue> = (off..off + len)
+            .map(|i| ScalarValue::Utf8(high_entropy_tag(i as u64 + 91_827, 48)))
+            .collect();
+        p_batches.push(make_batch(&p_schema, vec![ks, pids, pvals, ppads]));
+        off += len;
+    }
+    write_parquet_file(&probe_path, &p_schema, 2_048, &p_batches);
+
+    let b1_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("bid", DataType::Int64, false),
+        Field::new("grp", DataType::Int64, false),
+        Field::new("btag", DataType::Utf8, false),
+        Field::new("bpad", DataType::Utf8, false),
+    ]);
+    let b_rows = 450usize;
+    let b1k: Vec<ScalarValue> = (0..b_rows)
+        .map(|i| {
+            if i == 0 || i == 1 {
+                ScalarValue::Int64(0)
+            } else if i % 73 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64(((i % 360) + 1) as i64)
+            }
+        })
+        .collect();
+    let b1id: Vec<ScalarValue> = (0..b_rows).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let b1grp: Vec<ScalarValue> = (0..b_rows)
+        .map(|i| ScalarValue::Int64((i % 12) as i64))
+        .collect();
+    let b1tag: Vec<ScalarValue> = (0..b_rows)
+        .map(|i| ScalarValue::Utf8(format!("b1_{i:04}")))
+        .collect();
+    let b1pad: Vec<ScalarValue> = (0..b_rows)
+        .map(|i| ScalarValue::Utf8(high_entropy_tag(i as u64 + 10_001, 48)))
+        .collect();
+    write_parquet_file(
+        &build1_path,
+        &b1_schema,
+        1_024,
+        &[make_batch(&b1_schema, vec![b1k, b1id, b1grp, b1tag, b1pad])],
+    );
+
+    let b2_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("b2id", DataType::Int64, false),
+        Field::new("b2pad", DataType::Utf8, false),
+    ]);
+    let b2k: Vec<ScalarValue> = (0..b_rows)
+        .map(|i| {
+            if i == 0 {
+                ScalarValue::Int64(0)
+            } else if i % 61 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64(((i % 300) + 1) as i64)
+            }
+        })
+        .collect();
+    let b2id: Vec<ScalarValue> = (0..b_rows)
+        .map(|i| ScalarValue::Int64(1_000 + i as i64))
+        .collect();
+    let b2pad: Vec<ScalarValue> = (0..b_rows)
+        .map(|i| ScalarValue::Utf8(high_entropy_tag(i as u64 + 20_002, 48)))
+        .collect();
+    write_parquet_file(
+        &build2_path,
+        &b2_schema,
+        1_024,
+        &[make_batch(&b2_schema, vec![b2k, b2id, b2pad])],
+    );
+
+    let dim_schema = Schema::new(vec![
+        Field::new("d_id", DataType::Int64, false),
+        Field::new("d_label", DataType::Utf8, false),
+    ]);
+    let d_rows = 12usize;
+    let d_id: Vec<ScalarValue> = (0..d_rows).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let d_label: Vec<ScalarValue> = (0..d_rows)
+        .map(|i| ScalarValue::Utf8(format!("dim_{i:02}")))
+        .collect();
+    write_parquet_file(
+        &dim_path,
+        &dim_schema,
+        128,
+        &[make_batch(&dim_schema, vec![d_id, d_label])],
+    );
+
+    (probe_path, build1_path, build2_path, dim_path)
+}
+
+#[test]
+fn aqe_skew_split_nested_stages_zipf_parity() {
+    ensure_wire_chunk_compression();
+    let dir = TestDir::new("aqe_nested_skew_zipf");
+    let (probe_path, build1_path, build2_path, dim_path) =
+        write_nested_zipf_skew_inputs(dir.path());
+    let shuffle_dir = dir.path().join("obj_shuffle");
+    std::fs::create_dir_all(&shuffle_dir).unwrap();
+    let tables = vec![
+        ("zipf_probe", probe_path),
+        ("zipf_build1", build1_path),
+        ("zipf_build2", build2_path),
+        ("tiny_dim", dim_path),
+    ];
+
+    let worker_cfg = base_worker_cfg();
+    let (workers, addrs) = start_cluster(4, &worker_cfg);
+
+    let cases: [(&str, &str, bool, &[&str]); 6] = [
+        (
+            "outer_bcast_partial_agg",
+            "SELECT d.d_label, b.grp, COUNT(*) AS cnt, SUM(p.p_val + b.bid) AS total, \
+                    MIN(b.bpad) AS min_bpad \
+             FROM zipf_probe p \
+             LEFT JOIN zipf_build1 b ON p.k = b.k \
+             LEFT JOIN tiny_dim d ON b.grp = d.d_id \
+             WHERE p.p_val >= 0 \
+             GROUP BY d.d_label, b.grp",
+            true,
+            &["HashAggExec (Partial)", "ShuffleExchangeExec: Broadcast"],
+        ),
+        (
+            "outer_bcast_left_partial_distinct",
+            "SELECT DISTINCT b.grp, d.d_label, p.ppad || COALESCE(b.btag, 'none') AS combo \
+             FROM zipf_probe p \
+             LEFT JOIN zipf_build1 b ON p.k = b.k \
+             LEFT JOIN tiny_dim d ON b.grp = d.d_id \
+             WHERE p.p_val < 95",
+            true,
+            &["DistinctExec", "ShuffleExchangeExec: Broadcast"],
+        ),
+        (
+            "chained_hash_joins_plus_outer_bcast",
+            "SELECT d.d_label, COUNT(*) AS cnt, SUM(p.p_val + b1.bid + COALESCE(b2.b2id, 0)) AS total \
+             FROM zipf_probe p \
+             INNER JOIN zipf_build1 b1 ON p.k = b1.k \
+             LEFT JOIN zipf_build2 b2 ON p.k = b2.k \
+             INNER JOIN tiny_dim d ON b1.grp = d.d_id \
+             GROUP BY d.d_label",
+            true,
+            &[
+                "HashAggExec (Partial)",
+                "MorselScanExec: zipf_build2",
+                "ShuffleExchangeExec: Broadcast",
+            ],
+        ),
+        (
+            "outer_bcast_partial_window_prefix",
+            "SELECT grp, pid, btag, d_label FROM (\
+                SELECT b.grp, p.pid, b.btag, d.d_label, \
+                       ROW_NUMBER() OVER (PARTITION BY b.grp ORDER BY p.pid DESC) AS rn \
+                FROM zipf_probe p \
+                LEFT JOIN zipf_build1 b ON p.k = b.k \
+                LEFT JOIN tiny_dim d ON b.grp = d.d_id \
+                WHERE p.p_val >= 0\
+             ) t WHERE rn <= 5",
+            true,
+            &["WindowExec (Partial)", "ShuffleExchangeExec: Broadcast"],
+        ),
+        (
+            "single_agg_barrier_blocks_skew_split",
+            "SELECT p.k, COUNT(*) AS cnt, SUM(p.p_val + COALESCE(b.bid, 0)) AS total, \
+                    MAX(b.bpad) AS max_bpad, MAX(d.d_label) AS max_dim \
+             FROM zipf_probe p \
+             LEFT JOIN zipf_build1 b ON p.k = b.k \
+             LEFT JOIN tiny_dim d ON b.grp = d.d_id \
+             GROUP BY p.k",
+            false,
+            &[
+                "HashAggExec (Single)",
+                "ShuffleExchangeExec: Hash([k], 4)",
+                "ShuffleExchangeExec: Broadcast",
+            ],
+        ),
+        (
+            "nested_right_join_blocks_skew_split",
+            "SELECT p.pid, b.bid, d.d_label \
+             FROM zipf_probe p \
+             RIGHT JOIN zipf_build1 b ON p.k = b.k \
+             LEFT JOIN tiny_dim d ON b.grp = d.d_id",
+            false,
+            &[
+                "HashJoinExec (Right)",
+                "ShuffleExchangeExec: Hash([k], 4)",
+                "ShuffleExchangeExec: Broadcast",
+            ],
+        ),
+    ];
+
+    for (label, sql, expect_skew_split, required_plan_markers) in cases {
+        let oracle = run_oracle(&tables, sql);
+        assert!(!oracle.is_empty(), "{label}: expected non-empty oracle");
+        {
+            let plan_cfg = ExecutionConfig {
+                execution_mode: ExecutionMode::DistributedTcp {
+                    worker_addrs: addrs.clone(),
+                },
+                broadcast_threshold_bytes: 8 * 1024,
+                ..worker_cfg.clone()
+            };
+            let mut plan_ctx = SessionContext::with_config(plan_cfg.clone());
+            register_tables(&mut plan_ctx, &tables);
+            let SqlStatement::Query(logical) = sql_to_plan(sql, &plan_ctx).unwrap() else {
+                panic!("expected query");
+            };
+            let opt = plan_ctx
+                .optimizer()
+                .optimize_with_stats(logical, Some(&plan_ctx))
+                .unwrap();
+            let cat = plan_ctx.effective_catalog();
+            let phys = PhysicalPlanner::new(&plan_cfg, &cat).plan(&opt).unwrap();
+            let tree = phys.display_tree();
+            for marker in required_plan_markers {
+                assert!(
+                    tree.contains(marker),
+                    "{label}: expected `{marker}` in physical plan:\n{tree}"
+                );
+            }
+        }
+        for mode in [ShuffleMode::DirectTcp, ShuffleMode::ObjectStore] {
+            let cfg = ExecutionConfig {
+                execution_mode: ExecutionMode::DistributedTcp {
+                    worker_addrs: addrs.clone(),
+                },
+                stage_execution_mode: StageExecutionMode::Batch,
+                shuffle_mode: mode,
+                shuffle_uri: (mode == ShuffleMode::ObjectStore)
+                    .then(|| shuffle_dir.to_string_lossy().into_owned()),
+                // Statically broadcast `tiny_dim` (< 8 KiB) while keeping
+                // `zipf_build1`/`zipf_build2` (~28 KiB) on co-partitioned hash
+                // exchanges.
+                broadcast_threshold_bytes: 8 * 1024,
+                aqe_enabled: true,
+                aqe_broadcast_join_threshold_bytes: 0,
+                aqe_skew_bucket_min_bytes: 32 * 1024,
+                aqe_skew_factor: 2,
+                aqe_target_stage_bytes_per_worker: 128 * 1024,
+                pipeline_overlap_enabled: false,
+                ..worker_cfg.clone()
+            };
+            let tag = format!("nested_skew_{label}_{mode:?}");
+            let (rows, prof, trace) = run_observed(cfg, &tables, sql, &tag);
+            trace.assert_healthy(&tag);
+            assert_eq!(sorted_canonical_rows(&rows), oracle, "{tag}");
+            if expect_skew_split {
+                assert!(
+                    prof.aqe.skew_splits >= 1 && prof.aqe.skew_hot_buckets >= 1,
+                    "{tag}: expected skew split in nested stage, got {:?}",
+                    prof.aqe
+                );
+            } else {
+                assert_eq!(
+                    prof.aqe.skew_splits, 0,
+                    "{tag}: barrier/unsafe join must not skew split, got {:?}",
+                    prof.aqe
+                );
+            }
+        }
+    }
+
+    stop_cluster(workers);
+}
