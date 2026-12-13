@@ -408,21 +408,16 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         },
         resolved.scratch_dir.as_deref(),
     );
-    refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url).await;
-
-    let channel_cfg = |url: &str| goose_control::worker_channel::WorkerChannelConfig {
-        coordinator_url: url.to_owned(),
-        worker_id: wid.clone(),
-        direct_tcp_addr: None,
-        http_addr: None,
-        auth_token: coord_token.clone(),
-    };
-    let mut channel = goose_control::worker_channel::WorkerChannelClient::connect(
+    // Tunnel workers connect through the configured --join URL(s) directly so an L7 proxy or
+    // serverless edge endpoint is never overwritten with a coordinator's container-private IP.
+    let mut channel = connect_tunnel_seeds(
         &worker,
-        &channel_cfg(&coord_url),
+        &wid,
+        &seed_urls,
+        &mut coord_url,
+        coord_token.as_deref(),
     )
-    .await
-    .map_err(CliError::from_control)?;
+    .await?;
     let cpu_cores = worker.cpu_cores();
     crate::output::stdout_line(format_args!(
         "Goose worker '{wid}' started (transport=tunnel, rpc={}, cores={}, memory={}), joined {coord_url}",
@@ -453,11 +448,12 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
                         .send_heartbeat(active, cpu_cores, goose_io::caching::process_stats())
                         .is_ok();
                 if !hb_ok {
-                    refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url)
-                        .await;
-                    match goose_control::worker_channel::WorkerChannelClient::connect(
+                    match connect_tunnel_seeds(
                         &worker,
-                        &channel_cfg(&coord_url),
+                        &wid,
+                        &seed_urls,
+                        &mut coord_url,
+                        coord_token.as_deref(),
                     )
                     .await
                     {
@@ -498,6 +494,43 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     close_cache().await?;
     eprintln!("Worker '{wid}' stopped.");
     Ok(())
+}
+
+async fn connect_tunnel_seeds(
+    worker: &WorkerNode,
+    wid: &str,
+    seed_urls: &[String],
+    coord_url: &mut String,
+    token: Option<&str>,
+) -> exn::Result<goose_control::worker_channel::WorkerChannelClient, CliError> {
+    let mut last_err = None;
+    let candidates: Vec<&str> = if seed_urls.is_empty() {
+        vec![coord_url.as_str()]
+    } else {
+        seed_urls.iter().map(String::as_str).collect()
+    };
+    for candidate in candidates {
+        let cfg = goose_control::worker_channel::WorkerChannelConfig {
+            coordinator_url: candidate.to_owned(),
+            worker_id: wid.to_owned(),
+            direct_tcp_addr: None,
+            http_addr: None,
+            auth_token: token.map(str::to_owned),
+        };
+        match goose_control::worker_channel::WorkerChannelClient::connect(worker, &cfg).await {
+            Ok(channel) => {
+                *coord_url = candidate.to_owned();
+                return Ok(channel);
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    match last_err {
+        Some(err) => Err(CliError::from_control(err)),
+        None => Err(CliError::invalid_arg("No coordinator join URL configured").into()),
+    }
 }
 
 // UDP connect selects a local route without sending a packet or contacting the coordinator.
@@ -590,4 +623,69 @@ async fn register_worker_session(
         .as_str()
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| CliError::transport("Worker registration response lacks generation").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use asyncband::shutdown as async_shutdown;
+    use goose_control::ControlPlane;
+    use goose_control::ControlPlaneConfig;
+    use goose_control::HttpControlServer;
+    use goose_dataframe::ExecutionConfig;
+    use goose_exec::distributed::WorkerNode;
+
+    use super::connect_tunnel_seeds;
+
+    #[tokio::test]
+    async fn connect_tunnel_seeds_uses_explicit_seed_and_ignores_private_bootstrap_url() {
+        let control = ControlPlane::new(ControlPlaneConfig {
+            mode: "serve".into(),
+            num_threads: 1,
+            ..Default::default()
+        });
+        // Simulate a container-private IP advertised via /api/v1/internal/worker/bootstrap
+        // behind an L7 proxy or serverless edge endpoint.
+        control.set_coordinator_http_url("http://10.255.255.1:8080".into());
+        let http_server = HttpControlServer::bind("127.0.0.1:0", control.clone())
+            .await
+            .unwrap();
+        let seed_url = format!("http://{}", http_server.local_addr());
+        let (shutdown, guard) = async_shutdown::new();
+        let watch_http = guard.watch();
+        let server_task = tokio::spawn(async move {
+            let _ = http_server.serve(watch_http).await;
+        });
+
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+
+        let mut worker = WorkerNode::start_tunnel_only(
+            ExecutionConfig::default(),
+            goose_io::io_storage_provider_with_spill_dir(None),
+            None,
+            None,
+        )
+        .unwrap();
+        let seeds = vec![dead_url, seed_url.clone()];
+        let mut coord_url = seeds[0].clone();
+        let channel = connect_tunnel_seeds(&worker, "w-tunnel-seed", &seeds, &mut coord_url, None)
+            .await
+            .unwrap();
+
+        assert_eq!(coord_url, seed_url);
+        assert!(channel.rpc_addr().starts_with("tunnel://w-tunnel-seed#"));
+        assert!(
+            control
+                .cluster
+                .list_workers()
+                .iter()
+                .any(|w| w.worker_id == "w-tunnel-seed")
+        );
+
+        channel.close().await;
+        worker.stop();
+        shutdown.request_shutdown();
+        let _ = server_task.await;
+    }
 }
