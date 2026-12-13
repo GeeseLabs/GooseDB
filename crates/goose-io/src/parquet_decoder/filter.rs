@@ -1222,6 +1222,36 @@ fn non_fixed_dictionary<'a>(
     Ok((values, pass))
 }
 
+/// Translate sorted hits from the packed non-null values back to morsel rows.
+/// Skip whole validity words until a match needs a position inside one.
+fn restore_packed_positions(rows: &mut [u32], valid: &Bitmap, base: u32) {
+    let mut next = 0;
+    let mut rank = base;
+    for w in 0..valid.num_words() {
+        if next == rows.len() {
+            break;
+        }
+        let mut bits = valid.get_word(w);
+        let end = rank + bits.count_ones();
+        let start = base + (w * 64) as u32;
+        while next < rows.len() && rows[next] < end {
+            let hit = rows[next];
+            if bits == u64::MAX {
+                rows[next] = start + (hit - rank);
+            } else {
+                while rank < hit {
+                    bits &= bits - 1;
+                    rank += 1;
+                }
+                rows[next] = start + bits.trailing_zeros();
+            }
+            next += 1;
+        }
+        rank = end;
+    }
+    debug_assert_eq!(next, rows.len());
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The decoder passes parallel predicate and selection buffers to its hot path"
@@ -1738,6 +1768,29 @@ fn filter_column_morsel_from_chunk(
                                         &mut out_active,
                                         keep_values.then_some(&mut kept_dict_ids),
                                     )?;
+                                } else if page_active.is_none()
+                                    && local_start == 0
+                                    && local_end == bm.len()
+                                    && pc <= dict_len / 8
+                                {
+                                    // For a sparse dictionary, unpack and filter in blocks.
+                                    // Process the entire ID stream so validation still sees
+                                    // every code. Only hits need a physical row number.
+                                    let before = out_active.len();
+                                    let base = (ov_start - morsel_start) as u32;
+                                    filter_rle_dict_dense(
+                                        rle_data,
+                                        bit_width,
+                                        parsed.non_null_count,
+                                        0,
+                                        parsed.non_null_count,
+                                        base,
+                                        &scratch.dict_pass_words,
+                                        dict_len,
+                                        &mut out_active,
+                                        keep_values.then_some(&mut kept_dict_ids),
+                                    )?;
+                                    restore_packed_positions(&mut out_active[before..], bm, base);
                                 } else {
                                     filter_rle_nullable_with(
                                         bm,
@@ -1928,9 +1981,16 @@ fn filter_column_morsel_from_chunk(
                     continue;
                 }
                 if parsed.encoding == Encoding::PLAIN
-                    && compiled
-                        .as_ref()
-                        .is_some_and(|_| parsed.valid_bm.is_none() && plain_pieces.is_empty())
+                    && plain_pieces.is_empty()
+                    && compiled.as_ref().is_some_and(|pred| {
+                        parsed.valid_bm.is_none()
+                            || (page_active.is_none()
+                                && matches!(
+                                    pred,
+                                    CompiledPreds::I32(CompiledI32::SingleRfBitset { .. })
+                                        | CompiledPreds::I64(CompiledI64::SingleRfBitset { .. })
+                                ))
+                    })
                 {
                     let predicate = compiled.as_ref().unwrap();
                     check_plain_fixed_len(parsed.values_buf, parsed.non_null_count, dt)?;
@@ -1952,18 +2012,38 @@ fn filter_column_morsel_from_chunk(
                     if typed_sink.is_none() {
                         typed_sink = TypedSink::with_capacity_or_discard(dt, init_cap, keep_values);
                     }
+                    // PLAIN omits NULLs. Exact membership rejects them, so the
+                    // dense loop can process the packed range without expanding it.
+                    let before = out_active.len();
+                    let valid = parsed
+                        .valid_bm
+                        .as_ref()
+                        .map(|bm| bm.slice(local_start, local_end - local_start));
+                    let (start, end) = if let (Some(bm), Some(slice)) = (&parsed.valid_bm, &valid) {
+                        let start = bm.slice(0, local_start).count_ones();
+                        (start, start + slice.count_ones())
+                    } else {
+                        (local_start, local_end)
+                    };
                     filter_plain_page_in_place(
                         predicate,
                         parsed.values_buf,
                         morsel_start,
                         page_row_base,
-                        local_start,
-                        local_end,
+                        start,
+                        end,
                         ov_start,
                         page_active,
                         &mut out_active,
                         typed_sink.as_mut().unwrap(),
                     );
+                    if let Some(valid) = valid {
+                        restore_packed_positions(
+                            &mut out_active[before..],
+                            &valid,
+                            (ov_start - morsel_start) as u32,
+                        );
+                    }
                 } else {
                     if keep_values {
                         flush_typed_sink(&mut typed_sink, &mut plain_pieces, dt);
@@ -2474,5 +2554,37 @@ mod tests {
         .unwrap();
         assert_eq!(rows, (10u32..95).collect::<Vec<_>>());
         assert_eq!(ids, (10u32..95).map(|r| r % 4).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn nullable_plain_positions_match_selected_rows_on_sliced_bitmaps() {
+        for offset in [0, 1, 63, 64, 69] {
+            for len in [0, 1, 63, 64, 65, 511, 1025] {
+                let bm = Bitmap::from_bools(
+                    &(0..len + offset)
+                        .map(|i| match i / 64 % 4 {
+                            0 => true,
+                            1 => false,
+                            2 => i % 7 == 1,
+                            _ => i % 3 != 0,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let valid = bm.slice(offset, len);
+                for step in [1, 2, 31, 130] {
+                    let mut hits = (0..valid.count_ones())
+                        .step_by(step)
+                        .map(|i| 37 + i as u32)
+                        .collect::<Vec<_>>();
+                    let expected = (0..len)
+                        .filter(|&i| valid.is_set(i))
+                        .step_by(step)
+                        .map(|i| 37 + i as u32)
+                        .collect::<Vec<_>>();
+                    restore_packed_positions(&mut hits, &valid, 37);
+                    assert_eq!(hits, expected);
+                }
+            }
+        }
     }
 }

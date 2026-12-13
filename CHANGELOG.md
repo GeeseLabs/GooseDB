@@ -52,6 +52,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Multi-column hash aggregations dynamically pack non-negative `Int32`/`Date32`/`UInt32` keys into 31-bit fields so nullable 32-bit pairs fit in 64-bit `Words::Small` storage (widening to 128-bit only if bit 31 is set), pre-size raw-row radix partitions in a single step when Phase-1 cross-driver merges remain high-cardinality, and skip temporary gather allocations on all-null outer-join probe batches.
 
+- Parquet scans can filter nullable integer keys directly in PLAIN pages and skip expanding dictionary IDs when few dictionary entries match. Only matching values need to be mapped back to their original rows. In an eight-driver scan of 16 million nullable PLAIN keys with a sparse filter, counting matches took 63 ms, down from 70 ms.
+
 - Distributed hash joins can move committed shuffle frames to scratch storage to keep the build table in memory. In a local two-worker join of 30 million rows with 7.5 million orders at 192 MiB per worker, this avoided about 256 MiB of join spill. The frames remain available for retries.
 
 - A local left join can reuse a completed inner join’s integer key filter to skip build rows that cannot match. Unmatched left rows and duplicate matches are preserved.
