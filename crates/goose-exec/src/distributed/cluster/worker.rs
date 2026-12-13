@@ -103,6 +103,82 @@ fn shuffle_overlap(root: usize, stage: usize, headroom: usize, reserved: usize) 
         .min(stage.saturating_sub(headroom) / 2)
 }
 
+// The operator deduction is capped, but the shuffle reservation is not.
+// Leave only the part that fits beside the requested working set.
+fn replay_spill_target(
+    root: usize,
+    stage: usize,
+    reserved: usize,
+    capacity: usize,
+    required: usize,
+) -> usize {
+    if required > capacity {
+        return 0;
+    }
+    let slack = root
+        .saturating_sub(stage)
+        .saturating_add(capacity - required);
+    reserved.saturating_sub(slack)
+}
+
+// Only cost a plain, sealed exchange. Filtered base counts need not resemble
+// the rows that reach this worker. The estimate can trigger eviction but
+// never grants capacity on its own.
+fn join_working_set(plan: &PhysicalPlan, inputs: &[IncomingExchangeSpec]) -> usize {
+    let mut peak = 0;
+    plan.visit(&mut |node| {
+        let PhysicalPlan::HashJoin {
+            left,
+            right,
+            build_side,
+            on,
+            ..
+        } = node
+        else {
+            return;
+        };
+        let build = match build_side {
+            crate::planner::BuildSide::Right => right,
+            crate::planner::BuildSide::Left(_) => left,
+        };
+        let PhysicalPlan::ExchangeSource {
+            exchange_id,
+            estimated_base_rows: Some(total),
+            has_filter_or_reduction: false,
+            schema,
+        } = build.as_ref()
+        else {
+            return;
+        };
+        let Some(input) = inputs
+            .iter()
+            .find(|e| e.exchange_id == *exchange_id && !e.committed.is_empty())
+        else {
+            return;
+        };
+        if input.total_buckets == 0 || on.is_empty() || !input.skew_slices.is_empty() {
+            return;
+        }
+        let rows = if input.is_broadcast {
+            *total
+        } else {
+            total
+                .saturating_mul(input.assigned_buckets.len() as u64)
+                .div_ceil(u64::from(input.total_buckets))
+        };
+        let Ok(rows) = usize::try_from(rows) else {
+            return;
+        };
+        if let Some(bytes) = crate::operators::hash_join::estimated_replay_join_bytes(
+            rows,
+            schema.nominal_row_bytes(),
+        ) {
+            peak = peak.max(bytes);
+        }
+    });
+    peak
+}
+
 impl WorkerState {
     fn stage_limit(&self, requested: Option<u64>) -> usize {
         let requested = requested
@@ -940,6 +1016,7 @@ fn decode_stage_scans_for_worker(
 }
 
 struct PreparedWorkerStageEnv {
+    replay_spill_bytes: u64,
     shuffle_writer_store: Option<Arc<dyn ShuffleStore>>,
     cancelled: Arc<AtomicBool>,
     stream_override: ExchangeStreamOverride,
@@ -1037,12 +1114,48 @@ fn prepare_worker_stage_env(
     }
     // Only shuffle bytes that compete with this stage for the same capacity
     // reduce its operator budget. The parent still charges every sibling.
-    let retained_hot = shuffle_overlap(
-        state.memory.limit_bytes(),
-        limit,
-        headroom,
-        state.retained.pool_reserved_bytes(),
-    );
+    let stage_spill = open_worker_spill_runtime(state.storage.as_ref())?;
+    let mut replay_spill_bytes = 0;
+    let root = state.memory.limit_bytes();
+    let reserved = state.retained.pool_reserved_bytes();
+    let mut retained_hot = shuffle_overlap(root, limit, headroom, reserved);
+    if retained_hot > 0
+        && needs_exchange
+        && params.incoming_shuffle.is_none()
+        && let Some(spill) = stage_spill.as_deref()
+    {
+        let required = join_working_set(params.plan, params.incoming_exchanges);
+        let capacity = limit.saturating_sub(headroom);
+        let target = replay_spill_target(root, limit, reserved, capacity, required);
+        if required > capacity.saturating_sub(retained_hot) && target > 0 {
+            let attempts = params
+                .incoming_exchanges
+                .iter()
+                .flat_map(|input| {
+                    input
+                        .committed
+                        .iter()
+                        .map(|run| (run.attempt, input.exchange_id))
+                })
+                .collect();
+            replay_spill_bytes = state.retained.spill_committed(
+                params.job_id,
+                &attempts,
+                target,
+                spill,
+                &cancelled,
+                state.inbox.shuffle_profile(params.job_id).as_deref(),
+            )?;
+            // A reader can still hold an old payload. Recheck the pool rather
+            // than crediting the bytes written, which can differ from capacity.
+            retained_hot = shuffle_overlap(
+                state.memory.limit_bytes(),
+                limit,
+                headroom,
+                state.retained.pool_reserved_bytes(),
+            );
+        }
+    }
     let operator_pool = if headroom > 0 || retained_hot > 0 {
         pool.child(limit.saturating_sub(headroom).saturating_sub(retained_hot))
     } else {
@@ -1066,12 +1179,13 @@ fn prepare_worker_stage_env(
         incoming_exchanges: params.incoming_exchanges,
         stage_ttff_ns: params.stage_ttff_ns,
     })?;
-    let stage_spill = open_worker_spill_runtime(state.storage.as_ref())?;
+
     state
         .inbox
         .register_stage_resources(params.job_id, &pool, stage_spill.as_ref());
     let virtual_bucket_assignment = virtual_bucket_assignment_for_stage(params.incoming_exchanges);
     Ok(PreparedWorkerStageEnv {
+        replay_spill_bytes,
         shuffle_writer_store,
         cancelled,
         stream_override,
@@ -1285,6 +1399,14 @@ fn execute_worker_stage(
             .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
         (rows, root, peak, Vec::new(), None)
     };
+    let mut profile = profile;
+    if env.replay_spill_bytes > 0 {
+        profile.metrics.spilled_bytes = profile
+            .metrics
+            .spilled_bytes
+            .saturating_add(env.replay_spill_bytes);
+        profile.metrics.spill_files = profile.metrics.spill_files.saturating_add(1);
+    }
     let limit = env.pool.limit_bytes();
     let effective_memory_limit_bytes = (limit != usize::MAX).then_some(limit as u64);
     let mut progress = goose_vector::ScanByteBudget::current().worker_snapshot();
@@ -1574,11 +1696,70 @@ mod tests {
     }
 
     #[test]
+    fn join_reclaim_uses_sealed_build_bucket_share() {
+        use goose_ir::DataType;
+        use goose_ir::Field;
+        use goose_ir::JoinType;
+        use goose_ir::Schema;
+        use goose_ir::col;
+
+        use crate::distributed::protocol::ChunkRun;
+        let source = |id, name: &str, filtered| PhysicalPlan::ExchangeSource {
+            exchange_id: id,
+            estimated_base_rows: Some(1200),
+            has_filter_or_reduction: filtered,
+            schema: Schema::new(vec![Field::new(name, DataType::Int64, false)]),
+        };
+        let join = |filtered| {
+            let left = source(1, "a", false);
+            let right = source(2, "b", filtered);
+            PhysicalPlan::HashJoin {
+                schema: left.schema().merge(&right.schema()),
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type: JoinType::Inner,
+                on: vec![(col("a"), col("b"))],
+                build_side: crate::planner::BuildSide::Right,
+                filter: None,
+                null_equals_null: vec![],
+                output_projection: None,
+            }
+        };
+        let mut inputs = [IncomingExchangeSpec {
+            exchange_id: 2,
+            total_buckets: 4,
+            assigned_buckets: vec![1],
+            is_broadcast: false,
+            skew_slices: vec![],
+            producer_addrs: vec![],
+            committed: vec![ChunkRun {
+                attempt: 3,
+                fragment: 0,
+                bucket: 1,
+                count: 1,
+            }],
+        }];
+        let expected = |n| crate::operators::hash_join::estimated_replay_join_bytes(n, 8).unwrap();
+        assert_eq!(join_working_set(&join(false), &inputs), expected(300));
+        assert_eq!(join_working_set(&join(true), &inputs), 0);
+        inputs[0].is_broadcast = true;
+        assert_eq!(join_working_set(&join(false), &inputs), expected(1200));
+        inputs[0].committed.clear();
+        assert_eq!(join_working_set(&join(false), &inputs), 0);
+    }
+
+    #[test]
     fn shuffle_only_reduces_the_part_competing_with_operators() {
         assert_eq!(shuffle_overlap(128, 80, 16, 48), 0);
         assert_eq!(shuffle_overlap(128, 80, 16, 56), 8);
         assert_eq!(shuffle_overlap(80, 80, 16, 64), 32);
         assert_eq!(shuffle_overlap(80, 80, 80, 64), 0);
+        // The deduction stops at 50 even though the shuffle holds 60.
+        assert_eq!(shuffle_overlap(104, 104, 4, 60), 50);
+        assert_eq!(replay_spill_target(104, 104, 60, 100, 70), 30);
+        assert_eq!(replay_spill_target(112, 104, 60, 100, 70), 22);
+        assert_eq!(replay_spill_target(140, 104, 60, 100, 70), 0);
+        assert_eq!(replay_spill_target(104, 104, 60, 100, 101), 0);
     }
 
     #[test]

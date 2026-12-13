@@ -280,6 +280,92 @@ impl RetainedFrames {
             .fold(0usize, usize::saturating_add)
     }
 
+    /// Move immutable encoded frames to a single replay file. Snapshot only this
+    /// job's committed attempts. Never hold the registry lock over scratch I/O.
+    pub(super) fn spill_committed(
+        &self,
+        job: u64,
+        attempts: &HashMap<u64, u64>,
+        target: usize,
+        spill: &dyn SpillRuntime,
+        cancelled: &AtomicBool,
+        profile: Option<&crate::metrics::shuffle::ShuffleRecorder>,
+    ) -> Result<u64, DistributedError> {
+        use crate::metrics::shuffle::ShuffleEdge;
+        use crate::metrics::shuffle::ShuffleMetric;
+        use crate::metrics::shuffle::{self};
+        let mut selected = Vec::new();
+        {
+            let jobs = self.jobs.lock();
+            let Some(frames) = jobs.get(&job) else {
+                return Ok(0);
+            };
+            let mut remaining = target;
+            for (&key, frame) in frames {
+                if remaining == 0 {
+                    break;
+                }
+                if let Frame::Hot(payload) = frame.as_ref()
+                    && key.1 != crate::distributed::protocol::COMPLETION_BUCKET
+                    && attempts.contains_key(&key.0)
+                {
+                    remaining = remaining.saturating_sub(payload.len());
+                    selected.push((key, frame.clone()));
+                }
+            }
+        }
+        if selected.is_empty() {
+            return Ok(0);
+        }
+        selected.sort_unstable_by_key(|entry| entry.0);
+        let mut writer = spill
+            .create_spill_file("exchange")
+            .map_err(|e| DistributedError::from_io_value(&e))?;
+        let mut written = 0u64;
+        for (key, frame) in &selected {
+            Self::check_open(cancelled)?;
+            let Frame::Hot(payload) = frame.as_ref() else {
+                unreachable!()
+            };
+            let bytes = writer
+                .write_wire_chunk(payload)
+                .map_err(|e| DistributedError::from_io_value(&e))?;
+            written = written.saturating_add(bytes);
+            if let Some(profile) = profile {
+                let peer = profile.peer(ShuffleEdge {
+                    exchange: attempts[&key.0],
+                    sender: None,
+                    receiver: None,
+                });
+                shuffle::record(&peer, &[(ShuffleMetric::RetainedSpillBytes, bytes)]);
+            }
+        }
+        let reader: Arc<dyn SpillFileReader> = Arc::from(
+            writer
+                .finish()
+                .map_err(|e| DistributedError::from_io_value(&e))?,
+        );
+        {
+            let mut jobs = self.jobs.lock();
+            Self::check_open(cancelled)?;
+            if let Some(frames) = jobs.get_mut(&job) {
+                for (chunk_idx, (key, old)) in selected.iter().enumerate() {
+                    if let Some(current) = frames.get_mut(key)
+                        && Arc::ptr_eq(current, old)
+                        && let Frame::Hot(payload) = old.as_ref()
+                    {
+                        *current = Arc::new(Frame::Spilled {
+                            reader: reader.clone(),
+                            chunk_idx,
+                            len: payload.len(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(written)
+    }
+
     pub(super) fn force_spill(&self) -> bool {
         self.force_spill
     }
@@ -897,6 +983,56 @@ mod tests {
     use goose_vector::Vector;
 
     use super::*;
+    #[test]
+    fn committed_wire_reclaim_keeps_readers_and_uncommitted_frames() {
+        let root = std::env::temp_dir().join(goose_io::new_run_id());
+        let spill = goose_io::DiskSpillRuntime::new(&root);
+        let pool = MemoryPool::new(1 << 20);
+        let frames = RetainedFrames::new(pool.clone());
+        let cancelled = AtomicBool::new(false);
+        let marker = crate::distributed::protocol::COMPLETION_BUCKET;
+        for (job, key, value) in [
+            (1, (7, 0, 0), 10),
+            (1, (7, 0, 1), 11),
+            (1, (7, marker, 0), 12),
+            (1, (8, 0, 0), 13),
+            (2, (7, 0, 0), 14),
+        ] {
+            frames
+                .write(job, key, Arc::new(vec![value; 1024]), None, &cancelled)
+                .unwrap();
+        }
+        let active = frames.read(1, (7, 0, 0)).unwrap().unwrap();
+        let attempts = HashMap::from([(7, 2)]);
+        assert_eq!(
+            frames
+                .spill_committed(1, &attempts, 0, &spill, &cancelled, None)
+                .unwrap(),
+            0
+        );
+        assert_eq!(pool.reserved_bytes(), 5 * 1024);
+        let written = frames
+            .spill_committed(1, &attempts, 4096, &spill, &cancelled, None)
+            .unwrap();
+        assert!(written >= 2048);
+        assert_eq!(spill.files_created(), 1);
+        assert_eq!(pool.reserved_bytes(), 4 * 1024);
+        assert_eq!(&*active, &[10; 1024]);
+        drop(active);
+        assert_eq!(pool.reserved_bytes(), 3 * 1024);
+        assert!(!frames.has_spilled_frame(1, (7, marker, 0)));
+        assert!(!frames.has_spilled_frame(1, (8, 0, 0)));
+        assert!(!frames.has_spilled_frame(2, (7, 0, 0)));
+        for _ in 0..2 {
+            let replay = frames.read_batch(1, &[(7, 0, 0), (7, 0, 1)]).unwrap();
+            assert_eq!(replay[0].as_deref().unwrap(), &[10; 1024]);
+            assert_eq!(replay[1].as_deref().unwrap(), &[11; 1024]);
+        }
+        frames.clear(1);
+        frames.clear(2);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cold_producer_frames_bound_descriptors_and_survive_inflight_cleanup() {

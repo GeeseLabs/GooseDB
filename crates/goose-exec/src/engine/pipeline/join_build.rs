@@ -196,10 +196,9 @@ pub(super) fn build_one_join(
             .saturating_mul(ctx.config.num_drivers);
         // Published build tables stay pinned across the probe subtree, including any
         // intermediate input it materializes before producing a row.
-        const MIN_DOWNSTREAM_HEADROOM_DIVISOR: usize = 10;
         const MAX_PROBE_HEADROOM_DIVISOR: usize = 4;
         let replay_floor = if probe_may_read_spill(left) {
-            available / MIN_DOWNSTREAM_HEADROOM_DIVISOR
+            available / crate::operators::hash_join::REPLAY_HEADROOM_DIVISOR
         } else {
             0
         };
