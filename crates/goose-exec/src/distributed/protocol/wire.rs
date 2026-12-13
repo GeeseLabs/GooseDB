@@ -575,6 +575,11 @@ pub enum WireMessage {
         job_id: u64,
         worker: String,
         bytes: u64,
+        desired_bytes: u64,
+        refund_bytes: u64,
+    },
+    ScanCreditGranted {
+        granted_bytes: u64,
     },
     ShuffleProfile {
         instance_id: u64,
@@ -1320,8 +1325,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3MA adds optional output scheduling counters to the operator profile.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MA");
+/// X3MB adds scan credit leases and refunds.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MB");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1515,6 +1520,7 @@ impl WireMessage {
     const PREPARE_PIPELINE_STAGE_TAG: u8 = 61;
     const PIPELINE_BUSY_TAG: u8 = 62;
     const CHARGE_SCAN_BYTES_TAG: u8 = 64;
+    const SCAN_CREDIT_GRANTED_TAG: u8 = 85;
     const OPEN_SHUFFLE_MUX_TAG: u8 = 65;
     const OPEN_SHUFFLE_MUX_ACK_TAG: u8 = 66;
     const MUX_STREAM_OPEN_TAG: u8 = 67;
@@ -1700,11 +1706,19 @@ impl WireMessage {
                 job_id,
                 worker,
                 bytes,
+                desired_bytes,
+                refund_bytes,
             } => {
                 w.u8(Self::CHARGE_SCAN_BYTES_TAG);
                 w.u64(*job_id);
                 w.str(worker);
                 w.u64(*bytes);
+                w.u64(*desired_bytes);
+                w.u64(*refund_bytes);
+            }
+            WireMessage::ScanCreditGranted { granted_bytes } => {
+                w.u8(Self::SCAN_CREDIT_GRANTED_TAG);
+                w.u64(*granted_bytes);
             }
             WireMessage::ShuffleProfile {
                 instance_id,
@@ -2223,6 +2237,11 @@ impl WireMessage {
                 job_id: r.u64()?,
                 worker: r.str()?,
                 bytes: r.u64()?,
+                desired_bytes: r.u64()?,
+                refund_bytes: r.u64()?,
+            }),
+            Self::SCAN_CREDIT_GRANTED_TAG => Ok(WireMessage::ScanCreditGranted {
+                granted_bytes: r.u64()?,
             }),
             Self::STAGE_RESULT_TAG => Ok(WireMessage::StageResult {
                 batches_bytes: r.bytes()?,
@@ -2593,6 +2612,17 @@ fn decode_error_report(
 #[cfg(test)]
 mod flow_wire_tests {
     use super::*;
+
+    #[test]
+    fn scan_credit_grant_has_a_distinct_tag() {
+        let bytes = [85, 1, 0, 0, 0, 0, 0, 0, 0];
+        let msg = WireMessage::decode(&bytes).unwrap();
+        assert!(matches!(
+            msg,
+            WireMessage::ScanCreditGranted { granted_bytes: 1 }
+        ));
+        assert_eq!(msg.encode(), bytes);
+    }
 
     #[test]
     fn static_progress_roundtrips_worker_resource_bytes() {

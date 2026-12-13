@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -49,6 +50,7 @@ use crate::distributed::protocol::EncodedStageScan;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
+use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::result_stream::ResultChannel;
 use crate::distributed::shuffle::ShuffleTransport;
@@ -233,7 +235,80 @@ impl Drop for WorkerTunnelDispatcher {
 pub type FragmentObserver =
     Box<dyn Fn(u64, u64, usize, Option<u64>) -> Box<dyn FnOnce(&WireMessage) + Send> + Send + Sync>;
 
+struct WorkerScanCreditLease {
+    remaining: AtomicU64,
+    next_chunk: AtomicU64,
+    refill_lock: Mutex<()>,
+    worker: String,
+    endpoint: ScanCreditEndpoint,
+    auth: Option<RpcAuthToken>,
+    job_id: u64,
+}
+
+impl WorkerScanCreditLease {
+    fn request(&self, bytes: u64, desired_bytes: u64, refund_bytes: u64) -> Result<u64, IoError> {
+        let _auth = RpcAuthScope::enter(self.auth.as_ref());
+        let msg = WireMessage::ChargeScanBytes {
+            job_id: self.job_id,
+            worker: self.worker.clone(),
+            bytes,
+            desired_bytes,
+            refund_bytes,
+        };
+        let granted = send_scan_charge(&self.endpoint, &msg)
+            .map_err(|e| IoError::new(e.code, e.message.clone()))?;
+        if granted < bytes {
+            return Err(IoError::transport("Insufficient scan credit grant"));
+        }
+        Ok(granted)
+    }
+
+    fn spend(&self, bytes: u64) -> bool {
+        self.remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+
+    fn charge(&self, bytes: usize) -> Result<(), IoError> {
+        let bytes = bytes as u64;
+        if bytes == 0 || self.spend(bytes) {
+            return Ok(());
+        }
+        let _guard = self.refill_lock.lock();
+        if self.spend(bytes) {
+            return Ok(());
+        }
+        // Reserve the balance so other drivers cannot spend it during the RPC.
+        let existing = self.remaining.swap(0, Ordering::AcqRel);
+        let shortfall = bytes - existing;
+        let chunk = self.next_chunk.load(Ordering::Relaxed);
+        match self.request(shortfall, chunk.max(shortfall), 0) {
+            Ok(granted) => {
+                self.remaining.store(granted - shortfall, Ordering::Release);
+                self.next_chunk
+                    .store((chunk * 2).min(64 << 20), Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => {
+                self.remaining.store(existing, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+
+    fn refund_remaining(&self) {
+        let _guard = self.refill_lock.lock();
+        let unused = self.remaining.swap(0, Ordering::AcqRel);
+        if unused > 0 {
+            let _ = self.request(0, 0, unused);
+        }
+    }
+}
+
 pub(crate) struct WorkerState {
+    scan_credits: Mutex<HashMap<u64, Arc<WorkerScanCreditLease>>>,
     observer: Option<FragmentObserver>,
     retained: Arc<crate::distributed::retained::RetainedFrames>,
     slots: Arc<WorkerSlots>,
@@ -484,6 +559,7 @@ impl WorkerNode {
         let shutdown = Arc::new(AtomicBool::new(false));
         let cpu_workers = config.num_drivers.min(super::super::transport::host_cpus());
         let state = Arc::new(WorkerState {
+            scan_credits: Mutex::default(),
             observer,
             retained: Arc::new(
                 crate::distributed::retained::RetainedFrames::new_with_force_spill(
@@ -853,25 +929,22 @@ fn dispatch_worker_request(
                 Ok(rt) => rt,
                 Err(e) => return wire_err(e),
             };
-            let auth = state.auth.clone();
-            let charge = Arc::new(move |bytes: usize| {
-                let msg = WireMessage::ChargeScanBytes {
-                    job_id,
-                    worker: worker.clone(),
-                    bytes: bytes as u64,
-                };
-                let _auth = RpcAuthScope::enter(auth.as_ref());
-                match send_scan_charge(&endpoint, &msg) {
-                    Ok(WireMessage::Ack) => Ok(()),
-                    Ok(WireMessage::Error { code, message, .. }) => {
-                        Err(goose_vector::IoError::new(code, message))
-                    }
-                    Ok(_) => Err(goose_vector::IoError::transport(
-                        "Unexpected scan credit response",
-                    )),
-                    Err(e) => Err(goose_vector::IoError::new(e.code, e.message.clone())),
-                }
-            });
+            let lease = {
+                let mut credits = state.scan_credits.lock();
+                let lease = credits.entry(job_id).or_insert_with(|| {
+                    Arc::new(WorkerScanCreditLease {
+                        remaining: AtomicU64::new(0),
+                        next_chunk: AtomicU64::new(4 << 20),
+                        refill_lock: Mutex::new(()),
+                        worker,
+                        endpoint,
+                        auth: state.auth.clone(),
+                        job_id,
+                    })
+                });
+                Arc::clone(lease)
+            };
+            let charge = Arc::new(move |bytes| lease.charge(bytes));
             state
                 .inbox
                 .open_with_read_limits(job_id, spill, Some(charge), read_limits, profile_shuffle)
@@ -897,6 +970,13 @@ fn dispatch_worker_request(
             let drained = state.inbox.clear(job_id);
             state.retained.clear(job_id);
             state.reads.clear_job_targets(job_id);
+            let lease = state.scan_credits.lock().remove(&job_id);
+            if drained.is_ok()
+                && matches!(msg, WireMessage::ClearJob { .. })
+                && let Some(lease) = lease
+            {
+                lease.refund_remaining();
+            }
             clear_credit_connections(job_id);
             drained.map_or_else(wire_err, |()| {
                 if matches!(msg, WireMessage::ClearJob { .. }) {

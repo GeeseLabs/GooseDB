@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 
 use goose_ir::ErrorCode;
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 
 use super::Coordinator;
@@ -35,6 +36,9 @@ use crate::distributed::transport::tunnel_coordinator_addr;
 struct ScanLedger {
     budget: goose_vector::ScanByteBudget,
     workers: RwLock<Option<HashSet<String>>>,
+    leased_by_worker: Mutex<HashMap<String, u64>>,
+    #[cfg(test)]
+    requests: std::sync::atomic::AtomicU64,
 }
 type CreditJobs = Arc<RwLock<HashMap<u64, Arc<ScanLedger>>>>;
 
@@ -47,6 +51,7 @@ pub(super) struct CreditServer {
 
 pub(super) struct CreditJob {
     pub(super) server: Arc<CreditServer>,
+    pub(super) stage_limit: Option<u64>,
     id: u64,
     job: Arc<ScanLedger>,
 }
@@ -99,6 +104,8 @@ fn charge(msg: WireMessage, jobs: &CreditJobs) -> WireMessage {
         job_id,
         worker,
         bytes,
+        desired_bytes,
+        refund_bytes,
     } = msg
     else {
         return WireMessage::error(ErrorCode::Internal, "Expected scan credit request");
@@ -115,11 +122,31 @@ fn charge(msg: WireMessage, jobs: &CreditJobs) -> WireMessage {
     if !workers.contains(&worker) {
         return WireMessage::error(ErrorCode::AccessDenied, "Unregistered scan reader");
     }
-    match usize::try_from(bytes)
-        .map_err(|_| goose_vector::IoError::overflow("Scan charge exceeds addressable size"))
-        .and_then(|n| job.budget.charge(n))
-    {
-        Ok(()) => WireMessage::Ack,
+    #[cfg(test)]
+    job.requests.fetch_add(1, Ordering::Relaxed);
+    let mut leases = job.leased_by_worker.lock();
+    let leased = leases.entry(worker).or_default();
+    if refund_bytes > 0 {
+        let refund = refund_bytes.min(*leased);
+        *leased -= refund;
+        job.budget.refund(refund);
+    }
+    if bytes == 0 && desired_bytes == 0 {
+        return WireMessage::ScanCreditGranted { granted_bytes: 0 };
+    }
+    let avail = job.budget.remaining().unwrap_or(u64::MAX);
+    let count = workers.len().max(1) as u64;
+    let share = if count == 1 {
+        avail
+    } else {
+        avail / (2 * count)
+    };
+    let target = desired_bytes.min(share).max(bytes);
+    match job.budget.lease_up_to(bytes, target) {
+        Ok(granted_bytes) => {
+            *leased = leased.saturating_add(granted_bytes);
+            WireMessage::ScanCreditGranted { granted_bytes }
+        }
         Err(e) => WireMessage::error(e.code, e.message),
     }
 }
@@ -161,6 +188,9 @@ impl Coordinator {
         let job = Arc::new(ScanLedger {
             budget: goose_vector::ScanByteBudget::current(),
             workers: RwLock::new(Some(keys.iter().cloned().collect())),
+            leased_by_worker: Mutex::default(),
+            #[cfg(test)]
+            requests: Default::default(),
         });
         server.jobs.write().insert(job_id, job.clone());
         let jobs_ref = Arc::clone(&server.jobs);
@@ -169,6 +199,7 @@ impl Coordinator {
             .register_tunnel_credit(job_id, Arc::new(move |msg| charge(msg, &jobs_ref)));
         Ok(CreditJob {
             server,
+            stage_limit: job.budget.remaining(),
             id: job_id,
             job,
         })
@@ -286,20 +317,39 @@ impl Drop for CreditServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::distributed::transport::send_rpc;
+    use crate::distributed::transport::send_scan_charge;
+
+    #[test]
+    fn worker_shares_one_refill_and_refunds_on_clear() {
+        let budget = goose_vector::ScanByteBudget::new(Some(8 << 20));
+        let _scope = budget.enter();
+        let worker = super::super::WorkerNode::start("127.0.0.1:0", Default::default()).unwrap();
+        let addr = worker.addr();
+        let id = super::super::next_distributed_job_id();
+        let job = Coordinator::default()
+            .register_credit_job(id, std::slice::from_ref(&addr))
+            .unwrap()
+            .unwrap();
+        let open = CreditJob::open_message(id, Some(&job), &addr).unwrap();
+        send_rpc(&addr, &open).unwrap();
+        let charge = worker.state.inbox.scan_charge(id).unwrap();
+        for _ in 0..100 {
+            charge(1024).unwrap();
+        }
+        assert_eq!(job.job.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(budget.charged_bytes(), Some(4 << 20));
+        // A repeated admission and a denied refill must preserve the unused balance.
+        send_rpc(&addr, &open).unwrap();
+        let charge = worker.state.inbox.scan_charge(id).unwrap();
+        assert_eq!(charge(8 << 20).unwrap_err().code, ErrorCode::InvalidSql);
+        send_rpc(&addr, &WireMessage::ClearJob { job_id: id }).unwrap();
+        assert_eq!(budget.charged_bytes(), Some(100 * 1024));
+    }
 
     #[test]
     fn closing_job_drains_inflight_charges_before_restoring_checkpoint() {
-        let entered = std::sync::Barrier::new(2);
-        let resume = std::sync::Barrier::new(2);
-        let gates = Arc::new((entered, resume));
-        let hook = gates.clone();
-        let budget = goose_vector::ScanByteBudget::tracked(Some(12)).with_remote_charge(Some(
-            Arc::new(move |_| {
-                hook.0.wait();
-                hook.1.wait();
-                Ok(())
-            }),
-        ));
+        let budget = goose_vector::ScanByteBudget::tracked(Some(12));
         let _scope = budget.enter();
         let checkpoint = budget.checkpoint();
         let coord = Coordinator::default();
@@ -314,17 +364,26 @@ mod tests {
             job_id: id,
             worker: worker.into(),
             bytes: 8,
+            desired_bytes: 8,
+            refund_bytes: 0,
         };
         std::thread::scope(|scope| {
+            let ledger = job.job.clone();
+            let gate = ledger.leased_by_worker.lock();
             let debit = scope.spawn(|| charge(msg(), &server.jobs));
-            gates.0.wait();
+            while ledger.requests.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
             let close = scope.spawn(move || drop(job));
             while server.jobs.read().contains_key(&id) {
                 std::thread::yield_now();
             }
             assert!(!close.is_finished());
-            gates.1.wait();
-            assert!(matches!(debit.join().unwrap(), WireMessage::Ack));
+            drop(gate);
+            assert!(matches!(
+                debit.join().unwrap(),
+                WireMessage::ScanCreditGranted { granted_bytes: 8 }
+            ));
             close.join().unwrap();
         });
         budget.restore_checkpoint(&checkpoint);
@@ -350,24 +409,32 @@ mod tests {
             .register_credit_job(id, &[worker.into(), other.into()])
             .unwrap()
             .unwrap();
-        let msg = |source: &str, bytes| WireMessage::ChargeScanBytes {
-            job_id: id,
-            worker: source.into(),
-            bytes,
-        };
         let endpoint = job.server.endpoint.clone();
-        let direct = |source: &str, bytes| {
-            super::super::super::transport::send_scan_charge(&endpoint, &msg(source, bytes))
+        let direct = |source: &str, bytes, refund_bytes| {
+            let msg = WireMessage::ChargeScanBytes {
+                job_id: id,
+                worker: source.into(),
+                bytes,
+                desired_bytes: if bytes == 0 { 0 } else { u64::MAX },
+                refund_bytes,
+            };
+            send_scan_charge(&endpoint, &msg)
         };
         assert_eq!(
-            direct("unregistered", 1).unwrap_err().code,
+            direct("unregistered", 1, 0).unwrap_err().code,
             ErrorCode::AccessDenied
         );
-        assert!(matches!(direct(worker, 4).unwrap(), WireMessage::Ack));
-        assert!(matches!(direct(other, 3).unwrap(), WireMessage::Ack));
-        assert!(direct(worker, 1).is_err());
+        assert_eq!(direct(worker, 1, 0).unwrap(), 1);
+        assert_eq!(direct(other, 6, 0).unwrap(), 6);
+        assert_eq!(
+            direct(worker, 1, 0).unwrap_err().message,
+            "Decompressed scan exceeds max_scan_bytes 7"
+        );
         assert_eq!(budget.remaining(), Some(0));
+        assert_eq!(direct(worker, 0, u64::MAX).unwrap(), 0);
+        assert_eq!(direct(worker, 0, u64::MAX).unwrap(), 0);
+        assert_eq!(budget.charged_bytes(), Some(6));
         drop(job);
-        assert_eq!(direct(other, 0).unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(direct(other, 0, 0).unwrap_err().code, ErrorCode::Cancelled);
     }
 }

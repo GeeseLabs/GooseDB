@@ -538,14 +538,20 @@ impl ScanByteBudget {
         {
             remote(bytes)?;
         }
+        self.lease_up_to(bytes as u64, bytes as u64).map(|_| ())
+    }
+
+    /// Reserve at least the current read and as much additional credit as fits.
+    pub fn lease_up_to(&self, min_bytes: u64, desired_bytes: u64) -> Result<u64, IoError> {
+        let desired = desired_bytes.max(min_bytes);
         let Some(state) = &self.0 else {
-            return Ok(());
+            return Ok(desired);
         };
-        state
+        let used = state
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes as u64)
-                    .filter(|total| *total <= state.limit)
+                let avail = state.limit.saturating_sub(used);
+                (avail >= min_bytes).then_some(used + avail.min(desired))
             })
             .map_err(|_| {
                 IoError::invalid_sql(format!(
@@ -553,13 +559,41 @@ impl ScanByteBudget {
                     state.limit
                 ))
             })?;
-        Ok(())
+        Ok((state.limit - used).min(desired))
+    }
+
+    pub fn refund(&self, unused_bytes: u64) {
+        if unused_bytes == 0 {
+            return;
+        }
+        if let Some(state) = &self.0 {
+            state
+                .used
+                .update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.saturating_sub(unused_bytes)
+                });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leases_respect_the_minimum_and_refund_only_unused_bytes() {
+        let budget = ScanByteBudget::new(Some(10));
+        budget.charge(2).unwrap();
+        assert_eq!(budget.lease_up_to(3, u64::MAX).unwrap(), 8);
+        budget.refund(4);
+        assert_eq!(budget.charged_bytes(), Some(6));
+        let error = budget.lease_up_to(5, 5).unwrap_err();
+        assert_eq!(error.message, "Decompressed scan exceeds max_scan_bytes 10");
+        assert_eq!(budget.lease_up_to(4, 1).unwrap(), 4);
+        budget.refund(u64::MAX);
+        assert_eq!(budget.remaining(), Some(10));
+        assert_eq!(ScanByteBudget::default().lease_up_to(4, 1).unwrap(), 4);
+    }
 
     #[test]
     fn replay_on_another_worker_and_out_of_order_polls_do_not_repeat_scan_work() {

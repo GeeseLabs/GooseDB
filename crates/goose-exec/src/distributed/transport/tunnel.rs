@@ -422,6 +422,8 @@ pub fn dispatch_coordinator_tunnel_request(
             job_id,
             worker,
             bytes,
+            desired_bytes,
+            refund_bytes,
         }) => {
             if worker != expected_worker_addr {
                 WireMessage::error(
@@ -437,6 +439,8 @@ pub fn dispatch_coordinator_tunnel_request(
                             job_id,
                             worker,
                             bytes,
+                            desired_bytes,
+                            refund_bytes,
                         },
                     )
             }

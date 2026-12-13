@@ -853,8 +853,13 @@ pub fn send_rpc(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage, Distr
 pub(in super::super) fn send_scan_charge(
     endpoint: &ScanCreditEndpoint,
     msg: &WireMessage,
-) -> exn::Result<WireMessage, DistributedError> {
-    send_scoped_rpc_typed(&endpoint.addr, msg, FRAME_TIMEOUT, Some(endpoint.instance))
+) -> exn::Result<u64, DistributedError> {
+    match send_scoped_rpc_typed(&endpoint.addr, msg, FRAME_TIMEOUT, Some(endpoint.instance))? {
+        WireMessage::ScanCreditGranted { granted_bytes } => Ok(granted_bytes),
+        _ => exn::bail!(DistributedError::transport(
+            "Unexpected scan credit response"
+        )),
+    }
 }
 
 pub(in super::super) fn read_static_progress(
@@ -923,5 +928,11 @@ fn send_scoped_rpc_typed_timed(
         None,
         receive_pool,
     )?;
+    // A credit denial is the query's scan error. Preserve its exact message.
+    if credit_scope.is_some()
+        && let WireMessage::Error { code, message, .. } = resp
+    {
+        exn::bail!(DistributedError::new(code, message));
+    }
     Ok((unwrap_rpc_response(addr, resp)?, timing))
 }

@@ -875,7 +875,6 @@ impl Coordinator {
                 if let Some(sampler) = &mut flow_sampler {
                     sampler.finish();
                 }
-                drop(credit_server);
                 let collect_shuffle = res.is_ok() && crate::metrics::shuffle::enabled();
                 let totals =
                     parking_lot::Mutex::new(crate::metrics::shuffle::ShuffleProfile::default());
@@ -901,6 +900,8 @@ impl Coordinator {
                     },
                 );
                 let clear_job_ns = clear_job_t0.elapsed().as_nanos() as u64;
+                // ClearJob returns unused leases before acknowledging cleanup.
+                drop(credit_server);
                 // Workers have stopped and the first execution's exchange state was cleared.
                 let lost_fragment = roster.restart_required.load(Ordering::Acquire);
                 if let (Some(checkpoint), Err(error)) = (&checkpoint, &res) {
@@ -1541,7 +1542,8 @@ impl Coordinator {
                 split_policy: Some(split_policy.clone()),
                 deadline: env.config.query_deadline,
                 tenant: goose_ir::TenantTag::current(),
-                max_scan_bytes: goose_vector::ScanByteBudget::current().remaining(),
+                // Keep readers metered even when earlier stages leased the entire balance.
+                max_scan_bytes: env.credit_job.and_then(|job| job.stage_limit),
                 memory_limit_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
                 } };
             }
