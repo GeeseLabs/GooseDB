@@ -419,6 +419,20 @@ impl CustomMorsel for ParquetMorsel {
         ))
     }
 
+    fn local_prefetch_bytes(&self) -> Option<u64> {
+        let logical = self.planned_scan_bytes()?;
+        // Only full local row groups use this estimate. Preserve proportional
+        // accounting for split tails and never inflate remote read budgets.
+        if self.object_store.is_some() || self.num_rows != self.rg_rows {
+            return Some(logical);
+        }
+        let columns = self
+            .projection
+            .as_ref()
+            .map_or(self.full_schema.len(), |p| p.len());
+        Some(crate::uring::local_read_budget(logical, columns))
+    }
+
     fn estimated_storage_bytes(&self) -> Option<u64> {
         use parquet::file::reader::FileReader;
         let meta = self

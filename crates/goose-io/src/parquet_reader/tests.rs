@@ -2922,3 +2922,40 @@ mod object_store_scan {
         std::fs::remove_file(p1).unwrap();
     }
 }
+
+#[test]
+fn local_lookahead_preserves_logical_progress_and_tail_budgets() {
+    use std::sync::Arc;
+
+    use arrow_array::Int32Array;
+    use arrow_array::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    use crate::TableSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.parquet");
+    let batch = RecordBatch::try_from_iter([(
+        "v",
+        Arc::new(Int32Array::from_iter_values(0..128)) as arrow_array::ArrayRef,
+    )])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let table = crate::ParquetTableSource::open("data", vec![path]).unwrap();
+    let (whole, stats) = table.plan_morsels(Some(&[0]), &[], 128).unwrap();
+    assert_eq!(whole.len(), 1);
+    assert_eq!(whole[0].planned_scan_bytes(), Some(stats.bytes_scanned));
+    assert_eq!(
+        whole[0].local_prefetch_bytes(),
+        Some(crate::uring::local_read_budget(stats.bytes_scanned, 1))
+    );
+    assert!(whole[0].local_prefetch_bytes().unwrap() > stats.bytes_scanned);
+    let (splits, _) = table.plan_morsels(Some(&[0]), &[], 32).unwrap();
+    assert_eq!(splits.len(), 4);
+    for split in splits {
+        assert_eq!(split.local_prefetch_bytes(), split.planned_scan_bytes());
+    }
+}

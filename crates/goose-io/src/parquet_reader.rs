@@ -407,6 +407,10 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
         self.inner.planned_scan_bytes()
     }
 
+    fn local_prefetch_bytes(&self) -> Option<u64> {
+        self.inner.local_prefetch_bytes()
+    }
+
     fn estimated_storage_bytes(&self) -> Option<u64> {
         self.inner.estimated_storage_bytes()
     }

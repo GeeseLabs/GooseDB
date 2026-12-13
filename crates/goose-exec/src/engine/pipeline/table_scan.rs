@@ -749,7 +749,7 @@ pub(super) fn run_table_source<'a>(
                             })
                         };
                         let reserve_bytes = next_morsel
-                            .planned_scan_bytes()
+                            .local_prefetch_bytes()
                             .and_then(|b| usize::try_from(b).ok())
                             .unwrap_or(prefetch_budget)
                             .min(prefetch_budget);
