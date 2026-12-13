@@ -637,7 +637,7 @@ impl<'a> JsonParser<'a> {
 
 /// Serializes `value` as compact RFC 8259 JSON into `out`.
 pub fn write_variant_json(value: VariantRef<'_>, out: &mut String) {
-    let _ = write_variant_json_to(value, out);
+    let _ = write_json_with_timestamp_mode(value, out, false);
 }
 
 /// Writes JSON incrementally so callers can count or limit output without building it.
@@ -646,9 +646,9 @@ pub fn write_variant_json_to(value: VariantRef<'_>, out: &mut dyn Write) -> std:
 }
 
 #[stacksafe]
-pub(super) fn write_json_with_timestamp_mode(
+pub(super) fn write_json_with_timestamp_mode<W: Write + ?Sized>(
     value: VariantRef<'_>,
-    out: &mut dyn Write,
+    out: &mut W,
     numeric_timestamps: bool,
 ) -> std::fmt::Result {
     match value {
@@ -712,7 +712,7 @@ pub fn write_json_str(s: &str, out: &mut String) {
     let _ = write_json_str_to(s, out);
 }
 
-fn write_json_str_to(s: &str, out: &mut dyn Write) -> std::fmt::Result {
+fn write_json_str_to(s: &str, out: &mut (impl Write + ?Sized)) -> std::fmt::Result {
     out.write_char('"')?;
     let mut last = 0usize;
     for (idx, b) in s.bytes().enumerate() {
