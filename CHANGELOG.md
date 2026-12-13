@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Pre-join aggregation costing now bounds joined dimension column NDVs for composite `DISTINCT` keys and applies exponential backoff (enabling pre-join deduplication below large dimension joins across all sales channels without double-attenuating filtered fact scans), and accounts for dictionary-encoded small dimension lookups in local mode to avoid inflating partial group tables before tiny dimensions.
 - `SUBSTRING(col, 1, k) IN (...)` filter evaluation now extends the `StringView` prefix fast path to prefixes up to 12 bytes (up from 4 bytes), avoiding per-row substring allocation by reading inline strings directly from `StringView` words and pre-filtering out-of-line strings by their 4-byte prefix.
 - Uncorrelated fixed-width scalar subquery joins (`JoinType::Single` with no join keys or residual predicate over known-cardinality probe streams) now lazily append a `Vector::Constant` column directly onto the probe `BatchStream` without compacting probe batches, expanding flat scalar columns, or buffering through a `SpillableBatchBuffer`.
 - Whole-partition unordered decimal window aggregates (`AVG`, `SUM`, `MIN`, `MAX` with 0–2 integer partition keys) and their fused post-filters now run in parallel across drivers using radix-partitioned scatter, per-partition aggregation, and flat output emission, falling back to the sequential path when scatter memory is bounded.

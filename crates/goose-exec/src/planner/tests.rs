@@ -3889,3 +3889,408 @@ fn partial_before_join_counts_unmatched_input_keys() {
         }
     }
 }
+
+#[test]
+fn distinct_below_customer_pushes_down_with_filtered_date_dim_across_sales_scales() {
+    let bind = |f: Field| f.with_id(goose_ir::next_column_id());
+    let sales_schema = Schema::new(vec![
+        bind(Field::new("s_date_sk", DataType::Int32, false)),
+        bind(Field::new("s_cust_sk", DataType::Int32, false)),
+    ]);
+    let d_date_field = bind(Field::new("d_date", DataType::Date32, false));
+    let date_schema = Schema::new(vec![
+        bind(Field::new("d_date_sk", DataType::Int32, false)),
+        d_date_field.clone(),
+        bind(Field::new("d_month_seq", DataType::Int32, false)),
+    ]);
+    let c_first_field = bind(Field::new("c_first_name", DataType::Utf8, true));
+    let c_last_field = bind(Field::new("c_last_name", DataType::Utf8, true));
+    let cust_schema = Schema::new(vec![
+        bind(Field::new("c_cust_sk", DataType::Int32, false)),
+        c_first_field.clone(),
+        c_last_field.clone(),
+    ]);
+    let mut date_spec = TableScanSpec::new("date_dim", date_schema.clone());
+    date_spec.filters.push(col("d_month_seq").eq(lit(1200i32)));
+    let date_scan = PhysicalPlan::Scan { spec: date_spec };
+
+    let sales_date = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("sales", sales_schema.clone()),
+        }),
+        right: Box::new(date_scan.clone()),
+        schema: sales_schema.merge(&date_schema),
+        build_side: BuildSide::Right,
+        join_type: JoinType::Inner,
+        on: vec![(col("s_date_sk"), col("d_date_sk"))],
+        filter: None,
+        null_equals_null: vec![],
+        output_projection: None,
+    };
+    let joined = PhysicalPlan::HashJoin {
+        left: Box::new(sales_date.clone()),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("customer", cust_schema.clone()),
+        }),
+        schema: sales_date.schema().merge(&cust_schema),
+        build_side: BuildSide::Right,
+        join_type: JoinType::Inner,
+        on: vec![(col("s_cust_sk"), col("c_cust_sk"))],
+        filter: None,
+        null_equals_null: vec![],
+        output_projection: None,
+    };
+    let projected = PhysicalPlan::Project {
+        input: Box::new(joined),
+        exprs: vec![col("c_last_name"), col("c_first_name"), col("d_date")],
+        schema: Schema::new(vec![c_last_field, c_first_field, d_date_field]),
+    };
+
+    // SF1000 store_sales (2.88B), catalog_sales (1.44B), and web_sales (720M) all push
+    // `HashAgg(Single)` below the 12M-row `customer` join once `d_date` is clamped to 366.
+    for sales_rows in [2_879_987_999u64, 1_439_980_416, 720_000_376] {
+        let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+            (
+                "sales".into(),
+                Arc::new(MockTable {
+                    name: "sales",
+                    schema: sales_schema.clone(),
+                    rows: sales_rows,
+                    bytes: sales_rows * 8,
+                    ndvs: vec![("s_date_sk", 1_805), ("s_cust_sk", 12_000_000)],
+                    eq_rows: vec![],
+                }) as Arc<dyn TableSource>,
+            ),
+            (
+                "date_dim".into(),
+                Arc::new(MockTable {
+                    name: "date_dim",
+                    schema: date_schema.clone(),
+                    rows: 73_049,
+                    bytes: 73_049 * 12,
+                    ndvs: vec![
+                        ("d_date_sk", 73_049),
+                        ("d_date", 73_049),
+                        ("d_month_seq", 2_400),
+                    ],
+                    eq_rows: vec![("d_month_seq", 366.0)],
+                }) as Arc<dyn TableSource>,
+            ),
+            (
+                "customer".into(),
+                Arc::new(MockTable {
+                    name: "customer",
+                    schema: cust_schema.clone(),
+                    rows: 12_000_000,
+                    bytes: 12_000_000 * 68,
+                    ndvs: vec![("c_cust_sk", 12_000_000)],
+                    eq_rows: vec![],
+                }) as Arc<dyn TableSource>,
+            ),
+        ]);
+        // `filtered_key_ndv` bounds `d_date` by the filtered scan rows (366), while
+        // `selectivity(sales ⋈ date_dim)` preserves the 366/1805 (~0.20) coverage ratio.
+        assert_eq!(
+            super::cardinality::filtered_key_ndv(&date_scan, "d_date", &catalog, None),
+            Some(366)
+        );
+        // An unpushed filter on another column clamps high-NDV columns by surviving rows
+        // without scaling down already-small column domains.
+        let unpushed_filter = PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("date_dim", date_schema.clone()),
+            }),
+            predicate: col("d_date_sk").gt(lit(1000i32)),
+        };
+        assert_eq!(
+            super::cardinality::filtered_key_ndv(&unpushed_filter, "d_month_seq", &catalog, None),
+            Some(2_400)
+        );
+        assert!(
+            super::cardinality::filtered_key_ndv(&unpushed_filter, "d_date", &catalog, None)
+                .is_some_and(|n| n < 73_049)
+        );
+        let sel = super::cardinality::selectivity(&sales_date, &catalog, None);
+        assert!((sel - (366.0 / 1805.0)).abs() < 0.01, "sel={sel}");
+
+        let pushed = eager::plan_distinct(&projected, 1, &catalog, None).unwrap();
+        assert!(
+            pushed.is_some(),
+            "expected pre-join deduplication below customer for sales_rows={sales_rows}"
+        );
+    }
+
+    // A near-unique composite key (`100K` rows, `100K` customer NDV, `366` date NDV)
+    // must still decline pre-join deduplication.
+    let unique_catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "sales".into(),
+            Arc::new(MockTable {
+                name: "sales",
+                schema: sales_schema,
+                rows: 100_000,
+                bytes: 800_000,
+                ndvs: vec![("s_date_sk", 366), ("s_cust_sk", 100_000)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "date_dim".into(),
+            Arc::new(MockTable {
+                name: "date_dim",
+                schema: date_schema,
+                rows: 366,
+                bytes: 366 * 12,
+                ndvs: vec![("d_date_sk", 366), ("d_date", 366)],
+                eq_rows: vec![("d_month_seq", 366.0)],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "customer".into(),
+            Arc::new(MockTable {
+                name: "customer",
+                schema: cust_schema,
+                rows: 100_000,
+                bytes: 100_000 * 68,
+                ndvs: vec![("c_cust_sk", 100_000)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+    ]);
+    assert!(
+        eager::plan_distinct(&projected, 1, &unique_catalog, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn filtered_fact_unique_key_declines_eager_agg_and_composite_distinct() {
+    // 1M-row fact table with unique-cardinality key (`ndv = 1_000_000`, stats only,
+    // no unique constraint) filtered on another column down to 100K rows, joined to a
+    // 100K-row dimension with a Utf8 label. Neither ordinary GROUP BY COUNT(*) nor
+    // composite DISTINCT on the filtered fact spine may double-attenuate the filter.
+    let bind = |f: Field| f.with_id(goose_ir::next_column_id());
+    let k_field = bind(Field::new("k", DataType::Int32, false));
+    let k2_field = bind(Field::new("k2", DataType::Int32, false));
+    let flag_field = bind(Field::new("flag", DataType::Int32, false));
+    let fact_schema = Schema::new(vec![k_field, k2_field.clone(), flag_field]);
+    let label_field = bind(Field::new("label", DataType::Utf8, true));
+    let dim_schema = Schema::new(vec![
+        bind(Field::new("id", DataType::Int32, false)),
+        label_field.clone(),
+    ]);
+
+    let mut fact_spec = TableScanSpec::new("fact", fact_schema.clone());
+    fact_spec.filters.push(col("flag").eq(lit(1i32)));
+    let joined = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan { spec: fact_spec }),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("dim", dim_schema.clone()),
+        }),
+        schema: fact_schema.merge(&dim_schema),
+        build_side: BuildSide::Right,
+        join_type: JoinType::Inner,
+        on: vec![(col("k"), col("id"))],
+        filter: None,
+        null_equals_null: vec![],
+        output_projection: None,
+    };
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "fact".into(),
+            Arc::new(MockTable {
+                name: "fact",
+                schema: fact_schema,
+                rows: 1_000_000,
+                bytes: 1_000_000 * 12,
+                ndvs: vec![("k", 1_000_000), ("k2", 10)],
+                eq_rows: vec![("flag", 100_000.0)],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "dim".into(),
+            Arc::new(MockTable {
+                name: "dim",
+                schema: dim_schema,
+                rows: 100_000,
+                bytes: 100_000 * 36,
+                ndvs: vec![("id", 100_000)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+    ]);
+
+    // 1. Filtered single-key GROUP BY label COUNT(*) must decline pushdown.
+    let agg_schema = Schema::new(vec![
+        label_field.clone(),
+        bind(Field::new("cnt", DataType::Int64, false)),
+    ]);
+    for workers in [1, 4] {
+        assert!(
+            eager::plan(
+                &joined,
+                &[col("label")],
+                &[goose_ir::count(col("k"))],
+                &agg_schema,
+                workers,
+                &catalog,
+                None,
+            )
+            .unwrap()
+            .is_none(),
+            "filtered unique fact key must not split GROUP BY COUNT for workers={workers}"
+        );
+    }
+
+    // 2. Filtered composite DISTINCT (label, k2) on the same fact spine must also decline.
+    let projected = PhysicalPlan::Project {
+        input: Box::new(joined),
+        exprs: vec![col("label"), col("k2")],
+        schema: Schema::new(vec![label_field, k2_field]),
+    };
+    for workers in [1, 4] {
+        assert!(
+            eager::plan_distinct(&projected, workers, &catalog, None)
+                .unwrap()
+                .is_none(),
+            "filtered unique fact key must not split composite DISTINCT for workers={workers}"
+        );
+    }
+}
+
+#[test]
+fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
+    let fact_schema = Schema::new(vec![
+        Field::new("ss_store_sk", DataType::Int32, false),
+        Field::new("i_category", DataType::Utf8, true),
+        Field::new("i_brand", DataType::Utf8, true),
+        Field::new("d_year", DataType::Int32, false),
+        Field::new("d_moy", DataType::Int32, false),
+        Field::new("ss_sales_price", DataType::Decimal(18, 2), true),
+    ]);
+    let store_schema = Schema::new(vec![
+        Field::new("s_store_sk", DataType::Int32, false),
+        Field::new("s_store_name", DataType::Utf8, true),
+        Field::new("s_company_name", DataType::Utf8, true),
+    ]);
+    let input = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("fact", fact_schema.clone()),
+        }),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("store", store_schema.clone()),
+        }),
+        schema: fact_schema.merge(&store_schema),
+        build_side: BuildSide::Right,
+        join_type: JoinType::Inner,
+        on: vec![(col("ss_store_sk"), col("s_store_sk"))],
+        filter: None,
+        null_equals_null: vec![],
+        output_projection: None,
+    };
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "fact".into(),
+            Arc::new(MockTable {
+                name: "fact",
+                schema: fact_schema,
+                rows: 675_000_000,
+                bytes: 675_000_000 * 64,
+                ndvs: vec![
+                    ("ss_store_sk", 1_002),
+                    ("i_category", 10),
+                    ("i_brand", 712),
+                    ("d_year", 3),
+                    ("d_moy", 12),
+                ],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "store".into(),
+            Arc::new(MockTable {
+                name: "store",
+                schema: store_schema,
+                rows: 1_002,
+                bytes: 1_002 * 68,
+                ndvs: vec![
+                    ("s_store_sk", 1_002),
+                    ("s_store_name", 25),
+                    ("s_company_name", 1),
+                ],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let sum_price = goose_ir::sum(col("ss_sales_price"));
+
+    // High-cardinality DS47 shape: local mode declines pushing Partial below 1,002-row store.
+    let wide_groups = vec![
+        col("i_category"),
+        col("i_brand"),
+        col("s_store_name"),
+        col("s_company_name"),
+        col("d_year"),
+        col("d_moy"),
+    ];
+    let wide_out = Schema::new(vec![
+        Field::new("i_category", DataType::Utf8, true),
+        Field::new("i_brand", DataType::Utf8, true),
+        Field::new("s_store_name", DataType::Utf8, true),
+        Field::new("s_company_name", DataType::Utf8, true),
+        Field::new("d_year", DataType::Int32, false),
+        Field::new("d_moy", DataType::Int32, false),
+        Field::new("sum_sales", DataType::Decimal(38, 2), true),
+    ]);
+    assert!(
+        eager::plan(
+            &input,
+            &wide_groups,
+            std::slice::from_ref(&sum_price),
+            &wide_out,
+            1,
+            &catalog,
+            None,
+        )
+        .unwrap()
+        .is_none(),
+        "local mode must not split Partial+Final with millions of groups before 1,002-row store"
+    );
+
+    // Distributed mode still pushes Partial before the exchange.
+    assert!(
+        eager::plan(
+            &input,
+            &wide_groups,
+            std::slice::from_ref(&sum_price),
+            &wide_out,
+            4,
+            &catalog,
+            None,
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    // Low-cardinality grouping (`1002 * 3 = 3,006 <= 262,144`) still pushes Partial locally.
+    let small_groups = vec![col("s_store_name"), col("d_year")];
+    let small_out = Schema::new(vec![
+        Field::new("s_store_name", DataType::Utf8, true),
+        Field::new("d_year", DataType::Int32, false),
+        Field::new("sum_sales", DataType::Decimal(38, 2), true),
+    ]);
+    assert!(
+        eager::plan(
+            &input,
+            &small_groups,
+            std::slice::from_ref(&sum_price),
+            &small_out,
+            1,
+            &catalog,
+            None,
+        )
+        .unwrap()
+        .is_some()
+    );
+}
