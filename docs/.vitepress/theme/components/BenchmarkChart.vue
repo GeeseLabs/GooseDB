@@ -16,11 +16,14 @@ const props = withDefaults(
     showTableLink?: boolean
     /** Follow the run picked in BenchmarkHistory instead of always showing the latest run. */
     followHistory?: boolean
+    /** Hide internal KPI strip when the host page renders its own headline KPI tiles. */
+    hideKpis?: boolean
   }>(),
   {
     lang: 'en',
     showTableLink: true,
     followHistory: false,
+    hideKpis: false,
   },
 )
 
@@ -275,7 +278,7 @@ const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
       </div>
     </header>
 
-    <dl class="bench-kpis" :aria-label="lang === 'zh' ? '核心指标' : 'Summary metrics'">
+    <dl v-if="!hideKpis" class="bench-kpis" :aria-label="lang === 'zh' ? '核心指标' : 'Summary metrics'">
       <div class="bench-kpi">
         <dt>{{ lang === 'zh' ? '121 条总耗时' : 'Total wall time (121q)' }}</dt>
         <dd class="bench-kpi-val">
