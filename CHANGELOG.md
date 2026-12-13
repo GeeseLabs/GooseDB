@@ -4,6 +4,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Global `REGEXP_REPLACE` runs faster when the replacement references capture groups. Replacing matched prefixes on 250,000 Parquet rows took 16.83 ms, down from 22.89 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `f2642054`.
+
+- `TO_JSON` took 77.21 ms, down from 85.66 ms, on the same 250,000 rows. In the [scalar benchmarks](crates/goose-function/benches/scalar/functions.rs) with 4,096 rows per batch, parsing wide objects with sorted keys took 229 ns per row, down from 282 ns. Parsing nested objects with unordered and duplicate keys took 207 ns per row, down from 238 ns.
+
 - Short text searches, mixed Unicode case conversion and fixed-interval date arithmetic run faster. On 250,000 Parquet rows, median query time fell from 4.51 to 2.53 ms for `STRPOS`, from 29.72 to 22.72 ms for `UPPER` on mixed text and from 3.50 to 2.83 ms for `DATE_ADD`. The [function query suite](scripts/bench/function_suite.py) used one driver and five paired runs on macOS arm64 against `81f2d9ce`.
 
 - Text, JSON and date functions can reuse results for repeated dictionary entries. On 250,000 Parquet rows, grouping by `UPPER(region_code)` took 0.80 ms, down from 4.95 ms. Splitting merchant keys and summing field lengths took 4.66 ms, down from 9.38 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `19955e30`.

@@ -213,6 +213,7 @@ pub enum VariantRef<'a> {
 
 impl<'a> VariantRef<'a> {
     /// Validates the trailer root entry and immediate bounds in O(1) zero-copy.
+    #[inline]
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, IrError> {
         if bytes.len() < 8 {
             return Err(IrError::invalid_sql(format!(
@@ -299,7 +300,36 @@ impl<'a> VariantRef<'a> {
         Self::decode_entry(data, entry)
     }
 
+    #[inline]
+    fn decode_string(data: &'a [u8], entry: Entry) -> Result<&'a str, IrError> {
+        let (header, tail) = data
+            .get(entry.offset()..)
+            .and_then(|bytes| bytes.split_first_chunk::<4>())
+            .ok_or_else(|| IrError::invalid_sql("Variant payload out of bounds"))?;
+        let len = u32::from_le_bytes(*header) as usize;
+        let bytes = tail
+            .get(..len)
+            .ok_or_else(|| IrError::invalid_sql("Variant string out of bounds"))?;
+        std::str::from_utf8(bytes)
+            .map_err(|_| IrError::invalid_sql("Variant string contains invalid UTF-8"))
+    }
+
+    #[inline]
     pub(crate) fn decode_entry(data: &'a [u8], entry: Entry) -> Result<Self, IrError> {
+        match entry.tag() {
+            Entry::TAG_ARRAY => Ok(Self::Array(ArrayRef::from_slice_checked(
+                data,
+                entry.offset(),
+            )?)),
+            Entry::TAG_OBJECT => Ok(Self::Object(ObjectRef::from_slice_checked(
+                data,
+                entry.offset(),
+            )?)),
+            _ => Self::decode_scalar(data, entry),
+        }
+    }
+
+    fn decode_scalar(data: &'a [u8], entry: Entry) -> Result<Self, IrError> {
         let off = entry.offset();
         let need = |n: usize| -> Result<&'a [u8], IrError> {
             let end = off
@@ -349,19 +379,7 @@ impl<'a> VariantRef<'a> {
             Entry::TAG_TIMESTAMP_MICROS => Ok(Self::TimestampMicros(i64::from_le_bytes(
                 need(8)?.try_into().unwrap(),
             ))),
-            Entry::TAG_STRING => {
-                let len = u32::from_le_bytes(need(4)?.try_into().unwrap()) as usize;
-                let start = off + 4;
-                let end = start
-                    .checked_add(len)
-                    .ok_or_else(|| IrError::invalid_sql("Variant string length overflow"))?;
-                let slice = data
-                    .get(start..end)
-                    .ok_or_else(|| IrError::invalid_sql("Variant string out of bounds"))?;
-                let s = std::str::from_utf8(slice)
-                    .map_err(|_| IrError::invalid_sql("Variant string contains invalid UTF-8"))?;
-                Ok(Self::String(s))
-            }
+            Entry::TAG_STRING => Self::decode_string(data, entry).map(Self::String),
             Entry::TAG_BINARY => {
                 let len = u32::from_le_bytes(need(4)?.try_into().unwrap()) as usize;
                 let start = off + 4;
@@ -373,8 +391,6 @@ impl<'a> VariantRef<'a> {
                     .ok_or_else(|| IrError::invalid_sql("Variant binary out of bounds"))?;
                 Ok(Self::Binary(slice))
             }
-            Entry::TAG_ARRAY => Ok(Self::Array(ArrayRef::from_slice_checked(data, off)?)),
-            Entry::TAG_OBJECT => Ok(Self::Object(ObjectRef::from_slice_checked(data, off)?)),
             tag => Err(IrError::invalid_sql(format!(
                 "Unknown variant tag 0x{tag:02x}"
             ))),
@@ -396,6 +412,7 @@ impl<'a> VariantRef<'a> {
         }
     }
 
+    #[inline]
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::JsonNull => "null",
@@ -846,12 +863,14 @@ impl<'a> ObjectRef<'a> {
     }
 
     #[inline]
-    fn key_at_checked(&self, len: usize, index: usize) -> Result<&'a str, IrError> {
-        let (k, _) = self.pair_at(len, index);
-        match VariantRef::decode_entry(self.payload(len), k)? {
-            VariantRef::String(s) => Ok(s),
-            _ => Err(IrError::invalid_sql("Variant object key must be a string")),
+    fn key_and_entry(&self, len: usize, index: usize) -> Result<(&'a str, Entry), IrError> {
+        let (key, value) = self.pair_at(len, index);
+        if !key.is_string() {
+            // Preserve the decoding error for a malformed entry.
+            VariantRef::decode_entry(self.payload(len), key)?;
+            return Err(IrError::invalid_sql("Variant object key must be a string"));
         }
+        Ok((VariantRef::decode_string(self.payload(len), key)?, value))
     }
 
     pub fn get_entry_checked(&self, index: usize) -> Result<(&'a str, VariantRef<'a>), IrError> {
@@ -859,11 +878,7 @@ impl<'a> ObjectRef<'a> {
         if index >= len {
             return Err(IrError::invalid_sql("Variant object index out of bounds"));
         }
-        let (k, v) = self.pair_at(len, index);
-        let key = match VariantRef::decode_entry(self.payload(len), k)? {
-            VariantRef::String(s) => s,
-            _ => return Err(IrError::invalid_sql("Variant object key must be a string")),
-        };
+        let (key, v) = self.key_and_entry(len, index)?;
         let val = VariantRef::decode_entry(self.payload(len), v)?;
         Ok((key, val))
     }
@@ -876,12 +891,9 @@ impl<'a> ObjectRef<'a> {
         }
         if len <= 8 {
             for i in 0..len {
-                let k = self.key_at_checked(len, i).ok()?;
+                let (k, v) = self.key_and_entry(len, i).ok()?;
                 match k.cmp(key) {
-                    Ordering::Equal => {
-                        let (_, v) = self.pair_at(len, i);
-                        return VariantRef::decode_entry(self.payload(len), v).ok();
-                    }
+                    Ordering::Equal => return VariantRef::decode_entry(self.payload(len), v).ok(),
                     Ordering::Greater => return None,
                     Ordering::Less => {}
                 }
@@ -892,14 +904,11 @@ impl<'a> ObjectRef<'a> {
         let mut hi = len;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let k = self.key_at_checked(len, mid).ok()?;
+            let (k, v) = self.key_and_entry(len, mid).ok()?;
             match k.cmp(key) {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
-                Ordering::Equal => {
-                    let (_, v) = self.pair_at(len, mid);
-                    return VariantRef::decode_entry(self.payload(len), v).ok();
-                }
+                Ordering::Equal => return VariantRef::decode_entry(self.payload(len), v).ok(),
             }
         }
         None

@@ -84,7 +84,8 @@ impl FieldProjection {
     ) -> Result<(), IrError> {
         ranges.clear();
         ranges.resize(self.descendants.len(), (0, 0));
-        let mut parser = JsonParser::new(input);
+        let mut scratch = String::new();
+        let mut parser = JsonParser::new(input, &mut scratch);
         let mut unused = VariantBuilder::new();
         parser.skip_ws();
         if parser.peek() == Some(b'{') {
@@ -117,7 +118,17 @@ pub fn parse_json_paths_into(
     builder: &mut VariantBuilder,
     fields: Option<&FieldProjection>,
 ) -> Result<(), IrError> {
-    let mut parser = JsonParser::new(input);
+    parse_json_paths_with_scratch(input, builder, fields, &mut String::new())
+}
+
+/// Reuse the escape buffer across JSON rows. Decoded values are copied into the builder.
+pub fn parse_json_paths_with_scratch(
+    input: &str,
+    builder: &mut VariantBuilder,
+    fields: Option<&FieldProjection>,
+    scratch: &mut String,
+) -> Result<(), IrError> {
+    let mut parser = JsonParser::new(input, scratch);
     parser.skip_ws();
     if fields.is_some_and(|f| !f.whole) && parser.peek() == Some(b'{') {
         parser.parse_object::<true>(builder, fields, &[], None)?;
@@ -130,7 +141,8 @@ pub fn parse_json_paths_into(
 /// Validate the entire input and borrow the selected member's original JSON
 /// bytes. A later duplicate replaces an earlier value, including a missing path.
 pub fn json_leaf<'a>(input: &'a str, path: &[String]) -> Result<Option<&'a str>, IrError> {
-    let mut parser = JsonParser::new(input);
+    let mut scratch = String::new();
+    let mut parser = JsonParser::new(input, &mut scratch);
     let mut unused = VariantBuilder::new();
     parser.skip_ws();
     if path.is_empty() {
@@ -146,21 +158,21 @@ pub fn json_leaf<'a>(input: &'a str, path: &[String]) -> Result<Option<&'a str>,
     Ok(parser.found)
 }
 
-struct JsonParser<'a> {
+struct JsonParser<'a, 's> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    scratch: String,
+    scratch: &'s mut String,
     found: Option<&'a str>,
 }
 
-impl<'a> JsonParser<'a> {
-    fn new(src: &'a str) -> Self {
+impl<'a, 's> JsonParser<'a, 's> {
+    fn new(src: &'a str, scratch: &'s mut String) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
-            scratch: String::new(),
+            scratch,
             found: None,
         }
     }
@@ -436,7 +448,7 @@ impl<'a> JsonParser<'a> {
             let b = self.bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
-                return Ok(&self.scratch);
+                return Ok(self.scratch);
             }
             if b == b'\\' {
                 self.pos += 1;
@@ -637,7 +649,7 @@ impl<'a> JsonParser<'a> {
 
 /// Serializes `value` as compact RFC 8259 JSON into `out`.
 pub fn write_variant_json(value: VariantRef<'_>, out: &mut String) {
-    let _ = write_variant_json_to(value, out);
+    let _ = write_json_with_timestamp_mode(value, out, false);
 }
 
 /// Writes JSON incrementally so callers can count or limit output without building it.
@@ -646,9 +658,9 @@ pub fn write_variant_json_to(value: VariantRef<'_>, out: &mut dyn Write) -> std:
 }
 
 #[stacksafe]
-pub(super) fn write_json_with_timestamp_mode(
+pub(super) fn write_json_with_timestamp_mode<W: Write + ?Sized>(
     value: VariantRef<'_>,
-    out: &mut dyn Write,
+    out: &mut W,
     numeric_timestamps: bool,
 ) -> std::fmt::Result {
     match value {
@@ -712,7 +724,7 @@ pub fn write_json_str(s: &str, out: &mut String) {
     let _ = write_json_str_to(s, out);
 }
 
-fn write_json_str_to(s: &str, out: &mut dyn Write) -> std::fmt::Result {
+fn write_json_str_to(s: &str, out: &mut (impl Write + ?Sized)) -> std::fmt::Result {
     out.write_char('"')?;
     let mut last = 0usize;
     for (idx, b) in s.bytes().enumerate() {

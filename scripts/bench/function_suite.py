@@ -48,6 +48,11 @@ QUERIES = {
     "replace_multi": "SELECT SUM(LENGTH(REPLACE(merchant_key, '_', ':'))) FROM events",
     "filtered_replace": "SELECT SUM(LENGTH(REPLACE(region_code, 'A', 'aa'))) FROM events WHERE qty > 2",
     "split_field": "SELECT SUM(LENGTH(SPLIT_PART(merchant_key, '_', 3))) FROM events",
+    "to_json": "SELECT SUM(LENGTH(TO_JSON(payload))) FROM events",
+    "json_field": "SELECT SUM(LENGTH(payload->>'cat')) FROM events",
+    "json_nested": "SELECT SUM(LENGTH(JSON_EXTRACT_SCALAR(payload, '$.tags[0]'))) FROM events",
+    "json_roundtrip": "SELECT SUM(LENGTH(TO_JSON(PARSE_JSON(TO_JSON(payload))))) FROM events",
+    "regex_groups": "SELECT SUM(LENGTH(REGEXP_REPLACE(merchant_key, '([a-z]+)_', '$1:', 'g'))) FROM events",
     "varying_arg": "SELECT SUM(LENGTH(LEFT(region_code, qty))) FROM events",
 }
 

@@ -394,6 +394,39 @@ fn deep_json_round_trip_and_comparison_reach_the_leaf() {
 }
 
 #[test]
+fn two_key_objects_sort_and_compact_nested_duplicates() {
+    for input in [r#"{"a":1,"雪":2}"#, r#"{"雪":2,"a":1}"#] {
+        let value = parse_json(input).unwrap();
+        assert_eq!(value.to_json_string(), r#"{"a":1,"雪":2}"#);
+        value.as_ref().validate_deep().unwrap();
+    }
+    let duplicate = parse_json(r#"{"k":[1,2],"k":{"x":true}}"#).unwrap();
+    let canonical = parse_json(r#"{"k":{"x":true}}"#).unwrap();
+    assert_eq!(duplicate.as_bytes(), canonical.as_bytes());
+}
+
+#[test]
+fn object_lookup_rejects_invalid_utf8_keys() {
+    let bytes = object_bytes(&[(b"\xff", 1)]);
+    let object = VariantRef::from_bytes(&bytes).unwrap().as_object().unwrap();
+    assert!(object.get_entry_checked(0).is_err());
+    assert!(object.get("x").is_none());
+}
+
+#[test]
+fn object_lookup_searches_wide_objects() {
+    let value = parse_json(r#"{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"雪":8}"#).unwrap();
+    let object = value.as_ref().as_object().unwrap();
+    for (i, key) in ["a", "b", "c", "d", "e", "f", "g", "h", "雪"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(object.get(key), Some(VariantRef::Int(i as i64)));
+    }
+    assert!(object.get("x").is_none());
+}
+
+#[test]
 fn duplicate_object_keys_keep_the_last_value_and_compact_the_payload() {
     let mut dup = VariantBuilder::new();
     dup.begin_object();

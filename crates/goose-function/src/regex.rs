@@ -110,14 +110,17 @@ impl Program {
         })
     }
 
-    fn capture_ranges<'a>(
+    fn capture_ranges_at<'a>(
         &mut self,
         text: &'a str,
+        start: usize,
     ) -> Option<(regex::Match<'a>, &CaptureLocations)> {
         let locs = self
             .locations
             .get_or_insert_with(|| self.regex.capture_locations());
-        self.regex.captures_read(locs, text).map(|m| (m, &*locs))
+        self.regex
+            .captures_read_at(locs, text, start)
+            .map(|m| (m, &*locs))
     }
 
     fn replace_into(
@@ -139,19 +142,30 @@ impl Program {
                     break;
                 }
             }
-        } else if self.global {
-            for captures in self.regex.captures_iter(text) {
-                let matched = captures.get(0).expect("regex must include whole match");
+        } else {
+            let mut start = 0;
+            let mut last_end = None;
+            while let Some((matched, ranges)) = self.capture_ranges_at(text, start) {
+                // As in captures_iter, skip empty matches that touch the previous
+                // match. Keep the full haystack for anchors and word boundaries.
+                if matched.is_empty() && last_end == Some(matched.end()) {
+                    let Some(ch) = text[start..].chars().next() else {
+                        break;
+                    };
+                    start += ch.len_utf8();
+                    continue;
+                }
                 push_bounded(out, &text[copied..matched.start()])?;
-                append_replacement(out, replacement, |i| captures.get(i).map(|m| m.as_str()))?;
+                append_replacement(out, replacement, |i| {
+                    ranges.get(i).map(|(a, b)| &text[a..b])
+                })?;
                 copied = matched.end();
+                if !self.global {
+                    break;
+                }
+                last_end = Some(copied);
+                start = copied;
             }
-        } else if let Some((matched, ranges)) = self.capture_ranges(text) {
-            push_bounded(out, &text[..matched.start()])?;
-            append_replacement(out, replacement, |i| {
-                ranges.get(i).map(|(a, b)| &text[a..b])
-            })?;
-            copied = matched.end();
         }
         push_bounded(out, &text[copied..])
     }
@@ -219,7 +233,7 @@ impl<'a> TextOp<'a> {
         Ok(match *self {
             Self::Extract(0) => program.regex.find(text).map_or("", |m| m.as_str()),
             Self::Extract(group) => program
-                .capture_ranges(text)
+                .capture_ranges_at(text, 0)
                 .and_then(|(_, locations)| locations.get(group))
                 .map_or("", |(a, b)| &text[a..b]),
             Self::Replace { value, literal } => {
@@ -516,10 +530,38 @@ mod tests {
     }
 
     #[test]
+    fn global_capture_replacement_agrees_with_capture_iteration() {
+        let mut out = String::new();
+        for pattern in [
+            "", "(a*)", "(a|)", "(a)?(b)", r"(\b)", "(?m)^", "$", "(雪|.)", "(.*?)",
+        ] {
+            let mut program = Program::compile(pattern, "g", true).unwrap();
+            for text in ["", "a", "aaab", "bba", "雪a🦀", "é\n雪\n", "a b", "🦀🦀"] {
+                let mut expected = String::new();
+                let mut copied = 0;
+                for captures in program.regex.captures_iter(text) {
+                    let matched = captures.get(0).unwrap();
+                    expected.push_str(&text[copied..matched.start()]);
+                    append_replacement(&mut expected, r"<$0:$1:\2>", |i| {
+                        captures.get(i).map(|m| m.as_str())
+                    })
+                    .unwrap();
+                    copied = matched.end();
+                }
+                expected.push_str(&text[copied..]);
+                program
+                    .replace_into(text, r"<$0:$1:\2>", false, &mut out)
+                    .unwrap();
+                assert_eq!(out, expected, "{pattern:?} {text:?}");
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_programs_reuse_capture_storage_and_evict_with_flags() {
         let mut programs = Programs::default();
         let insensitive = programs.get("(a)", "i").unwrap();
-        assert!(insensitive.capture_ranges("A").is_some());
+        assert!(insensitive.capture_ranges_at("A", 0).is_some());
         assert!(!programs.get("(a)", "c").unwrap().regex.is_match("A"));
         assert!(programs.get("(a)", "i").unwrap().locations.is_some());
         for pattern in ["a+", "b+", "c+", "d+", "e+"] {

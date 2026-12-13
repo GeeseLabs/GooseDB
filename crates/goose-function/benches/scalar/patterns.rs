@@ -78,5 +78,22 @@ pub(super) fn cases() -> Vec<Case> {
         RegexpReplace,
         &[&text, &literal("[0-9]+"), &literal("#"), &literal("g")],
     );
+    for (name, pattern, replacement) in [
+        ("regex_replace_groups", "([a-z]+)=([0-9]+)", "$2:$1"),
+        ("regex_replace_literal", "tenant", "account"),
+        ("regex_replace_absent", "elapsed=[0-9]+", "-"),
+        ("regex_replace_runs", "[a-z_]+", "#"),
+    ] {
+        add(
+            name,
+            RegexpReplace,
+            &[
+                &text,
+                &literal(pattern),
+                &literal(replacement),
+                &literal("g"),
+            ],
+        );
+    }
     cases.0
 }
