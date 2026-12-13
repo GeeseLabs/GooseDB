@@ -34,6 +34,7 @@ use crate::MemoryReservation;
 const MAGIC: &[u8; 8] = b"GOOSSEG1";
 const HEADER: usize = 24;
 const ENTRY: usize = 12;
+const RECORD_CHARGE: usize = size_of::<(u16, u64, u64, u32)>() + ENTRY;
 const INDEX_PREFIX_BYTES: usize = 64 << 10;
 pub(super) const WINDOW: usize = 8 << 20;
 /// Ceiling on a producer's owner-scaled staging buffer. Up to 32 consumers can each
@@ -252,6 +253,24 @@ impl<'a> Publisher<'a> {
         } else {
             Vec::new()
         };
+        let mut records = Vec::new();
+        if pool.is_bounded() {
+            // Reserve initial index metadata capacity up front alongside the upload window so
+            // concurrent operators sharing a tight pool cannot starve the writer's first
+            // frame records before it finishes publishing.
+            let budget_records = (pool.limit_bytes() / 64) / RECORD_CHARGE;
+            let mut initial_records = buckets.saturating_mul(4).clamp(64, 512).min(budget_records);
+            while initial_records > 0 {
+                if reservation
+                    .try_grow(initial_records * RECORD_CHARGE)
+                    .is_ok()
+                {
+                    records.reserve_exact(initial_records);
+                    break;
+                }
+                initial_records /= 2;
+            }
+        }
         let fragment = u32::try_from(fragment)
             .map_err(|_| DistributedError::internal("Invalid shuffle fragment"))?;
         Ok(Self {
@@ -265,7 +284,7 @@ impl<'a> Publisher<'a> {
             block,
             concurrency,
             reserved_block,
-            records: Vec::new(),
+            records,
             buckets,
             bytes: 0,
             reservation,
@@ -380,11 +399,30 @@ impl<'a> Publisher<'a> {
             .filter(|&n| n != 0)
             .ok_or_else(|| DistributedError::internal("Invalid shuffle frame length"))?;
         if self.records.len() == self.records.capacity() {
-            let additional = self.records.len().max(8);
-            self.reservation
-                .try_grow(additional * (size_of::<(u16, u64, u64, u32)>() + ENTRY))
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
-            self.records.reserve_exact(additional);
+            let target = self.records.len().max(8);
+            let additional = if self.reservation.try_grow(target * RECORD_CHARGE).is_ok() {
+                target
+            } else {
+                // Under memory pressure, flush staged owners and grow one record at a time
+                // instead of failing on a full doubling increment while peer stages hold the pool.
+                while self.reservation.try_grow(RECORD_CHARGE).is_err() {
+                    if !self.flush_largest_owner()? {
+                        self.reservation
+                            .try_grow(RECORD_CHARGE)
+                            .map_err(|e| DistributedError::from_exec_value(&e))?;
+                        break;
+                    }
+                }
+                if self.records.len() < self.records.capacity() {
+                    self.reservation.shrink(RECORD_CHARGE);
+                    0
+                } else {
+                    1
+                }
+            };
+            if additional > 0 {
+                self.records.reserve_exact(additional);
+            }
         }
         self.records.push((bucket, seq, self.bytes, len));
         self.bytes = self
@@ -1634,6 +1672,83 @@ mod tests {
         drop(segment);
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(57).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pre_reserved_records_and_single_record_growth_survive_tight_pool() {
+        const BUCKETS: u16 = 16;
+        let dir = std::env::temp_dir().join(format!(
+            "goose-packed-record-budget-{}",
+            goose_io::new_run_id()
+        ));
+        let store = staged_store(&dir, 4096);
+        // 2 MiB pool matches tight multi-stage spill tests where peer operators may saturate
+        // remaining headroom after the writer opens.
+        let pool = MemoryPool::new(2 << 20);
+        let bucket_owners: Vec<u16> = (0..BUCKETS).collect();
+        let mut writer =
+            Publisher::open_with_owners(&store, 58, 1, 0, &bucket_owners, &pool).unwrap();
+        let pre_cap = writer.records.capacity();
+        assert!(
+            pre_cap >= usize::from(BUCKETS) * 4,
+            "expected pre-reserved records >= {}, got {pre_cap}",
+            usize::from(BUCKETS) * 4
+        );
+
+        // Case 1: Peer stage pins 100% of remaining pool headroom (0 bytes free).
+        // Writing up to `pre_cap` frames across all buckets must succeed without touching the pool.
+        let mut peer = MemoryReservation::new(Some(pool.clone()), "peer_stage");
+        peer.try_grow(pool.available_bytes()).unwrap();
+        assert_eq!(pool.available_bytes(), 0);
+        let rounds_within_cap = (pre_cap / usize::from(BUCKETS)) as u64;
+        for seq in 0..rounds_within_cap {
+            for bucket in 0..BUCKETS {
+                writer
+                    .append(bucket, seq, vec![(bucket as u8) ^ (seq as u8); 128])
+                    .unwrap();
+            }
+        }
+        assert_eq!(writer.records.len(), pre_cap);
+
+        // Case 2: Past `pre_cap`, leave strictly less than a full doubling step (`target * 36`)
+        // but enough for 1 record (`RECORD_CHARGE`), verifying single-record growth fallback.
+        peer.shrink(RECORD_CHARGE);
+        assert_eq!(pool.available_bytes(), RECORD_CHARGE);
+        writer
+            .append(0, rounds_within_cap, vec![0xAA; 128])
+            .unwrap();
+        assert_eq!(writer.records.len(), pre_cap + 1);
+
+        // Case 3: Stage frames on owner 1, then pin 100% of remaining headroom and append a frame
+        // bypassing staging on owner 0 (`charge >= stage_limit`); `write_chunk` must flush
+        // owner 1's staged bytes to free headroom for its record metadata instead of failing.
+        drop(peer);
+        writer
+            .append(1, rounds_within_cap, vec![0xBB; 512])
+            .unwrap();
+        assert!(writer.staged_bytes > 0);
+        let mut peer2 = MemoryReservation::new(Some(pool.clone()), "peer_stage_2");
+        peer2.try_grow(pool.available_bytes()).unwrap();
+        assert_eq!(pool.available_bytes(), 0);
+        writer
+            .append(0, rounds_within_cap + 1, vec![0xCC; writer.stage_limit])
+            .unwrap();
+        drop(peer2);
+
+        writer.finish().unwrap().publish(vec![1]).unwrap();
+        let read_pool = MemoryPool::unbounded();
+        let segment =
+            Segment::open(&store, 58, run(1, 0, rounds_within_cap + 2), &read_pool).unwrap();
+        let last_ext = segment
+            .extent(run(1, 0, rounds_within_cap + 2), rounds_within_cap + 1)
+            .unwrap();
+        let got = segment.read(&[last_ext], &read_pool).unwrap();
+        assert_eq!(got[0].len(), 256 << 10);
+        assert!(got[0].iter().all(|&b| b == 0xCC));
+        drop(segment);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(58).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }
