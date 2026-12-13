@@ -322,7 +322,11 @@ class RemoteSession:
             conn.request(method, ep.path.rstrip("/") + "/api/v1" + path, body, headers)
             response = conn.getresponse()
             affinity = response.getheader("X-Goose-Coordinator-Id")
-            if coordinator and affinity and affinity != coordinator:
+            # A replacement may serve durable records and results. Keep the
+            # original coordinator pinned on the job, including for cancellation.
+            job_read = (method == "GET" and response.status == 200
+                        and re.fullmatch(r"/jobs/[A-Za-z0-9_-]{1,64}(?:/results)?", path.partition("?")[0]))
+            if coordinator and affinity and affinity != coordinator and not job_read:
                 response.close()
                 raise GooseError("Coordinator changed during the request")
             if affinity:
@@ -360,6 +364,7 @@ class RemoteSession:
         if coordinator_id is not None and (not isinstance(coordinator_id, str)
                                            or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id)):
             raise ValueError("Expected a coordinator ID")
+        coordinator_id = coordinator_id or self._coordinator
         plan = self._api_request("GET", "/cluster/autoscaler", ProvisioningPlan._decode, coordinator=coordinator_id)
         if any(value and plan.coordinator_id != value for value in (coordinator_id, self._coordinator)):
             raise GooseError("Worker pool belongs to another coordinator")
@@ -444,8 +449,11 @@ class RemoteJob(Job):
         self._coordinator = record.get("coordinator_id") or session._coordinator
 
     def _request(self, method, suffix="", **kwargs):
-        return self._session._request(method, f"/{self.job_id}" + suffix,
-                                      coordinator=self._coordinator, **kwargs)
+        response = self._session._request(method, f"/{self.job_id}" + suffix,
+                                          coordinator=self._coordinator, **kwargs)
+        if isinstance(response, dict) and response["job_id"] != self.job_id:
+            raise GooseError("Unexpected job ID from the coordinator")
+        return response
 
     @property
     def reference(self):

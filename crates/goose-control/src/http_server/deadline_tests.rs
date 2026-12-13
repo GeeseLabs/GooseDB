@@ -645,3 +645,74 @@ async fn coordinator_affinity_is_checked_before_accessing_job_ids() {
         assert_eq!(test_request(req, &control).await.status, 409);
     }
 }
+
+#[tokio::test]
+async fn idle_clients_leave_room_for_worker_bootstrap_and_channel() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    async fn request(socket: &mut TcpStream, path: &str, extra: &str) -> (String, String) {
+        let host = socket.peer_addr().unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .map_or(0, |len| len.parse().unwrap());
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.unwrap();
+        (head, String::from_utf8(body).unwrap())
+    }
+
+    let mut server = HttpControlServer::bind("127.0.0.1:0", ControlPlane::new(Default::default()))
+        .await
+        .unwrap();
+    server.max_external_connections = 2;
+    let addr = server.local_addr();
+    let (shutdown, guard) = asyncband::shutdown::new();
+    let task = tokio::spawn(server.serve(guard.watch()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let (head, _) = request(&mut client, "/healthz", "").await;
+            assert!(head.starts_with("HTTP/1.1 200"));
+            assert!(head.contains("Connection: keep-alive"));
+            clients.push(client);
+        }
+        let mut excess = TcpStream::connect(addr).await.unwrap();
+        let (head, body) = request(&mut excess, "/healthz", "").await;
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable"));
+        assert!(head.contains("Connection: close"));
+        assert_eq!(
+            body,
+            r#"{"error":"Too many concurrent client connections"}"#
+        );
+        assert_eq!(excess.read(&mut [0]).await.unwrap(), 0);
+
+        let mut worker = TcpStream::connect(addr).await.unwrap();
+        let (head, _) = request(&mut worker, "/api/v1/internal/worker/bootstrap", "").await;
+        assert!(head.starts_with("HTTP/1.1 200"));
+        let mut channel = TcpStream::connect(addr).await.unwrap();
+        let upgrade = concat!(
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        );
+        let (head, _) = request(&mut channel, "/api/v1/internal/worker/channel", upgrade).await;
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols"));
+        let (head, _) = request(&mut worker, "/healthz", "").await;
+        assert!(head.starts_with("HTTP/1.1 503"));
+        let (head, _) = request(&mut clients[0], "/healthz", "").await;
+        assert!(head.starts_with("HTTP/1.1 200"));
+    })
+    .await
+    .expect("workers must connect before the idle timeout");
+    shutdown.request_shutdown();
+    task.await.unwrap().unwrap();
+}

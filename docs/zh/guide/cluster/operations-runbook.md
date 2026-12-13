@@ -90,6 +90,20 @@ kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 - **cgroup 自动定容**：Worker 默认省略 `--threads` 与 `--memory-limit`，使执行线程数、算子内存池（容器上限的 `50%` 由并发阶段共享）与 Shuffle 收件箱上限（容器上限的 `15%`）随 Pod 资源规格自动缩放。
 - **网络策略隔离（`networkpolicy.yaml`）**：Worker RPC 端口 `9001` 仅允许 `app: goose-coordinator` 与同集群 `app: goose-worker` Pod 访问；Coordinator 端口 `8080` 承载客户端 API、Web Console、健康探针与 Worker 心跳注册。
 
+### 重启后保留作业状态
+
+使用 `--job-store-tier object-store` 时，为每个运行中的 Coordinator 指定独立的 `--state-uri`。先停止旧实例，再让新实例接管同一前缀。新实例可按作业 ID 读取已完成的作业及其保留结果。首次读取旧实例未完成的作业记录时，新实例会将状态设为 `FAILED`，错误码为 `transport`。
+
+使用相同的幂等键和请求内容重试会返回原作业，包括恢复后标记为失败的作业。写入可能已在重启前提交，仅凭失败记录无法判断。请先核实提交结果，再使用新键提交作业。
+
+在 S3 或 R2 存储桶中为以下三个前缀分别设置生命周期规则。例如，需要保留七天时，可将每条规则都设为对象满七天后过期。
+
+- `<state-uri>/jobs/` 保存作业记录。
+- `<state-uri>/idempotency/` 保存幂等键与作业的映射。
+- `<state-uri>/results/` 保存物化结果。
+
+在规则中填写相对于存储桶的对象键前缀。保留期应长于最长作业运行时间与客户端重试或取回结果所需时间之和。各对象的创建时间可能不同。幂等键映射过期后，在新实例上重试可能再次执行 SQL。
+
 ## 3. 零停机升级与协议兼容性
 
 当前 Worker 内部通信协议版本为 **v1**，握手与作业准入阶段都会校验交换哈希与 CTE 剖析标识的布局标记：

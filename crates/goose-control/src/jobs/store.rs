@@ -18,6 +18,7 @@ use std::ops::Bound::Unbounded;
 use std::sync::Arc;
 
 use goose_io::OpenDalObjectStore;
+use goose_ir::ErrorCode;
 use parking_lot::Mutex;
 
 use super::JobRecord;
@@ -250,6 +251,7 @@ impl JobStore for MemoryJobStore {
 }
 
 pub(super) struct ObjectStoreJobStore {
+    pub coordinator_id: String,
     pub hot: Arc<dyn JobStore>,
     pub remote: Arc<OpenDalObjectStore>,
 }
@@ -278,76 +280,126 @@ impl ObjectStoreJobStore {
         )
     }
 
-    fn read<T: serde::de::DeserializeOwned>(&self, path: String) -> Option<T> {
+    fn job_path(&self, id: &str) -> String {
+        format!("{}/jobs/{id}.json", self.root())
+    }
+
+    // Only a confirmed missing object permits recovery of a dangling binding.
+    fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        path: String,
+    ) -> exn::Result<Option<T>, ControlError> {
         let store = self.remote.clone();
         match goose_io::run_io(async move { store.read_all(&path).await }) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(value) => return Some(value),
-                Err(e) => log::warn!("Invalid coordinator state: {e}"),
-            },
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {}
-            Err(e) => log::warn!("Cannot read coordinator state: {e}"),
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+                ControlError::internal(format!("Invalid coordinator state: {e}")).into()
+            }),
+            Err(e) if e.code == ErrorCode::TableNotFound => Ok(None),
+            Err(e) => Err(ControlError::from_io(e)),
         }
-        None
+    }
+
+    fn persist(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
+        let path = self.job_path(&job.job_id);
+        let bytes = serde_json::to_vec(job).map_err(|e| ControlError::internal(e.to_string()))?;
+        let store = self.remote.clone();
+        goose_io::run_io(async move { store.write_all(&path, bytes).await })
+            .map_err(ControlError::from_io)
+    }
+
+    fn discard(&self, path: String) {
+        let store = self.remote.clone();
+        if let Err(e) = goose_io::run_io(async move { store.delete_object(&path).await }) {
+            log::warn!("Cannot remove unclaimed coordinator state: {e}");
+        }
+    }
+
+    fn interrupted(&self, mut job: JobRecord) -> JobRecord {
+        job.result_uri = None;
+        job.finish(
+            JobState::Failed,
+            Some((
+                ErrorCode::Transport,
+                "Coordinator restarted before job completed".into(),
+            )),
+        );
+        if let Err(e) = self.persist(&job) {
+            log::warn!("Cannot persist recovered job: {e}");
+        }
+        job
+    }
+
+    fn load(&self, id: &str, missing: impl FnOnce() -> Option<JobRecord>) -> Option<JobRecord> {
+        if let Some(job) = self.hot.get(id) {
+            return Some(job);
+        }
+        if !super::is_valid_job_id(id) {
+            return None;
+        }
+        let job = match self.read::<JobRecord>(self.job_path(id)) {
+            Ok(Some(job)) if job.job_id != id => return None,
+            Ok(Some(job)) if job.state.terminal() => job,
+            // Our initial PUT may be visible before the claim or hot insertion.
+            Ok(Some(job)) if job.coordinator_id == self.coordinator_id => return self.hot.get(id),
+            Ok(Some(job)) => self.interrupted(job),
+            Ok(None) => self.interrupted(missing()?),
+            Err(e) => {
+                log::warn!("Cannot read coordinator state: {e}");
+                return None;
+            }
+        };
+        let _ = self.hot.create(&job);
+        Some(job)
     }
 }
 
 impl JobStore for ObjectStoreJobStore {
     fn create(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
-        // The binding is immutable across updates. Claim it before dispatching any SQL.
-        if let Some(key) = &job.idempotency_key {
-            let path = self.binding(&job.tenant_id, &job.owner_subject, key);
-            let bytes = serde_json::to_vec(&Binding {
-                job_id: job.job_id.clone(),
-                payload_hash: job.payload_hash.clone(),
-            })
-            .map_err(|e| ControlError::internal(e.to_string()))?;
-            let store = self.remote.clone();
-            let claim = path.clone();
+        let Some(key) = &job.idempotency_key else {
+            return self.hot.create(job);
+        };
+        let path = self.binding(&job.tenant_id, &job.owner_subject, key);
+        let bytes = serde_json::to_vec(&Binding {
+            job_id: job.job_id.clone(),
+            payload_hash: job.payload_hash.clone(),
+        })
+        .map_err(|e| ControlError::internal(e.to_string()))?;
+        // Every visible claim must point to a recoverable record before dispatch.
+        self.persist(job)?;
+        let store = self.remote.clone();
+        let claim = path.clone();
+        if let Err(e) =
             goose_io::run_io(async move { store.write_if_not_exists(&claim, bytes).await })
-                .map_err(ControlError::from_io)?;
-            if let Err(error) = self.hot.create(job) {
-                let store = self.remote.clone();
-                let _ = goose_io::run_io(async move { store.delete_object(&path).await });
-                return Err(error);
-            }
-            return Ok(());
+        {
+            self.discard(self.job_path(&job.job_id));
+            return Err(ControlError::from_io(e));
         }
-        self.hot.create(job)
+        if let Err(e) = self.hot.create(job) {
+            self.discard(path);
+            self.discard(self.job_path(&job.job_id));
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn update(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
-        if job.state.terminal() {
-            let path = format!("{}/jobs/{}.json", self.root(), job.job_id);
-            let bytes =
-                serde_json::to_vec(job).map_err(|e| ControlError::internal(e.to_string()))?;
-            let store = self.remote.clone();
-            if let Err(e) = goose_io::run_io(async move { store.write_all(&path, bytes).await }) {
-                let mut failed = job.clone();
-                failed.result_uri = None;
-                failed.finish(
-                    JobState::Failed,
-                    Some((e.code, "Cannot persist job state".into())),
-                );
-                self.hot.update(&failed)?;
-                return Err(ControlError::from_io(e));
-            }
+        if job.state.terminal()
+            && let Err(e) = self.persist(job)
+        {
+            let mut failed = job.clone();
+            failed.result_uri = None;
+            failed.finish(
+                JobState::Failed,
+                Some((e.code, "Cannot persist job state".into())),
+            );
+            self.hot.update(&failed)?;
+            return Err(e);
         }
         self.hot.update(job)
     }
 
     fn get(&self, id: &str) -> Option<JobRecord> {
-        self.hot.get(id).or_else(|| {
-            if !super::is_valid_job_id(id) {
-                return None;
-            }
-            let job: JobRecord = self.read(format!("{}/jobs/{id}.json", self.root()))?;
-            if job.job_id != id || !job.state.terminal() {
-                return None;
-            }
-            let _ = self.hot.create(&job);
-            Some(job)
-        })
+        self.load(id, || None)
     }
 
     fn contains(&self, id: &str) -> bool {
@@ -356,8 +408,22 @@ impl JobStore for ObjectStoreJobStore {
 
     fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
         self.hot.find_for_owner(tenant, subject, key).or_else(|| {
-            let entry: Binding = self.read(self.binding(tenant, subject, key))?;
-            self.get(&entry.job_id).filter(|j| {
+            let entry: Binding = self
+                .read(self.binding(tenant, subject, key))
+                .inspect_err(|e| log::warn!("Cannot read idempotency binding: {e}"))
+                .ok()??;
+            self.load(&entry.job_id, || {
+                // Older claims can outlive their record. Preserve the original ID
+                // and hash so a retry cannot execute the same SQL a second time.
+                let mut job = JobRecord::new(entry.job_id.clone(), &super::JobRequest::default());
+                job.coordinator_id = self.coordinator_id.clone();
+                job.tenant_id = tenant.into();
+                job.owner_subject = subject.into();
+                job.idempotency_key = Some(key.into());
+                job.payload_hash = entry.payload_hash.clone();
+                Some(job)
+            })
+            .filter(|j| {
                 j.tenant_id == tenant
                     && j.owner_subject == subject
                     && j.idempotency_key.as_deref() == Some(key)
@@ -368,6 +434,40 @@ impl JobStore for ObjectStoreJobStore {
 
     fn list(&self, state: Option<JobState>, limit: usize) -> Vec<JobRecord> {
         self.hot.list(state, limit)
+    }
+
+    fn list_page(&self, state: Option<JobState>, limit: usize) -> (Vec<JobRecord>, usize) {
+        self.hot.list_page(state, limit)
+    }
+
+    fn list_tenant_page(
+        &self,
+        state: Option<JobState>,
+        limit: usize,
+        tenant: Option<&str>,
+    ) -> (Vec<JobRecord>, usize) {
+        self.hot.list_tenant_page(state, limit, tenant)
+    }
+
+    fn list_owner_page(
+        &self,
+        state: Option<JobState>,
+        limit: usize,
+        tenant: Option<&str>,
+        subject: Option<&str>,
+    ) -> (Vec<JobRecord>, usize) {
+        self.hot.list_owner_page(state, limit, tenant, subject)
+    }
+
+    fn list_before(
+        &self,
+        state: Option<JobState>,
+        limit: usize,
+        tenant: Option<&str>,
+        subject: Option<&str>,
+        cursor: Option<&str>,
+    ) -> (Vec<JobRecord>, usize) {
+        self.hot.list_before(state, limit, tenant, subject, cursor)
     }
 
     fn find_by_idempotency_key(&self, key: &str) -> Option<JobRecord> {

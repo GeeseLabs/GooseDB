@@ -44,6 +44,45 @@ function job(schema: {name: string; data_type: string}[], write: (res: http.Serv
   };
 }
 
+test("a replacement serves durable status and rows while mutations stay pinned", async t => {
+  let polls = 0, results = 0;
+  const client = await serve(t, (req, res) => {
+    const pin = req.headers["x-goose-coordinator-id"];
+    if (req.method === "POST" && !pin) {
+      res.setHeader("X-Goose-Coordinator-Id", "coord-A");
+      res.end(record([], "RUNNING"));
+      return;
+    }
+    assert.equal(pin, "coord-A");
+    res.setHeader("X-Goose-Coordinator-Id", "coord-B");
+    if (req.url!.endsWith("/results")) {
+      if (++results === 1) {
+        res.writeHead(409).end();
+        return;
+      }
+      res.setHeader("Content-Type", "application/x-ndjson");
+      res.end('{"n":"ok"}\n');
+    } else if (req.method === "GET" && ++polls === 1) {
+      res.writeHead(409).end();
+    } else if (polls === 2) {
+      res.end(record([]).replace("job_5", "other"));
+    } else {
+      res.end(record([]));
+    }
+  });
+  const handle = await client.submit("select");
+  await assert.rejects(handle.progress(), /coordinator changed/);
+  await assert.rejects(handle.progress(), /Unexpected job ID/);
+  await assert.rejects(handle.result().next(), /coordinator changed/);
+  const rows = [];
+  for await (const row of handle.result()) rows.push(row);
+  assert.deepEqual(rows, [{n: "ok"}]);
+  await assert.rejects(handle.cancel(), /coordinator changed/);
+  await assert.rejects(client.request("POST", "", {
+    coordinator: "coord-A", body: JSON.stringify({inputs: {prior: handle.jobId}}),
+  }), /coordinator changed/);
+});
+
 test("decodes NULL, non-finite floats, 64-bit integers and exact decimals", async t => {
   const schema = [{name: "i", data_type: "INT64"}, {name: "u", data_type: "UINT64"}, {name: "f", data_type: "FLOAT64"},
     {name: "g", data_type: "FLOAT32"}, {name: "d", data_type: "DECIMAL(38,10)"}, {name: "s", data_type: "UTF8"},

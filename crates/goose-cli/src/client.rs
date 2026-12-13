@@ -210,6 +210,15 @@ impl Remote {
         body: Option<&Value>,
         coordinator: Option<&str>,
     ) -> exn::Result<Value, CliError> {
+        let job_path = path
+            .split('?')
+            .next()
+            .and_then(|p| p.strip_prefix("/api/v1/jobs/"))
+            .filter(|_| method == Method::GET);
+        let status_id = job_path.filter(|id| goose_control::jobs::is_valid_job_id(id));
+        let results = job_path
+            .and_then(|p| p.strip_suffix("/results"))
+            .is_some_and(goose_control::jobs::is_valid_job_id);
         let mut req = self.http.request(method, format!("{}{path}", self.base));
         if let Some(coordinator) = coordinator {
             req = req.header(COORDINATOR_HEADER, coordinator);
@@ -224,8 +233,10 @@ impl Remote {
             .send()
             .await
             .map_err(|error| CliError::transport(error.without_url().to_string()))?;
-        check_affinity(&response, coordinator)?;
         let status = response.status();
+        if status != reqwest::StatusCode::OK || (status_id.is_none() && !results) {
+            check_affinity(&response, coordinator)?;
+        }
         let limit = if status.is_success() {
             64 * 1024 * 1024
         } else {
@@ -258,9 +269,16 @@ impl Remote {
         if body.is_empty() && status.as_u16() == 204 {
             return Ok(Value::Null);
         }
-        json.map_err(|_| {
-            CliError::transport(format!("Invalid JSON response (HTTP {status})")).into()
-        })
+        let record = json
+            .map_err(|_| CliError::transport(format!("Invalid JSON response (HTTP {status})")))?;
+        if let Some(id) = status_id
+            && record["job_id"].as_str() != Some(id)
+        {
+            exn::bail!(CliError::transport(
+                "Unexpected job ID from the coordinator"
+            ));
+        }
+        Ok(record)
     }
 
     fn scan_progress(p: &Value) -> goose_dataframe::ExecutionProgressSnapshot {
@@ -296,16 +314,6 @@ impl Remote {
                     reference.coordinator.as_deref(),
                 )
                 .await?;
-            if j["job_id"].as_str() != Some(reference.id.as_str())
-                || reference
-                    .coordinator
-                    .as_ref()
-                    .is_some_and(|c| j["coordinator_id"].as_str() != Some(c))
-            {
-                exn::bail!(CliError::transport(
-                    "Job reference does not match its coordinator"
-                ));
-            }
             match j["state"].as_str() {
                 Some("SUCCEEDED") => {
                     if progress.enabled() {
@@ -571,17 +579,12 @@ impl Remote {
             .await
     }
 
-    async fn render_job_results(
+    async fn fetch_results(
         &self,
         reference: &JobRef,
         page: Option<(usize, usize)>,
-        submitted_sql: Option<&str>,
-        settings: &repl::ReplSettings,
-        out: &mut dyn Write,
-    ) -> exn::Result<Option<f64>, CliError> {
-        let mut job: goose_control::JobRecord =
-            serde_json::from_value(self.wait(reference, settings.editor.color).await?)
-                .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
+        coordinator: Option<&str>,
+    ) -> exn::Result<reqwest::Response, CliError> {
         let url = match page {
             Some((offset, limit)) => format!(
                 "{}/api/v1/jobs/{}/results?offset={offset}&limit={limit}",
@@ -593,7 +596,6 @@ impl Remote {
             .http
             .get(url)
             .header("Accept", "application/vnd.apache.arrow.stream");
-        let coordinator = (!job.coordinator_id.is_empty()).then_some(job.coordinator_id.as_str());
         if let Some(id) = coordinator {
             request = request.header(COORDINATOR_HEADER, id);
         }
@@ -604,7 +606,9 @@ impl Remote {
             .send()
             .await
             .map_err(|e| CliError::transport(e.without_url().to_string()))?;
-        check_affinity(&response, coordinator)?;
+        if response.status() != reqwest::StatusCode::OK {
+            check_affinity(&response, coordinator)?;
+        }
         if !response.status().is_success() {
             let status = response.status();
             let mut err_body = Vec::new();
@@ -626,6 +630,25 @@ impl Remote {
             }
             return Err(err.into());
         }
+        Ok(response)
+    }
+
+    async fn render_job_results(
+        &self,
+        reference: &JobRef,
+        page: Option<(usize, usize)>,
+        submitted_sql: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+    ) -> exn::Result<Option<f64>, CliError> {
+        let mut job: goose_control::JobRecord =
+            serde_json::from_value(self.wait(reference, settings.editor.color).await?)
+                .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
+        let coordinator = reference
+            .coordinator
+            .as_deref()
+            .or_else(|| (!job.coordinator_id.is_empty()).then_some(job.coordinator_id.as_str()));
+        let mut response = self.fetch_results(reference, page, coordinator).await?;
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.
         let bridge = std::sync::Arc::new(BodyBridge::new(2));
         let reader_bridge = std::sync::Arc::clone(&bridge);
@@ -944,16 +967,27 @@ mod workspace_edits {
     use super::*;
 
     #[tokio::test]
-    async fn polling_and_cancellation_pin_the_submitting_coordinator() {
+    async fn only_successful_job_reads_can_cross_coordinators() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for method in ["GET", "DELETE"] {
+            let record = r#"{"job_id":"job_7","state":"SUCCEEDED","coordinator_id":"one"}"#;
+            for (prefix, status, body) in [
+                ("GET /api/v1/jobs/job_7?", "409 Conflict", "{}"),
+                ("GET /api/v1/jobs/job_7?", "200 OK", r#"{"job_id":"job_8"}"#),
+                ("GET /api/v1/jobs/job_7?", "200 OK", record),
+                ("GET /api/v1/jobs/job_7/results ", "200 OK", "rows"),
+                ("GET /api/v1/jobs/job_7/results ", "409 Conflict", "{}"),
+                ("DELETE /api/v1/jobs/job_7 ", "200 OK", record),
+                ("GET /api/v1/cluster/autoscaler ", "200 OK", "{}"),
+                ("POST /api/v1/jobs ", "200 OK", record),
+            ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
-                assert!(line.starts_with(&format!("{method} /api/v1/jobs/job_7")));
+                assert!(line.starts_with(prefix), "{line}");
+                let mut length = 0;
                 let mut pinned = false;
                 loop {
                     line.clear();
@@ -961,14 +995,26 @@ mod workspace_edits {
                     if line == "\r\n" {
                         break;
                     }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
                     pinned |= line
                         .trim()
                         .eq_ignore_ascii_case("x-goose-coordinator-id: one");
                 }
                 assert!(pinned);
-                stream.get_mut().write_all(
-                    b"HTTP/1.1 200 OK\r\nX-Goose-Coordinator-Id: two\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-                ).await.unwrap();
+                stream.read_exact(&mut vec![0; length]).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nX-Goose-Coordinator-Id: two\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
             }
         });
         let remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None).unwrap();
@@ -978,7 +1024,35 @@ mod workspace_edits {
         };
         let error = remote.wait(&reference, false).await.unwrap_err();
         assert!(error.to_string().contains("Coordinator changed"));
-        remote.cancel_interrupted_job(&reference).await;
+        let error = remote.wait(&reference, false).await.unwrap_err();
+        assert!(error.to_string().contains("Unexpected job ID"));
+        assert_eq!(
+            remote.wait(&reference, false).await.unwrap()["job_id"],
+            "job_7"
+        );
+        let pin = reference.coordinator.as_deref();
+        let rows = remote.fetch_results(&reference, None, pin).await.unwrap();
+        assert_eq!(rows.bytes().await.unwrap().as_ref(), b"rows");
+        let error = remote
+            .fetch_results(&reference, None, pin)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Coordinator changed"));
+        for (method, path, body) in [
+            (Method::DELETE, "/api/v1/jobs/job_7", None),
+            (Method::GET, "/api/v1/cluster/autoscaler", None),
+            (
+                Method::POST,
+                "/api/v1/jobs",
+                Some(json!({"inputs":{"prior":"job_7"}})),
+            ),
+        ] {
+            let error = remote
+                .call_on(method, path, body.as_ref(), pin)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Coordinator changed"));
+        }
         server.await.unwrap();
     }
 

@@ -336,6 +336,8 @@ class RemoteHttpTest(unittest.TestCase):
             headers = [("X-Goose-Coordinator-Id", state["coordinator"])]
             if handler.command == "DELETE":
                 send(handler, 200, {"job_id": "job_9", "state": "CANCELLED"}, headers=headers)
+            elif state["coordinator"] == "c2":
+                send(handler, 409, {"error": "Job belongs to another coordinator"}, headers=headers)
             elif handler.command == "GET" and "fail" in state:
                 send(handler, 200, {"job_id": "job_9", "state": "FAILED", "error": "division by zero"}, headers=headers)
             else:
@@ -361,6 +363,26 @@ class RemoteHttpTest(unittest.TestCase):
             self.assertEqual(headers["X-Goose-Tenant"], "team-a")
             if method != "POST":
                 self.assertEqual(headers["X-Goose-Coordinator-Id"], "c1")
+
+    def test_replacement_keeps_mutations_and_provisioning_pinned(self):
+        record = {"job_id": "job_7", "state": "SUCCEEDED", "coordinator_id": "coord-A"}
+        headers = [("X-Goose-Coordinator-Id", "coord-B")]
+        api = self.serve(lambda h, _: send(h, 200, record, headers=headers))
+        with goose.connect(api.url) as db:
+            job = db.resume("job_7", coordinator_id="coord-A")
+            self.assertEqual(job.reference["coordinator_id"], "coord-A")
+            with self.assertRaisesRegex(goose.GooseError, "Coordinator changed"):
+                job.cancel()
+            with self.assertRaisesRegex(goose.GooseError, "Coordinator changed"):
+                job.sql("SELECT * FROM prior")
+            with self.assertRaisesRegex(goose.GooseError, "Coordinator changed"):
+                db.provisioning_plan(coordinator_id="coord-A")
+            record["job_id"] = "job_8"
+            with self.assertRaisesRegex(goose.GooseError, "Unexpected job ID"):
+                job.progress()
+        self.assertEqual(api.requests[2][3]["inputs"], {"prior": "job_7"})
+        for _, _, request_headers, _ in api.requests:
+            self.assertEqual(request_headers["X-Goose-Coordinator-Id"], "coord-A")
 
     def test_parameters_are_typed_and_validated_before_sending(self):
         coordinator = self.serve(lambda h, _: send(h, 200, {"job_id": "job_1", "state": "RUNNING"}))
@@ -425,6 +447,32 @@ class RemoteArrowTest(unittest.TestCase):
         coordinator = Coordinator(reply)
         self.addCleanup(coordinator.close)
         return goose.connect(coordinator.url)
+
+    def test_resume_and_read_retained_rows_after_restart(self):
+        table = pa.table({"n": [42]})
+        sink = io.BytesIO()
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+
+        def reply(handler, _):
+            headers = [("X-Goose-Coordinator-Id", "coord-B")]
+            if handler.path.endswith("/results"):
+                if len(api.requests) == 2:
+                    send(handler, 409, {"error": "Job belongs to another coordinator"}, headers=headers)
+                else:
+                    send(handler, 200, sink.getvalue(), "application/vnd.apache.arrow.stream", headers)
+            else:
+                send(handler, 200, {"job_id": "job_7", "state": "SUCCEEDED",
+                                    "coordinator_id": "coord-A"}, headers=headers)
+
+        api = Coordinator(reply)
+        self.addCleanup(api.close)
+        with goose.connect(api.url) as db:
+            job = db.resume("job_7", coordinator_id="coord-A")
+            with self.assertRaisesRegex(goose.GooseError, "Coordinator changed"):
+                job.result()
+            self.assertEqual(job.result().fetchall(), [(42,)])
+        self.assertEqual([r[2]["X-Goose-Coordinator-Id"] for r in api.requests], ["coord-A"] * 3)
 
     def test_values_round_trip_through_the_arrow_stream(self):
         stamp = datetime(2024, 2, 29, 23, 59, 59, 999999)

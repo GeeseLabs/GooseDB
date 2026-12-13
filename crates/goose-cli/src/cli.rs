@@ -589,7 +589,7 @@ pub struct ConnectionArgs {
 pub struct JobArgs {
     #[command(flatten)]
     pub remote: ConnectionArgs,
-    /// Pin job requests to this coordinator ID (returns 409 if the coordinator changed)
+    /// Send the original coordinator ID. A replacement can serve durable job status and results.
     #[arg(long, global = true, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,
     /// Include full query plans and execution profiles in job JSON output

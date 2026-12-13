@@ -246,23 +246,67 @@ func TestMalformedJobRecords(t *testing.T) {
 	}
 }
 
-func TestCoordinatorChangeIsRejected(t *testing.T) {
-	var polls atomic.Int32
+func TestCoordinatorAffinityAfterRestart(t *testing.T) {
+	const header = "X-Goose-Coordinator-Id"
+	var polls, results atomic.Int32
 	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := "a"
-		if r.Method == http.MethodGet && polls.Add(1) > 0 {
-			id = "b"
+		if r.Method == http.MethodPost && r.Header.Get(header) == "" {
+			w.Header().Set(header, "coord-A")
+			io.WriteString(w, `{"job_id":"job_1","state":"RUNNING"}`)
+			return
 		}
-		w.Header().Set("X-Goose-Coordinator-Id", id)
-		io.WriteString(w, `{"job_id":"job_1","state":"RUNNING"}`)
+		if r.Header.Get(header) != "coord-A" {
+			t.Errorf("lost affinity on %s %s", r.Method, r.URL)
+		}
+		w.Header().Set(header, "coord-B")
+		if strings.HasSuffix(r.URL.Path, "/results") {
+			if results.Add(1) == 1 {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			ndjson(`{"n":"ok"}`)(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			switch polls.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusConflict)
+				return
+			case 2:
+				io.WriteString(w, `{"job_id":"other","state":"SUCCEEDED"}`)
+				return
+			}
+		}
+		io.WriteString(w, `{"job_id":"job_1","coordinator_id":"coord-A","state":"SUCCEEDED"}`)
 	}))
-	job, err := c.Submit(context.Background(), "select")
+	ctx := context.Background()
+	job, err := c.Submit(ctx, "select")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := job.Wait(context.Background()); err == nil || !strings.Contains(err.Error(), "coordinator changed") {
+	changed := func(err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "coordinator changed") {
+			t.Fatalf("expected coordinator change, got %v", err)
+		}
+	}
+	changed(job.Wait(ctx))
+	if err := job.Wait(ctx); err == nil || !strings.Contains(err.Error(), "unexpected job ID") {
+		t.Fatalf("expected job ID mismatch, got %v", err)
+	}
+	_, err = job.Rows(ctx)
+	changed(err)
+	rows, err := job.Rows(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
+	if !rows.Next() || rows.Row()["n"] != "ok" {
+		t.Fatalf("replacement result: %v, %v", rows.Row(), rows.Err())
+	}
+	changed(job.Cancel(ctx))
+	_, err = c.record(ctx, http.MethodPost, "", []byte(`{"inputs":{"prior":"job_1"}}`), "coord-A")
+	changed(err)
 }
 
 // Cancelling during submission returns promptly, then cancels the job once acknowledged.

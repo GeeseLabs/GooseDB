@@ -117,6 +117,7 @@ type Field struct {
 }
 
 var jobIDText = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
+var jobReadPath = regexp.MustCompile(`^/[A-Za-z0-9_-]{1,64}(/results)?(\?.*)?$`)
 
 type Record struct {
 	JobID       string         `json:"job_id"`
@@ -165,7 +166,10 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 		return nil, err
 	}
 	id := res.Header.Get("X-Goose-Coordinator-Id")
-	if coord != "" && id != "" && id != coord {
+	// Paths here are relative to /api/v1/jobs. The server can serve durable
+	// status and results on a replacement coordinator.
+	jobRead := method == http.MethodGet && res.StatusCode == http.StatusOK && jobReadPath.MatchString(path)
+	if coord != "" && id != "" && id != coord && !jobRead {
 		res.Body.Close()
 		return nil, errors.New("job coordinator changed")
 	}
@@ -291,6 +295,9 @@ func (j *Job) poll(ctx context.Context, method, query string) (Record, error) {
 	r, err := j.client.record(ctx, method, "/"+j.id+query, nil, j.coord)
 	if err != nil {
 		return r, err
+	}
+	if r.JobID != j.id {
+		return Record{}, errors.New("unexpected job ID")
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
