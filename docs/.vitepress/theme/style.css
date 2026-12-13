@@ -44,7 +44,7 @@ html:not(.dark) {
   --chart-peer: #8D96A0;
   --chart-grid: rgba(30, 41, 59, 0.12);
 
-  /* ScopeView identity colors for storage tiers (Light) */
+  /* Storage tier identity colors (Light) */
   --flow-mem: #418be6;
   --flow-disk: #c58f1b;
   --flow-s3: #209c8c;
@@ -94,7 +94,7 @@ html.dark {
   --chart-peer: #7B8591;
   --chart-grid: rgba(232, 236, 239, 0.12);
 
-  /* ScopeView identity colors for storage tiers (Dark) */
+  /* Storage tier identity colors (Dark) */
   --flow-mem: #4993ee;
   --flow-disk: #cd9728;
   --flow-s3: #2ca494;

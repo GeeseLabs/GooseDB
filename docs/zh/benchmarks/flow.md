@@ -14,8 +14,7 @@ import FlowReplay from '../../.vitepress/theme/components/FlowReplay.vue'
 
 <FlowReplay lang="zh" />
 
-<details class="bench-fold" style="margin-top: 20px;">
-<summary>录制本地轨迹与格式说明</summary>
+::: details 录制本地轨迹与格式说明
 
 ```sh
 GOOSE_FLOW_SAMPLE_MS=20 \
@@ -29,4 +28,4 @@ GOOSE_FLOW_SAMPLE_MS=20 \
 - **CPU 热度与时间轴**：点击或拖动定位，悬停单元格查看线程与算子。
 - **缺口不插值**：超过 `1.5 × sample_ms` 的空窗以斜线标记；模拟数据自动显示 `SYNTHETIC` 横幅。
 
-</details>
+:::

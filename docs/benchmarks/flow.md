@@ -13,8 +13,7 @@ import FlowReplay from '../.vitepress/theme/components/FlowReplay.vue'
 
 <FlowReplay />
 
-<details class="bench-fold" style="margin-top: 20px;">
-<summary>Record a local trace &amp; format notes</summary>
+::: details Record a local trace & format notes
 
 ```sh
 GOOSE_FLOW_SAMPLE_MS=20 \
@@ -28,4 +27,4 @@ Drop any `goose-flow-v0` `.jsonl` trace onto the canvas above or click **Load .j
 - **CPU heatmap & timeline**: Click or drag to scrub; hover cells for thread and operator details.
 - **No synthetic interpolation**: Sampling gaps wider than `1.5 × sample_ms` render hatched; synthetic traces show a `SYNTHETIC` banner.
 
-</details>
+:::
