@@ -489,7 +489,7 @@ fn try_plan_skew_split(
     if !ce_probe.is_hash || !ce_probe.replayable {
         return None;
     }
-    let direct = env.shuffle_spec.is_none();
+    let direct = env.shuffle_spec.is_none() && !env.stages.is_object_store_exchange(probe_eid);
     let m = usize::from(ce_probe.num_buckets);
     let n = env.worker_addrs.len();
     if m == 0 || n <= 1 || ce_probe.per_bucket_bytes.len() != m {
@@ -770,8 +770,15 @@ fn try_plan_bucket_coalescing(
         .min(env.memory_limit_bytes.map_or(u64::MAX, |n| n / 4))
         .max(1);
     let row_target = env.config.morsel_size.max(1) as u64;
+    let is_object_store =
+        |eid: u64| env.shuffle_spec.is_some() || env.stages.is_object_store_exchange(eid);
+    let any_object_store = env.shuffle_spec.is_some()
+        || hash_eids
+            .iter()
+            .any(|&eid| env.stages.is_object_store_exchange(eid));
     let mut buckets = vec![(0u64, 0u64); m];
     let mut pushed_bytes = 0u64;
+    let mut has_non_replayable_direct = false;
     {
         let guard = env.stages.completed_exchanges.lock();
         for &eid in &hash_eids {
@@ -783,9 +790,10 @@ fn try_plan_bucket_coalescing(
                 *bytes = bytes.saturating_add(b);
                 *rows = rows.saturating_add(r);
             }
-            if env.shuffle_spec.is_none() && !ce.replayable {
+            if !is_object_store(eid) && !ce.replayable {
                 // Reassigning a pushed inbox may drain and repush all its chunks.
                 pushed_bytes = pushed_bytes.saturating_add(ce.total_bytes);
+                has_non_replayable_direct = true;
             }
         }
     }
@@ -805,12 +813,12 @@ fn try_plan_bucket_coalescing(
     let w_eff = total_work
         .div_ceil(u128::from(byte_target))
         .clamp(1, env.worker_addrs.len() as u128) as usize;
-    if env.shuffle_spec.is_none() && w_eff == env.worker_addrs.len() {
+    if (!any_object_store || has_non_replayable_direct) && w_eff == env.worker_addrs.len() {
         return Ok(None);
     }
 
     let (buckets_for_worker, new_owners) =
-        assign_buckets_to_workers(&bucket_work, w_eff, env.shuffle_spec.is_some());
+        assign_buckets_to_workers(&bucket_work, w_eff, any_object_store);
     if w_eff < env.worker_addrs.len() {
         let mut counters = env.stages.aqe.lock();
         counters.bucket_coalesces += 1;
@@ -824,7 +832,7 @@ fn try_plan_bucket_coalescing(
                 .iter()
                 .filter_map(|&eid| {
                     let ce = &guard[&eid];
-                    (!ce.replayable && ce.bucket_owners != new_owners)
+                    (!is_object_store(eid) && !ce.replayable && ce.bucket_owners != new_owners)
                         .then(|| (eid, ce.bucket_owners.clone()))
                 })
                 .collect()
@@ -3174,5 +3182,112 @@ mod tests {
             });
         assert_eq!(plan.active_workers, 4);
         assert_eq!(aqe, crate::metrics::AqeCounters::default());
+    }
+
+    #[test]
+    fn aqe_recognizes_per_exchange_auto_object_store_offload_for_skew_and_coalescing() {
+        let addrs: Vec<String> = (0..4).map(|i| format!("w{i}:7000")).collect();
+        let catalog = HashMap::new();
+        let cfg = ExecutionConfig {
+            aqe_enabled: true,
+            morsel_size: 4_096,
+            aqe_skew_factor: 4,
+            aqe_skew_bucket_min_bytes: 32 * 1024,
+            aqe_target_stage_bytes_per_worker: 128 * 1024,
+            ..ExecutionConfig::default()
+        };
+
+        // 1. Skew split under `ShuffleMode::Auto` (`env.shuffle_spec == None`) when `probe_eid` was
+        //    auto-offloaded to object storage: emits `SkewChunkSlice` even with empty committed
+        //    runs (which DirectTcp would otherwise decline).
+        let join = hash_join_plan(ex_src(1), ex_src(2), JoinType::Inner, None);
+        let skewed_probe = hash_exchange_with_buckets(
+            8,
+            vec![
+                300 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+            ],
+            vec![1_000, 100, 100, 100, 100, 100, 100, 100],
+            true,
+            Vec::new(),
+            4,
+        );
+        let small_build =
+            hash_exchange_with_buckets(8, vec![4 * 1024; 8], vec![50; 8], true, Vec::new(), 4);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, skewed_probe), (2, small_build)]),
+            false,
+            None,
+            |env| {
+                env.stages.record_object_store_exchange(1);
+                try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock())
+            },
+        );
+        let plan = plan.expect("auto-offloaded object-store skew split");
+        assert_eq!(aqe.skew_splits, 1);
+        assert_eq!(aqe.skew_hot_buckets, 1);
+        let mut offsets: Vec<u16> = plan
+            .per_worker_specs
+            .iter()
+            .flat_map(|s| s[0].skew_slices.iter().map(|sl| sl.chunk_offset))
+            .collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, vec![0, 1, 2]);
+
+        // 2. Bucket coalescing at full width (`w_eff == 4`) with an auto-offloaded object-store
+        //    exchange uses contiguous bucket blocks (`[0,1]`, `[2,3]`, `[4,5]`, `[6,7]`) without
+        //    recording a worker release.
+        let wide_offloaded =
+            hash_exchange_with_buckets(8, vec![64 * 1024; 8], vec![2_048; 8], true, Vec::new(), 4);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(10, wide_offloaded.clone())]),
+            false,
+            None,
+            |env| {
+                env.stages.record_object_store_exchange(10);
+                try_plan_bucket_coalescing(&[10], env).unwrap()
+            },
+        );
+        let plan = plan.expect("contiguous plan for auto-offloaded exchange");
+        assert_eq!(plan.active_workers, 4);
+        assert_eq!(aqe.bucket_coalesces, 0);
+        let per_w: Vec<Vec<u16>> = plan
+            .per_worker_specs
+            .iter()
+            .map(|s| s[0].assigned_buckets.clone())
+            .collect();
+        assert_eq!(per_w, vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]);
+
+        // 3. Mixed stage at full width (`w_eff == 4`) combining an auto-offloaded exchange with a
+        //    non-replayable pushed DirectTcp exchange skips contiguous reshuffling to avoid
+        //    draining and repushing the direct inbox.
+        let pushed_direct =
+            hash_exchange_with_buckets(8, vec![1_024; 8], vec![64; 8], false, Vec::new(), 4);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(10, wide_offloaded), (11, pushed_direct)]),
+            false,
+            None,
+            |env| {
+                env.stages.record_object_store_exchange(10);
+                try_plan_bucket_coalescing(&[10, 11], env).unwrap()
+            },
+        );
+        assert!(plan.is_none());
+        assert_eq!(aqe.bucket_coalesces, 0);
     }
 }
