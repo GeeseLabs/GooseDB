@@ -423,6 +423,7 @@ fn steps_are_probe_safe(steps: &[StreamStep]) -> bool {
         | StreamStep::Expand(_)
         | StreamStep::Unnest(_)
         | StreamStep::NotIn(_)
+        | StreamStep::FinalExtrema(_)
         | StreamStep::CandidateJoin(_) => true,
         StreamStep::HashJoinProbe { table, .. } => {
             !crate::operators::hash_join::emits_build_after_probe(table.join_type)
@@ -687,15 +688,14 @@ pub(in crate::engine) fn try_execute_partial_for_shuffle(
             )?;
             Ok(Some(res.profile))
         }
-        GroupingOutput::Complete(rows, profile) => {
-            let mut writer = stream.writer();
-            while let Some((batch, _)) =
-                rows.next_charged_batch_checking(None, "Shuffle root", &|| ctx.check_cancelled())?
-            {
-                ctx.check_cancelled()?;
-                writer.push(batch)?;
-            }
-            writer.finish()?;
+        GroupingOutput::Complete(rows, mut profile) => {
+            profile.metrics.output_schedule =
+                Some(Box::new(crate::engine::pipeline::output::drain(
+                    &rows,
+                    plan.produces_ordered_rows(),
+                    stream,
+                    ctx,
+                )?));
             Ok(Some(profile))
         }
     }

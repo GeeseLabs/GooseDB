@@ -230,7 +230,9 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
 
     fn position(slots: &[(i64, V)], key: i64) -> usize {
         let mask = slots.len() - 1;
-        let mut pos = goose_ir::hash::hash_u64(key as u64) as usize & mask;
+        // Hash exchange has already partitioned single integer keys on
+        // the low bits. Reusing them here clusters a shard into long runs.
+        let mut pos = goose_ir::hash::hash_u64(key as u64).rotate_right(32) as usize & mask;
         while slots[pos].0 != 0 && slots[pos].0 != key {
             pos = (pos + 1) & mask;
         }
@@ -248,7 +250,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         (*found == *key).then_some(extrema)
     }
 
-    fn reserve(
+    pub(super) fn reserve(
         &mut self,
         entries: usize,
         limit: usize,
@@ -355,5 +357,26 @@ impl WitnessTable {
                 .keys()
                 .fold((i64::MAX, i64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_partition_keeps_witness_home_slots_distributed() {
+        let slots: Vec<_> = (0..4096).map(|_| (0_i64, Extrema::empty())).collect();
+        let mut occupied = [false; 4096];
+        let mut keys = 0;
+        for key in (1_i64..)
+            .filter(|&k| goose_ir::hash::hash_u64(k as u64) & 63 == 0)
+            .take(2048)
+        {
+            let home = WitnessGroups::<Extrema>::position(&slots, key);
+            occupied[home] = true;
+            keys += 1;
+        }
+        assert!(occupied.into_iter().filter(|&v| v).count() > keys / 2);
     }
 }

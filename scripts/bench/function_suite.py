@@ -25,6 +25,10 @@ QUERIES = {
     "string_agg": "SELECT LENGTH(STRING_AGG(merchant_key, ',')) FROM events",
     "array_agg": "SELECT ARRAY_LENGTH(ARRAY_AGG(merchant_key)) FROM events",
     "arg_max": "SELECT ARG_MAX(merchant_key, price) FROM events",
+    "arg_grouped": "SELECT region_code, ARG_MAX(merchant_key, event_id) FROM events GROUP BY region_code ORDER BY 1",
+    "arg_ordered": "SELECT ARG_MAX(merchant_key, event_id) FROM events",
+    "arg_text": "SELECT ARG_MIN(merchant_key, merchant_key) FROM events",
+    "arg_nullable": "SELECT ARG_MIN(CASE WHEN qty > 2 THEN merchant_key END, CASE WHEN qty < 5 THEN price END) FROM events",
     "arg_min": "SELECT ARG_MIN(merchant_key, price) FROM events",
     "bools_full": "SELECT BOOL_AND(qty >= 0), BOOL_OR(qty < 0) FROM events",
     "bools_filtered": "SELECT BOOL_OR(qty > 3) FILTER (WHERE price > 0) FROM events",
@@ -56,6 +60,7 @@ QUERIES = {
     "json_nested": "SELECT SUM(LENGTH(JSON_EXTRACT_SCALAR(payload, '$.tags[0]'))) FROM events",
     "json_roundtrip": "SELECT SUM(LENGTH(TO_JSON(PARSE_JSON(TO_JSON(payload))))) FROM events",
     "regex_groups": "SELECT SUM(LENGTH(REGEXP_REPLACE(merchant_key, '([a-z]+)_', '$1:', 'g'))) FROM events",
+    "varying_right": "SELECT SUM(LENGTH(RIGHT(region_code, qty))) FROM events",
     "varying_arg": "SELECT SUM(LENGTH(LEFT(region_code, qty))) FROM events",
 }
 

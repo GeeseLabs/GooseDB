@@ -1923,6 +1923,23 @@ pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
     w.u64(p.metrics.pruned_files);
     w.u64(p.metrics.spilled_bytes);
     w.u64(p.metrics.spill_files);
+    w.write_opt(p.metrics.output_schedule.as_deref(), |w, t| {
+        w.u64(t.runs);
+        w.u64(t.finish_only_runs);
+        w.u64(t.ordered_runs);
+        w.u64(t.exchange_limited_runs);
+        w.u64(t.memory_limited_runs);
+        w.u64(t.requested);
+        w.u64(t.admitted);
+        w.u64(t.active);
+        w.u64(t.batches);
+        w.u64(t.finishes);
+        w.u64(t.wall_ns);
+        w.u64(t.finish_wall_ns);
+        w.u64(t.cpu_samples);
+        w.u64(t.cpu_ns);
+        w.u64(t.finish_cpu_ns);
+    });
     w.write_slice(&p.children, encode_profile_node);
 }
 
@@ -2003,6 +2020,25 @@ fn decode_profile_node_body(
         pruned_files: r.u64()?,
         spilled_bytes: r.u64()?,
         spill_files: r.u64()?,
+        output_schedule: r.read_opt(|r| {
+            Ok(Box::new(crate::metrics::OutputSchedule {
+                runs: r.u64()?,
+                finish_only_runs: r.u64()?,
+                ordered_runs: r.u64()?,
+                exchange_limited_runs: r.u64()?,
+                memory_limited_runs: r.u64()?,
+                requested: r.u64()?,
+                admitted: r.u64()?,
+                active: r.u64()?,
+                batches: r.u64()?,
+                finishes: r.u64()?,
+                wall_ns: r.u64()?,
+                finish_wall_ns: r.u64()?,
+                cpu_samples: r.u64()?,
+                cpu_ns: r.u64()?,
+                finish_cpu_ns: r.u64()?,
+            }))
+        })?,
     };
     let children = r.read_vec(decode_profile_node)?;
     Ok(ExecutionProfileNode {

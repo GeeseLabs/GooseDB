@@ -101,4 +101,4 @@ kubectl apply -f deploy/k8s/worker.yaml
 
 `coordinator.yaml` 同时挂载 `token` 与 `cluster-token`，而 `worker.yaml` 仅挂载 `cluster-token`。默认 `--provisioner manual` 可直接配合 KEDA（拉取 `GET /api/v1/autoscaler/metrics` 并应用 `deploy/k8s/keda-scaledobject.yaml`）实现按需扩缩容。
 
-在 `4Gi` 内存限额的 Pod 中，省略 `--memory-limit` 时每个执行槽位自动分配 `512MiB`（4 个槽位合计占用 `2048MiB`，即容器限额的 `50%`）；请为 `--scratch-dir /scratch` 挂载基于本地磁盘的 `emptyDir`（如 `8Gi`）而非 `Memory` 介质的 `tmpfs`，避免溢写文件挤占容器内存限额。
+在 `4Gi` 内存限额的 Pod 中，省略 `--memory-limit` 时并发阶段共享 `2048MiB` 的内存池。请为 `--scratch-dir /scratch` 挂载基于本地磁盘的 `emptyDir`（如 `8Gi`）而非 `Memory` 介质的 `tmpfs`，避免溢写文件挤占容器内存限额。

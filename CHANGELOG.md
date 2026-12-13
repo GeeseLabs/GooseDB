@@ -11,11 +11,25 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `goose serve --max-local-scan` requires workers above the configured scan estimate. The CLI and Python report worker demand and provisioning time. External controllers can inspect demand and drain readiness at `GET /api/v1/autoscaler/plan`. Polling the plan and metrics allows idle shutdown.
 - Compose publishes the console and API on `127.0.0.1:8080` by default. Override the address and port with `GOOSE_HTTP_PORT`. The containers share a local image, use a private cluster token file and can write scratch data as an unprivileged user. Kubernetes workers wait for the coordinator Service before registering.
 
+- Global `ARG_MAX` over 250,000 Parquet rows took 1.45 ms, down from 3.13 ms, when selecting a merchant by price. With ascending event IDs as keys it took 2.67 ms, down from 14.94 ms. Grouping `BOOL_AND` and `BOOL_OR` by region took 1.17 ms, down from 2.78 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `dd3b2362`.
+
+- Grouping 8,388,608 rows by ten repeated dictionary values took 8.59 ms, down from 17.04 ms, in the [Divan operator benchmark](crates/goose-exec/benches/operators/dictionary.rs). Taking prefixes and suffixes with per-row lengths also runs faster on short strings.
+
 - Global `ANY_VALUE` took 0.52 ms, down from 0.95 ms, on 250,000 Parquet rows. Computing `BOOL_AND` and `BOOL_OR` together took 0.61 ms, down from 1.57 ms. When both aggregates had to inspect every row, the query took 0.64 ms, down from 4.28 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `85f6c600`.
+
+- Distributed hash joins can move committed shuffle frames to scratch storage to keep the build table in memory. In a local two-worker join of 30 million rows with 7.5 million orders at 192 MiB per worker, this avoided about 256 MiB of join spill. The frames remain available for retries.
+
+- When estimating the cost of grouping rows before a join, GooseDB counts keys that may have no match. This avoids unnecessary grouping when one side has many distinct keys and the other side has few.
 
 - Global `REGEXP_REPLACE` runs faster when the replacement references capture groups. Replacing matched prefixes on 250,000 Parquet rows took 16.83 ms, down from 22.89 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `f2642054`.
 
 - `TO_JSON` took 77.21 ms, down from 85.66 ms, on the same 250,000 rows. In the [scalar benchmarks](crates/goose-function/benches/scalar/functions.rs) with 4,096 rows per batch, parsing wide objects with sorted keys took 229 ns per row, down from 282 ns. Parsing nested objects with unordered and duplicate keys took 207 ns per row, down from 238 ns.
+
+- Distributed workers honor explicit stage budgets above half the visible host memory, up to the host limit. Automatic sizing stays at half. Allow room for the operating system and buffers outside the execution pool.
+
+- Unordered partial aggregates can write committed hash partitions in parallel. Eligible joins can restrict final integer minimum and maximum aggregation to candidate keys. In a paired 10 TB TPC-H Q18 run on 16 workers with 16 cores each, raising the effective worker budget from 61.77 to 104 GiB reduced elapsed time from 156.23 to 146.22 seconds. Both builds used parallel output.
+
+- Query profiles report output concurrency and time spent closing writers. Upgrade coordinators and workers together because the worker profile layout changed.
 
 - Short text searches, mixed Unicode case conversion and fixed-interval date arithmetic run faster. On 250,000 Parquet rows, median query time fell from 4.51 to 2.53 ms for `STRPOS`, from 29.72 to 22.72 ms for `UPPER` on mixed text and from 3.50 to 2.83 ms for `DATE_ADD`. The [function query suite](scripts/bench/function_suite.py) used one driver and five paired runs on macOS arm64 against `81f2d9ce`.
 

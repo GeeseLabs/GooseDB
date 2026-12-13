@@ -487,7 +487,8 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
     };
 
     emit_unmatched_right_rows(&steps, &mut sinks, &sink_kind, ordered, ctx)?;
-    let sink_result = collect_global_sink_result(sink_kind, sinks, ctx)?;
+    let mut schedule = None;
+    let sink_result = collect_global_sink_result(sink_kind, sinks, ordered, &mut schedule, ctx)?;
 
     let source_snapshot = source_metrics.snapshot();
     let metrics = if let Some(mut preserved) = preserved_source_metrics {
@@ -508,6 +509,9 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
         current_prof = step_profile_node(step, current_prof);
     }
 
+    if schedule.is_some() {
+        current_prof.metrics.output_schedule = schedule;
+    }
     Ok(PipelineResult {
         sink_result,
         profile: current_prof,

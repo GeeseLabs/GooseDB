@@ -270,8 +270,11 @@ fn test_object_store_sql_join_agg_and_limit_cancellation() {
     store.metrics().unwrap().reset();
     let lim_rows = run_sql(&ctx_opt, "SELECT f_id, f_amount FROM fact LIMIT 5");
     assert_eq!(lim_rows.len(), 5);
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    assert_eq!(store.metrics().unwrap().snapshot().inflight_current, 0);
+    let deadline = goose_vector::QueryDeadline::after_ms(Some(5000));
+    while store.metrics().unwrap().snapshot().inflight_current != 0 {
+        assert_ne!(deadline.remaining_ms(), Some(0), "prefetch did not stop");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

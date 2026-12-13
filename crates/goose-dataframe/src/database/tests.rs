@@ -709,7 +709,7 @@ fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
     });
 
     let url = format!("http://{addr}/data.parquet");
-    for _ in 0..2 {
+    let query = || {
         assert_eq!(
             rows(
                 &session,
@@ -717,9 +717,21 @@ fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
             ),
             vec![vec![ScalarValue::Int64(6)]]
         );
+    };
+    query();
+    {
+        let _scope = global.enter();
+        goose_io::run_io(async {
+            goose_io::caching::process_cache()
+                .unwrap()
+                .wait_for_scan_refills()
+                .await;
+        });
     }
+    let cold = stats().unwrap();
+    query();
     let warm = stats().unwrap();
-    assert!(warm.l1_hits + warm.l2_hits > after_local.l1_hits + after_local.l2_hits);
+    assert!(warm.l1_hits + warm.l2_hits > cold.l1_hits + cold.l2_hits);
 
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();

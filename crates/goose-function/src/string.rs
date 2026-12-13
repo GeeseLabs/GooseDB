@@ -467,64 +467,49 @@ fn append_repeated(out: &mut String, text: &str, count: usize) -> exn::Result<()
     Ok(())
 }
 
-enum Transform {
-    Edge {
-        count: ConcreteVector<Int64Type>,
-        left: bool,
-    },
-    Split(ConcreteVector<Utf8Type>, ConcreteVector<Int64Type>),
-    Replace(ConcreteVector<Utf8Type>, ConcreteVector<Utf8Type>),
-    Pad {
-        count: ConcreteVector<Int64Type>,
-        pad: Option<ConcreteVector<Utf8Type>>,
-        left: bool,
-    },
-    Repeat(ConcreteVector<Int64Type>),
-    Reverse,
+struct Transform<'a> {
+    len: usize,
+    input: ConcreteVector<Utf8Type>,
+    active: Option<&'a SelectivityVector>,
+    constant: bool,
 }
 
-impl Transform {
-    fn apply<'a>(
-        &'a self,
-        row: usize,
-        s: &'a str,
-        scratch: &'a mut String,
-    ) -> exn::Result<Option<&'a str>, FunctionError> {
-        scratch.clear();
-        Ok(match self {
-            Self::Edge { count, left } => count.get(row).map(|n| edge_slice(s, n.0, *left)),
-            Self::Split(delimiter, index) => delimiter
-                .get(row)
-                .zip(index.get(row))
-                .map(|(d, i)| split_part(s, d, i.0)),
-            Self::Replace(from, to) => match from.get(row).zip(to.get(row)) {
-                Some((f, t)) => Some(replace_into(s, f, t, scratch)?),
-                None => None,
-            },
-            Self::Pad { count, pad, left } => {
-                let pad = pad.as_ref().map_or(Some(" "), |v| v.get(row));
-                let Some((n, pad)) = count.get(row).zip(pad) else {
-                    return Ok(None);
-                };
-                let len = usize::try_from(n.0.max(0)).map_err(|_| string_overflow())?;
-                Some(pad_to(s, len, pad, *left, scratch)?)
+impl Transform<'_> {
+    // Dispatch once per batch. A transform may return an input slice or build
+    // its result in the scratch string reused across rows.
+    fn map(
+        &self,
+        apply: impl for<'s> Fn(
+            usize,
+            &'s str,
+            &'s mut String,
+        ) -> exn::Result<Option<&'s str>, FunctionError>,
+    ) -> exn::Result<Vector, FunctionError> {
+        let len = self.len;
+        let mut scratch = String::new();
+        if self.constant {
+            let value = apply(0, self.input.get(0).unwrap(), &mut scratch)?
+                .map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                    ScalarValue::Utf8(s.to_owned())
+                });
+            return Vector::new_constant(value, len)
+                .with_active_rows(self.active.and_then(SelectivityVector::bitmap))
+                .map_err(FunctionError::from_vector);
+        }
+        let mut out = StringViewBuilder::with_capacity(len);
+        for row in 0..len {
+            scratch.clear();
+            if self.active.is_none_or(|m| m.is_selected(row))
+                && let Some(s) = self.input.get(row)
+                && let Some(value) = apply(row, s, &mut scratch)?
+            {
+                out.try_append_str(value)
+                    .map_err(FunctionError::from_vector)?;
+            } else {
+                out.append_null();
             }
-            Self::Repeat(count) => {
-                let Some(n) = count.get(row) else {
-                    return Ok(None);
-                };
-                append_repeated(
-                    scratch,
-                    s,
-                    usize::try_from(n.0.max(0)).map_err(|_| string_overflow())?,
-                )?;
-                Some(scratch)
-            }
-            Self::Reverse => {
-                scratch.extend(s.chars().rev());
-                Some(scratch)
-            }
-        })
+        }
+        Ok(Vector::Flat(out.finish()))
     }
 }
 
@@ -569,47 +554,69 @@ fn eval_transform(
         v.downcast::<Int64Type>()
             .ok_or_else(|| FunctionError::type_mismatch("Expected integer").into())
     };
-    let input = text(args[0])?;
-    let op = match func {
-        Left | Right => Transform::Edge {
-            count: number(args[1])?,
-            left: func == Left,
-        },
-        SplitPart => Transform::Split(text(args[1])?, number(args[2])?),
-        Replace => Transform::Replace(text(args[1])?, text(args[2])?),
-        Lpad | Rpad => Transform::Pad {
-            count: number(args[1])?,
-            pad: args.get(2).map(|v| text(v)).transpose()?,
-            left: func == Lpad,
-        },
-        Repeat => Transform::Repeat(number(args[1])?),
-        Reverse => Transform::Reverse,
-        _ => unreachable!("text transformation"),
+    let batch = Transform {
+        len,
+        input: text(args[0])?,
+        active,
+        constant,
     };
-    let mut scratch = String::new();
-    if constant {
-        let value = op
-            .apply(0, input.get(0).unwrap(), &mut scratch)?
-            .map_or(ScalarValue::Null(DataType::Utf8), |s| {
-                ScalarValue::Utf8(s.to_owned())
-            });
-        return Vector::new_constant(value, len)
-            .with_active_rows(active.and_then(SelectivityVector::bitmap))
-            .map_err(FunctionError::from_vector);
-    }
-    let mut out = StringViewBuilder::with_capacity(len);
-    for row in 0..len {
-        if active.is_none_or(|m| m.is_selected(row))
-            && let Some(s) = input.get(row)
-            && let Some(value) = op.apply(row, s, &mut scratch)?
-        {
-            out.try_append_str(value)
-                .map_err(FunctionError::from_vector)?;
-        } else {
-            out.append_null();
+    match func {
+        Left | Right => {
+            let count = number(args[1])?;
+            batch.map(|row, s, _| Ok(count.get(row).map(|n| edge_slice(s, n.0, func == Left))))
         }
+        SplitPart => {
+            let delimiter = text(args[1])?;
+            let index = number(args[2])?;
+            batch.map(|row, s, _| {
+                Ok(delimiter
+                    .get(row)
+                    .zip(index.get(row))
+                    .map(|(d, i)| split_part(s, d, i.0)))
+            })
+        }
+        Replace => {
+            let from = text(args[1])?;
+            let to = text(args[2])?;
+            batch.map(|row, s, scratch| {
+                from.get(row)
+                    .zip(to.get(row))
+                    .map(|(f, t)| replace_into(s, f, t, scratch))
+                    .transpose()
+            })
+        }
+        Lpad | Rpad => {
+            let count = number(args[1])?;
+            let pad = args.get(2).map(|v| text(v)).transpose()?;
+            batch.map(|row, s, scratch| {
+                let pad = pad.as_ref().map_or(Some(" "), |v| v.get(row));
+                let Some((n, pad)) = count.get(row).zip(pad) else {
+                    return Ok(None);
+                };
+                let len = usize::try_from(n.0.max(0)).map_err(|_| string_overflow())?;
+                Ok(Some(pad_to(s, len, pad, func == Lpad, scratch)?))
+            })
+        }
+        Repeat => {
+            let count = number(args[1])?;
+            batch.map(|row, s, scratch| {
+                let Some(n) = count.get(row) else {
+                    return Ok(None);
+                };
+                append_repeated(
+                    scratch,
+                    s,
+                    usize::try_from(n.0.max(0)).map_err(|_| string_overflow())?,
+                )?;
+                Ok(Some(scratch))
+            })
+        }
+        Reverse => batch.map(|_, s, scratch| {
+            scratch.extend(s.chars().rev());
+            Ok(Some(scratch))
+        }),
+        _ => unreachable!("text transformation"),
     }
-    Ok(Vector::Flat(out.finish()))
 }
 
 fn valid_rows(nulls: &Option<Bitmap>, active: Option<&SelectivityVector>) -> Option<Bitmap> {
@@ -1163,7 +1170,7 @@ mod typed_text_tests {
     }
 
     #[test]
-    fn substring_propagates_dictionary_nulls_arguments_and_selection() {
+    fn slices_propagate_dictionary_nulls_arguments_and_selection() {
         use goose_vector::AlignedBuffer;
         use goose_vector::Bitmap;
         use goose_vector::DictionaryVector;
@@ -1194,6 +1201,13 @@ mod typed_text_tests {
         let start = Vector::new_constant(ScalarValue::Int64(2), 5);
         let mask =
             SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, true, true, false]));
+        for (func, expected) in [(ScalarFunc::Left, "é字"), (ScalarFunc::Right, "符😀")] {
+            let out =
+                eval_generic_string_func(func, &[&text, &length], Some(&mask), &DataType::Utf8, 5)
+                    .unwrap();
+            assert_eq!(out.get_scalar(0), ScalarValue::Utf8(expected.into()));
+            assert!((1..5).all(|i| out.is_null(i)));
+        }
         let eval = |args: &[&Vector]| {
             eval_generic_string_func(ScalarFunc::Substring, args, Some(&mask), &DataType::Utf8, 5)
                 .unwrap()

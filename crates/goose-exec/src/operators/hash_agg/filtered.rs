@@ -716,6 +716,90 @@ fn reduce_bools(values: &Bitmap, nulls: Option<&Bitmap>, and: bool) -> Option<bo
     seen.then_some(and)
 }
 
+// Bound temporary storage independently of the total number of groups.
+const MAX_BATCH_GROUPS: usize = 64;
+
+/// Borrow the ordering keys and keep only the winning (row, key index) for
+/// each group. Dictionary keys can have a different index from the input row.
+fn extreme_rows(
+    payload: &Value,
+    order: &Vector,
+    min: bool,
+    gids: Option<&[u32]>,
+    winners: &mut [Option<(usize, usize)>],
+) {
+    use goose_ir::types::OrderedF32;
+    use goose_ir::types::OrderedF64;
+
+    fn pick<T: Ord>(
+        rows: impl Iterator<Item = (usize, usize)>,
+        min: bool,
+        gids: Option<&[u32]>,
+        winners: &mut [Option<(usize, usize)>],
+        key: impl Fn(usize) -> T,
+    ) {
+        // Strict comparisons keep the first row on ties in both directions.
+        let wins = |next: &T, best: &T| if min { next < best } else { next > best };
+        if let Some(gids) = gids {
+            for (row, index) in rows {
+                let slot = &mut winners[gids[row] as usize];
+                if slot.is_none_or(|(_, prev)| wins(&key(index), &key(prev))) {
+                    *slot = Some((row, index));
+                }
+            }
+        } else {
+            winners[0] = rows
+                .map(|pair| (pair, key(pair.1)))
+                .reduce(|best, next| if wins(&next.1, &best.1) { next } else { best })
+                .map(|(pair, _)| pair);
+        }
+    }
+
+    let mut base = order;
+    while let Vector::Dictionary(dict) = base {
+        base = &dict.values;
+    }
+    let nullable = match payload {
+        Value::Literal(v) if v.is_null() => return,
+        Value::Column(v) if v.may_have_nulls() => Some(v),
+        Value::Column(_) | Value::Literal(_) => None,
+        Value::Compact { .. } => unreachable!("unfiltered input"),
+    };
+    let rows = (0..order.len()).filter(|&i| nullable.is_none_or(|v| !v.is_null(i)));
+    let Vector::Flat(keys) = base else {
+        // All valid rows reference the same constant.
+        for row in rows.filter(|&i| !order.is_null(i)) {
+            let group = gids.map_or(0, |g| g[row] as usize);
+            winners[group].get_or_insert((row, 0));
+            if gids.is_none() {
+                break;
+            }
+        }
+        return;
+    };
+    let valid = keys.nulls();
+    let rows = rows.filter_map(|row| {
+        if matches!(order, Vector::Flat(_)) {
+            valid
+                .is_none_or(|bits| bits.is_set(row))
+                .then_some((row, row))
+        } else {
+            order.decoded_row(row).map(|(_, index)| (row, index))
+        }
+    });
+    goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Decimal128, Date32, TimestampMicros] {
+        match keys {
+            #(FlatVector::Kind { values, .. } => pick(rows, min, gids, winners, |i| values[i]),)*
+            FlatVector::Boolean { values, .. } => pick(rows, min, gids, winners, |i| values.is_set(i)),
+            FlatVector::Float32 { values, .. } => pick(rows, min, gids, winners, |i| OrderedF32(values[i])),
+            FlatVector::Float64 { values, .. } => pick(rows, min, gids, winners, |i| OrderedF64(values[i])),
+            FlatVector::Utf8 { views, buffers, .. } => pick(rows, min, gids, winners, |i| views[i].as_str(buffers)),
+            FlatVector::Binary { views, buffers, .. } => pick(rows, min, gids, winners, |i| views[i].0.as_bytes(buffers)),
+            FlatVector::Variant { slices, arena, .. } => pick(rows, min, gids, winners, |i| slices[i].as_variant(arena.as_slice())),
+        }
+    })
+}
+
 pub(super) fn update(
     accs: &mut ColumnarAccs,
     n: usize,
@@ -762,6 +846,20 @@ pub(super) fn update(
                 let TypedAccCol::Fallback(slots) = col else {
                     unreachable!()
                 };
+                // New groups already have an empty slot. For small group sets,
+                // checking all states once can avoid visiting every input row.
+                if gids.is_some()
+                    && slots.len() < n
+                    && matches!(
+                        spec.func,
+                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
+                    )
+                    && slots
+                        .iter()
+                        .all(|slot| matches!(slot, AggSlot::Extended(state) if state.is_decided()))
+                {
+                    continue;
+                }
                 if gids.is_none()
                     && order_keys.is_empty()
                     && matches!(
@@ -771,6 +869,33 @@ pub(super) fn update(
                     && let [AggSlot::Extended(state)] = slots.as_mut_slice()
                 {
                     update_global_value(state, spec.func, value, selected.as_ref(), n, rows);
+                    continue;
+                }
+                if matches!(spec.func, AggFunc::ArgMin | AggFunc::ArgMax)
+                    && order_keys.is_empty()
+                    && rows.is_empty()
+                    && selected.is_none()
+                    && let Some(Value::Column(order)) = extra
+                    && order.len() == n
+                    && slots.len() <= MAX_BATCH_GROUPS
+                    && slots.len() < n
+                    && slots
+                        .iter()
+                        .all(|slot| matches!(slot, AggSlot::Extended(_)))
+                {
+                    let mut winners = [None; MAX_BATCH_GROUPS];
+                    extreme_rows(
+                        value,
+                        order,
+                        spec.func == AggFunc::ArgMin,
+                        gids,
+                        &mut winners[..slots.len()],
+                    );
+                    for (slot, winner) in slots.iter_mut().zip(winners.iter()) {
+                        if let (AggSlot::Extended(state), Some((row, _))) = (slot, winner) {
+                            state.add_input(value, extra.as_ref(), *row, &spec.input_type);
+                        }
+                    }
                     continue;
                 }
                 for i in 0..n {
@@ -939,6 +1064,71 @@ mod tests {
 
     use super::*;
     use crate::operators::tests::scalar_batch;
+
+    #[test]
+    fn batch_extrema_match_scalar_order_and_keep_first_tie() {
+        use ScalarValue::*;
+        use goose_ir::variant::VariantValue;
+
+        for (lo, hi) in [
+            (Boolean(false), Boolean(true)),
+            (Int64(i64::MIN), Int64(i64::MAX)),
+            (UInt64(0), UInt64(u64::MAX)),
+            (Float32(f32::INFINITY), Float32(f32::NAN)),
+            (Float64(-0.0), Float64(0.0)),
+            (Float64(f64::NEG_INFINITY), Float64(f64::NAN)),
+            (Decimal128(-121, 8, 2), Decimal128(42, 8, 2)),
+            (Utf8("a long out-of-line key".into()), Utf8("界".into())),
+            (Binary(vec![0, 255]), Binary(vec![255, 0])),
+            (
+                Variant(VariantValue::int(-1)),
+                Variant(VariantValue::int(9)),
+            ),
+        ] {
+            let ty = lo.data_type();
+            let keys = [hi.clone(), Null(ty.clone()), lo.clone(), lo, hi];
+            let flat = Vector::from_scalars(&ty, &keys).unwrap();
+            let constant = Vector::new_constant(keys[0].clone(), keys.len());
+            let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
+                values: Arc::new(flat.clone()),
+                indices: goose_vector::AlignedBuffer::from_slice(&[2, 4, 1, 0, 3]),
+                nulls: Some(Bitmap::from_bools(&[false, true, true, true, true])),
+            });
+            for mask in 0..32 {
+                let values: Vec<_> = (0..5)
+                    .map(|i| {
+                        if mask & (1 << i) == 0 {
+                            Null(DataType::Int64)
+                        } else {
+                            Int64(i)
+                        }
+                    })
+                    .collect();
+                let payload = Value::Column(Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+                ));
+                for min in [true, false] {
+                    for order in [&flat, &dictionary, &constant] {
+                        let groups = [1, 0, 1, 0, 1];
+                        for gids in [None, Some(groups.as_slice())] {
+                            let mut winners = [None; 3];
+                            extreme_rows(&payload, order, min, gids, &mut winners);
+                            for (group, winner) in winners.iter().enumerate() {
+                                let expected = (0..5)
+                                    .filter(|&i| gids.map_or(0, |g| g[i] as usize) == group)
+                                    .filter(|&i| !values[i].is_null() && !order.is_null(i))
+                                    .min_by(|&a, &b| {
+                                        let cmp = order.get_scalar(a).cmp(&order.get_scalar(b));
+                                        if min { cmp } else { cmp.reverse() }
+                                    });
+                                assert_eq!(winner.map(|(row, _)| row), expected, "{ty:?} {mask}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn boolean_reductions_ignore_invalid_bits_and_partial_words() {

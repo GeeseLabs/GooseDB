@@ -447,7 +447,7 @@ async fn remote_working_set_prefetch_survives_rotation_and_honors_scan_deadline(
     .await
     .unwrap();
     assert_eq!(data.unwrap()[0].len(), length as usize);
-    drop(cache.refill.slots.acquire(MAX_REFILL_BATCHES).await);
+    cache.wait_for_scan_refills().await;
     let cold = inner.gets.load(Ordering::Relaxed);
     for _ in 0..2 {
         let data = read().await.unwrap();
@@ -567,8 +567,7 @@ async fn sparse_holes_singleflight_admission_and_warm_recovery() {
     for i in 8..40 {
         cache.get_range(&key, (i * block) as u64, 11).await.unwrap();
     }
-    // Wait for asynchronous publication before measuring disk hits.
-    drop(cache.refill.slots.acquire(MAX_REFILL_BATCHES).await);
+    cache.wait_for_scan_refills().await;
     let primed = cache.stats().unwrap();
     for i in 8..40 {
         cache.get_range(&key, (i * block) as u64, 11).await.unwrap();

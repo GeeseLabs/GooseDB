@@ -397,8 +397,9 @@ async fn check_isolated_remote_cache() {
         "Mock S3 must have received AWS SigV4 signed requests with x-amz-security-token"
     );
 
-    // 3. Repeated query with different SQL text must hit `cache2` L1/L2 with ZERO additional S3 GET
-    //    requests!
+    // 3. A reader joining a pending fill can reuse the bytes without recording
+    // a tier hit. Measure the repeated query after publication.
+    process_cache().unwrap().wait_for_scan_refills().await;
     let gets_after_first = s3_state.get_requests.load(Ordering::Relaxed);
     let cache_before = process_cache().unwrap().stats().unwrap();
     let ctrl_q2 = control.clone();

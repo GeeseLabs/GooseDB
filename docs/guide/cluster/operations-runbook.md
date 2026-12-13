@@ -84,7 +84,7 @@ kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 The included manifests enforce:
 - **Pod Security Standards (`restricted`)**: `runAsNonRoot: true`, UID/GID `10001`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `defaultMode: 0400` on auth secrets.
 - **Zero-downtime drains**: `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`), `preStop: sleep 5` before `SIGTERM`, and `terminationGracePeriodSeconds: 40` (matching GooseDB's default `--drain-timeout-secs 25`).
-- **Automatic cgroup sizing**: Workers omit `--threads` so thread count, operator memory envelope (`50%` of container limit across 4 slots), and shuffle inbox cap (`15%` of container limit) adjust automatically when you resize pod requests/limits.
+- **Automatic cgroup sizing**: Workers omit `--threads` and `--memory-limit` so thread count, operator memory envelope (`50%` of container limit shared across stages), and shuffle inbox cap (`15%` of container limit) adjust automatically when you resize pod requests/limits.
 - **Network isolation (`networkpolicy.yaml`)**: Worker RPC port `9001` accepts traffic exclusively from `app: goose-coordinator` and peer `app: goose-worker` pods, while coordinator port `8080` serves client API, Console, probes, and worker registration/heartbeats.
 
 ## 3. Zero-Downtime Upgrades & Worker Protocol Compatibility

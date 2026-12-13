@@ -1228,6 +1228,26 @@ impl HashAggExec {
                     .dictionary
                     .upgrade()
                     .is_some_and(|previous| Arc::ptr_eq(&previous, &dict.values));
+            // Once every code is mapped, dense batches only need a lookup.
+            // A dictionary may have unused codes, so keep lazy insertion on misses.
+            if same_dictionary
+                && active_indices.is_empty()
+                && dict.nulls.is_none()
+                && dict.indices.len() == num_rows
+                && codes < active_n
+                && !hash_buf[codes..].contains(&u64::MAX)
+            {
+                let code_to_gid = &hash_buf[codes..];
+                gids_buf.clear();
+                gids_buf.extend(
+                    dict.indices
+                        .as_slice()
+                        .iter()
+                        .map(|&code| code_to_gid[code as usize] as u32),
+                );
+                *rows_seen += active_n;
+                return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
+            }
             if same_dictionary || codes < active_n {
                 let owned;
                 let flat = match dict.values.as_ref() {

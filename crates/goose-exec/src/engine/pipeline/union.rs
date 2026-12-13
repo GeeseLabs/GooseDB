@@ -576,8 +576,11 @@ pub(in crate::engine) fn execute_filtered_union(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    use parking_lot::Condvar;
 
     use super::*;
     use crate::config::ExecutionConfig;
@@ -707,6 +710,8 @@ mod tests {
 
     #[test]
     fn parallel_union_respects_live_pool_headroom_and_propagates_errors() {
+        let _workers =
+            MorselThreadPool::enter_worker(Some(Arc::new(MorselThreadPool::for_worker(2))));
         let cfg = ExecutionConfig::default();
         let catalog = HashMap::new();
         let pool = MemoryPool::new(100 * MIB as usize);
@@ -768,8 +773,8 @@ mod tests {
             union_extra_budget(&ctx2),
         )
         .expect("3 light branches admit up to 3-way concurrency");
-        let wave2_in_flight = AtomicUsize::new(0);
-        let wave2_max_in_flight = AtomicUsize::new(0);
+        let started = Mutex::new(0);
+        let both_started = Condvar::new();
         let flush2 = || {
             pool2.release(55 * MIB as usize);
             Ok(())
@@ -781,19 +786,20 @@ mod tests {
             &done,
             &flush2,
             &|idx, _| {
-                let cur = wave2_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-                wave2_max_in_flight.fetch_max(cur, Ordering::AcqRel);
-                std::thread::sleep(Duration::from_millis(20));
-                wave2_in_flight.fetch_sub(1, Ordering::AcqRel);
+                if pool2.reserved_bytes() == 0 {
+                    // Neither branch may finish until its sibling has started.
+                    let mut count = started.lock();
+                    *count += 1;
+                    both_started.notify_all();
+                    both_started.wait_while_for(&mut count, |n| *n < 2, Duration::from_secs(5));
+                    assert_eq!(*count, 2, "post-flush branches did not overlap");
+                }
                 Ok(dummy_profile(&format!("r-{idx}")))
             },
         )
         .expect("post-flush wave finishes");
         assert_eq!(profiles2.len(), 3);
-        assert!(
-            wave2_max_in_flight.load(Ordering::Acquire) >= 2,
-            "remaining branches must run in parallel after flush relieves pressure"
-        );
+        assert_eq!(started.into_inner(), 2);
 
         // Error propagation stops cleanly and surfaces the error.
         let schedule_err = schedule_from_estimates(
@@ -815,8 +821,6 @@ mod tests {
 
     #[test]
     fn union_passes_filters_through_nested_membership_joins() {
-        use std::sync::Arc;
-
         use goose_ir::Field;
         use goose_ir::ScalarValue;
         use goose_ir::TableScanSpec;

@@ -87,7 +87,7 @@ kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 - **存活与就绪探针**：Coordinator 暴露 `GET /healthz`（进程存活）与 `GET /readyz`（工作区加载完成且就绪；进入优雅排空后立即返回非就绪状态以便网关摘流）。
 - **受限 Pod 安全标准（`restricted`）**：启用 `runAsNonRoot: true`、UID/GID `10001`、`seccompProfile: RuntimeDefault`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`，并将密钥卷权限设为 `0400`。
 - **零停机滚动更新**：配置 `RollingUpdate`（`maxUnavailable: 0`、`maxSurge: 1`）、`SIGTERM` 前执行 `preStop: sleep 5`，以及 `terminationGracePeriodSeconds: 40`（大于 `goose` 默认的 `--drain-timeout-secs 25`）。
-- **cgroup 自动定容**：Worker 默认省略 `--threads` 与 `--memory-limit`，使执行线程数、算子内存池（容器上限的 `50%` 平分给 4 个槽位）与 Shuffle 收件箱上限（容器上限的 `15%`）随 Pod 资源规格自动缩放。
+- **cgroup 自动定容**：Worker 默认省略 `--threads` 与 `--memory-limit`，使执行线程数、算子内存池（容器上限的 `50%` 由并发阶段共享）与 Shuffle 收件箱上限（容器上限的 `15%`）随 Pod 资源规格自动缩放。
 - **网络策略隔离（`networkpolicy.yaml`）**：Worker RPC 端口 `9001` 仅允许 `app: goose-coordinator` 与同集群 `app: goose-worker` Pod 访问；Coordinator 端口 `8080` 承载客户端 API、Web Console、健康探针与 Worker 心跳注册。
 
 ## 3. 零停机升级与协议兼容性

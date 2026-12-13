@@ -158,6 +158,7 @@ pub(super) enum StreamStep {
     },
     NotIn(Box<super::not_in::Membership>),
     CandidateJoin(Box<super::witness::CandidateJoin>),
+    FinalExtrema(Box<super::witness::final_extrema::Join>),
     ElidedJoinProject {
         _filter_charge: MemoryReservation,
         left_indices: Option<Vec<usize>>,
@@ -192,6 +193,7 @@ impl StreamStep {
             Self::HashJoinProbe { table, .. } => ("HashJoinProbe", &table.metrics),
             Self::NotIn(join) => ("NotIn", &join.metrics),
             Self::CandidateJoin(join) => ("CandidateJoin", &join.metrics),
+            Self::FinalExtrema(join) => ("FinalExtrema", &join.metrics),
             Self::ElidedJoinProject { metrics, .. } => ("ElidedJoinProject", metrics),
             Self::RowNumbers { metrics, .. } => ("RowNumbers", metrics),
             Self::Limit { op, .. } => ("Limit", &op.metrics),
@@ -635,6 +637,27 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                 }
                 return Ok(());
             }
+            StreamStep::FinalExtrema(join) => {
+                let mut scratch =
+                    MemoryReservation::new(ctx.memory_pool.clone(), "Candidate extrema output");
+                let Some(batch) = join.emit(batch, &mut scratch)? else {
+                    return Ok(());
+                };
+                let out_bytes = track_flow_bytes.then(|| {
+                    let b = batch.decoded_bytes() as u64;
+                    join.metrics.add_output_bytes(b);
+                    b
+                });
+                goose_ir::timeline::output(|| (batch.active_rows(), None));
+                return apply_steps_and_feed_with_bytes(
+                    batch,
+                    out_bytes,
+                    &steps[idx + 1..],
+                    &mut join_scratches[idx + 1..],
+                    sink,
+                    ctx,
+                );
+            }
             StreamStep::CandidateJoin(join) => {
                 let mut mask =
                     MemoryReservation::new(ctx.memory_pool.clone(), "Candidate join selection");
@@ -996,6 +1019,7 @@ pub(super) fn step_profile_node(
             metrics: table.metrics.snapshot(),
             children: vec![child, right_profile.clone()],
         },
+        StreamStep::FinalExtrema(join) => join.profile(child),
         StreamStep::CandidateJoin(join) => join.profile(child),
         StreamStep::NotIn(join) => join.profile(child),
         StreamStep::ElidedJoinProject {

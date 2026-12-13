@@ -146,7 +146,7 @@ impl KeyRange {
     pub(crate) const MAX_FILTER_KEYS: usize = 8;
     /// A producer and its consumers agree on one bounded power-of-two word count.
     /// 16M 64-bit words (128 MiB, 1G bits) keep a Bloom over ~268M distinct keys at
-    /// 16 bits per key, below the 75% saturation cutoff, and fit one 256 MiB frame.
+    /// 4 bits per key, below the saturation cutoff, and fit one 256 MiB frame.
     /// Smaller builds still size proportionally via `capacity()`.
     pub(crate) const MAX_WORDS: usize = 1 << 24;
     /// Power-of-two word count for `rows` distinct keys, at most `MAX_WORDS`.
@@ -321,11 +321,18 @@ impl KeyRange {
             self.words.truncate(len);
             self.words.shrink_to_fit();
         }
-        let distinct: u64 = self.words.iter().map(|w| u64::from(w.count_ones())).sum();
         // A near-dense membership adds per-row work with little rejection.
         (if bloom {
-            distinct * 4 <= len as u64 * 64 * 3
+            // The three probes share a block. Estimate false positives per
+            // block before averaging, so a skewed fill cannot hide full blocks.
+            let sum: u64 = self
+                .words
+                .iter()
+                .map(|word| u64::from(word.count_ones()).pow(3))
+                .sum();
+            sum * 4 <= len as u64 * 64u64.pow(3) * 3
         } else {
+            let distinct: u64 = self.words.iter().map(|w| u64::from(w.count_ones())).sum();
             distinct * 2 <= self.max.abs_diff(self.min).saturating_add(1)
         })
         .then(|| goose_ir::ScanKeySet {
@@ -1313,8 +1320,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M9 adds the `RightSemi` join type to physical plans.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M9");
+/// X3MA adds optional output scheduling counters to the operator profile.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MA");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -25,15 +26,37 @@ use crate::VectorError;
 struct ProcessCharges {
     active: AtomicUsize,
     idle_buffers: AtomicUsize,
+    worker_limits: Mutex<Vec<usize>>,
+    largest_worker: AtomicUsize,
+}
+
+// Updates happen only at worker startup and shutdown. Reservation hot paths
+// read the largest active envelope and charge the same process counter.
+#[derive(Debug)]
+struct WorkerLimit {
+    limit: usize,
+    charged: Arc<ProcessCharges>,
+}
+
+impl Drop for WorkerLimit {
+    fn drop(&mut self) {
+        let mut limits = self.charged.worker_limits.lock().unwrap();
+        let idx = limits.iter().position(|&n| n == self.limit).unwrap();
+        limits.swap_remove(idx);
+        self.charged
+            .largest_worker
+            .store(limits.iter().copied().max().unwrap_or(0), Ordering::Release);
+    }
 }
 
 struct ContextBudget(Option<ContainerMemory>);
 
 /// Shared budget for query reservations, managed cache tiers and memory-backed spill.
-/// The other half of a finite cgroup limit covers the runtime, allocator, scan/decode
-/// buffers, page cache and other allocations outside operator reservations.
+/// Automatic sizing leaves half the cgroup for untracked allocations. A larger
+/// worker budget opts into a smaller margin while keeping shared accounting.
 #[derive(Debug, Clone)]
 pub struct ContainerMemory {
+    worker: Option<Arc<WorkerLimit>>,
     limit: usize,
     charged: Arc<ProcessCharges>,
 }
@@ -42,6 +65,7 @@ impl ContainerMemory {
     fn for_host(host: &GlobalContext) -> Arc<ContextBudget> {
         host.extension_or_init(|ctx| {
             ContextBudget(ctx.cgroup_memory_limit_bytes().map(|bytes| Self {
+                worker: None,
                 limit: bytes / 2,
                 charged: Arc::default(),
             }))
@@ -50,6 +74,26 @@ impl ContainerMemory {
 
     pub fn current() -> Option<Self> {
         Self::for_host(&GlobalContext::current()).0.clone()
+    }
+
+    /// Register a worker root for its lifetime. Several workers share the
+    /// largest active budget, never the sum. Existing cache and codec handles
+    /// see the same aggregate ceiling, while automatic pool sizes stay fixed.
+    pub fn for_worker(requested: usize) -> Option<Self> {
+        let host = GlobalContext::current();
+        let mut budget = Self::for_host(&host).0.clone()?;
+        let limit = requested.min(host.cgroup_memory_limit_bytes()?);
+        if limit > budget.limit {
+            let charged = &budget.charged;
+            let mut limits = charged.worker_limits.lock().unwrap();
+            limits.push(limit);
+            charged.largest_worker.fetch_max(limit, Ordering::Release);
+            budget.worker = Some(Arc::new(WorkerLimit {
+                limit,
+                charged: charged.clone(),
+            }));
+        }
+        Some(budget)
     }
 
     /// Forks runtime services for an embedded database while sharing the accounting
@@ -78,14 +122,22 @@ impl ContainerMemory {
     }
 
     pub fn limit(&self) -> usize {
+        self.worker
+            .as_ref()
+            .map_or(self.limit, |worker| worker.limit)
+    }
+
+    fn shared_limit(&self) -> usize {
         self.limit
+            .max(self.charged.largest_worker.load(Ordering::Acquire))
     }
 
     pub fn try_reserve(&self, bytes: usize, owner: &str) -> exn::Result<(), VectorError> {
         // Keep enough space for a writer to encode the batch that frees an
         // operator reservation. The physical total still cannot exceed limit.
-        let reserve = (self.limit / 16).min(8 << 20) / 4096 * 4096;
-        self.try_reserve_to(bytes, self.limit - reserve, owner)
+        let limit = self.shared_limit();
+        let reserve = (limit / 16).min(8 << 20) / 4096 * 4096;
+        self.try_reserve_to(bytes, limit - reserve, owner)
     }
 
     /// Spill codec allocations may consume the reserved workspace. They still
@@ -95,7 +147,7 @@ impl ContainerMemory {
         bytes: usize,
         owner: &str,
     ) -> exn::Result<(), VectorError> {
-        self.try_reserve_to(bytes, self.limit, owner)
+        self.try_reserve_to(bytes, self.shared_limit(), owner)
     }
 
     fn try_reserve_to(
@@ -152,8 +204,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workers_share_one_envelope_with_existing_io_and_restore_it_on_release() {
+        let host = GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(Some(4096))
+            .build();
+        let _host = host.enter();
+        let io = ContainerMemory::current().unwrap();
+        let small = ContainerMemory::for_worker(3072).unwrap();
+        let large = ContainerMemory::for_worker(8192).unwrap();
+        let same = ContainerMemory::for_worker(4096).unwrap();
+        assert_eq!(io.limit(), 2048);
+        assert_eq!(large.limit(), 4096);
+        small.try_reserve(3072, "stage").unwrap();
+        drop(large);
+        io.try_reserve_spill_workspace(1024, "codec").unwrap();
+        assert!(same.try_reserve(1, "other stage").is_err());
+        io.release(1024);
+        drop(same);
+        assert!(io.try_reserve(1, "other").is_err());
+        small.release(3072);
+        drop(small);
+        assert!(io.try_reserve(2049, "after shutdown").is_err());
+    }
+
+    #[test]
     fn spill_workspace_can_make_progress_without_exceeding_the_total() {
         let budget = ContainerMemory {
+            worker: None,
             limit: 1 << 20,
             charged: Arc::default(),
         };
@@ -214,6 +291,7 @@ mod tests {
     #[test]
     fn idle_buffers_have_a_bounded_allowance_separate_from_query_reservations() {
         let budget = ContainerMemory {
+            worker: None,
             limit: 1024,
             charged: Default::default(),
         };
@@ -228,6 +306,7 @@ mod tests {
     #[test]
     fn concurrent_reservations_share_the_envelope_until_released() {
         let budget = ContainerMemory {
+            worker: None,
             limit: 100,
             charged: Default::default(),
         };

@@ -1083,6 +1083,8 @@ mod tests {
                 Err(e) => panic!("shuffle request did not reach backend: {e}"),
             }
         };
+        // Accepted sockets can inherit the listener's nonblocking mode on macOS.
+        connection.set_nonblocking(false).unwrap();
         connection
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
