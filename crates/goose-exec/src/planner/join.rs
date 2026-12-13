@@ -205,28 +205,34 @@ impl PhysicalPlanner<'_> {
                 broadcast_threshold,
                 num_workers,
             );
-            let right_bcast = (!matches!(join_type, JoinType::Right | JoinType::Full))
-                .then(|| {
-                    goose_ir::stats::broadcast_exchange_cost(
-                        r_est.broadcast_bytes,
-                        l_est.est_bytes,
-                        Some(repart_full),
-                        broadcast_threshold,
-                        num_workers,
-                    )
-                })
-                .flatten();
-            let left_bcast = matches!(join_type, JoinType::Inner | JoinType::Right)
-                .then(|| {
-                    goose_ir::stats::broadcast_exchange_cost(
-                        l_est.broadcast_bytes,
-                        r_est.est_bytes,
-                        Some(repart_full),
-                        broadcast_threshold,
-                        num_workers,
-                    )
-                })
-                .flatten();
+            let right_bcast = (!matches!(
+                join_type,
+                JoinType::Right | JoinType::RightSemi | JoinType::Full
+            ))
+            .then(|| {
+                goose_ir::stats::broadcast_exchange_cost(
+                    r_est.broadcast_bytes,
+                    l_est.est_bytes,
+                    Some(repart_full),
+                    broadcast_threshold,
+                    num_workers,
+                )
+            })
+            .flatten();
+            let left_bcast = matches!(
+                join_type,
+                JoinType::Inner | JoinType::Right | JoinType::RightSemi
+            )
+            .then(|| {
+                goose_ir::stats::broadcast_exchange_cost(
+                    l_est.broadcast_bytes,
+                    r_est.est_bytes,
+                    Some(repart_full),
+                    broadcast_threshold,
+                    num_workers,
+                )
+            })
+            .flatten();
             let expect_broadcast_right = (join_type == JoinType::LeftMarkIn
                 && input_keys.is_empty())
                 || right_bcast
@@ -234,76 +240,81 @@ impl PhysicalPlanner<'_> {
             let expect_broadcast_left =
                 !expect_broadcast_right && left_bcast.is_some_and(|lc| lc < repart_full);
 
-            let (mut l_keys, mut r_keys): (Vec<_>, Vec<_>) =
-                if same_key_types(input_keys, &l_logical_schema, &r_logical_schema) {
-                    input_keys.iter().cloned().unzip()
+            if expect_broadcast_right {
+                // Broadcasting right preserves left's partitioning straight through to the parent
+                // without imposing this join's own hash keys on either side.
+                let mapped = if preferred.is_empty() {
+                    Vec::new()
                 } else {
-                    Default::default()
+                    map_preferred_to_join_side(
+                        preferred,
+                        join_type,
+                        true,
+                        &l_logical_schema,
+                        &r_logical_schema,
+                        schema,
+                        input_keys,
+                        left,
+                        sizes,
+                        num_workers,
+                    )
                 };
-            let mut l_ben = Some(l_est.est_bytes);
-            let mut r_ben = Some(r_est.est_bytes);
-
-            if !preferred.is_empty() && expect_broadcast_right {
-                // Broadcasting right preserves left's partitioning straight through to the parent.
-                let mapped = map_preferred_to_join_side(
-                    preferred,
-                    join_type,
-                    true,
-                    &l_logical_schema,
-                    &r_logical_schema,
-                    schema,
-                    input_keys,
-                    left,
-                    sizes,
-                    num_workers,
-                );
-                if !mapped.is_empty() {
-                    l_keys = mapped;
-                    l_ben =
-                        Some(parent_benefit.map_or(l_est.est_bytes, |b| b.min(l_est.est_bytes)));
+                let l_ben = (!mapped.is_empty())
+                    .then(|| parent_benefit.map_or(l_est.est_bytes, |b| b.min(l_est.est_bytes)));
+                (mapped, l_ben, Vec::new(), None)
+            } else if expect_broadcast_left {
+                // Broadcasting left preserves right's partitioning straight through to the parent
+                // without imposing this join's own hash keys on either side.
+                let mapped = if preferred.is_empty() {
+                    Vec::new()
+                } else {
+                    map_preferred_to_join_side(
+                        preferred,
+                        join_type,
+                        false,
+                        &l_logical_schema,
+                        &r_logical_schema,
+                        schema,
+                        input_keys,
+                        right,
+                        sizes,
+                        num_workers,
+                    )
+                };
+                let r_ben = (!mapped.is_empty())
+                    .then(|| parent_benefit.map_or(r_est.est_bytes, |b| b.min(r_est.est_bytes)));
+                (Vec::new(), None, mapped, r_ben)
+            } else {
+                let (mut l_keys, mut r_keys): (Vec<_>, Vec<_>) =
+                    if same_key_types(input_keys, &l_logical_schema, &r_logical_schema) {
+                        input_keys.iter().cloned().unzip()
+                    } else {
+                        Default::default()
+                    };
+                if !preferred.is_empty()
+                    && input_keys.len() > 1
+                    && join_type != JoinType::Full
+                    && !l_keys.is_empty()
+                    && let Some((pref_idx, true)) = preferred_join_indices(
+                        preferred,
+                        input_keys,
+                        join_type,
+                        &l_logical_schema,
+                        &r_logical_schema,
+                        schema,
+                        left,
+                        right,
+                        sizes,
+                        num_workers,
+                    )
+                {
+                    // Propagate the parent-aligned high-NDV join subset down to children so
+                    // multi-hop Join/Agg/Union inputs align once instead of re-shuffling here.
+                    l_keys = pref_idx.iter().map(|&i| input_keys[i].0.clone()).collect();
+                    r_keys = pref_idx.iter().map(|&i| input_keys[i].1.clone()).collect();
                 }
-            } else if !preferred.is_empty() && expect_broadcast_left {
-                // Broadcasting left preserves right's partitioning straight through to the parent.
-                let mapped = map_preferred_to_join_side(
-                    preferred,
-                    join_type,
-                    false,
-                    &l_logical_schema,
-                    &r_logical_schema,
-                    schema,
-                    input_keys,
-                    right,
-                    sizes,
-                    num_workers,
-                );
-                if !mapped.is_empty() {
-                    r_keys = mapped;
-                    r_ben =
-                        Some(parent_benefit.map_or(r_est.est_bytes, |b| b.min(r_est.est_bytes)));
-                }
-            } else if !preferred.is_empty()
-                && input_keys.len() > 1
-                && join_type != JoinType::Full
-                && !l_keys.is_empty()
-                && let Some((pref_idx, true)) = preferred_join_indices(
-                    preferred,
-                    input_keys,
-                    join_type,
-                    &l_logical_schema,
-                    &r_logical_schema,
-                    schema,
-                    left,
-                    right,
-                    sizes,
-                    num_workers,
-                )
-            {
-                // Propagate the parent-aligned high-NDV join subset down to children so
-                // multi-hop Join/Agg/Union inputs align once instead of re-shuffling here.
-                l_keys = pref_idx.iter().map(|&i| input_keys[i].0.clone()).collect();
-                r_keys = pref_idx.iter().map(|&i| input_keys[i].1.clone()).collect();
+                (l_keys, Some(l_est.est_bytes), r_keys, Some(r_est.est_bytes))
             }
-            (l_keys, l_ben, r_keys, r_ben)
         } else {
             (Vec::new(), None, Vec::new(), None)
         };
@@ -1136,10 +1147,15 @@ fn map_preferred_to_join_side(
     if preferred.is_empty() || join_type == JoinType::Full {
         return Vec::new();
     }
-    if to_left && join_type == JoinType::Right {
+    if to_left && matches!(join_type, JoinType::Right | JoinType::RightSemi) {
         return Vec::new();
     }
-    if !to_left && !matches!(join_type, JoinType::Inner | JoinType::Right) {
+    if !to_left
+        && !matches!(
+            join_type,
+            JoinType::Inner | JoinType::Right | JoinType::RightSemi
+        )
+    {
         return Vec::new();
     }
     let probe_schema = if to_left { l_schema } else { r_schema };
@@ -1157,19 +1173,27 @@ fn map_preferred_to_join_side(
                 let r_slot = out_slot - l_schema.len();
                 on.iter().find_map(|(l, r)| {
                     (goose_ir::properties::column_slot(r, r_schema) == Some(r_slot)
-                        && goose_ir::properties::column_slot(l, l_schema).is_some())
+                        && goose_ir::properties::column_slot(l, l_schema).is_some()
+                        && l.data_type(l_schema)
+                            .ok()
+                            .is_some_and(|lt| r.data_type(r_schema).ok() == Some(lt)))
                     .then(|| l.clone())
                 })
             } else {
                 None
             }
+        } else if join_type == JoinType::RightSemi {
+            r_schema.fields.get(out_slot).map(goose_ir::col_ref)
         } else if out_slot >= l_schema.len() {
             let r_slot = out_slot - l_schema.len();
             r_schema.fields.get(r_slot).map(goose_ir::col_ref)
         } else if join_type == JoinType::Inner {
             on.iter().find_map(|(l, r)| {
                 (goose_ir::properties::column_slot(l, l_schema) == Some(out_slot)
-                    && goose_ir::properties::column_slot(r, r_schema).is_some())
+                    && goose_ir::properties::column_slot(r, r_schema).is_some()
+                    && l.data_type(l_schema)
+                        .ok()
+                        .is_some_and(|lt| r.data_type(r_schema).ok() == Some(lt)))
                 .then(|| r.clone())
             })
         } else {
@@ -1232,7 +1256,15 @@ fn preferred_join_indices(
         let Some(out_slot) = goose_ir::properties::column_slot(pref, out_schema) else {
             continue;
         };
-        let matched = if join_type == JoinType::Right {
+        let matched = if join_type == JoinType::RightSemi {
+            (out_slot < r_schema.len())
+                .then_some(out_slot)
+                .and_then(|r_slot| {
+                    exchange_keys.iter().position(|(_, r)| {
+                        goose_ir::properties::column_slot(r, r_schema) == Some(r_slot)
+                    })
+                })
+        } else if join_type == JoinType::Right {
             out_slot.checked_sub(l_schema.len()).and_then(|r_slot| {
                 exchange_keys.iter().position(|(_, r)| {
                     goose_ir::properties::column_slot(r, r_schema) == Some(r_slot)
@@ -1266,7 +1298,8 @@ fn preferred_join_indices(
     let mut ndv = 1u64;
     let mut allow_repart = true;
     for &i in &sub_idx {
-        let (plan, key, key_schema) = if join_type == JoinType::Right {
+        let (plan, key, key_schema) = if matches!(join_type, JoinType::Right | JoinType::RightSemi)
+        {
             (right, &exchange_keys[i].1, r_schema)
         } else {
             (left, &exchange_keys[i].0, l_schema)
