@@ -264,8 +264,8 @@ async function copyExample() {
           <p class="home-lead">
             {{
               isZh
-                ? '一套引擎，通吃单进程与云端集群。'
-                : 'One engine to run them all — from a single process to a cloud flock.'
+                ? '一套引擎，从一只鹅到一群鹅。'
+                : 'One engine to run them all — from a single goose to a flock.'
             }}
           </p>
           <div class="home-actions">
