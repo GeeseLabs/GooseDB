@@ -83,16 +83,16 @@ quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes 
 | `workspace:override` | 提交作业或校验工作区时提供非空的 `workspace` |
 | `notebook:read` | 列出、读取笔记本并检查数据源版本 |
 | `notebook:write` | 保存和删除笔记本 |
-| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/cluster/autoscaler`、`/api/v1/workers/{id}`（查看槽位或排空）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant*` 请求头 |
+| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/cluster/autoscaler`、`/api/v1/workers/{id}`（查看槽位或排空）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant` 请求头 |
 
 写入语句读取源表时还需 `query:read`。校验空工作区可使用查询权限或工作区覆盖权限。`--read-only` 禁止 SQL 写入、非空工作区覆盖和笔记本修改。
 
 > [!NOTE]
 > 引擎当前未实现的其余 SQL 写关键字（如 `ALTER`、`UPDATE`、`DELETE`、`MERGE`）在 HTTP 鉴权层同样归入 `query:write` 作用域拦截，拥有 `query:write` 的请求通过鉴权后会由 SQL Binder 明确拒绝。
 
-- **多租户 WFQ 权重与作业归属**：非管理员仅能访问自己的作业（访问他人作业返回 `404`），`idempotency_key` 按调用方与工作区摘要严格隔离。每个租户按加权公平队列（WFQ，`weight` 范围 `1..=10_000`，默认 `100`）成比例分配 CPU 时间片、对象存储并发读取与 Worker 槽位；启用认证时，仅拥有 `cluster:admin` 的网关可传入 `X-Goose-Tenant` 与 `X-Goose-Tenant-Weight` 请求头覆写租户标识与权重（否则返回 `403`）。
-- **租户资源配额**：单次作业的 `memory_limit`、`timeout_ms` 与 `max_scan_bytes` 取 `min(服务端上限, 调用方配额, 请求参数)`；超出 `max_concurrency` 时返回 HTTP `429`（附 `Retry-After: 1`）。
-- **HTTP、Worker TCP 与 TLS 边界**：服务端拒绝缺失或重复的 `Host`、`Origin`、`Authorization`、`Content-Type`、`Content-Length` 与 `X-Goose-Tenant*` 头（`400`），拦截非法 `Origin` / `Origin: null` 与跨站回环请求（`403`），强制 JSON 请求体声明 `Content-Type: application/json`（`415`），限制 Worker 认证前握手帧不超过 `64 KiB`（最大 `256` 并发连接），并要求 `--cors-allow-origin` 指定精确来源（拒绝通配符 `*`）。生产环境建议在 Ingress 或反向代理层终止 HTTPS。
+- **多租户标签与作业归属**：非管理员仅能访问自己的作业（访问他人作业返回 `404`），`idempotency_key` 按调用方与工作区摘要严格隔离。每个租户标签（`tenant_id`）用于公平调度分组与指标归因；启用认证时，仅拥有 `cluster:admin` 的网关可传入 `X-Goose-Tenant` 请求头覆写租户标识（否则返回 `403`）。
+- **租户资源配额**：单次作业的 `limits`（`memory_limit`、`timeout_ms`、`max_scan_bytes`）取 `min(服务端上限, 调用方配额, 请求参数)`；超出 `max_concurrency` 时返回 HTTP `429`（附 `Retry-After: 1`）。
+- **HTTP、Worker TCP 与 TLS 边界**：服务端拒绝缺失或重复的 `Host`、`Origin`、`Authorization`、`Content-Type`、`Content-Length` 与 `X-Goose-Tenant` 头（`400`），拦截非法 `Origin` / `Origin: null` 与跨站回环请求（`403`），强制 JSON 请求体声明 `Content-Type: application/json`（`415`），限制 Worker 认证前握手帧不超过 `64 KiB`（最大 `256` 并发连接），并要求 `--cors-allow-origin` 指定精确来源（拒绝通配符 `*`）。生产环境建议在 Ingress 或反向代理层终止 HTTPS。
 
 ## 服务端挂载策略与作业归属
 

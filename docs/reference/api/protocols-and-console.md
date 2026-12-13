@@ -4,9 +4,9 @@
 
 ## HTTP API (`/api/v1/jobs` Control & Data Planes)
 
-Transport limits cap each coordinator listener at `256` concurrent connections, a `15 s` I/O timeout, `64 KiB` of headers, and a `16 MiB` request body. JSON `POST` routes require `Content-Type: application/json` (`415`); duplicate critical HTTP headers return `400`, and foreign `Origin` headers or DNS-rebinding loopback `Host` headers return `403`.
+Transport limits isolate external client connections (`256`) from internal worker connections (`256`) so slow external peers cannot block worker registration or tunnel setup. Each connection enforces a `15 s` I/O timeout, `64 KiB` header limit, and `16 MiB` request body limit. JSON `POST`/`PATCH`/`PUT` routes require `Content-Type: application/json` (`415`); duplicate critical HTTP headers return `400`, and foreign `Origin` headers or DNS-rebinding loopback `Host` headers return `403`.
 
-When client authentication is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer`, or `403` on missing scope). Internal worker routes use separate cluster credentials. Overriding `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) or `X-Goose-Tenant-Weight` (`1..=10000`, default `100`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback or `--insecure-no-auth` coordinators honor tenant headers directly.
+When client authentication is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer`, or `403` on missing scope). Internal worker routes use separate cluster credentials. Overriding `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback or `--insecure-no-auth` coordinators honor `X-Goose-Tenant` directly.
 
 For access to a specific job or a submission with `inputs`, send the original `X-Goose-Coordinator-Id` header. A mismatched coordinator returns HTTP 409 before looking up those IDs. A submission can bind previously materialized results with `"inputs":{"prior":"job_01ARZ3NDEKTSV4RRFFQ69G5FAV"}`. Job ownership, availability, row limits and byte limits apply.
 
@@ -142,13 +142,10 @@ Automation scripts or `curl` callers without a browser `Origin` header should st
 
 ## Embedded Web Console
 
-`GET /` serves a self-contained air-gapped HTML bundle (`crates/goose-control/assets/console.html`) with zero external network requests, `Paper` / `Slate` / `Dark` themes, `Cmd/Ctrl+K` navigation, configurable auto-refresh (`Off` to `30s`), and an in-memory/`sessionStorage` Bearer token unlock modal.
+`GET /` serves a self-contained air-gapped HTML bundle (`crates/goose-control/assets/console.html`) with zero external network requests, `Paper` / `Slate` / `Dark` themes, `Cmd/Ctrl+K` navigation, configurable auto-refresh (`Off` to `30s`), posture awareness (`sandbox.read_only`, `job_store_tier`, `notebooks_enabled`), actionable error guidance, and an in-memory/`sessionStorage` Bearer token unlock modal. Legacy `#overview`, `#sources`, and `#cache` hash routes redirect automatically.
 
-| View | Capabilities |
+| Workspace | Capabilities |
 | --- | --- |
-| **Overview** | Coordinator liveness/readiness, sandbox posture, worker/slot/cache KPIs, `1m`–`1h` recent query list with profile click-through, and client connection snippets. |
-| **SQL Studio** *(default)* |<ul><li>Multi-tab CodeMirror SQL editor with multi-cell notebook mode, live catalog autocomplete, mount tree browser, and curated SQL templates.</li><li>Goosefile Workspace drawer supporting `Check`, `Plan`, and `Format` (`POST /api/v1/workspaces/validate`).</li><li>Sequential multi-statement execution with partial-result preservation, inline syntax diagnostics, live progress polling, and active job cancellation.</li><li>Viewport-windowed `/results` grid with column distribution sparklines, CSV/JSONL/TSV/JSON exports, and on-demand execution profile / optimizer trace drawers for slow (`>= 2 s`), spilled, or distributed queries.</li></ul> |
-| **Jobs & Batch** | State-filtered job queue (`QUEUED` through `CANCELLED`), live progress counters, cancellation, paged result viewer, and profile links. |
-| **Data Sources** | Searchable catalog and mount explorer, 25-row table previews, `.goose` and Iceberg file-fragmentation diagnostics, and one-click `OPTIMIZE`. |
-| **Cluster** | Worker health probes, live per-worker task and L1 cache charts, graceful worker drain (`cluster:admin`), and WFQ slot-arbitration timelines (`GET /api/v1/workers/{id}`). |
-| **Cache** | Coordinator and worker two-tier L1 RAM / L2 disk `cache2` hit ratios and capacity diagnostics (`cache` in `GET /api/v1/cluster`). |
+| **SQL** *(default)* |<ul><li>Collapsible left sidebar with the searchable Catalog/Mount tree (schema, samples, maintenance stats) and `.goose.sql` Notebooks (`notebooks_enabled=false` hides Notebooks automatically).</li><li>Multi-tab CodeMirror SQL editor with `Cmd/Ctrl+Enter` execution, live catalog autocomplete, Goosefile Workspace drawer (`Check`, `Plan`, `Format` via `POST /api/v1/workspaces/validate`), and read-only guardrails (`--read-only` hides write actions and workspace overrides).</li><li>Viewport-windowed `/results` grid with column distribution sparklines, CSV/JSONL/TSV/JSON exports, and on-demand execution profile / optimizer trace drawers (plus offline profile HTML export).</li></ul> |
+| **Jobs** | State-filtered cursor-paginated job history (`QUEUED` through `CANCELLED`), live progress counters, cancellation, paged result viewer, and profile links (scoped to caller `owner_subject` unless `cluster:admin`). |
+| **Cluster** | Unified coordinator posture bar (`Read-Only`, `Job Store`, limits, and live reload via `POST /api/v1/cluster/reload`), worker list with graceful drain and slot-arbitration drawer (`GET /api/v1/workers/{id}`), autoscaler demand, and L1/L2 object cache hit ratios. |

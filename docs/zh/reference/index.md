@@ -8,10 +8,11 @@ source: /reference/index
 
 本节提供 GooseDB 的扁平技术规格查阅手册，涵盖声明式 `Goosefile` 工作区语法、SQL 类型与语义规则、命令行与语言客户端接口、开放表/文件格式及 Coordinator HTTP 协议。面向任务的上手流程请参阅 [用户指南](/zh/guide/)。
 
-## 配置与工作区
+## 稳定契约与配置
 
 | 页面 | 涵盖内容 |
 | --- | --- |
+| [v1.0 稳定接口与约定契约](/zh/reference/stability) | 五大产品不变量、Tier 1/2/3 兼容分层、`bsize` 单位规则、C11 前缀兼容与公开 `GOOSE_*` 环境变量白名单 |
 | [Workspace DSL (`Goosefile`)](/zh/reference/workspace-dsl) | 声明式 Catalog 挂载、作用域凭据（S3 / 阿里云 OSS ECS RAM Role / GCS / Azure / OAuth2）、会话参数、`goose workspace` 子命令以及受信任宿主与远程作业安全策略 |
 
 ## SQL 语言与函数

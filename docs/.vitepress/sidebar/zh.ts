@@ -21,6 +21,7 @@ export const navZh: DefaultTheme.NavItem[] = [
     activeMatch: '^/zh/reference/',
     items: [
       { text: '参考手册总览', link: '/zh/reference/' },
+      { text: 'v1.0 稳定接口与约定', link: '/zh/reference/stability' },
       { text: 'Workspace DSL (Goosefile)', link: '/zh/reference/workspace-dsl' },
       { text: 'SQL 类型与语法 (EN)', link: '/reference/sql/data-types' },
       { text: 'SQL 函数索引 (EN)', link: '/reference/sql/functions' },
@@ -88,6 +89,7 @@ export const sidebarZh: DefaultTheme.Sidebar = {
       text: '参考手册',
       items: [
         { text: '参考手册总览', link: '/zh/reference/' },
+        { text: 'v1.0 稳定接口与约定', link: '/zh/reference/stability' },
         { text: 'Workspace DSL (Goosefile)', link: '/zh/reference/workspace-dsl' },
       ],
     },

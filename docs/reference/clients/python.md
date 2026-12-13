@@ -12,23 +12,22 @@ Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib
 
 | Function / Signature | Return Type | Description |
 | --- | --- | --- |
-| `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None, compute=None)` | `Database` \| `RemoteSession` | Opens an embedded `Database` (`:memory:`, `.goose` path, directory, or `sample://`) or returns a `RemoteSession` when `uri` starts with `http://` or `https://`. |
+| `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None, compute=None)` | `Database` \| `RemoteSession` | Opens an embedded `Database` (`:memory:`, `.goose` path, directory, or `sample://`) or returns a `RemoteSession` when `uri` starts with `http://` or `https://`. |
 | `pygoose.connect(*, flock, compute=None, read_only=False)` | `FlockSession` | Join a shared/managed Flock by object or name. Opening or closing the session does not own the Flock lifecycle. |
 | `pygoose.sql(sql, params=None)` | `QueryResult` | Executes `sql` in an isolated in-memory `Database` and returns the final statement's streaming `QueryResult`. |
 | `pygoose.version()` | `str` | Returns the linked `libgoose_dataframe` semantic version string (for example `"0.1.0"`). |
 
 ## `Database` & `Session` (Embedded Engine)
 
-`Database` owns a shared buffer pool, morsel scheduler, and base catalog, plus a default `Session`. Call `db.session(...)` to create isolated Copy-on-Write child sessions with independent workspace overlays, temporary tables, memory caps, and WFQ tenant weights. Both `Database` and `Session` support Python context managers (`with ... as s:`).
+`Database` owns a shared buffer pool, morsel scheduler, and base catalog, plus a default `Session`. Call `db.session(...)` to create isolated Copy-on-Write child sessions with independent workspace overlays, temporary tables, memory caps, and tenant labels. Both `Database` and `Session` support Python context managers (`with ... as s:`).
 
 ### Constructors & Properties
 
 | Signature / Property | Type | Description |
 | --- | --- | --- |
-| `Database(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, compute=None)` | `Database` | Opens embedded storage. Omitting `scratch_dir` performs zero local disk writes; setting it enables `<scratch_dir>/spill` and `<scratch_dir>/cache`. |
-| `db.session(*, memory_limit_bytes=None, num_threads=None, read_only=False, tenant_id=None, tenant_weight=None)` | `Session` | Forks an isolated session sharing `db`'s storage caches and thread pool. |
-| `.tenant_id` | `str` | Read-only WFQ tenant tag (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`). |
-| `.tenant_weight` | `int` | Read-only WFQ scheduling weight (`1..=10000`, default `100`). |
+| `Database(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, compute=None)` | `Database` | Opens embedded storage. Omitting `scratch_dir` performs zero local disk writes; setting it enables `<scratch_dir>/spill` and `<scratch_dir>/cache`. |
+| `db.session(*, memory_limit_bytes=None, num_threads=None, read_only=False, tenant_id=None)` | `Session` | Forks an isolated session sharing `db`'s storage caches and thread pool. |
+| `.tenant_id` | `str` | Read-only tenant label (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`). |
 
 ### Flock sessions
 

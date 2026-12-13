@@ -21,6 +21,7 @@ export const navEn: DefaultTheme.NavItem[] = [
     activeMatch: '^/reference/',
     items: [
       { text: 'Overview', link: '/reference/' },
+      { text: 'v1.0 Stability & Contracts', link: '/reference/stability' },
       { text: 'SQL & Types', link: '/reference/sql/data-types' },
       { text: 'Functions Index', link: '/reference/sql/functions' },
       { text: 'CLI & Config', link: '/reference/cli' },
@@ -86,7 +87,10 @@ export const sidebarEn: DefaultTheme.Sidebar = {
   '/reference/': [
     {
       text: 'Reference',
-      items: [{ text: 'Overview', link: '/reference/' }],
+      items: [
+        { text: 'Overview', link: '/reference/' },
+        { text: 'v1.0 Stability & contracts', link: '/reference/stability' },
+      ],
     },
     {
       text: 'SQL',

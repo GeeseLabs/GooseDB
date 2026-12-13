@@ -7,6 +7,12 @@ description: Complete technical reference for GooseDB SQL, built-in functions, C
 
 Technical specifications for GooseDB's SQL dialect, built-in functions, `goose` CLI, `Goosefile` Workspace DSL, embedded and remote clients, storage formats, HTTP Jobs API, and terminology.
 
+## Stability & Contracts
+
+| Page | Covers |
+| --- | --- |
+| [v1.0 Stability & Interface Contracts](/reference/stability) | Five product invariants, Tier 1/2/3 SemVer commitments, `bsize` unit rules, C11 `struct_size` evolution, and public `GOOSE_*` env allowlist |
+
 ## SQL
 
 | Page | Covers |
@@ -21,7 +27,7 @@ Technical specifications for GooseDB's SQL dialect, built-in functions, `goose` 
 
 | Page | Covers |
 | --- | --- |
-| [CLI Reference (`goose`)](/reference/cli) | All 7 subcommands (`sql`, `serve`, `worker`, `profile`, `config`, `job`, `workspace`), flags, `goose.toml`, output modes, exit codes, and REPL dot-commands |
+| [CLI Reference (`goose`)](/reference/cli) | All 8 subcommands (`sql`, `serve`, `worker`, `profile`, `config`, `job`, `flock`, `workspace`), flags, `goose.toml`, output modes, exit codes, and REPL dot-commands |
 | [Workspace DSL (`Goosefile`)](/reference/workspace-dsl) | Declarative mounts, scoped secrets, session settings, and `TrustedHost` vs `RemoteUntrusted` security boundaries |
 
 ## Client SDKs & Embedded ABI

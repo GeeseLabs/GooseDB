@@ -2,7 +2,9 @@
 
 `.goose` is GooseDB's single-file, multi-table columnar container format with atomic dual-root commits, page-aligned stripes, and encoded-domain predicate pushdown. Use `.goose` files for self-contained local working sets, immutable analytical snapshots, and single-object remote datasets that open in one tail range read.
 
-> **Binary wire specification**: For the v1 byte layout, 80-byte root slots, FlatBuffers catalog delta chains, `PGI1` page headers, skip-index bitmaps, and compatibility fixtures, see [`.goose` v1 Wire Specification](/architecture/goose-format-spec).
+> **v1.0 Stability Boundary**: `.goose` v1 is stabilized as an **immutable single-table columnar data file** (including native `GOOSE` DataFiles inside Apache Iceberg v2/v3 tables). Mutable single-file multi-table database updates (`OPTIMIZE DATABASE` / in-place catalog delta chains) are deprecated and excluded from the `1.x` format stability contract. See [v1.0 Stability & Interface Contracts](/reference/stability).
+>
+> **Binary wire specification**: For the v1 byte layout, 80-byte root slots, FlatBuffers metadata, `PGI1` page headers, skip-index bitmaps, and compatibility fixtures, see [`.goose` v1 Wire Specification](/architecture/goose-format-spec).
 
 ## When to Use `.goose`
 
@@ -65,9 +67,10 @@ With `ENCODING 'auto'`, the writer samples up to three pages per stripe and sele
 | `ENCODING` | Compatible SQL Column Types |
 | --- | --- |
 | `auto`, `plain`, `frame` | All SQL types |
-| `dictionary` | All types except `Null` (used when a stripe has `<= 4,096` distinct values) |
-| `for` | Signed/unsigned integers, `Date32`, `TimestampMicros`, `Decimal(1..=18, s)` |
+| `dictionary` | All types except `Null` (up to `65,536` distinct values per stripe) |
+| `for`, `pfor` | Signed/unsigned integers, `Date32`, `TimestampMicros`, `Decimal(1..=18, s)` (`pfor` uses 1,024-lane transposed patched frame-of-reference) |
 | `delta`, `rle` | Signed/unsigned integers except `UInt64`, `Date32`, `TimestampMicros`, `Decimal(1..=18, s)` |
+| `alp` | `Float32`, `Float64` (lossless adaptive decimal-scaled floating-point codec) |
 | `byte_stream_split` | Signed/unsigned integers, `Float32`, `Float64`, `Date32`, `TimestampMicros`, `Decimal(1..=38, s)` |
 
 ## Multi-Level Scan Pruning
