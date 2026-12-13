@@ -863,22 +863,11 @@ fn try_build_existence_int_bitset(
         }));
     }
 
-    let span = min_k.abs_diff(max_k);
-    // An existence bitset is 1 bit/key (32x denser than Direct u32 slots and ~200x denser than
-    // a chained DomainU64 hash table), so allow up to 1 GiB when the memory pool permits.
-    const MAX_EXISTENCE_BITSET_BYTES: usize = 1024 * 1024 * 1024;
-    let max_bitset_bytes = max_direct_bytes.min(MAX_EXISTENCE_BITSET_BYTES);
-    let max_words = max_bitset_bytes / 8;
-    if max_words == 0 || span / 64 >= max_words as u64 {
+    let Some(bitset_bytes) =
+        super::lookup::existence_bitset_bytes(min_k.abs_diff(max_k), valid_cnt, max_direct_bytes)
+    else {
         return Ok(None);
-    }
-    let num_words = (span / 64 + 1) as usize;
-    let bitset_bytes = num_words.saturating_mul(8);
-    // Keep bitsets compact relative to raw key storage; sparse domains fall back to hashing.
-    let density_cap = valid_cnt.saturating_mul(8).max(4096);
-    if bitset_bytes > max_bitset_bytes || bitset_bytes > density_cap {
-        return Ok(None);
-    }
+    };
 
     reservation.resize(input_bytes.saturating_add(bitset_bytes))?;
     let parallel_fill = use_parallel_scan && eval_keys.len() >= 2 && valid_cnt >= 16_384;
