@@ -52,6 +52,7 @@ use crate::spill_buffer::BatchStream;
 pub(super) enum DriverSourcePlan<'plan> {
     Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
     Grace(Box<GraceSource>),
+    CoPartitionedAggJoin(Box<super::CoPartitionedJoinSource>),
     Materialized(BatchStream, Arc<Schema>),
     Table {
         source: Arc<dyn TableSource>,
@@ -92,6 +93,15 @@ pub(super) fn prepare_driver_source<'plan>(
         PipelineSource::Grace { source, profile } => {
             let metrics = source.metrics.clone();
             Ok((DriverSourcePlan::Grace(source), metrics, None, *profile))
+        }
+        PipelineSource::CoPartitionedAggJoin { source, profile } => {
+            let metrics = source.tables.join_metrics().clone();
+            Ok((
+                DriverSourcePlan::CoPartitionedAggJoin(source),
+                metrics,
+                None,
+                *profile,
+            ))
         }
         PipelineSource::Table {
             scan_table,

@@ -47,6 +47,7 @@ use self::execute::execute_grouping_filtered_inner;
 pub(super) use self::partial::try_execute_partial_for_shuffle;
 pub(super) use self::standard::aggregate_spill_coordinator;
 pub(super) use self::standard::configure_parallel_groups;
+pub(super) use self::standard::finalize_standard_grouping_states;
 pub(super) use self::unique_bypass::partial_agg_group_count;
 use super::ExecutionContext;
 use super::pipeline::PipelineSinkKind;

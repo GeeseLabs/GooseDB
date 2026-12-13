@@ -649,7 +649,7 @@ pub(super) fn execute_standard_grouping(
     Ok((pipe_res.profile, out_batches, agg_exec))
 }
 
-pub(super) fn finalize_standard_grouping_states(
+pub(in crate::engine) fn finalize_standard_grouping_states(
     agg_exec: &Arc<HashAggExec>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
     state_pairs: Vec<(DriverAggState, MemoryReservation)>,

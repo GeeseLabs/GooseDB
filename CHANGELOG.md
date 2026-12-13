@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Equijoins over two pure group-deduplicating single-stage `HashAgg` or `Distinct` subplans whose group keys match the join keys 1-to-1 with identical non-float types now execute via co-partitioned radix aggregation and per-partition direct hash-table probing (`HashJoinExec (..., co-partitioned)`), eliminating redundant build-side hash table construction and DRAM random probes while preserving runtime filter pushdown and spilling cleanly to Grace join under tight memory budgets.
+
 - **Breaking change**. HTTP v1 clients now read history and profiles from `GET /api/v1/jobs`. Poll `GET /api/v1/jobs/{id}?wait_ms=1000` for progress and use DELETE on the job to cancel. Send POST to the job's `column-stats` resource with `{}` for all rows or a filter specification.
 - **Breaking change**. Read table maintenance from `GET /api/v1/tables/{name}` and validate workspaces with `POST /api/v1/workspaces/validate`. Use `GET /api/v1/workers/{id}` for slots and PATCH with `{"state":"draining"}` for drain. Read cache and autoscaler metrics from `GET /api/v1/cluster`. The retired routes return 404.
 - Job deadlines now produce `FAILED` with `timeout` (HTTP 504 for direct errors). User cancellation and unattached live streams produce `CANCELLED` with `cancelled` (HTTP 409).

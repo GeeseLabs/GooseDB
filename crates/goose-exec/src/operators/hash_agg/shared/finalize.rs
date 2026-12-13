@@ -324,7 +324,7 @@ impl RadixFinalizeStats {
         self.preagg_bails.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_partition(&self, rehashes: u64, alloc_bytes: usize) {
+    pub(in super::super) fn record_partition(&self, rehashes: u64, alloc_bytes: usize) {
         self.parts.fetch_add(1, Ordering::Relaxed);
         self.rehashes.fetch_add(rehashes, Ordering::Relaxed);
         self.alloc_bytes
@@ -897,7 +897,7 @@ pub(in super::super) fn finalize_radix(
     }
 }
 
-fn split_locals_parallel<K: GroupKeyStore>(
+pub(in super::super) fn split_locals_parallel<K: GroupKeyStore>(
     locals: Vec<AggHashTable<K>>,
     num_drivers: usize,
     radix_partitions: usize,
@@ -920,7 +920,7 @@ fn split_locals_parallel<K: GroupKeyStore>(
     Ok(per_part)
 }
 
-fn update_accs_from_stage(
+pub(in super::super) fn update_accs_from_stage(
     accs: &mut ColumnarAccs,
     gids: &[u32],
     arg_cols: Vec<Option<StageCol>>,
