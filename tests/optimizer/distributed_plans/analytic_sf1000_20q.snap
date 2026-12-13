@@ -1,0 +1,103 @@
+---
+source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
+---
+=== A01_star_8_tables ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Join+Scan(dim_channel)), Inner(k=1,b=R,Join+Scan(dim_promo)), Inner(k=1,b=R,Join+Scan(dim_store)), Inner(k=1,b=R,Join+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_item)), Inner(k=1,b=R,Scan(dim_customer)+Scan(dim_address))] aggs=[S]
+  w=4  ex=10(H:5,B:5,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Join+B:dim_promo), Inner(k=1,b=R,Join+B:dim_store), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,Scan(fact_store)+B:dim_item), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+  w=16 ex=10(H:5,B:5,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Join+B:dim_promo), Inner(k=1,b=R,Join+B:dim_store), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,Scan(fact_store)+B:dim_item), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+  w=64 ex=10(H:5,B:5,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Join+B:dim_promo), Inner(k=1,b=R,Join+B:dim_store), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,Scan(fact_store)+B:dim_item), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+=== A02_snowflake_10_tables ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_channel)), Inner(k=1,b=R,Join+Scan(dim_promo)), Inner(k=1,b=R,Join+Scan(dim_store)), Inner(k=1,b=R,Join+Scan(dim_item)), Inner(k=2,b=R,Join+Scan(fact_returns)), Inner(k=1,b=R,Join+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_store)+Join), Inner(k=1,b=R,Scan(dim_address)+Join), Inner(k=1,b=R,Scan(dim_customer)+Scan(dim_demographics))] aggs=[S]
+  w=4  ex=15(H:11,B:4,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Join+B:dim_promo), Inner(k=1,b=R,Join+B:dim_store), Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=2,b=R,H(2):fact_returns+H(2):Join), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,H(1):fact_store+H(1):Join), Inner(k=1,b=R,H(1):dim_address+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_demographics)] aggs=[F,P]
+  w=16 ex=15(H:11,B:4,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Join+B:dim_promo), Inner(k=1,b=R,Join+B:dim_store), Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=2,b=R,H(2):fact_returns+H(2):Join), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,H(1):fact_store+H(1):Join), Inner(k=1,b=R,H(1):dim_address+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_demographics)] aggs=[F,P]
+  w=64 ex=15(H:11,B:4,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Join+B:dim_promo), Inner(k=1,b=R,Join+B:dim_store), Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=2,b=R,H(2):fact_returns+H(2):Join), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,H(1):fact_store+H(1):Join), Inner(k=1,b=R,H(1):dim_address+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_demographics)] aggs=[F,P]
+=== A03_full_12_tables ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(dim_item)+Join), Inner(k=1,b=R,Scan(dim_store)+Join), Inner(k=1,b=R,Scan(dim_address)+Join), Inner(k=1,b=R,Scan(dim_demographics)+Join), Inner(k=1,b=R,Scan(dim_customer)+Join), Inner(k=2,b=R,Scan(fact_returns)+Join), Inner(k=2,b=R,Scan(fact_catalog)+Join), Inner(k=2,b=R,Scan(fact_web)+Join), Inner(k=1,b=R,Join+Scan(dim_date)), Inner(k=1,b=R,Join+Scan(dim_channel)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_promo))] aggs=[S]
+  w=4  ex=19(H:16,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):dim_item+H(1):Join), Inner(k=1,b=R,H(1):dim_store+H(1):Join), Inner(k=1,b=R,H(1):dim_address+H(1):Join), Inner(k=1,b=R,H(1):dim_demographics+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):Join), Inner(k=2,b=R,H(2):fact_returns+H(2):Join), Inner(k=2,b=R,H(2):fact_catalog+Join), Inner(k=2,b=R,H(2):fact_web+H(2):Join), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Scan(fact_store)+B:dim_promo)] aggs=[F,P]
+  w=16 ex=19(H:16,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):dim_item+H(1):Join), Inner(k=1,b=R,H(1):dim_store+H(1):Join), Inner(k=1,b=R,H(1):dim_address+H(1):Join), Inner(k=1,b=R,H(1):dim_demographics+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):Join), Inner(k=2,b=R,H(2):fact_returns+H(2):Join), Inner(k=2,b=R,H(2):fact_catalog+Join), Inner(k=2,b=R,H(2):fact_web+H(2):Join), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Scan(fact_store)+B:dim_promo)] aggs=[F,P]
+  w=64 ex=19(H:16,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):dim_item+H(1):Join), Inner(k=1,b=R,H(1):dim_store+H(1):Join), Inner(k=1,b=R,H(1):dim_address+H(1):Join), Inner(k=1,b=R,H(1):dim_demographics+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):Join), Inner(k=2,b=R,H(2):fact_returns+H(2):Join), Inner(k=2,b=R,H(2):fact_catalog+Join), Inner(k=2,b=R,H(2):fact_web+H(2):Join), Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,Join+B:dim_channel), Inner(k=1,b=R,Scan(fact_store)+B:dim_promo)] aggs=[F,P]
+=== A04_left_smaller_hash_repart ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+Join), Inner(k=1,b=R,Scan(dim_customer)+Scan(dim_address))] aggs=[F,P]
+  w=4  ex=5(H:5,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+  w=16 ex=5(H:5,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+  w=64 ex=5(H:5,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+=== A05_medium_build_broadcast_scale ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+Scan(dim_demographics)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_item))] aggs=[F,P]
+  w=4  ex=5(H:5,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):dim_demographics), Inner(k=1,b=R,H(1):fact_store+H(1):dim_item)] aggs=[F,P]
+  w=16 ex=5(H:5,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):dim_demographics), Inner(k=1,b=R,H(1):fact_store+H(1):dim_item)] aggs=[F,P]
+  w=64 ex=5(H:5,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):dim_demographics), Inner(k=1,b=R,H(1):fact_store+H(1):dim_item)] aggs=[F,P]
+=== A06_three_channel_union_left_join ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_date)), Left(k=2,b=R,Scan(fact_store)+Scan(fact_returns)), Inner(k=1,b=R,Scan(fact_catalog)+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_web)+Scan(dim_date))] aggs=[S]
+  w=4  ex=6(H:3,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
+  w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
+  w=64 ex=6(H:3,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
+=== A07_grouped_full_outer_presence ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Full(k=2,b=R,Agg(S)+Agg(S)), LSemi(k=1,b=R,Scan(fact_store)+Scan(dim_date)), LSemi(k=1,b=R,Scan(fact_catalog)+Scan(dim_date))] aggs=[S,S,S]
+  w=4  ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), LSemi(k=1,b=R,Scan(fact_store)+B:dim_date), LSemi(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
+  w=16 ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), LSemi(k=1,b=R,Scan(fact_store)+B:dim_date), LSemi(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
+  w=64 ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), LSemi(k=1,b=R,Scan(fact_store)+B:dim_date), LSemi(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
+=== A08_shared_cte_same_key ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date)), Inner(k=1,b=R,Cte+Cte)] aggs=[S] cte=(defs:1,refs:[Any,Any])
+  w=4  ex=2(H:1,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Cte(H(1))+Cte(H(1)))] aggs=[F,P] cte=(defs:1,refs:[H(1),H(1)])
+  w=16 ex=2(H:1,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Cte(H(1))+Cte(H(1)))] aggs=[F,P] cte=(defs:1,refs:[H(1),H(1)])
+  w=64 ex=2(H:1,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Cte(H(1))+Cte(H(1)))] aggs=[F,P] cte=(defs:1,refs:[H(1),H(1)])
+=== A09_shared_cte_different_keys ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date)), Inner(k=1,b=R,Agg(S)+Agg(S)), Inner(k=1,b=R,Cte+Scan(dim_customer)), Inner(k=1,b=R,Cte+Scan(fact_returns))] aggs=[S,S] cte=(defs:1,refs:[Any,Any])
+  w=4  ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Agg(S)+Agg(F)), Inner(k=1,b=R,H(1):Cte+H(1):dim_customer), Inner(k=1,b=R,H(1):Cte+H(1):fact_returns)] aggs=[S,F,P] cte=(defs:1,refs:[Any,Any])
+  w=16 ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Agg(S)+Agg(F)), Inner(k=1,b=R,H(1):Cte+H(1):dim_customer), Inner(k=1,b=R,H(1):Cte+H(1):fact_returns)] aggs=[S,F,P] cte=(defs:1,refs:[Any,Any])
+  w=64 ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Agg(S)+Agg(F)), Inner(k=1,b=R,H(1):Cte+H(1):dim_customer), Inner(k=1,b=R,H(1):Cte+H(1):fact_returns)] aggs=[S,F,P] cte=(defs:1,refs:[Any,Any])
+=== A10_multihop_join_agg_alignment ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=2,b=R,Scan(fact_store)+Join), Inner(k=1,b=R,Scan(fact_catalog)+Scan(dim_customer))] aggs=[S]
+  w=4  ex=3(H:3,B:0,S:0,RR:0) joins=[Inner(k=2,b=R,H(1):fact_catalog+Join), Inner(k=1,b=R,H(1):fact_store+H(1):dim_customer)] aggs=[S]
+  w=16 ex=3(H:3,B:0,S:0,RR:0) joins=[Inner(k=2,b=R,H(1):fact_catalog+Join), Inner(k=1,b=R,H(1):fact_store+H(1):dim_customer)] aggs=[S]
+  w=64 ex=3(H:3,B:0,S:0,RR:0) joins=[Inner(k=2,b=R,H(1):fact_catalog+Join), Inner(k=1,b=R,H(1):fact_store+H(1):dim_customer)] aggs=[S]
+=== A11_union_to_join ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+Scan(dim_customer))] aggs=[F,P]
+  w=4  ex=2(H:2,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+H(1):dim_customer)] aggs=[F,P]
+  w=16 ex=2(H:2,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+H(1):dim_customer)] aggs=[F,P]
+  w=64 ex=2(H:2,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+H(1):dim_customer)] aggs=[F,P]
+=== A12_stacked_witness_exists_not_exists ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LAnti(k=1,b=L:Mem,Join+Scan(fact_store)), RSemi(k=1,b=R,Scan(fact_store)+Scan(dim_customer))]
+  w=4  ex=3(H:3,B:0,S:0,RR:0) joins=[LAnti(k=1,b=R,Join+H(1):fact_store), RSemi(k=1,b=R,H(1):fact_store+H(1):dim_customer)]
+  w=16 ex=3(H:3,B:0,S:0,RR:0) joins=[LAnti(k=1,b=R,Join+H(1):fact_store), RSemi(k=1,b=R,H(1):fact_store+H(1):dim_customer)]
+  w=64 ex=3(H:3,B:0,S:0,RR:0) joins=[LAnti(k=1,b=R,Join+H(1):fact_store), RSemi(k=1,b=R,H(1):fact_store+H(1):dim_customer)]
+=== A13_rollup_topn ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+Scan(dim_store)), Inner(k=1,b=R,Join+Scan(dim_item)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date))] aggs=[R,P] topn
+  w=4  ex=7(H:4,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,Agg(P)+B:dim_store), Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[P,R,F,RP] cte=(defs:1,refs:[Any,Any]) topn
+  w=16 ex=7(H:4,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,Agg(P)+B:dim_store), Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[P,R,F,RP] cte=(defs:1,refs:[Any,Any]) topn
+  w=64 ex=7(H:4,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,Agg(P)+B:dim_store), Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[P,R,F,RP] cte=(defs:1,refs:[Any,Any]) topn
+=== A14_multi_distinct_grouping_sets ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_item)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_store))] aggs=[S]
+  w=4  ex=4(H:3,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=1,b=R,Scan(fact_store)+B:dim_store)] aggs=[S]
+  w=16 ex=4(H:3,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=1,b=R,Scan(fact_store)+B:dim_store)] aggs=[S]
+  w=64 ex=4(H:3,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):dim_item), Inner(k=1,b=R,Scan(fact_store)+B:dim_store)] aggs=[S]
+=== A15_window_partition_limit ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) aggs=[S] win=[G:Lim]
+  w=4  ex=1(H:1,B:0,S:0,RR:0) aggs=[F,P] win=[G:Lim]
+  w=16 ex=1(H:1,B:0,S:0,RR:0) aggs=[F,P] win=[G:Lim]
+  w=64 ex=1(H:1,B:0,S:0,RR:0) aggs=[F,P] win=[G:Lim]
+=== A16_mixed_outer_semi_anti ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+Scan(fact_web)), LSemi(k=1,b=R,Join+Scan(dim_customer)), Inner(k=1,b=R,Join+Scan(dim_date)), Left(k=2,b=R,Scan(fact_store)+Scan(fact_returns))] aggs=[S]
+  w=4  ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[F,P]
+  w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[F,P]
+  w=64 ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[F,P]
+=== A17_cross_side_or_disjunction ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_store)+Join), Inner(k=1,b=R,Scan(dim_customer)+Scan(dim_address))] aggs=[S]
+  w=4  ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,H(1):fact_store+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+  w=16 ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,H(1):fact_store+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+  w=64 ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,H(1):fact_store+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]
+=== A18_eager_partial_agg ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+Scan(dim_store)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date))] aggs=[F,P]
+  w=4  ex=3(H:1,B:2,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+B:dim_store), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
+  w=16 ex=3(H:1,B:2,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+B:dim_store), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
+  w=64 ex=3(H:1,B:2,S:0,RR:0) joins=[Inner(k=1,b=R,Agg(P)+B:dim_store), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
+=== A19_non_equi_and_right_join ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Right(k=0,b=R,Scan(fact_returns)+Scan(dim_date))] aggs=[S]
+  w=4  ex=2(H:1,B:1,S:0,RR:0) joins=[Left(k=0,b=R,Scan(dim_date)+B:fact_returns)] aggs=[F,P]
+  w=16 ex=2(H:1,B:1,S:0,RR:0) joins=[Left(k=0,b=R,Scan(dim_date)+B:fact_returns)] aggs=[F,P]
+  w=64 ex=2(H:1,B:1,S:0,RR:0) joins=[Left(k=0,b=R,Scan(dim_date)+B:fact_returns)] aggs=[F,P]
+=== A20_coerced_key_distinct_union_topn ===
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_catalog)+Scan(dim_item)), Inner(k=1,b=R,Scan(fact_web)+Scan(dim_item))] dist=[G] topn
+  w=4  ex=4(H:1,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,Scan(fact_catalog)+B:dim_item), Inner(k=1,b=R,Scan(fact_web)+B:dim_item)] dist=[G,P] topn
+  w=16 ex=4(H:1,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,Scan(fact_catalog)+B:dim_item), Inner(k=1,b=R,Scan(fact_web)+B:dim_item)] dist=[G,P] topn
+  w=64 ex=4(H:1,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,Scan(fact_catalog)+B:dim_item), Inner(k=1,b=R,Scan(fact_web)+B:dim_item)] dist=[G,P] topn

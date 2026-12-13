@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod comparison_semantics;
+mod distributed_plan_golden;
 mod dynamic_pivot;
 mod optimizer_plans;
 #[path = "../common/rows.rs"]

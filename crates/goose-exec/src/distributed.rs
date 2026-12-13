@@ -40,6 +40,7 @@ pub mod transport;
 pub use cluster::Coordinator;
 pub use cluster::WorkerNode;
 pub use cluster::WorkerTunnelDispatcher;
+pub use cluster::verify_plan_layouts;
 
 mod inbox;
 mod packed;
