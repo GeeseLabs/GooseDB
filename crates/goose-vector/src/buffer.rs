@@ -657,6 +657,39 @@ impl<T: Copy + Default + Send + Sync + 'static> MutableBuffer<T> {
         unsafe { std::slice::from_raw_parts_mut(self.raw.ptr.as_ptr(), self.len) }
     }
 
+    /// Returns the remaining uninitialized capacity as a slice of `MaybeUninit<T>` so callers
+    /// (including parallel builders) can write directly into disjoint chunks without a prior
+    /// single-threaded zero-fill pass.
+    pub fn spare_capacity_mut(&mut self) -> &mut [std::mem::MaybeUninit<T>] {
+        let spare = self.raw.cap - self.len;
+        if spare == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self.len <= self.raw.cap`, `&mut self` guarantees exclusive access, and the
+        // region `[self.len..self.raw.cap]` lies within `self.raw`'s aligned allocation (or is
+        // validly aligned for a ZST).
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.raw
+                    .ptr
+                    .as_ptr()
+                    .add(self.len)
+                    .cast::<std::mem::MaybeUninit<T>>(),
+                spare,
+            )
+        }
+    }
+
+    /// Sets the buffer length after initializing elements through [`Self::spare_capacity_mut`].
+    ///
+    /// # Safety
+    /// `new_len` must be `<= self.capacity()`, and every element in `0..new_len` must be
+    /// initialized.
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.raw.cap);
+        self.len = new_len;
+    }
+
     pub fn freeze(self) -> AlignedBuffer<T> {
         let ptr = if self.len == 0 {
             NonNull::dangling()
@@ -867,6 +900,36 @@ mod tests {
         assert_eq!(buffer.as_slice(), &["", ""]);
         buffer.resize(5, "new");
         assert_eq!(buffer.freeze().as_slice(), &["", "", "new", "new", "new"]);
+    }
+
+    #[test]
+    fn spare_capacity_mut_populates_uninitialized_slots_and_preserves_alignment() {
+        let mut empty = MutableBuffer::<u64>::with_capacity(0);
+        assert!(empty.spare_capacity_mut().is_empty());
+
+        let mut buf = MutableBuffer::<u64>::with_capacity(6);
+        buf.push(10);
+        buf.push(20);
+        let spare = buf.spare_capacity_mut();
+        assert_eq!(spare.len(), 4);
+        spare[..3].write_copy_of_slice(&[30, 40, 50]);
+        // SAFETY: slots 0..2 were pushed and 2..5 were initialized above.
+        unsafe {
+            buf.set_len(5);
+        }
+        let frozen = buf.freeze();
+        assert_eq!(frozen.as_slice(), &[10, 20, 30, 40, 50]);
+        assert_eq!(frozen.as_ptr() as usize % CACHE_LINE_ALIGN, 0);
+
+        let mut zst = MutableBuffer::<()>::with_capacity(4);
+        assert_eq!(zst.spare_capacity_mut().len(), 4);
+        zst.spare_capacity_mut()
+            .fill(std::mem::MaybeUninit::new(()));
+        // SAFETY: all 4 ZST elements were initialized above.
+        unsafe {
+            zst.set_len(4);
+        }
+        assert_eq!(zst.freeze().len(), 4);
     }
 
     #[test]

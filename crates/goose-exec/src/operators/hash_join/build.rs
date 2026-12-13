@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem::MaybeUninit;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
@@ -85,7 +85,7 @@ fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
     total_rows: usize,
     drivers: usize,
 ) -> MutableBuffer<T> {
-    let mut out = MutableBuffer::<T>::zeroed(total_rows);
+    let mut out = MutableBuffer::<T>::with_capacity(total_rows);
     if total_rows == 0 {
         return out;
     }
@@ -94,36 +94,52 @@ fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
         MorselThreadPool::effective_workers(total_rows, std::mem::size_of::<T>().max(4), drivers);
     let workers = eff_drivers.min(slices.len()).max(1);
     if workers <= 1 {
-        let dst = out.as_mut_slice();
+        let dst = &mut out.spare_capacity_mut()[..total_rows];
         let mut off = 0usize;
         for s in slices {
-            dst[off..off + s.len()].copy_from_slice(s);
+            dst[off..off + s.len()].write_copy_of_slice(s);
             off += s.len();
+        }
+        assert_eq!(off, total_rows, "parallel_copy_slices row count mismatch");
+        // SAFETY: Every slot in `0..total_rows` was initialized by `write_copy_of_slice`.
+        unsafe {
+            out.set_len(total_rows);
         }
         return out;
     }
 
-    // Partition slices into `workers` contiguous groups so each worker owns a disjoint `&mut [T]`.
+    // Partition slices into `workers` contiguous groups so each worker owns a disjoint
+    // `&mut [MaybeUninit<T>]` and faults its own pages in parallel without pre-zeroing.
     let lens: Vec<usize> = slices.iter().map(|s| s.len()).collect();
     let groups = partition_row_groups(&lens, total_rows, workers);
 
-    let mut rem: &mut [T] = out.as_mut_slice();
-    let mut dst_chunks: Vec<Mutex<&mut [T]>> = Vec::with_capacity(groups.len());
+    let mut rem: &mut [MaybeUninit<T>] = &mut out.spare_capacity_mut()[..total_rows];
+    let mut dst_chunks: Vec<Mutex<&mut [MaybeUninit<T>]>> = Vec::with_capacity(groups.len());
     for &(_, _, rows) in &groups {
         let (head, tail) = rem.split_at_mut(rows);
         dst_chunks.push(Mutex::new(head));
         rem = tail;
     }
+    assert!(
+        rem.is_empty(),
+        "parallel_copy_slices partition row mismatch"
+    );
 
     pool.scope(groups.len(), &|gid| {
-        let (s_start, s_end, _) = groups[gid];
+        let (s_start, s_end, rows) = groups[gid];
         let mut dst = dst_chunks[gid].lock();
         let mut off = 0usize;
         for s in &slices[s_start..s_end] {
-            dst[off..off + s.len()].copy_from_slice(s);
+            dst[off..off + s.len()].write_copy_of_slice(s);
             off += s.len();
         }
+        assert_eq!(off, rows, "parallel_copy_slices chunk row mismatch");
     });
+    // SAFETY: `groups` partitioned `0..total_rows` into disjoint slices and every worker
+    // initialized every element of its assigned slice before `scope` returned.
+    unsafe {
+        out.set_len(total_rows);
+    }
     out
 }
 
@@ -267,9 +283,10 @@ fn concat_utf8_parallel(
     let any_null = col_vecs.iter().any(|v| v.may_have_nulls());
     let groups = partition_row_groups(&lens, total_rows, workers);
 
-    let mut out = MutableBuffer::<StringView>::zeroed(total_rows);
-    let mut rem: &mut [StringView] = out.as_mut_slice();
-    let mut dst_chunks: Vec<Mutex<&mut [StringView]>> = Vec::with_capacity(groups.len());
+    let mut out = MutableBuffer::<StringView>::with_capacity(total_rows);
+    let mut rem: &mut [MaybeUninit<StringView>] = &mut out.spare_capacity_mut()[..total_rows];
+    let mut dst_chunks: Vec<Mutex<&mut [MaybeUninit<StringView>]>> =
+        Vec::with_capacity(groups.len());
     let mut null_chunks: Vec<Mutex<Option<Bitmap>>> = Vec::with_capacity(groups.len());
     for &(_, _, rows) in &groups {
         let (head, tail) = rem.split_at_mut(rows);
@@ -277,6 +294,10 @@ fn concat_utf8_parallel(
         null_chunks.push(Mutex::new(None));
         rem = tail;
     }
+    assert!(
+        rem.is_empty(),
+        "concat_utf8_parallel partition row mismatch"
+    );
 
     MorselThreadPool::global().scope(groups.len(), &|gid| {
         let (s_start, s_end, rows) = groups[gid];
@@ -293,7 +314,7 @@ fn concat_utf8_parallel(
                 } => {
                     let n = views.len();
                     if *identity {
-                        dst[off..off + n].copy_from_slice(views);
+                        dst[off..off + n].write_copy_of_slice(views);
                     } else {
                         for (d, &v) in dst[off..off + n].iter_mut().zip(views.iter()) {
                             let mut view = v;
@@ -301,7 +322,7 @@ fn concat_utf8_parallel(
                                 let (id, _) = view.out_of_line_loc();
                                 view.set_buf_idx(mapping[id as usize]);
                             }
-                            *d = view;
+                            d.write(view);
                         }
                     }
                     if let Some(nmb) = &mut local_nulls {
@@ -321,7 +342,7 @@ fn concat_utf8_parallel(
                     if dict_nulls.is_none() && val_nulls.is_none() {
                         if *identity {
                             for (d, &idx) in dst[off..off + n].iter_mut().zip(indices.iter()) {
-                                *d = values[idx as usize];
+                                d.write(values[idx as usize]);
                             }
                         } else {
                             for (d, &idx) in dst[off..off + n].iter_mut().zip(indices.iter()) {
@@ -330,7 +351,7 @@ fn concat_utf8_parallel(
                                     let (id, _) = view.out_of_line_loc();
                                     view.set_buf_idx(mapping[id as usize]);
                                 }
-                                *d = view;
+                                d.write(view);
                             }
                         }
                         if let Some(nmb) = &mut local_nulls {
@@ -349,9 +370,9 @@ fn concat_utf8_parallel(
                                     let (id, _) = view.out_of_line_loc();
                                     view.set_buf_idx(mapping[id as usize]);
                                 }
-                                *d = view;
+                                d.write(view);
                             } else {
-                                *d = StringView::default();
+                                d.write(StringView::default());
                             }
                             if let Some(nmb) = &mut local_nulls {
                                 nmb.push(valid);
@@ -362,7 +383,7 @@ fn concat_utf8_parallel(
                 }
                 PreparedUtf8Chunk::Const { view, len } => {
                     let n = *len;
-                    dst[off..off + n].fill(view.unwrap_or_default());
+                    dst[off..off + n].fill(MaybeUninit::new(view.unwrap_or_default()));
                     if let Some(nmb) = &mut local_nulls {
                         if view.is_some() {
                             nmb.append_range(None, n);
@@ -375,10 +396,16 @@ fn concat_utf8_parallel(
                 }
             }
         }
+        assert_eq!(off, rows, "concat_utf8_parallel chunk row mismatch");
         if let Some(nmb) = local_nulls {
             *null_chunks[gid].lock() = Some(nmb.freeze());
         }
     });
+    // SAFETY: `groups` partitioned `0..total_rows` into disjoint slices and every worker
+    // initialized every element of its assigned slice before `scope` returned.
+    unsafe {
+        out.set_len(total_rows);
+    }
 
     let nulls = any_null.then(|| {
         let mut out_nulls = MutableBitmap::with_capacity(total_rows);
@@ -1291,7 +1318,7 @@ impl HashJoinTable {
         reservation.resize(payload_bytes.max(reservation.bytes()))?;
 
         let matched_build = if super::emits_build_after_probe(join_type) {
-            (0..n).map(|_| AtomicBool::new(false)).collect()
+            super::alloc_unmatched_flags(n, drivers)
         } else {
             Vec::new()
         };
@@ -1994,5 +2021,38 @@ mod tests {
                 .is_none(),
             "sparse >64 KiB dictionary slab must fall back to repacking concat"
         );
+    }
+
+    #[test]
+    fn parallel_copy_slices_and_unmatched_flags_initialize_every_slot_across_thresholds() {
+        assert!(parallel_copy_slices::<i64>(&[], 0, 8).is_empty());
+
+        let chunks: Vec<Vec<i64>> = (0..16)
+            .map(|c| {
+                let len = 4_096 + c * 137;
+                (0..len)
+                    .map(|i| (c as i64) * 100_000 + (i as i64))
+                    .collect()
+            })
+            .collect();
+        let slices: Vec<&[i64]> = chunks.iter().map(Vec::as_slice).collect();
+        let expected: Vec<i64> = chunks.iter().flatten().copied().collect();
+        let total = expected.len();
+
+        let serial = parallel_copy_slices(&slices, total, 1).freeze();
+        assert_eq!(serial.as_slice(), expected.as_slice());
+
+        let parallel = parallel_copy_slices(&slices, total, 8).freeze();
+        assert_eq!(parallel.as_slice(), expected.as_slice());
+
+        for len in [0usize, 1, 1024, super::super::PARALLEL_INIT_MIN_ELEMS + 37] {
+            let flags = super::super::alloc_unmatched_flags(len, 8);
+            assert_eq!(flags.len(), len);
+            assert!(
+                flags
+                    .iter()
+                    .all(|f| !f.load(std::sync::atomic::Ordering::Relaxed))
+            );
+        }
     }
 }
