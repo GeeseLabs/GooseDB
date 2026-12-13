@@ -299,6 +299,9 @@ impl Tree<'_, '_> {
         } else {
             writeln!(self.out, "{prefix}    self CPU —   CPU/row —   wait —").unwrap();
         }
+        if let Some(t) = &m.output_schedule {
+            writeln!(self.out, "{prefix}    {t}").unwrap();
+        }
         if m.bytes_scanned != 0
             || m.morsels_processed != 0
             || m.spill_files != 0

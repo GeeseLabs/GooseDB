@@ -195,6 +195,7 @@ impl OperatorMetrics {
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
+            output_schedule: None,
             incomplete_local_cost: false,
             local_operator_ids: self.profile_id.get().copied().into_iter().collect(),
             scan_timing: *self.scan_timing.lock(),
@@ -215,8 +216,85 @@ impl OperatorMetrics {
     }
 }
 
+/// Totals over output phases. Wall time sums worker intervals, finish wall time
+/// sums individual calls (which may overlap). CPU samples cover complete drivers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutputSchedule {
+    pub runs: u64,
+    pub finish_only_runs: u64,
+    pub ordered_runs: u64,
+    pub exchange_limited_runs: u64,
+    pub memory_limited_runs: u64,
+    pub requested: u64,
+    pub admitted: u64,
+    pub active: u64,
+    pub batches: u64,
+    pub finishes: u64,
+    pub wall_ns: u64,
+    pub finish_wall_ns: u64,
+    pub cpu_samples: u64,
+    pub cpu_ns: u64,
+    pub finish_cpu_ns: u64,
+}
+
+impl OutputSchedule {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.runs = self.runs.saturating_add(other.runs);
+        self.finish_only_runs = self.finish_only_runs.saturating_add(other.finish_only_runs);
+        self.ordered_runs = self.ordered_runs.saturating_add(other.ordered_runs);
+        self.exchange_limited_runs = self
+            .exchange_limited_runs
+            .saturating_add(other.exchange_limited_runs);
+        self.memory_limited_runs = self
+            .memory_limited_runs
+            .saturating_add(other.memory_limited_runs);
+        self.requested = self.requested.saturating_add(other.requested);
+        self.admitted = self.admitted.saturating_add(other.admitted);
+        self.active = self.active.saturating_add(other.active);
+        self.batches = self.batches.saturating_add(other.batches);
+        self.finishes = self.finishes.saturating_add(other.finishes);
+        self.wall_ns = self.wall_ns.saturating_add(other.wall_ns);
+        self.finish_wall_ns = self.finish_wall_ns.saturating_add(other.finish_wall_ns);
+        self.cpu_samples = self.cpu_samples.saturating_add(other.cpu_samples);
+        self.cpu_ns = self.cpu_ns.saturating_add(other.cpu_ns);
+        self.finish_cpu_ns = self.finish_cpu_ns.saturating_add(other.finish_cpu_ns);
+    }
+}
+
+impl std::fmt::Display for OutputSchedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cpu = |ns: u64| {
+            if self.cpu_samples == self.admitted && self.cpu_samples > 0 {
+                format!("{:.3}", ns as f64 / 1e6)
+            } else {
+                "unavailable".to_owned()
+            }
+        };
+        write!(
+            f,
+            "output runs={} finish_only={} drivers(active/admitted/requested)={}/{}/{} batches={} finishes={} worker_ms={:.3} finish_driver_ms={:.3} cpu_samples={} cpu_ms={} finish_cpu_ms={} limited(order/exchange/memory)={}/{}/{}",
+            self.runs,
+            self.finish_only_runs,
+            self.active,
+            self.admitted,
+            self.requested,
+            self.batches,
+            self.finishes,
+            self.wall_ns as f64 / 1e6,
+            self.finish_wall_ns as f64 / 1e6,
+            self.cpu_samples,
+            cpu(self.cpu_ns),
+            cpu(self.finish_cpu_ns),
+            self.ordered_runs,
+            self.exchange_limited_runs,
+            self.memory_limited_runs
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MetricsSnapshot {
+    pub output_schedule: Option<Box<OutputSchedule>>,
     /// Locally observed physical instances contributing to this execution node.
     pub local_operator_ids: Vec<u64>,
     /// Some work contributing to this snapshot has no process-local cost identity.
@@ -254,6 +332,11 @@ impl MetricsSnapshot {
             if !self.local_operator_ids.contains(id) {
                 self.local_operator_ids.push(*id);
             }
+        }
+        if let Some(output) = &other.output_schedule {
+            self.output_schedule
+                .get_or_insert_with(Default::default)
+                .merge(output);
         }
         self.scan_timing.merge(&other.scan_timing);
         self.wall_time_ns += other.wall_time_ns;
@@ -364,6 +447,8 @@ pub struct RemoteStageMemory {
 /// Per-worker execution sample recorded by the distributed coordinator for one stage.
 #[derive(Debug, Clone, Default)]
 pub struct WorkerStageSample {
+    /// Output boundary before cross-worker aggregation, if scheduled on this worker.
+    pub output_schedule: Option<Box<OutputSchedule>>,
     pub remote_memory: Option<RemoteStageMemory>,
     pub worker_addr: String,
     pub wall_ms: f64,
@@ -493,6 +578,9 @@ impl ExecutionProfile {
         let mut extras = Vec::new();
         if m.scan_timing.recorded() {
             extras.push(m.scan_timing.summary());
+        }
+        if let Some(t) = &m.output_schedule {
+            extras.push(t.to_string());
         }
         if m.morsels_processed > 0 {
             extras.push(format!("morsels={}", m.morsels_processed));

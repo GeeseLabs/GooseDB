@@ -57,7 +57,28 @@ pub struct RboTraceDto {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutputScheduleDto {
+    pub runs: u64,
+    pub finish_only_runs: u64,
+    pub ordered_runs: u64,
+    pub exchange_limited_runs: u64,
+    pub memory_limited_runs: u64,
+    pub requested: u64,
+    pub admitted: u64,
+    pub active: u64,
+    pub batches: u64,
+    pub finishes: u64,
+    pub wall_ns: u64,
+    pub finish_wall_ns: u64,
+    pub cpu_samples: u64,
+    pub cpu_ns: u64,
+    pub finish_cpu_ns: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetricsDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schedule: Option<Box<OutputScheduleDto>>,
     pub wall_time_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_timing: Option<ScanTimingDto>,
@@ -252,6 +273,25 @@ pub fn now_epoch_ms() -> u64 {
 pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
     MetricsDto {
         wall_time_ms: (m.wall_time_ns as f64) / 1_000_000.0,
+        output_schedule: m.output_schedule.as_ref().map(|t| {
+            Box::new(OutputScheduleDto {
+                runs: t.runs,
+                finish_only_runs: t.finish_only_runs,
+                ordered_runs: t.ordered_runs,
+                exchange_limited_runs: t.exchange_limited_runs,
+                memory_limited_runs: t.memory_limited_runs,
+                requested: t.requested,
+                admitted: t.admitted,
+                active: t.active,
+                batches: t.batches,
+                finishes: t.finishes,
+                wall_ns: t.wall_ns,
+                finish_wall_ns: t.finish_wall_ns,
+                cpu_samples: t.cpu_samples,
+                cpu_ns: t.cpu_ns,
+                finish_cpu_ns: t.finish_cpu_ns,
+            })
+        }),
         scan_timing: m.scan_timing.recorded().then(|| {
             let t = &m.scan_timing;
             ScanTimingDto {

@@ -97,6 +97,12 @@ pub(crate) struct WorkerState {
     accepting_stages: Mutex<bool>,
 }
 
+fn shuffle_overlap(root: usize, stage: usize, headroom: usize, reserved: usize) -> usize {
+    reserved
+        .saturating_sub(root.saturating_sub(stage))
+        .min(stage.saturating_sub(headroom) / 2)
+}
+
 impl WorkerState {
     fn stage_limit(&self, requested: Option<u64>) -> usize {
         let requested = requested
@@ -197,8 +203,10 @@ impl WorkerNode {
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
-        let memory =
-            MemoryPool::new(super::super::slots::worker_memory_budget().unwrap_or(usize::MAX));
+        let memory = MemoryPool::worker_root(
+            super::super::slots::worker_memory_budget(config.memory_limit_bytes)
+                .unwrap_or(usize::MAX),
+        );
         let stage_shuffle_cap = config
             .memory_limit_bytes
             .map_or(usize::MAX, |limit| (limit / 2).max(1));
@@ -1027,15 +1035,14 @@ fn prepare_worker_stage_env(
             headroom = crate::distributed::shuffle::encode_headroom(limit, local_cfg.num_drivers);
         }
     }
-    // Deduct everything the shuffle pool holds (retained frames, replay leases, inbox
-    // buffers and credit grants of every job) so `shuffle + operator_pool + headroom`
-    // stays inside the worker's limit without starving `ShuffleDecode` headroom.
-    let retained_hot = if limit != usize::MAX {
-        let avail = limit.saturating_sub(headroom);
-        state.retained.pool_reserved_bytes().min(avail / 2)
-    } else {
-        0
-    };
+    // Only shuffle bytes that compete with this stage for the same capacity
+    // reduce its operator budget. The parent still charges every sibling.
+    let retained_hot = shuffle_overlap(
+        state.memory.limit_bytes(),
+        limit,
+        headroom,
+        state.retained.pool_reserved_bytes(),
+    );
     let operator_pool = if headroom > 0 || retained_hot > 0 {
         pool.child(limit.saturating_sub(headroom).saturating_sub(retained_hot))
     } else {
@@ -1198,6 +1205,19 @@ fn execute_worker_stage(
     ctx.spill_runtime = env.stage_spill.clone();
     ctx.worker_shard = Some((worker_id, num_workers));
     ctx.virtual_bucket_assignment = env.virtual_bucket_assignment.clone();
+    if let [a, b] = incoming_exchanges.as_slice()
+        && !a.is_broadcast
+        && !b.is_broadcast
+        && a.total_buckets == b.total_buckets
+        && a.total_buckets > 0
+        && a.assigned_buckets == b.assigned_buckets
+        && a.skew_slices.is_empty()
+        && b.skew_slices.is_empty()
+        && !a.producer_addrs.is_empty()
+        && !b.producer_addrs.is_empty()
+    {
+        ctx.paired_exchanges = Some([a.exchange_id, b.exchange_id]);
+    }
     ctx.stage_split_policy = split_policy;
     ctx.stage_can_subdivide_scan_ranges = true;
     plan.visit(&mut |node| {
@@ -1524,6 +1544,42 @@ mod mux_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_stage_can_borrow_above_half_but_siblings_share_the_ceiling() {
+        const MIB: usize = 1 << 20;
+        let host = goose_ir::GlobalContext::isolated()
+            .parallelism(8)
+            .cgroup_memory_limit_bytes(Some(128 * MIB))
+            .build();
+        let _host = host.enter();
+        let config = ExecutionConfig::default().with_memory_limit_bytes(Some(104 * MIB));
+        let worker = WorkerNode::start("127.0.0.1:0", config).unwrap();
+        assert_eq!(worker.memory_limits(), (104 * MIB, 52 * MIB, 104 * MIB));
+        assert_eq!(worker_capacity(8, Some(104 * MIB)), 1);
+        let first = worker.state.stage_pool(Some(200 * MIB as u64));
+        let second = worker.state.stage_pool(Some(16 * MIB as u64));
+        assert_eq!(first.limit_bytes(), 104 * MIB);
+        assert_eq!(second.limit_bytes(), 16 * MIB);
+        first.try_reserve(96 * MIB, "first").unwrap();
+        assert!(second.try_reserve(9 * MIB, "second").is_err());
+        drop(first);
+        second.try_reserve(16 * MIB, "second").unwrap();
+        drop(second);
+        assert_eq!(worker.state.memory.reserved_bytes(), 0);
+        let config = ExecutionConfig::default().with_memory_limit_bytes(Some(256 * MIB));
+        let capped = WorkerNode::start("127.0.0.1:0", config).unwrap();
+        assert_eq!(capped.memory_limits().0, 128 * MIB);
+        assert_eq!(capped.memory_limits().2, 128 * MIB);
+    }
+
+    #[test]
+    fn shuffle_only_reduces_the_part_competing_with_operators() {
+        assert_eq!(shuffle_overlap(128, 80, 16, 48), 0);
+        assert_eq!(shuffle_overlap(128, 80, 16, 56), 8);
+        assert_eq!(shuffle_overlap(80, 80, 16, 64), 32);
+        assert_eq!(shuffle_overlap(80, 80, 80, 64), 0);
+    }
 
     #[test]
     fn idle_stages_borrow_capacity_and_siblings_share_one_worker_limit() {

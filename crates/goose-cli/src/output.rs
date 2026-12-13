@@ -1123,6 +1123,22 @@ fn print_profile_node(node: &ProfileNodeDto, indent: usize, out: &mut dyn Write)
             timing.sampled_source_wall_ms, timing.cpu_samples, timing.read_intervals,
             timing.unavailable_samples, timing.claim_ms, timing.claim_calls));
     }
+    if let Some(t) = &m.output_schedule {
+        let cpu = |ns: u64| {
+            if t.cpu_samples == t.admitted && t.cpu_samples > 0 {
+                format!("{:.3}", ns as f64 / 1e6)
+            } else {
+                "unavailable".to_owned()
+            }
+        };
+        extras.push(format!(
+            "output drivers(active/admitted/requested)={}/{}/{} batches={} finishes={} worker_ms={:.3} finish_driver_ms={:.3} cpu_samples={} cpu_ms={} finish_cpu_ms={} limited(order/exchange/memory)={}/{}/{} finish_only={}/{}",
+            t.active, t.admitted, t.requested, t.batches, t.finishes,
+            t.wall_ns as f64 / 1e6, t.finish_wall_ns as f64 / 1e6, t.cpu_samples,
+            cpu(t.cpu_ns), cpu(t.finish_cpu_ns), t.ordered_runs, t.exchange_limited_runs,
+            t.memory_limited_runs, t.finish_only_runs, t.runs
+        ));
+    }
     if m.morsels_processed > 0 {
         extras.push(format!("morsels={}", m.morsels_processed));
     }

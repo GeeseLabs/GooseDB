@@ -785,7 +785,7 @@ mod profile_tests {
             fixture.extend(2u32.to_le_bytes());
             fixture.extend(3u64.to_le_bytes());
             fixture.extend(8u64.to_le_bytes());
-            fixture.extend([0; 12 * 8 + 4]); // twelve metric counters and zero children
+            fixture.extend([0; 12 * 8 + 1 + 4]); // counters, absent output schedule and zero children
             assert_eq!(w.buf, fixture, "{kind:?}");
             let mut measured = node.clone();
             measured.metrics.scan_timing.cpu_samples = 1;
@@ -798,6 +798,31 @@ mod profile_tests {
             assert_eq!(read.kind, node.kind);
             assert_eq!(read.rf_meta, node.rf_meta);
             assert_eq!(read.operator, node.operator);
+            let mut scheduled = node.clone();
+            scheduled.metrics.output_schedule = Some(Box::new(crate::metrics::OutputSchedule {
+                runs: 1,
+                finish_only_runs: 2,
+                ordered_runs: 3,
+                exchange_limited_runs: 4,
+                memory_limited_runs: 5,
+                requested: 6,
+                admitted: 7,
+                active: 8,
+                batches: 9,
+                finishes: 10,
+                wall_ns: 11,
+                finish_wall_ns: 12,
+                cpu_samples: 13,
+                cpu_ns: 14,
+                finish_cpu_ns: 15,
+            }));
+            let mut wire = BufWriter::new();
+            encode_profile_node(&mut wire, &scheduled);
+            let read = decode_profile_node(&mut BufReader::new(&wire.buf)).unwrap();
+            assert_eq!(
+                read.metrics.output_schedule,
+                scheduled.metrics.output_schedule
+            );
         }
     }
 }
@@ -1632,6 +1657,33 @@ fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn dense_bloom_admission_tracks_rejected_probes_and_preserves_members() {
+    // About 1.45 bits/key. Most bits are set, yet many misses still
+    // fail at least one of the three probes.
+    const N: u64 = 45_000;
+    let mut words = vec![0; 1024];
+    let hash = |i| goose_ir::hash::hash_u64(i * 31);
+    for i in 0..N {
+        goose_vector::BloomFilter::insert_block_hash(&mut words, hash(i));
+    }
+    let ones: u32 = words.iter().map(|w| w.count_ones()).sum();
+    assert!(ones > 48 * 1024);
+    let range = |words| KeyRange::from_shared(0, (N * 31) as i64, u64::MAX, words, None);
+    let set = range(words).into_scan_set(0).unwrap();
+    let bloom = goose_vector::BloomFilter::from_blocks(set.words);
+    assert!((0..N).all(|i| bloom.might_contain_hash(hash(i))));
+    let misses = (N..2 * N)
+        .filter(|&i| !bloom.might_contain_hash(hash(i)))
+        .count();
+    assert!(misses > N as usize / 4, "{misses}");
+    // Same average density can be useless when whole blocks are full.
+    let mut skewed = vec![u64::MAX; 1024];
+    skewed[900..].fill(0);
+    assert!(range(skewed).into_scan_set(0).is_none());
+    assert!(range(vec![u64::MAX; 1024]).into_scan_set(0).is_none());
 }
 
 #[test]

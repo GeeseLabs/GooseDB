@@ -10,6 +10,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `TO_JSON` took 77.21 ms, down from 85.66 ms, on the same 250,000 rows. In the [scalar benchmarks](crates/goose-function/benches/scalar/functions.rs) with 4,096 rows per batch, parsing wide objects with sorted keys took 229 ns per row, down from 282 ns. Parsing nested objects with unordered and duplicate keys took 207 ns per row, down from 238 ns.
 
+- Distributed workers honor explicit stage budgets above half the visible host memory, up to the host limit. Automatic sizing stays at half. Allow room for the operating system and buffers outside the execution pool.
+
+- Unordered partial aggregates can write committed hash partitions in parallel. Eligible joins can restrict final integer minimum and maximum aggregation to candidate keys. In a paired 10 TB TPC-H Q18 run on 16 workers with 16 cores each, raising the effective worker budget from 61.77 to 104 GiB reduced elapsed time from 156.23 to 146.22 seconds. Both builds used parallel output.
+
+- Query profiles report output concurrency and time spent closing writers. Upgrade coordinators and workers together because the worker profile layout changed.
+
 - Short text searches, mixed Unicode case conversion and fixed-interval date arithmetic run faster. On 250,000 Parquet rows, median query time fell from 4.51 to 2.53 ms for `STRPOS`, from 29.72 to 22.72 ms for `UPPER` on mixed text and from 3.50 to 2.83 ms for `DATE_ADD`. The [function query suite](scripts/bench/function_suite.py) used one driver and five paired runs on macOS arm64 against `81f2d9ce`.
 
 - Text, JSON and date functions can reuse results for repeated dictionary entries. On 250,000 Parquet rows, grouping by `UPPER(region_code)` took 0.80 ms, down from 4.95 ms. Splitting merchant keys and summing field lengths took 4.66 ms, down from 9.38 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `19955e30`.

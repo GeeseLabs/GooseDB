@@ -355,6 +355,17 @@ fn constrain_custom_sink_stage<'a>(
     })
 }
 
+// Without a remote stage request, use the coordinator's execution budget
+// as a sizing hint. Each worker can decline words against its actual pool,
+// and the coordinator separately reserves the overlapping RPC responses.
+pub(super) fn filter_summary_budget(config: &ExecutionConfig) -> usize {
+    config
+        .remote_stage_memory_limit_bytes
+        .or(config.memory_limit_bytes)
+        .unwrap_or(usize::MAX)
+        / 4
+}
+
 impl Coordinator {
     pub fn with_worker_activity(
         mut self,
@@ -1400,11 +1411,9 @@ impl Coordinator {
             while total_words(&out.filter_keys) > KeyRange::MAX_WORDS
                 && shrink_largest(&mut out.filter_keys)
             {}
-            let worker_budget = env.config.worker_inbox_limit_bytes.min(
-                env.config
-                    .remote_stage_memory_limit_bytes
-                    .unwrap_or(usize::MAX),
-            ) / 4;
+            // Filter summaries are allocated from the stage pool and returned
+            // by RPC. Inbox credits bound queued data, not this allocation.
+            let worker_budget = filter_summary_budget(env.config);
             // A large key is one Bloom shared by a worker's drivers. Each driver
             // keeps its own copy of a small exact ring.
             let drivers = env.config.num_drivers.max(1);

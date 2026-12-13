@@ -181,7 +181,7 @@ fn grace_retry_sink_defers_first_output_until_partition_reservations_drop() {
     apply_steps_and_feed(batch, &[], &mut [], &mut sink, &ctx).unwrap();
     assert_eq!(rows.load(Relaxed), 0);
     drop(table);
-    collect_global_sink_result(kind, vec![sink], &ctx).unwrap();
+    collect_global_sink_result(kind, vec![sink], false, &mut None, &ctx).unwrap();
     assert_eq!(rows.load(Relaxed), 3);
     assert_eq!(pool.reserved_bytes(), 0);
 }
