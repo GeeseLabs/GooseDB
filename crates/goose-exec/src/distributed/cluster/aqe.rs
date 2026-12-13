@@ -213,16 +213,14 @@ fn find_skew_split_candidate(
             PhysicalPlan::Filter { input, .. }
             | PhysicalPlan::Project { input, .. }
             | PhysicalPlan::Unnest { input, .. }
-            | PhysicalPlan::Expand { input, .. }
-            | PhysicalPlan::Sort { input, .. }
+            | PhysicalPlan::Expand { input, .. } => {
+                walk(input, completed, saw_join, build_eids, bcast_eids)
+            }
+            PhysicalPlan::Sort { input, .. }
             | PhysicalPlan::TopN { input, .. }
-            | PhysicalPlan::Sink { input, .. } => {
-                walk(input, completed, saw_join, build_eids, bcast_eids)
-            }
-            PhysicalPlan::Limit { input, skip: 0, .. } => {
-                walk(input, completed, saw_join, build_eids, bcast_eids)
-            }
-            PhysicalPlan::HashAgg {
+            | PhysicalPlan::Sink { input, .. }
+            | PhysicalPlan::Limit { input, skip: 0, .. }
+            | PhysicalPlan::HashAgg {
                 input,
                 mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
                 ..
@@ -235,7 +233,7 @@ fn find_skew_split_candidate(
                 input,
                 partial: true,
                 ..
-            } => walk(input, completed, saw_join, build_eids, bcast_eids),
+            } if !saw_join => walk(input, completed, saw_join, build_eids, bcast_eids),
             PhysicalPlan::HashJoin {
                 left,
                 right,
@@ -2355,11 +2353,48 @@ mod tests {
         };
         assert!(find_skew_split_candidate(&window_global, &completed).is_none());
         let limit_skip = PhysicalPlan::Limit {
-            input: Box::new(inner),
+            input: Box::new(inner.clone()),
             skip: 1,
             fetch: Some(10),
         };
         assert!(find_skew_split_candidate(&limit_skip, &completed).is_none());
+
+        // Pre-gather / partial operators below an enclosing join must NOT pass through:
+        // splitting the inner probe across k workers would multiply their outputs before the outer
+        // join.
+        for inner_op in [
+            PhysicalPlan::Limit {
+                input: Box::new(inner.clone()),
+                skip: 0,
+                fetch: Some(10),
+            },
+            PhysicalPlan::HashAgg {
+                input: Box::new(inner.clone()),
+                group_exprs: vec![col("k")],
+                aggr_exprs: vec![],
+                schema: test_schema(),
+                mode: HashAggMode::Partial,
+                default_groups: vec![],
+                default_key_positions: vec![],
+            },
+            PhysicalPlan::Distinct {
+                input: Box::new(inner.clone()),
+                partial: true,
+            },
+            PhysicalPlan::Window {
+                input: Box::new(inner),
+                window_exprs: vec![],
+                partition_limit: Some(5),
+                partial: true,
+                schema: test_schema(),
+            },
+        ] {
+            let wrapped_under_join = hash_join_plan(inner_op, ex_src(3), JoinType::Inner, None);
+            assert!(
+                find_skew_split_candidate(&wrapped_under_join, &completed).is_none(),
+                "pre-gather/partial operator under outer join must block skew split"
+            );
+        }
     }
 
     #[test]
