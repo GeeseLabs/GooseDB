@@ -655,6 +655,67 @@ fn update_decimal_pairs(
     (handled, group_counts)
 }
 
+// Argument evaluation has completed, including any errors in later rows.
+// With no grouping keys a decisive value applies to all remaining input.
+fn update_global_value(
+    state: &mut extended::ExtendedAgg,
+    func: AggFunc,
+    value: &Value,
+    selected: Option<&SelectivityVector>,
+    n: usize,
+    rows: &[usize],
+) {
+    if state.is_decided() {
+        return;
+    }
+    if rows.is_empty()
+        && selected.is_none()
+        && func != AggFunc::AnyValue
+        && let Value::Column(column) = value
+        && let Vector::Flat(FlatVector::Boolean { values, nulls, len }) = column.as_ref()
+        && *len == n
+    {
+        if let Some(result) = reduce_bools(values, nulls.as_ref(), func == AggFunc::BoolAnd) {
+            state.add(&ScalarValue::Boolean(result), None);
+        }
+        return;
+    }
+    for i in 0..n {
+        let row = if rows.is_empty() { i } else { rows[i] };
+        if selected.is_none_or(|mask| mask.is_selected(row)) {
+            state.add(&value.scalar_at(row), None);
+            if state.is_decided() {
+                break;
+            }
+        }
+    }
+}
+
+/// Reduce a whole boolean column without materializing a scalar per row.
+/// A word with no valid lanes contributes nothing, including at the tail.
+fn reduce_bools(values: &Bitmap, nulls: Option<&Bitmap>, and: bool) -> Option<bool> {
+    let Some(valid) = nulls else {
+        return (!values.is_empty()).then(|| {
+            if and {
+                values.all_set()
+            } else {
+                values.any_set()
+            }
+        });
+    };
+    let mut seen = false;
+    for word in 0..valid.num_words() {
+        let mask = valid.get_word(word);
+        seen |= mask != 0;
+        let bits = values.get_word(word);
+        let decisive = if and { !bits } else { bits };
+        if decisive & mask != 0 {
+            return Some(!and);
+        }
+    }
+    seen.then_some(and)
+}
+
 pub(super) fn update(
     accs: &mut ColumnarAccs,
     n: usize,
@@ -701,6 +762,17 @@ pub(super) fn update(
                 let TypedAccCol::Fallback(slots) = col else {
                     unreachable!()
                 };
+                if gids.is_none()
+                    && order_keys.is_empty()
+                    && matches!(
+                        spec.func,
+                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
+                    )
+                    && let [AggSlot::Extended(state)] = slots.as_mut_slice()
+                {
+                    update_global_value(state, spec.func, value, selected.as_ref(), n, rows);
+                    continue;
+                }
                 for i in 0..n {
                     let row = if rows.is_empty() { i } else { rows[i] };
                     if selected.as_ref().is_some_and(|mask| !mask.is_selected(row)) {
@@ -867,6 +939,32 @@ mod tests {
 
     use super::*;
     use crate::operators::tests::scalar_batch;
+
+    #[test]
+    fn boolean_reductions_ignore_invalid_bits_and_partial_words() {
+        for len in [0, 1, 63, 64, 65, 129] {
+            for offset in [0, 5] {
+                for period in [1, 3, 67] {
+                    let bits: Vec<_> = (0..len + offset).map(|i| i % period == 0).collect();
+                    let values = Bitmap::from_bools(&bits).slice(offset, len);
+                    for valid in [None, Some(false), Some(true)] {
+                        let validity = valid.map(|keep| {
+                            Bitmap::from_bools(&bits.iter().map(|&v| v == keep).collect::<Vec<_>>())
+                                .slice(offset, len)
+                        });
+                        for and in [false, true] {
+                            let expected = bits[offset..]
+                                .iter()
+                                .copied()
+                                .filter(|v| valid.is_none_or(|keep| *v == keep))
+                                .reduce(|a, b| if and { a && b } else { a || b });
+                            assert_eq!(reduce_bools(&values, validity.as_ref(), and), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn decimal_sum_and_average_share_selected_rows_and_keep_independent_partial_states() {

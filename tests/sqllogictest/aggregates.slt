@@ -124,6 +124,17 @@ FROM (VALUES (1,'one',NULL,true),(3,'three',7,false),(2,'two',NULL,NULL),
 ----
 false true one three 7
 
+query TTTT nosort
+SELECT BOOL_AND(b), BOOL_OR(b), BOOL_AND(b) FILTER (WHERE b IS NULL),
+       BOOL_OR(b) FILTER (WHERE b IS NULL)
+FROM (VALUES (true), (NULL), (true)) t(b)
+----
+true true NULL NULL
+
+# A decisive first row cannot suppress errors in the rest of the input.
+statement error Overflow
+SELECT ANY_VALUE(n + 1) FROM (VALUES (CAST(1 AS BIGINT)), (CAST(9223372036854775807 AS BIGINT))) t(n)
+
 query TTII nosort
 SELECT STRING_AGG(v, '-'), TO_JSON(LIST(v) FILTER (WHERE v IS NOT NULL)),
        ARRAY_LENGTH(LIST(v)), APPROX_COUNT_DISTINCT(v)

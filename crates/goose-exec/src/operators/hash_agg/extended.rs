@@ -158,6 +158,11 @@ impl ExtendedAgg {
         }
     }
 
+    /// Only these states can stop consuming already evaluated values.
+    pub(super) fn is_decided(&self) -> bool {
+        matches!(&self.state, State::Value(Some(v)) if decided(self.func, v))
+    }
+
     /// Unordered inputs are already evaluated. Borrow text and materialize a
     /// candidate only if it can still change this group's answer.
     pub(super) fn add_input(
@@ -171,13 +176,7 @@ impl ExtendedAgg {
             return;
         }
         match &mut self.state {
-            State::Value(Some(v))
-                if self.func == AggFunc::AnyValue
-                    || matches!(
-                        (self.func, &*v),
-                        (AggFunc::BoolAnd, ScalarValue::Boolean(false))
-                            | (AggFunc::BoolOr, ScalarValue::Boolean(true))
-                    ) => {}
+            State::Value(Some(v)) if decided(self.func, v) => {}
             State::Ordered(slot) => {
                 let Some(order) = extra.map(|v| v.scalar_at(row)).filter(|v| !v.is_null()) else {
                     return;
@@ -575,6 +574,15 @@ pub(super) fn value_bytes(value: &ScalarValue) -> usize {
         ScalarValue::Variant(v) => v.as_bytes().len(),
         _ => 0,
     }
+}
+
+fn decided(func: AggFunc, value: &ScalarValue) -> bool {
+    matches!(
+        (func, value),
+        (AggFunc::AnyValue, _)
+            | (AggFunc::BoolAnd, ScalarValue::Boolean(false))
+            | (AggFunc::BoolOr, ScalarValue::Boolean(true))
+    )
 }
 
 fn wins(func: AggFunc, slot: &Option<(ScalarValue, ScalarValue)>, order: &ScalarValue) -> bool {
