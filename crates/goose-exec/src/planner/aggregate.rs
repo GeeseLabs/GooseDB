@@ -80,7 +80,14 @@ impl PhysicalPlanner<'_> {
             } else {
                 Vec::new()
             };
-        let inp = self.plan_with_preference(input, num_workers, sizes, &child_pref)?;
+        let agg_benefit = if !child_pref.is_empty() {
+            Some(sizes.partial_agg_exchange_bytes(input, group_exprs, aggr_exprs, num_workers))
+        } else {
+            None
+        };
+        let inp = sizes.with_preference_benefit(agg_benefit, |sizes| {
+            self.plan_with_preference(input, num_workers, sizes, &child_pref)
+        })?;
         goose_ir::plan::validate_default_groups(default_groups, group_exprs, &inp.schema(), schema)
             .map_err(ExecError::from)?;
         if default_groups.is_empty()
@@ -99,7 +106,7 @@ impl PhysicalPlanner<'_> {
                 return plan_pair_count(inp, group_exprs, key, schema, num_workers, &positions);
             }
         }
-        let already_partitioned = num_workers > 1
+        let mut already_partitioned = num_workers > 1
             && default_groups.is_empty()
             && !group_exprs.is_empty()
             && !Required::partition(
@@ -108,6 +115,24 @@ impl PhysicalPlanner<'_> {
                 true,
             )
             .needs_exchange(&inp);
+        if !already_partitioned
+            && !positions.is_empty()
+            && num_workers > 1
+            && default_groups.is_empty()
+            && !group_exprs.is_empty()
+            && !Required::partition(
+                hash_or_single_partitioning(group_exprs, &[], num_workers),
+                num_workers,
+                true,
+            )
+            .needs_exchange(&inp)
+        {
+            // Input is already co-located on the full group keys: retaining single-phase
+            // aggregation avoids turning a zero-exchange Single agg into Partial -> Exchange ->
+            // Final.
+            positions.clear();
+            already_partitioned = true;
+        }
         if num_workers > 1
             && default_groups.is_empty()
             && !already_partitioned

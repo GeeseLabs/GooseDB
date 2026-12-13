@@ -495,3 +495,444 @@ fn rehash_elision_requires_matching_order_width_and_direct_projection() {
         assert_eq!(n, expected);
     }
 }
+
+#[test]
+fn join_alignment_two_step_lookahead_and_explain_trace() {
+    let catalog = HashMap::new();
+    let on = vec![(col("a"), col("x")), (col("b"), col("y"))];
+
+    // 1. Opposite-side preservation: left (110B) is hashed on `b`, right (100B) is hashed on `a`.
+    //    Greedy keeps left (`b`) -> 100B + 120B = 220B. Lookahead keeps right (`a`) -> 110B + 0B.
+    let l = hash(rows("a", "b", DataType::Int64), &["b"]);
+    let r = hash(rows("x", "y", DataType::Int64), &["x"]);
+    let mut sizes = size::PlanSizer::new(&catalog);
+    sizes.search.trace = Some(Vec::new());
+    let align =
+        JoinAlignment::with_lookahead(&l, &r, &on, 4, 110, 100, &[0], false, 120, &mut sizes);
+    assert_eq!(align.left, Some(vec![col("a")]));
+    assert_eq!(align.right, None);
+    let trace = sizes.search.trace.as_ref().unwrap().join("\n");
+    assert!(
+        trace.contains("PreferredLookahead"),
+        "expected PreferredLookahead in EXPLAIN trace:\n{trace}"
+    );
+
+    // 2. Expanding join re-alignment: left (100B) is hashed on `b`, right (80B) is unaligned,
+    //    parent shuffle is 250B. Re-shuffling both to `a` (180B) beats 80B + 250B = 330B.
+    let r_any = rows("x", "y", DataType::Int64);
+    let mut sizes = size::PlanSizer::new(&catalog);
+    sizes.search.trace = Some(Vec::new());
+    let align =
+        JoinAlignment::with_lookahead(&l, &r_any, &on, 4, 100, 80, &[0], true, 250, &mut sizes);
+    assert_eq!(align.left, Some(vec![col("a")]));
+    assert_eq!(align.right, Some(vec![col("x")]));
+    assert!(
+        sizes
+            .search
+            .trace
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|line| line.ends_with("-> PreferredLookahead"))
+    );
+
+    // 3. Selective join / low-cardinality partial agg: parent shuffle is only 20B. Keeping left
+    //    (`b`) costs 80B + 20B = 100B < 180B, so lookahead retains KeepAlignment.
+    let mut sizes = size::PlanSizer::new(&catalog);
+    sizes.search.trace = Some(Vec::new());
+    let align =
+        JoinAlignment::with_lookahead(&l, &r_any, &on, 4, 100, 80, &[0], true, 20, &mut sizes);
+    assert_eq!(align.left, None);
+    assert_eq!(align.right, Some(vec![col("y")]));
+    assert!(
+        sizes
+            .search
+            .trace
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|line| line.ends_with("-> KeepAlignment"))
+    );
+
+    // 4. Skew guard (`allow_preferred_repartition = false`): even when parent shuffle is huge,
+    //    refuse to force a new repartition onto a low-NDV subset.
+    let mut sizes = size::PlanSizer::new(&catalog);
+    let align =
+        JoinAlignment::with_lookahead(&l, &r_any, &on, 4, 100, 80, &[0], false, 500, &mut sizes);
+    assert_eq!(align.left, None);
+    assert_eq!(align.right, Some(vec![col("y")]));
+}
+
+#[test]
+fn union_hash_distribution_intersects_equivalence_classes_across_branches() {
+    let schema = Schema::new(vec![
+        Field::new("k1", DataType::Int64, true),
+        Field::new("k2", DataType::Int64, true),
+    ]);
+    let l = hash(rows("k1", "v1", DataType::Int64), &["k1"]);
+    let r = hash(rows("k2", "v2", DataType::Int64), &["k2"]);
+    // Branch 1: Inner join on k1 = k2 projects (k1, k2), delivering equivalence class [[k1, k2]].
+    let join_branch = P::Project {
+        input: Box::new(P::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(l),
+            right: Box::new(r),
+            on: vec![(col("k1"), col("k2"))],
+            join_type: JoinType::Inner,
+            null_equals_null: vec![],
+            filter: None,
+            schema: Schema::new(vec![
+                Field::new("k1", DataType::Int64, true),
+                Field::new("v1", DataType::Int64, true),
+                Field::new("k2", DataType::Int64, true),
+                Field::new("v2", DataType::Int64, true),
+            ]),
+            output_projection: None,
+        }),
+        exprs: vec![col("k1"), col("k2")],
+        schema: schema.clone(),
+    };
+    // Branch 2: Hash exchange on k1 only, delivering [[k1]].
+    let agg_branch = hash(rows("k1", "k2", DataType::Int64), &["k1"]);
+    let union = P::Union {
+        inputs: vec![join_branch.clone(), agg_branch],
+        schema: schema.clone(),
+    };
+    assert_eq!(
+        delivered_distribution(&union),
+        Distribution::Hash(vec![vec![(col("k1"), DataType::Int64)]], 4)
+    );
+
+    // Mismatched hash key on second branch must still fall back to Distribution::Any.
+    let other_branch = hash(rows("k1", "k2", DataType::Int64), &["k2"]);
+    let mismatched = P::Union {
+        inputs: vec![
+            hash(rows("k1", "k2", DataType::Int64), &["k1"]),
+            other_branch,
+        ],
+        schema,
+    };
+    assert_eq!(delivered_distribution(&mismatched), Distribution::Any);
+    let _ = join_branch;
+}
+
+#[test]
+fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
+    use goose_ir::AggFunc;
+    use goose_ir::LogicalPlan as L;
+    use goose_ir::ScalarValue;
+    use goose_ir::TableScanSpec;
+    use goose_vector::MemoryTableSource;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    use crate::config::ExecutionConfig;
+    use crate::config::ExecutionMode;
+    use crate::distributed::Coordinator;
+    use crate::distributed::verify_plan_layouts;
+
+    let make_table = |name: &str,
+                      prefix: &str,
+                      num_rows: usize,
+                      shift: i64|
+     -> (String, Arc<dyn TableSource>, L) {
+        let schema = Schema::new(vec![
+            Field::new(format!("{prefix}_k1"), DataType::Int64, true),
+            Field::new(format!("{prefix}_k2"), DataType::Int64, true),
+            Field::new(format!("{prefix}_dk"), DataType::Int64, true),
+            Field::new(format!("{prefix}_v"), DataType::Int64, true),
+        ]);
+        let mut batches = Vec::new();
+        for start in (0..num_rows).step_by(64) {
+            let end = (start + 64).min(num_rows);
+            let len = end - start;
+            let mut k1 = Vec::with_capacity(len);
+            let mut k2 = Vec::with_capacity(len);
+            let mut dk = Vec::with_capacity(len);
+            let mut v = Vec::with_capacity(len);
+            for idx in start..end {
+                let i = idx as i64;
+                k1.push(if i % 37 == 0 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64((i + shift) % 128)
+                });
+                k2.push(if i % 41 == 0 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64((i * 3 + shift) % 16)
+                });
+                dk.push(ScalarValue::Int64((i + shift) % 8));
+                v.push(ScalarValue::Int64(i * 5 + shift));
+            }
+            let batch = RowVector::new(
+                Arc::new(schema.clone()),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &k1).unwrap()),
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &dk).unwrap()),
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
+                ],
+            )
+            .unwrap();
+            batches.push(batch);
+        }
+        let src: Arc<dyn TableSource> =
+            Arc::new(MemoryTableSource::new(name, schema.clone(), batches));
+        let scan = L::TableScan(TableScanSpec::new(name, schema));
+        (name.to_owned(), src, scan)
+    };
+
+    // High-row tables (5120 rows -> sqrt fallback domain = 71 >= min_ndv=64) plus a tiny 8-row dim.
+    let (n_a, s_a, a) = make_table("ta", "a", 5120, 0);
+    let (n_b, s_b, b) = make_table("tb", "b", 5120, 1);
+    let (n_c, s_c, c) = make_table("tc", "c", 5120, 2);
+    let (n_d, s_d, dim) = make_table("tdim", "d", 8, 0);
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(n_a, s_a);
+    catalog.insert(n_b, s_b);
+    catalog.insert(n_c, s_c);
+    catalog.insert(n_d, s_d);
+
+    let sorted_rows = |batches: &[RowVector]| -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let batch = batch.clone().into_compact();
+            for row in 0..batch.num_rows {
+                out.push(
+                    batch
+                        .columns
+                        .iter()
+                        .map(|c| format!("{:?}", c.get_scalar(row)))
+                        .collect(),
+                );
+            }
+        }
+        out.sort();
+        out
+    };
+    let count_exchanges = |plan: &P| -> (usize, usize) {
+        let mut bcast = 0usize;
+        let mut hash = 0usize;
+        plan.visit(&mut |n| {
+            if let P::Exchange { partitioning, .. } = n {
+                match partitioning {
+                    Partitioning::Broadcast => bcast += 1,
+                    Partitioning::Hash(..) => hash += 1,
+                    _ => {}
+                }
+            }
+        });
+        (bcast, hash)
+    };
+
+    let cfg_1w = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::Local);
+    let mut cfg_4w_bcast = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_4w_bcast.broadcast_threshold_bytes = 2048;
+    let mut cfg_4w_no_bcast = cfg_4w_bcast.clone();
+    cfg_4w_no_bcast.broadcast_threshold_bytes = 0;
+
+    // Case 1: ParentJoin(k1) -> BroadcastJoin(small_dim) -> ChildJoin(a, b ON k1, k2).
+    // Preference `a_k1` crosses BroadcastJoin transparently into ChildJoin, so ChildJoin
+    // partitions on `k1` only and ParentJoin needs ZERO left Hash exchange (3 Hash + 1 Broadcast).
+    let ab_schema = a.schema().merge(&b.schema());
+    let ab_join = L::Join {
+        left: Box::new(a.clone()),
+        right: Box::new(b.clone()),
+        join_type: JoinType::Inner,
+        on: vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
+        filter: None,
+        schema: ab_schema.clone(),
+    };
+    let abd_schema = ab_schema.merge(&dim.schema());
+    let abd_join = L::Join {
+        left: Box::new(ab_join),
+        right: Box::new(dim),
+        join_type: JoinType::Inner,
+        on: vec![(col("a_dk"), col("d_dk"))],
+        filter: None,
+        schema: abd_schema.clone(),
+    };
+    let top_bcast_chain = L::Join {
+        left: Box::new(abd_join),
+        right: Box::new(c.clone()),
+        join_type: JoinType::Inner,
+        on: vec![(col("a_k1"), col("c_k1"))],
+        filter: None,
+        schema: abd_schema.merge(&c.schema()),
+    };
+    let p1 = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&top_bcast_chain, 1)
+        .unwrap();
+    let p4 = PhysicalPlanner::new(&cfg_4w_bcast, &catalog)
+        .plan_for_workers(&top_bcast_chain, 4)
+        .unwrap();
+    verify_plan_layouts(&p4, 4, &catalog).unwrap();
+    assert_eq!(
+        count_exchanges(&p4),
+        (1, 3),
+        "BroadcastJoin must forward k1 into ChildJoin and save parent left Hash exchange:\n{}",
+        p4.display_tree()
+    );
+    let (r1, _) = Coordinator::execute(&p1, &cfg_1w, &catalog).unwrap();
+    let (r4, _) = Coordinator::execute(&p4, &cfg_4w_bcast, &catalog).unwrap();
+    assert_eq!(sorted_rows(&r4), sorted_rows(&r1));
+
+    // Case 2: ParentJoin(k1) -> Union(Join(a, b ON k1, k2), Agg(GROUP BY k1, k2)).
+    // Preference `k1` crosses Union into both Join and Agg branches; Union intersects
+    // [[k1, b_k1]] ∩ [[k1]] = [[k1]] and ParentJoin skips shuffling the Union output (4 Hash).
+    let union_schema = Schema::new(vec![
+        Field::new("uk1", DataType::Int64, true),
+        Field::new("uk2", DataType::Int64, true),
+        Field::new("uv", DataType::Int64, true),
+    ]);
+    let branch_join = L::Project {
+        input: Box::new(L::Join {
+            left: Box::new(a.clone()),
+            right: Box::new(b.clone()),
+            join_type: JoinType::Inner,
+            on: vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
+            filter: None,
+            schema: ab_schema,
+        }),
+        exprs: vec![col("a_k1"), col("a_k2"), col("a_v")],
+        schema: union_schema.clone(),
+    };
+    let branch_agg = L::Aggregate {
+        input: Box::new(b),
+        group_exprs: vec![col("b_k1"), col("b_k2")],
+        aggr_exprs: vec![Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![col("b_v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        }],
+        default_groups: vec![],
+        schema: union_schema.clone(),
+    };
+    let union_plan = L::Union {
+        inputs: vec![branch_join, branch_agg],
+        all: true,
+        schema: union_schema.clone(),
+    };
+    let c_schema = c.schema();
+    let union_join = L::Join {
+        left: Box::new(union_plan),
+        right: Box::new(c),
+        join_type: JoinType::Inner,
+        on: vec![(col("uk1"), col("c_k1"))],
+        filter: None,
+        schema: union_schema.merge(&c_schema),
+    };
+    let u1 = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&union_join, 1)
+        .unwrap();
+    let u4 = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
+        .plan_for_workers(&union_join, 4)
+        .unwrap();
+    verify_plan_layouts(&u4, 4, &catalog).unwrap();
+    assert_eq!(
+        count_exchanges(&u4),
+        (0, 4),
+        "Union must forward k1 into Join+Agg branches and intersect hash classes to eliminate parent exchange:\n{}",
+        u4.display_tree()
+    );
+    let (ur1, _) = Coordinator::execute(&u1, &cfg_1w, &catalog).unwrap();
+    let (ur4, _) = Coordinator::execute(&u4, &cfg_4w_no_bcast, &catalog).unwrap();
+    assert_eq!(sorted_rows(&ur4), sorted_rows(&ur1));
+
+    // Case 3: Aggregate single-phase preservation guard.
+    // Input `a ⋈ b ON (k1, k2)` is already co-partitioned on `(k1, k2)`. When `Agg(GROUP BY k1,
+    // k2)` receives parent preference `[k1]` that its already-partitioned input does not
+    // satisfy (because `a_k1` is skewed/low-NDV via explicit stats or `Join` refused
+    // narrowing), `Agg` must stay single-phase `HashAgg(Single)` instead of regressing to
+    // `Partial -> Exchange -> Final`.
+    struct SkewedK1;
+    impl goose_ir::StatisticsProvider for SkewedK1 {
+        fn table_stats(&self, _: &str) -> Option<goose_ir::stats::TableStatistics> {
+            Some(goose_ir::stats::TableStatistics {
+                num_rows: Some(goose_ir::stats::Estimate::Exact {
+                    value: 5120,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
+                total_byte_size: None,
+            })
+        }
+        fn column_stats(&self, _: &str, col: &str) -> Option<goose_ir::stats::ColumnStatistics> {
+            if col.ends_with("_k1") {
+                Some(goose_ir::stats::ColumnStatistics {
+                    distinct_count: Some(goose_ir::stats::Estimate::Exact {
+                        value: 16,
+                        source: goose_ir::stats::Provenance::Catalog,
+                    }),
+                    ..Default::default()
+                })
+            } else {
+                None
+            }
+        }
+    }
+    let ab2 = L::Join {
+        left: Box::new(a.clone()),
+        right: Box::new(L::TableScan(TableScanSpec::new(
+            "tb",
+            catalog["tb"].schema().clone(),
+        ))),
+        join_type: JoinType::Inner,
+        on: vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
+        filter: None,
+        schema: a.schema().merge(catalog["tb"].schema()),
+    };
+    let agg_schema = Schema::new(vec![
+        Field::new("a_k1", DataType::Int64, true),
+        Field::new("a_k2", DataType::Int64, true),
+        Field::new("sum_v", DataType::Int64, true),
+    ]);
+    let agg_on_join = L::Aggregate {
+        input: Box::new(ab2),
+        group_exprs: vec![col("a_k1"), col("a_k2")],
+        aggr_exprs: vec![Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![col("a_v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        }],
+        default_groups: vec![],
+        schema: agg_schema.clone(),
+    };
+    let outer_join = L::Join {
+        left: Box::new(agg_on_join),
+        right: Box::new(L::TableScan(TableScanSpec::new(
+            "tc",
+            catalog["tc"].schema().clone(),
+        ))),
+        join_type: JoinType::Inner,
+        on: vec![(col("a_k1"), col("c_k1"))],
+        filter: None,
+        schema: agg_schema.merge(catalog["tc"].schema()),
+    };
+    let s4 = PhysicalPlanner::new_with_stats(&cfg_4w_no_bcast, &catalog, Some(&SkewedK1))
+        .plan_for_workers(&outer_join, 4)
+        .unwrap();
+    verify_plan_layouts(&s4, 4, &catalog).unwrap();
+    let mut agg_modes = Vec::new();
+    s4.visit(&mut |n| {
+        if let P::HashAgg { mode, .. } = n {
+            agg_modes.push(mode.clone());
+        }
+    });
+    assert_eq!(
+        agg_modes,
+        vec![HashAggMode::Single],
+        "Aggregate whose input is already Hash([k1, k2]) must stay Single when k1 narrowing is rejected:\n{}",
+        s4.display_tree()
+    );
+}

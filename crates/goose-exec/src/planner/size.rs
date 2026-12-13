@@ -233,6 +233,8 @@ pub(super) enum Strategy {
     Repartition,
     BroadcastRight,
     BroadcastLeft,
+    KeepAlignment,
+    PreferredLookahead,
     NaturalGrouping,
     JoinKeyGrouping,
     GatherThenLimit,
@@ -291,6 +293,7 @@ pub(super) struct PlanSizer<'a> {
     stats: Option<&'a dyn goose_ir::StatisticsProvider>,
     ctes: HashMap<u64, PlanSizeEstimate>,
     cte_partitionings: HashMap<u64, Option<Partitioning>>,
+    parent_exchange_benefit: Option<u64>,
     pub(super) search: properties::Search,
 }
 
@@ -383,8 +386,99 @@ impl<'a> PlanSizer<'a> {
             stats,
             ctes: HashMap::new(),
             cte_partitionings: HashMap::new(),
+            parent_exchange_benefit: None,
             search: properties::Search::default(),
         }
+    }
+    /// Scope the estimated parent exchange bytes saved when a child subtree
+    /// satisfies the active `preferred` distribution. Restores the previous
+    /// value on return so nested operators stay isolated.
+    pub(super) fn with_preference_benefit<T>(
+        &mut self,
+        benefit: Option<u64>,
+        plan: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prev = std::mem::replace(&mut self.parent_exchange_benefit, benefit);
+        let result = plan(self);
+        self.parent_exchange_benefit = prev;
+        result
+    }
+    pub(super) fn preference_benefit(&self) -> Option<u64> {
+        self.parent_exchange_benefit
+    }
+    /// Estimated join output bytes matching `PlanSizer::size` for `LogicalPlan::Join`
+    /// without allocating a temporary logical node.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors LogicalPlan::Join fields alongside precomputed side estimates"
+    )]
+    pub(super) fn join_output_bytes(
+        &self,
+        left: &LogicalPlan,
+        right: &LogicalPlan,
+        l_est: PlanSizeEstimate,
+        r_est: PlanSizeEstimate,
+        join_type: JoinType,
+        on: &[(Expr, Expr)],
+        filter: Option<&Expr>,
+        schema: &Schema,
+    ) -> u64 {
+        let keys: Vec<_> = on
+            .iter()
+            .map(|(lk, rk)| (self.ndv(left, lk), self.ndv(right, rk)))
+            .collect();
+        let merged = goose_ir::stats::estimate_join_cardinality_with_ndvs(
+            l_est.cardinality(),
+            r_est.cardinality(),
+            join_type,
+            on.len(),
+            &keys,
+            filter,
+        );
+        let right_side = (schema.len() > left.schema_ref().len()).then_some(r_est);
+        join_size(merged.est_rows, merged.base_rows, schema, l_est, right_side).est_bytes
+    }
+    /// Estimated exchange bytes an aggregate incurs if its input is not already
+    /// co-located with its grouping keys, accounting for 2-phase partial shrinkage.
+    pub(super) fn partial_agg_exchange_bytes(
+        &mut self,
+        input: &LogicalPlan,
+        group_exprs: &[Expr],
+        aggr_exprs: &[Expr],
+        workers: usize,
+    ) -> u64 {
+        let source = self.size(input);
+        let schema = input.schema();
+        let mut state_width = 0usize;
+        for key in group_exprs {
+            state_width += key.data_type(&schema).map_or(0, |t| t.nominal_byte_width());
+        }
+        let mut partial = true;
+        for (i, a) in aggr_exprs.iter().enumerate() {
+            let Ok(spec) = AggSpec::from_expr(a, &schema) else {
+                partial = false;
+                break;
+            };
+            if spec.distinct || spec.func.is_holistic() {
+                partial = false;
+                break;
+            }
+            state_width += spec
+                .partial_fields(i)
+                .iter()
+                .map(|f| f.data_type.nominal_byte_width())
+                .sum::<usize>();
+        }
+        if !partial {
+            return source.est_bytes;
+        }
+        let ndvs: Vec<_> = group_exprs.iter().map(|k| self.ndv(input, k)).collect();
+        let grouped_rows = goose_ir::stats::estimate_group_count(source.est_rows, &ndvs);
+        let input_state = (source.est_rows * state_width as f64).ceil() as u64;
+        let grouped_state = (grouped_rows * state_width as f64).ceil() as u64;
+        source
+            .est_bytes
+            .min(input_state.min(grouped_state.saturating_mul(workers.max(1) as u64)))
     }
     pub fn record_cte(&mut self, id: u64, plan: &LogicalPlan) {
         let est = self.size(plan);

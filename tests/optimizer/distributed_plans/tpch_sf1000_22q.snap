@@ -79,8 +79,8 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=16 ex=3(H:2,B:0,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):lineitem+H(1):part)] aggs=[F,P]
 === Q20 ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[RSemi(k=1,b=R,Join+Join), Inner(k=2,b=R,Agg(S)+Join), LSemi(k=1,b=R,Scan(partsupp)+Scan(part)), Inner(k=1,b=R,Scan(supplier)+Scan(nation))] aggs=[S] sort
-  w=4  ex=8(H:6,B:1,S:1,RR:0) joins=[RSemi(k=1,b=R,H(1):Join+H(1):Join), Inner(k=2,b=R,Agg(F)+H(2):Join), LSemi(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] sort
-  w=16 ex=8(H:6,B:1,S:1,RR:0) joins=[RSemi(k=1,b=R,H(1):Join+H(1):Join), Inner(k=2,b=R,Agg(F)+H(2):Join), LSemi(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] sort
+  w=4  ex=7(H:5,B:1,S:1,RR:0) joins=[RSemi(k=1,b=R,Join+H(1):Join), Inner(k=2,b=R,Agg(F)+H(1):Join), LSemi(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] sort
+  w=16 ex=7(H:5,B:1,S:1,RR:0) joins=[RSemi(k=1,b=R,Join+H(1):Join), Inner(k=2,b=R,Agg(F)+H(1):Join), LSemi(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] sort
 === Q21 ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LSemi(k=1,b=L:Wit,Join+Scan(lineitem)), LAnti(k=1,b=L:Wit,Join+Scan(lineitem)), Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(lineitem)+Scan(orders)), Inner(k=1,b=R,Scan(supplier)+Scan(nation))] aggs=[S] topn
   w=4  ex=9(H:7,B:1,S:1,RR:0) joins=[LSemi(k=1,b=R,Join+H(1):lineitem), LAnti(k=1,b=R,Join+H(1):lineitem), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] topn
