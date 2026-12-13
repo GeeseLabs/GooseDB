@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub use bloom::BloomFilter;
 pub use bloom::RangeBlock;
 pub use bloom::probe_mask_for_hash;
+pub use exact_bitset::CompressedBitsetDirectory;
 pub use exact_bitset::CompressedBitsetPlan;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
 pub use exact_bitset::ExactBitset;

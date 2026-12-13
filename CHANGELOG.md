@@ -44,6 +44,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Parallel hash joins initialize large integer membership bitmaps in contiguous ranges before setting individual bits. This reduces page fault overhead when filtering 30 million rows against 2.67 million distinct keys spread over 200 million values.
 
+- Sparse compressed integer membership filters (`CompressedBitset`) now build across hash join workers in two lock-free atomic passes with parallel zero-initialization of the block directory and packed word array, avoiding single-threaded build-key scans and page faults on wide key domains. In a 12-driver local join of 22 million probe rows against 9 million filtered build keys spanning 6 billion values, end-to-end query latency dropped from 487 ms to 339 ms.
+
 - Parallel hash join builds now write concatenated fixed-width and UTF-8 columns directly into uninitialized 64-byte aligned buffers across workers and initialize outer/right-semi build-match flags in parallel, removing single-threaded pre-zeroing page faults on large build tables.
 
 - Correlated `EXISTS` expressions with a single dense integer equality key and no additional join predicate can use a bitmap. Duplicate keys share one bit, so these checks no longer need to store a row number for every match.
