@@ -22,7 +22,7 @@ use crate::ControlError;
 use crate::WorkerLifecycleState;
 
 /// Authoritative point-in-time pool reconciliation plan shared by
-/// `GET /api/v1/autoscaler/plan`, webhook notifications, and local supervisors.
+/// `GET /api/v1/cluster/autoscaler`, webhook notifications, and local supervisors.
 ///
 /// The pool decides when leases have ended and a draining worker registration
 /// can be safely released (`releasable == true`).

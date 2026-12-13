@@ -59,13 +59,40 @@ test("successful JSON responses and empty bodies pass through", async (t) => {
 test("list cursors and notebook tags pass through unchanged", async (t) => {
   const calls = respond(t, 200, "{}");
   await api.jobs(2, undefined, "job_01-A");
-  await api.queries(2, undefined, "job_02-B");
   assert.equal(calls[0].url, "/api/v1/jobs?limit=2&cursor=job_01-A");
-  assert.equal(calls[1].url, "/api/v1/queries?limit=2&cursor=job_02-B");
   const tag = '"blake3:1234"';
   await api.saveNotebook("a.goose.sql", "SELECT 1", undefined, tag);
   await api.deleteNotebook("a.goose.sql", undefined, tag);
-  for (const call of calls.slice(2)) {
+  for (const call of calls.slice(1)) {
     assert.equal(new Headers(call.init?.headers).get("If-Match"), tag);
   }
+});
+
+test("worker inspection and drain target the observed registration", async (t) => {
+  const calls = respond(t, 200, "{}");
+  const generation = "18446744073709551615";
+  await api.workerSlots("worker+1", 0);
+  await api.drainWorker({ worker_id: "worker+1", generation });
+  assert.equal(calls[0].url, "/api/v1/workers/worker%2B1?after=0");
+  assert.equal(calls[1].url, "/api/v1/workers/worker%2B1");
+  assert.equal(calls[1].init?.method, "PATCH");
+  assert.equal(calls[1].init?.body, JSON.stringify({ state: "draining", generation }));
+});
+
+test("table inspection, workspace validation and column statistics use v1 resources", async (t) => {
+  const calls = respond(t, 200, "{}");
+  await api.tableMaintenance("sales orders");
+  await api.validateWorkspace("");
+  const filters = [{ column_index: 0, op: "is_null" as const }];
+  await api.jobColumnStats("job_1");
+  await api.jobColumnStats("job_1", undefined, filters);
+  assert.equal(calls[0].url, "/api/v1/tables/sales%20orders");
+  assert.equal(calls[1].url, "/api/v1/workspaces/validate");
+  for (const { init } of calls.slice(1)) {
+    assert.equal(init?.method, "POST");
+    assert.equal(new Headers(init?.headers).get("Content-Type"), "application/json");
+  }
+  for (const { url } of calls.slice(2)) assert.equal(url, "/api/v1/jobs/job_1/column-stats");
+  assert.equal(calls[2].init?.body, "{}");
+  assert.equal(calls[3].init?.body, JSON.stringify({ filters }));
 });

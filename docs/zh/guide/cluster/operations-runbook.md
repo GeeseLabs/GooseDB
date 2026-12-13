@@ -114,11 +114,13 @@ Coordinator 会在后台重新解析并校验新 `Goosefile`，通过后原子�
 在对宿主机进行维护或缩容前，可通过 Web Console（**Cluster → Drain**）或管理员 HTTP 接口（需 `cluster:admin` 权限）优雅排空指定 Worker：
 
 ```sh
-curl -X POST http://goose-coordinator:8080/api/v1/admin/workers/goose-worker-abcde/drain \
-  -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN"
+curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
+  -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"state":"draining"}'
 ```
 
-进入排空状态后，Worker 不再接收新任务。等待活跃分片完成，再停止进程或由控制器删除实例。池的 `--idle-ttl-secs` 负责标记需要排空的空闲 Worker。进程自身的空闲退出由 `--idle-exit-secs` 控制。当池的目标容量为零且没有活跃或排队的查询时，`scale_to_zero_ready` 为真。实际副本数需要另外核对。
+在请求体中传入 `GET /api/v1/cluster` 返回的十进制字符串 `generation`，可避免误排空同名的新实例。进入排空状态后，Worker 不再接收新任务。等待活跃分片完成，再停止进程或由控制器删除实例。池的 `--idle-ttl-secs` 负责标记需要排空的空闲 Worker。进程自身的空闲退出由 `--idle-exit-secs` 控制。当池的目标容量为零且没有活跃或排队的查询时，`scale_to_zero_ready` 为真。实际副本数需要另外核对。
 
 ## 6. 无停机凭据轮换
 
@@ -156,7 +158,7 @@ jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jso
 | --- | --- | --- |
 | 启动报错 `non-loopback bind requires auth` | 监听 `0.0.0.0` 但未配置客户端或集群认证参数 | 挂载 `--token-file` 与 `--cluster-token-file`（本地测试可用 `--dev-token`） |
 | 作业长时间停留在 `PROVISIONING` | 外部伸缩器未拉起 Worker、`cluster-token` 不一致、Worker 广播的 `POD_IP` 不可达或端口 `9001` 被拦截 | 对比 `goose_desired_workers` 与 `goose_healthy_workers`，检查 Worker 日志、`POD_IP` 与 `networkpolicy.yaml` |
-| 返回 `401 Unauthorized` 或 `403 AccessDenied` | 令牌缺失/过期、权限作用域不足（`/api/v1/cluster*`、`/api/v1/cache*`、`/api/v1/admin/*` 需 `cluster:admin`），或请求内含受限的本地/内网路径 | 核对令牌作用域；将共享目录挂载声明在服务端 `Goosefile` 中，不要在客户端请求里传本地路径 |
+| 返回 `401 Unauthorized` 或 `403 AccessDenied` | 令牌缺失/过期、权限作用域不足（`/api/v1/cluster*`、`/api/v1/workers/{id}` 需 `cluster:admin`），或请求内含受限的本地/内网路径 | 核对令牌作用域；将共享目录挂载声明在服务端 `Goosefile` 中，不要在客户端请求里传本地路径 |
 | `POST /api/v1/jobs` 返回 `409 Conflict` | 复用了相同的 `idempotency_key`，但 SQL、参数、`workspace` 或 `stage_execution_mode` 发生变化 | 每次修改查询文本或会话参数时生成新的 `idempotency_key` |
 | 返回 `429 Too Many Requests` | 达到租户或调用方主体的并发配额上限 | 查看 `goose_tenant_active_queries` 与 `goose_queued_jobs`，或调高 `PrincipalQuota.max_concurrency` |
 | 内存不足（OOM）或大量磁盘落盘 | 宽表关联或高基数聚合超出单阶段内存预算 | 确认 `/scratch` 挂载在磁盘 `emptyDir`（而非内存 `tmpfs`），在控制台 **Profile DAG** 检查落盘算子，将大型多阶段 ETL 切换为 `stage_execution_mode = "batch"` 或调高 Worker 内存上限 |

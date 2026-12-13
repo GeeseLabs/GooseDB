@@ -23,6 +23,8 @@ use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
 use asyncband::shutdown::ShutdownWatch;
+use goose_exec::distributed::protocol::WireMessage;
+use goose_exec::distributed::transport;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
@@ -50,7 +52,15 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 struct ClusterResponse {
     #[serde(flatten)]
     cluster: crate::ClusterSnapshot,
+    cache: serde_json::Value,
     sandbox: SandboxPosture,
+}
+
+#[derive(Serialize)]
+struct TableResponse {
+    table: crate::TableRecord,
+    #[serde(flatten)]
+    maintenance: crate::TableMaintenanceReport,
 }
 
 #[derive(Serialize)]
@@ -332,7 +342,7 @@ pub(crate) async fn route_request(
 ) -> HttpOut {
     let needs_affinity = req.path == "/api/v1/jobs"
         || req.path.starts_with("/api/v1/jobs/")
-        || req.path == "/api/v1/autoscaler/plan";
+        || req.path == "/api/v1/cluster/autoscaler";
     let response = route_with_cors(req, local, control).await;
     if needs_affinity {
         response.with_header("X-Goose-Coordinator-Id", &control.jobs.coordinator_id)
@@ -391,10 +401,10 @@ async fn route_with_cors(
             .with_header("Access-Control-Allow-Origin", origin)
             .with_header("Vary", "Origin")
             .with_header("Access-Control-Expose-Headers", "X-Goose-Coordinator-Id, ETag")
-            .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+            .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             .with_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Tenant-Weight, X-Goose-Timeout-Ms, If-Match",
+                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Tenant-Weight, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, If-Match",
             )
     } else {
         response
@@ -427,21 +437,23 @@ async fn route_authorized_request(
         .with_header("WWW-Authenticate", "Bearer");
     };
 
-    let json_route = matches!(
+    let worker_id = req
+        .path
+        .strip_prefix("/api/v1/workers/")
+        .filter(|id| !id.is_empty() && !id.contains('/'));
+    let json_post = matches!(
         req.path.as_str(),
         "/api/v1/jobs"
-            | "/api/v1/jobs/validate-workspace"
+            | "/api/v1/workspaces/validate"
             | "/api/v1/notebooks/check-versions"
             | "/api/v1/internal/worker/register"
             | "/api/v1/internal/worker/heartbeat"
     ) || (req.path.starts_with("/api/v1/jobs/")
         && (req.path.ends_with("/results") || req.path.ends_with("/column-stats")))
         || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
-            && (req.path.starts_with("/api/v1/internal/worker/")
-                || req.path.starts_with("/api/v1/admin/workers/"))
+            && internal
             && req.path.ends_with("/drain"));
-    if req.method == "POST"
-        && json_route
+    if ((req.method == "POST" && json_post) || (req.method == "PATCH" && worker_id.is_some()))
         && !req.headers.get("content-type").is_some_and(|value| {
             value
                 .split(';')
@@ -477,8 +489,23 @@ async fn route_authorized_request(
         }
     }
     let job_route = req.path == "/api/v1/jobs" || req.path.starts_with("/api/v1/jobs/");
+    let validate_workspace = req.method == "POST" && req.path == "/api/v1/workspaces/validate";
     let admin = principal.scopes.contains("cluster:admin");
-    if job_route {
+    let notebook_route =
+        req.path == "/api/v1/notebooks" || req.path.starts_with("/api/v1/notebooks/");
+    let maintenance_table = req
+        .path
+        .strip_prefix("/api/v1/tables/")
+        .filter(|name| !name.is_empty() && !name.contains('/'));
+    if validate_workspace {
+        if !principal.scopes.contains("query:read")
+            && (options.read_only || !principal.scopes.contains("query:write"))
+        {
+            return HttpOut::error(&ControlError::access_denied(
+                "Workspace validation requires a compute scope",
+            ));
+        }
+    } else if job_route {
         let query =
             principal.scopes.contains("query:read") || principal.scopes.contains("query:write");
         if !query && (!admin || (req.method == "POST" && req.path == "/api/v1/jobs")) {
@@ -486,19 +513,9 @@ async fn route_authorized_request(
                 "Job access requires a compute scope",
             ));
         }
-    }
-    let notebook_route =
-        req.path == "/api/v1/notebooks" || req.path.starts_with("/api/v1/notebooks/");
-    let maintenance_table = req
-        .path
-        .strip_prefix("/api/v1/tables/")
-        .and_then(|path| path.strip_suffix("/maintenance"))
-        .filter(|name| !name.is_empty() && !name.contains('/'));
-    if !internal && !job_route && (req.path.starts_with("/api/v1/") || req.path == "/metrics") {
+    } else if !internal && (req.path.starts_with("/api/v1/") || req.path == "/metrics") {
         let scope = if notebook_route {
             match req.method.as_str() {
-                "GET" => "query:read",
-                "POST" if req.path == "/api/v1/notebooks/check-versions" => "query:read",
                 "PUT" | "DELETE" => "query:write",
                 _ => "query:read",
             }
@@ -506,8 +523,16 @@ async fn route_authorized_request(
             && (req.path == "/api/v1/tables" || (maintenance_table.is_some() && !admin))
         {
             "query:read"
-        } else {
+        } else if matches!(
+            req.path.as_str(),
+            "/metrics" | "/api/v1/cluster" | "/api/v1/cluster/autoscaler"
+        ) || worker_id.is_some()
+            || maintenance_table.is_some()
+            || req.path == "/api/v1/tables"
+        {
             "cluster:admin"
+        } else {
+            return unknown_route(&req);
         };
         if options.read_only && scope == "query:write" {
             return HttpOut::error(&ControlError::access_denied(
@@ -569,14 +594,15 @@ async fn route_authorized_request(
     }
     // A controller polls even when demand is zero. Observing the pool must
     // not keep an otherwise idle coordinator alive indefinitely.
-    if !matches!(
-        (req.method.as_str(), req.path.as_str()),
-        (
-            "GET",
-            "/api/v1/autoscaler/plan" | "/api/v1/autoscaler/metrics"
-        )
-    ) {
+    if req.method != "GET" || req.path != "/api/v1/cluster/autoscaler" {
         control.cluster.touch_activity();
+    }
+    if let Some(id) = worker_id {
+        return match req.method.as_str() {
+            "GET" => worker_slots(id, &req, control).await,
+            "PATCH" => patch_worker(id, &req.body, control),
+            _ => unknown_route(&req),
+        };
     }
     let request_control = || {
         let mut scoped = control.clone().with_tenant(tenant.clone());
@@ -585,11 +611,12 @@ async fn route_authorized_request(
         scoped
     };
     match (req.method.as_str(), req.path.as_str()) {
-        (_, path) if path == "/api/v1/notebooks" || path.starts_with("/api/v1/notebooks/") => {
+        _ if notebook_route => {
             let scoped = request_control();
             crate::notebooks::route(&req, local, &scoped).await
         }
-        (_, path) if path == "/api/v1/jobs" || path.starts_with("/api/v1/jobs/") => {
+        _ if validate_workspace => jobs::validate_workspace(&req, control),
+        _ if job_route => {
             let scoped = request_control();
             jobs::route(
                 &req,
@@ -613,14 +640,19 @@ async fn route_authorized_request(
                 let _limits = ctrl.enter_inspection_limits(timeout);
                 let check_time = || {
                     if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
-                        Err(ControlError::cancelled("Catalog inspection timed out"))
+                        Err(ControlError::timeout("Catalog inspection timed out"))
                     } else {
                         Ok(())
                     }
                 };
                 check_time()?;
                 let response = match table {
-                    Some(name) => HttpOut::json(200, &ctrl.catalog_maintenance(&name)?),
+                    Some(name) => {
+                        let details = ctrl.describe_catalog_table(&name);
+                        check_time()?;
+                        let (table, maintenance) = details?;
+                        HttpOut::json(200, &TableResponse { table, maintenance })
+                    }
                     None => HttpOut::json(200, &ctrl.catalog_view()),
                 };
                 check_time()?;
@@ -632,81 +664,11 @@ async fn route_authorized_request(
                 Err(error) => HttpOut::error(&error),
             }
         }
-        ("GET", "/api/v1/queries") => {
-            let limit = req
-                .query
-                .get("limit")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(50)
-                .clamp(1, 500);
-            let cursor = req.query.get("cursor").map(String::as_str);
-            if cursor.is_some_and(|id| !crate::jobs::is_valid_job_id(id)) {
-                return HttpOut::error(&ControlError::invalid_sql("Invalid cursor"));
-            }
-            let mut queries = control.history.page(limit + 1, explicit_tenant, cursor);
-            let more = queries.len() > limit;
-            queries.truncate(limit);
-            let next_cursor = queries.last().filter(|_| more).map(|q| &q.query_id);
-            HttpOut::json(
-                200,
-                &json!({ "queries": queries, "next_cursor": next_cursor }),
-            )
-        }
-        ("GET", "/api/v1/cluster/worker-slots") => {
-            let Some(id) = req.query.get("worker_id") else {
-                return HttpOut::error(&ControlError::invalid_sql("worker_id is required"));
-            };
-            let Some(worker) = control.cluster.registration_snapshot(id) else {
-                return HttpOut::error(&ControlError::new(
-                    goose_ir::ErrorCode::TableNotFound,
-                    "Unknown worker",
-                ));
-            };
-            let after = match req.query.get("after").map(|s| s.parse::<u64>()).transpose() {
-                Ok(seq) => seq.unwrap_or(0),
-                Err(_) => {
-                    return HttpOut::error(&ControlError::invalid_sql("Invalid slot event cursor"));
-                }
-            };
-            let auth = control.cluster.rpc_auth();
-            let result = spawn_checked("Read worker slot counters", move || {
-                use goose_exec::distributed::{protocol::WireMessage, transport};
-                let _auth = transport::RpcAuthScope::enter(auth.as_ref());
-                match transport::send_rpc(&worker.rpc_addr, &WireMessage::ReadWorkerSlots { after }).map_err(ControlError::from_distributed)? {
-                    WireMessage::WorkerSlots { instance_id, snapshot } if instance_id == worker.instance_id => {
-                        let drivers: Vec<_> = snapshot.drivers.into_iter().map(|d| json!({
-                            "tenant":d.tenant, "weight":d.weight, "service_ns":d.service_ns, "runnable":d.runnable
-                        })).collect();
-                        let events: Vec<_> = snapshot.events.into_iter().map(|e| json!({
-                            "sequence": e.sequence, "elapsed_ns": e.elapsed_ns, "ticket": e.ticket,
-                            "job": e.job, "stage":e.stage, "tenant": e.tenant, "action": e.action as u8, "occupied": e.occupied, "pending": e.pending,
-                        })).collect();
-                        Ok(json!({"worker_id":worker.worker_id, "instance_id": instance_id, "capacity": snapshot.capacity, "occupied": snapshot.occupied, "pending": snapshot.pending,
-                                  "drivers":drivers, "thread_cpu_clock":snapshot.thread_cpu_clock, "remote_payload_bytes":snapshot.remote_payload_bytes, "remote_read_ns":snapshot.remote_read_ns, "elapsed_ns":snapshot.elapsed_ns, "peak": snapshot.peak, "weight_conflicts": snapshot.conflicts, "events": events}))
-                    }
-                    WireMessage::Error {
-                        code,
-                        message,
-                        report,
-                    } => {
-                        let mut err = ControlError::new(code, message);
-                        if let Some(rep) = report {
-                            err = err.with_report(*rep);
-                        }
-                        Err(err.into())
-                    }
-                    _ => Err(ControlError::transport("Worker changed during slot sampling").into())
-                }
-            }).await;
-            match result {
-                Ok(data) => HttpOut::json(200, &data),
-                Err(e) => HttpOut::error(&e),
-            }
-        }
         ("GET", "/api/v1/cluster") => HttpOut::json(
             200,
             &ClusterResponse {
                 cluster: control.cluster.snapshot(&control.mode),
+                cache: control.cache_stats(),
                 sandbox: SandboxPosture::from_control(control),
             },
         ),
@@ -758,14 +720,7 @@ async fn route_authorized_request(
                 Err(e) => HttpOut::error(&e),
             }
         }
-        ("GET", "/api/v1/cache" | "/api/v1/cache/stats") => {
-            HttpOut::json(200, &control.cache_stats())
-        }
-        ("GET", "/api/v1/autoscaler/metrics") => {
-            let m = control.cluster.autoscaler_metrics();
-            HttpOut::json(200, &m)
-        }
-        ("GET", "/api/v1/autoscaler/plan") => {
+        ("GET", "/api/v1/cluster/autoscaler") => {
             let id = &control.jobs.coordinator_id;
             if req
                 .headers
@@ -788,9 +743,33 @@ async fn route_authorized_request(
                 )),
             }
         }
-        (method, path) => {
-            route_dynamic_path(method, path, &req.body, control, explicit_tenant).await
+        ("POST", path) if internal => {
+            let Some(id) = path
+                .strip_prefix("/api/v1/internal/worker/")
+                .and_then(|rest| rest.strip_suffix("/drain"))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return unknown_route(&req);
+            };
+            #[derive(Default, Deserialize)]
+            struct DrainRequest {
+                #[serde(
+                    default,
+                    deserialize_with = "crate::cluster::generation_json::optional"
+                )]
+                generation: Option<u64>,
+            }
+            let request = if req.body.is_empty() {
+                DrainRequest::default()
+            } else {
+                match parse_json(&req.body) {
+                    Ok(request) => request,
+                    Err(resp) => return resp,
+                }
+            };
+            drain_worker(id, request.generation, control)
         }
+        _ => unknown_route(&req),
     }
 }
 
@@ -806,66 +785,106 @@ fn request_timeout_ms(req: &ParsedHttpRequest, body: Option<u64>) -> Option<u64>
     header.into_iter().chain(body).min()
 }
 
-async fn route_dynamic_path(
-    method: &str,
-    path: &str,
-    body: &[u8],
-    control: &ControlPlane,
-    explicit_tenant: Option<&str>,
-) -> HttpOut {
-    if method == "GET" {
-        // GET /api/v1/queries/{id}
-        if let Some(id) = path.strip_prefix("/api/v1/queries/")
-            && crate::jobs::is_valid_job_id(id)
-        {
-            return match control
-                .history
-                .get(id)
-                .filter(|r| explicit_tenant.is_none_or(|id| id == r.tenant_id))
-            {
-                Some(rec) => HttpOut::json(200, &rec),
-                None => HttpOut::json(404, &json!({ "error": format!("Query {id} not found") })),
-            };
+async fn worker_slots(id: &str, req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
+    let Some(worker) = control.cluster.registration_snapshot(id) else {
+        return HttpOut::error(&ControlError::new(
+            goose_ir::ErrorCode::TableNotFound,
+            "Unknown worker",
+        ));
+    };
+    let after = match req.query.get("after").map(|s| s.parse::<u64>()).transpose() {
+        Ok(seq) => seq.unwrap_or(0),
+        Err(_) => {
+            return HttpOut::error(&ControlError::invalid_sql("Invalid slot event cursor"));
         }
-    }
-
-    // POST /api/v1/internal/worker/{id}/drain
-    if method == "POST"
-        && let Some(rest) = path
-            .strip_prefix("/api/v1/internal/worker/")
-            .or_else(|| path.strip_prefix("/api/v1/admin/workers/"))
-        && let Some(worker_id) = rest.strip_suffix("/drain")
-        && !worker_id.is_empty()
-        && !worker_id.contains('/')
-    {
-        #[derive(Default, Deserialize)]
-        struct DrainRequest {
-            #[serde(
-                default,
-                deserialize_with = "crate::cluster::generation_json::optional"
-            )]
-            generation: Option<u64>,
-        }
-        let request: DrainRequest = if body.is_empty() {
-            DrainRequest::default()
-        } else {
-            match parse_json(body) {
-                Ok(request) => request,
-                Err(resp) => return resp,
+    };
+    let auth = control.cluster.rpc_auth();
+    let result = spawn_checked("Read worker slot counters", move || {
+        let _auth = transport::RpcAuthScope::enter(auth.as_ref());
+        let message = transport::send_rpc(&worker.rpc_addr, &WireMessage::ReadWorkerSlots { after })
+            .map_err(ControlError::from_distributed)?;
+        match message {
+            WireMessage::WorkerSlots { instance_id, snapshot } if instance_id == worker.instance_id => {
+                let drivers: Vec<_> = snapshot.drivers.into_iter().map(|d| {
+                    json!({
+                        "tenant": d.tenant, "weight": d.weight,
+                        "service_ns": d.service_ns, "runnable": d.runnable,
+                    })
+                }).collect();
+                let events: Vec<_> = snapshot.events.into_iter().map(|e| {
+                    json!({
+                        "sequence": e.sequence, "elapsed_ns": e.elapsed_ns, "ticket": e.ticket,
+                        "job": e.job, "stage": e.stage, "tenant": e.tenant, "action": e.action as u8,
+                        "occupied": e.occupied, "pending": e.pending,
+                    })
+                }).collect();
+                Ok(json!({
+                    "worker_id": worker.worker_id, "instance_id": instance_id,
+                    "capacity": snapshot.capacity, "occupied": snapshot.occupied,
+                    "pending": snapshot.pending, "drivers": drivers,
+                    "thread_cpu_clock": snapshot.thread_cpu_clock,
+                    "remote_payload_bytes": snapshot.remote_payload_bytes,
+                    "remote_read_ns": snapshot.remote_read_ns, "elapsed_ns": snapshot.elapsed_ns,
+                    "peak": snapshot.peak, "weight_conflicts": snapshot.conflicts, "events": events,
+                }))
             }
-        };
-        return match control
-            .cluster
-            .drain_worker_generation(worker_id, request.generation)
-        {
-            Ok(entry) => HttpOut::json(200, &entry),
-            Err(e) => HttpOut::error(&e),
-        };
+            WireMessage::Error {
+                code,
+                message,
+                report,
+            } => {
+                let mut err = ControlError::new(code, message);
+                if let Some(rep) = report {
+                    err = err.with_report(*rep);
+                }
+                Err(err.into())
+            }
+            _ => Err(ControlError::transport("Worker changed during slot sampling").into())
+        }
+    }).await;
+    match result {
+        Ok(data) => HttpOut::json(200, &data),
+        Err(e) => HttpOut::error(&e),
+    }
+}
+
+fn patch_worker(id: &str, body: &[u8], control: &ControlPlane) -> HttpOut {
+    #[derive(Deserialize)]
+    struct WorkerPatch {
+        state: String,
+        generation: Option<serde_json::Value>,
     }
 
+    let Ok(patch) = serde_json::from_slice::<WorkerPatch>(body) else {
+        return HttpOut::error(&ControlError::invalid_sql("Expected a worker state"));
+    };
+    if patch.state != "draining" {
+        return HttpOut::error(&ControlError::invalid_sql("Only draining is supported"));
+    }
+    // The cluster snapshot uses decimal strings so browsers can round-trip every u64.
+    let generation = match patch.generation {
+        None => None,
+        Some(value) => {
+            let Some(generation) = value.as_u64().or_else(|| value.as_str()?.parse().ok()) else {
+                return HttpOut::error(&ControlError::invalid_sql("Invalid worker generation"));
+            };
+            Some(generation)
+        }
+    };
+    drain_worker(id, generation, control)
+}
+
+fn drain_worker(id: &str, generation: Option<u64>, control: &ControlPlane) -> HttpOut {
+    match control.cluster.drain_worker_generation(id, generation) {
+        Ok(entry) => HttpOut::json(200, &entry),
+        Err(e) => HttpOut::error(&e),
+    }
+}
+
+fn unknown_route(req: &ParsedHttpRequest) -> HttpOut {
     HttpOut::json(
         404,
-        &json!({ "error": format!("Route not found: {method} {path}") }),
+        &json!({ "error": format!("Route not found: {} {}", req.method, req.path) }),
     )
 }
 

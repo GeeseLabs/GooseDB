@@ -394,7 +394,7 @@ impl Remote {
                 let validated = self
                     .call(
                         Method::POST,
-                        "/api/v1/jobs/validate-workspace",
+                        "/api/v1/workspaces/validate",
                         Some(&json!(&current)),
                     )
                     .await?;
@@ -407,7 +407,7 @@ impl Remote {
             if let Some(spec) = proposed {
                 self.call(
                     Method::POST,
-                    "/api/v1/jobs/validate-workspace",
+                    "/api/v1/workspaces/validate",
                     Some(&json!(&spec)),
                 )
                 .await?;
@@ -1009,7 +1009,7 @@ mod workspace_edits {
                 let mut body = vec![0; size.unwrap()];
                 stream.read_exact(&mut body).await.unwrap();
                 let body: Value = serde_json::from_slice(&body).unwrap();
-                let (status, response) = if first.contains("/validate-workspace ") {
+                let (status, response) = if first.contains("/workspaces/validate ") {
                     if body["settings"]["stage_execution_mode"] == "auto" {
                         (
                             "400 Bad Request",

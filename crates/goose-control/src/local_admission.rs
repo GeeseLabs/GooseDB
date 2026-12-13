@@ -118,7 +118,12 @@ impl LocalAdmission {
         let mut admitted = self.admitted.lock();
         loop {
             let remaining = deadline.remaining_ms();
-            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) || remaining == Some(0) {
+            if remaining == Some(0) {
+                exn::bail!(ControlError::timeout(
+                    "Query timed out waiting for local memory"
+                ));
+            }
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 exn::bail!(ControlError::cancelled(
                     "Query cancelled while waiting for local memory"
                 ));

@@ -63,18 +63,20 @@ impl goose_io::storage_provider::SinkCommitter for CatalogSinkCommitter {
             Some(ms) => snapshot
                 .try_write_for(std::time::Duration::from_millis(ms))
                 .ok_or_else(|| {
-                    goose_io::IoError::new(
-                        ErrorCode::Cancelled,
-                        "Query timed out waiting to publish",
-                    )
+                    goose_io::IoError::new(ErrorCode::Timeout, "Query timed out waiting to publish")
                 })?,
             None => snapshot.write(),
         };
+        if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+            exn::bail!(goose_io::IoError::new(
+                ErrorCode::Timeout,
+                "Query timed out before sink publication"
+            ));
+        }
         if self
             .cancel
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-            || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
         {
             exn::bail!(goose_io::IoError::new(
                 ErrorCode::Cancelled,
@@ -490,11 +492,22 @@ impl ControlPlane {
             }
             result
         };
-        let res = if read_only {
+        let deadline = goose_vector::QueryDeadline::current();
+        let res = if deadline.remaining_ms() == Some(0) {
+            Err(ControlError::timeout("Query timed out").into())
+        } else if read_only {
             self.refresh_query_sources(sql).and_then(|()| run())
         } else {
             run()
         };
+        // The engine also uses cancellation to interrupt work at the deadline.
+        let res = res.map_err(|error| {
+            if error.code == ErrorCode::Cancelled && deadline.remaining_ms() == Some(0) {
+                error.raise(ControlError::timeout("Query timed out"))
+            } else {
+                error
+            }
+        });
         if let Err(error) = &res {
             goose_io::execution_log::event("job_failed", || {
                 serde_json::json!({
@@ -666,10 +679,12 @@ impl ControlPlane {
                 .routed(query_id, RoutingMode::LocalScaleUp, 0, None, "sample_load")?;
         }
         for table in tables {
+            if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+                exn::bail!(ControlError::timeout("Sample load timed out"));
+            }
             if cancel
                 .as_ref()
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-                || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
             {
                 exn::bail!(ControlError::cancelled("Sample load cancelled"));
             }
@@ -1498,6 +1513,6 @@ mod tests {
 
         let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
         let error = control.execute_sql(LOAD, None).unwrap_err();
-        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert_eq!(error.code, ErrorCode::Timeout);
     }
 }

@@ -133,18 +133,55 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
     for path in ["/", "/healthz", "/readyz"] {
         assert_eq!(request(&base, "GET", path, "", None, None).await.0, 200);
     }
-    for path in ["/metrics", "/api/v1/jobs", "/api/v1/autoscaler/plan"] {
+    for path in ["/metrics", "/api/v1/jobs", "/api/v1/cluster/autoscaler"] {
         for token in ["", "unknown"] {
             assert_eq!(request(&base, "GET", path, token, None, None).await.0, 401);
         }
     }
-    for path in ["/metrics", "/api/v1/queries", "/api/v1/autoscaler/plan"] {
+    for path in [
+        "/metrics",
+        "/api/v1/cluster",
+        "/api/v1/cluster/autoscaler",
+        "/api/v1/workers/w1",
+    ] {
         assert_eq!(
             request(&base, "GET", path, "first", None, None).await.0,
             403
         );
     }
-    let maintenance = "/api/v1/tables/missing/maintenance";
+    assert_eq!(
+        request(
+            &base,
+            "PATCH",
+            "/api/v1/workers/w1",
+            "first",
+            None,
+            Some(json!({"state":"draining"}))
+        )
+        .await
+        .0,
+        403
+    );
+    for (token, status) in [
+        ("first", 200),
+        ("writer-fixture", 200),
+        ("inactive-fixture", 403),
+    ] {
+        assert_eq!(
+            request(
+                &base,
+                "POST",
+                "/api/v1/workspaces/validate",
+                token,
+                None,
+                Some(json!(""))
+            )
+            .await
+            .0,
+            status
+        );
+    }
+    let maintenance = "/api/v1/tables/missing";
     for (method, token, status) in [
         ("GET", "first", 404),
         ("POST", "first", 403),
@@ -285,9 +322,7 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
         ("GET", jobs.to_owned()),
         ("GET", owned.clone()),
         ("GET", format!("{owned}/results")),
-        ("GET", format!("{owned}/events")),
         ("DELETE", owned.clone()),
-        ("POST", format!("{owned}/cancel")),
     ] {
         assert_eq!(
             request(&base, method, &path, "inactive-fixture", None, None)
@@ -318,13 +353,7 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
         );
     }
 
-    for (method, op) in [
-        ("GET", ""),
-        ("GET", "/events"),
-        ("GET", "/results"),
-        ("DELETE", ""),
-        ("POST", "/cancel"),
-    ] {
+    for (method, op) in [("GET", ""), ("GET", "/results"), ("DELETE", "")] {
         assert_eq!(
             request(&base, method, &format!("{owned}{op}"), "second", None, None)
                 .await
@@ -559,6 +588,7 @@ async fn job_quotas_reach_execution_and_release_concurrency_on_cancel() {
     .await
     .1;
     assert_eq!(terminal["state"], "CANCELLED");
+    assert_eq!(terminal["error_code"], "cancelled");
     assert_eq!(
         request(
             &base,
@@ -574,7 +604,7 @@ async fn job_quotas_reach_execution_and_release_concurrency_on_cancel() {
     );
     for (token, sql, code) in [
         ("scan", "SELECT n FROM paced", None),
-        ("deadline", "SELECT n FROM paced", Some("cancelled")),
+        ("deadline", "SELECT n FROM paced", Some("timeout")),
         (
             "memory",
             "SELECT n FROM paced ORDER BY n",

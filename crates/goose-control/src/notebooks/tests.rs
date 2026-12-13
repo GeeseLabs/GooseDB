@@ -1126,7 +1126,7 @@ async fn check_versions_bounds_input_concurrency_and_lifetime() {
         let _limits = control.enter_inspection_limits(Some(0));
         check_source_versions(&control, None, &one, &AtomicBool::new(false))
     };
-    assert_eq!(expired.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(expired.unwrap_err().code, goose_ir::ErrorCode::Timeout);
 }
 
 #[test]

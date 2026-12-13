@@ -142,22 +142,50 @@ async fn test_http_api_and_embedded_console_e2e() {
     assert!(!q_json["optimized_plan"].as_str().unwrap().is_empty());
     assert!(!q_json["physical_plan"].as_str().unwrap().is_empty());
 
-    // 7. Query history & detail endpoints
+    // 7. Job history and detail share one profile
     let qid = q_json["job_id"].as_str().unwrap();
-    let hist = http_request("GET", &format!("{base}/api/v1/queries"), None, &[])
+    let hist = http_request("GET", &format!("{base}/api/v1/jobs"), None, &[])
         .await
         .unwrap();
     assert_eq!(hist.status, 200);
     let hist_json: Value = serde_json::from_slice(&hist.body).unwrap();
-    assert_eq!(hist_json["queries"].as_array().unwrap().len(), 2);
+    assert_eq!(hist_json["jobs"].as_array().unwrap().len(), 2);
 
-    let detail = http_request("GET", &format!("{base}/api/v1/queries/{qid}"), None, &[])
+    let detail = http_request("GET", &format!("{base}/api/v1/jobs/{qid}"), None, &[])
         .await
         .unwrap();
     assert_eq!(detail.status, 200);
     let detail_json: Value = serde_json::from_slice(&detail.body).unwrap();
-    assert_eq!(detail_json["query_id"], qid);
-    assert_eq!(detail_json["status"], "Succeeded");
+    assert_eq!(detail_json["job_id"], qid);
+    assert_eq!(detail_json["state"], "SUCCEEDED");
+    assert_eq!(detail_json["profile"], q_json["profile"]);
+    let list_job = hist_json["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["job_id"] == qid)
+        .unwrap();
+    assert_eq!(list_job["profile"], detail_json["profile"]);
+
+    for (method, path) in [
+        ("GET", "queries".to_owned()),
+        ("GET", format!("queries/{qid}")),
+        ("GET", format!("jobs/{qid}/events")),
+        ("POST", format!("jobs/{qid}/cancel")),
+        ("GET", format!("jobs/{qid}/column-stats")),
+        ("GET", "cache".to_owned()),
+        ("GET", "cache/stats".to_owned()),
+        ("GET", "autoscaler/metrics".to_owned()),
+        ("GET", "autoscaler/plan".to_owned()),
+        ("GET", "tables/orders/maintenance".to_owned()),
+        ("POST", "jobs/validate-workspace".to_owned()),
+    ] {
+        let body = (method == "POST").then_some(b"{}".as_slice());
+        let response = http_request(method, &format!("{base}/api/v1/{path}"), body, &[])
+            .await
+            .unwrap();
+        assert_eq!(response.status, 404, "{method} {path}");
+    }
 
     http_server.stop().await;
 }
@@ -260,10 +288,9 @@ async fn console_html_includes_six_pages_without_external_assets() {
         "sessionStorage.setItem",
         "sessionStorage.removeItem",
         "showModal()",
-        "/api/v1/jobs/validate-workspace",
-        "/api/v1/cluster/worker-slots",
-        "/api/v1/admin/workers/",
-        "/api/v1/cache/stats",
+        "/api/v1/cluster",
+        "/api/v1/jobs",
+        "/api/v1/tables",
         "btn-cancel-sql",
         "export-jsonl",
         "export-csv",
@@ -300,7 +327,7 @@ async fn console_html_includes_six_pages_without_external_assets() {
         "console.html must not reference non-existent sys.cluster_metrics"
     );
     assert!(
-        !html.contains("/api/v1/workers/") && !html.contains("/api/v1/internal/worker/"),
+        !html.contains("/api/v1/internal/worker/"),
         "Console worker actions must use the client-admin API"
     );
 
@@ -320,10 +347,7 @@ async fn console_html_includes_six_pages_without_external_assets() {
         "/readyz",
         "/api/v1/cluster",
         "/api/v1/tables",
-        "/api/v1/queries?limit=10",
         "/api/v1/jobs?limit=10",
-        "/api/v1/cache",
-        "/api/v1/cache/stats",
     ] {
         let r = http_request("GET", &format!("{base}{ep}"), None, &[])
             .await
@@ -553,7 +577,7 @@ async fn console_request_origin_and_local_file_permissions() {
 async fn validate_workspace_returns_goosefile_plan_without_opening_mounts() {
     let control = ControlPlane::new(ControlPlaneConfig::default());
     let http_server = crate::common::TestHttpServer::start(control).await;
-    let url = format!("{}/api/v1/jobs/validate-workspace", http_server.url());
+    let url = format!("{}/api/v1/workspaces/validate", http_server.url());
 
     let dsl = "mount lake iceberg \"s3://demo-bucket/warehouse\"\nmount tpch sample \"tpch\"\n";
     let ok = http_post_json(&url, &json!(dsl)).await.unwrap();
@@ -606,11 +630,9 @@ async fn job_column_stats_computes_exact_full_result_aggregates() {
     let job: Value = serde_json::from_slice(&submit.body).unwrap();
     let job_id = job["job_id"].as_str().unwrap();
 
-    let stats_resp = http_request(
-        "GET",
+    let stats_resp = http_post_json(
         &format!("{base}/api/v1/jobs/{job_id}/column-stats"),
-        None,
-        &[],
+        &json!({}),
     )
     .await
     .unwrap();
@@ -832,6 +854,7 @@ async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
     let stats_resp = http_post_json(
         &format!("{base}/api/v1/jobs/{job_id}/column-stats"),
         &json!({
+            "sort": { "column_index": 0, "direction": "desc" },
             "filters": [
                 { "column_index": 0, "op": "lte", "value": "10" }
             ]

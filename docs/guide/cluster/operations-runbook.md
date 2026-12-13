@@ -111,11 +111,13 @@ GooseDB re-parses and validates the `Goosefile` atomically before swapping it in
 Drain a specific worker before node maintenance via the Web Console (**Cluster → Drain**) or HTTP API (`cluster:admin` scope required):
 
 ```sh
-curl -X POST http://goose-coordinator:8080/api/v1/admin/workers/goose-worker-abcde/drain \
-  -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN"
+curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
+  -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"state":"draining"}'
 ```
 
-Drain stops new assignments. Let the active fragments finish, then stop the process or have the controller remove it. The pool's `--idle-ttl-secs` marks excess idle workers for drain. A worker's own `--idle-exit-secs` controls process exit. The `scale_to_zero_ready` flag requires a zero pool target and no active or queued queries. Verify the replica count separately.
+Include the decimal-string `generation` from `GET /api/v1/cluster` to avoid draining a replacement worker. Drain stops new assignments. Let the active fragments finish, then stop the process or have the controller remove it. The pool's `--idle-ttl-secs` marks excess idle workers for drain. A worker's own `--idle-exit-secs` controls process exit. The `scale_to_zero_ready` flag requires a zero pool target and no active or queued queries. Verify the replica count separately.
 
 ## 6. Credential Rotation Without Downtime
 
@@ -153,7 +155,7 @@ The default filter is `warn,goose_execution=info`. Set `RUST_LOG=warn,goose_exec
 | --- | --- | --- |
 | Startup fails: `non-loopback bind requires auth` | Bound `0.0.0.0` without client or cluster credentials | Mount `--token-file` + `--cluster-token-file` (or `--dev-token` for local trials). |
 | Jobs stuck in `PROVISIONING` | Scaler not launching workers, bad `cluster-token`, wrong worker `POD_IP` advertise address, or worker port `9001` blocked | Check `goose_desired_workers` vs `goose_healthy_workers`, worker logs, `POD_IP`, and `networkpolicy.yaml`. |
-| `401 Unauthorized` / `403 AccessDenied` | Missing/expired Bearer token, insufficient scope (`cluster:admin` required for `/api/v1/cluster`, `/api/v1/cache*`, `/api/v1/admin/*`), or untrusted per-job local/private URL | Verify token scopes; declare shared mounts in the server `Goosefile` instead of per-request local paths. |
+| `401 Unauthorized` / `403 AccessDenied` | Missing/expired Bearer token, insufficient scope (`cluster:admin` required for `/api/v1/cluster`, `/api/v1/cluster/autoscaler`, `/api/v1/workers/{id}`), or untrusted per-job local/private URL | Verify token scopes; declare shared mounts in the server `Goosefile` instead of per-request local paths. |
 | `409 Conflict` on `POST /api/v1/jobs` | Reused `idempotency_key` with different SQL, params, workspace, or `stage_execution_mode` | Generate a fresh `idempotency_key` whenever request parameters change. |
 | `429 Too Many Requests` | Tenant or principal concurrency quota reached | Inspect `goose_tenant_active_queries`, `goose_queued_jobs`, or raise `PrincipalQuota.max_concurrency`. |
 | OOM or heavy disk spill | Memory limit exceeded on wide joins/aggregations | Verify disk-backed `/scratch` (`emptyDir`, not `Memory` tmpfs), check Console **Profile DAG** spill metrics, switch large multi-stage ETL to `stage_execution_mode = "batch"`, or raise worker memory limits. |

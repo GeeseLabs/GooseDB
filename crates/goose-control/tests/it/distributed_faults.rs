@@ -397,6 +397,7 @@ mod codec {
         vec![
             WireMessage::ping(),
             WireMessage::error(ErrorCode::Cancelled, "cancelled by client"),
+            WireMessage::error(ErrorCode::Timeout, "Job timed out"),
             WireMessage::CancelJob { job_id: u64::MAX },
             WireMessage::ClearJob { job_id: 0 },
             WireMessage::PushShuffleChunk {

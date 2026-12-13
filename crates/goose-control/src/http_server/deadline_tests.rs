@@ -33,6 +33,22 @@ async fn authenticated_requests_check_origin_and_json_media_type() {
         .unwrap();
     for (method, path, credential, extra, status) in [
         ("POST", "/api/v1/jobs", "fixture", None, 415),
+        ("POST", "/api/v1/workspaces/validate", "fixture", None, 415),
+        ("PATCH", "/api/v1/workers/test", "fixture", None, 415),
+        (
+            "PATCH",
+            "/api/v1/workers/test",
+            "fixture",
+            Some(("origin", "https://ui.invalid")),
+            403,
+        ),
+        (
+            "POST",
+            "/api/v1/workspaces/validate",
+            "fixture",
+            Some(("origin", "https://ui.invalid")),
+            403,
+        ),
         (
             "DELETE",
             "/api/v1/jobs/1",
@@ -207,9 +223,10 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
         .headers
         .insert("x-goose-timeout-ms".into(), "0".into());
     let response = test_request(tables, &secured).await;
+    assert_eq!(response.status, 504);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["error_code"],
-        "cancelled"
+        "timeout"
     );
     let sql = json!({"sql":"SELECT 1"});
     assert_eq!(
@@ -251,29 +268,23 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
         .find_for_tenant("acme", "same")
         .unwrap()
         .job_id;
-    let qid = secured.history.list_for_tenant(1, Some("acme"))[0]
-        .query_id
-        .clone();
     for (method, path) in [
         ("GET", format!("/api/v1/jobs/{job}")),
         ("GET", format!("/api/v1/jobs/{job}/results")),
         ("DELETE", format!("/api/v1/jobs/{job}")),
-        ("GET", format!("/api/v1/queries/{qid}")),
     ] {
         let mut get = request(&path, "second", "300", json!({}));
         get.method = method.into();
         assert_eq!(test_request(get, &secured).await.status, 404);
     }
-    for key in ["queries", "jobs"] {
-        let mut get = request(&format!("/api/v1/{key}"), "second", "300", json!({}));
-        get.method = "GET".into();
-        let response = test_request(get, &secured).await;
-        assert_eq!(response.status, 200);
-        let page: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        let rows = page[key].as_array().unwrap();
-        assert!(!rows.is_empty());
-        assert!(rows.iter().all(|r| r["tenant_id"] == "second"));
-    }
+    let mut get = request("/api/v1/jobs", "second", "300", json!({}));
+    get.method = "GET".into();
+    let response = test_request(get, &secured).await;
+    assert_eq!(response.status, 200);
+    let page: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    let rows = page["jobs"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r["tenant_id"] == "second"));
 }
 
 #[tokio::test]
@@ -287,7 +298,7 @@ async fn duplicate_tenant_headers_are_bad_requests() {
         let (mut socket, _) = listener.accept().await.unwrap();
         client
             .write_all(
-                format!("GET /api/v1/queries HTTP/1.1\r\n{name}: 100\r\n{name}: 100\r\n\r\n")
+                format!("GET /api/v1/jobs HTTP/1.1\r\n{name}: 100\r\n{name}: 100\r\n\r\n")
                     .as_bytes(),
             )
             .await
@@ -385,6 +396,9 @@ async fn cors_is_opt_in_and_health_exposes_only_probe_fields() {
         "Access-Control-Expose-Headers".into(),
         "X-Goose-Coordinator-Id, ETag".into()
     )));
+    assert!(response.extra_headers.iter().any(|(key, value)| {
+        key == "Access-Control-Allow-Methods" && value.split(", ").any(|method| method == "PATCH")
+    }));
     assert!(response.extra_headers.iter().any(|(key, value)| {
         key == "Access-Control-Allow-Headers" && value.split(", ").any(|name| name == "If-Match")
     }));
@@ -493,7 +507,7 @@ async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator(
     let control = ControlPlane::new(Default::default());
     let request = |id: Option<&str>| ParsedHttpRequest {
         method: "GET".into(),
-        path: "/api/v1/autoscaler/plan".into(),
+        path: "/api/v1/cluster/autoscaler".into(),
         query: Default::default(),
         headers: id
             .into_iter()
@@ -521,8 +535,32 @@ async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator(
         409
     );
     let id = &control.jobs.coordinator_id;
-    let response = test_request(request(Some(id)), &control).await;
+    let clock = |ms| {
+        goose_ir::GlobalContext::isolated()
+            .fixed_time(std::time::UNIX_EPOCH + Duration::from_millis(ms))
+            .build()
+    };
+    {
+        let _start = clock(1000).enter();
+        control.cluster.touch_activity();
+    }
+    let later = clock(61000);
+    let response = later.scope(test_request(request(Some(id)), &control)).await;
+    {
+        let _now = later.enter();
+        assert_eq!(control.cluster.idle_elapsed_ms(), 60000);
+    }
     assert_eq!(response.status, 200);
+    assert!(
+        response
+            .extra_headers
+            .contains(&("Cache-Control".into(), "no-store".into()))
+    );
+    assert!(
+        response
+            .extra_headers
+            .contains(&("X-Goose-Coordinator-Id".into(), id.clone()))
+    );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
         json!({"coordinator_id": id, "min_workers":1, "max_workers":2, "desired_workers":1, "workers":[]})

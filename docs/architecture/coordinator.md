@@ -32,7 +32,7 @@ The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them
 
 Dynamic `PIVOT` must discover its column values before planning. The coordinator does this without taking a lock, against the job's own workspace snapshot, and within the job's budget, deadline and cancellation. If an ad-hoc write changes the data at the same time, the job fails with `409 CasConflict`.
 
-Before a job starts, its quota is reserved (preflight). A concurrent conflicting change also returns `409 CasConflict`.
+Preflight reserves quota before the job starts. A concurrent conflicting change returns `409 CasConflict`. The same deadline applies through admission, execution and publication. Expiry produces a failed job with `timeout` (HTTP 504 for a direct error). User cancellation and a missed stream attachment produce `cancelled` (HTTP 409).
 
 ## Results
 
@@ -56,11 +56,16 @@ With `result_mode: "stream_arrow"`, the client instead reads a live streaming cu
 
 | Path | Purpose |
 | --- | --- |
-| `/api/v1/jobs*` | Submit, inspect and cancel jobs. |
-| `/api/v1/jobs/{id}/results` | Fetch job results. |
-| `/api/v1/tables*` | Tables, scoped to the tenant. |
-| `/api/v1/cluster*` | Cluster membership. |
-| `/api/v1/cache*` | Cache control. |
+| `/api/v1/jobs` | Submit jobs and list history with profiles. |
+| `/api/v1/jobs/{id}` | Long-poll status with GET or cancel with DELETE. |
+| `/api/v1/jobs/{id}/results` | Fetch or filter job results. |
+| `/api/v1/jobs/{id}/column-stats` | Compute column statistics with POST. |
+| `/api/v1/tables`, `/api/v1/tables/{name}` | List tables and inspect maintenance details. |
+| `/api/v1/workspaces/validate` | Validate a remote workspace. |
+| `/api/v1/notebooks` | Manage notebooks and check source versions. |
+| `/api/v1/workers/{id}` | Read slot events or request a drain. |
+| `/api/v1/cluster` | Read membership, sandbox, cache and autoscaler metrics. |
+| `/api/v1/cluster/autoscaler` | Poll the provisioning plan without resetting idle time. |
 | `/metrics` | Prometheus metrics. |
 
 The HTTP server accepts at most 256 connections at once (`MAX_CONNECTIONS`). Request headers are limited to 64 KiB (`MAX_HTTP_HEADER_BYTES`).

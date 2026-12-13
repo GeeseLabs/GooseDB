@@ -262,6 +262,7 @@ fn cancelling_cold_admission_releases_demand_and_records_wait() {
         .block_on(control.jobs.wait(&id, Duration::from_secs(5)))
         .unwrap();
     assert_eq!(record.state, JobState::Cancelled);
+    assert_eq!(record.error_code.as_deref(), Some("cancelled"));
     assert_eq!(
         record.progress.pool_wait_ms,
         cancelled.progress.pool_wait_ms

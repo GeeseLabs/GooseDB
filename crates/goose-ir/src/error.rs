@@ -407,6 +407,7 @@ pub enum ErrorCode {
     Internal = 14,
     AccessDenied = 15,
     QuotaExceeded = 16,
+    Timeout = 17,
 }
 
 impl ErrorCode {
@@ -434,6 +435,7 @@ impl ErrorCode {
             14 => Some(Self::Internal),
             15 => Some(Self::AccessDenied),
             16 => Some(Self::QuotaExceeded),
+            17 => Some(Self::Timeout),
             _ => None,
         }
     }
@@ -450,7 +452,9 @@ impl ErrorCode {
             | Self::AuthRequired
             | Self::AccessDenied
             | Self::Expired => ErrorCategory::User,
-            Self::MemoryLimitExceeded | Self::QuotaExceeded => ErrorCategory::Resource,
+            Self::MemoryLimitExceeded | Self::QuotaExceeded | Self::Timeout => {
+                ErrorCategory::Resource
+            }
             Self::Transport | Self::CasConflict | Self::Cancelled => ErrorCategory::Transient,
             Self::DataCorruption => ErrorCategory::Storage,
             Self::Internal => ErrorCategory::Internal,
@@ -486,6 +490,7 @@ impl ErrorCode {
             Self::TableNotFound => 404,
             Self::CasConflict | Self::Cancelled => 409,
             Self::Expired => 410,
+            Self::Timeout => 504,
             Self::MemoryLimitExceeded => 507,
             Self::Transport | Self::DataCorruption | Self::Internal => 500,
         }
@@ -506,6 +511,7 @@ impl ErrorCode {
             Self::QuotaExceeded => "quota_exceeded",
             Self::CasConflict => "cas_conflict",
             Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
             Self::MemoryLimitExceeded => "memory_limit_exceeded",
             Self::Transport => "transport",
             Self::DataCorruption => "data_corruption",
@@ -515,7 +521,7 @@ impl ErrorCode {
     }
 
     pub fn from_str_name(name: &str) -> Option<Self> {
-        (1..=Self::QuotaExceeded.as_u8())
+        (1..=Self::Timeout.as_u8())
             .filter_map(Self::from_u8)
             .find(|code| code.as_str() == name)
     }
@@ -621,6 +627,7 @@ mod tests {
             (ErrorCode::AuthRequired, 7, 401),
             (ErrorCode::AccessDenied, 15, 403),
             (ErrorCode::QuotaExceeded, 16, 429),
+            (ErrorCode::Timeout, 17, 504),
             (ErrorCode::CasConflict, 8, 409),
             (ErrorCode::Cancelled, 9, 409),
             (ErrorCode::MemoryLimitExceeded, 10, 507),
@@ -633,9 +640,10 @@ mod tests {
             assert_eq!(code.as_u8(), raw);
             assert_eq!(ErrorCode::from_u8(raw), Some(code));
             assert_eq!(code.http_status(), status);
+            assert_eq!(ErrorCode::from_str_name(code.as_str()), Some(code));
         }
         assert_eq!(ErrorCode::from_u8(0), None);
-        assert_eq!(ErrorCode::from_u8(17), None);
+        assert_eq!(ErrorCode::from_u8(18), None);
         assert_eq!(
             IrError::ambiguous_column("x").code(),
             ErrorCode::AmbiguousColumn
@@ -661,6 +669,10 @@ mod tests {
         assert_eq!(ErrorCode::AccessDenied.category(), ErrorCategory::User);
         assert_eq!(ErrorCode::QuotaExceeded.category(), ErrorCategory::Resource);
         assert!(ErrorCode::QuotaExceeded.is_retryable());
+        assert_eq!(ErrorCode::Timeout.category(), ErrorCategory::Resource);
+        assert_eq!(ErrorCode::Timeout.as_str(), "timeout");
+        assert!(!ErrorCode::Timeout.is_retryable());
+        assert!(!ErrorCode::Timeout.is_try_recoverable());
         assert_eq!(
             ErrorCode::MemoryLimitExceeded.category(),
             ErrorCategory::Resource

@@ -29,7 +29,6 @@ use crate::jobs::PageError;
 use crate::jobs::format::Encoder;
 use crate::jobs::format::Format;
 use crate::jobs::format::JsonWindow;
-use crate::jobs::view::ColumnStatsRequest;
 use crate::jobs::view::ResultQueryRequest;
 
 fn error(code: u16, message: impl ToString) -> HttpOut {
@@ -158,7 +157,9 @@ async fn results(
     control: &ControlPlane,
     mut record: JobRecord,
 ) -> HttpOut {
-    if let Some(output) = control.jobs.live_output(&record.job_id) {
+    if !record.state.terminal()
+        && let Some(output) = control.jobs.live_output(&record.job_id)
+    {
         let Some(format) =
             Format::negotiate(req.headers.get("accept")).filter(|f| *f != Format::Json)
         else {
@@ -255,6 +256,33 @@ async fn results(
     response.stream = Some(spawn_result_stream(source, format, window));
     response.with_header("Vary", "Accept")
 }
+
+pub(super) fn validate_workspace(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
+    let Ok(value) = serde_json::from_slice::<Value>(&req.body) else {
+        return error(400, "Expected workspace text or object");
+    };
+    let dsl = value.as_str().map(str::to_owned);
+    match crate::jobs::parse_remote_workspace(value) {
+        Ok(spec) => {
+            let mut body = serde_json::json!({
+                "declarations": spec.mounts.len() + spec.secrets.len(),
+                "default_stage_execution_mode": control.catalog.read_session().config().stage_execution_mode.as_str(),
+            });
+            if let Some(source) = dsl
+                && let Ok(inspection) = goose_io::workspace::document::Document::inspect(
+                    &source,
+                    goose_io::workspace::WorkspacePosture::RemoteUntrusted,
+                )
+            {
+                body["plan"] = serde_json::json!(inspection.plan);
+                body["formatted"] = serde_json::json!(inspection.formatted);
+            }
+            HttpOut::json(200, &body)
+        }
+        Err(e) => HttpOut::error(&e),
+    }
+}
+
 pub(super) async fn route(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
@@ -262,31 +290,6 @@ pub(super) async fn route(
     explicit_tenant: Option<&str>,
 ) -> HttpOut {
     let path = req.path.strip_prefix("/api/v1/jobs").unwrap_or(&req.path);
-    if path == "/validate-workspace" && req.method == "POST" {
-        let Ok(value) = serde_json::from_slice::<Value>(&req.body) else {
-            return error(400, "Expected workspace text or object");
-        };
-        let dsl = value.as_str().map(str::to_owned);
-        return match crate::jobs::parse_remote_workspace(value) {
-            Ok(spec) => {
-                let mut body = serde_json::json!({
-                    "declarations": spec.mounts.len() + spec.secrets.len(),
-                    "default_stage_execution_mode": control.catalog.read_session().config().stage_execution_mode.as_str(),
-                });
-                if let Some(source) = dsl
-                    && let Ok(inspection) = goose_io::workspace::document::Document::inspect(
-                        &source,
-                        goose_io::workspace::WorkspacePosture::RemoteUntrusted,
-                    )
-                {
-                    body["plan"] = serde_json::json!(inspection.plan);
-                    body["formatted"] = serde_json::json!(inspection.formatted);
-                }
-                HttpOut::json(200, &body)
-            }
-            Err(e) => HttpOut::error(&e),
-        };
-    }
     let wrong_coordinator = req
         .headers
         .get("x-goose-coordinator-id")
@@ -390,15 +393,24 @@ pub(super) async fn route(
         let Some(id) = segments.next().filter(|s| crate::jobs::is_valid_job_id(s)) else {
             return error(404, "Unknown job");
         };
-        let op = segments.next();
-        let durable = control.jobs.options.job_store_tier == crate::JobStoreTier::ObjectStore;
-        if wrong_coordinator
-            && !(durable && req.method == "GET" && matches!(op, None | Some("results")))
-        {
-            return error(409, "Job belongs to another coordinator");
+        enum Operation {
+            Status,
+            Cancel,
+            Results,
+            QueryResults,
+            ColumnStats,
         }
-        if segments.next().is_some() {
-            return error(404, "Unknown route");
+        let op = match (req.method.as_str(), segments.next(), segments.next()) {
+            ("GET", None, None) => Operation::Status,
+            ("DELETE", None, None) => Operation::Cancel,
+            ("GET", Some("results"), None) => Operation::Results,
+            ("POST", Some("results"), None) => Operation::QueryResults,
+            ("POST", Some("column-stats"), None) => Operation::ColumnStats,
+            _ => return error(404, "Unknown job route"),
+        };
+        let durable = control.jobs.options.job_store_tier == crate::JobStoreTier::ObjectStore;
+        if wrong_coordinator && !(durable && matches!(op, Operation::Status | Operation::Results)) {
+            return error(409, "Job belongs to another coordinator");
         }
         let store = control.jobs.store.clone();
         let record = if durable {
@@ -418,12 +430,12 @@ pub(super) async fn route(
             return error(404, "Unknown job");
         };
         if wrong_coordinator && !j.state.terminal()
-            || req.method == "DELETE" && j.coordinator_id != control.jobs.coordinator_id
+            || matches!(op, Operation::Cancel) && j.coordinator_id != control.jobs.coordinator_id
         {
             return error(409, "Job belongs to another coordinator");
         }
-        match (req.method.as_str(), op) {
-            ("GET", None) => {
+        match op {
+            Operation::Status => {
                 let wait = match number(req, "wait_ms", 0) {
                     Ok(n) => n.min(5_000),
                     Err(e) => return error(400, e),
@@ -440,14 +452,7 @@ pub(super) async fn route(
                     None => error(410, "Job expired"),
                 }
             }
-            ("GET", Some("events")) => {
-                let live = control.jobs.live_record(j);
-                HttpOut::json(
-                    200,
-                    &json!({"job_id": live.job_id, "state": live.state, "progress": live.progress}),
-                )
-            }
-            ("DELETE", None) | ("POST", Some("cancel")) => {
+            Operation::Cancel => {
                 let ctrl = control.clone();
                 match crate::spawn_blocking(move || ctrl.jobs.cancel_job(&j.job_id)).await {
                     Ok(Ok(j)) => HttpOut::json(200, &control.jobs.live_record(j)),
@@ -455,11 +460,9 @@ pub(super) async fn route(
                     Err(e) => error(500, format!("Cancel task failed: {e}")),
                 }
             }
-            ("GET", Some("results")) => results(req, control, j).await,
-            ("POST", Some("results")) => query_results(req, control, j).await,
-            ("GET", Some("column-stats")) => column_stats(control, j).await,
-            ("POST", Some("column-stats")) => query_column_stats(req, control, j).await,
-            _ => error(404, "Unknown job route"),
+            Operation::Results => results(req, control, j).await,
+            Operation::QueryResults => query_results(req, control, j).await,
+            Operation::ColumnStats => query_column_stats(req, control, j).await,
         }
     }
 }
@@ -521,22 +524,6 @@ async fn query_results(
     response.with_header("Vary", "Accept")
 }
 
-async fn column_stats(control: &ControlPlane, record: JobRecord) -> HttpOut {
-    if record.result_uri.as_deref() == Some("stream://consumed") {
-        return error(410, "Result stream already consumed");
-    }
-    if record.state != JobState::Succeeded {
-        return error(409, "Column stats are available after the job succeeds");
-    }
-    let ctrl = control.clone();
-    match crate::spawn_blocking(move || ctrl.jobs.column_stats(&record)).await {
-        Ok(Ok(stats)) => HttpOut::json(200, &stats),
-        Ok(Err(crate::jobs::PageError::Expired)) => error(410, "Result expired"),
-        Ok(Err(crate::jobs::PageError::Io(e))) => error(500, e),
-        Err(e) => error(500, format!("Column stats task failed: {e}")),
-    }
-}
-
 async fn query_column_stats(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
@@ -548,8 +535,8 @@ async fn query_column_stats(
     if record.state != JobState::Succeeded {
         return error(409, "Column stats are available after the job succeeds");
     }
-    let body: ColumnStatsRequest = if req.body.is_empty() {
-        ColumnStatsRequest::default()
+    let body: ResultQueryRequest = if req.body.is_empty() {
+        ResultQueryRequest::default()
     } else {
         match serde_json::from_slice(&req.body) {
             Ok(b) => b,
@@ -557,6 +544,7 @@ async fn query_column_stats(
         }
     };
     let ctrl = control.clone();
+    // Sorting and paging do not change statistics for the full filtered result.
     let filters = body.filters;
     match crate::spawn_blocking(move || ctrl.jobs.column_stats_filtered(&record, &filters)).await {
         Ok(Ok(stats)) => HttpOut::json(200, &stats),

@@ -269,6 +269,41 @@ fn binds_only_parameter_tokens_and_keeps_strings_as_one_value() {
 }
 
 #[test]
+fn expired_deadline_skips_preflight_and_returns_timeout() {
+    let control = ControlPlane::new(Default::default());
+    let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
+    let error = control.execute_sql("select 1", None).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
+    let error = control
+        .jobs
+        .execute(&control, "select 1", None)
+        .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
+    assert_eq!(control.jobs.active_job_count(), 0);
+}
+
+#[test]
+fn timeouts_during_admission_survive_cancellation_and_cleanup() {
+    let control = ControlPlane::new(Default::default());
+    let jobs = &control.jobs;
+    for state in [JobState::Queued, JobState::Provisioning] {
+        let req = JobRequest::sql("select 1");
+        let (job, reservation) = jobs.reserve(&control, &req, |_| Ok(())).unwrap();
+        let id = &job.job_id;
+        jobs.waiting(id, 1, state).unwrap();
+        jobs.stop(id, StopReason::Timeout).unwrap();
+        let stopped = jobs.cancel_job(id).unwrap();
+        assert_eq!(stopped.state, JobState::Failed);
+        assert_eq!(stopped.error_code.as_deref(), Some("timeout"));
+        let error = jobs.run(&control, id, req, None, false).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
+        drop(reservation);
+        assert_eq!(jobs.active_job_count(), 0);
+        assert_eq!(jobs.store.get(id).unwrap().error_code, stopped.error_code);
+    }
+}
+
+#[test]
 fn cancelling_queued_or_provisioning_work_prevents_execution() {
     let c = ControlPlane::new(Default::default());
     for state in [JobState::Queued, JobState::Provisioning] {
@@ -920,6 +955,7 @@ async fn unattached_stream_releases_its_slot() {
         .unwrap();
     assert_eq!(done.state, JobState::Cancelled);
     assert_eq!(done.error.as_deref(), Some(UNATTACHED));
+    assert_eq!(done.error_code.as_deref(), Some("cancelled"));
     assert_eq!(c.jobs.active_job_count(), 0);
     c.jobs.execute(&c, "select 2", None).unwrap();
 }

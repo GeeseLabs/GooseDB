@@ -360,7 +360,7 @@ class RemoteSession:
         if coordinator_id is not None and (not isinstance(coordinator_id, str)
                                            or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id)):
             raise ValueError("Expected a coordinator ID")
-        plan = self._api_request("GET", "/autoscaler/plan", ProvisioningPlan._decode, coordinator=coordinator_id)
+        plan = self._api_request("GET", "/cluster/autoscaler", ProvisioningPlan._decode, coordinator=coordinator_id)
         if any(value and plan.coordinator_id != value for value in (coordinator_id, self._coordinator)):
             raise GooseError("Worker pool belongs to another coordinator")
         return plan

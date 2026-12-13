@@ -524,6 +524,15 @@ impl JobRecord {
             source_versions: Vec::new(),
         }
     }
+    fn finish_error(&mut self, error: &ControlError) {
+        let state = if error.code == goose_ir::ErrorCode::Cancelled {
+            JobState::Cancelled
+        } else {
+            JobState::Failed
+        };
+        self.finish(state, Some((error.code, error.message.clone())));
+    }
+
     fn finish(&mut self, state: JobState, error: Option<(goose_ir::ErrorCode, String)>) {
         self.state = state;
         self.progress.phase = format!("{state:?}").to_ascii_lowercase();
@@ -727,7 +736,8 @@ struct Active {
     durable_mode: Option<bool>,
     attempt: Option<Arc<Mutex<DurableAttempt>>>,
     budget: goose_vector::ScanByteBudget,
-    reason: Option<&'static str>,
+    deadline: goose_vector::QueryDeadline,
+    reason: Option<StopReason>,
     done: Arc<asyncband::event::ManualResetEvent>,
     timer: Option<tokio::task::AbortHandle>,
     attach_timer: Option<tokio::task::AbortHandle>,
@@ -800,9 +810,25 @@ fn runtime() -> tokio::runtime::Handle {
     tokio::runtime::Handle::try_current()
         .unwrap_or_else(|_| goose_io::io_runtime().handle().clone())
 }
-const TIMEOUT: &str = "Job timed out";
 const UNATTACHED: &str = "Result stream was not attached in time";
 const CANCELLED: &str = "Job cancelled";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Timeout,
+    Unattached,
+    Cancelled,
+}
+
+impl StopReason {
+    fn error(self) -> ControlError {
+        match self {
+            Self::Timeout => ControlError::timeout("Job timed out"),
+            Self::Unattached => ControlError::cancelled(UNATTACHED),
+            Self::Cancelled => ControlError::cancelled(CANCELLED),
+        }
+    }
+}
 
 impl JobManager {
     pub fn in_memory(store: Arc<dyn JobStore>) -> Self {
@@ -958,6 +984,13 @@ impl JobManager {
         }
         job.payload_hash = hash;
         job.coordinator_id = self.coordinator_id.clone();
+        let timeout = ceiling(req.timeout_ms, self.options.default_timeout_ms);
+        let deadline_scope = goose_vector::QueryDeadline::after_ms(ceiling(
+            timeout,
+            control.principal.quota.max_timeout_ms,
+        ))
+        .enter();
+        let deadline = goose_vector::QueryDeadline::current();
         let flag = Arc::<AtomicBool>::default();
         let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
             ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes),
@@ -985,6 +1018,7 @@ impl JobManager {
                     .then(|| Arc::new(live::LiveArrow::new(flag.clone()))),
                 budget,
                 flag,
+                deadline,
                 reason: None,
                 done: Arc::default(),
                 timer: None,
@@ -998,29 +1032,37 @@ impl JobManager {
             id: job.job_id.clone(),
             published: false,
         };
-        // Bind against the request's workspace outside the shared state lock. A failed
-        // preflight drops its slot without ever publishing a job or idempotency record.
-        let prepared = {
+        // Preflight and execution consume the same deadline. A deadline failure must
+        // publish a terminal job even if a lower layer reports cancellation first.
+        let prepared = if deadline.remaining_ms() == Some(0) {
+            None
+        } else {
             let _scope = preflight.enter();
-            prepare(&mut job)?
+            match prepare(&mut job) {
+                Ok(value) => Some(value),
+                Err(e)
+                    if e.code == goose_ir::ErrorCode::Timeout
+                        || deadline.remaining_ms() == Some(0) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            }
         };
+        drop(deadline_scope);
         // The pending key still serializes retries while the remote claim is in flight.
         self.store.create(&job)?;
         let mut active = self.active.lock();
-        let timeout = ceiling(req.timeout_ms, self.options.default_timeout_ms);
         self.submitted_jobs.fetch_add(1, Ordering::Relaxed);
         reservation.published = true;
         self.results.prune_expired_files(&*self.store);
-        if timeout == Some(0) {
-            let mut expired = job;
-            expired.finish(
-                JobState::Failed,
-                Some((goose_ir::ErrorCode::Cancelled, TIMEOUT.into())),
-            );
-            self.store.update(&expired)?;
-            return Ok((expired, None));
-        }
-        let timer = |delay: Duration, reason: &'static str| {
+        let timeout = deadline.remaining_ms();
+        let Some(prepared) = prepared.filter(|_| timeout != Some(0)) else {
+            job.finish_error(&StopReason::Timeout.error());
+            self.store.update(&job)?;
+            return Ok((job, None));
+        };
+        let timer = |delay: Duration, reason: StopReason| {
             let manager = Arc::downgrade(self);
             let id = job.job_id.clone();
             runtime()
@@ -1045,16 +1087,19 @@ impl JobManager {
         let entry = active
             .get_mut(&job.job_id)
             .expect("reserved job remains active until publication");
-        entry.timer = timeout.map(|ms| timer(Duration::from_millis(ms), TIMEOUT));
+        entry.timer = timeout.map(|ms| timer(Duration::from_millis(ms), StopReason::Timeout));
         if entry.live.is_some() {
-            entry.attach_timer = Some(timer(self.options.stream_attach_timeout, UNATTACHED));
+            entry.attach_timer = Some(timer(
+                self.options.stream_attach_timeout,
+                StopReason::Unattached,
+            ));
         }
         if entry.pending_key.take().is_some() {
             self.preflight_finished.notify_all();
         }
         Ok((job, Some((reservation, prepared))))
     }
-    fn stop(&self, id: &str, reason: &'static str) -> exn::Result<JobRecord, ControlError> {
+    fn stop(&self, id: &str, reason: StopReason) -> exn::Result<JobRecord, ControlError> {
         let mut active = self.active.lock();
         let mut job = self
             .store
@@ -1062,24 +1107,17 @@ impl JobManager {
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
         let cluster = active.get(id).and_then(|a| a.cluster.upgrade());
         if let Some(a) = active.get_mut(id) {
-            if reason == UNATTACHED && !a.live.as_ref().is_some_and(|live| live.cancel_unattached())
+            if reason == StopReason::Unattached
+                && !a.live.as_ref().is_some_and(|live| live.cancel_unattached())
             {
                 return Ok(job);
             }
-            a.reason.get_or_insert(reason);
+            let reason = *a.reason.get_or_insert(reason);
             a.flag.store(true, Ordering::Release);
             if matches!(job.state, JobState::Queued | JobState::Provisioning) {
                 a.observe_pool_wait(&mut job.progress);
                 a.pool_wait = None;
-                job.finish(
-                    if a.reason == Some(TIMEOUT) {
-                        JobState::Failed
-                    } else {
-                        JobState::Cancelled
-                    },
-                    a.reason
-                        .map(|reason| (goose_ir::ErrorCode::Cancelled, reason.to_owned())),
-                );
+                job.finish_error(&reason.error());
                 self.store.update(&job)?;
                 // The entry keeps its concurrency slot until the worker that owns the
                 // reservation observes the cancellation and releases it.
@@ -1171,7 +1209,7 @@ impl JobManager {
         self.active.lock().get(id)?.live.clone()
     }
     pub fn cancel_job(&self, id: &str) -> exn::Result<JobRecord, ControlError> {
-        self.stop(id, CANCELLED)
+        self.stop(id, StopReason::Cancelled)
     }
 
     /// Counts in-flight submissions, including requests binding before job publication.
@@ -1554,14 +1592,11 @@ impl JobManager {
                     .clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
             }
             self.bind_job_inputs(&control, &req)?;
-            {
-                let _limits = control.enter_inspection_limits(req.timeout_ms);
-                if checks.len() > 1 && checks.iter().any(|(_, read_only)| !read_only) {
-                    control.check_job_script(&bound, &statements)?;
-                } else {
-                    for (statement, read_only) in checks {
-                        control.check_job_statement(statement, read_only)?;
-                    }
+            if checks.len() > 1 && checks.iter().any(|(_, read_only)| !read_only) {
+                control.check_job_script(&bound, &statements)?;
+            } else {
+                for (statement, read_only) in checks {
+                    control.check_job_statement(statement, read_only)?;
                 }
             }
             job.stage_execution_mode = Some(
@@ -1619,8 +1654,8 @@ impl JobManager {
         let a = active
             .get_mut(id)
             .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
-        if let Some(r) = a.reason {
-            exn::bail!(ControlError::cancelled(r));
+        if let Some(reason) = a.reason {
+            exn::bail!(reason.error());
         }
         let mut j = self
             .store
@@ -1649,7 +1684,7 @@ impl JobManager {
             .get_mut(id)
             .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
         if let Some(reason) = a.reason {
-            exn::bail!(ControlError::cancelled(reason));
+            exn::bail!(reason.error());
         }
         let mut j = self
             .store
@@ -1685,12 +1720,18 @@ impl JobManager {
                 .get(id)
                 .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
             let Some(a) = active.get(id) else {
-                exn::bail!(ControlError::cancelled(
+                let code = r
+                    .error_code
+                    .as_deref()
+                    .and_then(goose_ir::ErrorCode::from_str_name)
+                    .unwrap_or(goose_ir::ErrorCode::Cancelled);
+                exn::bail!(ControlError::new(
+                    code,
                     r.error.unwrap_or_else(|| CANCELLED.into())
                 ));
             };
             if let Some(reason) = a.reason {
-                exn::bail!(ControlError::cancelled(reason));
+                exn::bail!(reason.error());
             }
             r.started_at_ms = Some(now_epoch_ms());
             if control.cluster.pool.get().is_none() {
@@ -1698,18 +1739,15 @@ impl JobManager {
                 r.progress.phase = "running".into();
             }
             self.store.update(&r)?;
-            let elapsed = now_epoch_ms().saturating_sub(r.submitted_at_ms);
-            let budget = ceiling(req.timeout_ms, self.options.default_timeout_ms)
-                .map(|v| v.saturating_sub(elapsed));
-            (
-                a.flag.clone(),
-                goose_vector::QueryDeadline::after_ms(budget),
-                a.budget.clone(),
-            )
+            (a.flag.clone(), a.deadline, a.budget.clone())
         };
         let live = self.live_output(id);
-        let _scope = deadline.enter();
+        let deadline_scope = deadline.enter();
+        let deadline = goose_vector::QueryDeadline::current();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if deadline.remaining_ms() == Some(0) {
+                exn::bail!(StopReason::Timeout.error());
+            }
             let bound = bind_params_mapped(&req.sql, &req.params)?;
             let statements = bound.statements();
             let (last, prelude) = statements
@@ -1792,7 +1830,6 @@ impl JobManager {
             Ok::<_, exn::Exn<ControlError>>((q, uri, bytes))
         }))
         .unwrap_or_else(|_| Err(exn::Exn::new(ControlError::internal("Job worker panicked"))));
-        drop(_scope);
         // Roll back already saved batches when cancellation wins publication or a store update
         // fails.
         struct Publication<'a> {
@@ -1822,6 +1859,8 @@ impl JobManager {
             }
             _ => Vec::new(),
         };
+        // Persist the terminal record and clean up even after the query deadline.
+        drop(deadline_scope);
         let mut active = self.active.lock();
         let a = active
             .get_mut(id)
@@ -1831,23 +1870,23 @@ impl JobManager {
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
         if deadline.remaining_ms() == Some(0) {
-            a.reason.get_or_insert(TIMEOUT);
+            a.reason.get_or_insert(StopReason::Timeout);
         }
         if flag.load(Ordering::Acquire)
             && live
                 .as_ref()
                 .is_some_and(|s| s.disconnected.load(Ordering::Acquire))
         {
-            a.reason.get_or_insert(CANCELLED);
+            a.reason.get_or_insert(StopReason::Cancelled);
         }
         a.observe_pool_wait(&mut r.progress);
         r.observe_scan(&budget);
         // A queued cancellation already published the terminal record.
         let cancelled_while_queued = r.state.terminal();
         let answer = match result {
-            _ if cancelled_while_queued => Err(exn::Exn::new(ControlError::cancelled(
-                a.reason.unwrap_or(CANCELLED),
-            ))),
+            _ if cancelled_while_queued => Err(exn::Exn::new(
+                a.reason.unwrap_or(StopReason::Cancelled).error(),
+            )),
             Ok((q, uri, bytes)) if a.reason.is_none() || q.committed => {
                 r.routing_mode = Some(q.routing_mode);
                 r.total_rows = q.total_rows;
@@ -1893,7 +1932,7 @@ impl JobManager {
             }
             other => {
                 let err = if let Some(reason) = a.reason {
-                    exn::Exn::new(ControlError::cancelled(reason))
+                    exn::Exn::new(reason.error())
                 } else if let Err(e) = other {
                     e
                 } else {
@@ -1906,14 +1945,7 @@ impl JobManager {
                     ..Default::default()
                 });
                 r.error_detail = Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
-                r.finish(
-                    if matches!(a.reason, Some(CANCELLED | UNATTACHED)) {
-                        JobState::Cancelled
-                    } else {
-                        JobState::Failed
-                    },
-                    Some((err.code, err.message.clone())),
-                );
+                r.finish_error(&err);
                 Err(err)
             }
         };

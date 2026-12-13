@@ -98,12 +98,12 @@ With the unauthenticated loopback server above running, inspect a small job and 
 export GOOSE_ENDPOINT=http://127.0.0.1:8080
 job_id=$(goose sql --detach "SELECT 42")
 goose job wait "$job_id"
-curl -fsS "$GOOSE_ENDPOINT/api/v1/autoscaler/metrics"
+curl -fsS "$GOOSE_ENDPOINT/api/v1/cluster"
 ```
 
-The job's `needed_workers` describes that query. The pool's `desired_workers` gives the target total. During prewarming, the first can be zero while the second is positive. The [job timings](/reference/api/protocols-and-console) include `provisioning_ms` within `pool_wait_ms`.
+The job's `needed_workers` describes that query. The cluster response field `autoscaler.desired_workers` gives the target total. During prewarming, the first can be zero while the second is positive. The [job timings](/reference/api/protocols-and-console) include `provisioning_ms` within `pool_wait_ms`.
 
-The `manual` provisioner exposes demand on `GET /api/v1/autoscaler/plan` and `webhook` pushes the same `ProvisioningPlan` payload (including `coordinator_id`, `desired_workers`, and per-worker `generation` / `releasable`) to an external service. Controllers should reconcile against `desired_workers` and terminate only workers marked `releasable: true`. Idle expiry marks excess workers for drain. Check the process manager or container runtime to confirm they exited.
+The `manual` provisioner exposes demand on `GET /api/v1/cluster/autoscaler` and `webhook` pushes the same `ProvisioningPlan` payload (including `coordinator_id`, `desired_workers`, and per-worker `generation` / `releasable`) to an external service. Controllers should reconcile against `desired_workers` and terminate only workers marked `releasable: true`. Idle expiry marks excess workers for drain. Check the process manager or container runtime to confirm they exited.
 
 To run a local controller or write an adapter, see [Connect a compute provider](/guide/cluster/provisioning).
 
@@ -113,7 +113,7 @@ Configure elastic worker scaling via CLI flags, environment variables, or `[pool
 
 | Flag | Env Var | Default | Purpose |
 | --- | --- | --- | --- |
-| `--provisioner <KIND>` | `GOOSE_PROVISIONER` | `manual` | `manual` exposes `desired_workers` at `GET /api/v1/autoscaler/metrics` (for KEDA); `webhook` posts pool state changes to `--provisioner-webhook <URL>` |
+| `--provisioner <KIND>` | `GOOSE_PROVISIONER` | `manual` | `manual` exposes `desired_workers` at `GET /api/v1/cluster/autoscaler` (for KEDA); `webhook` posts pool state changes to `--provisioner-webhook <URL>` |
 | `--min-workers` / `--max-workers` | `GOOSE_MIN_WORKERS` / `GOOSE_MAX_WORKERS` | `0` / `16` | Minimum warm workers (`0` enables scale-to-zero) and upper pool bound |
 | `--idle-ttl-secs <N>` | `GOOSE_IDLE_TTL_SECS` | `120` | Seconds before idle warm workers are marked for scale-down |
 | `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | unset | Require workers above this estimated scan size |

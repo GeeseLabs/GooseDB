@@ -242,6 +242,10 @@ impl ControlError {
         Self::new(ErrorCode::Cancelled, message)
     }
 
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Timeout, message)
+    }
+
     pub fn memory_limit_exceeded(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::MemoryLimitExceeded, message)
     }

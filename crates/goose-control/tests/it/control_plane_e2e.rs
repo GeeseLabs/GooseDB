@@ -213,14 +213,74 @@ async fn test_coordinator_workers_adaptive_routing_and_autoscaler_e2e() {
     assert_eq!(result["routing_mode"], "LocalScaleUp", "{result}");
     assert_eq!(result["rows"], json!([[1]]));
 
-    // C. Drain w1 & verify cluster state + autoscaler metrics (pure JSON) & /metrics (Prometheus)
-    let drain = http_post_json(
-        &format!("{base}/api/v1/internal/worker/w1/drain"),
-        &json!({}),
+    // Use a live registration so a missing worker cannot explain these 404s.
+    let old_slots = http_request(
+        "GET",
+        &format!("{base}/api/v1/cluster/worker-slots?worker_id=w1"),
+        None,
+        &[],
     )
     .await
     .unwrap();
+    assert_eq!(old_slots.status, 404);
+    let old_drain = http_post_json(&format!("{base}/api/v1/admin/workers/w1/drain"), &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(old_drain.status, 404);
+
+    // Inspect the registered instance before draining it.
+    let url = format!("{base}/api/v1/workers/w1");
+    let slots = http_request("GET", &format!("{url}?after=0"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(slots.status, 200);
+    let slots: Value = serde_json::from_slice(&slots.body).unwrap();
+    assert_eq!(slots["worker_id"], "w1");
+    assert!(slots["capacity"].as_u64().unwrap() > 0);
+    assert!(slots["drivers"].is_array());
+    assert!(slots["events"].is_array());
+    let bad_cursor = http_request("GET", &format!("{url}?after=bad"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(bad_cursor.status, 400);
+
+    for body in [
+        json!({"state":"healthy"}),
+        json!({"state":"draining","generation":-1}),
+        json!({}),
+    ] {
+        let bad = http_request("PATCH", &url, Some(body.to_string().as_bytes()), &[])
+            .await
+            .unwrap();
+        assert_eq!(bad.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bad.body).unwrap()["error_code"],
+            "invalid_sql"
+        );
+    }
+    let drain = http_request("PATCH", &url, Some(br#"{"state":"draining"}"#), &[])
+        .await
+        .unwrap();
     assert_eq!(drain.status, 200);
+    let drained: Value = serde_json::from_slice(&drain.body).unwrap();
+    assert_eq!(drained["state"], "Draining");
+    assert_eq!(drained["instance_id"], slots["instance_id"]);
+    let generation = drained["generation"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    for (value, status) in [
+        (json!(generation.wrapping_add(1)), 404),
+        (json!(generation), 200),
+        (drained["generation"].clone(), 200),
+    ] {
+        let patch = json!({"state":"draining","generation":value}).to_string();
+        let response = http_request("PATCH", &url, Some(patch.as_bytes()), &[])
+            .await
+            .unwrap();
+        assert_eq!(response.status, status);
+    }
 
     let cluster_resp = http_request("GET", &format!("{base}/api/v1/cluster"), None, &[])
         .await
@@ -230,32 +290,12 @@ async fn test_coordinator_workers_adaptive_routing_and_autoscaler_e2e() {
     assert_eq!(cluster_json["autoscaler"]["healthy_workers"], 1);
     assert_eq!(cluster_json["autoscaler"]["draining_workers"], 1);
 
-    let metrics_json_resp = http_request(
-        "GET",
-        &format!("{base}/api/v1/autoscaler/metrics"),
-        None,
-        &[],
-    )
-    .await
-    .unwrap();
-    assert_eq!(metrics_json_resp.status, 200);
-    let metrics_json: Value = serde_json::from_slice(&metrics_json_resp.body).unwrap();
-    assert_eq!(metrics_json["active_queries"], 0);
-    assert_eq!(metrics_json["desired_workers"], 0);
-    assert_eq!(metrics_json["scale_to_zero_ready"], true);
-
-    // `/api/v1/autoscaler/metrics` is strictly JSON; `/metrics` is the sole Prometheus endpoint.
-    let autoscaler_still_json = http_request(
-        "GET",
-        &format!("{base}/api/v1/autoscaler/metrics?format=prometheus"),
-        None,
-        &[],
-    )
-    .await
-    .unwrap();
-    assert_eq!(autoscaler_still_json.status, 200);
-    let parsed_json: Value = serde_json::from_slice(&autoscaler_still_json.body).unwrap();
-    assert_eq!(parsed_json["desired_workers"], 0);
+    assert!(cluster_json["cache"].get("coordinator").is_some());
+    assert!(cluster_json["cache"]["workers"].is_object());
+    let metrics = &cluster_json["autoscaler"];
+    assert_eq!(metrics["active_queries"], 0);
+    assert_eq!(metrics["desired_workers"], 0);
+    assert_eq!(metrics["scale_to_zero_ready"], true);
 
     let metrics_prom = http_request("GET", &format!("{base}/metrics"), None, &[])
         .await
@@ -451,7 +491,7 @@ async fn test_iceberg_rest_catalog_discovery_query_and_maintenance_e2e() {
     // Check maintenance diagnostics endpoint
     let maint = http_request(
         "GET",
-        &format!("{base}/api/v1/tables/remote.analytics%1Fevents_db.events/maintenance"),
+        &format!("{base}/api/v1/tables/remote.analytics%1Fevents_db.events"),
         None,
         &[],
     )
@@ -627,7 +667,7 @@ async fn test_etl_copy_ctas_insert_iceberg_v3_http_cluster() {
     // Maintenance report reflects Iceberg format_version = 3 and 2 snapshots!
     let maint = http_request(
         "GET",
-        &format!("{base}/api/v1/tables/enriched_ice/maintenance"),
+        &format!("{base}/api/v1/tables/enriched_ice"),
         None,
         &[],
     )
@@ -1580,11 +1620,11 @@ async fn query_http_surfaces_redact_locations_without_altering_execution() {
     .await
     .unwrap();
     assert_eq!(assert_response(response, 200)["state"], "SUCCEEDED");
-    let response = http_request("GET", &format!("{base}/api/v1/queries"), None, &[])
+    let response = http_request("GET", &format!("{base}/api/v1/jobs"), None, &[])
         .await
         .unwrap();
     let history = assert_response(response, 200);
-    assert!(history["queries"].as_array().unwrap().iter().any(|query| {
+    assert!(history["jobs"].as_array().unwrap().iter().any(|query| {
         query["logical_plan"]
             .as_str()
             .is_some_and(|plan| plan.contains(&uri))

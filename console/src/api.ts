@@ -1,5 +1,4 @@
 import type {
-  CacheStatsResponse,
   CatalogView,
   ClusterResponse,
   HealthResponse,
@@ -8,7 +7,6 @@ import type {
   JobsListResponse,
   NotebookFileResponse,
   NotebookListResponse,
-  QueryRecord,
   ResultChunkResponse,
   ResultFilterSpec,
   ResultViewQuery,
@@ -138,10 +136,7 @@ export const api = {
     return requestJson("/api/v1/tables", { signal });
   },
   tableMaintenance(name: string, signal?: AbortSignal): Promise<TableMaintenanceReport> {
-    return requestJson(`/api/v1/tables/${encodeURIComponent(name)}/maintenance`, { signal });
-  },
-  queries(limit = 30, signal?: AbortSignal, cursor?: string): Promise<{ queries: QueryRecord[]; next_cursor?: string | null }> {
-    return requestJson(`/api/v1/queries?limit=${limit}${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`, { signal });
+    return requestJson(`/api/v1/tables/${encodeURIComponent(name)}`, { signal });
   },
   jobs(limit = 1000, signal?: AbortSignal, cursor?: string): Promise<JobsListResponse> {
     return requestJson(`/api/v1/jobs?limit=${limit}${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`, { signal });
@@ -174,7 +169,7 @@ export const api = {
     return requestJson(`/api/v1/jobs/${jobId}`, { method: "DELETE" });
   },
   validateWorkspace(dsl: string, signal?: AbortSignal): Promise<WorkspaceValidationResponse> {
-    return requestJson("/api/v1/jobs/validate-workspace", {
+    return requestJson("/api/v1/workspaces/validate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(dsl),
@@ -256,19 +251,10 @@ export const api = {
     signal?: AbortSignal,
     filters?: ResultFilterSpec[],
   ): Promise<JobColumnStatsResponse> {
-    if (filters && filters.length > 0) {
-      return requestJson(`/api/v1/jobs/${jobId}/column-stats`, {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ filters }),
-        signal,
-      });
-    }
     return requestJson(`/api/v1/jobs/${jobId}/column-stats`, {
-      headers: { Accept: "application/json" },
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify(filters?.length ? { filters } : {}),
       signal,
     });
   },
@@ -313,22 +299,18 @@ export const api = {
     if (!res.ok) throw errorFromResponse(res.status, await res.text());
     return res.blob();
   },
-  cacheStats(signal?: AbortSignal): Promise<CacheStatsResponse> {
-    return requestJson("/api/v1/cache/stats", { signal });
-  },
   drainWorker({ worker_id, generation }: Pick<WorkerEntry, "worker_id" | "generation">): Promise<WorkerEntry> {
     if (!generation || !/^\d+$/.test(generation)) {
       throw new Error("Refresh the worker list to get its current registration.");
     }
-    return requestJson(`/api/v1/admin/workers/${encodeURIComponent(worker_id)}/drain`, {
-      method: "POST",
+    return requestJson(`/api/v1/workers/${encodeURIComponent(worker_id)}`, {
+      method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ generation }),
+      body: JSON.stringify({ state: "draining", generation }),
     });
   },
   workerSlots(workerId: string, after?: number, signal?: AbortSignal): Promise<WorkerSlotsResponse> {
-    const qs = new URLSearchParams({ worker_id: workerId });
-    if (after !== undefined) qs.set("after", String(after));
-    return requestJson(`/api/v1/cluster/worker-slots?${qs.toString()}`, { signal });
+    const cursor = after === undefined ? "" : `?after=${after}`;
+    return requestJson(`/api/v1/workers/${encodeURIComponent(workerId)}${cursor}`, { signal });
   },
 };
