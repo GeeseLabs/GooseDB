@@ -22,9 +22,9 @@ source: /reference/stability
 
 | 层级 | 覆盖范围 | `1.x` 兼容承诺 |
 | --- | --- | --- |
-| **Tier 1 · Stable（稳定）** | `goose` CLI 公开子命令与参数；HTTP `/api/v1/*` 公开路由、请求/响应头、状态码与 17 个 `ErrorCode`；`.goose` v1 不可变单表列存文件格式；`Goosefile` Workspace DSL；`config.toml` 与公开 `GOOSE_*` 环境变量白名单；C11 ABI（`include/goose.h`）；`pygoose` 核心 API（`connect`、`sql`、`Database`、`Session`、`RemoteSession`、`Job`、`QueryResult`、`SchemaField`、`GooseError`、`version`）；核心 Prometheus `/metrics` 指标名。 | **严格向后兼容。** 次版本仅做增量扩展（新增可选字段、端点、编码或错误码）。移除废弃项至少提前一个次版本公告，并推迟到 `2.0` 移除。 |
+| **Tier 1 · Stable（稳定）** | `goose` CLI 公开子命令与参数；HTTP `/api/v1/*` 公开路由、请求/响应头、状态码与 17 个 `ErrorCode`；`Goosefile` Workspace DSL；`config.toml` 与公开 `GOOSE_*` 环境变量白名单；C11 ABI（`include/goose.h`）；`pygoose` 核心 API（`connect`、`sql`、`Database`、`Session`、`RemoteSession`、`Job`、`QueryResult`、`SchemaField`、`GooseError`、`version`）；核心 Prometheus `/metrics` 指标名。 | **严格向后兼容。** 次版本仅做增量扩展（新增可选字段、端点、编码或错误码）。移除废弃项至少提前一个次版本公告，并推迟到 `2.0` 移除。 |
 | **Tier 2 · Provisional（演进中）** | Go SDK（`github.com/GeeseLabs/GooseDB/sdks/go`）、TypeScript SDK（`sdks/typescript`）、`pygoose.Flock` 与 `pygoose.provisioning` 编排工具、Rust `goose-dataframe` 嵌入 API、内置 Web Console UI 细节与离线 Profile HTML 结构。 | 尽量保持平滑演进，允许在次版本经发版说明后调整，成熟后晋升 Tier 1。 |
-| **Tier 3 · Internal（内部）** | `/api/v1/internal/worker/*` 路由、Coordinator-Worker TCP/WebSocket 线协议、远端 Shuffle 临时对象布局、可变单文件多表 `.goose` 数据库模式（已弃用，收敛为不可变单表 `.goose` 数据文件）、其余内部 Rust crate（`publish = false`）及调试/测试类 `GOOSE_*` 环境变量。 | 无跨版本兼容承诺。同一 Flock 内的 Coordinator 与 Worker 须保持版本一致。 |
+| **Tier 3 · Internal & Unstable（内部与不稳定）** | 原生 `.goose` 文件格式（实验性 / 不稳定，不纳入 `v1.0` 稳定承诺；`1.x` 持久化存储请使用 Parquet 或 Apache Iceberg）、`/api/v1/internal/worker/*` 路由、Coordinator-Worker TCP/WebSocket 线协议、远端 Shuffle 临时对象布局、其余内部 Rust crate（`publish = false`）及调试/测试类 `GOOSE_*` 环境变量。 | 无跨版本兼容承诺。同一 Flock 内的 Coordinator 与 Worker 须保持版本一致。 |
 
 ## 演进与线协议约定
 
@@ -33,7 +33,7 @@ source: /reference/stability
 - **字节大小单位（统一由 `bsize` 解析）**：CLI 参数、`GOOSE_*` 环境变量、TOML 配置与 `Goosefile` 共用一套 `bsize` 解析器，严格区分十进制 SI（`K`/`KB` = `10^3`、`M`/`MB` = `10^6`、`G`/`GB` = `10^9`、`T`/`TB` = `10^12`）与二进制 IEC（`Ki`/`KiB` = `2^10`、`Mi`/`MiB` = `2^20`、`Gi`/`GiB` = `2^30`、`Ti`/`TiB` = `2^40`），支持小数写法（如 `"1.5GiB"`）。
 - **C11 ABI（`struct_size` 前缀兼容）**：`GooseDbOptions`、`GooseSessionOptions` 与 `GooseProgress` 遵循前缀兼容协商。老版本 `1.0` 前缀在新库上自动零扩展；新调用方携带非零尾部新字段访问老库时显式报错；`goose_session_progress` 写入支持的前缀、将 `struct_size` 更新为实际写入字节数并清零调用方多余尾部字节。
 - **租户标签边界**：公开 HTTP（`X-Goose-Tenant`）、C11（`GooseSessionOptions.tenant_id`）与 `pygoose`（`tenant_id`）仅暴露不可变租户标签（`1..=128` ASCII `[A-Za-z0-9-_.:@/]`，默认 `"default"`），用于公平调度与指标归因。
-- **`.goose` v1 格式演进**：通过文件根节点的 `incompat_features` 与 `ro_compat_features` 位图控制；遇到未知 `incompat` 位显式拒绝，遇到未知 `ro_compat` 位允许只读、拒绝写入。
+- **`.goose` 文件格式（`v1.0` 阶段为 Unstable）**：不纳入 `v1.0` 稳定承诺，留待后续版本定型；`1.x` 跨版本持久化存储请使用 Parquet 或 Apache Iceberg。
 
 ## 公开 `GOOSE_*` 环境变量白名单（Tier 1）
 

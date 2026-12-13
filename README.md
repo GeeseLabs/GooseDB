@@ -28,7 +28,7 @@
   <a href="https://goosedb.org/zh/">中文文档</a>
 </p>
 
-GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, CSV, and native `.goose` files inside a Python, C, or Rust process — or scale the exact same SQL and execution operators across an elastic cluster over TCP or object storage.
+GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV inside a Python, C, or Rust process — or scale the exact same SQL and execution operators across an elastic cluster over TCP or object storage.
 
 ## Quick Start
 
@@ -83,12 +83,12 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 ## Why GooseDB
 
 - **One engine, zero client sizing.** Write SQL once. Clients connect to an embedded session or a logical Flock (`--endpoint`, `--flock`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
-- **Open tables & native `.goose` files.** Read and write Parquet, Apache Iceberg (v2/v3), JSONL, CSV, and immutable single-table `.goose` columnar files on local NVMe or object storage (`s3://`, `gs://`, `az://`).
+- **Open formats & lakehouse tables.** Read and write Parquet, Apache Iceberg (v2/v3), JSONL, and CSV on local NVMe or object storage (`s3://`, `gs://`, `az://`).
 - **Elastic, topology-aware execution.** One lightweight zero-external-database coordinator manages an elastic worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
 - **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
 - **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose profile` exports self-contained HTML operator timelines and sampled CPU stacks.
 
-See the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) for Tier 1 SemVer guarantees across CLI, HTTP `/api/v1/*`, `.goose` v1, `Goosefile`, C11 ABI, and `pygoose`.
+See the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) for Tier 1 SemVer guarantees across CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`.
 
 ## CLI & Embedded Console
 
@@ -146,7 +146,7 @@ with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
 
 [From Local to Cluster](docs/guide/local-to-cluster.md) · [Flock Provisioning](docs/guide/cluster/provisioning.md) · [Coordinator & Workers](docs/guide/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/guide/cluster/security-and-deployment.md) · [Operations Runbook](docs/guide/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
 
-## Workspaces (`Goosefile`), Iceberg & `.goose`
+## Workspaces (`Goosefile`) & Open Tables
 
 Declare mounts, Iceberg warehouses, and mount-scoped credentials in `./Goosefile` (loaded automatically):
 
@@ -161,10 +161,6 @@ mount lake iceberg   "./warehouse"
 CREATE TABLE lake.sales.clicks (id BIGINT, kind VARCHAR);
 INSERT INTO lake.sales.clicks VALUES (1, 'click'), (2, 'view');
 SELECT * FROM lake.sales.clicks;
-
--- Export or scan immutable single-table .goose columnar files directly
-COPY (SELECT * FROM lake.sales.clicks) TO './clicks.goose' (FORMAT GOOSE);
-SELECT * FROM read_goose('./clicks.goose');
 ```
 
 Validate or inspect a workspace with `goose workspace check`, `goose workspace plan`, and `goose workspace fmt --check`, or generate a starter file with `goose sql --init-workspace`. [Workspace DSL](docs/reference/workspace-dsl.md)
