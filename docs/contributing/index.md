@@ -28,6 +28,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 RUSTFLAGS="-D warnings" cargo x test
 RUSTUP_TOOLCHAIN=1.98.0 RUSTFLAGS="-D warnings" cargo x check
 cargo x bench --quick
+cargo build --locked -p goose-cli -p goose-cabi && ./scripts/verify-release.sh target/debug
 ```
 
 Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and update Apache-2.0 headers.

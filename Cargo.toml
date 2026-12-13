@@ -23,6 +23,7 @@ members = [
   "crates/goose-io",
   "crates/goose-exec",
   "crates/goose-dataframe",
+  "crates/goose-cabi",
   "crates/goose-control",
   "crates/goose-cli",
   "crates/goose-test-utils",

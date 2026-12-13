@@ -7,16 +7,25 @@ COPY .cargo ./.cargo
 COPY crates ./crates
 COPY xtask ./xtask
 
+FROM builder AS cli-builder
+
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
-    cargo build --release --locked -p goose-cli -p goose-dataframe \
+    cargo build --release --locked -p goose-cli \
+    && cp target/release/goose /goose
+
+FROM builder AS cabi-builder
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build --release --locked -p goose-cabi \
     && mkdir -p /out \
-    && cp target/release/goose target/release/libgoose_dataframe.so target/release/libgoose_dataframe.a /out/
+    && cp target/release/libgoose_dataframe.so target/release/libgoose_dataframe.a /out/
 
 # Export the C libraries and public header with docker build --target cabi --output dist .
 FROM scratch AS cabi
 
-COPY --from=builder /out/libgoose_dataframe.so /out/libgoose_dataframe.a /lib/
+COPY --from=cabi-builder /out/libgoose_dataframe.so /out/libgoose_dataframe.a /lib/
 COPY --from=builder /src/crates/goose-dataframe/include/goose.h /include/goose.h
 
 # Shared runtime layer for both images: the CLI entry point is the same whether
@@ -54,4 +63,4 @@ COPY --from=release-binaries /goose /usr/local/bin/goose
 # The default target: compiled in this build.
 FROM base AS runtime
 
-COPY --from=builder /out/goose /usr/local/bin/goose
+COPY --from=cli-builder /goose /usr/local/bin/goose

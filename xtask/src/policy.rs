@@ -108,6 +108,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "parking_lot",
             "tikv-jemallocator",
         ]),
+        "goose-cabi" => Some(&["goose-dataframe"]),
         "goose-control" => Some(&[
             "asyncband",
             "blake3",
@@ -183,6 +184,17 @@ fn dependencies(package: &Package) -> Result<(), String> {
     }
 
     if package.name == "goose-dataframe" {
+        // Cargo links every declared crate type even for transitive dependencies.
+        if package
+            .targets
+            .iter()
+            .flat_map(|target| &target.kind)
+            .any(|kind| matches!(kind.as_str(), "cdylib" | "staticlib"))
+        {
+            return Err(
+                "keep native library targets in goose-cabi so Rust builds skip them".into(),
+            );
+        }
         for forbidden in ["goose-control", "goose-cli"] {
             if normal.contains(forbidden) {
                 return Err(format!(
@@ -235,7 +247,7 @@ pub fn check() -> Result<(), String> {
 
 const HOST_BOUNDARIES: &[&str] = &[
     "crates/goose-ir/src/global.rs",
-    "crates/goose-dataframe/build.rs",
+    "crates/goose-cabi/build.rs",
 ];
 
 const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
@@ -254,6 +266,7 @@ const LIBRARIES: &[&str] = &[
     "goose-io",
     "goose-exec",
     "goose-dataframe",
+    "goose-cabi",
     "goose-control",
 ];
 

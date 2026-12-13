@@ -132,7 +132,7 @@ jobs:
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --no-modify-path
               curl -LsSf "https://astral.sh/uv/$UV_VERSION/install.sh" | sh
               export PATH="$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
-              cargo build --release --locked --target "$TARGET" -p goose-cli -p goose-dataframe
+              cargo build --release --locked --target "$TARGET" -p goose-cli -p goose-cabi
               scripts/verify-release.sh "target/$TARGET/release"
               if [[ "$GITHUB_REF_TYPE" == tag ]]; then
                 package_tag="$GITHUB_REF_NAME"
@@ -171,7 +171,7 @@ jobs:
       - name: Build and verify release binaries
         if: matrix.container == ''
         run: |
-          cargo build --release --locked --target "$TARGET" -p goose-cli -p goose-dataframe
+          cargo build --release --locked --target "$TARGET" -p goose-cli -p goose-cabi
           scripts/verify-release.sh "target/$TARGET/release"
       - name: Package CLI and C sandbox
         if: matrix.container == ''

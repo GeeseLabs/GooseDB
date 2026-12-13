@@ -37,6 +37,7 @@ The rule behind the split is strict: **the engine core never touches the outside
 - **`goose-sql`**: SQL lexer, parser, and binder. Pure and synchronous, kept separate from the core so grammar dependencies stay isolated. → [SQL front end](/architecture/sql)
 - **`goose-io`**: Parquet, Iceberg, CSV/TSV/JSONL, and the native `.goose` format; object stores via OpenDAL; the two-tier cache; credentials and auth delegation; and the `Goosefile` workspace DSL. It is the only crate allowed to use OpenDAL, `cache2`, and compression codecs, and it never depends on the planner or executor. → [Storage and formats](/architecture/storage), [`.goose` v1 Wire Specification](/architecture/goose-format-spec)
 - **`goose-dataframe`**: the embeddable Rust API (`Database`, `Session`) and the 12-symbol C11 ABI (`goose.h`). It wires the engine core to `goose-io`. → [Embedding API](/architecture/embedding)
+- **`goose-cabi`** links the shared and static C libraries from the exports in `goose-dataframe`.
 - **`goose-control`**: the stateless HTTP coordinator service — job API, cluster membership, Prometheus metrics, and the embedded Web Console. → [Coordinator service and CLI](/architecture/coordinator)
 - **`goose-cli`**: the single `goose` binary and its seven subcommands. → [Coordinator service and CLI](/architecture/coordinator)
 

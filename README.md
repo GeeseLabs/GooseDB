@@ -49,7 +49,7 @@ Unquoted names (`FROM events`) resolve catalog tables only; single-quoted paths 
 With Python 3.10 or newer, build the engine and install the package from the repository root.
 
 ```sh
-cargo build --release --locked -p goose-dataframe
+cargo build --release --locked -p goose-cabi
 uv pip install ./python   # from PyPI: uv pip install pygoose
 ```
 
@@ -137,6 +137,6 @@ export PATH="$PWD/target/release:$PATH"
 cargo x bench --quick
 ```
 
-- **C & Rust embedding**: [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-dataframe`) · [C ABI & Rust Guide](docs/guide/embed/c-abi-and-rust.md)
+- **C & Rust embedding**: [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-cabi`) · [C ABI & Rust Guide](docs/guide/embed/c-abi-and-rust.md)
 - **HTTP SDKs**: [TypeScript SDK](sdks/typescript/README.md) · [Go SDK](sdks/go/README.md) · [HTTP SDK Guide](docs/guide/embed/sdks.md)
 - **Project**: [Documentation Site](docs/) (`npm --prefix docs ci && npm --prefix docs run dev`) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)

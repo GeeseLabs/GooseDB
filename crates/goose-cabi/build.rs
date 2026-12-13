@@ -15,7 +15,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-// Build scripts have no runtime dependencies. Reuse the same host boundary.
+// Reuse the host boundary without pulling engine crates into the build script.
 #[path = "../goose-ir/src/global.rs"]
 pub mod global;
 

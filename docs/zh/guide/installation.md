@@ -11,7 +11,7 @@ GooseDB 目前处于 `0.1` 正式版发布前的预览阶段，尚未在 GitHub 
 | --- | --- | --- |
 | **Python（`pygoose`）** | `pip install pygoose`（PyPI 预编译 Wheel） | `Python 3.10+`，零第三方 Python 依赖 |
 | **`goose` CLI** | 从源码 `cargo build --locked --release -p goose-cli` | `Rust 1.98.0+` |
-| **C11 库与头文件（`goose.h`）** | 从源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | `Rust 1.98.0+` 或 Docker |
+| **C11 库与头文件（`goose.h`）** | 从源码 `cargo build --locked --release -p goose-cabi` 或 Docker `cabi` 目标 | `Rust 1.98.0+` 或 Docker |
 | **本地无状态集群** | `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose |
 | **TypeScript 与 Go 远程客户端** | 从源码仓库 `sdks/typescript` 与 `sdks/go` 引用 | `Node.js 24+` 或 `Go 1.22+` |
 
@@ -29,7 +29,7 @@ pip install pygoose
 python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)").show()'
 ```
 
-在尚无预编译 Wheel 的平台上，如果仅连接远程 HTTP Coordinator 集群，可以设置 `GOOSE_NO_BUNDLE_LIB=1` 安装纯标准库远程客户端；如需进程内嵌入，可先按下一节编译 `goose-dataframe` 再执行 `pip install -e ./python`。详见 [Python 嵌入（`pygoose`）](/zh/guide/embed/python)。
+在尚无预编译 Wheel 的平台上，如果仅连接远程 HTTP Coordinator 集群，可以设置 `GOOSE_NO_BUNDLE_LIB=1` 安装纯标准库远程客户端；如需进程内嵌入，可先按下一节编译 `goose-cabi` 再执行 `pip install -e ./python`。详见 [Python 嵌入（`pygoose`）](/zh/guide/embed/python)。
 
 ## `goose` CLI 与 C11 库（源码编译）
 
@@ -45,10 +45,10 @@ export PATH="$PWD/target/release:$PATH"
 goose --version
 ```
 
-如需将 GooseDB 嵌入 C、C++、Zig 或通过 `cgo` 调用，可编译 `goose-dataframe` 以生成 C11 动态库、静态库并配合头文件 `crates/goose-dataframe/include/goose.h` 使用：
+如需将 GooseDB 嵌入 C、C++、Zig 或通过 `cgo` 调用，可编译 `goose-cabi` 以生成 C11 动态库、静态库并配合头文件 `crates/goose-dataframe/include/goose.h` 使用：
 
 ```sh
-cargo build --locked --release -p goose-dataframe
+cargo build --locked --release -p goose-cabi
 ```
 
 如果宿主机未安装本地 Rust 工具链，也可以使用仓库根目录 `Dockerfile` 中的 `cabi` 构建阶段直接导出 Linux C11 库与头文件：

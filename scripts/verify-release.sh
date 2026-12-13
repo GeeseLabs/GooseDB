@@ -28,6 +28,12 @@ esac
 
 case "$(uname -s)" in
     Darwin)
+        # Match the selected toolchain when standalone command line tools
+        # provide a different default SDK.
+        if [ -z "${SDKROOT:-}" ]; then
+            SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+            export SDKROOT
+        fi
         shared="$build_dir/libgoose_dataframe.dylib"
         nm -gU "$shared" >"$scratch/raw-exports"
         awk '{print substr($NF, 2)}' "$scratch/raw-exports" >"$scratch/exports"

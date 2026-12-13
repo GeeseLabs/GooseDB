@@ -99,14 +99,14 @@ jobs:
       - name: Build the documentation site
         run: npm --prefix docs ci && npm --prefix docs run build
       - if: ${{ needs.changes.outputs.code == 'true' }}
-        run: cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
+        run: cargo build --locked -p goose-cli -p goose-cabi && ./scripts/verify-release.sh target/debug
       - if: ${{ needs.changes.outputs.code == 'true' }}
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
       # The host wheel is a layout/API smoke test only: it is built against this
-      # runner's glibc, so it cannot be tagged manylinux_2_28. The install gate
-      # job below builds and installs the wheel the way releases are built.
+      # runner's glibc, so it cannot be tagged manylinux_2_28. The python-wheel
+      # job builds one repaired wheel for both install tests.
       # GOOSE_BIN makes the live-coordinator Python tests mandatory: a missing
       # CLI fails the suite instead of skipping it.
       - name: Build and verify the installed Python wheel
@@ -122,14 +122,9 @@ jobs:
       - if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo x bench --quick
 
-  python-install-gate:
+  python-wheel:
     needs: changes
-    name: Python install gate on ${{ matrix.image }}
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ["debian:12", "ubuntu:22.04"]
     steps:
       - if: ${{ needs.changes.outputs.code != 'true' }}
         run: echo "Documentation-only change, engine gate skipped"
@@ -152,13 +147,37 @@ jobs:
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --no-modify-path
               curl -LsSf https://astral.sh/uv/${{ env.UV_VERSION }}/install.sh | sh
               export PATH="$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
-              cargo build -p goose-dataframe
+              cargo rustc --locked -p goose-cabi --lib --crate-type cdylib
               mkdir -p dist
               # repair retags a second wheel; keep only the manylinux one in dist
               rm -rf /tmp/wheels && mkdir -p /tmp/wheels
               GOOSE_LIB_PATH="$PWD/target/debug/libgoose_dataframe.so" uv build --wheel --out-dir /tmp/wheels python
               uvx --from auditwheel --with patchelf auditwheel repair --plat manylinux_2_28_x86_64 --only-plat -w dist /tmp/wheels/*.whl
             '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        with:
+          name: manylinux-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+          compression-level: 0
+
+  python-install-gate:
+    needs: [changes, python-wheel]
+    name: Python install gate on ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:22.04"]
+    steps:
+      - if: ${{ needs.changes.outputs.code != 'true' }}
+        run: echo "Documentation-only change, engine gate skipped"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        with:
+          name: manylinux-wheel
+          path: dist
       - name: Install and query in ${{ matrix.image }}
         if: ${{ needs.changes.outputs.code == 'true' }}
         shell: bash
@@ -284,7 +303,7 @@ jobs:
 
   required:
     if: ${{ always() }}
-    needs: [changes, check, test, python-install-gate, allocator-arm64, clients]
+    needs: [changes, check, test, python-wheel, python-install-gate, allocator-arm64, clients]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass

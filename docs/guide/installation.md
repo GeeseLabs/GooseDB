@@ -14,7 +14,7 @@ GooseDB is currently in `v0.1` pre-release and has not published tagged GitHub R
 | **Python (`pygoose`)** | PyPI prebuilt wheels | Python `3.10+`, zero Python dependencies; Linux `x86_64` & `aarch64` (`glibc >= 2.28`), macOS `14+` Apple silicon (`arm64`) | `pip install pygoose` |
 | **CLI (`goose`)** | Source build (`goose-cli`) | Rust `1.98.0+` toolchain (Linux, macOS) | `cargo build --locked --release -p goose-cli` |
 | **Coordinator & Worker Cluster** | Docker Compose (`deploy/compose.yaml`) | Docker Engine with Compose plugin | `docker compose -f deploy/compose.yaml up --build` |
-| **Rust & C11 ABI (`goose.h`)** | Source build (`goose-dataframe`) | Rust `1.98.0+` or Docker (`--target cabi`) | `cargo build --locked --release -p goose-dataframe` |
+| **C11 ABI (`goose.h`)** | Source build (`goose-cabi`) | Rust `1.98.0+` or Docker (`--target cabi`) | `cargo build --locked --release -p goose-cabi` |
 | **TypeScript HTTP Client** | In-repository module (`sdks/typescript`) | Node.js `24+` (zero npm runtime dependencies) | Import `sdks/typescript/goose.ts` from checkout |
 | **Go HTTP Client** | In-repository module (`sdks/go`) | Go `1.22+` (standard library only) | `go mod edit -replace` to local `sdks/go` |
 
@@ -62,7 +62,7 @@ Once healthy, open `http://127.0.0.1:8080` in a browser and unlock the embedded 
 Embed GooseDB in Rust applications by adding `goose-dataframe` from a workspace or git checkout, or compile the 12-symbol C11 shared and static libraries matching `crates/goose-dataframe/include/goose.h`:
 
 ```sh
-cargo build --locked --release -p goose-dataframe
+cargo build --locked --release -p goose-cabi
 ```
 
 The build writes `libgoose_dataframe.so` (Linux) or `libgoose_dataframe.dylib` (macOS) and `libgoose_dataframe.a` under `target/release/`. To export Linux C11 libraries and `goose.h` into `./dist` using Docker without a local Rust toolchain:

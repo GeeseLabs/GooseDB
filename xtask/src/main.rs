@@ -102,6 +102,13 @@ fn test_layer(layer: &str, args: &[&str]) -> Result<(), String> {
         }
     }
     let workspace = workspace::metadata()?;
+    // Explicit --lib and --bins selectors override test = false. Skip packages
+    // without test targets so the unit layer doesn't link a packaging harness.
+    for package in &workspace.packages {
+        if !package.targets.iter().any(|target| target.test) {
+            cmd.extend(["--exclude", &package.name]);
+        }
+    }
     let mut targets = BTreeSet::new();
     for target in workspace.packages.iter().flat_map(|pkg| &pkg.targets) {
         if !target.test {
