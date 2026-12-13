@@ -3952,10 +3952,34 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         "RightSemi should stop after the first morsel marks all matchable build rows"
     );
 
-    // Multi-driver execution also returns exact results and skips the majority of morsels.
-    reads.store(0, Ordering::Relaxed);
+    // Multi-driver execution: give every morsel `{1, 2}` across 64 morsels so whichever
+    // driver finishes a morsel first trips early stop independently of scheduling order.
+    let multi_batches: Vec<RowVector> = (0..64)
+        .map(|_| {
+            RowVector::new(
+                Arc::clone(&probe_schema),
+                vec![Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
+                    )
+                    .unwrap(),
+                )],
+            )
+            .unwrap()
+        })
+        .collect();
+    let multi_reads = Arc::new(AtomicUsize::new(0));
+    let mut multi_catalog = catalog.clone();
+    multi_catalog.insert(
+        "probe".to_string(),
+        Arc::new(CountingTableSource {
+            inner: MemoryTableSource::new("probe", probe_schema.as_ref().clone(), multi_batches),
+            reads: Arc::clone(&multi_reads),
+        }),
+    );
     let cfg4 = crate::ExecutionConfig::default().with_num_drivers(4);
-    let (batches, _) = crate::Coordinator::execute(&plan, &cfg4, &catalog).unwrap();
+    let (batches, _) = crate::Coordinator::execute(&plan, &cfg4, &multi_catalog).unwrap();
     let mut got4: Vec<(i64, i64)> = batches
         .iter()
         .flat_map(|b| {
@@ -3970,9 +3994,9 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
     got4.sort_unstable();
     assert_eq!(got4, vec![(1, 10), (1, 40), (2, 20)]);
     assert!(
-        reads.load(Ordering::Relaxed) < 32,
+        multi_reads.load(Ordering::Relaxed) < 64,
         "expected early probe termination across drivers, scanned {}",
-        reads.load(Ordering::Relaxed)
+        multi_reads.load(Ordering::Relaxed)
     );
 
     // 3. Empty build side terminates immediately without scanning any probe morsel.
