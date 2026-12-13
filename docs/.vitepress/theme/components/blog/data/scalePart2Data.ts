@@ -1867,7 +1867,7 @@ export const SF1000_SINGLE_ROWS: Sf1000SingleRow[] = [
   }
 ]
 
-export const SF1000_CALLOUTS = ['DS72', 'DS88', 'DS64', 'DS14', 'Q18', 'Q21', 'Q08', 'DS97']
+export const SF1000_CALLOUTS = ['DS72', 'DS82', 'DS64', 'DS75', 'Q18', 'DS47', 'Q08', 'DS97']
 
 // Live 4 -> 8 -> 16 AWS Graviton4 S3 scaling curve (TPC-H SF1000, direct S3 Standard, consumer-bucket coalesced S3 writer).
 export const SF1000_CLUSTER_CURVE: ClusterScalePoint[] = [

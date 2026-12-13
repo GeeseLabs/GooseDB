@@ -78,11 +78,11 @@ const ratioMarks = computed(() => {
 
 const LABEL_POS: Record<string, [number, number, 'start' | 'middle' | 'end']> = {
   DS72: [10, 4, 'start'],
-  DS88: [10, 4, 'start'],
+  DS82: [10, 4, 'start'],
   DS64: [0, -11, 'middle'],
-  DS14: [0, 16, 'middle'],
+  DS75: [0, 16, 'middle'],
   Q18: [0, -11, 'middle'],
-  Q21: [0, 16, 'middle'],
+  DS47: [0, 16, 'middle'],
   Q08: [0, 16, 'middle'],
   DS97: [-8, -10, 'end'],
 }
