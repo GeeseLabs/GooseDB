@@ -827,7 +827,7 @@ fn summarize_plan(plan: &PhysicalPlan) -> (usize, String) {
 
 fn check_and_render_suite(
     catalog: &SyntheticCatalog,
-    queries: &[(&str, String)],
+    queries: &[(String, String)],
     worker_widths: &[usize],
 ) -> String {
     let mut out = String::new();
@@ -857,11 +857,11 @@ fn check_and_render_suite(
     out
 }
 
-fn analytic_queries() -> Vec<(&'static str, String)> {
+fn analytic_queries() -> Vec<(String, String)> {
     vec![
         // A01: 8-table star/snowflake inner join (beyond 7-table DP limit)
         (
-            "A01_star_8_tables",
+            "A01_star_8_tables".to_owned(),
             "SELECT d.d_year, i.category, s.store_state, p.promo_channel, ch.channel_group,
                     a.state, SUM(f.net_paid) AS rev
              FROM fact_store f
@@ -878,7 +878,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A02: 10-table multi-fact snowflake join
         (
-            "A02_snowflake_10_tables",
+            "A02_snowflake_10_tables".to_owned(),
             "SELECT d.d_year, i.brand, s.store_region, a.state, dm.education,
                     SUM(f.net_paid) AS sales, SUM(r.return_amt) AS ret
              FROM fact_store f
@@ -897,7 +897,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A03: 12-table full schema multi-fact join
         (
-            "A03_full_12_tables",
+            "A03_full_12_tables".to_owned(),
             "SELECT d.d_year, i.category, s.store_state, a.country,
                     SUM(fs.net_paid) AS store_rev, SUM(fc.net_paid) AS cat_rev, SUM(fw.net_paid) AS web_rev
              FROM fact_store fs
@@ -916,9 +916,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
              GROUP BY d.d_year, i.category, s.store_state, a.country"
                 .to_owned(),
         ),
-        // A04: Left-smaller-than-right Hash Repartition inner join above broadcast threshold (pins Phase 1A)
+        // A04: Left-smaller-than-right hash-repartition inner join above broadcast threshold
         (
-            "A04_left_smaller_hash_repart",
+            "A04_left_smaller_hash_repart".to_owned(),
             "SELECT a.state, COUNT(*) AS cnt, SUM(r.return_amt) AS tot
              FROM dim_address a
              JOIN dim_customer c ON a.addr_id = c.addr_id
@@ -926,9 +926,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
              GROUP BY a.state"
                 .to_owned(),
         ),
-        // A05: Medium build tables (72 MiB / 96 MiB) joined with 145 GiB fact across w=4,16,64 (pins Phase 1B)
+        // A05: Medium build tables (72 MiB / 96 MiB) joined with 145 GiB fact across w=4,16,64
         (
-            "A05_medium_build_broadcast_scale",
+            "A05_medium_build_broadcast_scale".to_owned(),
             "SELECT i.brand, dm.education, SUM(f.net_paid) AS rev
              FROM fact_store f
              JOIN dim_item i ON f.item_id = i.item_id
@@ -936,9 +936,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
              GROUP BY i.brand, dm.education"
                 .to_owned(),
         ),
-        // A06: 3-channel UNION ALL + LEFT JOIN returns + GROUP BY (DS75 shape)
+        // A06: 3-channel UNION ALL + LEFT JOIN returns + GROUP BY
         (
-            "A06_three_channel_union_left_join",
+            "A06_three_channel_union_left_join".to_owned(),
             "SELECT item_id, SUM(net_qty) AS total_qty, SUM(net_amt) AS total_amt
              FROM (
                SELECT fs.item_id, fs.qty AS net_qty, fs.net_paid - COALESCE(fr.return_amt, 0) AS net_amt
@@ -960,9 +960,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
              GROUP BY item_id"
                 .to_owned(),
         ),
-        // A07: Grouped dedup FULL OUTER JOIN + conditional global presence counts (DS97 shape)
+        // A07: Grouped dedup FULL OUTER JOIN + conditional global presence counts
         (
-            "A07_grouped_full_outer_presence",
+            "A07_grouped_full_outer_presence".to_owned(),
             "WITH s AS (
                SELECT cust_id, item_id FROM fact_store
                JOIN dim_date d ON fact_store.date_id = d.date_id
@@ -983,7 +983,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A08: Shared CTE self-join on same key (co-location preservation)
         (
-            "A08_shared_cte_same_key",
+            "A08_shared_cte_same_key".to_owned(),
             "WITH yearly AS MATERIALIZED (
                SELECT f.cust_id, d.d_year, SUM(f.net_paid) AS rev
                FROM fact_store f
@@ -997,9 +997,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
              WHERE y1.d_year = 2001 AND y2.d_year = 2002 AND y2.rev > y1.rev"
                 .to_owned(),
         ),
-        // A09: Multi-consumer shared CTE with different join keys (pins Phase 2C)
+        // A09: Multi-consumer shared CTE with different join keys
         (
-            "A09_shared_cte_different_keys",
+            "A09_shared_cte_different_keys".to_owned(),
             "WITH base AS MATERIALIZED (
                SELECT f.cust_id, f.item_id, f.net_paid
                FROM fact_store f
@@ -1021,9 +1021,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
              ) b ON a.cust_id = b.cust_id"
                 .to_owned(),
         ),
-        // A10: Multi-hop Join -> Join -> Agg key alignment (pins Phase 2B)
+        // A10: Multi-hop Join -> Join -> Agg key alignment
         (
-            "A10_multihop_join_agg_alignment",
+            "A10_multihop_join_agg_alignment".to_owned(),
             "SELECT fs.cust_id, SUM(fs.net_paid) AS s_rev, SUM(fc.net_paid) AS c_rev
              FROM fact_store fs
              JOIN fact_catalog fc ON fs.cust_id = fc.cust_id AND fs.item_id = fc.item_id
@@ -1032,9 +1032,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
              GROUP BY fs.cust_id"
                 .to_owned(),
         ),
-        // A11: UNION ALL -> HashJoin on shared key (pins Phase 2B)
+        // A11: UNION ALL -> HashJoin on shared key
         (
-            "A11_union_to_join",
+            "A11_union_to_join".to_owned(),
             "SELECT u.cust_id, c.cust_tier, SUM(u.net_paid) AS rev
              FROM (
                SELECT cust_id, net_paid FROM fact_store
@@ -1047,7 +1047,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A12: Stacked EXISTS + NOT EXISTS witness joins on same fact table
         (
-            "A12_stacked_witness_exists_not_exists",
+            "A12_stacked_witness_exists_not_exists".to_owned(),
             "SELECT c.cust_id, c.cust_tier
              FROM dim_customer c
              WHERE EXISTS (
@@ -1062,7 +1062,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A13: Cascading ROLLUP + ORDER BY LIMIT (split/pruned rollup)
         (
-            "A13_rollup_topn",
+            "A13_rollup_topn".to_owned(),
             "SELECT i.category, i.brand, s.store_state, SUM(f.net_paid) AS rev
              FROM fact_store f
              JOIN dim_item i ON f.item_id = i.item_id
@@ -1076,7 +1076,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A14: Multi-DISTINCT aggregates + GROUPING SETS
         (
-            "A14_multi_distinct_grouping_sets",
+            "A14_multi_distinct_grouping_sets".to_owned(),
             "SELECT s.store_state, i.category,
                     COUNT(DISTINCT f.cust_id) AS uniq_custs,
                     COUNT(DISTINCT f.item_id) AS uniq_items,
@@ -1089,7 +1089,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A15: Partitioned Window + partition top-k filter
         (
-            "A15_window_partition_limit",
+            "A15_window_partition_limit".to_owned(),
             "SELECT item_id, date_id, rev
              FROM (
                SELECT f.item_id, f.date_id, SUM(f.net_paid) AS rev,
@@ -1100,9 +1100,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
              WHERE rn <= 5"
                 .to_owned(),
         ),
-        // A16: Mixed LEFT + LEFT SEMI + LEFT ANTI multi-table join (pins Phase 2A)
+        // A16: Mixed LEFT + LEFT SEMI + LEFT ANTI multi-table join
         (
-            "A16_mixed_outer_semi_anti",
+            "A16_mixed_outer_semi_anti".to_owned(),
             "SELECT f.cust_id, SUM(f.net_paid - COALESCE(r.return_amt, 0)) AS net_rev
              FROM fact_store f
              LEFT JOIN fact_returns r ON f.ticket_id = r.ticket_id AND f.item_id = r.item_id
@@ -1115,7 +1115,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A17: Cross-side inner-join OR disjunction (NarrowJoinProject + distributed)
         (
-            "A17_cross_side_or_disjunction",
+            "A17_cross_side_or_disjunction".to_owned(),
             "SELECT a.zip, SUM(f.net_paid) AS rev
              FROM fact_store f
              JOIN dim_customer c ON f.cust_id = c.cust_id
@@ -1130,7 +1130,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A18: Eager partial aggregation below dimension joins
         (
-            "A18_eager_partial_agg",
+            "A18_eager_partial_agg".to_owned(),
             "SELECT s.store_region, d.d_qoy, SUM(f.net_paid) AS rev, COUNT(*) AS cnt
              FROM fact_store f
              JOIN dim_store s ON f.store_id = s.store_id
@@ -1141,7 +1141,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A19: Non-equi range join + RIGHT JOIN
         (
-            "A19_non_equi_and_right_join",
+            "A19_non_equi_and_right_join".to_owned(),
             "SELECT d.d_year, COUNT(*) AS cnt
              FROM fact_returns r
              RIGHT JOIN dim_date d
@@ -1152,7 +1152,7 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
         ),
         // A20: Int64=Float64 coerced join key + DISTINCT + UNION ALL + TopN
         (
-            "A20_coerced_key_distinct_union_topn",
+            "A20_coerced_key_distinct_union_topn".to_owned(),
             "SELECT DISTINCT item_id, rev
              FROM (
                SELECT fc.item_id, fc.net_paid AS rev
@@ -1175,9 +1175,9 @@ fn analytic_queries() -> Vec<(&'static str, String)> {
 #[test]
 fn distributed_plan_golden_tpch_22q() {
     let catalog = SyntheticCatalog::tpch_sf1000();
-    let queries: Vec<(&str, String)> = (1..=22)
+    let queries: Vec<(String, String)> = (1..=22)
         .map(|nr| {
-            let qid: &'static str = Box::leak(format!("Q{nr:02}").into_boxed_str());
+            let qid = format!("Q{nr:02}");
             let sql = lookup_sample_query("tpch", nr)
                 .unwrap_or_else(|e| panic!("lookup tpch Q{nr:02}: {e}"))
                 .to_owned();
