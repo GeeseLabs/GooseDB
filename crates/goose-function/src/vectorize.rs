@@ -428,6 +428,21 @@ where
         };
         return Ok(folded_constant(out_val, len, out_meta, active));
     }
+    // Two fixed parameters leave a unary operation. Dispatch on the
+    // remaining vector once and preserve the unary kernel's null and mask handling.
+    if let (
+        ConcreteVector::Const {
+            value: Some(av), ..
+        },
+        ConcreteVector::Const {
+            value: Some(bv), ..
+        },
+    ) = (a, b)
+        && c.len() == len
+    {
+        let (av, bv) = (av.as_ref(), bv.as_ref());
+        return vectorize_1_fallible::<C, O, _>(c, active, out_meta, |cv| f(av, bv, cv));
+    }
     let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
     for i in 0..len {
         if !lane_active(active, i) {

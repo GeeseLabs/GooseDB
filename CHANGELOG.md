@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Short text searches, mixed Unicode case conversion and fixed-interval date arithmetic run faster. On 250,000 Parquet rows, median query time fell from 4.51 to 2.53 ms for `STRPOS`, from 29.72 to 22.72 ms for `UPPER` on mixed text and from 3.50 to 2.83 ms for `DATE_ADD`. The [function query suite](scripts/bench/function_suite.py) used one driver and five paired runs on macOS arm64 against `81f2d9ce`.
+
 - Text, JSON and date functions can reuse results for repeated dictionary entries. On 250,000 Parquet rows, grouping by `UPPER(region_code)` took 0.80 ms, down from 4.95 ms. Splitting merchant keys and summing field lengths took 4.66 ms, down from 9.38 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `19955e30`.
 
 - Queries that apply math or text functions to every row finish sooner. On 250,000 rows, the [function query suite](scripts/bench/function_suite.py) measured a drop in median elapsed time from 13.5 to 3.2 ms for rounding, logarithms and square roots. Reversing strings and taking prefixes took 16.5 ms, down from 48.3 ms. Measurements use one driver and five paired runs on macOS arm64 against `30b7e291`.
