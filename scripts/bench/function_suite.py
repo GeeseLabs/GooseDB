@@ -25,6 +25,7 @@ QUERIES = {
     "string_agg": "SELECT LENGTH(STRING_AGG(merchant_key, ',')) FROM events",
     "array_agg": "SELECT ARRAY_LENGTH(ARRAY_AGG(merchant_key)) FROM events",
     "arg_max": "SELECT ARG_MAX(merchant_key, price) FROM events",
+    "arg_grouped": "SELECT region_code, ARG_MAX(merchant_key, event_id) FROM events GROUP BY region_code ORDER BY 1",
     "arg_ordered": "SELECT ARG_MAX(merchant_key, event_id) FROM events",
     "arg_text": "SELECT ARG_MIN(merchant_key, merchant_key) FROM events",
     "arg_nullable": "SELECT ARG_MIN(CASE WHEN qty > 2 THEN merchant_key END, CASE WHEN qty < 5 THEN price END) FROM events",

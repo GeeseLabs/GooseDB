@@ -716,27 +716,43 @@ fn reduce_bools(values: &Bitmap, nulls: Option<&Bitmap>, and: bool) -> Option<bo
     seen.then_some(and)
 }
 
-/// Borrow the ordering keys for a batch and materialize only the winning pair.
-/// Both directions keep the first row on ties, as in ExtendedAgg::add_input.
-fn extreme_row(payload: &Value, order: &Vector, min: bool) -> Option<usize> {
+// Bound temporary storage independently of the total number of groups.
+const MAX_BATCH_GROUPS: usize = 64;
+
+/// Borrow the ordering keys and keep only the winning (row, key index) for
+/// each group. Dictionary keys can have a different index from the input row.
+fn extreme_rows(
+    payload: &Value,
+    order: &Vector,
+    min: bool,
+    gids: Option<&[u32]>,
+    winners: &mut [Option<(usize, usize)>],
+) {
     use goose_ir::types::OrderedF32;
     use goose_ir::types::OrderedF64;
 
     fn pick<T: Ord>(
         rows: impl Iterator<Item = (usize, usize)>,
         min: bool,
+        gids: Option<&[u32]>,
+        winners: &mut [Option<(usize, usize)>],
         key: impl Fn(usize) -> T,
-    ) -> Option<usize> {
-        rows.map(|(row, index)| (row, key(index)))
-            .reduce(|best, next| {
-                let wins = if min {
-                    next.1 < best.1
-                } else {
-                    next.1 > best.1
-                };
-                if wins { next } else { best }
-            })
-            .map(|(row, _)| row)
+    ) {
+        // Strict comparisons keep the first row on ties in both directions.
+        let wins = |next: &T, best: &T| if min { next < best } else { next > best };
+        if let Some(gids) = gids {
+            for (row, index) in rows {
+                let slot = &mut winners[gids[row] as usize];
+                if slot.is_none_or(|(_, prev)| wins(&key(index), &key(prev))) {
+                    *slot = Some((row, index));
+                }
+            }
+        } else {
+            winners[0] = rows
+                .map(|pair| (pair, key(pair.1)))
+                .reduce(|best, next| if wins(&next.1, &best.1) { next } else { best })
+                .map(|(pair, _)| pair);
+        }
     }
 
     let mut base = order;
@@ -744,15 +760,22 @@ fn extreme_row(payload: &Value, order: &Vector, min: bool) -> Option<usize> {
         base = &dict.values;
     }
     let nullable = match payload {
-        Value::Literal(v) if v.is_null() => return None,
+        Value::Literal(v) if v.is_null() => return,
         Value::Column(v) if v.may_have_nulls() => Some(v),
         Value::Column(_) | Value::Literal(_) => None,
         Value::Compact { .. } => unreachable!("unfiltered input"),
     };
-    let mut rows = (0..order.len()).filter(|&i| nullable.is_none_or(|v| !v.is_null(i)));
+    let rows = (0..order.len()).filter(|&i| nullable.is_none_or(|v| !v.is_null(i)));
     let Vector::Flat(keys) = base else {
         // All valid rows reference the same constant.
-        return rows.find(|&i| !order.is_null(i));
+        for row in rows.filter(|&i| !order.is_null(i)) {
+            let group = gids.map_or(0, |g| g[row] as usize);
+            winners[group].get_or_insert((row, 0));
+            if gids.is_none() {
+                break;
+            }
+        }
+        return;
     };
     let valid = keys.nulls();
     let rows = rows.filter_map(|row| {
@@ -766,13 +789,13 @@ fn extreme_row(payload: &Value, order: &Vector, min: bool) -> Option<usize> {
     });
     goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Decimal128, Date32, TimestampMicros] {
         match keys {
-            #(FlatVector::Kind { values, .. } => pick(rows, min, |i| values[i]),)*
-            FlatVector::Boolean { values, .. } => pick(rows, min, |i| values.is_set(i)),
-            FlatVector::Float32 { values, .. } => pick(rows, min, |i| OrderedF32(values[i])),
-            FlatVector::Float64 { values, .. } => pick(rows, min, |i| OrderedF64(values[i])),
-            FlatVector::Utf8 { views, buffers, .. } => pick(rows, min, |i| views[i].as_str(buffers)),
-            FlatVector::Binary { views, buffers, .. } => pick(rows, min, |i| views[i].0.as_bytes(buffers)),
-            FlatVector::Variant { slices, arena, .. } => pick(rows, min, |i| slices[i].as_variant(arena.as_slice())),
+            #(FlatVector::Kind { values, .. } => pick(rows, min, gids, winners, |i| values[i]),)*
+            FlatVector::Boolean { values, .. } => pick(rows, min, gids, winners, |i| values.is_set(i)),
+            FlatVector::Float32 { values, .. } => pick(rows, min, gids, winners, |i| OrderedF32(values[i])),
+            FlatVector::Float64 { values, .. } => pick(rows, min, gids, winners, |i| OrderedF64(values[i])),
+            FlatVector::Utf8 { views, buffers, .. } => pick(rows, min, gids, winners, |i| views[i].as_str(buffers)),
+            FlatVector::Binary { views, buffers, .. } => pick(rows, min, gids, winners, |i| views[i].0.as_bytes(buffers)),
+            FlatVector::Variant { slices, arena, .. } => pick(rows, min, gids, winners, |i| slices[i].as_variant(arena.as_slice())),
         }
     })
 }
@@ -839,35 +862,41 @@ pub(super) fn update(
                 }
                 if gids.is_none()
                     && order_keys.is_empty()
+                    && matches!(
+                        spec.func,
+                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
+                    )
                     && let [AggSlot::Extended(state)] = slots.as_mut_slice()
                 {
-                    match spec.func {
-                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr => {
-                            update_global_value(
-                                state,
-                                spec.func,
-                                value,
-                                selected.as_ref(),
-                                n,
-                                rows,
-                            );
-                            continue;
+                    update_global_value(state, spec.func, value, selected.as_ref(), n, rows);
+                    continue;
+                }
+                if matches!(spec.func, AggFunc::ArgMin | AggFunc::ArgMax)
+                    && order_keys.is_empty()
+                    && rows.is_empty()
+                    && selected.is_none()
+                    && let Some(Value::Column(order)) = extra
+                    && order.len() == n
+                    && slots.len() <= MAX_BATCH_GROUPS
+                    && slots.len() < n
+                    && slots
+                        .iter()
+                        .all(|slot| matches!(slot, AggSlot::Extended(_)))
+                {
+                    let mut winners = [None; MAX_BATCH_GROUPS];
+                    extreme_rows(
+                        value,
+                        order,
+                        spec.func == AggFunc::ArgMin,
+                        gids,
+                        &mut winners[..slots.len()],
+                    );
+                    for (slot, winner) in slots.iter_mut().zip(winners.iter()) {
+                        if let (AggSlot::Extended(state), Some((row, _))) = (slot, winner) {
+                            state.add_input(value, extra.as_ref(), *row, &spec.input_type);
                         }
-                        AggFunc::ArgMin | AggFunc::ArgMax
-                            if rows.is_empty()
-                                && selected.is_none()
-                                && let Some(Value::Column(order)) = extra
-                                && order.len() == n =>
-                        {
-                            if let Some(row) =
-                                extreme_row(value, order, spec.func == AggFunc::ArgMin)
-                            {
-                                state.add_input(value, extra.as_ref(), row, &spec.input_type);
-                            }
-                            continue;
-                        }
-                        _ => {}
                     }
+                    continue;
                 }
                 for i in 0..n {
                     let row = if rows.is_empty() { i } else { rows[i] };
@@ -1059,6 +1088,7 @@ mod tests {
             let ty = lo.data_type();
             let keys = [hi.clone(), Null(ty.clone()), lo.clone(), lo, hi];
             let flat = Vector::from_scalars(&ty, &keys).unwrap();
+            let constant = Vector::new_constant(keys[0].clone(), keys.len());
             let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
                 values: Arc::new(flat.clone()),
                 indices: goose_vector::AlignedBuffer::from_slice(&[2, 4, 1, 0, 3]),
@@ -1078,14 +1108,22 @@ mod tests {
                     Vector::from_scalars(&DataType::Int64, &values).unwrap(),
                 ));
                 for min in [true, false] {
-                    for order in [&flat, &dictionary] {
-                        let expected = (0..5)
-                            .filter(|&i| !values[i].is_null() && !order.is_null(i))
-                            .min_by(|&a, &b| {
-                                let cmp = order.get_scalar(a).cmp(&order.get_scalar(b));
-                                if min { cmp } else { cmp.reverse() }
-                            });
-                        assert_eq!(extreme_row(&payload, order, min), expected, "{ty:?} {mask}");
+                    for order in [&flat, &dictionary, &constant] {
+                        let groups = [1, 0, 1, 0, 1];
+                        for gids in [None, Some(groups.as_slice())] {
+                            let mut winners = [None; 3];
+                            extreme_rows(&payload, order, min, gids, &mut winners);
+                            for (group, winner) in winners.iter().enumerate() {
+                                let expected = (0..5)
+                                    .filter(|&i| gids.map_or(0, |g| g[i] as usize) == group)
+                                    .filter(|&i| !values[i].is_null() && !order.is_null(i))
+                                    .min_by(|&a, &b| {
+                                        let cmp = order.get_scalar(a).cmp(&order.get_scalar(b));
+                                        if min { cmp } else { cmp.reverse() }
+                                    });
+                                assert_eq!(winner.map(|(row, _)| row), expected, "{ty:?} {mask}");
+                            }
+                        }
                     }
                 }
             }

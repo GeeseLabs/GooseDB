@@ -682,6 +682,16 @@ SELECT ARG_MAX(42, i), ARG_MIN(CAST(NULL AS VARCHAR), i) FROM range(100) t(i)
 ----
 42 NULL
 
+# Increasing keys replace the current winner on every valid row of each group.
+query III nosort
+SELECT i % 3 AS g, ARG_MIN(v,i), ARG_MAX(v,i)
+FROM (SELECT i, CASE WHEN i % 3 <> 2 AND i > 0 THEN i END AS v FROM range(20000) t(i)) t
+GROUP BY g ORDER BY g
+----
+0 3 19998
+1 1 19999
+2 NULL NULL
+
 # Winners come from different batches. The outermost keys have NULL payloads.
 query II nosort
 SELECT ARG_MIN(v,k), ARG_MAX(v,k)
