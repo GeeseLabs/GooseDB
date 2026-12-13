@@ -3836,3 +3836,56 @@ fn filtered_distinct_aggregates_plan_in_distributed_phases() {
         );
     }
 }
+
+#[test]
+fn partial_before_join_counts_unmatched_input_keys() {
+    let fact = fields(&["k", "value"]);
+    let dim = fields(&["id", "label"]);
+    let input = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("fact", fact.clone()),
+        }),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("dim", dim.clone()),
+        }),
+        schema: fact.merge(&dim),
+        build_side: BuildSide::Right,
+        join_type: JoinType::Inner,
+        on: vec![(col("k"), col("id"))],
+        filter: None,
+        null_equals_null: vec![],
+        output_projection: None,
+    };
+    for (ndv, expect_partial) in [(100_000, false), (100, true)] {
+        let table = |name, schema, rows, key, n| {
+            Arc::new(MockTable {
+                name,
+                schema,
+                rows,
+                bytes: rows * 16,
+                ndvs: vec![(key, n)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>
+        };
+        let catalog = HashMap::from([
+            (
+                "fact".into(),
+                table("fact", fact.clone(), 100_000, "k", ndv),
+            ),
+            ("dim".into(), table("dim", dim.clone(), 100, "id", 100)),
+        ]);
+        for workers in [1, 4] {
+            let plan = eager::plan(
+                &input,
+                &[col("label")],
+                &[goose_ir::sum(col("value"))],
+                &input.schema(),
+                workers,
+                &catalog,
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.is_some(), expect_partial);
+        }
+    }
+}
