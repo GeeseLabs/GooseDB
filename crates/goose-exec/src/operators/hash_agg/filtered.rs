@@ -716,6 +716,62 @@ fn reduce_bools(values: &Bitmap, nulls: Option<&Bitmap>, and: bool) -> Option<bo
     seen.then_some(and)
 }
 
+/// Borrow the ordering keys for a batch and materialize only the winning pair.
+/// Both directions keep the first row on ties, as in ExtendedAgg::add_input.
+fn extreme_row(payload: &Vector, order: &Vector, min: bool) -> Option<usize> {
+    use goose_ir::types::OrderedF32;
+    use goose_ir::types::OrderedF64;
+
+    fn pick<T: Ord>(
+        rows: impl Iterator<Item = (usize, usize)>,
+        min: bool,
+        key: impl Fn(usize) -> T,
+    ) -> Option<usize> {
+        rows.map(|(row, index)| (row, key(index)))
+            .reduce(|best, next| {
+                let wins = if min {
+                    next.1 < best.1
+                } else {
+                    next.1 > best.1
+                };
+                if wins { next } else { best }
+            })
+            .map(|(row, _)| row)
+    }
+
+    let mut base = order;
+    while let Vector::Dictionary(dict) = base {
+        base = &dict.values;
+    }
+    let nullable = payload.may_have_nulls();
+    let mut rows = (0..order.len()).filter(|&i| !nullable || !payload.is_null(i));
+    let Vector::Flat(keys) = base else {
+        // All valid rows reference the same constant.
+        return rows.find(|&i| !order.is_null(i));
+    };
+    let valid = keys.nulls();
+    let rows = rows.filter_map(|row| {
+        if matches!(order, Vector::Flat(_)) {
+            valid
+                .is_none_or(|bits| bits.is_set(row))
+                .then_some((row, row))
+        } else {
+            order.decoded_row(row).map(|(_, index)| (row, index))
+        }
+    });
+    goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Decimal128, Date32, TimestampMicros] {
+        match keys {
+            #(FlatVector::Kind { values, .. } => pick(rows, min, |i| values[i]),)*
+            FlatVector::Boolean { values, .. } => pick(rows, min, |i| values.is_set(i)),
+            FlatVector::Float32 { values, .. } => pick(rows, min, |i| OrderedF32(values[i])),
+            FlatVector::Float64 { values, .. } => pick(rows, min, |i| OrderedF64(values[i])),
+            FlatVector::Utf8 { views, buffers, .. } => pick(rows, min, |i| views[i].as_str(buffers)),
+            FlatVector::Binary { views, buffers, .. } => pick(rows, min, |i| views[i].0.as_bytes(buffers)),
+            FlatVector::Variant { slices, arena, .. } => pick(rows, min, |i| slices[i].as_variant(arena.as_slice())),
+        }
+    })
+}
+
 pub(super) fn update(
     accs: &mut ColumnarAccs,
     n: usize,
@@ -764,14 +820,37 @@ pub(super) fn update(
                 };
                 if gids.is_none()
                     && order_keys.is_empty()
-                    && matches!(
-                        spec.func,
-                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
-                    )
                     && let [AggSlot::Extended(state)] = slots.as_mut_slice()
                 {
-                    update_global_value(state, spec.func, value, selected.as_ref(), n, rows);
-                    continue;
+                    match spec.func {
+                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr => {
+                            update_global_value(
+                                state,
+                                spec.func,
+                                value,
+                                selected.as_ref(),
+                                n,
+                                rows,
+                            );
+                            continue;
+                        }
+                        AggFunc::ArgMin | AggFunc::ArgMax
+                            if rows.is_empty()
+                                && selected.is_none()
+                                && let (Value::Column(payload), Some(Value::Column(order))) =
+                                    (value, extra)
+                                && order.len() == n
+                                && payload.len() == n =>
+                        {
+                            if let Some(row) =
+                                extreme_row(payload, order, spec.func == AggFunc::ArgMin)
+                            {
+                                state.add_input(value, extra.as_ref(), row, &spec.input_type);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 for i in 0..n {
                     let row = if rows.is_empty() { i } else { rows[i] };
@@ -939,6 +1018,60 @@ mod tests {
 
     use super::*;
     use crate::operators::tests::scalar_batch;
+
+    #[test]
+    fn batch_extrema_match_scalar_order_and_keep_first_tie() {
+        use ScalarValue::*;
+        use goose_ir::variant::VariantValue;
+
+        for (lo, hi) in [
+            (Boolean(false), Boolean(true)),
+            (Int64(i64::MIN), Int64(i64::MAX)),
+            (UInt64(0), UInt64(u64::MAX)),
+            (Float32(f32::INFINITY), Float32(f32::NAN)),
+            (Float64(-0.0), Float64(0.0)),
+            (Float64(f64::NEG_INFINITY), Float64(f64::NAN)),
+            (Decimal128(-121, 8, 2), Decimal128(42, 8, 2)),
+            (Utf8("a long out-of-line key".into()), Utf8("界".into())),
+            (Binary(vec![0, 255]), Binary(vec![255, 0])),
+            (
+                Variant(VariantValue::int(-1)),
+                Variant(VariantValue::int(9)),
+            ),
+        ] {
+            let ty = lo.data_type();
+            let keys = [hi.clone(), Null(ty.clone()), lo.clone(), lo, hi];
+            let flat = Vector::from_scalars(&ty, &keys).unwrap();
+            let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
+                values: Arc::new(flat.clone()),
+                indices: goose_vector::AlignedBuffer::from_slice(&[2, 4, 1, 0, 3]),
+                nulls: Some(Bitmap::from_bools(&[false, true, true, true, true])),
+            });
+            for mask in 0..32 {
+                let values: Vec<_> = (0..5)
+                    .map(|i| {
+                        if mask & (1 << i) == 0 {
+                            Null(DataType::Int64)
+                        } else {
+                            Int64(i)
+                        }
+                    })
+                    .collect();
+                let payload = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+                for min in [true, false] {
+                    for order in [&flat, &dictionary] {
+                        let expected = (0..5)
+                            .filter(|&i| !values[i].is_null() && !order.is_null(i))
+                            .min_by(|&a, &b| {
+                                let cmp = order.get_scalar(a).cmp(&order.get_scalar(b));
+                                if min { cmp } else { cmp.reverse() }
+                            });
+                        assert_eq!(extreme_row(&payload, order, min), expected, "{ty:?} {mask}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn boolean_reductions_ignore_invalid_bits_and_partial_words() {
