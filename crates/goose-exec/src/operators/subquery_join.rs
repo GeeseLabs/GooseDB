@@ -220,6 +220,54 @@ pub(crate) fn reserved_lookup(
     Ok((index, charge))
 }
 
+pub(crate) fn is_fixed_width_scalar_type(dt: &goose_ir::DataType) -> bool {
+    match dt {
+        goose_ir::DataType::Null
+        | goose_ir::DataType::Boolean
+        | goose_ir::DataType::Int8
+        | goose_ir::DataType::Int16
+        | goose_ir::DataType::Int32
+        | goose_ir::DataType::Int64
+        | goose_ir::DataType::UInt8
+        | goose_ir::DataType::UInt16
+        | goose_ir::DataType::UInt32
+        | goose_ir::DataType::UInt64
+        | goose_ir::DataType::Float32
+        | goose_ir::DataType::Float64
+        | goose_ir::DataType::Decimal(..)
+        | goose_ir::DataType::Date32
+        | goose_ir::DataType::TimestampMicros => true,
+        goose_ir::DataType::Utf8 | goose_ir::DataType::Binary | goose_ir::DataType::Variant => {
+            false
+        }
+    }
+}
+
+pub(crate) fn single_scalar_value(
+    right: &RowVector,
+    schema: &Schema,
+) -> exn::Result<goose_ir::ScalarValue, ExecError> {
+    let dt = &schema
+        .fields
+        .last()
+        .ok_or_else(|| ExecError::internal("Missing subquery output"))?
+        .data_type;
+    let column = right
+        .columns
+        .first()
+        .ok_or_else(|| ExecError::internal("Missing scalar payload"))?;
+    let row = if right.active_rows() == 1 {
+        if right.selection.is_some() {
+            let compact = right.compact();
+            return Ok(take_with_null_sentinel(&compact.columns[0], &[0], dt).get_scalar(0));
+        }
+        0u32
+    } else {
+        u32::MAX
+    };
+    Ok(take_with_null_sentinel(column, &[row], dt).get_scalar(0))
+}
+
 impl<'a> SubqueryJoin<'a> {
     #[expect(
         clippy::too_many_arguments,
@@ -323,6 +371,39 @@ impl<'a> SubqueryJoin<'a> {
     }
 
     pub(crate) fn probe(&self, left: &[RowVector]) -> exn::Result<Vec<RowVector>, ExecError> {
+        if self.kind == JoinType::Single
+            && self.on.is_empty()
+            && self.residual.is_none()
+            && self
+                .schema
+                .fields
+                .last()
+                .is_some_and(|f| is_fixed_width_scalar_type(&f.data_type))
+        {
+            let right_rows = self.right.active_rows();
+            let has_left_rows = left.iter().any(|b| b.active_rows() > 0);
+            if right_rows > 1 && has_left_rows {
+                exn::bail!(ExecError::invalid_sql(
+                    "Scalar subquery returned more than one row"
+                ));
+            }
+            let scalar = single_scalar_value(self.right, &self.schema)?;
+            let mut out = Vec::with_capacity(left.len());
+            for b in left {
+                if b.num_rows == 0 {
+                    continue;
+                }
+                let mut columns = b.columns.clone();
+                columns.push(Arc::new(Vector::new_constant(scalar.clone(), b.num_rows)));
+                out.push(RowVector {
+                    schema: self.schema.clone(),
+                    columns,
+                    num_rows: b.num_rows,
+                    selection: b.selection.clone(),
+                });
+            }
+            return Ok(out);
+        }
         let domain_len = self.domain_len;
         let pool = MorselThreadPool::global();
         let size = self.batch_size.max(1);
@@ -647,5 +728,113 @@ mod tests {
         .unwrap_err();
         assert_eq!(result.code, ErrorCode::InvalidSql);
         assert_eq!(result.message, "Scalar subquery returned more than one row");
+    }
+
+    #[test]
+    fn uncorrelated_single_emits_constant_and_preserves_selection_and_sql_errors() {
+        let mut left = batch(
+            vec![int_field("left")],
+            vec![vec![Int64(10), Int64(20), Int64(30)]],
+        );
+        let mut bits = MutableBitmap::with_capacity(3);
+        bits.push(true);
+        bits.push(false);
+        bits.push(true);
+        let sel = goose_vector::SelectivityVector::from_bitmap(bits.freeze());
+        left = left.with_selection(sel);
+
+        let right_one = batch(vec![int_field("right")], vec![vec![Int64(99)]]);
+        let schema = Arc::new(left.schema.merge(&right_one.schema));
+        let out = execute(
+            vec![left.clone()],
+            &right_one,
+            JoinType::Single,
+            &[],
+            None,
+            schema.clone(),
+            4,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].num_rows, 3);
+        assert_eq!(out[0].active_rows(), 2);
+        assert!(matches!(out[0].column(1).as_ref(), Vector::Constant(_)));
+        assert_eq!(out[0].column(1).get_scalar(0), Int64(99));
+        assert_eq!(out[0].column(1).get_scalar(2), Int64(99));
+
+        // Empty right yields NULL constant of the target data type.
+        let right_empty = batch(vec![int_field("right")], vec![vec![]]);
+        let out_null = execute(
+            vec![left.clone()],
+            &right_empty,
+            JoinType::Single,
+            &[],
+            None,
+            schema.clone(),
+            4,
+            1024,
+        )
+        .unwrap();
+        assert!(matches!(
+            out_null[0].column(1).as_ref(),
+            Vector::Constant(_)
+        ));
+        assert_eq!(out_null[0].column(1).get_scalar(0), Null(DataType::Int64));
+
+        // >1 right rows with active left rows errors.
+        let right_two = batch(vec![int_field("right")], vec![vec![Int64(1), Int64(2)]]);
+        let err = execute(
+            vec![left.clone()],
+            &right_two,
+            JoinType::Single,
+            &[],
+            None,
+            schema.clone(),
+            4,
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql);
+        assert_eq!(err.message, "Scalar subquery returned more than one row");
+
+        // >1 right rows with 0 active left rows does not error.
+        let left_inactive = left
+            .clone()
+            .with_selection(goose_vector::SelectivityVector::empty(3));
+        let ok = execute(
+            vec![left_inactive],
+            &right_two,
+            JoinType::Single,
+            &[],
+            None,
+            schema,
+            4,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(ok[0].active_rows(), 0);
+
+        // Variable-width scalar (e.g. wide Utf8) stays on the regular flat path so each batch
+        // does not deep-clone heap payloads outside the pool reservation.
+        let right_str = batch(
+            vec![Field::new("s", DataType::Utf8, true)],
+            vec![vec![Utf8("wide".repeat(64))]],
+        );
+        let str_schema = Arc::new(left.schema.merge(&right_str.schema));
+        let out_str = execute(
+            vec![left],
+            &right_str,
+            JoinType::Single,
+            &[],
+            None,
+            str_schema,
+            2,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(out_str.len(), 1);
+        assert!(matches!(out_str[0].column(1).as_ref(), Vector::Flat(_)));
+        assert_eq!(out_str[0].column(1).get_scalar(0), Utf8("wide".repeat(64)));
     }
 }
