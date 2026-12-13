@@ -23,6 +23,7 @@ use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::runtime_filter::CompressedBitsetPlan;
+use goose_vector::runtime_filter::ExactBitset;
 use goose_vector::runtime_filter::RangeBlock;
 use goose_vector::runtime_filter::probe_mask_for_hash;
 
@@ -261,6 +262,129 @@ pub(super) fn fill_exact_bitset_chunks(
         }
     });
     (!failed.load(Ordering::Relaxed)).then_some(bits)
+}
+
+pub(super) fn fill_compressed_bitset_chunks(
+    plan: CompressedBitsetPlan,
+    chunks: &[IntKeyChunk<'_>],
+    bounds: (i64, i64),
+    narrow: bool,
+    parallel: bool,
+) -> Option<ExactBitset> {
+    let (lo, hi) = bounds;
+    let span = hi.abs_diff(lo);
+    let logical_words = plan.logical_words();
+    if !parallel || chunks.len() <= 1 {
+        let mut present = vec![0u64; plan.blocks()];
+        for chunk in chunks {
+            let ok = visit_int_chunk(chunk, narrow, |v| {
+                let off = (v as u64).wrapping_sub(lo as u64);
+                if off > span {
+                    return false;
+                }
+                let Ok(word) = usize::try_from(off >> 6) else {
+                    return false;
+                };
+                if word >= logical_words {
+                    return false;
+                }
+                present[word / 64] |= 1u64 << (word % 64);
+                true
+            });
+            if ok != Some(true) {
+                return None;
+            }
+        }
+        let dir = plan.seal_present(present)?;
+        let mut words = vec![0u64; dir.nonempty_words()];
+        for chunk in chunks {
+            let ok = visit_int_chunk(chunk, narrow, |v| {
+                let off = (v as u64).wrapping_sub(lo as u64);
+                if off > span {
+                    return false;
+                }
+                let Some(rank) = dir.word_rank(off) else {
+                    return false;
+                };
+                words[rank] |= 1u64 << (off & 63);
+                true
+            });
+            if ok != Some(true) {
+                return None;
+            }
+        }
+        return dir.finish(words);
+    }
+
+    let workers = MorselThreadPool::global().num_workers().min(chunks.len());
+    let mut present = lookup::fill_chunks::<u64>(plan.blocks(), workers, |_, _| {});
+    {
+        let atomics = AtomicU64::from_mut_slice(&mut present);
+        let failed = AtomicBool::new(false);
+        MorselThreadPool::global().scope(chunks.len(), &|ci| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            let ok = visit_int_chunk(&chunks[ci], narrow, |v| {
+                let off = (v as u64).wrapping_sub(lo as u64);
+                if off > span {
+                    return false;
+                }
+                let Ok(word) = usize::try_from(off >> 6) else {
+                    return false;
+                };
+                if word >= logical_words {
+                    return false;
+                }
+                let slot = &atomics[word / 64];
+                let bit = 1u64 << (word % 64);
+                if (slot.load(Ordering::Relaxed) & bit) == 0 {
+                    slot.fetch_or(bit, Ordering::Relaxed);
+                }
+                true
+            });
+            if ok != Some(true) {
+                failed.store(true, Ordering::Relaxed);
+            }
+        });
+        if failed.load(Ordering::Relaxed) {
+            return None;
+        }
+    }
+
+    let dir = plan.seal_present(present)?;
+    let mut words = lookup::fill_chunks::<u64>(dir.nonempty_words(), workers, |_, _| {});
+    {
+        let atomics = AtomicU64::from_mut_slice(&mut words);
+        let failed = AtomicBool::new(false);
+        MorselThreadPool::global().scope(chunks.len(), &|ci| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            let ok = visit_int_chunk(&chunks[ci], narrow, |v| {
+                let off = (v as u64).wrapping_sub(lo as u64);
+                if off > span {
+                    return false;
+                }
+                let Some(rank) = dir.word_rank(off) else {
+                    return false;
+                };
+                let slot = &atomics[rank];
+                let bit = 1u64 << (off & 63);
+                if (slot.load(Ordering::Relaxed) & bit) == 0 {
+                    slot.fetch_or(bit, Ordering::Relaxed);
+                }
+                true
+            });
+            if ok != Some(true) {
+                failed.store(true, Ordering::Relaxed);
+            }
+        });
+        if failed.load(Ordering::Relaxed) {
+            return None;
+        }
+    }
+    dir.finish(words)
 }
 
 fn fill_bloom_words(
@@ -673,10 +797,20 @@ impl HashJoinTable {
             .filter(|plan| sel < super::RF_MAX_SELECTIVITY && claim(plan.max_bytes()))
         {
             let reserved = plan.max_bytes();
-            let offsets = (0..key.len())
-                .filter_map(value)
-                .map(|v| (v as u64).wrapping_sub(lo as u64));
-            let Some(bits) = plan.build(offsets) else {
+            let workers = MorselThreadPool::effective_workers(key.len(), 8, self.drivers);
+            let chunk = key.len().div_ceil(workers);
+            let chunks: Vec<_> = (0..workers)
+                .map(|w| {
+                    IntKeyChunk::new(
+                        IntKeySource::Flat(key),
+                        None,
+                        w * chunk..((w + 1) * chunk).min(key.len()),
+                    )
+                })
+                .collect();
+            let Some(bits) =
+                fill_compressed_bitset_chunks(plan, &chunks, (lo, hi), narrow, workers > 1)
+            else {
                 reservation.shrink(reserved);
                 return Some(range);
             };
@@ -768,6 +902,78 @@ mod sketch_tests {
         assert_eq!(fill(4, true).unwrap(), expected);
         assert_eq!(fill(5, false).unwrap(), expected);
         assert!(fill(5, true).is_none());
+    }
+
+    #[test]
+    fn parallel_compressed_bitset_matches_serial_with_nulls_duplicates_and_narrow() {
+        // Span covers > PARALLEL_INIT_MIN_ELEMS blocks so parallel fill_chunks executes.
+        let lo = -1_000i64;
+        let span = (PARALLEL_INIT_MIN_ELEMS as i64) * 4096 + 500;
+        let hi = lo + span;
+        let mut vals = Vec::with_capacity(20_000);
+        let mut valid = Vec::with_capacity(20_000);
+        for i in 0..20_000usize {
+            let is_null = i % 19 == 0;
+            valid.push(!is_null);
+            let v = if i % 23 == 0 {
+                // Out-of-i32 value, ignored when narrow=true.
+                i64::from(i32::MAX) + 77
+            } else {
+                // Mix shared words across chunks and far blocks.
+                lo + ((i as i64 * 17_389) % (span + 1))
+            };
+            vals.push(v);
+        }
+        // Include explicit boundary hits at lo and hi across chunks.
+        vals[0] = lo;
+        valid[0] = true;
+        vals[19_999] = hi;
+        valid[19_999] = true;
+
+        let keys = FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from(vals.clone()),
+            nulls: Some(goose_vector::Bitmap::from_bools(&valid)),
+        };
+        let make_chunks = || {
+            (0..8)
+                .map(|w| {
+                    IntKeyChunk::new(IntKeySource::Flat(&keys), None, w * 2_500..(w + 1) * 2_500)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // narrow=true skips out-of-i32 values and matches reference CompressedBitsetPlan::build.
+        let plan_par =
+            CompressedBitsetPlan::new(i128::from(span), vals.len(), 250_000, usize::MAX).unwrap();
+        let plan_ser =
+            CompressedBitsetPlan::new(i128::from(span), vals.len(), 250_000, usize::MAX).unwrap();
+        let plan_ref =
+            CompressedBitsetPlan::new(i128::from(span), vals.len(), 250_000, usize::MAX).unwrap();
+        let chunks = make_chunks();
+        let par = fill_compressed_bitset_chunks(plan_par, &chunks, (lo, hi), true, true).unwrap();
+        let ser = fill_compressed_bitset_chunks(plan_ser, &chunks, (lo, hi), true, false).unwrap();
+        let expected = plan_ref
+            .build(
+                vals.iter()
+                    .zip(&valid)
+                    .filter(|&(&v, &ok)| ok && i32::try_from(v).is_ok())
+                    .map(|(&v, _)| (v as u64).wrapping_sub(lo as u64)),
+            )
+            .unwrap();
+        assert_eq!(par, expected);
+        assert_eq!(ser, expected);
+
+        // narrow=false rejects the out-of-bounds value (> hi) cleanly in both modes.
+        let plan_oob_par =
+            CompressedBitsetPlan::new(i128::from(span), vals.len(), 250_000, usize::MAX).unwrap();
+        let plan_oob_ser =
+            CompressedBitsetPlan::new(i128::from(span), vals.len(), 250_000, usize::MAX).unwrap();
+        assert!(
+            fill_compressed_bitset_chunks(plan_oob_par, &chunks, (lo, hi), false, true).is_none()
+        );
+        assert!(
+            fill_compressed_bitset_chunks(plan_oob_ser, &chunks, (lo, hi), false, false).is_none()
+        );
     }
 
     #[test]

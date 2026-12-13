@@ -126,6 +126,46 @@ impl ExactBitset {
     }
 }
 
+/// Sealed block presence directory and prefix ranks for building a compressed [`ExactBitset`].
+pub struct CompressedBitsetDirectory {
+    present: Vec<u64>,
+    ranks: Vec<u32>,
+    logical_words: usize,
+    nonempty_words: usize,
+}
+
+impl CompressedBitsetDirectory {
+    pub fn nonempty_words(&self) -> usize {
+        self.nonempty_words
+    }
+
+    #[inline]
+    pub fn word_rank(&self, offset: u64) -> Option<usize> {
+        let word = usize::try_from(offset >> 6).ok()?;
+        let block = word / 64;
+        let bit = 1u64 << (word % 64);
+        let mask = *self.present.get(block)?;
+        if mask & bit == 0 {
+            return None;
+        }
+        Some(self.ranks[block] as usize + (mask & (bit - 1)).count_ones() as usize)
+    }
+
+    pub fn finish(self, words: Vec<u64>) -> Option<ExactBitset> {
+        if words.len() != self.nonempty_words {
+            return None;
+        }
+        Some(ExactBitset {
+            words: Arc::new(words),
+            index: Some(WordIndex {
+                present: self.present,
+                ranks: self.ranks,
+                logical_words: self.logical_words,
+            }),
+        })
+    }
+}
+
 /// An allocation ceiling established before reading keys or reserving any output buffers.
 pub struct CompressedBitsetPlan {
     logical_words: usize,
@@ -137,6 +177,14 @@ pub struct CompressedBitsetPlan {
 impl CompressedBitsetPlan {
     pub fn max_bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub fn blocks(&self) -> usize {
+        self.blocks
+    }
+
+    pub fn logical_words(&self) -> usize {
+        self.logical_words
     }
 
     pub fn new(span: i128, rows: usize, distinct: usize, budget: usize) -> Option<Self> {
@@ -161,14 +209,9 @@ impl CompressedBitsetPlan {
         })
     }
 
-    pub fn build(self, offsets: impl Iterator<Item = u64> + Clone) -> Option<ExactBitset> {
-        let mut present = vec![0u64; self.blocks];
-        for offset in offsets.clone() {
-            let word = usize::try_from(offset >> 6).ok()?;
-            if word >= self.logical_words {
-                return None;
-            }
-            present[word / 64] |= 1 << (word % 64);
+    pub fn seal_present(self, present: Vec<u64>) -> Option<CompressedBitsetDirectory> {
+        if present.len() != self.blocks {
+            return None;
         }
         let mut count = 0usize;
         let mut ranks = Vec::with_capacity(self.blocks);
@@ -179,26 +222,30 @@ impl CompressedBitsetPlan {
         if count > self.max_nonempty {
             return None;
         }
-        let mut words = vec![0u64; count];
-        for offset in offsets {
+        Some(CompressedBitsetDirectory {
+            present,
+            ranks,
+            logical_words: self.logical_words,
+            nonempty_words: count,
+        })
+    }
+
+    pub fn build(self, offsets: impl Iterator<Item = u64> + Clone) -> Option<ExactBitset> {
+        let mut present = vec![0u64; self.blocks];
+        for offset in offsets.clone() {
             let word = usize::try_from(offset >> 6).ok()?;
-            let block = word / 64;
-            let bit = 1u64 << (word % 64);
-            let mask = *present.get(block)?;
-            if mask & bit == 0 {
+            if word >= self.logical_words {
                 return None;
             }
-            let rank = ranks[block] + (mask & (bit - 1)).count_ones();
-            words[rank as usize] |= 1 << (offset % 64);
+            present[word / 64] |= 1 << (word % 64);
         }
-        Some(ExactBitset {
-            words: Arc::new(words),
-            index: Some(WordIndex {
-                present,
-                ranks,
-                logical_words: self.logical_words,
-            }),
-        })
+        let dir = self.seal_present(present)?;
+        let mut words = vec![0u64; dir.nonempty_words()];
+        for offset in offsets {
+            let rank = dir.word_rank(offset)?;
+            words[rank] |= 1 << (offset % 64);
+        }
+        dir.finish(words)
     }
 }
 
@@ -235,5 +282,49 @@ mod tests {
         assert!(!partial.covers_offset(64));
         assert!(partial.might_contain_offset(64));
         assert!(!partial.might_contain_offset(63));
+    }
+
+    #[test]
+    fn two_phase_directory_rejects_mismatched_lengths_and_matches_build() {
+        let plan = CompressedBitsetPlan::new(499_999, 1_400, 1_400, 65_536).unwrap();
+        let blocks = plan.blocks();
+        assert!(plan.seal_present(vec![0; blocks - 1]).is_none());
+
+        let plan = CompressedBitsetPlan::new(499_999, 1_400, 1_400, 65_536).unwrap();
+        let mut overfull = vec![0u64; blocks];
+        for b in overfull.iter_mut().take(25) {
+            *b = u64::MAX; // 25 * 64 = 1600 > max_nonempty (1400)
+        }
+        assert!(plan.seal_present(overfull).is_none());
+
+        let keys = [0u64, 63, 64 + 5, 4096 * 7 + 19, 499_999];
+        let plan = CompressedBitsetPlan::new(499_999, 1_400, 1_400, 65_536).unwrap();
+        let mut present = vec![0u64; blocks];
+        for k in keys {
+            let w = (k >> 6) as usize;
+            present[w / 64] |= 1u64 << (w % 64);
+        }
+        let dir = plan.seal_present(present).unwrap();
+        assert!(dir.word_rank(128).is_none());
+        let expected_words = dir.nonempty_words();
+        assert!(dir.finish(vec![0u64; expected_words + 1]).is_none());
+
+        let plan = CompressedBitsetPlan::new(499_999, 1_400, 1_400, 65_536).unwrap();
+        let mut present = vec![0u64; blocks];
+        for k in keys {
+            let w = (k >> 6) as usize;
+            present[w / 64] |= 1u64 << (w % 64);
+        }
+        let dir = plan.seal_present(present).unwrap();
+        let mut words = vec![0u64; dir.nonempty_words()];
+        for k in keys {
+            words[dir.word_rank(k).unwrap()] |= 1u64 << (k & 63);
+        }
+        let two_phase = dir.finish(words).unwrap();
+        let single = CompressedBitsetPlan::new(499_999, 1_400, 1_400, 65_536)
+            .unwrap()
+            .build(keys.into_iter())
+            .unwrap();
+        assert_eq!(two_phase, single);
     }
 }
