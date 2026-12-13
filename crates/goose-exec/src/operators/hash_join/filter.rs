@@ -233,7 +233,10 @@ pub(super) fn fill_exact_bitset_chunks(
             return Some(bits);
         }
     }
-    let mut bits = vec![0u64; words];
+    // Initialize disjoint ranges before random atomic updates. Otherwise a
+    // first read can map a shared zero page and the following write faults again.
+    let workers = MorselThreadPool::global().num_workers().min(chunks.len());
+    let mut bits = lookup::fill_chunks::<u64>(words, workers, |_, _| {});
     let atomics = AtomicU64::from_mut_slice(&mut bits);
     let failed = AtomicBool::new(false);
     MorselThreadPool::global().scope(chunks.len(), &|ci| {
@@ -745,6 +748,27 @@ impl HashJoinTable {
 #[cfg(test)]
 mod sketch_tests {
     use super::*;
+
+    #[test]
+    fn parallel_bitmap_keeps_shared_words_and_rejects_cross_chunk_duplicates() {
+        let last = PARALLEL_INIT_MIN_ELEMS as i64 * 64;
+        let keys = FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from(vec![0, last, 63, last - 1, 0]),
+            nulls: None,
+        };
+        let fill = |end, unique| {
+            let chunk = |rows| IntKeyChunk::new(IntKeySource::Flat(&keys), None, rows);
+            let chunks = [chunk(0..2), chunk(2..end)];
+            fill_exact_bitset_chunks(&chunks, (0, last), false, unique, true, None)
+        };
+        let mut expected = vec![0u64; PARALLEL_INIT_MIN_ELEMS + 1];
+        expected[0] = 1 | (1 << 63);
+        expected[PARALLEL_INIT_MIN_ELEMS - 1] = 1 << 63;
+        expected[PARALLEL_INIT_MIN_ELEMS] = 1;
+        assert_eq!(fill(4, true).unwrap(), expected);
+        assert_eq!(fill(5, false).unwrap(), expected);
+        assert!(fill(5, true).is_none());
+    }
 
     #[test]
     fn parallel_distinct_sketch_matches_sequential_exact_mixed_and_hll() {
