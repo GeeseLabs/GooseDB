@@ -543,15 +543,15 @@ mod tests {
         });
         rx.attach_abort(handle.abort_handle());
 
-        // Consume item 0, then give the async producer time to fill capacity=2 and park on item 3.
+        // After item 0 is consumed, wait for the producer to park on item 3.
         let (first, _) = rx.recv_blocking().expect("first item");
         assert_eq!(first, 0);
-        std::thread::sleep(Duration::from_millis(30));
-        let count_while_full = produced.load(Ordering::Acquire);
-        assert!(
-            count_while_full <= 3,
-            "bounded channel (cap=2) must backpressure async producer, got {count_while_full}"
-        );
+        let deadline = fastant::Instant::now() + Duration::from_secs(2);
+        while rx.shared.state.lock().producer_waiters.is_empty() {
+            assert!(fastant::Instant::now() < deadline, "producer did not park");
+            std::thread::yield_now();
+        }
+        assert_eq!(produced.load(Ordering::Acquire), 3);
 
         // Dropping rx must drain buffered items AND abort the parked producer task immediately.
         item_dropped.store(false, Ordering::Release);
