@@ -549,7 +549,54 @@ pub enum Authenticator {
     Jwt(goose_io::auth::JwtVerifier),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobStoreTier {
+    Memory,
+    Scratch,
+    ObjectStore,
+}
+
+impl JobStoreTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Scratch => "scratch",
+            Self::ObjectStore => "object_store",
+        }
+    }
+
+    pub fn resolve(
+        tier: &str,
+        scratch: Option<&std::path::Path>,
+        state: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        if state.is_some_and(|uri| {
+            !goose_io::is_remote_uri(uri.trim_end_matches('/'))
+                || goose_io::canonicalize_remote_uri(uri).is_err()
+                || goose_io::redact_uri(uri) != uri
+        }) {
+            return Err("--state-uri must be a remote object-store URI");
+        }
+        match tier {
+            "auto" if state.is_some() => Ok(Self::ObjectStore),
+            "auto" if scratch.is_some() => Ok(Self::Scratch),
+            "auto" | "memory" => Ok(Self::Memory),
+            "scratch" if scratch.is_some() => Ok(Self::Scratch),
+            "scratch" => Err("--job-store-tier scratch requires --scratch-dir"),
+            "object-store" | "object_store" if state.is_some() => Ok(Self::ObjectStore),
+            "object-store" | "object_store" => {
+                Err("--job-store-tier object-store requires --state-uri")
+            }
+            _ => Err("Expected job store tier auto, memory, scratch or object-store"),
+        }
+    }
+}
+
 pub struct JobOptions {
+    pub job_store_tier: JobStoreTier,
+    pub state_uri: Option<String>,
+    pub state_credentials: Option<goose_io::credentials::StorageCredentials>,
+    pub stream_attach_timeout: Duration,
     pub authenticator: Option<Authenticator>,
     pub insecure_no_auth: bool,
     pub read_only: bool,
@@ -634,6 +681,10 @@ impl JobOptions {
 impl Default for JobOptions {
     fn default() -> Self {
         Self {
+            job_store_tier: JobStoreTier::Memory,
+            state_uri: None,
+            state_credentials: None,
+            stream_attach_timeout: Duration::from_secs(30),
             scratch_dir: None,
             default_timeout_ms: None,
             default_max_scan_bytes: None,
@@ -679,6 +730,7 @@ struct Active {
     reason: Option<&'static str>,
     done: Arc<asyncband::event::ManualResetEvent>,
     timer: Option<tokio::task::AbortHandle>,
+    attach_timer: Option<tokio::task::AbortHandle>,
 }
 impl Active {
     // Polling observes the current interval on a copy. Only transitions charge
@@ -697,6 +749,9 @@ impl Drop for Active {
     fn drop(&mut self) {
         if let Some(timer) = self.timer.take() {
             timer.abort()
+        }
+        if let Some(timer) = self.attach_timer.take() {
+            timer.abort();
         }
         if let Some(live) = self.live.take() {
             live.publish(false);
@@ -746,6 +801,7 @@ fn runtime() -> tokio::runtime::Handle {
         .unwrap_or_else(|_| goose_io::io_runtime().handle().clone())
 }
 const TIMEOUT: &str = "Job timed out";
+const UNATTACHED: &str = "Result stream was not attached in time";
 const CANCELLED: &str = "Job cancelled";
 
 impl JobManager {
@@ -759,11 +815,39 @@ impl JobManager {
     }
 
     pub fn new(store: Arc<dyn JobStore>, options: JobOptions) -> exn::Result<Self, ControlError> {
-        let results = Results::new(
+        let tier = options.job_store_tier;
+        JobStoreTier::resolve(
+            tier.as_str(),
             options.scratch_dir.as_deref(),
+            options.state_uri.as_deref(),
+        )
+        .map_err(ControlError::invalid_sql)?;
+        let mut results = Results::new(
+            options
+                .scratch_dir
+                .as_deref()
+                .filter(|_| tier == JobStoreTier::Scratch),
             options.max_inline_result_bytes,
             options.max_cached_result_bytes,
         )?;
+        let store: Arc<dyn JobStore> = if tier == JobStoreTier::ObjectStore {
+            let root = options
+                .state_uri
+                .as_deref()
+                .expect("validated state URI")
+                .trim_end_matches('/');
+            let remote = Arc::new(
+                goose_io::OpenDalObjectStore::from_uri(
+                    root,
+                    options.state_credentials.clone().unwrap_or_default(),
+                )
+                .map_err(ControlError::from_io)?,
+            );
+            results.remote = Some(remote.clone());
+            Arc::new(store::ObjectStoreJobStore { hot: store, remote })
+        } else {
+            store
+        };
         Ok(Self::with_results(store, options, results))
     }
 
@@ -904,6 +988,7 @@ impl JobManager {
                 reason: None,
                 done: Arc::default(),
                 timer: None,
+                attach_timer: None,
                 pending_key: req.idempotency_key.clone(),
             },
         );
@@ -919,9 +1004,10 @@ impl JobManager {
             let _scope = preflight.enter();
             prepare(&mut job)?
         };
+        // The pending key still serializes retries while the remote claim is in flight.
+        self.store.create(&job)?;
         let mut active = self.active.lock();
         let timeout = ceiling(req.timeout_ms, self.options.default_timeout_ms);
-        self.store.create(&job)?;
         self.submitted_jobs.fetch_add(1, Ordering::Relaxed);
         reservation.published = true;
         self.results.prune_expired_files(&*self.store);
@@ -934,15 +1020,15 @@ impl JobManager {
             self.store.update(&expired)?;
             return Ok((expired, None));
         }
-        let timer = timeout.map(|ms| {
+        let timer = |delay: Duration, reason: &'static str| {
             let manager = Arc::downgrade(self);
             let id = job.job_id.clone();
             runtime()
                 .spawn(control.global.scope(async move {
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    tokio::time::sleep(delay).await;
                     if let Some(manager) = manager.upgrade() {
                         let timed_out = id.clone();
-                        match crate::spawn_blocking(move || manager.stop(&timed_out, TIMEOUT)).await
+                        match crate::spawn_blocking(move || manager.stop(&timed_out, reason)).await
                         {
                             Ok(Ok(_)) => {}
                             Ok(Err(err)) => {
@@ -955,11 +1041,14 @@ impl JobManager {
                     }
                 }))
                 .abort_handle()
-        });
+        };
         let entry = active
             .get_mut(&job.job_id)
             .expect("reserved job remains active until publication");
-        entry.timer = timer;
+        entry.timer = timeout.map(|ms| timer(Duration::from_millis(ms), TIMEOUT));
+        if entry.live.is_some() {
+            entry.attach_timer = Some(timer(self.options.stream_attach_timeout, UNATTACHED));
+        }
         if entry.pending_key.take().is_some() {
             self.preflight_finished.notify_all();
         }
@@ -973,6 +1062,10 @@ impl JobManager {
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
         let cluster = active.get(id).and_then(|a| a.cluster.upgrade());
         if let Some(a) = active.get_mut(id) {
+            if reason == UNATTACHED && !a.live.as_ref().is_some_and(|live| live.cancel_unattached())
+            {
+                return Ok(job);
+            }
             a.reason.get_or_insert(reason);
             a.flag.store(true, Ordering::Release);
             if matches!(job.state, JobState::Queued | JobState::Provisioning) {
@@ -1699,6 +1792,7 @@ impl JobManager {
             Ok::<_, exn::Exn<ControlError>>((q, uri, bytes))
         }))
         .unwrap_or_else(|_| Err(exn::Exn::new(ControlError::internal("Job worker panicked"))));
+        drop(_scope);
         // Roll back already saved batches when cancellation wins publication or a store update
         // fails.
         struct Publication<'a> {
@@ -1813,7 +1907,7 @@ impl JobManager {
                 });
                 r.error_detail = Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
                 r.finish(
-                    if a.reason == Some(CANCELLED) {
+                    if matches!(a.reason, Some(CANCELLED | UNATTACHED)) {
                         JobState::Cancelled
                     } else {
                         JobState::Failed

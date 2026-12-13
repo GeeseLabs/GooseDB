@@ -36,7 +36,13 @@ Before a job starts, its quota is reserved (preflight). A concurrent conflicting
 
 ## Results
 
-Results are stored as the job runs, owned by the attempt that produced them. They go to `<scratch-dir>/results`, or stay in memory (`memory://`) when there is no scratch directory.
+By default, the coordinator keeps small results in a bounded memory cache. Choose a tier with `--job-store-tier` or `GOOSE_JOB_STORE_TIER`. The default `auto` selects the first available tier below.
+
+- `object-store` requires a remote `--state-uri`. The coordinator persists terminal job records, idempotency bindings and materialized Parquet results there. A replacement coordinator can retrieve completed jobs by ID. Job listings reflect the local cache.
+- `scratch` requires `--scratch-dir`. Larger results spill to `results/` under that directory until eviction or restart.
+- `memory` rejects oversized results and forced Parquet spills. Use a SQL limit or request a live stream.
+
+Set the remote root with `GOOSE_STATE_URI` or configure both options under `[server]` as `state_uri` and `job_store_tier`. Reserve the state, shuffle, scratch and notebook locations for the coordinator. SQL cannot read or write those locations or write under a read-only mount.
 
 `/api/v1/jobs/{id}/results` returns a job's result in the format the client asks for in `Accept`: Arrow IPC, lossless NDJSON, CSV, TSV or JSON.
 

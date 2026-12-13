@@ -76,7 +76,7 @@ Treat `job_id` and `query_id` as opaque strings. The coordinator generates a `jo
 - **Multi-statement scripts vs. live Arrow streaming**: `POST /api/v1/jobs` executes semicolon-separated pure SQL scripts sequentially and returns the final statement's result. The coordinator verifies write scopes across the entire script before executing any statement. Setting `"result_mode": "stream_arrow"` requires a single read-only SQL statement. Empty inputs, imperative session commands (`ATTACH`, `DETACH`, `USE`, `SET`), and `TEMP TABLE` DDL are rejected.
 - **Request fields & quotas**:
   - Top-level fields: `sql`, optional `params`, `idempotency_key`, `wait_ms`, `stage_execution_mode`, `result_mode`, `workspace`, and `limits` (`timeout_ms`, `memory_limit`, `max_scan_bytes`, `max_inflight_reads`).
-  - Supplying a non-empty `workspace` overlay requires `query:write`, applies ephemerally in memory for that single job, and never persists credentials. Oversized materialized results spill to `<scratch-dir>/results` or in-memory Parquet chunks.
+  - Supplying a non-empty `workspace` overlay requires `query:write`, applies ephemerally in memory for that single job, and never persists credentials. Oversized materialized results require scratch or object storage. Attach to live results within 30 seconds of submission to avoid cancellation.
   - Resource limits clamp to `min(server_default, principal_cap, request_limit)`; exceeding `max_concurrency` returns `429` (`quota_exceeded`, `Retry-After: 1`).
 - **Idempotency & response envelope**:
   - `idempotency_key` binds to the caller's tenant, subject, SQL, parameters, workspace digest, limits, and result mode, returning `409 cas_conflict` on mismatched reuse.

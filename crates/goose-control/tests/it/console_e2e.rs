@@ -342,6 +342,7 @@ async fn console_html_includes_six_pages_without_external_assets() {
                     "default_max_scan_bytes": null,
                     "default_timeout_ms": null,
                     "scratch_enabled": false,
+                    "job_store_tier": "memory",
                     "object_cache_enabled": false,
                     "max_cell_input_rows": 1_000_000,
                     "max_cell_input_bytes": 134_217_728,
@@ -420,6 +421,7 @@ async fn console_reports_the_coordinators_scoped_sandbox_settings() {
             "default_max_scan_bytes": 1 << 20,
             "default_timeout_ms": 1500,
             "scratch_enabled": true,
+            "job_store_tier": "memory",
             "object_cache_enabled": true,
             "max_cell_input_rows": 1_000_000,
             "max_cell_input_bytes": 134_217_728,
@@ -644,7 +646,17 @@ async fn job_column_stats_computes_exact_full_result_aggregates() {
 
 #[tokio::test]
 async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
-    let control = ControlPlane::new(ControlPlaneConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(64)),
+            JobOptions {
+                job_store_tier: goose_control::JobStoreTier::Scratch,
+                scratch_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let http_server = crate::common::TestHttpServer::start(control).await;
     let base = http_server.url();
 

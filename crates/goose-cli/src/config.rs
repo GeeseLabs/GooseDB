@@ -298,6 +298,8 @@ pub struct ServerSection {
     pub shuffle_mode: Option<ShuffleModeArg>,
     pub shuffle_compression: Option<ShuffleCompressionArg>,
     pub shuffle_uri: Option<String>,
+    pub state_uri: Option<String>,
+    pub job_store_tier: Option<String>,
     pub worker_transport: Option<WorkerTransportArg>,
     pub default_timeout_secs: Option<u64>,
     pub default_max_scan: Option<ByteSize>,

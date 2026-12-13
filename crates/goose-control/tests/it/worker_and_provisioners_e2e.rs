@@ -318,8 +318,6 @@ async fn zero_local_disk_read_only_root_remote_ctas_compact_and_async_spill_e2e(
         common::mock_s3::start(Arc::clone(&s3_state), BUCKET, None).await;
     let creds = s3_creds(s3_addr);
 
-    // Zero local disk paths configured: scratch_dir = None, warehouse_dir = None,
-    // small max_inline_result_bytes = 64 to force spill to `memory://job_<id>.parquet`.
     let control = ControlPlane::new(ControlPlaneConfig {
         mode: "serve".into(),
         scale_out_threshold_bytes: 0,
@@ -336,7 +334,8 @@ async fn zero_local_disk_read_only_root_remote_ctas_compact_and_async_spill_e2e(
     .with_job_store(
         Arc::new(MemoryJobStore::new(32)),
         JobOptions {
-            scratch_dir: None,
+            job_store_tier: goose_control::JobStoreTier::ObjectStore,
+            state_uri: Some(format!("s3://{BUCKET}/state")),
             max_inline_result_bytes: 64,
             ..Default::default()
         },
@@ -403,8 +402,7 @@ async fn zero_local_disk_read_only_root_remote_ctas_compact_and_async_spill_e2e(
         compact_report.rows[0][3].as_u64().unwrap() < compact_report.rows[0][2].as_u64().unwrap()
     );
 
-    // 3. Async `POST /api/v1/jobs` with `result_mode: "spill_parquet"` spills to `memory://job_*`
-    //    and paginates cleanly over HTTP with zero local disk touches.
+    // 3. Persist and paginate Parquet results without local disk.
     let response = goose_control::http_post_json(
         &format!("http://{http_addr}/api/v1/jobs"),
         &json!({
@@ -420,10 +418,7 @@ async fn zero_local_disk_read_only_root_remote_ctas_compact_and_async_spill_e2e(
     let result_uri = job_resp["result_uri"]
         .as_str()
         .expect("result_uri must be present on spilled job");
-    assert!(
-        result_uri.starts_with("memory://job_"),
-        "zero-disk spill must use memory://job_<id>.parquet, got {result_uri}"
-    );
+    assert!(result_uri.starts_with(&format!("s3://{BUCKET}/state/results/job_")));
     let job_id = job_resp["job_id"].as_str().unwrap();
     assert_eq!(job_resp["total_rows"].as_u64(), Some(8));
     assert!(job_resp.get("rows").is_none());

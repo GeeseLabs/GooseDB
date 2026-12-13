@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- **Breaking change**. For large results or forced Parquet spills, configure `--scratch-dir` or `--state-uri`. The latter preserves materialized results and terminal jobs across restarts. Attach to live streams within 30 seconds. SQL now rejects access to coordinator storage and writes under read-only mounts.
+
 - **Breaking change**. Store `job_id` and `query_id` as opaque strings in HTTP clients, CLI scripts and SDK integrations. Job and query lists now support cursor pagination. Notebook clients can use `ETag` and `If-Match` to prevent overwriting concurrent edits.
 - Pre-join aggregation costing now bounds joined dimension column NDVs for composite `DISTINCT` keys and applies exponential backoff (enabling pre-join deduplication below large dimension joins across all sales channels without double-attenuating filtered fact scans), and accounts for dictionary-encoded small dimension lookups in local mode to avoid inflating partial group tables before tiny dimensions.
 - `SUBSTRING(col, 1, k) IN (...)` filter evaluation now extends the `StringView` prefix fast path to prefixes up to 12 bytes (up from 4 bytes), avoiding per-row substring allocation by reading inline strings directly from `StringView` words and pre-filtering out-of-line strings by their 4-byte prefix.

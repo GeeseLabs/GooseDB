@@ -664,6 +664,7 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
             cluster_auth: Some(
                 goose_control::BearerToken::new(secret.clone()).map_err(CliError::from_control)?,
             ),
+            job_store_tier: goose_control::JobStoreTier::Scratch,
             scratch_dir: Some(scratch_dir),
             ..Default::default()
         },

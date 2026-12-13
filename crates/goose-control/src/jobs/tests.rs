@@ -71,10 +71,13 @@ fn retained_input_stage_budget_counts_aliases_and_keeps_spill_local() {
     assert_eq!(budget, 0);
     assert!(!source(&mut budget).supports_distributed_scan());
 
+    let dir = tempfile::tempdir().unwrap();
     let disk = ControlPlane::new(Default::default())
         .with_job_store(
             Arc::new(MemoryJobStore::new(4)),
             JobOptions {
+                job_store_tier: JobStoreTier::Scratch,
+                scratch_dir: Some(dir.path().into()),
                 max_inline_result_bytes: 0,
                 ..Default::default()
             },
@@ -330,18 +333,6 @@ fn inline_lru_and_spill_page_boundaries() {
             .page(&c.jobs.store.get(&second).unwrap(), 0, 1)
             .is_err()
     );
-    // Results over the inline limit spill in memory, within the total result limit.
-    let c = ControlPlane::new(Default::default())
-        .with_job_store(
-            Arc::new(MemoryJobStore::new(20)),
-            JobOptions {
-                max_inline_result_bytes: batch_bytes,
-                max_cached_result_bytes: 16 << 20,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let execute = |sql| c.jobs.execute(&c, sql, None).unwrap().query_id;
     let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
     let v = Vector::from_scalars(
         &DataType::Int64,
@@ -350,34 +341,12 @@ fn inline_lru_and_spill_page_boundaries() {
     .unwrap();
     let b = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(v)]).unwrap();
     c.catalog.register_memory("nums", schema, vec![b]);
-    let response = c
-        .jobs
-        .execute(&c, "select i, i as i, NULL as z from nums order by i", None)
-        .unwrap();
+    let sql = "select i, i as i, NULL as z from nums order by i";
+    let error = c.jobs.execute(&c, sql, None).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert!(error.message.contains("stream_arrow"));
+    let response = c.execute_sql(sql, None).unwrap();
     let returned = crate::batches_to_json_rows(&response.schema, &response.batches, 9000).1;
-    let id = response.query_id;
-    let r = c.jobs.store.get(&id).unwrap();
-    let mem_uri = r.result_uri.as_ref().unwrap();
-    assert!(
-        mem_uri.starts_with("memory://job_"),
-        "Unconfigured Results must spill in-memory without touching local disk, got {mem_uri}"
-    );
-    // Pages must match the particular completed execution, including duplicate labels.
-    for (offset, n) in [(0, 2), (4095, 3), (8191, 3), (8999, 10), (9000, 1)] {
-        assert_eq!(
-            c.jobs.page(&r, offset, n).unwrap(),
-            &returned[offset..(offset + n).min(9000)]
-        );
-    }
-    let ordered = c
-        .jobs
-        .store
-        .get(&execute("select i from nums order by i"))
-        .unwrap();
-    assert_eq!(
-        c.jobs.page(&ordered, 4095, 3).unwrap(),
-        vec![vec![json!(4095)], vec![json!(4096)], vec![json!(4097)]]
-    );
     drop(c);
 
     // When `scratch_dir` is explicitly configured, spills write `.parquet` files to
@@ -385,6 +354,7 @@ fn inline_lru_and_spill_page_boundaries() {
     let scratch_dir =
         std::env::temp_dir().join(format!("goose_results_disk_{}", goose_io::new_run_id()));
     let disk_opts = JobOptions {
+        job_store_tier: JobStoreTier::Scratch,
         scratch_dir: Some(scratch_dir.clone()),
         max_inline_result_bytes: 128,
         max_cached_result_bytes: 70,
@@ -411,7 +381,17 @@ fn inline_lru_and_spill_page_boundaries() {
         .unwrap();
     let disk_rec = c_disk.jobs.store.get(&disk_resp.query_id).unwrap();
     let disk_path = disk_rec.result_uri.as_ref().unwrap();
-    assert!(std::path::Path::new(disk_path).is_file());
+    let disk_file = std::path::Path::new(disk_path);
+    assert_eq!(
+        disk_file.parent(),
+        Some(scratch_dir.join("results").as_path())
+    );
+    let file_name = disk_file.file_name().unwrap().to_str().unwrap();
+    assert!(
+        file_name.starts_with(&format!("{}_", disk_rec.job_id)) && file_name.ends_with(".parquet"),
+        "unexpected scratch result filename: {file_name}"
+    );
+    assert!(disk_file.is_file());
     for (offset, n) in [(0, 2), (4095, 3), (8191, 3), (8999, 10), (9000, 1)] {
         assert_eq!(
             c_disk.jobs.page(&disk_rec, offset, n).unwrap(),
@@ -522,7 +502,7 @@ fn ordered_parallel_project_with_duplicate_labels_keeps_all_9000_rows_in_order()
 }
 
 #[test]
-fn memory_only_spill_over_the_result_limit_fails_the_job() {
+fn memory_only_result_over_the_inline_limit_fails_the_job() {
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
@@ -548,8 +528,6 @@ fn memory_only_spill_over_the_result_limit_fails_the_job() {
     let b = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(v)]).unwrap();
     c.catalog.register_memory("nums_spill", schema, vec![b]);
 
-    // Without a scratch directory, one Parquet spill larger than the 512-byte result limit is
-    // refused rather than held in memory past the limit.
     let error = c
         .jobs
         .execute(&c, "select i from nums_spill order by i", None)
@@ -919,4 +897,29 @@ fn pre_body_credential_check_mirrors_route_authorization() {
     };
     assert!(table.may_authenticate(false, Some(&client)));
     assert!(!table.may_authenticate(false, Some(&cluster)));
+}
+
+#[tokio::test]
+async fn unattached_stream_releases_its_slot() {
+    let c = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(1)),
+            JobOptions {
+                stream_attach_timeout: Duration::from_millis(150),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut request = JobRequest::sql("select 1");
+    request.result_mode = Some("stream_arrow".into());
+    let job = c.jobs.submit(c.clone(), request).unwrap();
+    let done = c
+        .jobs
+        .wait(&job.job_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(done.state, JobState::Cancelled);
+    assert_eq!(done.error.as_deref(), Some(UNATTACHED));
+    assert_eq!(c.jobs.active_job_count(), 0);
+    c.jobs.execute(&c, "select 2", None).unwrap();
 }

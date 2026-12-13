@@ -21,6 +21,7 @@ use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
+use goose_control::JobStoreTier;
 use goose_control::MemoryJobStore;
 use goose_control::http_request;
 use goose_io::MemoryTableSource;
@@ -38,6 +39,7 @@ use crate::worker_fixture::local_worker;
 fn plane(dir: &Path) -> (ControlPlane, Arc<PacedCountingSource>) {
     std::fs::create_dir_all(dir).unwrap();
     let opts = JobOptions {
+        job_store_tier: JobStoreTier::Scratch,
         scratch_dir: Some(dir.to_path_buf()),
         auth: Some(BearerToken::new("test-only".into()).unwrap()),
         ..Default::default()
@@ -414,7 +416,22 @@ async fn submitted_job_survives_disconnect_and_pipeline_is_preserved() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn result_formats_and_workspace_bound_retries() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
-    let (control, _) = plane(&dir);
+    let output_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = JobOptions {
+        job_store_tier: JobStoreTier::Scratch,
+        scratch_dir: Some(dir.clone()),
+        auth: Some(BearerToken::new("test-only".into()).unwrap()),
+        ..Default::default()
+    };
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        num_threads: 1,
+        allowed_local_roots: vec![dir.clone(), output_dir.path().to_path_buf()],
+        ..Default::default()
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(200)), opts)
+    .unwrap();
+    let _ = register_paced_source(&control);
     let http_server = crate::common::TestHttpServer::start(control).await;
     let base = http_server.url();
     for sql in ["", "select 1; seleTC fixture"] {
@@ -443,7 +460,7 @@ async fn result_formats_and_workspace_bound_retries() {
             "sql_location": {"primary": {"start": 0, "end": 6}}
         })
     );
-    let marker = dir.join("script-preflight");
+    let marker = output_dir.path().join("script-preflight");
     let query = format!(
         "COPY (SELECT 1 AS id) TO '{}' (FORMAT PARQUET); SELECT * FROM missing_preflight_input",
         marker.with_extension("parquet").display()
@@ -1138,5 +1155,177 @@ async fn notebook_edits_require_the_supplied_version() {
         }
     }
     assert!(!dir.path().join("a.goose.sql").exists());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_limit_applies_only_to_materialized_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(8)),
+            JobOptions {
+                scratch_dir: Some(dir.path().into()),
+                max_inline_result_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let server = crate::common::TestHttpServer::start(control).await;
+    let base = server.url();
+    let post = |body| call(&base, "POST", "/api/v1/jobs", Some(body));
+    assert_eq!(
+        post(json!({"sql":"SELECT 1"})).await.1["state"],
+        "SUCCEEDED"
+    );
+    let sql = "SELECT i FROM range(0, 4096) t(i)";
+    let (_, failed) = post(json!({"sql":sql})).await;
+    assert_eq!(failed["error_code"], "memory_limit_exceeded", "{failed}");
+    assert!(failed["result_uri"].is_null());
+    assert!(!dir.path().join("results").exists());
+    let (_, job) = post(json!({"sql":sql, "result_mode":"stream_arrow"})).await;
+    let id = job["job_id"].as_str().unwrap();
+    let response = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{id}/results?wait_ms=5000"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status, 200);
+    let (_, batches) =
+        goose_io::arrow_ipc::decode_batches_from_arrow_ipc(&response.body[..]).unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 4096);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_results_and_idempotency_survive_restart() {
+    use crate::common::mock_s3;
+    use crate::open_data_lakehouse_e2e::s3_credentials;
+
+    const BUCKET: &str = "jobs";
+    let data = Arc::new(mock_s3::MockS3Server::new(Default::default()));
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), BUCKET, None).await;
+    let root = format!("s3://{BUCKET}/state");
+    let start = || {
+        let c = ControlPlane::new(Default::default())
+            .with_job_store(
+                Arc::new(MemoryJobStore::new(8)),
+                JobOptions {
+                    job_store_tier: JobStoreTier::ObjectStore,
+                    state_uri: Some(root.clone()),
+                    state_credentials: Some(s3_credentials(addr, &root)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        crate::common::TestHttpServer::start(c)
+    };
+    let first = start().await;
+    let body = json!({"sql":"SELECT 42 AS n","idempotency_key":"restart","wait_ms":5000});
+    let (_, job) = call(&first.url(), "POST", "/api/v1/jobs", Some(body.clone())).await;
+    let id = job["job_id"].as_str().unwrap();
+    assert_eq!(job["result_uri"], format!("{root}/results/{id}.parquet"));
+    first.stop().await;
+
+    let second = start().await;
+    let path = format!("{}/api/v1/jobs/{id}", second.url());
+    let old = job["coordinator_id"].as_str().unwrap();
+    let headers = [
+        ("X-Goose-Coordinator-Id", old),
+        ("Accept", "application/json"),
+    ];
+    let status = http_request("GET", &path, None, &headers).await.unwrap();
+    assert_eq!(status.status, 200);
+    assert_ne!(status.headers["x-goose-coordinator-id"], old);
+    let recovered: Value = serde_json::from_slice(&status.body).unwrap();
+    assert_eq!(recovered["job_id"], id);
+    assert_eq!(recovered["state"], "SUCCEEDED");
+    assert_eq!(recovered["result_uri"], job["result_uri"]);
+    let page = http_request("GET", &format!("{path}/results"), None, &headers)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&page.body).unwrap()["rows"],
+        json!([[42]])
+    );
+    assert_eq!(
+        http_request("DELETE", &path, None, &headers)
+            .await
+            .unwrap()
+            .status,
+        409
+    );
+    second.stop().await;
+    // Retry against an empty cache to exercise the durable key lookup.
+    let restarted = start().await;
+    let (_, retry) = call(&restarted.url(), "POST", "/api/v1/jobs", Some(body)).await;
+    assert_eq!(retry["job_id"], id);
+    assert_eq!(data.count_puts_with_prefix("state/jobs/"), 1);
+    restarted.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn sql_cannot_access_internal_storage_or_write_to_read_only_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    let notes = dir.path().join("notes");
+    let c = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        allow_local_paths: true,
+        shuffle_uri: Some("s3://bucket/shuffle/".into()),
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(8)),
+        JobOptions {
+            scratch_dir: Some(scratch.clone()),
+            notebooks_dir: Some(notes.clone()),
+            state_uri: Some("s3://bucket/state".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    c.reload_workspace(
+        None,
+        Some(&crate::common::workspace(
+            r#"mount locked directory "s3://bucket/ro/" {read_only=true}"#,
+        )),
+    )
+    .unwrap();
+    let server = crate::common::TestHttpServer::start(c).await;
+    for root in [
+        "s3://bucket/ro/sub".to_string(),
+        "s3://bucket/shuffle".into(),
+        "s3://bucket/state".into(),
+        format!("file://{}", scratch.display()),
+        notes.display().to_string(),
+    ] {
+        let mut statements = vec![
+            format!("COPY (SELECT 1 AS id) TO '{root}/out.parquet'"),
+            format!("CREATE TABLE t USING ICEBERG LOCATION '{root}/t' AS SELECT 1 AS id"),
+        ];
+        if !root.contains("/ro/") {
+            statements.push(format!("SELECT * FROM '{root}/secret.parquet'"));
+            statements.push(format!(
+                "SELECT * FROM read_parquet('{root}/secret.parquet')"
+            ));
+        }
+        for sql in statements {
+            let (status, response) = call(
+                &server.url(),
+                "POST",
+                "/api/v1/jobs",
+                Some(json!({"sql":sql})),
+            )
+            .await;
+            assert_eq!(status, 403, "{sql} {response}");
+            assert_eq!(response["error_code"], "access_denied");
+        }
+    }
     server.stop().await;
 }

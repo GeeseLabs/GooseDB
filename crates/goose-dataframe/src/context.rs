@@ -55,6 +55,7 @@ pub use optimize::OptimizeOptions;
 pub use optimize::optimize_output;
 pub use runtime::MountedTable;
 pub use runtime::RuntimeContext;
+pub use runtime::location_within_directory;
 pub use sample_load::SampleLoadTable;
 pub use sample_load::sample_load_output;
 

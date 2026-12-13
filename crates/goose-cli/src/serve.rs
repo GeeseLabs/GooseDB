@@ -61,6 +61,8 @@ pub(crate) struct ResolvedServeConfig {
     shuffle_mode: ShuffleModeArg,
     shuffle_compression: ShuffleCompressionArg,
     shuffle_uri: Option<String>,
+    pub(crate) state_uri: Option<String>,
+    pub(crate) job_store_tier: goose_control::JobStoreTier,
     default_timeout_ms: Option<u64>,
     default_max_scan_bytes: Option<u64>,
     max_cell_input_rows: Option<usize>,
@@ -177,6 +179,23 @@ pub(crate) fn resolve_serve_config(
         args.common.scratch_dir.as_deref(),
         file.server.scratch_dir.as_deref(),
     );
+
+    let state_uri = resolve_string(
+        args.state_uri.as_deref(),
+        "GOOSE_STATE_URI",
+        file.server.state_uri.as_deref(),
+    );
+    let tier = resolve_string(
+        args.job_store_tier.as_deref(),
+        "GOOSE_JOB_STORE_TIER",
+        file.server.job_store_tier.as_deref(),
+    );
+    let job_store_tier = goose_control::JobStoreTier::resolve(
+        tier.as_deref().unwrap_or("auto"),
+        scratch_dir.as_deref(),
+        state_uri.as_deref(),
+    )
+    .map_err(CliError::invalid_arg)?;
 
     let auto_compact = args.auto_compact || file.server.auto_compact.unwrap_or(false);
     let shuffle_mode = if let Some(value) = args.shuffle_mode {
@@ -308,6 +327,8 @@ pub(crate) fn resolve_serve_config(
         shuffle_mode,
         shuffle_compression,
         shuffle_uri,
+        state_uri,
+        job_store_tier,
         default_timeout_ms,
         default_max_scan_bytes,
         max_cell_input_rows,
@@ -736,6 +757,8 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES),
         notebooks_dir,
         scratch_dir: resolved.scratch_dir.clone(),
+        state_uri: resolved.state_uri.clone(),
+        job_store_tier: resolved.job_store_tier,
         ..Default::default()
     };
     if let Some(token) = resolved.bearer.clone() {
@@ -747,12 +770,11 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         .map(goose_control::BearerToken::new)
         .transpose()
         .map_err(CliError::from_control)?;
+    reload_workspace_blocking(control.clone(), warehouse_location.clone(), spec).await?;
     let store = std::sync::Arc::new(goose_control::MemoryJobStore::new(200));
     let control = control
         .with_job_store(store, jobs)
         .map_err(CliError::from_control)?;
-
-    reload_workspace_blocking(control.clone(), warehouse_location.clone(), spec).await?;
 
     crate::execution_log::startup(
         "serve",

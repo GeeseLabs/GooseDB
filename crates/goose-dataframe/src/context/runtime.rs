@@ -885,7 +885,7 @@ impl SessionContext {
     }
 }
 
-pub(super) fn location_within_directory(root: &str, location: &str) -> bool {
+pub fn location_within_directory(root: &str, location: &str) -> bool {
     match (
         goose_io::is_remote_uri(root),
         goose_io::is_remote_uri(location),

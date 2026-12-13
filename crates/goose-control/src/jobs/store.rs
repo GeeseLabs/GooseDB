@@ -15,7 +15,9 @@
 use std::collections::BTreeMap;
 use std::ops::Bound::Excluded;
 use std::ops::Bound::Unbounded;
+use std::sync::Arc;
 
+use goose_io::OpenDalObjectStore;
 use parking_lot::Mutex;
 
 use super::JobRecord;
@@ -244,5 +246,131 @@ impl JobStore for MemoryJobStore {
     }
     fn find_for_tenant(&self, tenant: &str, key: &str) -> Option<JobRecord> {
         keyed(&self.rows.lock(), tenant, None, key)
+    }
+}
+
+pub(super) struct ObjectStoreJobStore {
+    pub hot: Arc<dyn JobStore>,
+    pub remote: Arc<OpenDalObjectStore>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Binding {
+    job_id: String,
+    payload_hash: Option<String>,
+}
+
+impl ObjectStoreJobStore {
+    fn root(&self) -> &str {
+        self.remote.root_uri().expect("state root")
+    }
+
+    fn binding(&self, tenant: &str, subject: &str, key: &str) -> String {
+        let mut hash = blake3::Hasher::new();
+        for part in [tenant, subject, key] {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        format!(
+            "{}/idempotency/{}.json",
+            self.root(),
+            hash.finalize().to_hex()
+        )
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(&self, path: String) -> Option<T> {
+        let store = self.remote.clone();
+        match goose_io::run_io(async move { store.read_all(&path).await }) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(value) => return Some(value),
+                Err(e) => log::warn!("Invalid coordinator state: {e}"),
+            },
+            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {}
+            Err(e) => log::warn!("Cannot read coordinator state: {e}"),
+        }
+        None
+    }
+}
+
+impl JobStore for ObjectStoreJobStore {
+    fn create(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
+        // The binding is immutable across updates. Claim it before dispatching any SQL.
+        if let Some(key) = &job.idempotency_key {
+            let path = self.binding(&job.tenant_id, &job.owner_subject, key);
+            let bytes = serde_json::to_vec(&Binding {
+                job_id: job.job_id.clone(),
+                payload_hash: job.payload_hash.clone(),
+            })
+            .map_err(|e| ControlError::internal(e.to_string()))?;
+            let store = self.remote.clone();
+            let claim = path.clone();
+            goose_io::run_io(async move { store.write_if_not_exists(&claim, bytes).await })
+                .map_err(ControlError::from_io)?;
+            if let Err(error) = self.hot.create(job) {
+                let store = self.remote.clone();
+                let _ = goose_io::run_io(async move { store.delete_object(&path).await });
+                return Err(error);
+            }
+            return Ok(());
+        }
+        self.hot.create(job)
+    }
+
+    fn update(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
+        if job.state.terminal() {
+            let path = format!("{}/jobs/{}.json", self.root(), job.job_id);
+            let bytes =
+                serde_json::to_vec(job).map_err(|e| ControlError::internal(e.to_string()))?;
+            let store = self.remote.clone();
+            if let Err(e) = goose_io::run_io(async move { store.write_all(&path, bytes).await }) {
+                let mut failed = job.clone();
+                failed.result_uri = None;
+                failed.finish(
+                    JobState::Failed,
+                    Some((e.code, "Cannot persist job state".into())),
+                );
+                self.hot.update(&failed)?;
+                return Err(ControlError::from_io(e));
+            }
+        }
+        self.hot.update(job)
+    }
+
+    fn get(&self, id: &str) -> Option<JobRecord> {
+        self.hot.get(id).or_else(|| {
+            if !super::is_valid_job_id(id) {
+                return None;
+            }
+            let job: JobRecord = self.read(format!("{}/jobs/{id}.json", self.root()))?;
+            if job.job_id != id || !job.state.terminal() {
+                return None;
+            }
+            let _ = self.hot.create(&job);
+            Some(job)
+        })
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.hot.contains(id)
+    }
+
+    fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
+        self.hot.find_for_owner(tenant, subject, key).or_else(|| {
+            let entry: Binding = self.read(self.binding(tenant, subject, key))?;
+            self.get(&entry.job_id).filter(|j| {
+                j.tenant_id == tenant
+                    && j.owner_subject == subject
+                    && j.idempotency_key.as_deref() == Some(key)
+                    && j.payload_hash == entry.payload_hash
+            })
+        })
+    }
+
+    fn list(&self, state: Option<JobState>, limit: usize) -> Vec<JobRecord> {
+        self.hot.list(state, limit)
+    }
+
+    fn find_by_idempotency_key(&self, key: &str) -> Option<JobRecord> {
+        self.hot.find_by_idempotency_key(key)
     }
 }

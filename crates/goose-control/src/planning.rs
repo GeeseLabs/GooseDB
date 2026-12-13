@@ -22,12 +22,21 @@ enum PivotDiscovery<'a> {
 }
 
 struct ControlSchemaProvider<'a> {
+    control: &'a ControlPlane,
     session: &'a SessionContext,
     state: &'a CatalogState,
     warehouse_dir: Option<&'a Path>,
     warehouse_location: Option<&'a str>,
     pivot_discovery: PivotDiscovery<'a>,
     query_read: bool,
+}
+
+impl ControlSchemaProvider<'_> {
+    fn check_source(&self, name: &str) -> exn::Result<(), goose_sql::SqlError> {
+        self.control
+            .check_table_location(self.state, name, false)
+            .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()).into())
+    }
 }
 
 impl SchemaProvider for ControlSchemaProvider<'_> {
@@ -78,14 +87,17 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
     }
 
     fn table_schema(&self, name: &str) -> Option<Schema> {
+        self.check_source(name).ok()?;
         self.session.table_schema(name)
     }
 
     fn catalog_table_exists(&self, name: &str) -> exn::Result<bool, goose_sql::SqlError> {
+        self.check_source(name)?;
         self.session.catalog_table_exists(name)
     }
 
     fn table_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
+        self.check_source(name)?;
         self.session.table_schema_checked(name)
     }
 
@@ -93,6 +105,7 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         &self,
         name: &str,
     ) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
+        self.check_source(name)?;
         self.session.table_scan_schema_checked(name)
     }
 
@@ -190,6 +203,9 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         format: &SinkFormat,
         replace: bool,
     ) -> exn::Result<Option<goose_ir::plan::IcebergCatalogWrite>, goose_sql::SqlError> {
+        self.control
+            .check_location(self.session, location, true)
+            .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
         self.session
             .iceberg_catalog_for_create(name, location, format, replace)
     }
@@ -277,6 +293,7 @@ impl ControlPlane {
         pivot_discovery: PivotDiscovery<'a>,
     ) -> ControlSchemaProvider<'a> {
         ControlSchemaProvider {
+            control: self,
             session: &state.session,
             state,
             warehouse_dir: self.warehouse_dir.as_deref(),
@@ -353,7 +370,130 @@ impl ControlPlane {
         (control, state)
     }
 
-    fn authorize_statement(&self, stmt: &SqlStatement) -> exn::Result<(), ControlError> {
+    pub(super) fn check_location(
+        &self,
+        session: &SessionContext,
+        location: &str,
+        write: bool,
+    ) -> exn::Result<(), ControlError> {
+        use goose_dataframe::context::location_within_directory as within;
+        let location = location.trim();
+        let opts = &self.jobs.options;
+        let shuffle = self.cluster.shuffle_uri();
+        let glob = goose_io::contains_glob(location)
+            .then(|| goose_io::glob_hive::split_glob_root(location).0);
+        for root in [
+            shuffle.as_deref(),
+            opts.state_uri.as_deref(),
+            opts.scratch_dir.as_deref().and_then(Path::to_str),
+            opts.notebooks_dir.as_deref().and_then(Path::to_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if within(root, location)
+                || glob
+                    .as_ref()
+                    .is_some_and(|base| within(root, base) || within(base, root))
+            {
+                exn::bail!(ControlError::access_denied(
+                    "Access to coordinator internal storage is denied"
+                ));
+            }
+        }
+        if write {
+            let host = self
+                .operator_runtime
+                .clone()
+                .unwrap_or_else(|| self.baseline.read().runtime.clone());
+            let local = session.runtime_context();
+            for mount in host.mounts().iter().chain(local.mounts().iter()) {
+                if mount.read_only && within(&mount.source, location) {
+                    exn::bail!(ControlError::access_denied(format!(
+                        "Cannot write into read-only mount '{}'",
+                        mount.alias
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_table_location(
+        &self,
+        state: &CatalogState,
+        name: &str,
+        write: bool,
+    ) -> exn::Result<(), ControlError> {
+        let session = &state.session;
+        if let Some((_, query)) = name
+            .strip_prefix("goose_scan://")
+            .and_then(|s| s.split_once('?'))
+        {
+            for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
+                if goose_io::percent::decode_lossy(key) == "uri" {
+                    self.check_location(session, &goose_io::percent::decode_lossy(value), write)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(record) = state.registrations.get(name) {
+            return self.check_location(session, &record.location, write);
+        }
+        if let Some((mount, _, _)) = session.runtime_mount_for_table(name) {
+            self.check_location(session, &mount.source, write)?;
+            if let Some(path) = session.default_table_location(name) {
+                self.check_location(session, &path, write)?;
+            }
+        }
+        self.check_location(session, name, write)
+    }
+
+    fn authorize_statement(
+        &self,
+        state: &CatalogState,
+        stmt: &SqlStatement,
+    ) -> exn::Result<(), ControlError> {
+        match stmt {
+            SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } => {
+                for name in plan.referenced_tables() {
+                    self.check_table_location(state, &name, false)?;
+                }
+            }
+            SqlStatement::DescribeTable { table_name } => {
+                self.check_table_location(state, table_name, false)?
+            }
+            SqlStatement::DropTable {
+                name, purge: true, ..
+            } => self.check_table_location(state, name, true)?,
+            SqlStatement::Context(command) => {
+                use goose_sql::ContextStatement;
+                let runtime = state.session.runtime_context();
+                let alias = match command.as_ref() {
+                    ContextStatement::Optimize {
+                        target: Some(goose_sql::ContextTarget::Name(parts)),
+                        ..
+                    } => {
+                        self.check_table_location(state, &parts.join("."), true)?;
+                        parts.first().map(String::as_str)
+                    }
+                    ContextStatement::Optimize { target: None, .. } => runtime.database(),
+                    ContextStatement::ShowSchemas { database } => {
+                        database.as_deref().or(runtime.database())
+                    }
+                    ContextStatement::ShowTablesFrom { database, .. } => Some(database.as_str()),
+                    _ => None,
+                };
+                if let Some(mount) = alias.and_then(|a| runtime.mounts().resolve(a)) {
+                    self.check_location(
+                        &state.session,
+                        &mount.source,
+                        matches!(command.as_ref(), ContextStatement::Optimize { .. }),
+                    )?;
+                }
+            }
+            _ => {}
+        }
         if !self.principal.scopes.contains("query:read")
             && let SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } = stmt
             && !plan.referenced_tables().is_empty()
@@ -388,8 +528,8 @@ impl ControlPlane {
                     .runtime_statement(sql_to_plan(sql, &provider).map_err(|e| {
                         ControlError::in_script(ControlError::from_statement(e), bound, offset)
                     })?);
-            self.authorize_statement(&statement)?;
-            self.validate_statement_output(&statement)?;
+            self.authorize_statement(&preview, &statement)?;
+            self.validate_statement_output(&preview.session, &statement)?;
             preview
                 .session
                 .validate_statement_location(&statement)
@@ -470,16 +610,22 @@ impl ControlPlane {
     ) -> exn::Result<(), ControlError> {
         // Reject access violations and ambiguous serve outputs before allocating a job.
         let scopes = &self.principal.scopes;
-        let check_output = self.mode == "serve" && !read_only;
-        if !check_output && scopes.contains("query:read") {
+        let options = &self.jobs.options;
+        if read_only
+            && scopes.contains("query:read")
+            && options.state_uri.is_none()
+            && options.scratch_dir.is_none()
+            && options.notebooks_dir.is_none()
+            && self.cluster.shuffle_uri().is_none()
+        {
             return Ok(());
         }
         let state = self.catalog.read_state();
         let provider = self.schema_provider(&state, PivotDiscovery::Reject);
         match sql_to_plan(sql, &provider) {
             Ok(stmt) => {
-                self.authorize_statement(&stmt)?;
-                self.validate_statement_output(&stmt)
+                self.authorize_statement(&state, &stmt)?;
+                self.validate_statement_output(&state.session, &stmt)
             }
             Err(err) if err.code == ErrorCode::AccessDenied => Err(ControlError::from_sql(err)),
             _ => Ok(()),
@@ -496,8 +642,8 @@ impl ControlPlane {
         let provider = control.schema_provider(&state, PivotDiscovery::Reject);
         let statement =
             session.runtime_statement(sql_to_plan(sql, &provider).map_err(ControlError::from_sql)?);
-        self.authorize_statement(&statement)?;
-        self.validate_statement_output(&statement)?;
+        self.authorize_statement(&state, &statement)?;
+        self.validate_statement_output(&state.session, &statement)?;
         session
             .validate_statement_location(&statement)
             .map_err(ControlError::from_dataframe)?;
@@ -546,11 +692,11 @@ impl ControlPlane {
         if !discover && matches!(bound, SqlStatement::DynamicPivot(_)) {
             return Ok(None);
         }
-        self.authorize_statement(&bound)?;
+        self.authorize_statement(state, &bound)?;
         let bound = session
             .resolve_dynamic_pivot(bound)
             .map_err(ControlError::from_dataframe)?;
-        self.validate_statement_output(&bound)?;
+        self.validate_statement_output(&state.session, &bound)?;
         session
             .validate_statement_location(&bound)
             .map_err(ControlError::from_dataframe)?;
