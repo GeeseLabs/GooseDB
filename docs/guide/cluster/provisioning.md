@@ -23,14 +23,14 @@ For local development or single-host isolation, manage a shared local Flock with
 cargo build --locked --bin goose
 export GOOSE_BIN="$PWD/target/debug/goose"
 export PYTHONPATH="$PWD/python/src"
-"$GOOSE_BIN" config sizes
+"$GOOSE_BIN" flock profiles
 
-# Operator side: start a shared local Flock (auto-stops after idle_secs)
-"$GOOSE_BIN" flock up analytics --size 1:1GiB --idle-secs 300
+# Operator side: start a shared local Flock with physical limits (or --profile dev)
+"$GOOSE_BIN" flock up analytics --threads 2 --memory-limit 2GiB --idle-secs 300
 
 # User / Agent side: join, detach, preview, query retained results, and leave
 ref=$("$GOOSE_BIN" --flock analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
-"$GOOSE_BIN" job --flock analytics preview 1 --limit 5
+"$GOOSE_BIN" job --flock analytics preview 1 --limit 5 --format json
 "$GOOSE_BIN" --flock analytics --input prior=1 "SELECT count(*), sum(d) FROM prior"
 
 # Operator side: inspect or stop early
@@ -38,18 +38,18 @@ ref=$("$GOOSE_BIN" --flock analytics --detach --format json "SELECT x, x * 2 AS 
 "$GOOSE_BIN" flock down analytics
 ```
 
-Start with one node. XS sets 4 execution threads and a 16 GiB execution memory limit. Each step up doubles both. Choose a larger size to scale up, or set the thread count and memory directly. `max_nodes` defaults to 1 and counts the coordinator. A cap of 3 allows up to two more workers of the same size on demand. A cold query that runs on the coordinator does not prewarm workers in a sized Flock. The local provider checks the full request against available CPUs and detected host or container memory. Oversized requests fail. Execution limits do not reserve physical resources. All nodes share the host.
+Operators configure only two things on a Flock: **physical resource ceiling** (`--threads`, `--memory-limit`, or a recommended `--profile` such as `dev`, `small`, `medium`, `large`, plus `--max-workers`) and **elasticity** (`--min-workers == --max-workers` with `--idle-secs 0` for a fixed resident pool, or `--min-workers < --max-workers` / `--idle-secs > 0` for elastic scale-out and idle shutdown). Clients never pass sizing options. The local provider checks the full request (`1 coordinator + max_workers`) against available CPUs and detected host or container memory. Execution limits do not reserve physical resources.
 
 ```python
 import pygoose
 from pygoose import compute
 
-print(compute.sizes())
-with pygoose.Flock("analytics", size="XS") as pool:
+print(compute.profiles())
+with pygoose.Flock("analytics", profile="dev") as pool:
     with pygoose.connect(flock=pool) as db:
         job = db.submit("SELECT sum(x) FROM range(0, 34000000) t(x)")
         print(job.preview(limit=5).fetchall())  # [(577999983000000,)]
-        print(pool.describe().size)  # Size(cpu=4, memory='16GiB')
+        print(pool.describe())
         ref = job.reference
     # Another Goose joins the same Flock, resumes the job, or explicitly pulls a bounded result locally
     with pygoose.connect(flock="analytics") as db, pygoose.connect() as local:

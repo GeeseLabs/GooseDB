@@ -849,7 +849,7 @@ quota = { max_memory_bytes = 671088640 }
 }
 
 #[test]
-fn temporary_flock_resolves_before_running_read_only_sql() {
+fn flock_profiles_and_client_rejects_removed_size_flags() {
     let home = CliFixture::new();
     let run = |args: &[&str]| {
         command(&home.0)
@@ -860,19 +860,37 @@ fn temporary_flock_resolves_before_running_read_only_sql() {
             .unwrap()
     };
     let details: Value = serde_json::from_str(&checked_output(run(&[
-        "config", "sizes", "--json", "--size", "1:128MiB",
+        "flock",
+        "profiles",
+        "--format",
+        "json",
+        "--threads",
+        "1",
+        "--memory-limit",
+        "128MiB",
     ])))
     .unwrap();
-    assert_eq!(details["resolved"]["max_nodes"], 1);
-    assert_eq!(details["resolved"]["size"]["memory_bytes"], 128 << 20);
-    let out = checked_output(run(&["--size", "1:128MiB", "sql", "SELECT 42"]));
-    assert!(out.contains("42"));
+    assert_eq!(details["resolved"]["threads"], 1);
+    assert_eq!(details["resolved"]["memory_bytes"], 128 << 20);
+    assert_eq!(details["resolved"]["min_workers"], 0);
+    assert_eq!(details["resolved"]["max_workers"], 0);
+    assert!(!details["profiles"].as_array().unwrap().is_empty());
+
+    // Client SQL commands must not accept sizing flags; capacity belongs to Flock management.
     for options in [
-        &["--size", "1:128MiB", "CREATE TABLE t(x INT)"][..],
-        &["--size", "1:128MiB", "--threads", "2", "SELECT 1"],
+        &["--size", "XS", "SELECT 1"][..],
         &["--max-nodes", "2", "SELECT 1"],
-        &["--size", "XS", "--max-nodes", "0", "SELECT 1"],
-        &["--size", "1:128MiB", "--detach", "SELECT 1"],
+        &["flock", "profiles", "--profile", "unknown"],
+        &[
+            "flock",
+            "profiles",
+            "--threads",
+            "1",
+            "--min-workers",
+            "2",
+            "--max-workers",
+            "1",
+        ],
     ] {
         assert!(!run(options).status.success(), "{options:?}");
     }
@@ -893,8 +911,10 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         "flock",
         "up",
         "analytics-pool",
-        "--size",
-        "1:128MiB",
+        "--threads",
+        "1",
+        "--memory-limit",
+        "128MiB",
         "--idle-secs",
         "30",
         "--format",
@@ -904,6 +924,10 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let coordinator_id = started["coordinator_id"].as_str().unwrap().to_owned();
     assert_eq!(started["name"], "analytics-pool");
     assert_eq!(started["state"], "Running");
+    assert_eq!(started["threads"], 1);
+    assert_eq!(started["memory_bytes"], 128 << 20);
+    assert_eq!(started["min_workers"], 0);
+    assert_eq!(started["max_workers"], 0);
 
     let listed: Value =
         serde_json::from_str(&checked_output(run(&["flock", "ls", "--format", "json"]))).unwrap();
@@ -918,7 +942,8 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     ])))
     .unwrap();
     assert_eq!(status["coordinator_id"], coordinator_id);
-    assert_eq!(status["nodes"], 1);
+    assert_eq!(status["workers"], 0);
+    assert_eq!(status["max_workers"], 0);
 
     // EXPLAIN PLACEMENT works cleanly when targeting a Flock directly.
     let explain: Value = serde_json::from_str(&checked_output(run(&[

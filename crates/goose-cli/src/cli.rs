@@ -152,8 +152,6 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "--config",
         "--connection",
         "--flock",
-        "--size",
-        "--max-nodes",
         "--input",
         "--coordinator-id",
         "--token",
@@ -296,17 +294,50 @@ pub enum FlockOutputFormat {
 
 #[derive(Debug, Subcommand)]
 pub enum FlockCommand {
-    /// Start a shared local Flock that scales workers on demand and exits after idle timeout
+    /// List recommended physical Flock profiles or validate a local capacity request
+    Profiles {
+        /// Optional profile name to resolve (dev, small, medium, large)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Execution threads per node
+        #[arg(long, value_name = "N")]
+        threads: Option<usize>,
+        /// Memory limit per node (e.g. 2GiB, 512MiB)
+        #[arg(long, value_name = "SIZE")]
+        memory_limit: Option<ByteSize>,
+        /// Minimum resident workers (default 0)
+        #[arg(long, default_value_t = 0)]
+        min_workers: usize,
+        /// Maximum workers for elastic scale-out (default 0)
+        #[arg(long, default_value_t = 0)]
+        max_workers: usize,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
+    },
+    /// Start a shared local Flock with physical resource limits and optional elastic idle shutdown
     Up {
         /// Lowercase Flock name (used with `--flock <NAME>`)
         name: String,
-        /// Per-node size from `goose config sizes` or CPU:MEMORY (e.g. XS or 2:4GiB)
+        /// Recommended physical profile (dev, small, medium, large); explicit flags override it
         #[arg(long)]
-        size: String,
-        /// Maximum nodes including the coordinator (default 1)
-        #[arg(long)]
-        max_nodes: Option<std::num::NonZeroUsize>,
-        /// Idle shutdown timeout in seconds (default 300)
+        profile: Option<String>,
+        /// Execution threads per node (defaults to profile or host share)
+        #[arg(long, value_name = "N")]
+        threads: Option<usize>,
+        /// Memory limit per node (e.g. 2GiB, 512MiB; defaults to profile or unlimited)
+        #[arg(long, value_name = "SIZE")]
+        memory_limit: Option<ByteSize>,
+        /// Minimum resident workers (default 0; set equal to --max-workers for a fixed pool)
+        #[arg(long, default_value_t = 0)]
+        min_workers: usize,
+        /// Maximum workers for local elastic scale-out (default 0: coordinator-only pool)
+        #[arg(long, default_value_t = 0)]
+        max_workers: usize,
+        /// Idle shutdown timeout in seconds (default 300; 0 disables idle auto-exit)
         #[arg(long, default_value_t = 300)]
         idle_secs: u64,
         /// Optional server Goosefile loaded by the coordinator
@@ -353,9 +384,15 @@ pub enum FlockCommand {
         #[arg(long)]
         name: String,
         #[arg(long)]
-        size: String,
+        profile: Option<String>,
         #[arg(long)]
-        max_nodes: std::num::NonZeroUsize,
+        threads: usize,
+        #[arg(long)]
+        memory_bytes: Option<usize>,
+        #[arg(long)]
+        min_workers: usize,
+        #[arg(long)]
+        max_workers: usize,
         #[arg(long)]
         idle_secs: u64,
         #[arg(long)]
@@ -370,13 +407,6 @@ pub enum ConfigCommand {
     /// Show the effective SQL client settings and where they came from
     #[command(after_help = CONFIG_ORDER)]
     Show(Box<SqlOptions>),
-    /// List local Flock sizes or validate one request without starting compute
-    Sizes {
-        #[arg(long)]
-        json: bool,
-        #[command(flatten)]
-        sizing: FlockArgs,
-    },
 }
 
 #[derive(Debug, Default, Args)]
@@ -649,34 +679,22 @@ pub struct SqlOptions {
     pub no_timing: bool,
 }
 
-#[derive(Debug, Default, Args)]
-pub struct FlockArgs {
-    /// Temporary local Flock. Per-node XS, S, M, L, XL, 2XL, 4XL or CPU:MEMORY
-    #[arg(long, help_heading = "Compute")]
-    pub size: Option<String>,
-    /// Maximum nodes including the coordinator (default 1)
-    #[arg(long, requires = "size", help_heading = "Compute")]
-    pub max_nodes: Option<std::num::NonZeroUsize>,
-}
-
 #[derive(Args)]
 pub struct SqlArgs {
-    #[command(flatten)]
-    pub sizing: FlockArgs,
     /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
     /// and exit.
-    #[arg(long, conflicts_with_all=["size", "init_workspace", "explain", "profile", "export", "timing"])]
+    #[arg(long, conflicts_with_all=["init_workspace", "explain", "profile", "export", "timing"])]
     pub detach: bool,
     /// Bind a retained remote job result as a table input (`ALIAS=JOB_ID`; repeatable)
-    #[arg(long = "input", value_name = "ALIAS=JOB_ID", conflicts_with_all = ["size", "init_workspace"], help_heading = "Connection")]
+    #[arg(long = "input", value_name = "ALIAS=JOB_ID", conflicts_with_all = ["init_workspace"], help_heading = "Connection")]
     pub inputs: Vec<String>,
     /// Pin submitted remote queries (and `--input` bindings) to a specific coordinator ID
-    #[arg(long, value_name = "ID", conflicts_with_all = ["size", "init_workspace"], help_heading = "Connection")]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["init_workspace"], help_heading = "Connection")]
     pub coordinator_id: Option<String>,
     #[arg(skip)]
     pub shorthand_directory: bool,
     /// Write a starter workspace (default: ./Goosefile), then exit.
-    #[arg(help_heading = "Workspace & Data", long, num_args=0..=1, value_name="PATH", default_missing_value="Goosefile", conflicts_with_all=["size", "file", "command", "sql", "warehouse", "workspace", "endpoint", "no_workspace"])]
+    #[arg(help_heading = "Workspace & Data", long, num_args=0..=1, value_name="PATH", default_missing_value="Goosefile", conflicts_with_all=["file", "command", "sql", "warehouse", "workspace", "endpoint", "no_workspace"])]
     pub init_workspace: Option<PathBuf>,
     #[command(flatten)]
     pub options: SqlOptions,

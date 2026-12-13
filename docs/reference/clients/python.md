@@ -6,7 +6,7 @@ For installation, wheel platforms, and end-to-end recipes, see [Python Bindings]
 
 ## Module Exports & Top-Level Helpers
 
-`pygoose.__all__` exports `Flock`, `Size`, `connect`, `sql`, `version`, `Database`, `Session`, `RemoteSession`, `Job`, `QueryResult`, `SchemaField`, and `GooseError` (`Cursor` is returned by `.cursor()`). All engine, validation, closed-handle, and HTTP failures raise `pygoose.GooseError` (a `RuntimeError` subclass).
+`pygoose.__all__` exports `Flock`, `connect`, `sql`, `version`, `Database`, `Session`, `RemoteSession`, `Job`, `QueryResult`, `SchemaField`, and `GooseError` (`Cursor` is returned by `.cursor()`). All engine, validation, closed-handle, and HTTP failures raise `pygoose.GooseError` (a `RuntimeError` subclass).
 
 Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}`, `target/release/`, and `target/debug/`.
 
@@ -36,16 +36,16 @@ Use `pygoose.connect(flock="analytics")` inside a [local Flock context](/guide/c
 
 The session supports `sql`, `execute`, `submit`, `resume`, `session`, `cursor`, `progress`, `cancel` and `close`. Call `db.resume(**job.reference)` while the original coordinator retains the result. Closing a borrowed session leaves the Flock alive. Closing the anonymous owner also ends access for child sessions.
 
-`pygoose.Flock(name=None, *, size, max_nodes=1, provider=None, idle_secs=60)` binds a reusable group inside its context. Pass the object or its name to a connection. An unnamed group is accessible only through the object. Size accepts a preset or a custom value such as `pygoose.Size(cpu=2, memory="4GiB")`. The cap includes one coordinator. All additional nodes use the same limits.
+`pygoose.Flock(name=None, *, threads=None, memory_limit=None, profile=None, min_workers=0, max_workers=0, provider=None, idle_secs=60)` manages a compute pool configured with physical per-node limits (`threads`, `memory_limit`, or a recommended `profile` such as `"dev"` / `"small"`) and elasticity (`min_workers`, `max_workers`, `idle_secs`). Pass the object or its name to `pygoose.connect(flock=...)` or call `pool.connect()`; clients can also join a CLI-started Flock directly by name (`pygoose.connect(flock="<cli-flock>")`).
 
-Use `pygoose.compute.sizes(provider=...)` to list available sizes. The default local provider uses [the CLI size resolver](/reference/cli#goose-config-sizes). Local limits apply to engine execution and do not reserve physical memory or processors.
+Use `pygoose.compute.profiles(provider=...)` to list recommended physical profiles. The default local provider uses [the CLI profile resolver](/reference/cli#goose-flock-profiles). Local limits apply to engine execution and do not reserve physical memory or processors.
 
-A custom `pygoose.flock.Provisioner` supplies `sizes()` and resolves each request with `resolve(size, max_nodes)`. Reject unsupported requests before allocation. The first query calls `start(spec)` with the resolved size, name, node cap and idle timeout. Return a `RunningFlock` with a reader session, coordinator ID and worker count. Its liveness check must never restart compute. Its close method releases that incarnation.
+A custom `pygoose.flock.Provisioner` supplies `profiles()` and resolves each request with `resolve(profile=..., threads=..., memory_limit=..., min_workers=..., max_workers=...)` returning `NodeLimits`. The first query calls `start(spec)` with the resolved physical spec (`FlockSpec`). Return a `RunningFlock` with a reader session, coordinator ID, and worker count. Its liveness check must never restart compute. Its close method releases that incarnation.
 
 | Local provider | Contract |
 | --- | --- |
-| `pygoose.flock.LocalFlock(name, *, size=None, max_nodes=None, workspace=None, binary=None, max_workers=None, idle_secs=60, max_local_scan=None)` | Context manager and compute provider. Use a lowercase name, an optional server Goosefile path and a matching CLI executable. The executable defaults to `GOOSE_BIN`, then `goose` on PATH. The legacy worker cap excludes the coordinator. Choose either cap. A local scan threshold requires at least one worker. |
-| `pool.describe()` or `pool.status()` | Return the name, state, size, node cap, coordinator ID and worker count. Read `.nodes` for total active nodes. The state is `Suspended`, `Running` or `Closed`. This call cannot wake compute. |
+| `pygoose.flock.LocalFlock(name, *, threads=None, memory_limit=None, profile=None, min_workers=0, max_workers=0, workspace=None, binary=None, idle_secs=60, max_local_scan=None)` | Context manager and compute provider backed by `LocalProvisioner`. Use a lowercase name, physical per-node limits (or recommended `profile`), optional server Goosefile path, and matching CLI executable (`GOOSE_BIN`, then `goose` on PATH). Set `idle_secs=0` for a fixed resident pool. A local scan threshold requires `max_workers > 0`. |
+| `pool.describe()` or `pool.status()` | Return the name, state (`Suspended`, `Running`, or `Closed`), coordinator ID, active worker count, physical `threads`/`memory_limit`, and `min_workers`/`max_workers`. This call cannot wake compute. |
 
 ### Catalog placement
 

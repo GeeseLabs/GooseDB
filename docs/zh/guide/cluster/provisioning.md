@@ -24,14 +24,14 @@ source: /guide/cluster/provisioning
 cargo build --locked --bin goose
 export GOOSE_BIN="$PWD/target/debug/goose"
 export PYTHONPATH="$PWD/python/src"
-"$GOOSE_BIN" config sizes
+"$GOOSE_BIN" flock profiles
 
-# 运维侧：启动共享本地 Flock（空闲超过 idle_secs 自动退出回收）
-"$GOOSE_BIN" flock up analytics --size 1:1GiB --idle-secs 300
+# 运维侧：按物理资源上限（或推荐 --profile dev）启动共享本地 Flock
+"$GOOSE_BIN" flock up analytics --threads 2 --memory-limit 2GiB --idle-secs 300
 
 # 用户 / Agent 侧：随时加入、后台提交、分页预览、二次查询，用完直接离开
 ref=$("$GOOSE_BIN" --flock analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
-"$GOOSE_BIN" job --flock analytics preview 1 --limit 5
+"$GOOSE_BIN" job --flock analytics preview 1 --limit 5 --format json
 "$GOOSE_BIN" --flock analytics --input prior=1 "SELECT count(*), sum(d) FROM prior"
 
 # 运维侧：查看状态或提前停止
@@ -39,18 +39,18 @@ ref=$("$GOOSE_BIN" --flock analytics --detach --format json "SELECT x, x * 2 AS 
 "$GOOSE_BIN" flock down analytics
 ```
 
-先用单节点。XS 提供 4 个执行线程和 16 GiB 执行内存上限，每升一档两项翻倍；也可以按需指定每个节点的线程数和内存。`max_nodes` 默认是 1（包含 Coordinator）；设为 3 时按需最多增加两个同规格 Worker。指定规格后，冷启动时由 Coordinator 独立执行的查询不会额外预热 Worker。本机提供方按节点上限校验总线程数和可检测的物理或容器内存，所有节点共享宿主机，执行上限不预留物理资源。
+运维侧配置一个 Flock 只需回答两个问题：**物理资源上限**（`--threads`、`--memory-limit`，或选用推荐 `--profile`：`dev`/`small`/`medium`/`large`，以及 `--max-workers`）和**是否弹性扩缩**（固定常驻设 `--min-workers == --max-workers` 与 `--idle-secs 0`；弹性按需扩缩与空闲回收设 `--min-workers < --max-workers` / `--idle-secs > 0`）。客户端永远不传规格参数。本机提供方按 `1 Coordinator + max_workers` 校验宿主机可用 CPU 和可检测内存，执行上限不预留物理资源。
 
 ```python
 import pygoose
 from pygoose import compute
 
-print(compute.sizes())
-with pygoose.Flock("analytics", size="XS") as pool:
+print(compute.profiles())
+with pygoose.Flock("analytics", profile="dev") as pool:
     with pygoose.connect(flock=pool) as db:
         job = db.submit("SELECT sum(x) FROM range(0, 34000000) t(x)")
         print(job.preview(limit=5).fetchall())  # [(577999983000000,)]
-        print(pool.describe().size)  # Size(cpu=4, memory='16GiB')
+        print(pool.describe())
         ref = job.reference
     # 另一只 Goose 随时加入同一个 Flock，恢复作业或显式把有界结果拉回本地表
     with pygoose.connect(flock="analytics") as db, pygoose.connect() as local:

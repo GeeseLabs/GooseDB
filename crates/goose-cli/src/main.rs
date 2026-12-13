@@ -181,9 +181,6 @@ fn main() {
             Command::Sql(args) => sql::run(*args).await,
             Command::Serve(args) => serve::run(*args).await,
             Command::Worker(args) => worker::run(args).await,
-            Command::Config(ConfigCommand::Sizes { json, sizing }) => {
-                flock::show_sizes(json, &sizing)
-            }
             Command::Config(ConfigCommand::Show(opts)) => config::client::ClientSettings::resolve(
                 &opts,
                 std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),

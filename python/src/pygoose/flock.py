@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ephemeral compute groups and a local process provisioner."""
+"""Shared/managed compute pools configured with physical resources and elasticity."""
 
 from __future__ import annotations
 
@@ -41,24 +41,31 @@ from .provisioning import WorkerController
 
 
 @dataclass(frozen=True)
-class Size:
-    """Execution threads and memory per node."""
+class NodeLimits:
+    """Physical execution threads and memory limit per node."""
 
-    cpu: int
-    memory: str
+    threads: int | None = None
+    memory_limit: str | None = None
 
     def __post_init__(self):
-        if (type(self.cpu) is not int or self.cpu < 1 or not isinstance(self.memory, str)
-                or not re.fullmatch(r"[1-9][0-9]*(?:[KMGT]i?)?B?", self.memory, re.I)):
-            raise ValueError("Expected a positive CPU count and memory such as 4GiB")
+        if self.threads is not None and (type(self.threads) is not int or self.threads < 1):
+            raise ValueError("Expected threads to be a positive integer")
+        if self.memory_limit is not None and (
+            not isinstance(self.memory_limit, str)
+            or not re.fullmatch(r"[1-9][0-9]*(?:[KMGT]i?)?B?", self.memory_limit, re.I)
+        ):
+            raise ValueError("Expected memory_limit such as '4GiB' or '512MiB'")
 
 
 @dataclass(frozen=True)
 class FlockSpec:
     name: str
-    size: Size | None
-    max_nodes: int
+    threads: int | None
+    memory_limit: str | None
+    min_workers: int
+    max_workers: int
     idle_secs: int
+    profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -67,12 +74,10 @@ class FlockStatus:
     state: str
     coordinator_id: str | None
     workers: int
-    size: Size | None
-    max_nodes: int
-
-    @property
-    def nodes(self):
-        return self.workers + int(self.coordinator_id is not None)
+    threads: int | None
+    memory_limit: str | None
+    min_workers: int
+    max_workers: int
 
 
 class RunningFlock(Protocol):
@@ -87,22 +92,25 @@ class RunningFlock(Protocol):
 
 
 class Provisioner(Protocol):
-    """Resolve local or hosted capacity before allocating any compute."""
+    """Resolve physical capacity and run a Flock on a compute backend."""
 
-    def sizes(self) -> dict[str, Size]: ...
-    def resolve(self, size: str | Size, max_nodes: int) -> Size: ...
+    def profiles(self) -> dict[str, NodeLimits]: ...
+    def resolve(self, *, profile: str | None, threads: int | None,
+                memory_limit: str | None, min_workers: int, max_workers: int) -> NodeLimits: ...
     def start(self, spec: FlockSpec) -> RunningFlock: ...
 
 
-def _size(record):
-    n = record["memory_bytes"]
+def _format_bytes(n: int | None) -> str | None:
+    if n is None:
+        return None
     for suffix, shift in (("TiB", 40), ("GiB", 30), ("MiB", 20), ("KiB", 10), ("B", 0)):
         if n % (1 << shift) == 0:
-            return Size(record["cpu"], f"{n >> shift}{suffix}")
+            return f"{n >> shift}{suffix}"
+    return f"{n}B"
 
 
 class LocalProvisioner:
-    """Use the matching CLI for both host capacity checks and process startup."""
+    """Use the matching CLI for local physical capacity checks and process startup."""
 
     def __init__(self, *, binary=None, workspace=None, max_local_scan=None):
         executable = binary or os.environ.get("GOOSE_BIN") or shutil.which("goose")
@@ -113,23 +121,40 @@ class LocalProvisioner:
         self.max_local_scan = max_local_scan
 
     def _inspect(self, *args):
-        result = subprocess.run([self.binary, "config", "sizes", "--json", *args],
+        result = subprocess.run([self.binary, "flock", "profiles", "--format", "json", *args],
                                 capture_output=True, text=True, timeout=10)
         if result.returncode:
-            raise ValueError(result.stderr.strip() or "Cannot resolve local Flock size")
+            raise ValueError(result.stderr.strip() or "Cannot resolve local Flock resources")
         return json.loads(result.stdout)
 
-    def sizes(self):
-        rows = self._inspect()["sizes"]
-        return {name: _size(rows[name]) for name in sorted(rows, key=lambda k: rows[k]["cpu"])}
+    def profiles(self) -> dict[str, NodeLimits]:
+        rows = self._inspect()["profiles"]
+        return {
+            row["name"]: NodeLimits(row["threads"], row["memory_limit"])
+            for row in rows
+            if row.get("fits_locally", True)
+        }
 
-    def resolve(self, size, max_nodes):
-        value = f"{size.cpu}:{size.memory}" if isinstance(size, Size) else size
-        if self.max_local_scan is not None and max_nodes == 1:
-            raise ValueError("max_local_scan requires workers")
-        return _size(self._inspect(f"--size={value}", "--max-nodes", str(max_nodes))["resolved"]["size"])
+    def resolve(self, *, profile=None, threads=None, memory_limit=None, min_workers=0, max_workers=0) -> NodeLimits:
+        if self.max_local_scan is not None and max_workers == 0:
+            raise ValueError("max_local_scan requires max_workers > 0")
+        args = []
+        if profile is not None:
+            args.extend(["--profile", profile])
+        if threads is not None:
+            args.extend(["--threads", str(threads)])
+        if memory_limit is not None:
+            args.extend(["--memory-limit", memory_limit])
+        if min_workers:
+            args.extend(["--min-workers", str(min_workers)])
+        if max_workers:
+            args.extend(["--max-workers", str(max_workers)])
+        if not args:
+            return NodeLimits(None, None)
+        resolved = self._inspect(*args)["resolved"]
+        return NodeLimits(resolved["threads"], _format_bytes(resolved["memory_bytes"]))
 
-    def start(self, spec):
+    def start(self, spec: FlockSpec) -> RunningFlock:
         return _Pool(self, spec)
 
 
@@ -181,8 +206,8 @@ def _launch(stack, args, directory):
 class _Pool:
     """One coordinator incarnation. The monitor owns cleanup even during idle exit."""
 
-    def __init__(self, provider, spec):
-        max_workers = spec.max_nodes - 1
+    def __init__(self, provider, spec: FlockSpec):
+        max_workers = spec.max_workers
         self.stop = Event()
         self.error = None
         self._workers_lock = Lock()
@@ -193,16 +218,27 @@ class _Pool:
             config, cluster, token, admin = _credentials(directory)
             args = [provider.binary, "serve", "--config", config, "--cluster-token-file", cluster,
                     "--scratch-dir", directory / "scratch",
-                    "--http", "127.0.0.1:0", "--min-workers", "0", "--max-workers", str(max_workers),
-                    "--idle-ttl-secs", str(spec.idle_secs), "--idle-exit-secs", str(spec.idle_secs)]
-            if spec.size is not None:
-                args.extend(["--no-prewarm", *node_args(spec.size)])
+                    "--http", "127.0.0.1:0", "--min-workers", str(spec.min_workers),
+                    "--max-workers", str(max_workers)]
+            if spec.idle_secs > 0:
+                args.extend(["--idle-ttl-secs", str(spec.idle_secs), "--idle-exit-secs", str(spec.idle_secs)])
+            limits = node_args(spec.threads, spec.memory_limit)
+            if limits:
+                args.extend(["--no-prewarm", *limits])
             if provider.workspace is not None:
                 args.extend(["-w", provider.workspace])
             if provider.max_local_scan is not None:
                 args.extend(["--max-local-scan", provider.max_local_scan])
             self.proc, url = _launch(resources, args, directory)
-            workers = LocalWorkers(provider.binary, url, directory, cluster, quiet=True, size=spec.size)
+            workers = LocalWorkers(
+                provider.binary,
+                url,
+                directory,
+                cluster,
+                quiet=True,
+                threads=spec.threads,
+                memory_limit=spec.memory_limit,
+            )
             self._local_workers = workers
             resources.callback(workers.close)
             operator = resources.enter_context(RemoteSession(url, token=admin, timeout=3))
@@ -277,29 +313,51 @@ class _Pool:
             raise
 
 
-def _validate_options(name, max_nodes, idle_secs):
+def _validate_options(name, min_workers, max_workers, idle_secs):
     if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,62}", name):
         raise ValueError("Expected a lowercase Flock name")
-    if type(max_nodes) is not int or max_nodes < 1 or type(idle_secs) is not int or idle_secs < 1:
-        raise ValueError("Expected positive max_nodes and idle_secs")
+    if (type(min_workers) is not int or min_workers < 0
+            or type(max_workers) is not int or max_workers < 0
+            or min_workers > max_workers):
+        raise ValueError("Expected non-negative min_workers <= max_workers")
+    if type(idle_secs) is not int or idle_secs < 0:
+        raise ValueError("Expected non-negative idle_secs")
 
 
 class Flock:
-    """Own one lazy compute group. A named context can serve many sessions."""
+    """Own one shared/managed compute pool configured with physical resources and elasticity."""
 
-    def __init__(self, name: str | None = None, *, size: str | Size, max_nodes: int = 1,
+    def __init__(self, name: str | None = None, *, threads: int | None = None,
+                 memory_limit: str | None = None, profile: str | None = None,
+                 min_workers: int = 0, max_workers: int = 0,
                  provider: Provisioner | None = None, idle_secs: int = 60):
         label = "anonymous-" + secrets.token_hex(8) if name is None else name
-        _validate_options(label, max_nodes, idle_secs)
-        if not (isinstance(size, Size) or isinstance(size, str) and size.strip()):
-            raise ValueError("Expected a Size or a size name")
+        _validate_options(label, min_workers, max_workers, idle_secs)
+        NodeLimits(threads, memory_limit)
+        if profile is not None and (not isinstance(profile, str) or not profile.strip()):
+            raise ValueError("Expected a non-empty profile name")
         provider = LocalProvisioner() if provider is None else provider
-        resolved = provider.resolve(size, max_nodes)
-        if not isinstance(resolved, Size):
-            raise TypeError("Provisioner.resolve must return a Size")
-        self._configure(provider, FlockSpec(label, resolved, max_nodes, idle_secs), named=name is not None)
+        resolved = provider.resolve(
+            profile=profile,
+            threads=threads,
+            memory_limit=memory_limit,
+            min_workers=min_workers,
+            max_workers=max_workers,
+        )
+        if not isinstance(resolved, NodeLimits):
+            raise TypeError("Provisioner.resolve must return NodeLimits")
+        spec = FlockSpec(
+            label,
+            resolved.threads,
+            resolved.memory_limit,
+            min_workers,
+            max_workers,
+            idle_secs,
+            profile=profile,
+        )
+        self._configure(provider, spec, named=name is not None)
 
-    def _configure(self, provider, spec, *, named):
+    def _configure(self, provider, spec: FlockSpec, *, named: bool):
         self.provider, self.spec = provider, spec
         self._named = named
         self._lock = Lock()
@@ -346,8 +404,16 @@ class Flock:
         with self._lock:
             pool = self._current()
             state = "Running" if pool else "Closed" if self._closed else "Suspended"
-            return FlockStatus(self.name, state, pool.coordinator_id if pool else None,
-                               pool.workers if pool else 0, self.spec.size, self.spec.max_nodes)
+            return FlockStatus(
+                self.name,
+                state,
+                pool.coordinator_id if pool else None,
+                pool.workers if pool else 0,
+                self.spec.threads,
+                self.spec.memory_limit,
+                self.spec.min_workers,
+                self.spec.max_workers,
+            )
 
     status = describe
 
@@ -386,24 +452,23 @@ class Flock:
 
 
 class LocalFlock(Flock):
-    """Local convenience constructor, including the original unsized API."""
+    """Local convenience constructor backed by LocalProvisioner."""
 
-    def __init__(self, name, *, size=None, max_nodes=None, workspace=None, binary=None,
-                 max_workers=None, idle_secs=60, max_local_scan=None):
-        if max_workers is not None:
-            if max_nodes is not None or type(max_workers) is not int or max_workers < 0:
-                raise ValueError("Use max_nodes or a nonnegative max_workers")
-            max_nodes = max_workers + 1
-        if max_nodes is None:
-            max_nodes = 1
-        if max_local_scan is not None and max_nodes == 1:
-            raise ValueError("max_local_scan requires workers")
-        _validate_options(name, max_nodes, idle_secs)
+    def __init__(self, name, *, threads=None, memory_limit=None, profile=None,
+                 min_workers=0, max_workers=0, workspace=None, binary=None,
+                 idle_secs=60, max_local_scan=None):
         provider = LocalProvisioner(binary=binary, workspace=workspace, max_local_scan=max_local_scan)
-        if size is None:
-            self._configure(provider, FlockSpec(name, None, max_nodes, idle_secs), named=True)
-        else:
-            super().__init__(name, size=size, max_nodes=max_nodes, provider=provider, idle_secs=idle_secs)
-        self.max_workers = max_nodes - 1
+        super().__init__(
+            name,
+            threads=threads,
+            memory_limit=memory_limit,
+            profile=profile,
+            min_workers=min_workers,
+            max_workers=max_workers,
+            provider=provider,
+            idle_secs=idle_secs,
+        )
+        self.min_workers = min_workers
+        self.max_workers = max_workers
         self.binary, self.workspace = provider.binary, provider.workspace
         self.idle_secs, self.max_local_scan = idle_secs, max_local_scan

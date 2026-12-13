@@ -39,8 +39,6 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 
 | Flag | Short / Alias | Env Var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--size <SIZE>` | — | — | none | Run a temporary read-only local Flock. Use a preset or a custom size such as `2:4GiB`. |
-| `--max-nodes <N>` | — | — | 1 | Set the total node cap including the coordinator. Requires a size. |
 | `--warehouse <DIR_OR_URI>` | `--database`, `<WAREHOUSE>` | `GOOSE_WAREHOUSE` | `:memory:` | `.goose` file, local directory, object-store URI, or `sample://...` URI. |
 | `--workspace <FILE>` | `-w` | `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI (`./Goosefile` then `~/.config/goose/workspace.goose` locally; never auto-discovered with `--endpoint`). |
 | `--no-workspace` | — | — | `false` | Disable automatic local `Goosefile` discovery. |
@@ -62,17 +60,16 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `1GiB` (`min(1GiB, L / 8)`) | L2 disk object cache capacity (`256 KiB` blocks). |
 | `--cache-memory <SIZE>` | — | `GOOSE_CACHE_MEMORY` | `256MiB` (`min(256MiB, L / 4)`) | In-RAM object cache capacity. |
 
-### `goose config sizes`
+### `goose flock profiles`
 
-List the per-node execution limits and the maximum number of nodes that fit on this host. The presets XS, S, M, L, XL, 2XL and 4XL double in size from 4 threads and 16 GiB to 256 threads and 1 TiB. A zero in the last column means the preset is unavailable. Memory checks apply when the host reports capacity. The JSON list includes only available sizes.
+List recommended physical Flock profiles (`dev`, `small`, `medium`, `large`) along with local host capacity and optional request validation. Clients (`goose`, `goose sql`, `goose job`) never specify sizing; physical limits and elasticity belong exclusively to Flock management.
 
 ```sh
-goose config sizes
-goose config sizes --size XS --max-nodes 2 --json
-goose --size 1:1GiB "SELECT 42"
+goose flock profiles
+goose flock profiles --profile dev --max-workers 1 --format json
+goose flock up analytics --profile dev --idle-secs 300 --format json
+goose --flock analytics "SELECT 42"
 ```
-
-An invocation owns the temporary group. It cannot detach jobs or combine sizing with a warehouse, coordinator connection, credentials, or explicit execution and cache flags. Use `--flock analytics` to select an existing named CLI connection. Python context names stay inside Python.
 
 ### `goose serve`
 
@@ -151,7 +148,8 @@ goose profile export ./capture-dir --out report.html [--no-sql]
 | `goose job cancel <ID>` | `<ID>` (`u64`), `--coordinator-id`, `--verbose`, auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
 | `goose job result <ID>` | `--format <FMT>`, `--coordinator-id`, auth flags | Streams and formats results for a `SUCCEEDED` job (`box`, `csv`, `jsonl`, etc.). |
 | `goose job preview <ID>` | `--limit <N>`, `--offset <N>`, `--format <FMT>`, `--coordinator-id` | Fetches a bounded page of a retained job result without downloading the full table (`--format json` includes `offset`, `limit`, `returned_rows`, `total_job_rows`, and `has_more`). |
-| `goose flock up <NAME>` | `--size <SIZE>`, `--max-nodes <N>`, `--idle-secs <S>`, `-w <FILE>`, `--json`/`--format json` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_CACHE_HOME/goose/flocks`, auto-exits on idle) that any CLI or `pygoose.connect(flock=...)` session can join. |
+| `goose flock profiles` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--json`/`--format json` | Lists recommended physical Flock profiles and checks local host capacity without starting compute. |
+| `goose flock up <NAME>` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--idle-secs <S>`, `-w <FILE>`, `--json`/`--format json` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_CACHE_HOME/goose/flocks`, auto-exits on idle unless `--idle-secs 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
 | `goose flock ls` | `--json`/`--format json` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--json`/`--format json` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--json`/`--format json` | Drains and stops a running local Flock and cleans up its state directory. |

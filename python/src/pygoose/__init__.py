@@ -38,10 +38,10 @@ from ._workspace import embedded_workspace as _workspace
 
 if TYPE_CHECKING:  # resolved lazily at runtime, but visible to type checkers
     from .compute import FlockSession
-    from .flock import Flock, Size
+    from .flock import Flock
     from ._remote import Job, RemoteSession
 
-__all__ = ["Flock", "Size", "GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField", "Session", "connect", "sql", "version"]
+__all__ = ["Flock", "GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField", "Session", "connect", "sql", "version"]
 
 
 def __dir__() -> list[str]:
@@ -51,7 +51,7 @@ def __dir__() -> list[str]:
 def __getattr__(name: str):
     # The remote client pulls in http.client, ssl and email; embedded sessions
     # never need it, so it is imported on first use.
-    if name in ("Flock", "Size"):
+    if name == "Flock":
         from . import flock
         return getattr(flock, name)
     if name in ("Job", "RemoteSession"):

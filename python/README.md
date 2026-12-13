@@ -46,7 +46,7 @@ from pygoose import compute
 
 print(compute.sizes())  # Sizes that fit on this host
 # Operator / pool owner manages the Flock lifecycle (scales on demand, suspends on idle)
-with pygoose.Flock("analytics", size=pygoose.Size(cpu=1, memory="1GiB")) as pool:
+with pygoose.Flock("analytics", threads=2, memory_limit="2GiB") as pool:
     # Any Goose session can join, run queries, and leave while the Flock stays alive
     with pygoose.connect(flock="analytics") as db:
         job = db.submit("SELECT sum(x) FROM range(0, 10) t(x)")
@@ -54,7 +54,7 @@ with pygoose.Flock("analytics", size=pygoose.Size(cpu=1, memory="1GiB")) as pool
         print(pool.describe())
 ```
 
-`size` sets per-node execution threads and memory limits; `max_nodes` defaults to 1 (including the coordinator) and allows workers on demand when > 1. Use `job.to_local(local_db, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Database` for local joins.
+`threads` and `memory_limit` (or an optional recommended `profile` such as `"dev"` / `"small"`) set physical per-node limits; `min_workers` / `max_workers` (default `0`) and `idle_secs` control fixed vs elastic scaling. Clients never pass sizing options and can also join a CLI-managed Flock directly via `pygoose.connect(flock="analytics")`. Use `job.to_local(local_db, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Database` for local joins.
 
 ## Local Database, `Goosefile` & Sessions
 
@@ -116,7 +116,7 @@ To keep local tables in Python and send reads of one catalog to a remote service
 
 ## API Reference
 
-Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `GooseError`, `Job`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `Size`, `connect`, `sql`, `version`.
+Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `GooseError`, `Job`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `sql`, `version`.
 
 | Symbol | Contract |
 | --- | --- |

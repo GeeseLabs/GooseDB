@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! An invocation-scoped, read-only SQL target.
+//! Managed local Flock pool supervision and physical resource profile resolution.
 
 mod managed;
-mod size;
+mod profile;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,24 +25,15 @@ use std::time::Duration;
 use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::DesiredPoolState;
-use goose_control::HttpControlServer;
 use goose_control::WorkerProvisioner;
 use goose_exec::ExecutionConfig;
 use goose_exec::WorkerNode;
 use goose_exec::distributed::transport::RpcAuthToken;
-use goose_io::auth::Principal;
-use goose_io::auth::StaticTokens;
-use goose_io::auth::generate_dev_token;
-use goose_io::workspace::WorkspaceSpec;
 use parking_lot::Mutex;
 
 pub(crate) use self::managed::handle_command;
 pub(crate) use self::managed::lookup_live;
-pub(crate) use self::size::LocalConfig;
-use self::size::Size;
-pub(crate) use self::size::show_sizes;
-use crate::config::CoordinatorTarget;
-use crate::error::CliError;
+use self::profile::NodeLimits;
 
 // The CLI owns all registrations on its private loopback server. Workers use
 // the same RPC path as external nodes and leave only after the pool confirms
@@ -50,7 +41,7 @@ use crate::error::CliError;
 struct LocalWorkers {
     control: ControlPlane,
     auth: RpcAuthToken,
-    size: Size,
+    limits: NodeLimits,
     spill_dir: PathBuf,
     workers: Mutex<BTreeMap<String, WorkerNode>>,
 }
@@ -83,8 +74,8 @@ impl LocalWorkers {
         while workers.len() < desired.desired_workers {
             let id = format!("local-{}", goose_io::new_run_id());
             let config = ExecutionConfig::default()
-                .with_num_drivers(self.size.cpu)
-                .with_memory_limit_bytes(Some(self.size.memory_bytes));
+                .with_num_drivers(self.limits.threads)
+                .with_memory_limit_bytes(self.limits.memory_bytes);
             let worker = WorkerNode::start_with_storage_and_token(
                 "127.0.0.1:0",
                 config,
@@ -125,94 +116,10 @@ impl WorkerProvisioner for LocalProvisioner {
     }
 }
 
-pub(crate) async fn run(
-    spec: LocalConfig,
-    workspace: WorkspaceSpec,
-    script: Option<&str>,
-    source: &str,
-    mode: crate::repl::ReplSettings,
-) -> exn::Result<(), CliError> {
-    let reader = generate_dev_token().map_err(CliError::from_io)?;
-    let secret = generate_dev_token().map_err(CliError::from_io)?;
-    let mut tokens = StaticTokens::default();
-    tokens
-        .add(
-            &reader,
-            Principal {
-                subject: "reader".into(),
-                scopes: ["query:read".to_owned()].into(),
-                ..Principal::operator()
-            },
-        )
-        .map_err(CliError::from_io)?;
-    let scratch = tempfile::tempdir().map_err(CliError::from_output)?;
-    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
-        num_threads: spec.size.cpu,
-        memory_limit_bytes: Some(spec.size.memory_bytes),
-        spill_dir: Some(scratch.path().join("spill")),
-        ..Default::default()
-    })
-    .with_job_store(
-        Arc::new(goose_control::MemoryJobStore::new(200)),
-        goose_control::JobOptions {
-            authenticator: Some(goose_control::jobs::Authenticator::Static(tokens)),
-            cluster_auth: Some(
-                goose_control::BearerToken::new(secret.clone()).map_err(CliError::from_control)?,
-            ),
-            scratch_dir: Some(scratch.path().to_owned()),
-            ..Default::default()
-        },
-    )
-    .map_err(CliError::from_control)?;
-    crate::serve::reload_workspace_blocking(control.clone(), None, workspace).await?;
-    let server = HttpControlServer::bind("127.0.0.1:0", control.clone())
-        .await
-        .map_err(CliError::from_control)?;
-    let endpoint = format!("http://{}", server.local_addr());
-    control.set_coordinator_http_url(endpoint.clone());
-    let workers = LocalWorkers {
-        control: control.clone(),
-        auth: RpcAuthToken::new(secret),
-        size: spec.size,
-        spill_dir: scratch.path().join("spill"),
-        workers: Mutex::default(),
-    };
-    let _pool = control
-        .cluster
-        .start_pool(
-            goose_control::PoolConfig {
-                max_workers: spec.max_nodes - 1,
-                prewarm_enabled: false,
-                ..Default::default()
-            },
-            endpoint.clone(),
-            Box::new(LocalProvisioner(Arc::new(workers))),
-        )
-        .map_err(CliError::from_control)?;
-    let (shutdown, guard) = asyncband::shutdown::new();
-    let watch = guard.watch();
-    let task = tokio::spawn(server.serve(watch));
-    let result = crate::sql::run_remote_sql(
-        &CoordinatorTarget {
-            endpoint,
-            token: Some(reader),
-        },
-        WorkspaceSpec::default(),
-        script,
-        source,
-        "local Flock".into(),
-        mode,
-    )
-    .await;
-    shutdown.request_shutdown();
-    task.await
-        .map_err(|e| CliError::internal(format!("Local Flock failed: {e}")))?
-        .map_err(CliError::from_control)?;
-    result
-}
-
 #[cfg(test)]
 mod tests {
+    use goose_io::auth::generate_dev_token;
+
     use super::*;
 
     #[test]
@@ -231,9 +138,9 @@ mod tests {
         let nodes = LocalWorkers {
             control: control.clone(),
             auth: RpcAuthToken::new(secret),
-            size: Size {
-                cpu: 1,
-                memory_bytes: 128 << 20,
+            limits: NodeLimits {
+                threads: 1,
+                memory_bytes: Some(128 << 20),
             },
             spill_dir: dir.path().join("spill"),
             workers: Mutex::default(),

@@ -38,12 +38,12 @@ from ._remote import RemoteSession, _validate_job_reference
 _flocks = ContextVar("pygoose_flocks", default={})
 
 
-def sizes(*, provider=None):
-    """List available single-node sizes without starting a Flock."""
+def profiles(*, provider=None):
+    """List recommended physical Flock profiles without starting compute."""
     if provider is None:
         from .flock import LocalProvisioner
         provider = LocalProvisioner()
-    return provider.sizes()
+    return provider.profiles()
 
 
 @runtime_checkable

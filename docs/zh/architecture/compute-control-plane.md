@@ -6,9 +6,9 @@ source: /architecture/compute-control-plane
 
 # Flock 算力控制面
 
-Flock 是临时计算组。单节点就能独立执行查询。命名后，多个会话可以复用同一组算力。作业引用在原 Coordinator 仍保留结果时有效。
+Flock 是共享的托管计算池，把运维侧与客户端会话彻底分离：任意 CLI、Python 或 Goosefile 客户端都可以随时加入一个具名 Flock 并在用完后离开，不拥有计算池生命周期。作业引用在原 Coordinator 仍保留结果时有效。
 
-`size` 指定每个节点的执行线程和内存上限。`max_nodes` 默认是 1，包含 Coordinator。提供方先解析规格，首条查询才分配算力。Python 本机提供方启动独立进程。CLI 在当前进程内通过回环地址连接临时 Coordinator 和按需启动的 Worker，命令结束时回收整组资源。
+运维侧只配置物理资源上限（`threads`、`memory_limit` 或推荐 `profile`）以及是否弹性扩缩（`min_workers`、`max_workers`、`idle_secs`），客户端不感知规格。跨越本地进程、Compose、Kubernetes、云主机/Spot 与 Serverless 容器等不同计算基础设施，Coordinator 保持基础设施无关，仅暴露 `GET /api/v1/autoscaler/plan`（含每个 Worker 的 `releasable` 安全释放信号），由各基础设施的薄控制器负责扩缩和回收。
 
 <ArchDiagram id="compute-control-plane" />
 

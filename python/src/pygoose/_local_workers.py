@@ -22,9 +22,14 @@ import subprocess
 from .provisioning import Allocation
 
 
-def node_args(size):
-    """Apply identical execution limits to every sized node, including the coordinator."""
-    return ["--threads", str(size.cpu), "--memory-limit", size.memory]
+def node_args(threads=None, memory_limit=None):
+    """Build physical resource flags shared by coordinator and local workers."""
+    args = []
+    if threads is not None:
+        args.extend(["--threads", str(threads)])
+    if memory_limit is not None:
+        args.extend(["--memory-limit", str(memory_limit)])
+    return args
 
 
 def stop(process):
@@ -40,13 +45,15 @@ def stop(process):
 class LocalWorkers:
     """Supervise only children launched by this process, one per pool slot."""
 
-    def __init__(self, binary, url, directory, cluster_token_file=None, *, quiet=False, size=None):
+    def __init__(self, binary, url, directory, cluster_token_file=None, *,
+                 quiet=False, threads=None, memory_limit=None):
         self.binary = binary
         self.url = url
         self.directory = directory
         self.cluster_token_file = cluster_token_file
         self.quiet = quiet
-        self.size = size
+        self.threads = threads
+        self.memory_limit = memory_limit
         self.children = {}
 
     def inventory(self, coordinator_id):
@@ -63,7 +70,8 @@ class LocalWorkers:
         worker_id = "local-" + secrets.token_hex(8)
         args = [self.binary, "worker", "--id", worker_id, "--join", self.url,
                 "--direct-bind", "127.0.0.1:0", "--scratch-dir", str(Path(self.directory) / "worker-scratch")]
-        args.extend(node_args(self.size) if self.size is not None else ["--threads", "2"])
+        limits = node_args(self.threads, self.memory_limit)
+        args.extend(limits if limits else ["--threads", "2"])
         if self.cluster_token_file:
             args.extend(["--cluster-token-file", self.cluster_token_file])
         # Do not give workers the controller's client token or host credentials.
