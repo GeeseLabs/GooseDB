@@ -264,8 +264,8 @@ async function copyExample() {
           <p class="home-lead">
             {{
               isZh
-                ? '一个 SQL 引擎，从笔记本直达云端无状态集群。'
-                : 'One SQL engine from laptop to stateless cloud clusters.'
+                ? '一套 SQL 引擎，进程内嵌入，云端弹性成群。'
+                : 'One SQL engine — embedded in-process, elastic at cloud scale.'
             }}
           </p>
           <div class="home-actions">
@@ -532,7 +532,7 @@ async function copyExample() {
         </div>
       </dl>
 
-      <BenchmarkChart :lang="lang" :show-table-link="true" :hide-kpis="true" />
+      <BenchmarkChart :lang="lang" :show-table-link="false" :hide-kpis="true" :compact="true" />
     </section>
 
     <!-- Band 5: GeeseLabs Footer -->

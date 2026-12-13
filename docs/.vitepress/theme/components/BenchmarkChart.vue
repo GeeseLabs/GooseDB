@@ -18,12 +18,15 @@ const props = withDefaults(
     followHistory?: boolean
     /** Hide internal KPI strip when the host page renders its own headline KPI tiles. */
     hideKpis?: boolean
+    /** Compact homepage mode: show concise totals and fold detailed breakdown & methodology by default. */
+    compact?: boolean
   }>(),
   {
     lang: 'en',
     showTableLink: true,
     followHistory: false,
     hideKpis: false,
+    compact: false,
   },
 )
 
@@ -250,13 +253,17 @@ const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
 </script>
 
 <template>
-  <section class="bench-widget card" aria-labelledby="bench-widget-title">
+  <section class="bench-widget card" :class="{ 'bench-widget-compact': compact }" aria-labelledby="bench-widget-title">
     <header class="card-hd bench-hd">
       <div>
         <h2 id="bench-widget-title" class="card-title">
-          {{ lang === 'zh' ? 'SF100 基准测试 · 121 条查询（TPC-H + TPC-DS）' : 'SF100 Benchmark · 121 Queries (TPC-H + TPC-DS)' }}
+          {{
+            compact
+              ? (lang === 'zh' ? 'SF100 冷读总耗时 · 121 条查询' : 'SF100 Cold Wall Time · 121 Queries')
+              : (lang === 'zh' ? 'SF100 基准测试 · 121 条查询（TPC-H + TPC-DS）' : 'SF100 Benchmark · 121 Queries (TPC-H + TPC-DS)')
+          }}
         </h2>
-        <p class="bench-sub">
+        <p v-if="!compact" class="bench-sub">
           <span v-if="followHistory" class="bench-run-tag" :class="{ 'is-old': !showingLatest }">
             {{
               showingLatest
@@ -274,7 +281,7 @@ const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
       <div class="bench-legend" :aria-label="lang === 'zh' ? '数据系列图例' : 'Series legend'">
         <span class="legend-item"><i class="swatch swatch-goose" aria-hidden="true" />GooseDB</span>
         <span class="legend-item"><i class="swatch swatch-duck" aria-hidden="true" />DuckDB {{ dataset.duckdb_version }}</span>
-        <span v-if="slowerCount > 0" class="legend-item"><i class="swatch swatch-slower" aria-hidden="true" />{{ lang === 'zh' ? 'GooseDB 较慢' : 'GooseDB slower' }}</span>
+        <span v-if="!compact && slowerCount > 0" class="legend-item"><i class="swatch swatch-slower" aria-hidden="true" />{{ lang === 'zh' ? 'GooseDB 较慢' : 'GooseDB slower' }}</span>
       </div>
     </header>
 
@@ -317,7 +324,7 @@ const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
     <div class="bench-body">
       <!-- Panel A: Total wall time horizontal bars -->
       <div class="bench-panel">
-        <div class="panel-hd">
+        <div v-if="!compact" class="panel-hd">
           <h3>{{ lang === 'zh' ? '总耗时对比（越低越好）' : 'Total wall time (lower is better)' }}</h3>
           <span class="panel-hint">{{ lang === 'zh' ? '各查询冷启动配对中位数之和' : 'Sum of per-query cold medians' }}</span>
         </div>
@@ -348,8 +355,15 @@ const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
         </div>
       </div>
 
-      <!-- Panel B: All 121 queries ratio distribution -->
-      <div class="bench-panel">
+      <!-- Panel B: All 121 queries ratio distribution (collapsed by default in compact mode) -->
+      <component :is="compact ? 'details' : 'div'" :class="compact ? 'bench-fold' : 'bench-panel'">
+        <summary v-if="compact" class="bench-fold-summary">
+          <span>{{ lang === 'zh' ? '展开 121 条逐题分布与执行回放' : 'Per-query breakdown (121) & trace replay' }}</span>
+          <span class="bench-fold-meta font-tech-label">
+            {{ summary.all.goose_wins }}/{{ summary.all.count }} · {{ summary.all.geomean_ratio.toFixed(2) }}×
+          </span>
+        </summary>
+        <div :class="compact ? 'bench-fold-body' : undefined">
         <div class="panel-hd panel-hd-wrap">
           <div>
             <h3>
@@ -493,10 +507,39 @@ const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
             </span>
           </template>
         </div>
-      </div>
+
+        <div v-if="compact" class="bench-flow-compact">
+          <a :href="flowQ9Href" class="bench-flow-btn bench-flow-btn-primary">
+            <span class="bench-flow-dot" aria-hidden="true" />
+            {{ lang === 'zh' ? '回放 TPC-H Q9 →' : 'Replay TPC-H Q9 →' }}
+          </a>
+          <a :href="flowQ1Href" class="bench-flow-btn">
+            {{ lang === 'zh' ? '回放 TPC-H Q1 →' : 'Replay TPC-H Q1 →' }}
+          </a>
+        </div>
+        </div>
+      </component>
+
+      <details v-if="compact" class="bench-fold bench-fold-subtle">
+        <summary class="bench-fold-summary">
+          <span>{{ lang === 'zh' ? '测试方法与硬件环境' : 'Methodology & hardware' }}</span>
+          <span class="bench-fold-meta font-tech-label">
+            {{ dataset.threads }}c · {{ dataset.memory_gib }} GiB · {{ dataset.date }}
+          </span>
+        </summary>
+        <div class="bench-fold-body">
+          <p class="bench-method">
+            {{
+              lang === 'zh'
+                ? `TPC-H（22）+ TPC-DS（99）SF100 本地 Zstd Parquet · ${dataset.threads} 线程、${dataset.memory_gib} GiB 内存、每条 ${dataset.pairs_per_query} 组冷启动交替配对中位数、结果逐行校验一致（${dataset.parity.verified_pairs}/${dataset.parity.pairs} 组）、0 落盘 · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version}（${dataset.date}）。`
+                : `TPC-H (22) + TPC-DS (99) at SF100 on local Zstd Parquet · ${dataset.threads} threads, ${dataset.memory_gib} GiB RAM, ${dataset.pairs_per_query} alternating cold paired runs per query (median), exact row parity (${dataset.parity.verified_pairs}/${dataset.parity.pairs} pairs), 0 spill · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version} (${dataset.date}).`
+            }}
+          </p>
+        </div>
+      </details>
     </div>
 
-    <div class="bench-flow-callout">
+    <div v-if="!compact" class="bench-flow-callout">
       <div class="bench-flow-copy">
         <span class="bench-flow-kicker font-tech-label">
           {{ lang === 'zh' ? '执行剖析 · 20 MS 采样' : 'EXECUTION PROFILE · 20 MS TRACE' }}
@@ -520,7 +563,7 @@ const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
       </div>
     </div>
 
-    <footer class="bench-foot">
+    <footer v-if="!compact" class="bench-foot">
       <p class="bench-method">
         {{
           lang === 'zh'

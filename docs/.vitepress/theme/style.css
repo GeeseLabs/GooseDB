@@ -5423,3 +5423,82 @@ html.dark .playhead-head {
     transition: none;
   }
 }
+
+/* Homepage compact collapsible benchmark drawers */
+.bench-widget-compact .bench-body {
+  gap: 14px;
+}
+
+.bench-fold {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle, var(--surface));
+  overflow: hidden;
+  transition: border-color 0.16s ease;
+}
+
+.bench-fold:hover {
+  border-color: var(--border-strong);
+}
+
+.bench-fold-subtle {
+  background: transparent;
+}
+
+.bench-fold-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  cursor: pointer;
+  list-style: none;
+  font: 600 13px/1.35 var(--font-sans);
+  color: var(--ink);
+  user-select: none;
+}
+
+.bench-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.bench-fold-summary::before {
+  content: '▸';
+  display: inline-block;
+  margin-right: 8px;
+  color: var(--accent);
+  font-size: 12px;
+  transition: transform 0.16s ease;
+}
+
+.bench-fold[open] > .bench-fold-summary::before {
+  transform: rotate(90deg);
+}
+
+.bench-fold-summary > span:first-child {
+  flex: 1;
+}
+
+.bench-fold-meta {
+  color: var(--ink-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.bench-fold-body {
+  padding: 4px 16px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.bench-fold-subtle .bench-fold-body {
+  padding: 12px 16px;
+}
+
+.bench-flow-compact {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border);
+}
