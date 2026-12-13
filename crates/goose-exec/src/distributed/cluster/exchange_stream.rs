@@ -76,6 +76,7 @@ pub(super) struct StageStreamParams<'a> {
     pub(super) needs_exchange: bool,
     pub(super) cancelled: &'a Arc<AtomicBool>,
     pub(super) incoming_shuffle: Option<&'a ObjectStoreShuffleSpec>,
+    pub(super) incoming_object_store_exchanges: &'a [u64],
     pub(super) incoming_exchanges: &'a [IncomingExchangeSpec],
     pub(super) stage_ttff_ns: Option<Arc<AtomicU64>>,
 }
@@ -95,6 +96,7 @@ pub(super) fn build_stage_exchange_stream_override(
         needs_exchange,
         cancelled,
         incoming_shuffle,
+        incoming_object_store_exchanges,
         incoming_exchanges,
         stage_ttff_ns,
     } = params;
@@ -112,6 +114,7 @@ pub(super) fn build_stage_exchange_stream_override(
     let inbox = Arc::clone(inbox);
     let cancelled_arc = Arc::clone(cancelled);
     let spec_map_arc = Arc::new(spec_map);
+    let store_exchanges_arc: Arc<[u64]> = Arc::from(incoming_object_store_exchanges);
     Ok(Arc::new(move |node| {
         let PhysicalPlan::ExchangeSource { exchange_id, .. } = node else {
             return Ok(None);
@@ -124,7 +127,9 @@ pub(super) fn build_stage_exchange_stream_override(
             .get(exchange_id)
             .filter(|s| !s.producer_addrs.is_empty())
         {
-            let source = match &shuffle_store {
+            let use_store =
+                store_exchanges_arc.is_empty() || store_exchanges_arc.contains(exchange_id);
+            let source = match shuffle_store.as_ref().filter(|_| use_store) {
                 Some(store) => {
                     let mut seen = HashSet::new();
                     let unique_runs: Vec<ChunkRun> = spec
@@ -404,6 +409,9 @@ pub(super) struct StageExchanges<'a> {
     pub(super) stage_telemetry: Mutex<Vec<StageExecutionSummary>>,
     pub(super) exchange_profiles: Mutex<HashMap<u64, ExecutionProfileNode>>,
     pub(super) completed_exchanges: Mutex<HashMap<u64, CompletedExchange>>,
+    pub(super) object_store_exchanges: Mutex<HashSet<u64>>,
+    pub(super) auto_shuffle_spec: Option<ObjectStoreShuffleSpec>,
+    pub(super) shuffle_used: Arc<AtomicBool>,
     pub(super) aqe: Mutex<crate::metrics::AqeCounters>,
 }
 
@@ -460,6 +468,9 @@ impl<'a> StageExchanges<'a> {
             stage_telemetry: Mutex::default(),
             exchange_profiles: Mutex::default(),
             completed_exchanges: Mutex::default(),
+            object_store_exchanges: Mutex::default(),
+            auto_shuffle_spec: None,
+            shuffle_used: Arc::new(AtomicBool::new(false)),
             aqe: Mutex::default(),
         }
     }
@@ -518,6 +529,31 @@ impl<'a> StageExchanges<'a> {
 
     pub(super) fn record_completed_exchange(&self, exchange_id: u64, info: CompletedExchange) {
         self.completed_exchanges.lock().insert(exchange_id, info);
+    }
+
+    pub(super) fn record_object_store_exchange(&self, exchange_id: u64) {
+        self.object_store_exchanges.lock().insert(exchange_id);
+    }
+
+    pub(super) fn is_object_store_exchange(&self, exchange_id: u64) -> bool {
+        self.object_store_exchanges.lock().contains(&exchange_id)
+    }
+
+    pub(super) fn retained_direct_bytes_per_worker(&self, workers: usize) -> u64 {
+        let object_store = self.object_store_exchanges.lock();
+        let completed = self.completed_exchanges.lock();
+        let denom = workers.max(1) as u64;
+        completed
+            .iter()
+            .filter(|(eid, edge)| edge.replayable && !object_store.contains(eid))
+            .map(|(_, edge)| {
+                if edge.is_single || edge.is_broadcast {
+                    edge.total_bytes
+                } else {
+                    edge.total_bytes.div_ceil(denom)
+                }
+            })
+            .fold(0u64, u64::saturating_add)
     }
 
     pub(super) fn source(&self, id: u64, input: &PhysicalPlan) -> PhysicalPlan {

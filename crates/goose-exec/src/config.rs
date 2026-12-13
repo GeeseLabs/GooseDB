@@ -132,6 +132,14 @@ pub struct ExecutionConfig {
     pub shuffle_wire_compression: ShuffleWireCompression,
     pub shuffle_uri: Option<String>,
     pub shuffle_credentials: Vec<goose_vector::WireGrantEntry>,
+    /// Minimum number of object-store shuffle producer segments required before running
+    /// two-tier segment coalescing (`N` segments -> `ceil(sqrt(N))` coalesced segments) to
+    /// reduce `O(N^2)` consumer GET fanout. Zero disables two-tier coalescing.
+    pub object_store_coalesce_min_producers: usize,
+    /// Upper bound on average `(producer, consumer)` cell size in bytes for two-tier
+    /// object-store shuffle coalescing. Larger cells already issue multi-megabyte range GETs
+    /// directly without paying an extra read/write pass.
+    pub object_store_coalesce_max_cell_bytes: u64,
     /// Optional hex hash of the query SQL text (used in execution flow sampling headers without
     /// embedding raw query text or user literals).
     pub query_hash: Option<String>,
@@ -202,6 +210,8 @@ impl Default for ExecutionConfig {
             shuffle_wire_compression: ShuffleWireCompression::Auto,
             shuffle_uri: None,
             shuffle_credentials: Vec::new(),
+            object_store_coalesce_min_producers: 16,
+            object_store_coalesce_max_cell_bytes: 4 * 1024 * 1024,
             query_hash: None,
             distributed_worker_cores: None,
             build_commit: None,

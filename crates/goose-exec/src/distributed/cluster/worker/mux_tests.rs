@@ -702,6 +702,7 @@ fn adaptive_lz4_distinguishes_throttled_peer_from_fast_cpu_heavy_peer_over_tcp()
                 needs_exchange: true,
                 cancelled: &cancelled,
                 incoming_shuffle: None,
+                incoming_object_store_exchanges: &[],
                 incoming_exchanges: &incoming,
                 stage_ttff_ns: None,
             },

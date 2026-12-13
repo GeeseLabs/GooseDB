@@ -868,6 +868,7 @@ mod replay_tests {
             needs_exchange: true,
             cancelled: &cancelled,
             incoming_shuffle: None,
+            incoming_object_store_exchanges: &[],
             incoming_exchanges: &[spec],
             stage_ttff_ns: None,
         })

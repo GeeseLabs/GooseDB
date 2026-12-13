@@ -137,6 +137,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
                 stage_scans: vec![scan.clone()],
                 outgoing: None,
                 incoming_shuffle: None,
+                incoming_object_store_exchanges: vec![],
                 incoming_exchanges: vec![],
                 memory_limit_bytes: None,
                 deadline: Default::default(),

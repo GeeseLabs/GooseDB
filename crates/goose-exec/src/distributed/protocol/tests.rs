@@ -394,6 +394,7 @@ mod scan_projection_tests {
                         plan: plan.clone(),
                         stage_scans: vec![],
                         incoming_shuffle: None,
+                        incoming_object_store_exchanges: vec![],
                         incoming_exchanges: vec![],
                         split_policy: split_policy.clone(),
                         memory_limit_bytes: Some(17),
@@ -410,6 +411,7 @@ mod scan_projection_tests {
                         plan: plan.clone(),
                         stage_scans: vec![],
                         incoming_shuffle: None,
+                        incoming_object_store_exchanges: vec![],
                         incoming_exchanges: vec![],
                         split_policy: split_policy.clone(),
                         memory_limit_bytes: Some(17),
@@ -1207,6 +1209,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         stage_scans: vec![],
         outgoing: Some(out.clone()),
         incoming_shuffle: None,
+        incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
         stream_results: false,
         split_policy: None,
@@ -1247,6 +1250,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             stage_scans: vec![],
             outgoing: Some(p_out),
             incoming_shuffle: None,
+            incoming_object_store_exchanges: vec![],
             incoming_exchanges: vec![],
             stream_results: false,
             split_policy: None,
@@ -1280,6 +1284,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         stage_scans: vec![],
         outgoing: Some(dup_out),
         incoming_shuffle: None,
+        incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
         stream_results: false,
         split_policy: None,
@@ -1307,6 +1312,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         stage_scans: vec![],
         outgoing: Some(over_out),
         incoming_shuffle: None,
+        incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
         stream_results: false,
         split_policy: None,
@@ -1857,4 +1863,109 @@ fn scan_memberships_reject_excess_count_total_words_and_bad_bloom_rings() {
         ])
         .is_err()
     );
+}
+
+#[test]
+fn coalesce_shuffle_segments_and_mixed_incoming_exchanges_roundtrip() {
+    let coalesce = WireMessage::CoalesceShuffleSegments {
+        job_id: 99,
+        exchange_id: 7,
+        output_attempt: 500,
+        output_fragment: 2,
+        num_buckets: 64,
+        bucket_owners: (0..64).map(|b| b / 4).collect(),
+        input_runs: vec![
+            ChunkRun {
+                attempt: 101,
+                fragment: 0,
+                bucket: 3,
+                count: 5,
+            },
+            ChunkRun {
+                attempt: 102,
+                fragment: 1,
+                bucket: 3,
+                count: 4,
+            },
+        ],
+        object_store: ObjectStoreShuffleSpec {
+            shuffle_uri: "file:///tmp/shuffle-test".into(),
+            credentials: vec![],
+        },
+        memory_limit_bytes: Some(128 << 20),
+        deadline: Default::default(),
+    };
+    let WireMessage::CoalesceShuffleSegments {
+        job_id,
+        exchange_id,
+        output_attempt,
+        output_fragment,
+        num_buckets,
+        bucket_owners,
+        input_runs,
+        object_store,
+        memory_limit_bytes,
+        ..
+    } = WireMessage::decode(&coalesce.encode()).unwrap()
+    else {
+        panic!("expected CoalesceShuffleSegments");
+    };
+    assert_eq!(job_id, 99);
+    assert_eq!(exchange_id, 7);
+    assert_eq!(output_attempt, 500);
+    assert_eq!(output_fragment, 2);
+    assert_eq!(num_buckets, 64);
+    assert_eq!(bucket_owners.len(), 64);
+    assert_eq!(input_runs.len(), 2);
+    assert_eq!(object_store.shuffle_uri, "file:///tmp/shuffle-test");
+    assert_eq!(memory_limit_bytes, Some(128 << 20));
+
+    let result = WireMessage::CoalescedShuffleResult {
+        runs: vec![ChunkRun {
+            attempt: 500,
+            fragment: 2,
+            bucket: 3,
+            count: 9,
+        }],
+    };
+    let WireMessage::CoalescedShuffleResult { runs } =
+        WireMessage::decode(&result.encode()).unwrap()
+    else {
+        panic!("expected CoalescedShuffleResult");
+    };
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].count, 9);
+
+    let mixed = WireMessage::RunStage {
+        job_id: 99,
+        stage_id: 3,
+        worker_id: 1,
+        num_workers: 4,
+        plan: PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Default::default(),
+        },
+        stage_scans: vec![],
+        outgoing: None,
+        incoming_shuffle: Some(ObjectStoreShuffleSpec {
+            shuffle_uri: "file:///tmp/shuffle-test".into(),
+            credentials: vec![],
+        }),
+        incoming_object_store_exchanges: vec![7, 11],
+        incoming_exchanges: vec![],
+        stream_results: false,
+        split_policy: None,
+        memory_limit_bytes: None,
+        deadline: Default::default(),
+        max_scan_bytes: None,
+        tenant: Default::default(),
+    };
+    let WireMessage::RunStage {
+        incoming_object_store_exchanges,
+        ..
+    } = WireMessage::decode(&mixed.encode()).unwrap()
+    else {
+        panic!("expected RunStage");
+    };
+    assert_eq!(incoming_object_store_exchanges, vec![7, 11]);
 }

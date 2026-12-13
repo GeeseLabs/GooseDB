@@ -790,3 +790,304 @@ fn short_direct_exchange_retains_its_successful_input_after_observed_overrun() {
     a.stop();
     b.stop();
 }
+
+#[test]
+fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_direct() {
+    ensure_wire_chunk_compression();
+    let dir = TestDir::new("auto_shuffle_offload");
+    let shuffle_dir = dir.path().join("shuffle_store");
+    let shuffle_uri = format!("file://{}", shuffle_dir.display());
+    let big_l_path = dir.path().join("big_l.parquet");
+    let big_r_path = dir.path().join("big_r.parquet");
+    let tiny_path = dir.path().join("tiny.parquet");
+
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+        Field::new("v2", DataType::Int64, false),
+        Field::new("v3", DataType::Int64, false),
+        Field::new("pad", DataType::Utf8, false),
+    ]);
+    let write_tbl = |path: &std::path::Path, rows: usize, salt: u64| {
+        let mut ks = Vec::with_capacity(rows);
+        let mut vs = Vec::with_capacity(rows);
+        let mut v2s = Vec::with_capacity(rows);
+        let mut v3s = Vec::with_capacity(rows);
+        let mut pads = Vec::with_capacity(rows);
+        for i in 0..rows {
+            ks.push(if i % 43 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64(((i as u64 + salt) % 10_000) as i64)
+            });
+            vs.push(ScalarValue::Int64((i as i64) * 3 + salt as i64));
+            v2s.push(ScalarValue::Int64((i as i64) * 5 + salt as i64));
+            v3s.push(ScalarValue::Int64((i as i64) * 7 + salt as i64));
+            pads.push(ScalarValue::Utf8(high_entropy_tag(
+                i as u64 + salt * 100_000,
+                64,
+            )));
+        }
+        write_parquet_file(
+            path,
+            &schema,
+            4_096,
+            &[make_batch(&schema, vec![ks, vs, v2s, v3s, pads])],
+        );
+    };
+    // 80k rows * ~48B nominal ~= 3.84 MiB total (~960 KiB/worker): fits inside M=2 MiB individually
+    // while S1+S2 (~1.92 MiB) > 0.75 * M (1.5 MiB), cleanly exercising auto object-store offload.
+    write_tbl(&big_l_path, 80_000, 1);
+    write_tbl(&big_r_path, 80_000, 2);
+    write_tbl(&tiny_path, 32, 3);
+
+    let worker_cfg = ExecutionConfig {
+        num_drivers: 1,
+        batch_size: 2_048,
+        morsel_size: 4_096,
+        broadcast_threshold_bytes: 0,
+        aqe_broadcast_join_threshold_bytes: 0,
+        ..ExecutionConfig::default()
+    };
+    let mut workers: Vec<_> = (0..4)
+        .map(|i| {
+            start_worker(
+                worker_cfg.clone(),
+                io_storage_provider_with_spill_dir(Some(dir.path().join(format!("w{i}_spill")))),
+            )
+        })
+        .collect();
+    let addrs: Vec<String> = workers.iter().map(|w| w.addr()).collect();
+
+    let mut oracle = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 1,
+        ..ExecutionConfig::default()
+    });
+    oracle
+        .register_parquet("big_l", vec![big_l_path.clone()])
+        .unwrap();
+    oracle
+        .register_parquet("big_r", vec![big_r_path.clone()])
+        .unwrap();
+    oracle
+        .register_parquet("tiny", vec![tiny_path.clone()])
+        .unwrap();
+
+    // 1. Light query with generous worker memory: ShuffleMode::Auto stays on DirectTcp with zero
+    //    object-store offloads and zero object-store writes.
+    let mut light_ctx = SessionContext::with_config(ExecutionConfig {
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: addrs.clone(),
+        },
+        shuffle_mode: ShuffleMode::Auto,
+        shuffle_uri: Some(shuffle_uri.clone()),
+        memory_limit_bytes: Some(64 << 20),
+        remote_stage_memory_limit_bytes: Some(64 << 20),
+        stage_execution_mode: StageExecutionMode::Batch,
+        ..worker_cfg.clone()
+    });
+    light_ctx
+        .register_parquet("tiny", vec![tiny_path.clone()])
+        .unwrap();
+    let light_sql = "SELECT k, COUNT(*), SUM(v) FROM tiny GROUP BY k";
+    let (oracle_light, _) = run_sql_with_profile(&oracle, light_sql).unwrap();
+    let (dist_light, light_prof) = run_sql_with_profile(&light_ctx, light_sql).unwrap();
+    assert_eq!(
+        sorted_canonical_rows(&dist_light),
+        sorted_canonical_rows(&oracle_light)
+    );
+    assert!(
+        light_prof
+            .exchange_profiles
+            .values()
+            .all(|p| !p.operator.contains("[auto object-store offload]")),
+        "light query must not offload to object storage: {:?}",
+        light_prof
+            .exchange_profiles
+            .values()
+            .map(|p| p.operator.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_dir_empty_or_missing(&shuffle_dir);
+
+    // 2. Heavy tight-memory queries under ShuffleMode::Auto (with shuffle_uri): per-worker exchange
+    //    output exceeds memory window threshold -> automatically offloads heavy exchanges to object
+    //    storage, releases producer memory before downstream join, and finishes with exact parity
+    //    and clean shuffle dir sweep (both mixed DirectTcp+ObjectStore and all-ObjectStore stages).
+    let mut offload_ctx = SessionContext::with_config(ExecutionConfig {
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: addrs,
+        },
+        shuffle_mode: ShuffleMode::Auto,
+        shuffle_uri: Some(shuffle_uri),
+        memory_limit_bytes: Some(2 << 20),
+        remote_stage_memory_limit_bytes: Some(2 << 20),
+        stage_execution_mode: StageExecutionMode::Auto,
+        ..worker_cfg
+    });
+    offload_ctx
+        .register_parquet("big_l", vec![big_l_path])
+        .unwrap();
+    offload_ctx
+        .register_parquet("big_r", vec![big_r_path])
+        .unwrap();
+    offload_ctx
+        .register_parquet("tiny", vec![tiny_path])
+        .unwrap();
+
+    // Mixed stage: heavy big_l (offloaded; LEFT JOIN prevents runtime-filter shrinkage and
+    // MIN(l.pad) keeps the wide string column across the exchange) joined with tiny (direct TCP).
+    let mixed_sql = "SELECT l.k % 128 AS g, COUNT(*), SUM(l.v + l.v2 + l.v3), SUM(r.v), MIN(l.pad) \
+                     FROM big_l l LEFT JOIN tiny r ON l.k = r.k \
+                     GROUP BY l.k % 128";
+    let (oracle_mixed, _) = run_sql_with_profile(&oracle, mixed_sql).unwrap();
+    let (dist_mixed, mixed_prof) = run_sql_with_profile(&offload_ctx, mixed_sql).unwrap();
+    assert_eq!(
+        sorted_canonical_rows(&dist_mixed),
+        sorted_canonical_rows(&oracle_mixed)
+    );
+    assert!(
+        mixed_prof
+            .exchange_profiles
+            .values()
+            .any(|p| p.operator.contains("[auto object-store offload]")),
+        "expected auto object-store offload on heavy tight-memory exchange: {:?}",
+        mixed_prof
+            .exchange_profiles
+            .values()
+            .map(|p| p.operator.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_dir_empty_or_missing(&shuffle_dir);
+
+    // Dual-heavy stage: both big_l and big_r offload cleanly and join with exact parity.
+    let dual_sql = "SELECT l.k % 128 AS g, COUNT(*), SUM(l.v + l.v2 + l.v3 + r.v + r.v2 + r.v3), \
+                    MIN(l.pad), MAX(r.pad) \
+                    FROM big_l l INNER JOIN big_r r ON l.k = r.k \
+                    GROUP BY l.k % 128";
+    let (oracle_dual, _) = run_sql_with_profile(&oracle, dual_sql).unwrap();
+    let (dist_dual, dual_prof) = run_sql_with_profile(&offload_ctx, dual_sql).unwrap();
+    assert_eq!(
+        sorted_canonical_rows(&dist_dual),
+        sorted_canonical_rows(&oracle_dual)
+    );
+    let offload_count = dual_prof
+        .exchange_profiles
+        .values()
+        .filter(|p| p.operator.contains("[auto object-store offload]"))
+        .count();
+    assert!(
+        offload_count >= 2,
+        "expected both heavy exchanges to auto-offload (got {offload_count}): {:?}",
+        dual_prof
+            .exchange_profiles
+            .values()
+            .map(|p| p.operator.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_dir_empty_or_missing(&shuffle_dir);
+
+    for mut w in workers.drain(..) {
+        w.stop();
+    }
+}
+
+#[test]
+fn object_store_two_tier_shuffle_coalescing_4w_e2e_parity_and_cleanup() {
+    ensure_wire_chunk_compression();
+    let dir = TestDir::new("obj_two_tier_coalesce");
+    let shuffle_dir = dir.path().join("shuffle_store");
+    let shuffle_uri = format!("file://{}", shuffle_dir.display());
+    let l_path = dir.path().join("l.parquet");
+    let r_path = dir.path().join("r.parquet");
+
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]);
+    let write_tbl = |path: &std::path::Path, rows: usize, salt: u64| {
+        let mut ks = Vec::with_capacity(rows);
+        let mut vs = Vec::with_capacity(rows);
+        let mut tags = Vec::with_capacity(rows);
+        for i in 0..rows {
+            ks.push(if i % 37 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64(((i as u64 * 3 + salt) % 256) as i64)
+            });
+            vs.push(ScalarValue::Int64((i as i64) + salt as i64));
+            tags.push(ScalarValue::Utf8(format!("t_{}", (i + salt as usize) % 31)));
+        }
+        write_parquet_file(
+            path,
+            &schema,
+            1_024,
+            &[make_batch(&schema, vec![ks, vs, tags])],
+        );
+    };
+    write_tbl(&l_path, 8_000, 5);
+    write_tbl(&r_path, 4_000, 11);
+
+    let worker_cfg = ExecutionConfig {
+        num_drivers: 1,
+        batch_size: 1_024,
+        morsel_size: 2_048,
+        broadcast_threshold_bytes: 0,
+        aqe_broadcast_join_threshold_bytes: 0,
+        ..ExecutionConfig::default()
+    };
+    let mut workers: Vec<_> = (0..4)
+        .map(|i| {
+            start_worker(
+                worker_cfg.clone(),
+                io_storage_provider_with_spill_dir(Some(dir.path().join(format!("w{i}_spill")))),
+            )
+        })
+        .collect();
+    let addrs: Vec<String> = workers.iter().map(|w| w.addr()).collect();
+
+    let mut oracle = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 1,
+        ..ExecutionConfig::default()
+    });
+    oracle.register_parquet("l", vec![l_path.clone()]).unwrap();
+    oracle.register_parquet("r", vec![r_path.clone()]).unwrap();
+
+    let mut dist = SessionContext::with_config(ExecutionConfig {
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: addrs,
+        },
+        shuffle_mode: ShuffleMode::ObjectStore,
+        shuffle_uri: Some(shuffle_uri),
+        object_store_coalesce_min_producers: 4,
+        ..worker_cfg
+    });
+    dist.register_parquet("l", vec![l_path]).unwrap();
+    dist.register_parquet("r", vec![r_path]).unwrap();
+
+    let sql = "SELECT l.k, COUNT(*), SUM(l.v + r.v) \
+               FROM l INNER JOIN r ON l.k = r.k \
+               GROUP BY l.k";
+    let (oracle_rows, _) = run_sql_with_profile(&oracle, sql).unwrap();
+    let (dist_rows, prof) = run_sql_with_profile(&dist, sql).unwrap();
+    assert_eq!(
+        sorted_canonical_rows(&dist_rows),
+        sorted_canonical_rows(&oracle_rows)
+    );
+    assert!(
+        prof.exchange_profiles
+            .values()
+            .any(|p| p.operator.contains("[coalesced 4->2 segments]")),
+        "expected two-tier object-store coalescing (4->2 segments): {:?}",
+        prof.exchange_profiles
+            .values()
+            .map(|p| p.operator.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_dir_empty_or_missing(&shuffle_dir);
+
+    for mut w in workers.drain(..) {
+        w.stop();
+    }
+}

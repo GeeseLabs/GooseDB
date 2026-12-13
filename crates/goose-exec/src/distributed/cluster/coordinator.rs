@@ -181,12 +181,44 @@ impl Drop for OverlapStageGuard<'_> {
 struct ShuffleJobCleanupGuard {
     store: Option<Arc<dyn goose_vector::ShuffleStore>>,
     job_id: u64,
+    used: Arc<AtomicBool>,
 }
 
 impl Drop for ShuffleJobCleanupGuard {
     fn drop(&mut self) {
-        if let Some(ref store) = self.store {
+        if self.used.load(Ordering::Acquire)
+            && let Some(ref store) = self.store
+        {
             let _ = store.cleanup_job(self.job_id);
+        }
+    }
+}
+
+enum ResolvedShuffleSpec {
+    None,
+    Always(ObjectStoreShuffleSpec),
+    AutoMemoryOffload(ObjectStoreShuffleSpec),
+}
+
+impl ResolvedShuffleSpec {
+    fn spec(&self) -> Option<&ObjectStoreShuffleSpec> {
+        match self {
+            Self::None => None,
+            Self::Always(spec) | Self::AutoMemoryOffload(spec) => Some(spec),
+        }
+    }
+
+    fn always(&self) -> Option<&ObjectStoreShuffleSpec> {
+        match self {
+            Self::Always(spec) => Some(spec),
+            Self::None | Self::AutoMemoryOffload(_) => None,
+        }
+    }
+
+    fn auto_offload(&self) -> Option<&ObjectStoreShuffleSpec> {
+        match self {
+            Self::AutoMemoryOffload(spec) => Some(spec),
+            Self::None | Self::Always(_) => None,
         }
     }
 }
@@ -194,14 +226,53 @@ impl Drop for ShuffleJobCleanupGuard {
 fn resolve_object_store_shuffle(
     config: &ExecutionConfig,
     worker_addrs: &[String],
-) -> exn::Result<Option<ObjectStoreShuffleSpec>, DistributedError> {
+) -> exn::Result<ResolvedShuffleSpec, DistributedError> {
     let tunnel_only_multi = worker_addrs.len() > 1
         && worker_addrs
             .iter()
             .any(|addr| crate::distributed::transport::is_tunnel_addr(addr));
-    let use_object_store = match config.shuffle_mode {
-        crate::ShuffleMode::ObjectStore => true,
-        crate::ShuffleMode::Auto => tunnel_only_multi,
+    let configured_uri = config
+        .shuffle_uri
+        .as_deref()
+        .filter(|uri| !uri.trim().is_empty());
+    match config.shuffle_mode {
+        crate::ShuffleMode::ObjectStore => {
+            let uri = configured_uri.ok_or_else(|| {
+                Exn::new(DistributedError::new(
+                    ErrorCode::InvalidSql,
+                    "ShuffleMode::ObjectStore requires shuffle_uri (--shuffle-uri or remote warehouse)",
+                ))
+            })?;
+            Ok(ResolvedShuffleSpec::Always(ObjectStoreShuffleSpec {
+                shuffle_uri: uri.to_owned(),
+                credentials: config.shuffle_credentials.clone(),
+            }))
+        }
+        crate::ShuffleMode::Auto => {
+            if tunnel_only_multi {
+                let uri = configured_uri.ok_or_else(|| {
+                    Exn::new(DistributedError::new(
+                        ErrorCode::InvalidSql,
+                        "Multi-worker queries on tunnel-only workers require --shuffle-uri (or a remote warehouse) for object-store shuffle",
+                    ))
+                })?;
+                Ok(ResolvedShuffleSpec::Always(ObjectStoreShuffleSpec {
+                    shuffle_uri: uri.to_owned(),
+                    credentials: config.shuffle_credentials.clone(),
+                }))
+            } else if worker_addrs.len() > 1
+                && let Some(uri) = configured_uri
+            {
+                Ok(ResolvedShuffleSpec::AutoMemoryOffload(
+                    ObjectStoreShuffleSpec {
+                        shuffle_uri: uri.to_owned(),
+                        credentials: config.shuffle_credentials.clone(),
+                    },
+                ))
+            } else {
+                Ok(ResolvedShuffleSpec::None)
+            }
+        }
         crate::ShuffleMode::DirectTcp => {
             if tunnel_only_multi {
                 exn::bail!(DistributedError::new(
@@ -209,30 +280,9 @@ fn resolve_object_store_shuffle(
                     "DirectTcp shuffle cannot be used with tunnel-only workers; use --shuffle-mode auto or object_store with --shuffle-uri"
                 ));
             }
-            false
+            Ok(ResolvedShuffleSpec::None)
         }
-    };
-    if !use_object_store {
-        return Ok(None);
     }
-    let uri = config
-        .shuffle_uri
-        .as_deref()
-        .filter(|uri| !uri.trim().is_empty())
-        .ok_or_else(|| {
-            Exn::new(DistributedError::new(
-                ErrorCode::InvalidSql,
-                if tunnel_only_multi && config.shuffle_mode == crate::ShuffleMode::Auto {
-                    "Multi-worker queries on tunnel-only workers require --shuffle-uri (or a remote warehouse) for object-store shuffle"
-                } else {
-                    "ShuffleMode::ObjectStore requires shuffle_uri (--shuffle-uri or remote warehouse)"
-                },
-            ))
-        })?;
-    Ok(Some(ObjectStoreShuffleSpec {
-        shuffle_uri: uri.to_owned(),
-        credentials: config.shuffle_credentials.clone(),
-    }))
 }
 
 pub(super) fn finalize_execution_profile_fields(profile: &mut ExecutionProfile) {
@@ -661,8 +711,10 @@ impl Coordinator {
                         "DistributedTcp requires at least one worker address"
                     ));
                 }
-                let shuffle_spec = resolve_object_store_shuffle(config, worker_addrs)?;
-                let shuffle_cleanup_store = match (&shuffle_spec, &effective_sink_runtime) {
+                let resolved_shuffle = resolve_object_store_shuffle(config, worker_addrs)?;
+                let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
+                let shuffle_cleanup_store = match (resolved_shuffle.spec(), &effective_sink_runtime)
+                {
                     (Some(spec), Some(rt)) => rt
                         .open_query_shuffle_store(
                             &spec.shuffle_uri,
@@ -675,12 +727,15 @@ impl Coordinator {
                 let _shuffle_cleanup = ShuffleJobCleanupGuard {
                     store: shuffle_cleanup_store,
                     job_id,
+                    used: shuffle_used.clone(),
                 };
                 let mut stages = StageExchanges::with_workers(
                     catalog,
                     config.memory_limit_bytes,
                     worker_addrs.len(),
                 );
+                stages.auto_shuffle_spec = resolved_shuffle.auto_offload().cloned();
+                stages.shuffle_used = shuffle_used.clone();
                 stages.parent_cancelled = cancel.as_deref();
 
                 let credit_server = if goose_vector::ScanByteBudget::current()
@@ -746,7 +801,7 @@ impl Coordinator {
                     stages: &stages,
                     config,
                     credit_job: credit_server.as_ref(),
-                    shuffle_spec: shuffle_spec.as_ref(),
+                    shuffle_spec: resolved_shuffle.always(),
                     shuffle_store: _shuffle_cleanup.store.as_ref(),
                     memory_limit_bytes,
                 };
@@ -1003,6 +1058,110 @@ impl Coordinator {
         }
     }
 
+    fn maybe_coalesce_object_store_exchange(
+        eid: u64,
+        part: &Partitioning,
+        out: &OutgoingExchange,
+        completed: &mut CompletedExchange,
+        prof: &mut ExecutionProfileNode,
+        env: &TcpExecEnv<'_>,
+    ) -> Result<(), DistributedError> {
+        let Some(ref object_store) = out.object_store else {
+            return Ok(());
+        };
+        if matches!(part, Partitioning::Single) || completed.committed.is_empty() {
+            return Ok(());
+        }
+        let mut unique_producers: Vec<(u64, u32)> = completed
+            .committed
+            .iter()
+            .map(|r| (r.attempt, r.fragment))
+            .collect();
+        unique_producers.sort_unstable();
+        unique_producers.dedup();
+        let num_producers = unique_producers.len();
+        let workers = env.roster.workers(env.job_id, env.credit_job)?;
+        if workers.len() < 2 {
+            return Ok(());
+        }
+        let num_consumers = workers.len();
+        let Some(groups) = object_store_coalesce_groups(
+            num_producers,
+            num_consumers,
+            completed.total_bytes,
+            env.config.object_store_coalesce_min_producers,
+            env.config.object_store_coalesce_max_cell_bytes,
+        ) else {
+            return Ok(());
+        };
+        let groups = groups.min(workers.len());
+        let mut group_runs: Vec<Vec<crate::distributed::protocol::ChunkRun>> =
+            vec![Vec::new(); groups];
+        for (idx, &(attempt, fragment)) in unique_producers.iter().enumerate() {
+            let g = (idx * groups) / num_producers;
+            for &run in &completed.committed {
+                if run.attempt == attempt && run.fragment == fragment {
+                    group_runs[g].push(run);
+                }
+            }
+        }
+        let coalesce_attempt = super::next_distributed_job_id();
+        if let Some(store) = env.shuffle_store {
+            for g in 0..groups {
+                store.register_attempt(goose_vector::ShuffleSegmentId {
+                    job: env.job_id,
+                    attempt: coalesce_attempt,
+                    fragment: g as u32,
+                });
+            }
+        }
+        let num_buckets = out.num_buckets;
+        let bucket_owners = &out.bucket_owners;
+        let memory_limit_bytes = env.effective_worker_memory_limit_bytes();
+        let deadline = env.config.query_deadline;
+        let per_group = run_workers(
+            &env.stages.failure,
+            env.job_id,
+            &workers,
+            groups,
+            |g, addr| {
+                let msg = WireMessage::CoalesceShuffleSegments {
+                    job_id: env.job_id,
+                    exchange_id: eid,
+                    output_attempt: coalesce_attempt,
+                    output_fragment: g as u32,
+                    num_buckets,
+                    bucket_owners: bucket_owners.clone(),
+                    input_runs: group_runs[g].clone(),
+                    object_store: object_store.clone(),
+                    memory_limit_bytes,
+                    deadline,
+                };
+                match send_rpc_typed(addr, &msg).map_err(|e| (*e).clone())? {
+                    WireMessage::CoalescedShuffleResult { runs } => Ok(runs),
+                    WireMessage::Error {
+                        code,
+                        message,
+                        report,
+                    } => Err(DistributedError {
+                        code,
+                        message,
+                        report,
+                    }),
+                    _ => Err(DistributedError::transport(
+                        "Unexpected shuffle coalescing response",
+                    )),
+                }
+            },
+        )?;
+        let mut coalesced: Vec<_> = per_group.into_iter().flatten().collect();
+        coalesced.sort_by_key(|r| (r.bucket, r.fragment));
+        completed.committed = coalesced;
+        prof.operator
+            .push_str(&format!(" [coalesced {num_producers}->{groups} segments]"));
+        Ok(())
+    }
+
     pub(super) fn run_and_record_exchange(
         input: &PhysicalPlan,
         eid: u64,
@@ -1012,8 +1171,22 @@ impl Coordinator {
         push_estimate: Option<(u64, u64)>,
         env: &TcpExecEnv<'_>,
     ) -> Result<Vec<(u32, KeyRange)>, DistributedError> {
-        let mut out =
-            build_outgoing_exchange(eid, part.clone(), env.worker_addrs.to_vec(), env, false);
+        let auto_offload = should_auto_offload_to_object_store(input, &part, None, env);
+        let object_store_override = auto_offload
+            .then(|| env.stages.auto_shuffle_spec.clone())
+            .flatten();
+        let mut out = build_outgoing_exchange_with_store(
+            eid,
+            part.clone(),
+            env.worker_addrs.to_vec(),
+            env,
+            false,
+            object_store_override,
+        );
+        if out.object_store.is_some() {
+            env.stages.shuffle_used.store(true, Ordering::Release);
+            env.stages.record_object_store_exchange(eid);
+        }
         if !filter_keys.is_empty() {
             let rows =
                 crate::planner::cardinality::estimated_filter_rows(input, env.stages.catalog);
@@ -1032,7 +1205,8 @@ impl Coordinator {
         let budget = env.direct_exchange_budget();
         let retain = env.stages.retain_after_input(input, budget);
         let paired = pipeline.is_some();
-        let direct = push_estimate.is_some()
+        let direct = out.object_store.is_none()
+            && push_estimate.is_some()
             && !retain
             && env.roster.workers(env.job_id, env.credit_job)? == env.worker_addrs
             && env.roster.pin_inboxes(env.worker_addrs);
@@ -1052,6 +1226,17 @@ impl Coordinator {
                     .collect()
             });
         let mut completed = CompletedExchange::from_stage_result(&part, &out, &bucket_stats);
+        if auto_offload {
+            prof.operator.push_str(" [auto object-store offload]");
+        }
+        Self::maybe_coalesce_object_store_exchange(
+            eid,
+            &part,
+            &out,
+            &mut completed,
+            &mut prof,
+            env,
+        )?;
         if let Some(estimate) = push_estimate.filter(|_| direct) {
             completed.check_direct_volume(estimate, env.worker_addrs.len(), budget);
             let next = if completed.retain_next {
@@ -1180,17 +1365,24 @@ impl Coordinator {
             )?;
             Ok::<Option<Arc<[u64]>>, DistributedError>(ready.into_iter().collect())
         };
+        let auto_offload =
+            should_auto_offload_to_object_store(&resolved_prod, &part, Some(cons_plan), env);
         // Neither side may wait while holding a seat needed by its peer. If a worker
-        // cannot admit the whole pair immediately, run the stages in dependency order.
-        let overlap = OverlapStageGuard::run(env, || {
-            let overlap = prepare(true)?;
-            if overlap.is_some() {
-                open_consumer_stream_exchange(env, eid, consumer_workers, producer_workers)?;
-            } else {
-                prepare(false)?;
-            }
-            Ok(overlap)
-        })?;
+        // cannot admit the whole pair immediately, or if memory pressure triggers
+        // auto object-store offload, run the stages in dependency order.
+        let overlap = if auto_offload {
+            None
+        } else {
+            OverlapStageGuard::run(env, || {
+                let overlap = prepare(true)?;
+                if overlap.is_some() {
+                    open_consumer_stream_exchange(env, eid, consumer_workers, producer_workers)?;
+                } else {
+                    prepare(false)?;
+                }
+                Ok(overlap)
+            })?
+        };
         if let Some(instances) = &overlap {
             prod_inputs.reserved_stage = Some((producer_stage, instances.clone()));
             if let Some(tails) = &env.stages.task_tails {
@@ -1202,15 +1394,22 @@ impl Coordinator {
                 }
             }
         }
-        let prod_out = build_outgoing_exchange(
+        let prod_out = build_outgoing_exchange_with_store(
             eid,
             part.clone(),
             env.worker_addrs[..consumer_workers].to_vec(),
             env,
             overlap.is_some(),
+            auto_offload
+                .then(|| env.stages.auto_shuffle_spec.clone())
+                .flatten(),
         );
+        if prod_out.object_store.is_some() {
+            env.stages.shuffle_used.store(true, Ordering::Release);
+            env.stages.record_object_store_exchange(eid);
+        }
         let Some(instances) = overlap else {
-            let ((_, profile, stats), _) = Self::dispatch_tcp(
+            let ((_, mut profile, stats), _) = Self::dispatch_tcp(
                 &resolved_prod,
                 env,
                 Some(prod_out.clone()),
@@ -1218,11 +1417,20 @@ impl Coordinator {
                 Some(producer_scans),
                 None,
             )?;
-            env.stages.record_exchange_profile(eid, profile);
-            env.stages.record_completed_exchange(
+            let mut completed = CompletedExchange::from_stage_result(&part, &prod_out, &stats);
+            if auto_offload {
+                profile.operator.push_str(" [auto object-store offload]");
+            }
+            Self::maybe_coalesce_object_store_exchange(
                 eid,
-                CompletedExchange::from_stage_result(&part, &prod_out, &stats),
-            );
+                &part,
+                &prod_out,
+                &mut completed,
+                &mut profile,
+                env,
+            )?;
+            env.stages.record_exchange_profile(eid, profile);
+            env.stages.record_completed_exchange(eid, completed);
             let inputs = plan_stage_inputs(
                 cons_plan,
                 false,
@@ -1482,9 +1690,9 @@ impl Coordinator {
         let retained_output = matches!(stage_plan, PhysicalPlan::OrderedProducer { .. })
             || env.config.stage_execution_mode != StageExecutionMode::Interactive
             || env.shuffle_spec.is_some()
-            || outgoing
-                .as_ref()
-                .is_some_and(|out| out.exchange_id & SHARED_EXCHANGE != 0);
+            || outgoing.as_ref().is_some_and(|out| {
+                out.object_store.is_some() || out.exchange_id & SHARED_EXCHANGE != 0
+            });
         let stream_results = sink.is_none() && outgoing.is_none() && env.output.is_some();
         let materialized = sink.is_none()
             && retained_output
@@ -1529,6 +1737,30 @@ impl Coordinator {
             if !materialized && pinned.is_none() {
                 env.roster.refresh_inputs(env, &mut incoming_exchanges)?;
             }
+            let (incoming_shuffle, incoming_object_store_exchanges) =
+                if let Some(spec) = env.shuffle_spec {
+                    (Some(spec.clone()), Vec::new())
+                } else if let Some(ref spec) = env.stages.auto_shuffle_spec {
+                    let mut offloaded: Vec<u64> = incoming_exchanges
+                        .iter()
+                        .filter(|s| env.stages.is_object_store_exchange(s.exchange_id))
+                        .map(|s| s.exchange_id)
+                        .collect();
+                    offloaded.sort_unstable();
+                    offloaded.dedup();
+                    if offloaded.is_empty() {
+                        (None, Vec::new())
+                    } else if incoming_exchanges
+                        .iter()
+                        .all(|s| env.stages.is_object_store_exchange(s.exchange_id))
+                    {
+                        (Some(spec.clone()), Vec::new())
+                    } else {
+                        (Some(spec.clone()), offloaded)
+                    }
+                } else {
+                    (None, Vec::new())
+                };
             // These messages have the same stage envelope and distinct output
             // payloads. A write stage is always sent once to its assigned worker.
             macro_rules! request {
@@ -1540,7 +1772,8 @@ impl Coordinator {
                 plan: stage_plan.clone(),
                 stage_scans: stage_scans.clone(),
                 $($name: $value),+,
-                incoming_shuffle: env.shuffle_spec.cloned(),
+                incoming_shuffle,
+                incoming_object_store_exchanges,
                 incoming_exchanges,
                 split_policy: Some(split_policy.clone()),
                 deadline: env.config.query_deadline,

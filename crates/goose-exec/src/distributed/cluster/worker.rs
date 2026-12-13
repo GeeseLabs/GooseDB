@@ -1168,6 +1168,52 @@ fn dispatch_worker_request(
             Ok(outcome_json) => WireMessage::CompactionTaskResult { outcome_json },
             Err(e) => io_err(e),
         },
+        WireMessage::CoalesceShuffleSegments {
+            job_id,
+            exchange_id,
+            output_attempt,
+            output_fragment,
+            num_buckets,
+            bucket_owners,
+            input_runs,
+            object_store,
+            memory_limit_bytes,
+            deadline,
+        } => {
+            let _deadline_guard = deadline.enter();
+            let run = || -> Result<WireMessage, DistributedError> {
+                let cancelled = state.inbox.flag(job_id)?;
+                let mut store = open_worker_shuffle_store(
+                    state.storage.as_ref(),
+                    &object_store,
+                    cancelled.clone(),
+                )?;
+                if let Some(recorder) = state.inbox.shuffle_profile(job_id) {
+                    let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {
+                        exchange: exchange_id,
+                        sender: None,
+                        receiver: Some(output_fragment),
+                    });
+                    store = crate::metrics::shuffle::observe_store(&store, Some(peer));
+                }
+                let pool = state.job_stage_pool(job_id, memory_limit_bytes);
+                let runs = crate::distributed::packed::coalesce_segments(
+                    crate::distributed::packed::CoalesceRequest {
+                        store: &store,
+                        job: job_id,
+                        input_runs: &input_runs,
+                        output_attempt,
+                        output_fragment,
+                        num_buckets,
+                        bucket_owners: &bucket_owners,
+                        pool: &pool,
+                        cancelled: &cancelled,
+                    },
+                )?;
+                Ok(WireMessage::CoalescedShuffleResult { runs })
+            };
+            run().unwrap_or_else(WireMessage::from_distributed)
+        }
         other => WireMessage::error(
             ErrorCode::Internal,
             format!("Unexpected message on worker: {other:?}"),
@@ -1305,6 +1351,7 @@ struct WorkerStageEnvParams<'a> {
     plan: &'a mut PhysicalPlan,
     stage_scans: &'a [EncodedStageScan],
     incoming_shuffle: Option<&'a ObjectStoreShuffleSpec>,
+    incoming_object_store_exchanges: &'a [u64],
     incoming_exchanges: &'a [IncomingExchangeSpec],
     stage_memory_limit_bytes: Option<u64>,
     outgoing: Option<&'a OutgoingExchange>,
@@ -1389,9 +1436,16 @@ fn prepare_worker_stage_env(
     let root = state.memory.limit_bytes();
     let reserved = state.retained.pool_reserved_bytes();
     let mut retained_hot = shuffle_overlap(root, limit, headroom, reserved);
+    let has_direct_inputs = params.incoming_shuffle.is_none()
+        || (!params.incoming_object_store_exchanges.is_empty()
+            && params.incoming_exchanges.iter().any(|s| {
+                !params
+                    .incoming_object_store_exchanges
+                    .contains(&s.exchange_id)
+            }));
     if retained_hot > 0
         && needs_exchange
-        && params.incoming_shuffle.is_none()
+        && has_direct_inputs
         && let Some(spill) = stage_spill.as_deref()
     {
         let required = join_working_set(params.plan, params.incoming_exchanges);
@@ -1401,6 +1455,13 @@ fn prepare_worker_stage_env(
             let attempts = params
                 .incoming_exchanges
                 .iter()
+                .filter(|input| {
+                    params.incoming_shuffle.is_none()
+                        || (!params.incoming_object_store_exchanges.is_empty()
+                            && !params
+                                .incoming_object_store_exchanges
+                                .contains(&input.exchange_id))
+                })
                 .flat_map(|input| {
                     input
                         .committed
@@ -1446,6 +1507,7 @@ fn prepare_worker_stage_env(
         needs_exchange,
         cancelled: &cancelled,
         incoming_shuffle: params.incoming_shuffle,
+        incoming_object_store_exchanges: params.incoming_object_store_exchanges,
         incoming_exchanges: params.incoming_exchanges,
         stage_ttff_ns: params.stage_ttff_ns,
     })?;
@@ -1541,6 +1603,7 @@ fn execute_worker_stage(
         mut plan,
         stage_scans,
         incoming_shuffle,
+        incoming_object_store_exchanges,
         incoming_exchanges,
         split_policy,
         memory_limit_bytes,
@@ -1553,6 +1616,7 @@ fn execute_worker_stage(
         mut plan,
         stage_scans,
         incoming_shuffle,
+        incoming_object_store_exchanges,
         incoming_exchanges,
         split_policy,
         memory_limit_bytes,
@@ -1570,6 +1634,7 @@ fn execute_worker_stage(
             plan: &mut plan,
             stage_scans: &stage_scans,
             incoming_shuffle: incoming_shuffle.as_ref(),
+            incoming_object_store_exchanges: &incoming_object_store_exchanges,
             incoming_exchanges: &incoming_exchanges,
             stage_memory_limit_bytes: memory_limit_bytes,
             outgoing: outgoing.as_ref(),
