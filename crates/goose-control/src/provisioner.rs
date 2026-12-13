@@ -21,19 +21,27 @@ use serde::Serialize;
 use crate::ControlError;
 use crate::WorkerLifecycleState;
 
-/// A point-in-time view for external controllers. The pool decides when
-/// leases have ended and a draining registration can be released.
-#[derive(Serialize)]
-pub(crate) struct ProvisioningPlan<'a> {
-    pub coordinator_id: &'a str,
+/// Authoritative point-in-time pool reconciliation plan shared by
+/// `GET /api/v1/autoscaler/plan`, webhook notifications, and local supervisors.
+///
+/// The pool decides when leases have ended and a draining worker registration
+/// can be safely released (`releasable == true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisioningPlan {
+    #[serde(default)]
+    pub coordinator_id: String,
     pub desired_workers: usize,
     pub min_workers: usize,
     pub max_workers: usize,
     pub workers: Vec<PoolWorker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_http_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle_uri: Option<String>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct PoolWorker {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolWorker {
     pub worker_id: String,
     #[serde(with = "crate::cluster::generation_json")]
     pub generation: u64,
@@ -41,19 +49,9 @@ pub(crate) struct PoolWorker {
     pub releasable: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesiredPoolState {
-    pub desired_workers: usize,
-    pub min_workers: usize,
-    pub max_workers: usize,
-    pub drain_worker_ids: Vec<String>,
-    pub coordinator_http_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shuffle_uri: Option<String>,
-}
-
-/// Delivers absolute demand. Acceptance does not admit a worker to query
-/// execution. Membership and health checks remain the coordinator's job.
+/// Consumes authoritative [`ProvisioningPlan`] updates from the coordinator pool.
+/// Acceptance does not admit a worker to query execution; membership and health
+/// checks remain the coordinator's job.
 pub trait WorkerProvisioner: Send + Sync {
     fn name(&self) -> &'static str;
     /// Optional periodic reconciliation interval (e.g., to reap supervised local children).
@@ -63,7 +61,7 @@ pub trait WorkerProvisioner: Send + Sync {
     }
     fn reconcile<'a>(
         &'a self,
-        desired: &'a DesiredPoolState,
+        plan: &'a ProvisioningPlan,
     ) -> BoxFuture<'a, exn::Result<(), ControlError>>;
 }
 
@@ -74,7 +72,7 @@ impl WorkerProvisioner for ManualProvisioner {
     }
     fn reconcile<'a>(
         &'a self,
-        _: &'a DesiredPoolState,
+        _: &'a ProvisioningPlan,
     ) -> BoxFuture<'a, exn::Result<(), ControlError>> {
         Box::pin(async { Ok(()) })
     }
@@ -115,11 +113,11 @@ impl WorkerProvisioner for WebhookProvisioner {
     }
     fn reconcile<'a>(
         &'a self,
-        desired: &'a DesiredPoolState,
+        plan: &'a ProvisioningPlan,
     ) -> BoxFuture<'a, exn::Result<(), ControlError>> {
         Box::pin(async move {
             let response = if let Some(ref tok) = self.token {
-                let body = serde_json::to_vec(desired)
+                let body = serde_json::to_vec(plan)
                     .map_err(|e| ControlError::internal(format!("Webhook encode error: {e}")))?;
                 let auth = format!("Bearer {tok}");
                 crate::http_request(
@@ -139,7 +137,7 @@ impl WorkerProvisioner for WebhookProvisioner {
                     ))
                 })?
             } else {
-                crate::http_post_json(&self.url, desired)
+                crate::http_post_json(&self.url, plan)
                     .await
                     .map_err(|error| {
                         ControlError::transport(format!(

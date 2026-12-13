@@ -144,7 +144,7 @@ curl -fsS "$GOOSE_ENDPOINT/api/v1/autoscaler/metrics"
 
 作业的 `needed_workers` 描述本次需求。池的 `desired_workers` 描述希望维持的总容量。预热时前者可以为零，后者可以大于零。申请资源的时间 `provisioning_ms` 已包含在 `pool_wait_ms` 中。详见[作业字段](/reference/api/protocols-and-console)。
 
-`manual` 模式发布容量需求，`webhook` 模式把它推给外部服务。控制器应对照已有实例和目标总数增减进程，并能重复处理相同的 `drain_worker_ids`。空闲超时只会把多余的 Worker 标记为排空。确认进程已退出，请检查进程管理器或容器状态。
+`manual` 模式在 `GET /api/v1/autoscaler/plan` 暴露容量计划，`webhook` 模式向外部服务推送同一份 `ProvisioningPlan`（包含 `coordinator_id`、`desired_workers` 以及每个 Worker 的 `generation` 与 `releasable`）。控制器应对照 `desired_workers` 扩容，并仅回收标记为 `releasable: true` 的排空实例。空闲超时只会把多余的 Worker 标记为排空。确认进程已退出，请检查进程管理器或容器状态。
 
 要在本机持续运行一个控制器，或为算力服务编写适配器，请看[接入弹性算力服务](/zh/guide/cluster/provisioning)。
 

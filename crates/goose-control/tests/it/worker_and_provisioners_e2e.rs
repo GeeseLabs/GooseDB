@@ -24,11 +24,13 @@ use asyncband::shutdown as async_shutdown;
 use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_control::DesiredPoolState;
 use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
+use goose_control::PoolWorker;
+use goose_control::ProvisioningPlan;
 use goose_control::RoutingMode;
 use goose_control::WebhookProvisioner;
+use goose_control::WorkerLifecycleState;
 use goose_control::WorkerProvisioner;
 use goose_exec::ShuffleMode;
 use goose_io::StreamingParquetWriter;
@@ -532,17 +534,23 @@ async fn start_capture_http_server(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manual_and_authenticated_webhook_provisioners() {
-    let desired = DesiredPoolState {
+    let plan = ProvisioningPlan {
+        coordinator_id: "coord-42".into(),
         desired_workers: 2,
         min_workers: 0,
         max_workers: 8,
-        drain_worker_ids: vec!["goose-worker-7c9f-abc".into()],
-        coordinator_http_url: "http://goose-coordinator:8080".into(),
+        workers: vec![PoolWorker {
+            worker_id: "goose-worker-7c9f-abc".into(),
+            generation: 7,
+            state: WorkerLifecycleState::Draining,
+            releasable: true,
+        }],
+        coordinator_http_url: Some("http://goose-coordinator:8080".into()),
         shuffle_uri: Some("s3://worker-bucket/_goose_shuffle".into()),
     };
 
     goose_control::ManualProvisioner
-        .reconcile(&desired)
+        .reconcile(&plan)
         .await
         .unwrap();
     let wh_reqs = Arc::new(Mutex::new(Vec::new()));
@@ -552,10 +560,7 @@ async fn manual_and_authenticated_webhook_provisioners() {
         Some("webhook-secret-42".into()),
     );
     assert_eq!(webhook.name(), "webhook");
-    webhook
-        .reconcile(&desired)
-        .await
-        .expect("webhook reconcile");
+    webhook.reconcile(&plan).await.expect("webhook reconcile");
 
     let wh_recorded = wh_reqs.lock().unwrap().clone();
     assert_eq!(wh_recorded.len(), 1);
@@ -568,10 +573,16 @@ async fn manual_and_authenticated_webhook_provisioners() {
             .map(String::as_str),
         Some("Bearer webhook-secret-42")
     );
+    assert_eq!(wh_recorded[0].body["coordinator_id"], json!("coord-42"));
     assert_eq!(wh_recorded[0].body["desired_workers"], json!(2));
     assert_eq!(
-        wh_recorded[0].body["drain_worker_ids"],
-        json!(["goose-worker-7c9f-abc"])
+        wh_recorded[0].body["workers"],
+        json!([{
+            "worker_id": "goose-worker-7c9f-abc",
+            "generation": "7",
+            "state": "Draining",
+            "releasable": true
+        }])
     );
     assert_eq!(
         wh_recorded[0].body["coordinator_http_url"],

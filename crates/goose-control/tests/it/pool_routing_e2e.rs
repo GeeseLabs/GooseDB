@@ -29,11 +29,11 @@ use fastant::Instant;
 use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_control::DesiredPoolState;
 use goose_control::JobRequest;
 use goose_control::JobState;
 use goose_control::ManualProvisioner;
 use goose_control::PoolConfig;
+use goose_control::ProvisioningPlan;
 use goose_control::RoutingMode;
 use goose_control::WorkerLifecycleState;
 use goose_control::WorkerProvisioner;
@@ -57,7 +57,7 @@ const AK: &str = "elastic-ak";
 const SK: &str = "elastic-sk";
 
 struct RecordingProvisioner {
-    observed: Arc<Mutex<Vec<DesiredPoolState>>>,
+    observed: Arc<Mutex<Vec<ProvisioningPlan>>>,
 }
 
 impl WorkerProvisioner for RecordingProvisioner {
@@ -67,10 +67,10 @@ impl WorkerProvisioner for RecordingProvisioner {
 
     fn reconcile<'a>(
         &'a self,
-        desired: &'a DesiredPoolState,
+        plan: &'a ProvisioningPlan,
     ) -> BoxFuture<'a, exn::Result<(), ControlError>> {
         let observed = Arc::clone(&self.observed);
-        let snap = desired.clone();
+        let snap = plan.clone();
         Box::pin(async move {
             observed.lock().unwrap().push(snap);
             Ok(())

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use goose_control::ControlError;
 use goose_control::ControlPlane;
-use goose_control::DesiredPoolState;
+use goose_control::ProvisioningPlan;
 use goose_control::WorkerProvisioner;
 use goose_exec::ExecutionConfig;
 use goose_exec::WorkerNode;
@@ -47,13 +47,15 @@ struct LocalWorkers {
 }
 
 impl LocalWorkers {
-    fn apply(&self, desired: &DesiredPoolState) -> exn::Result<(), ControlError> {
+    fn apply(&self, plan: &ProvisioningPlan) -> exn::Result<(), ControlError> {
         let mut workers = self.workers.lock();
-        for id in &desired.drain_worker_ids {
-            if workers.get(id).is_some_and(|w| w.active_tasks() == 0)
-                && self.control.cluster.is_worker_releasable(id)
+        for w in &plan.workers {
+            if w.releasable
+                && workers
+                    .get(&w.worker_id)
+                    .is_some_and(|n| n.active_tasks() == 0)
             {
-                workers.remove(id);
+                workers.remove(&w.worker_id);
             }
         }
         for (id, worker) in workers.iter() {
@@ -71,7 +73,7 @@ impl LocalWorkers {
                 )?;
             }
         }
-        while workers.len() < desired.desired_workers {
+        while workers.len() < plan.desired_workers {
             let id = format!("local-{}", goose_io::new_run_id());
             let config = ExecutionConfig::default()
                 .with_num_drivers(self.limits.threads)
@@ -104,12 +106,12 @@ impl WorkerProvisioner for LocalProvisioner {
 
     fn reconcile<'a>(
         &'a self,
-        desired: &'a DesiredPoolState,
+        plan: &'a ProvisioningPlan,
     ) -> goose_io::BoxFuture<'a, exn::Result<(), ControlError>> {
         let state = self.0.clone();
-        let desired = desired.clone();
+        let plan = plan.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || state.apply(&desired))
+            tokio::task::spawn_blocking(move || state.apply(&plan))
                 .await
                 .map_err(|err| ControlError::internal(format!("Local worker task failed: {err}")))?
         })
@@ -145,24 +147,31 @@ mod tests {
             spill_dir: dir.path().join("spill"),
             workers: Mutex::default(),
         };
-        let mut desired = DesiredPoolState {
+        let mut plan = ProvisioningPlan {
+            coordinator_id: String::new(),
             desired_workers: 1,
             min_workers: 0,
             max_workers: 1,
-            drain_worker_ids: vec![],
-            coordinator_http_url: String::new(),
+            workers: vec![],
+            coordinator_http_url: None,
             shuffle_uri: None,
         };
-        nodes.apply(&desired).unwrap();
-        nodes.apply(&desired).unwrap();
+        nodes.apply(&plan).unwrap();
+        nodes.apply(&plan).unwrap();
         let active = control.cluster.healthy_workers();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].cpu_cores, 1);
         let id = active[0].worker_id.clone();
+        let generation = active[0].generation;
         control.cluster.drain_worker(&id).unwrap();
-        desired.desired_workers = 0;
-        desired.drain_worker_ids.push(id);
-        nodes.apply(&desired).unwrap();
+        plan.desired_workers = 0;
+        plan.workers.push(goose_control::PoolWorker {
+            worker_id: id,
+            generation,
+            state: goose_control::WorkerLifecycleState::Draining,
+            releasable: true,
+        });
+        nodes.apply(&plan).unwrap();
         assert!(nodes.workers.lock().is_empty());
     }
 }

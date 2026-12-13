@@ -65,7 +65,7 @@ After dispatch, `progress.routing_reason` describes the decision.
 
 - `Joining` and `Healthy` count toward the target. Only healthy workers can receive query work. Count resources still starting in the provider inventory as well, deduplicating by worker ID.
 - `Draining` blocks new work. `releasable` is true only after active tasks, pool slots and maintenance leases are clear. The generation is an opaque decimal string. Act only on an owned resource with the same worker identity. Omitted or offline workers have no release authorization.
-- The snapshot excludes credentials and bootstrap settings. Configure worker networking and internal authentication with the provider. Existing webhook and metrics payloads are unchanged.
+- The `GET /api/v1/autoscaler/plan` snapshot excludes credentials and bootstrap settings; configure worker networking and internal authentication with the provider. `webhook` pushes the same `ProvisioningPlan` schema with optional `coordinator_http_url` and `shuffle_uri` bootstrap fields.
 
 ### Job Control Guarantees
 

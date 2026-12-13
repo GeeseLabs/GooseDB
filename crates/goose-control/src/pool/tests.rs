@@ -140,7 +140,7 @@ fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
             });
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while p.metrics_for(&c.list_workers()).queued != 2 {
+        while p.metrics_for(&c, &c.list_workers()).queued != 2 {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
@@ -564,10 +564,26 @@ async fn webhook_retries_and_sends_exact_lifo_ids_and_warm_minimum() {
         let mut body = vec![0; len];
         r.read_exact(&mut body).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["desired_workers"], serde_json::json!(1));
+        assert_eq!(payload["min_workers"], serde_json::json!(1));
+        assert_eq!(payload["max_workers"], serde_json::json!(3));
         assert_eq!(
-            payload,
-            serde_json::json!({"desired_workers":1,"min_workers":1,"max_workers":3,"coordinator_http_url":"http://coordinator","drain_worker_ids":["new","middle"]})
+            payload["coordinator_http_url"],
+            serde_json::json!("http://coordinator")
         );
+        let workers = payload["workers"].as_array().unwrap();
+        let releasable: Vec<&str> = workers
+            .iter()
+            .filter(|w| w["releasable"] == serde_json::json!(true))
+            .map(|w| w["worker_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(releasable, vec!["middle", "new"]);
+        let healthy: Vec<&str> = workers
+            .iter()
+            .filter(|w| w["state"] == serde_json::json!("Healthy"))
+            .map(|w| w["worker_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(healthy, vec!["old"]);
         sock.write_all(
             format!("HTTP/1.1 {code} Response\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 .as_bytes(),
