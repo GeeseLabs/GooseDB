@@ -519,20 +519,142 @@ fn effective_stage_memory_limit(
         .min()
 }
 
-fn find_skew_splittable_join(plan: &PhysicalPlan) -> Option<(&PhysicalPlan, &PhysicalPlan)> {
-    fn walk(plan: &PhysicalPlan, saw_join: bool) -> Option<(&PhysicalPlan, &PhysicalPlan)> {
+fn collect_skew_splittable_hash_inputs(
+    plan: &PhysicalPlan,
+    exchange_to_stage: &HashMap<u64, usize>,
+    stages: &[StageSpec],
+) -> Vec<usize> {
+    fn is_hash_stage(
+        eid: u64,
+        exchange_to_stage: &HashMap<u64, usize>,
+        stages: &[StageSpec],
+    ) -> Option<usize> {
+        let &idx = exchange_to_stage.get(&eid)?;
+        matches!(stages[idx].partitioning, Partitioning::Hash(..)).then_some(idx)
+    }
+
+    fn is_broadcast_stage(
+        plan: &PhysicalPlan,
+        exchange_to_stage: &HashMap<u64, usize>,
+        stages: &[StageSpec],
+    ) -> bool {
+        direct_exchange_source(plan)
+            .and_then(|eid| exchange_to_stage.get(&eid))
+            .is_some_and(|&idx| matches!(stages[idx].partitioning, Partitioning::Broadcast))
+    }
+
+    fn push_unique(dst: &mut Vec<usize>, idx: usize) {
+        if !dst.contains(&idx) {
+            dst.push(idx);
+        }
+    }
+
+    #[stacksafe::stacksafe]
+    fn collect_build_hashes(
+        plan: &PhysicalPlan,
+        exchange_to_stage: &HashMap<u64, usize>,
+        stages: &[StageSpec],
+        out: &mut Vec<usize>,
+    ) -> bool {
+        match plan {
+            PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+                if let Some(&idx) = exchange_to_stage.get(exchange_id) {
+                    match stages[idx].partitioning {
+                        Partitioning::Hash(..) => {
+                            push_unique(out, idx);
+                            true
+                        }
+                        Partitioning::Broadcast => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Unnest { input, .. }
+            | PhysicalPlan::Expand { input, .. } => {
+                collect_build_hashes(input, exchange_to_stage, stages, out)
+            }
+            PhysicalPlan::HashAgg {
+                input,
+                mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
+                ..
+            }
+            | PhysicalPlan::Distinct {
+                input,
+                partial: true,
+            }
+            | PhysicalPlan::Window {
+                input,
+                partial: true,
+                ..
+            } => collect_build_hashes(input, exchange_to_stage, stages, out),
+            PhysicalPlan::HashJoin {
+                left,
+                right,
+                join_type,
+                on,
+                ..
+            } => {
+                if is_broadcast_stage(right, exchange_to_stage, stages) {
+                    return matches!(
+                        join_type,
+                        goose_ir::JoinType::Inner
+                            | goose_ir::JoinType::Left
+                            | goose_ir::JoinType::LeftSemi
+                            | goose_ir::JoinType::LeftAnti
+                            | goose_ir::JoinType::LeftMarkIn
+                            | goose_ir::JoinType::Cross
+                    ) && collect_build_hashes(left, exchange_to_stage, stages, out);
+                }
+                if is_broadcast_stage(left, exchange_to_stage, stages) {
+                    return matches!(
+                        join_type,
+                        goose_ir::JoinType::Inner
+                            | goose_ir::JoinType::Right
+                            | goose_ir::JoinType::RightSemi
+                            | goose_ir::JoinType::Cross
+                    ) && collect_build_hashes(right, exchange_to_stage, stages, out);
+                }
+                !on.is_empty()
+                    && matches!(
+                        join_type,
+                        goose_ir::JoinType::Inner
+                            | goose_ir::JoinType::Left
+                            | goose_ir::JoinType::LeftSemi
+                            | goose_ir::JoinType::LeftAnti
+                            | goose_ir::JoinType::LeftMarkIn
+                    )
+                    && collect_build_hashes(left, exchange_to_stage, stages, out)
+                    && collect_build_hashes(right, exchange_to_stage, stages, out)
+            }
+            _ => false,
+        }
+    }
+
+    #[stacksafe::stacksafe]
+    fn walk(
+        plan: &PhysicalPlan,
+        saw_join: bool,
+        exchange_to_stage: &HashMap<u64, usize>,
+        stages: &[StageSpec],
+        builds: &mut Vec<usize>,
+    ) -> Option<usize> {
         match plan {
             PhysicalPlan::Filter { input, .. }
             | PhysicalPlan::Project { input, .. }
             | PhysicalPlan::Unnest { input, .. }
-            | PhysicalPlan::Expand { input, .. } => walk(input, saw_join),
+            | PhysicalPlan::Expand { input, .. } => {
+                walk(input, saw_join, exchange_to_stage, stages, builds)
+            }
             PhysicalPlan::Sort { input, .. }
             | PhysicalPlan::TopN { input, .. }
             | PhysicalPlan::Limit { input, skip: 0, .. }
             | PhysicalPlan::Distinct {
                 input,
                 partial: true,
-                ..
             }
             | PhysicalPlan::Window {
                 input,
@@ -542,42 +664,95 @@ fn find_skew_splittable_join(plan: &PhysicalPlan) -> Option<(&PhysicalPlan, &Phy
             | PhysicalPlan::Sink { input, .. }
                 if !saw_join =>
             {
-                walk(input, false)
+                walk(input, false, exchange_to_stage, stages, builds)
             }
             PhysicalPlan::HashAgg {
                 input,
                 mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
                 ..
-            } if !saw_join => walk(input, false),
+            } if !saw_join => walk(input, false, exchange_to_stage, stages, builds),
             PhysicalPlan::HashJoin {
                 left,
                 right,
-                join_type:
-                    goose_ir::JoinType::Inner
-                    | goose_ir::JoinType::Left
-                    | goose_ir::JoinType::LeftSemi
-                    | goose_ir::JoinType::LeftAnti
-                    | goose_ir::JoinType::LeftMarkIn,
+                join_type,
+                on,
                 ..
             } => {
-                if direct_exchange_source(left).is_some() && direct_exchange_source(right).is_some()
-                {
-                    Some((left.as_ref(), right.as_ref()))
-                } else {
-                    walk(left, true)
+                if is_broadcast_stage(right, exchange_to_stage, stages) {
+                    if !matches!(
+                        join_type,
+                        goose_ir::JoinType::Inner
+                            | goose_ir::JoinType::Left
+                            | goose_ir::JoinType::LeftSemi
+                            | goose_ir::JoinType::LeftAnti
+                            | goose_ir::JoinType::LeftMarkIn
+                            | goose_ir::JoinType::Cross
+                    ) {
+                        return None;
+                    }
+                    return walk(left, true, exchange_to_stage, stages, builds);
                 }
+                if is_broadcast_stage(left, exchange_to_stage, stages) {
+                    if !matches!(
+                        join_type,
+                        goose_ir::JoinType::Inner
+                            | goose_ir::JoinType::Right
+                            | goose_ir::JoinType::RightSemi
+                            | goose_ir::JoinType::Cross
+                    ) {
+                        return None;
+                    }
+                    return walk(right, true, exchange_to_stage, stages, builds);
+                }
+                if on.is_empty()
+                    || !matches!(
+                        join_type,
+                        goose_ir::JoinType::Inner
+                            | goose_ir::JoinType::Left
+                            | goose_ir::JoinType::LeftSemi
+                            | goose_ir::JoinType::LeftAnti
+                            | goose_ir::JoinType::LeftMarkIn
+                    )
+                {
+                    return None;
+                }
+                let mut r_builds = Vec::new();
+                if !collect_build_hashes(right, exchange_to_stage, stages, &mut r_builds)
+                    || r_builds.is_empty()
+                {
+                    return None;
+                }
+                for idx in r_builds {
+                    push_unique(builds, idx);
+                }
+                walk(left, true, exchange_to_stage, stages, builds)
+            }
+            PhysicalPlan::ExchangeSource { exchange_id, .. } if saw_join => {
+                is_hash_stage(*exchange_id, exchange_to_stage, stages)
             }
             _ => None,
         }
     }
-    walk(plan, false)
+
+    let mut builds = Vec::new();
+    let Some(probe_idx) = walk(plan, false, exchange_to_stage, stages, &mut builds) else {
+        return Vec::new();
+    };
+    if builds.contains(&probe_idx) {
+        return Vec::new();
+    }
+    let mut all = Vec::with_capacity(1 + builds.len());
+    all.push(probe_idx);
+    all.extend(builds);
+    all
 }
 
-/// Marks hash exchange stages that feed a skew-splittable `HashJoin` when either side can reach
-/// the AQE skew bucket threshold or has low static cardinality confidence. Keeping those inputs
+/// Marks hash exchange stages along a skew-splittable join spine (including chained co-partitioned
+/// hash builds and broadcast-joined hash probes) when any participating input can reach the AQE
+/// skew bucket threshold or has low static cardinality confidence. Keeping those inputs
 /// materialized (replayable) rather than direct-pushed unlocks runtime skew splitting and
 /// zero-redistribution bucket coalescing in `Auto` mode without penalizing tiny joins or
-/// non-splittable co-partitioned `HashAgg(Single)` stages.
+/// non-splittable stages.
 fn mark_aqe_skew_join_inputs(
     plan: &PhysicalPlan,
     exchange_to_stage: &HashMap<u64, usize>,
@@ -589,34 +764,18 @@ fn mark_aqe_skew_join_inputs(
     if skew_min_bytes == 0 {
         return;
     }
-    let Some((left, right)) = find_skew_splittable_join(plan) else {
-        return;
-    };
-    let (Some(l_eid), Some(r_eid)) = (direct_exchange_source(left), direct_exchange_source(right))
-    else {
-        return;
-    };
-    if l_eid == r_eid {
+    let hash_inputs = collect_skew_splittable_hash_inputs(plan, exchange_to_stage, stages);
+    if hash_inputs.is_empty() {
         return;
     }
-    let (Some(&l_idx), Some(&r_idx)) =
-        (exchange_to_stage.get(&l_eid), exchange_to_stage.get(&r_eid))
-    else {
-        return;
-    };
-    if !matches!(stages[l_idx].partitioning, Partitioning::Hash(..))
-        || !matches!(stages[r_idx].partitioning, Partitioning::Hash(..))
-    {
-        return;
-    }
-    let (l_est, r_est) = (estimates[l_idx], estimates[r_idx]);
-    let eligible = l_est.low_confidence
-        || r_est.low_confidence
-        || l_est.output_bytes.is_none_or(|b| b >= skew_min_bytes)
-        || r_est.output_bytes.is_none_or(|b| b >= skew_min_bytes);
+    let eligible = hash_inputs.iter().any(|&idx| {
+        let est = estimates[idx];
+        est.low_confidence || est.output_bytes.is_none_or(|b| b >= skew_min_bytes)
+    });
     if eligible {
-        replay_needed[l_idx] = true;
-        replay_needed[r_idx] = true;
+        for idx in hash_inputs {
+            replay_needed[idx] = true;
+        }
     }
 }
 
@@ -1317,6 +1476,7 @@ impl StageDag {
                         env.config.aqe_enabled,
                     );
                 if materialize {
+                    available[source] = false;
                     materialized_barriers[source] = true;
                     auto_barriers += 1;
                 } else {
@@ -1378,6 +1538,7 @@ impl StageDag {
                         env.config.aqe_enabled,
                     );
                 if materialize {
+                    available[source] = false;
                     if !materialized_barriers[source] {
                         materialized_barriers[source] = true;
                         auto_barriers += 1;
@@ -2797,6 +2958,87 @@ mod tests {
             &mut replay,
         );
         assert_eq!(replay, [true, true]);
+
+        // Chained co-partitioned hash joins `((A ⋈ B) ⋈ C)` protect ALL three hash inputs
+        // along the spine so an outer build is not direct-pushed into a non-replayable inbox.
+        let mut stages3 = vec![empty_stage(10), empty_stage(11), empty_stage(12)];
+        for s in &mut stages3 {
+            s.partitioning = Partitioning::Hash(vec![col("k")], 4);
+        }
+        let ex3 = HashMap::from([(10, 0), (11, 1), (12, 2)]);
+        let ests3 = vec![
+            StageMemoryEstimate {
+                output_bytes: Some(64 * 1024),
+                ..Default::default()
+            },
+            StageMemoryEstimate {
+                output_bytes: Some(4 * 1024),
+                ..Default::default()
+            },
+            StageMemoryEstimate {
+                output_bytes: Some(4 * 1024),
+                ..Default::default()
+            },
+        ];
+        let inner_ab = make_join(JoinType::Inner);
+        let chained_abc = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(inner_ab.clone()),
+            right: Box::new(PhysicalPlan::ExchangeSource {
+                exchange_id: 12,
+                schema: schema.clone(),
+                has_filter_or_reduction: false,
+                estimated_base_rows: None,
+            }),
+            join_type: JoinType::Left,
+            on: vec![(col("k"), col("k"))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: inner_ab.schema().merge(&schema),
+            output_projection: None,
+        };
+        let mut replay3 = vec![false; 3];
+        mark_aqe_skew_join_inputs(
+            &chained_abc,
+            &ex3,
+            &stages3,
+            &ests3,
+            32 * 1024,
+            &mut replay3,
+        );
+        assert_eq!(replay3, [true, true, true]);
+
+        // A `Limit` nested BELOW an outer `HashJoin` blocks skew-split protection (`!saw_join`).
+        let nested_limit_below_join = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(PhysicalPlan::Limit {
+                input: Box::new(inner_ab.clone()),
+                skip: 0,
+                fetch: Some(10),
+            }),
+            right: Box::new(PhysicalPlan::ExchangeSource {
+                exchange_id: 12,
+                schema: schema.clone(),
+                has_filter_or_reduction: false,
+                estimated_base_rows: None,
+            }),
+            join_type: JoinType::Inner,
+            on: vec![(col("k"), col("k"))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: inner_ab.schema().merge(&schema),
+            output_projection: None,
+        };
+        let mut replay3 = vec![false; 3];
+        mark_aqe_skew_join_inputs(
+            &nested_limit_below_join,
+            &ex3,
+            &stages3,
+            &ests3,
+            32 * 1024,
+            &mut replay3,
+        );
+        assert_eq!(replay3, [false, false, false]);
 
         // effective_stage_memory_limit honors remote_stage_memory_limit_bytes even when
         // coordinator memory_limit_bytes is unset, and picks the tighter bound when both are set.
