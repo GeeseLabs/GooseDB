@@ -86,8 +86,8 @@ goose --flock analytics "SELECT 42"
 | `--insecure-no-auth` | `GOOSE_INSECURE_NO_AUTH` | — | `false` | Allow unauthenticated non-loopback listening (logs a startup warning). |
 | `--allow-local-paths` | `GOOSE_ALLOW_LOCAL_PATHS` | `[server].allow_local_paths` | `false` | Permit local filesystem reads outside declared mounts. |
 | `--cors-allow-origin <ORIGIN>` | `GOOSE_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` | Allowed cross-origin browser origins (repeatable). |
-| `--shuffle-mode <MODE>` | — | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto`, `direct-tcp`, or `object-store`. |
-| `--shuffle-uri <URI>` | — | `[server].shuffle_uri` | none | Staging URI for `object-store` shuffle mode. |
+| `--shuffle-mode <MODE>` | `GOOSE_SHUFFLE_MODE` | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto` (`direct-tcp` when all workers expose direct TCP, `object-store` automatically for multi-worker tunnel pools), `direct-tcp`, or `object-store`. |
+| `--shuffle-uri <URI>` | `GOOSE_SHUFFLE_URI` | `[server].shuffle_uri` | `<warehouse>/_goose_shuffle` (remote warehouse) | Remote object-store URI for `object-store` shuffle mode (local paths are rejected; use `--scratch-dir` for local spill and cache). |
 | `--default-timeout-secs <N>` | — | `[server].default_timeout_secs` | none | Default per-job execution deadline in seconds. |
 | `--default-max-scan <SIZE>` | `GOOSE_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none | Default per-job scan byte budget. |
 | `--auto-compact` | — | `[server].auto_compact` | `false` | Enable background maintenance checks on writable mounts. |
@@ -109,7 +109,8 @@ goose --flock analytics "SELECT 42"
 | `--join <URL>` | `GOOSE_COORDINATOR_URL` | Required | Coordinator HTTP(S) URL for worker registration and heartbeats. |
 | `--cluster-token-file <PATH>` | `GOOSE_CLUSTER_TOKEN_FILE` | none (loopback only) | Shared cluster secret file matching the coordinator. |
 | `--config <FILE>` | `GOOSE_SERVER_CONFIG` | none | Explicit deployment TOML configuration file. |
-| `--direct-bind <HOST:PORT>` | — | `0.0.0.0:0` (auth) / loopback | Worker TCP listener for stage dispatch and direct shuffle. |
+| `--transport <MODE>` | `GOOSE_WORKER_TRANSPORT` | `direct` | Control-plane transport: `direct` (inbound TCP) or `tunnel` (outbound WebSocket to `/api/v1/internal/worker/channel`, no inbound TCP port required). |
+| `--direct-bind <HOST:PORT>` | — | `0.0.0.0:0` (auth) / loopback | Worker TCP listener for stage dispatch and direct shuffle (`direct` transport only). |
 | `--advertise <HOST:PORT>` | — | Coordinator-facing address | Externally reachable `HOST:PORT` advertised to peers. |
 | `--id <WORKER_ID>` | — | Auto-generated | Unique worker identifier. |
 | `--threads <N>` | `GOOSE_THREADS` | Host CPUs | Morsel driver threads per worker. |

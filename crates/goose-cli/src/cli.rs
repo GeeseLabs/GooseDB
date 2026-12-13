@@ -822,14 +822,18 @@ pub struct ServeArgs {
     /// Require workers above this estimated scan size (env: GOOSE_MAX_LOCAL_SCAN)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub max_local_scan: Option<ByteSize>,
-    /// Distributed shuffle transfer strategy (default: auto)
+    /// Distributed shuffle transfer strategy: auto (direct TCP when all workers expose direct
+    /// TCP, object_store automatically for multi-worker tunnel pools), direct_tcp, or
+    /// object_store (default: auto; env: GOOSE_SHUFFLE_MODE)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub shuffle_mode: Option<ShuffleModeArg>,
     /// Inter-worker TCP shuffle wire compression policy: auto, always/on, or never/off
     /// (default: auto; env: GOOSE_SHUFFLE_COMPRESSION)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub shuffle_compression: Option<ShuffleCompressionArg>,
-    /// Optional object-store shuffle root URI (e.g. `s3://bucket/_goose_shuffle`)
+    /// Remote object-store shuffle root URI (e.g. `s3://bucket/_goose_shuffle`; env:
+    /// GOOSE_SHUFFLE_URI; defaults to `<warehouse>/_goose_shuffle` for remote warehouses; use
+    /// --scratch-dir for local node spill and cache)
     #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
     pub shuffle_uri: Option<String>,
     /// Maximum seconds to drain in-flight queries on SIGTERM/shutdown (default: 25; env:
@@ -870,6 +874,15 @@ pub struct ServeArgs {
     pub common: ExecutionArgs,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerTransportArg {
+    /// Direct TCP listener for coordinator RPCs and peer-to-peer shuffle (default).
+    Direct,
+    /// Outbound WebSocket control channel to the coordinator with no inbound TCP port required.
+    Tunnel,
+}
+
 #[derive(Args)]
 pub struct WorkerArgs {
     /// Internal worker RPC credential file (env: GOOSE_CLUSTER_TOKEN_FILE).
@@ -888,6 +901,10 @@ pub struct WorkerArgs {
     /// Coordinator HTTP(S) URL for worker registration (env: GOOSE_COORDINATOR_URL)
     #[arg(help_heading = "Network & Auth", long, value_name = "URL")]
     pub join: Option<String>,
+    /// Worker control-plane transport: direct (inbound TCP) or tunnel (outbound WebSocket, no
+    /// inbound port required; env: GOOSE_WORKER_TRANSPORT)
+    #[arg(help_heading = "Network & Auth", long, value_enum)]
+    pub transport: Option<WorkerTransportArg>,
     /// Worker TCP listener (0.0.0.0:0 with cluster credentials, loopback for local unauthenticated
     /// use).
     #[arg(help_heading = "Network & Auth", long, value_name = "HOST:PORT")]

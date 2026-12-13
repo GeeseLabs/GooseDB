@@ -39,6 +39,7 @@ pub mod transport;
 
 pub use cluster::Coordinator;
 pub use cluster::WorkerNode;
+pub use cluster::WorkerTunnelDispatcher;
 
 mod inbox;
 mod packed;

@@ -50,6 +50,17 @@ pub enum WorkerLifecycleState {
     Offline,
 }
 
+pub(crate) struct TunnelWorkerRegistration {
+    pub(crate) worker_id: String,
+    pub(crate) tunnel_addr: String,
+    pub(crate) direct_tcp_addr: Option<String>,
+    pub(crate) http_addr: Option<String>,
+    pub(crate) cpu_cores: usize,
+    pub(crate) slot_capacity: usize,
+    pub(crate) instance_id: u64,
+    pub(crate) generation: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerEntry {
     #[serde(default)]
@@ -58,6 +69,8 @@ pub struct WorkerEntry {
     pub cache: Option<goose_io::caching::CacheStats>,
     pub worker_id: String,
     pub rpc_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_tcp_addr: Option<String>,
     pub http_addr: Option<String>,
     pub cpu_cores: usize,
     pub active_tasks: usize,
@@ -351,7 +364,111 @@ impl ClusterState {
                 "Worker RPC address is required",
             )));
         }
+        if goose_exec::distributed::transport::is_tunnel_addr(rpc_addr) {
+            return Err(exn::Exn::new(ControlError::invalid_sql(
+                "Tunnel workers must join via /api/v1/internal/worker/channel",
+            )));
+        }
         Ok(())
+    }
+
+    pub(crate) fn next_worker_generation(&self) -> u64 {
+        self.worker_generation.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn register_tunnel_worker(
+        &self,
+        reg: TunnelWorkerRegistration,
+    ) -> exn::Result<WorkerEntry, ControlError> {
+        let TunnelWorkerRegistration {
+            worker_id,
+            tunnel_addr,
+            direct_tcp_addr,
+            http_addr,
+            cpu_cores,
+            slot_capacity,
+            instance_id,
+            generation,
+        } = reg;
+        if !Self::valid_worker_id(&worker_id) {
+            exn::bail!(ControlError::invalid_sql(
+                "Worker ID must contain only letters, digits, hyphens, underscores or dots"
+            ));
+        }
+        if slot_capacity == 0 {
+            exn::bail!(ControlError::invalid_sql(
+                "Worker advertised zero physical slots"
+            ));
+        }
+        self.evict_stale_workers();
+        let now = now_epoch_ms();
+        let mut live = self.workers.write();
+        if let Some(worker) = live.get(&worker_id) {
+            match worker.state {
+                WorkerLifecycleState::Draining if worker.instance_id == instance_id => {
+                    return Err(exn::Exn::new(ControlError::cas_conflict(
+                        "Worker ID is already draining",
+                    )));
+                }
+                WorkerLifecycleState::Joining | WorkerLifecycleState::Healthy
+                    if worker.instance_id != instance_id =>
+                {
+                    return Err(exn::Exn::new(ControlError::cas_conflict(
+                        "Worker ID is already assigned to another active worker",
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let entry = WorkerEntry {
+            slot_capacity,
+            cache: None,
+            instance_id,
+            worker_id: worker_id.clone(),
+            rpc_addr: tunnel_addr,
+            direct_tcp_addr,
+            http_addr,
+            cpu_cores: cpu_cores.max(1),
+            active_tasks: 0,
+            last_heartbeat_ms: now,
+            registered_at_ms: now,
+            state: WorkerLifecycleState::Healthy,
+            generation,
+            offline_reason: None,
+            last_seen: Instant::now(),
+            drain_sample: None,
+            idle_since: Some(Instant::now()),
+            maintenance_leases: 0,
+        };
+        live.insert(worker_id, entry.clone());
+        drop(live);
+        goose_io::execution_log::event("worker_registered", || {
+            serde_json::json!({
+                "worker_id": entry.worker_id,
+                "generation": entry.generation,
+                "instance_id": entry.instance_id,
+                "transport": "tunnel"
+            })
+        });
+        self.wake_pool();
+        Ok(entry)
+    }
+
+    pub(crate) fn mark_worker_offline_if_generation(
+        &self,
+        worker_id: &str,
+        generation: u64,
+        reason: &'static str,
+    ) {
+        let mut live = self.workers.write();
+        if let Some(entry) = live.get_mut(worker_id)
+            && entry.generation == generation
+            && entry.state != WorkerLifecycleState::Offline
+        {
+            entry.mark_offline(reason);
+            drop(live);
+            self.wake_pool();
+        }
     }
 
     pub(crate) fn registration_snapshot(&self, worker_id: &str) -> Option<WorkerEntry> {
@@ -405,6 +522,7 @@ impl ClusterState {
             cache: None,
             instance_id,
             worker_id: worker_id.clone(),
+            direct_tcp_addr: Some(rpc_addr.clone()),
             rpc_addr,
             http_addr,
             cpu_cores: cpu_cores.max(1),

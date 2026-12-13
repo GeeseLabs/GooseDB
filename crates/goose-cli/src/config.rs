@@ -32,6 +32,7 @@ use serde::de;
 use crate::cli::ProvisionerKind;
 use crate::cli::ShuffleCompressionArg;
 use crate::cli::ShuffleModeArg;
+use crate::cli::WorkerTransportArg;
 use crate::error::CliError;
 
 /// Human-readable byte capacity supporting both raw byte integers and SI/IEC suffixes
@@ -296,6 +297,7 @@ pub struct ServerSection {
     pub shuffle_mode: Option<ShuffleModeArg>,
     pub shuffle_compression: Option<ShuffleCompressionArg>,
     pub shuffle_uri: Option<String>,
+    pub worker_transport: Option<WorkerTransportArg>,
     pub default_timeout_secs: Option<u64>,
     pub default_max_scan: Option<ByteSize>,
     pub max_cell_input_rows: Option<usize>,

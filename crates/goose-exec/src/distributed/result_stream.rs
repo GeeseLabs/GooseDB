@@ -31,6 +31,7 @@ use super::DistributedError;
 use super::protocol::ChunkPayload;
 use super::protocol::WireMessage;
 use super::transport::read_frame_bounded;
+use super::transport::tunnel::TunnelResultChannel;
 use super::transport::write_frame;
 use crate::ExecError;
 use crate::MemoryPool;
@@ -65,16 +66,42 @@ pub(super) fn deliver(
     Ok(())
 }
 
+/// Transport sink for streaming root stage result batches back to the coordinator.
+pub(super) enum ResultChannel {
+    Tcp(TcpStream),
+    Tunnel(TunnelResultChannel),
+}
+
+impl ResultChannel {
+    fn send_batch(&mut self, msg: &WireMessage) -> exn::Result<(), DistributedError> {
+        match self {
+            Self::Tcp(socket) => write_frame(socket, msg).inspect_err(|_| {
+                // The length prefix or any prefix of the body may be on the
+                // wire. Forbid the stage handler from appending a terminal frame.
+                let _ = socket.shutdown(Shutdown::Both);
+            }),
+            Self::Tunnel(channel) => channel.send_batch(msg),
+        }
+    }
+
+    fn wait_credit(&mut self, cancelled: &AtomicBool) -> exn::Result<(), DistributedError> {
+        match self {
+            Self::Tcp(socket) => wait_credit(socket, cancelled),
+            Self::Tunnel(channel) => channel.wait_credit(cancelled),
+        }
+    }
+}
+
 /// One outstanding packet per root fragment. The response doubles as credit for
 /// its successor, so the worker stops pulling while the consumer processes it.
 pub(super) fn sender(
-    socket: TcpStream,
+    channel: ResultChannel,
     cancelled: Arc<AtomicBool>,
     pool: Arc<MemoryPool>,
 ) -> RootOutput {
-    let socket = Mutex::new(socket);
+    let channel = Mutex::new(channel);
     Arc::new(move |batch| {
-        let mut socket = socket.lock();
+        let mut channel = channel.lock();
         let mut offset = 0;
         while offset < batch.num_rows {
             let mut count = batch.num_rows - offset;
@@ -117,18 +144,11 @@ pub(super) fn sender(
             };
             offset += count;
             let Some(bytes) = bytes else { continue };
-            let result = write_frame(
-                &mut socket,
-                &WireMessage::StageResultBatch {
+            let result = channel
+                .send_batch(&WireMessage::StageResultBatch {
                     bytes: bytes.into(),
-                },
-            )
-            .inspect_err(|_| {
-                // The length prefix or any prefix of the body may be on the
-                // wire. Forbid the stage handler from appending a terminal frame.
-                let _ = socket.shutdown(Shutdown::Both);
-            })
-            .and_then(|()| wait_credit(&mut socket, &cancelled));
+                })
+                .and_then(|()| channel.wait_credit(&cancelled));
             if let Err(error) = result {
                 cancelled.store(true, Ordering::Release);
                 return Err(ExecError::from_distributed(error));
@@ -236,7 +256,11 @@ mod tests {
         let (worker, _) = listener.accept().unwrap();
         let producer = std::thread::spawn(move || {
             let mut terminal = worker.try_clone().unwrap();
-            let sink = sender(worker, Arc::default(), MemoryPool::new(1 << 20));
+            let sink = sender(
+                ResultChannel::Tcp(worker),
+                Arc::default(),
+                MemoryPool::new(1 << 20),
+            );
             let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
             let batch = RowVector::new(
                 schema,
@@ -283,7 +307,7 @@ mod tests {
                 vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 32))],
             )
             .unwrap();
-            let send = sender(worker, flag, MemoryPool::new(1 << 20));
+            let send = sender(ResultChannel::Tcp(worker), flag, MemoryPool::new(1 << 20));
             send(batch.clone()).unwrap();
             sent.send(()).unwrap();
             send(batch).unwrap_err().code

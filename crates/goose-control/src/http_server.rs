@@ -192,6 +192,45 @@ async fn handle_http_connection(
         .await
         {
             Ok(Ok(Some(req))) => {
+                if req.method == "GET" && req.path == "/api/v1/internal/worker/channel" {
+                    let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
+                    if control.jobs.options.cluster_auth.is_none()
+                        && !control.jobs.options.insecure_no_auth
+                        && !authority.is_some_and(|host| host.matches_socket(local))
+                    {
+                        let resp = HttpOut::error(&ControlError::access_denied(
+                            "Host does not match the local HTTP endpoint",
+                        ));
+                        write_http_response(&mut stream, resp, false, true).await?;
+                        return Ok(());
+                    }
+                    let header = req.headers.get("authorization").map(String::as_str);
+                    let authorized = options
+                        .cluster_auth
+                        .as_ref()
+                        .map_or(!options.requires_auth(), |token| token.authenticate(header));
+                    if !authorized {
+                        let resp = HttpOut::error(&ControlError::auth_required(
+                            "Bearer authorization required",
+                        ))
+                        .with_header("WWW-Authenticate", "Bearer");
+                        write_http_response(&mut stream, resp, false, true).await?;
+                        return Ok(());
+                    }
+                    match crate::worker_channel::validate_ws_upgrade(&req) {
+                        Ok(accept_key) => {
+                            return crate::worker_channel::accept_worker_channel(
+                                stream, leftover, accept_key, control,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let resp = HttpOut::error(&err);
+                            write_http_response(&mut stream, resp, false, true).await?;
+                            return Ok(());
+                        }
+                    }
+                }
                 let ka = req.keep_alive;
                 let chunked = req.http_11;
                 let abandon = crate::notebooks::abandons_on_disconnect(&req);

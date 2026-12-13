@@ -21,6 +21,7 @@ use goose_exec::WorkerNode;
 use serde_json::json;
 
 use crate::cli::WorkerArgs;
+use crate::cli::WorkerTransportArg;
 use crate::config;
 use crate::config::ServerConfigFile;
 use crate::error::CliError;
@@ -136,11 +137,47 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
     let seed_urls = goose_control::parse_coordinator_urls(&endpoint);
     let mut coord_url = seed_urls.first().cloned().unwrap_or(endpoint);
 
+    let transport = match args.transport {
+        Some(mode) => mode,
+        None => match config::non_empty_env("GOOSE_WORKER_TRANSPORT")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None => server_file
+                .server
+                .worker_transport
+                .unwrap_or(WorkerTransportArg::Direct),
+            Some("direct") => WorkerTransportArg::Direct,
+            Some("tunnel") => WorkerTransportArg::Tunnel,
+            Some(other) => {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Invalid GOOSE_WORKER_TRANSPORT '{other}' (expected direct or tunnel)"
+                )));
+            }
+        },
+    };
+    if transport == WorkerTransportArg::Tunnel {
+        if args.direct_bind.is_some() || args.advertise.is_some() {
+            exn::bail!(CliError::invalid_arg(
+                "--transport tunnel does not bind a direct TCP listener; omit --direct-bind and --advertise"
+            ));
+        }
+        return run_tunnel_worker(TunnelWorkerRun {
+            wid,
+            exec_cfg,
+            resolved,
+            seed_urls,
+            coord_url,
+            coord_token,
+        })
+        .await;
+    }
     let external = coord_token.is_some() || config::insecure_no_auth(false)?;
     let bind =
         args.direct_bind
             .as_deref()
             .unwrap_or(if external { "0.0.0.0:0" } else { "127.0.0.1:0" });
+    let external = coord_token.is_some() || config::insecure_no_auth(false)?;
     let bind = tokio::net::lookup_host(bind)
         .await
         .map_err(|_| CliError::invalid_arg("Invalid worker bind address"))?
@@ -314,6 +351,147 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
             worker.active_tasks()
         );
     }
+    tokio::task::spawn_blocking(move || worker.stop())
+        .await
+        .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
+    close_cache().await?;
+    eprintln!("Worker '{wid}' stopped.");
+    Ok(())
+}
+
+struct TunnelWorkerRun {
+    wid: String,
+    exec_cfg: ExecutionConfig,
+    resolved: ResolvedWorkerConfig,
+    seed_urls: Vec<String>,
+    coord_url: String,
+    coord_token: Option<String>,
+}
+
+async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
+    let TunnelWorkerRun {
+        wid,
+        exec_cfg,
+        resolved,
+        seed_urls,
+        mut coord_url,
+        coord_token,
+    } = run;
+    let worker_spill = resolved.scratch_dir.as_ref().map(|d| d.join("spill"));
+    let observer = if goose_io::execution_log::enabled() {
+        Some(crate::execution_log::observe(wid.clone()))
+    } else {
+        None
+    };
+    let mut worker = WorkerNode::start_tunnel_only(
+        exec_cfg,
+        goose_io::io_storage_provider_with_spill_dir(worker_spill),
+        coord_token
+            .as_deref()
+            .map(goose_exec::distributed::transport::RpcAuthToken::new),
+        observer,
+    )
+    .map_err(CliError::from_distributed)?;
+    crate::execution_log::startup(
+        "worker",
+        Some(&wid),
+        worker.cpu_cores(),
+        || {
+            let (pool, shuffle, stage) = worker.memory_limits();
+            let finite = |n| (n != usize::MAX).then_some(n);
+            crate::execution_log::StartupMemory {
+                limit: resolved.memory_limit_bytes,
+                stage: finite(stage),
+                shuffle: finite(shuffle),
+                worker_pool: finite(pool),
+            }
+        },
+        resolved.scratch_dir.as_deref(),
+    );
+    refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url).await;
+
+    let channel_cfg = |url: &str| goose_control::worker_channel::WorkerChannelConfig {
+        coordinator_url: url.to_owned(),
+        worker_id: wid.clone(),
+        direct_tcp_addr: None,
+        http_addr: None,
+        auth_token: coord_token.clone(),
+    };
+    let mut channel = goose_control::worker_channel::WorkerChannelClient::connect(
+        &worker,
+        &channel_cfg(&coord_url),
+    )
+    .await
+    .map_err(CliError::from_control)?;
+    let cpu_cores = worker.cpu_cores();
+    crate::output::stdout_line(format_args!(
+        "Goose worker '{wid}' started (transport=tunnel, rpc={}, cores={}, memory={}), joined {coord_url}",
+        channel.rpc_addr(),
+        cpu_cores,
+        crate::output::memory_limit(resolved.memory_limit_bytes)
+    ))?;
+
+    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_active = tokio::time::Instant::now();
+    tokio::select! {
+        _ = wait_for_shutdown_signal() => {}
+        _ = async {
+            loop {
+                interval.tick().await;
+                let active = worker.active_tasks();
+                if active > 0 {
+                    last_active = tokio::time::Instant::now();
+                } else if let Some(ttl) = resolved.idle_exit
+                    && last_active.elapsed() >= ttl
+                {
+                    eprintln!("Worker '{wid}' idle for {}s; exiting cleanly.", ttl.as_secs());
+                    break;
+                }
+                let hb_ok = !channel.is_closed()
+                    && channel
+                        .send_heartbeat(active, cpu_cores, goose_io::caching::process_stats())
+                        .is_ok();
+                if !hb_ok {
+                    refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url)
+                        .await;
+                    match goose_control::worker_channel::WorkerChannelClient::connect(
+                        &worker,
+                        &channel_cfg(&coord_url),
+                    )
+                    .await
+                    {
+                        Ok(new_channel) => {
+                            let new_generation = new_channel.generation();
+                            let old = std::mem::replace(&mut channel, new_channel);
+                            old.close().await;
+                            goose_io::execution_log::event("worker_reattached", || {
+                                json!({"worker_id": wid, "generation": new_generation, "transport": "tunnel"})
+                            });
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            }
+        } => {}
+    }
+
+    eprintln!("Draining worker '{wid}'...");
+    worker.begin_drain();
+    let _ = channel.send_drain();
+    let drained = tokio::time::timeout(resolved.drain_timeout, async {
+        while worker.active_tasks() != 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        eprintln!(
+            "Worker '{wid}' drain timed out with {} active stages",
+            worker.active_tasks()
+        );
+    }
+    channel.close().await;
     tokio::task::spawn_blocking(move || worker.stop())
         .await
         .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;

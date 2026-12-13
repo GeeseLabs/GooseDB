@@ -50,17 +50,26 @@ use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::result_stream::ResultChannel;
 use crate::distributed::shuffle::ShuffleTransport;
 use crate::distributed::shuffle::with_streaming_shuffle_with_transport;
 use crate::distributed::slots::WorkerSlots;
 use crate::distributed::slots::worker_capacity;
+use crate::distributed::stage_sessions::StageSessions;
 use crate::distributed::transport::RpcAuthScope;
 use crate::distributed::transport::RpcAuthToken;
+use crate::distributed::transport::TUNNEL_FRAME_REPLY;
+use crate::distributed::transport::TUNNEL_FRAME_REQUEST;
+use crate::distributed::transport::TunnelSender;
 use crate::distributed::transport::clear_credit_connections;
+use crate::distributed::transport::decode_tunnel_frame;
+use crate::distributed::transport::encode_tunnel_frame;
 use crate::distributed::transport::mux::MuxServer;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::send_scan_charge;
 use crate::distributed::transport::start_stage_listener;
+use crate::distributed::transport::tunnel::PendingCall;
+use crate::distributed::transport::tunnel::TunnelResultChannel;
 use crate::engine::ExchangeStreamOverride;
 use crate::engine::ExecutionContext;
 use crate::engine::execute_physical_plan;
@@ -69,12 +78,155 @@ use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
 use crate::pool::MorselThreadPool;
 
-/// Multi-threaded TCP Worker node running a `ShuffleServer` and executing physical stages.
+/// Multi-threaded Worker node executing physical stages over direct TCP and/or an outbound
+/// coordinator control tunnel.
 pub struct WorkerNode {
-    addr: SocketAddr,
+    addr: Option<SocketAddr>,
     pub(super) state: Arc<WorkerState>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+type TunnelStageCall = (u64, WireMessage, Option<Arc<PendingCall>>);
+
+/// Dispatches coordinator-initiated RPCs arriving on an outbound worker control tunnel into the
+/// worker's bounded stage and control thread pools without blocking the tunnel reader loop.
+pub struct WorkerTunnelDispatcher {
+    stages: Arc<StageSessions<TunnelStageCall>>,
+    control: Arc<StageSessions<(u64, WireMessage)>>,
+    active_streams: Arc<Mutex<HashMap<u64, Arc<PendingCall>>>>,
+    send_tx: TunnelSender,
+    closed: AtomicBool,
+}
+
+impl WorkerTunnelDispatcher {
+    fn new(state: Arc<WorkerState>, shutdown: Arc<AtomicBool>, send_tx: TunnelSender) -> Self {
+        let (stage_threads, _) =
+            super::super::transport::pool_sizes(super::super::transport::host_cpus());
+        let active_streams: Arc<Mutex<HashMap<u64, Arc<PendingCall>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let st_stage = Arc::clone(&state);
+        let sh_stage = Arc::clone(&shutdown);
+        let tx_stage = Arc::clone(&send_tx);
+        let streams_stage = Arc::clone(&active_streams);
+        let stages = StageSessions::new(
+            1024,
+            stage_threads,
+            move |(call_id, msg, stream_rx): (u64, WireMessage, Option<Arc<PendingCall>>)| {
+                let channel = stream_rx.map(|rx| {
+                    ResultChannel::Tunnel(TunnelResultChannel::new(
+                        call_id,
+                        Arc::clone(&tx_stage),
+                        rx,
+                    ))
+                });
+                let reply = handle_stage_request(msg, &st_stage, &sh_stage, channel);
+                streams_stage.lock().remove(&call_id);
+                let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
+                let _ = (tx_stage)(frame);
+            },
+        );
+
+        let st_ctrl = Arc::clone(&state);
+        let sh_ctrl = Arc::clone(&shutdown);
+        let tx_ctrl = Arc::clone(&send_tx);
+        let control = StageSessions::new(1024, stage_threads.clamp(2, 8), move |(call_id, msg)| {
+            let reply = handle_stage_request(msg, &st_ctrl, &sh_ctrl, None);
+            let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
+            let _ = (tx_ctrl)(frame);
+        });
+
+        Self {
+            stages,
+            control,
+            active_streams,
+            send_tx,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Dispatches one binary frame received from the coordinator over the control tunnel.
+    pub fn dispatch_frame(&self, frame: &[u8]) -> exn::Result<(), DistributedError> {
+        let (call_id, kind, payload) = decode_tunnel_frame(frame)?;
+        match kind {
+            TUNNEL_FRAME_REPLY => {
+                let target = self.active_streams.lock().get(&call_id).cloned();
+                if let Some(stream) = target {
+                    stream.push(payload.to_vec());
+                }
+                Ok(())
+            }
+            TUNNEL_FRAME_REQUEST => {
+                let msg = match WireMessage::decode(payload) {
+                    Ok(msg) => msg,
+                    Err(e) => {
+                        let reply = WireMessage::error(e.code, e.message.clone());
+                        let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
+                        let _ = (self.send_tx)(out);
+                        return Ok(());
+                    }
+                };
+                if msg.is_blocking_stage_message() {
+                    let stream_rx = if matches!(
+                        msg,
+                        WireMessage::RunStage {
+                            stream_results: true,
+                            ..
+                        }
+                    ) {
+                        let rx = Arc::new(PendingCall::default());
+                        self.active_streams.lock().insert(call_id, Arc::clone(&rx));
+                        Some(rx)
+                    } else {
+                        None
+                    };
+                    if self.stages.push((call_id, msg, stream_rx)).is_err() {
+                        self.active_streams.lock().remove(&call_id);
+                        let reply = WireMessage::error(
+                            ErrorCode::QuotaExceeded,
+                            "Worker request queue is saturated",
+                        );
+                        let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
+                        let _ = (self.send_tx)(out);
+                    }
+                } else if self.control.push((call_id, msg)).is_err() {
+                    let reply = WireMessage::error(
+                        ErrorCode::QuotaExceeded,
+                        "Worker control queue is saturated",
+                    );
+                    let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
+                    let _ = (self.send_tx)(out);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Stops accepting new calls, wakes any blocked streaming stages, and joins worker threads.
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let streams: Vec<_> = self
+            .active_streams
+            .lock()
+            .drain()
+            .map(|(_, rx)| rx)
+            .collect();
+        for rx in streams {
+            rx.close("Control tunnel disconnected".to_owned());
+        }
+        self.control.close();
+        self.stages.close();
+    }
+}
+
+impl Drop for WorkerTunnelDispatcher {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// Observes only physical fragment dispatch and its terminal reply.
@@ -232,6 +384,10 @@ impl WorkerNode {
         self.state.cpu_cores()
     }
 
+    pub fn slot_capacity(&self) -> usize {
+        self.state.slots.capacity()
+    }
+
     /// Effective root, shuffle and default stage budgets, in bytes.
     pub fn memory_limits(&self) -> (usize, usize, usize) {
         (
@@ -242,7 +398,7 @@ impl WorkerNode {
     }
 
     pub fn start(bind_addr: &str, config: ExecutionConfig) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(bind_addr, config, None, None, None)
+        Self::start_inner(Some(bind_addr), config, None, None, None)
     }
 
     pub fn start_with_storage(
@@ -259,7 +415,7 @@ impl WorkerNode {
         storage: Arc<dyn WorkerStorageProvider>,
         auth: Option<RpcAuthToken>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(bind_addr, config, Some(storage), auth, None)
+        Self::start_inner(Some(bind_addr), config, Some(storage), auth, None)
     }
 
     pub fn start_with_optional_observer(
@@ -269,11 +425,26 @@ impl WorkerNode {
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(bind_addr, config, Some(storage), auth, observer)
+        Self::start_inner(Some(bind_addr), config, Some(storage), auth, observer)
+    }
+
+    /// Starts a worker without binding any inbound TCP listener (control-plane tunnel only).
+    pub fn start_tunnel_only(
+        config: ExecutionConfig,
+        storage: Arc<dyn WorkerStorageProvider>,
+        auth: Option<RpcAuthToken>,
+        observer: Option<FragmentObserver>,
+    ) -> exn::Result<Self, DistributedError> {
+        Self::start_inner(None, config, Some(storage), auth, observer)
+    }
+
+    /// Creates a tunnel dispatcher bound to this worker's execution state.
+    pub fn tunnel_dispatcher(&self, send_tx: TunnelSender) -> WorkerTunnelDispatcher {
+        WorkerTunnelDispatcher::new(Arc::clone(&self.state), Arc::clone(&self.shutdown), send_tx)
     }
 
     fn start_inner(
-        bind_addr: &str,
+        bind_addr: Option<&str>,
         config: ExecutionConfig,
         storage: Option<Arc<dyn WorkerStorageProvider>>,
         auth: Option<RpcAuthToken>,
@@ -297,12 +468,19 @@ impl WorkerNode {
                 config.worker_inbox_limit_bytes.min(stage_shuffle_cap)
             };
         let shuffle_pool = memory.child(shuffle_limit);
-        let listener = TcpListener::bind(bind_addr).map_err(|e| {
-            DistributedError::transport(format!("Worker bind error on {bind_addr}: {e}"))
-        })?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| DistributedError::transport(format!("local_addr error: {e}")))?;
+        let listener = match bind_addr {
+            Some(bind_addr) => {
+                let listener = TcpListener::bind(bind_addr).map_err(|e| {
+                    DistributedError::transport(format!("Worker bind error on {bind_addr}: {e}"))
+                })?;
+                let addr = listener
+                    .local_addr()
+                    .map_err(|e| DistributedError::transport(format!("local_addr error: {e}")))?;
+                Some((listener, addr))
+            }
+            None => None,
+        };
+        let addr = listener.as_ref().map(|(_, addr)| *addr);
         let shutdown = Arc::new(AtomicBool::new(false));
         let cpu_workers = config.num_drivers.min(super::super::transport::host_cpus());
         let state = Arc::new(WorkerState {
@@ -329,27 +507,35 @@ impl WorkerNode {
             accepting_stages: Mutex::new(true),
         });
 
-        let st = Arc::clone(&state);
-        let sh = Arc::clone(&shutdown);
-        let handle = start_stage_listener(
-            listener,
-            Arc::clone(&shutdown),
-            false,
-            auth,
-            Some(MuxServer::new(
-                state.inbox.clone(),
-                state.config.worker_inbox_limit_bytes,
-                state.config.exchange_credit_window_bytes,
-            )),
-            move |msg, socket| handle_stage_request(msg, &st, &sh, socket),
-        )
-        .map_err(|e| DistributedError::transport(format!("Worker listen error: {e}")))?;
+        let handle = match listener {
+            Some((listener, _)) => {
+                let st = Arc::clone(&state);
+                let sh = Arc::clone(&shutdown);
+                let handle = start_stage_listener(
+                    listener,
+                    Arc::clone(&shutdown),
+                    false,
+                    auth,
+                    Some(MuxServer::new(
+                        state.inbox.clone(),
+                        state.config.worker_inbox_limit_bytes,
+                        state.config.exchange_credit_window_bytes,
+                    )),
+                    move |msg, socket| {
+                        handle_stage_request(msg, &st, &sh, socket.map(ResultChannel::Tcp))
+                    },
+                )
+                .map_err(|e| DistributedError::transport(format!("Worker listen error: {e}")))?;
+                Some(handle)
+            }
+            None => None,
+        };
 
         Ok(Self {
             addr,
             state,
             shutdown,
-            handle: Some(handle),
+            handle,
         })
     }
 
@@ -357,8 +543,12 @@ impl WorkerNode {
         self.state.instance_id
     }
 
+    pub fn direct_addr(&self) -> Option<SocketAddr> {
+        self.addr
+    }
+
     pub fn addr(&self) -> String {
-        self.addr.to_string()
+        self.addr.map_or_else(String::new, |addr| addr.to_string())
     }
 
     pub fn active_tasks(&self) -> usize {
@@ -398,7 +588,7 @@ pub(super) fn handle_stage_request(
     msg: WireMessage,
     state: &WorkerState,
     shutdown: &AtomicBool,
-    socket: Option<std::net::TcpStream>,
+    socket: Option<ResultChannel>,
 ) -> WireMessage {
     let finished = match (&state.observer, &msg) {
         (
@@ -446,7 +636,7 @@ fn dispatch_worker_request(
     msg: WireMessage,
     state: &WorkerState,
     shutdown: &AtomicBool,
-    socket: Option<std::net::TcpStream>,
+    socket: Option<ResultChannel>,
 ) -> WireMessage {
     let _auth = RpcAuthScope::enter(state.auth.as_ref());
     let _active_stage = if msg.is_blocking_stage_message() {
@@ -1201,7 +1391,7 @@ fn prepare_worker_stage_env(
 fn execute_worker_stage(
     state: &WorkerState,
     mut message: WireMessage,
-    socket: Option<std::net::TcpStream>,
+    socket: Option<ResultChannel>,
 ) -> Result<WireMessage, DistributedError> {
     let task_clock = message
         .stage_identity()

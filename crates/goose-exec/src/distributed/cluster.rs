@@ -53,6 +53,7 @@ use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
 pub use worker::FragmentObserver;
 pub use worker::WorkerNode;
+pub use worker::WorkerTunnelDispatcher;
 
 use super::DistributedError;
 use super::protocol::EncodedStageScan;
