@@ -64,7 +64,8 @@ fn membership<T: Eq + Hash>(
 
 /// When every literal is exactly K Unicode scalars and the same number of bytes,
 /// SUBSTRING(text, 1, K) equals a literal iff text starts with its bytes. Up to
-/// four bytes are already present in both inline and out-of-line StringViews.
+/// four bytes sit in every StringView prefix; 5–12 bytes sit inline for inline
+/// StringViews and fall back to an out-of-line prefix slice after a 4-byte prefilter.
 pub(super) fn short_prefix_in_filter(
     input: &Expr,
     list: &[Expr],
@@ -99,29 +100,29 @@ pub(super) fn short_prefix_in_filter(
         _ => None,
     };
     let length = integer(length)?;
-    if integer(start)? != 1 || !(1..=4).contains(&length) {
+    if integer(start)? != 1 || !(1..=12).contains(&length) {
         return None;
     }
     let mut bytes = 0;
-    let mut keys = Vec::new();
+    let mut keys128 = Vec::new();
     let mut has_null = false;
     for item in list {
         match item {
             Expr::Literal(ScalarValue::Utf8(s))
-                if s.len() <= 4
+                if s.len() <= 12
                     && s.chars().count() == length as usize
                     && (bytes == 0 || bytes == s.len()) =>
             {
                 bytes = s.len();
-                let mut word = [0u8; 4];
+                let mut word = [0u8; 16];
                 word[..bytes].copy_from_slice(s.as_bytes());
-                keys.push(u32::from_le_bytes(word));
+                keys128.push(u128::from_le_bytes(word));
             }
             Expr::Literal(v) if v.is_null() => has_null = true,
             _ => return None,
         }
     }
-    if keys.is_empty() {
+    if keys128.is_empty() {
         return None;
     }
     let column = batch
@@ -135,39 +136,90 @@ pub(super) fn short_prefix_in_filter(
         },
         _ => return None,
     };
-    let FlatVector::Utf8 { views, nulls, .. } = values else {
+    let FlatVector::Utf8 {
+        views,
+        buffers,
+        nulls,
+        ..
+    } = values
+    else {
         return None;
     };
     if negated && has_null {
         return Some(SelectivityVector::empty(batch.num_rows));
     }
-    keys.sort_unstable();
-    let word_mask = u32::MAX >> (8 * (4 - bytes));
     let mut selected = MutableBitmap::new_all_unset(batch.num_rows);
-    let mut check = |row| {
-        let mut index = row;
-        if let Some(d) = dict {
-            if d.nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+    if bytes <= 4 {
+        let mut keys: Vec<u32> = keys128.into_iter().map(|k| k as u32).collect();
+        keys.sort_unstable();
+        let word_mask = u32::MAX >> (8 * (4 - bytes));
+        let mut check = |row| {
+            let mut index = row;
+            if let Some(d) = dict {
+                if d.nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+                    return;
+                }
+                index = d.indices[row] as usize;
+            }
+            if nulls.as_ref().is_some_and(|mask| !mask.is_set(index)) {
                 return;
             }
-            index = d.indices[row] as usize;
+            let view = &views[index];
+            let found = view.len >= bytes as u32
+                && keys
+                    .binary_search(&(view.prefix_u32_le() & word_mask))
+                    .is_ok();
+            if found != negated {
+                selected.set(row);
+            }
+        };
+        if let Some(active) = active {
+            active.iter_selected().for_each(&mut check);
+        } else {
+            (0..batch.num_rows).for_each(check);
         }
-        if nulls.as_ref().is_some_and(|mask| !mask.is_set(index)) {
-            return;
-        }
-        let view = &views[index];
-        let found = view.len >= bytes as u32
-            && keys
-                .binary_search(&(view.prefix_u32_le() & word_mask))
-                .is_ok();
-        if found != negated {
-            selected.set(row);
-        }
-    };
-    if let Some(active) = active {
-        active.iter_selected().for_each(&mut check);
     } else {
-        (0..batch.num_rows).for_each(check);
+        keys128.sort_unstable();
+        keys128.dedup();
+        let mut prefix4: Vec<u32> = keys128.iter().map(|&k| k as u32).collect();
+        prefix4.sort_unstable();
+        prefix4.dedup();
+        let word_mask = u128::MAX >> (8 * (16 - bytes));
+        let mut check = |row| {
+            let mut index = row;
+            if let Some(d) = dict {
+                if d.nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+                    return;
+                }
+                index = d.indices[row] as usize;
+            }
+            if nulls.as_ref().is_some_and(|mask| !mask.is_set(index)) {
+                return;
+            }
+            let view = &views[index];
+            let found = if view.len < bytes as u32 {
+                false
+            } else if view.is_inline() {
+                let w = (u128::from(view.prefix_u32_le())
+                    | (u128::from(view.payload_u64_le()) << 32))
+                    & word_mask;
+                keys128.binary_search(&w).is_ok()
+            } else if prefix4.binary_search(&view.prefix_u32_le()).is_ok() {
+                let mut word = [0u8; 16];
+                word[..bytes].copy_from_slice(&view.as_bytes(buffers)[..bytes]);
+                keys128.binary_search(&u128::from_le_bytes(word)).is_ok()
+            } else {
+                false
+            };
+            if found != negated {
+                selected.set(row);
+            }
+        };
+        if let Some(active) = active {
+            active.iter_selected().for_each(&mut check);
+        } else {
+            (0..batch.num_rows).for_each(check);
+        }
     }
     Some(SelectivityVector::from_bitmap(selected.freeze()))
 }
@@ -632,6 +684,16 @@ mod tests {
             "éé",
             "😀 suffix",
             "abcd and long suffix",
+            "85669",
+            "85669-1234",
+            "8566900000000000",
+            "85668",
+            "85668-long-suffix",
+            "86197-hit",
+            "abcdefghijkl",
+            "abcdefghijkl_long_out_of_line",
+            "éaéaéa",
+            "éaéaéa_long_out_of_line",
             "%anything",
             "_literal",
         ];
@@ -662,6 +724,9 @@ mod tests {
                 (2, vec!["éa", "Éb"]),
                 (1, vec!["😀"]),
                 (4, vec!["abcd"]),
+                (5, vec!["85669", "86197"]),
+                (12, vec!["abcdefghijkl"]),
+                (4, vec!["éaéa"]),
                 (1, vec!["%", "_"]),
             ] {
                 for negated in [false, true] {
@@ -698,7 +763,7 @@ mod tests {
                 (1, 2, vec!["a"]),
                 (1, 2, vec!["ab", "éa"]),
                 (1, 1, vec!["e\u{301}"]),
-                (1, 5, vec!["abcde"]),
+                (1, 13, vec!["abcdefghijklm"]),
             ] {
                 let list = items.into_iter().map(lit).collect::<Vec<_>>();
                 assert!(
