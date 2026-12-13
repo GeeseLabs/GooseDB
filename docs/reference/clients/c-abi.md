@@ -22,7 +22,7 @@ db_opts.num_threads = 4;
 db_opts.allow_local_paths = 1;
 ```
 
-Passing a non-`NULL` struct whose `struct_size` is smaller than the library's baseline struct size fails cleanly (`NULL` handle from `goose_*_open`, or `-1` from `goose_session_progress`) instead of reading uninitialized memory. Passing `NULL` for `options` in `goose_db_open` or `goose_session_open` uses engine defaults.
+Passing a non-`NULL` struct whose `struct_size` is smaller than the library's `v1.0` baseline size fails cleanly (`NULL` handle from `goose_*_open`, or `-1` from `goose_session_progress`) instead of reading uninitialized memory. Newer `1.x` libraries accept older `1.0` prefixes and zero-extend missing trailing fields; older libraries reject a larger caller struct if any trailing byte past `sizeof(T)` is non-zero so unsupported options are never silently ignored. `goose_session_progress` writes the supported prefix, sets `out_progress->struct_size` to the populated byte length, and zeroes any extra caller tail bytes. Passing `NULL` for `options` in `goose_db_open` or `goose_session_open` uses engine defaults.
 
 ### `GooseDbOptions`
 
@@ -43,8 +43,7 @@ Passing a non-`NULL` struct whose `struct_size` is smaller than the library's ba
 | `memory_limit_bytes` | `uint64_t` | `0` (inherits database pool) | Optional per-session memory cap clamped under the database limit. |
 | `num_threads` | `size_t` | `0` (inherits database threads) | Optional per-session concurrency cap. |
 | `read_only` | `int` | `0` (writable) | Non-zero rejects DDL/DML writes and enforces `RemoteUntrusted` workspace rules. |
-| `tenant_id` | `const char*` | `NULL` (`"default"`) | UTF-8 WFQ tenant identifier (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`). |
-| `tenant_weight` | `uint32_t` | `0` (`100`) | WFQ scheduling weight (`1..=10000`). |
+| `tenant_id` | `const char*` | `NULL` (`"default"`) | UTF-8 tenant identifier (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`). |
 
 ### `GooseProgress`
 
@@ -87,8 +86,8 @@ When a session call returns `-1`, `goose_session_last_error_json(session)` seria
 | `error_code` | `string` | Stable snake_case `goose_ir::ErrorCode` identifier (for example `"division_by_zero"`, `"invalid_sql"`, `"memory_limit_exceeded"`). |
 | `category` | `string` | High-level error classification derived from `error_code`. |
 | `retryable` | `boolean` | `true` only when retrying the same operation can succeed without modifying the query or inputs. |
-| `context` | `array<string>` | Ordered stack of high-level execution context annotations attached along the failure path. |
-| `causes` | `array<string>` | Chained underlying error messages from inner subsystems. |
+| `context` | `object` (optional) | Execution origin metadata (`query_id`, `stage_id`, `attempt`, `worker_id`, `operator`) when available. |
+| `causes` | `array<object>` | Chained cause frames (`code`, `message`, optional repo-relative `location`) from inner subsystems. |
 | `truncated` | `boolean` | `true` if deep cause or context chains were capped during report construction. |
 
 ## Arrow C Data & Stream Ownership Rules

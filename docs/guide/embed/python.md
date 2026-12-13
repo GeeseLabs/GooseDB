@@ -37,7 +37,6 @@ with pygoose.connect(
     num_threads=4,
     scratch_dir="./goose-py",
     tenant_id="analytics",
-    tenant_weight=200,
 ) as db:
     db.apply_workspace('set timezone = "Asia/Shanghai"')
 
@@ -55,7 +54,7 @@ with pygoose.connect(
     print(res.to_pylist())
 
     # Spawn a read-only session sharing db's object cache and thread pool
-    with db.session(read_only=True, tenant_id="dashboard", tenant_weight=100) as reader:
+    with db.session(read_only=True, tenant_id="dashboard") as reader:
         trades = reader.sql("SELECT * FROM sample.market.trades LIMIT 5").fetchall()
 ```
 

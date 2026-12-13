@@ -34,7 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         read_only: true,
         memory_limit_bytes: Some(256 * 1024 * 1024),
         tenant_id: Some("analytics".into()),
-        tenant_weight: Some(200),
         ..Default::default()
     })?;
 
@@ -134,7 +133,6 @@ int main(void) {
     .struct_size = sizeof(GooseSessionOptions),
     .read_only = 1,
     .tenant_id = "c-embed",
-    .tenant_weight = 100,
   };
   GooseSession* sess = goose_session_open(db, &s_opts, &err);
   if (!sess) {

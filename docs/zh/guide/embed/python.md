@@ -104,7 +104,6 @@ with pygoose.connect(
     allow_local_paths=True,
     read_only=False,
     tenant_id="etl",
-    tenant_weight=300,
 ) as db:
     # 动态应用 Workspace DSL 字符串、Goosefile 路径或字典配置（如挂载、secret、set）
     db.apply_workspace('set timezone = "Asia/Shanghai"')
@@ -114,14 +113,13 @@ with pygoose.connect(
         read_only=True,
         memory_limit_bytes=256 * 1024 * 1024,
         tenant_id="dashboard",
-        tenant_weight=100,
     ) as reader:
         rows = reader.sql("SELECT * FROM sample.market.trades LIMIT 5").fetchall()
         print(reader.tenant_id, reader.progress())
 ```
 
 - **线程安全控制**：`session.cancel()` 与 `session.progress()` 均为无锁线程安全调用，可从另一工作线程随时读取阶段进度（`phase`、`current_stage`、`splits_done`、`rows_scanned`、`bytes_scanned`、`spilled_bytes`）或取消慢查询。
-- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）与 `tenant_weight`（`1..=10000`，默认 `100`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Workspace DSL（`Goosefile`）](/zh/reference/workspace-dsl) 与 [缓存、内存预算与外部落盘](/zh/guide/caching-and-spill)。
+- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Workspace DSL（`Goosefile`）](/zh/reference/workspace-dsl) 与 [缓存、内存预算与外部落盘](/zh/guide/caching-and-spill)。
 
 ## 同一个连接中切换计算位置
 

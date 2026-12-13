@@ -77,8 +77,8 @@ A write that reads a source table also requires `query:read`. Empty workspace va
 
 Scopes are independent (`cluster:admin` does not grant `query:read` or `query:write`; missing scopes return `403`). Unsupported DML or DDL verbs (such as `ALTER`, `DELETE`, `UPDATE`, or `MERGE`) are also classified under `query:write` during pre-execution authorization before the SQL binder rejects them.
 
-- **Job isolation & quotas**: Non-admin callers see only their own jobs (`404` on others), `idempotency_key` is isolated per caller and workspace, and `X-Goose-Tenant*` requires `cluster:admin` when AuthN is active (`403`). Per-job `memory_limit`, `timeout_ms`, and `max_scan_bytes` clamp to `min(server, caller, request)`, while `max_concurrency` violations return `429` (`Retry-After: 1`).
-- **HTTP, worker TCP & TLS**: Missing or duplicate security headers return `400`, untrusted `Origin` or loopback `Host` mismatches return `403`, and non-JSON `POST` bodies return `415`. Pre-auth worker TCP handshakes cap frames at `64 KiB` (`256` max concurrent connections). `--cors-allow-origin` requires exact origins (rejecting `*`), permits `Authorization`, `Content-Type`, `X-Goose-Tenant*`, and `X-Goose-Timeout-Ms`, and exposes `X-Goose-Coordinator-Id`. Terminate HTTPS at a reverse proxy or Ingress.
+- **Job isolation & quotas**: Non-admin callers see only their own jobs (`404` on others), `idempotency_key` is isolated per caller and workspace, and `X-Goose-Tenant` requires `cluster:admin` when AuthN is active (`403`). Per-job `limits` (`memory_limit`, `timeout_ms`, and `max_scan_bytes`) clamp to `min(server, caller, request)`, while `max_concurrency` violations return `429` (`Retry-After: 1`).
+- **HTTP, worker TCP & TLS**: Missing or duplicate security headers return `400`, untrusted `Origin` or loopback `Host` mismatches return `403`, and non-JSON `POST` bodies return `415`. Pre-auth worker TCP handshakes cap frames at `64 KiB` (`256` max concurrent connections). `--cors-allow-origin` requires exact origins (rejecting `*`), permits `Authorization`, `Content-Type`, `X-Goose-Tenant`, and `X-Goose-Timeout-Ms`, and exposes `X-Goose-Coordinator-Id`. Terminate HTTPS at a reverse proxy or Ingress.
 
 ## Server mount policies and job ownership
 
@@ -95,7 +95,7 @@ An empty `allow_roles` permits reads. Otherwise a caller needs a role in either 
 
 GooseDB checks the server alias and every matching storage prefix, including direct paths and workspace aliases. Embedders can replace the default policy with a `TableAuthorizer` via `ControlPlane::with_table_authorizer`. Delegated catalogs receive the verified caller identity.
 
-The `tenant` label groups scheduling and metrics. Its weight controls fair sharing of compute and I/O. The label grants no data permissions. Mount policies and downstream catalogs control data access. Job ownership follows `owner_subject`, including when callers share a label.
+The `tenant` label groups fair scheduling and metrics. The label grants no data permissions. Mount policies and downstream catalogs control data access. Job ownership follows `owner_subject`, including when callers share a label.
 
 ## Container Image & Kubernetes (`deploy/k8s/`)
 
