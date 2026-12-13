@@ -599,7 +599,10 @@ fn join(
             let expression_domain = columns.iter().try_fold(1u64, |n, c| {
                 Some(n.saturating_mul(key_ndv(fact, c, catalog)?))
             });
-            let ndv = ndv.into_iter().chain(expression_domain).min();
+            // Grouping runs before the join. Keys without a dimension match
+            // still allocate a group. Use the opposite domain only as a
+            // fallback when the input has no cardinality estimate.
+            let ndv = expression_domain.or(ndv);
             est *= ndv.map_or(fact_rows, |n| n.max(1) as f64);
         }
         est
