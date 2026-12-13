@@ -16,13 +16,16 @@ For development, `--dev-token` enables a development token. Workers authenticate
 
 ## Scopes, tenants and quotas
 
-A token carries one or more scopes:
+A token can carry any subset of these scopes.
 
 - `query:read`
 - `query:write`
+- `workspace:override`
+- `notebook:read`
+- `notebook:write`
 - `cluster:admin`
 
-Each request belongs to a tenant. Tenant headers (`X-Goose-Tenant*`) are checked so a client cannot claim another tenant.
+The tenant label groups scheduling and metrics. Authenticated overrides require `cluster:admin`. Job access follows `owner_subject`. Mount roles and delegated catalogs govern data access.
 
 Each principal has a quota (`PrincipalQuota`). A request over quota gets `429`.
 

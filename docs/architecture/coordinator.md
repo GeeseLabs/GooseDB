@@ -65,6 +65,7 @@ With `result_mode: "stream_arrow"`, the client instead reads a live streaming cu
 | `/api/v1/notebooks` | Manage notebooks and check source versions. |
 | `/api/v1/workers/{id}` | Read slot events or request a drain. |
 | `/api/v1/cluster` | Read membership, sandbox, cache and autoscaler metrics. |
+| `/api/v1/cluster/reload` | Reload the server baseline and credentials with POST. |
 | `/api/v1/cluster/autoscaler` | Poll the provisioning plan without resetting idle time. |
 | `/metrics` | Prometheus metrics. |
 
@@ -80,11 +81,22 @@ Coordinators run active-active. Workers are provisioned either by hand (`manual`
 
 The [worker plan](/guide/cluster/provisioning) combines membership and admission state under the pool lock. The pool withholds release permission while a draining worker holds a query slot or a maintenance lease, even between tasks. External providers own resource identity, startup and termination. A new process joins through normal registration and health checks.
 
-On `SIGHUP`, a coordinator reloads its instance baseline (`InstanceBaseline`), the runtime settings shared by all jobs. The baseline is held as `RwLock<Arc<RuntimeContext>>`, so running jobs keep the version they started with.
+An administrator can send `POST /api/v1/cluster/reload`. Unix `SIGHUP` invokes the same callback. The coordinator stages the Goosefile, secrets, static token table and cluster keys before publishing a generation under one write lock. Each HTTP request pins a generation before authentication. In-flight jobs keep their workspace, and invalid input leaves the active generation intact.
+
+During rotation, `--cluster-token-file` accepts one key per line, with the primary first. The ordered TOML alternative is `[auth].cluster_token_files`. Outbound connections use the primary. HTTP and direct RPC listeners accept all configured keys. [Rotate keys](/guide/cluster/security-and-deployment#rotate-cluster-keys-and-reload-configuration) by rolling workers through the overlap period.
+
+## Authorization
+
+SQL admission checks `query:read` and `query:write` per statement. Non-empty client overlays require `workspace:override`. Notebook routes check `notebook:read` or `notebook:write`. Cluster operations, cross-caller job access and scheduling overrides require `cluster:admin`.
+
+The default `TableAuthorizer` checks the operator snapshot for each alias and storage prefix. It applies `allow_roles` and `write_roles` to metadata, scans and sinks. Embedders can supply a replacement through `ControlPlane::with_table_authorizer`. Catalog delegation forwards the verified identity independently of the scheduling tag.
+
+Job ownership follows `owner_subject`. The `tenant` label and weight drive scheduling and metrics without granting data access.
 
 ## Code entry points
 
 - `crates/goose-cli/src/cli.rs`, `sql.rs`, `repl/`, `output.rs`: CLI.
+- `crates/goose-control/src/authz.rs` defines table policy.
 - `crates/goose-control/src/lib.rs`, `jobs/`: jobs and results.
 - `crates/goose-control/src/http_server.rs`, `http_server/jobs.rs`, `http_protocol.rs`: HTTP API.
 - `crates/goose-control/src/provisioner.rs`, `pool.rs` and `cluster.rs` implement admission and scaling.

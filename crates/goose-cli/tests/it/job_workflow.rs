@@ -1057,3 +1057,213 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         serde_json::from_str(&checked_output(run(&["flock", "ls", "--json"]))).unwrap();
     assert_eq!(after.as_array().unwrap().len(), 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_rotates_client_and_cluster_token_files() {
+    let home = CliFixture::new();
+    let client = home.0.join("client");
+    let cluster = home.0.join("cluster");
+    std::fs::write(&client, "client-old").unwrap();
+    std::fs::write(&cluster, "worker-old").unwrap();
+    let (server, endpoint) = start_server(
+        command(&home.0),
+        &[
+            "--token-file",
+            client.to_str().unwrap(),
+            "--cluster-token-file",
+            cluster.to_str().unwrap(),
+        ],
+    );
+    let status = async |path: &str, token: &str| {
+        let header = format!("Bearer {token}");
+        http_request(
+            "GET",
+            &format!("{endpoint}/api/v1/{path}"),
+            None,
+            &[("Authorization", &header)],
+        )
+        .await
+        .unwrap()
+        .status
+    };
+    let worker = "internal/worker/bootstrap";
+    assert_eq!(status("cluster", "client-old").await, 200);
+    assert_eq!(status(worker, "worker-new").await, 401);
+    std::fs::write(
+        &client,
+        "client-new
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &cluster,
+        "worker-new
+# retiring
+worker-old
+",
+    )
+    .unwrap();
+    signal(&server, "-HUP");
+    for _ in 0..100 {
+        if status("cluster", "client-new").await == 200 {
+            assert_eq!(status("cluster", "client-old").await, 401);
+            assert_eq!(status(worker, "worker-old").await, 200);
+            assert_eq!(status(worker, "worker-new").await, 200);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("SIGHUP did not publish the rotated credentials");
+}
+
+#[tokio::test]
+async fn reload_publishes_workspace_and_both_credential_sets_together() {
+    let home = CliFixture::new();
+    let config = home.0.join("server.toml");
+    let workspace = home.0.join("Goosefile");
+    let primary = home.0.join("primary");
+    let secondary = home.0.join("secondary");
+    let settings = |key: &str, files: &str| {
+        format!(
+            r#"
+[auth]
+cluster_token_files = {files}
+[[auth.tokens]]
+token = "{key}"
+subject = "ops"
+tenant = "team"
+scopes = ["query:read","query:write","workspace:override","notebook:read","notebook:write","cluster:admin"]
+"#
+        )
+    };
+    std::fs::write(&config, settings("client-a", r#"["primary"]"#)).unwrap();
+    std::fs::write(&primary, "worker-a\n").unwrap();
+    std::fs::write(&workspace, r#"mount original sample "sample://market""#).unwrap();
+    let (_server, endpoint) = start_server(
+        command(&home.0),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "-w",
+            workspace.to_str().unwrap(),
+        ],
+    );
+    let reload = format!("{endpoint}/api/v1/cluster/reload");
+    let tables = format!("{endpoint}/api/v1/tables");
+    let bootstrap = format!("{endpoint}/api/v1/internal/worker/bootstrap");
+    let client_a = [("Authorization", "Bearer client-a")];
+    let client_b = [("Authorization", "Bearer client-b")];
+    let worker_a = [("Authorization", "Bearer worker-a")];
+    let worker_b = [("Authorization", "Bearer worker-b")];
+    std::fs::write(&config, settings("client-b", r#"["primary","secondary"]"#)).unwrap();
+    std::fs::write(&primary, "# primary\r\n\r\nworker-b\r\nworker-a\r\n").unwrap();
+    std::fs::write(&secondary, "invalid credential").unwrap();
+    std::fs::write(&workspace, r#"mount updated sample "sample://market""#).unwrap();
+    assert_eq!(
+        http_request("POST", &reload, None, &client_a)
+            .await
+            .unwrap()
+            .status,
+        400
+    );
+    std::fs::write(&secondary, "worker-c").unwrap();
+    let valid = settings("client-b", r#"["primary","secondary"]"#);
+    std::fs::write(&config, valid.replace("query:read", "unknown:scope")).unwrap();
+    assert_eq!(
+        http_request("POST", &reload, None, &client_a)
+            .await
+            .unwrap()
+            .status,
+        400
+    );
+    std::fs::write(&config, valid).unwrap();
+    std::fs::write(&workspace, "use missing").unwrap();
+    assert_eq!(
+        http_request("POST", &reload, None, &client_a)
+            .await
+            .unwrap()
+            .status,
+        400
+    );
+    let old = http_request("GET", &tables, None, &client_a).await.unwrap();
+    assert!(serde_json::from_slice::<Value>(&old.body).unwrap()["catalogs"]["original"].is_array());
+    assert_eq!(
+        http_request("GET", &tables, None, &client_b)
+            .await
+            .unwrap()
+            .status,
+        401
+    );
+    assert_eq!(
+        http_request("GET", &bootstrap, None, &worker_b)
+            .await
+            .unwrap()
+            .status,
+        401
+    );
+
+    std::fs::write(&workspace, r#"mount updated sample "sample://market""#).unwrap();
+    assert_eq!(
+        http_request("POST", &reload, Some(br#"{"unexpected":true}"#), &client_a)
+            .await
+            .unwrap()
+            .status,
+        400
+    );
+    let response = http_request("POST", &reload, Some(b"{}"), &client_a)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response.body).unwrap(),
+        json!({"reloaded":true,"mounts":1,"static_tokens":1,"cluster_tokens":3})
+    );
+    assert_eq!(
+        http_request("GET", &tables, None, &client_a)
+            .await
+            .unwrap()
+            .status,
+        401
+    );
+    let current = http_request("GET", &tables, None, &client_b).await.unwrap();
+    assert!(
+        serde_json::from_slice::<Value>(&current.body).unwrap()["catalogs"]["updated"].is_array()
+    );
+    for headers in [
+        &worker_a,
+        &worker_b,
+        &[("Authorization", "Bearer worker-c")],
+    ] {
+        assert_eq!(
+            http_request("GET", &bootstrap, None, headers)
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+    }
+    std::fs::write(&primary, "worker-b").unwrap();
+    std::fs::write(&config, settings("client-b", r#"["primary"]"#)).unwrap();
+    assert_eq!(
+        http_request("POST", &reload, None, &client_b)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        http_request("GET", &bootstrap, None, &worker_a)
+            .await
+            .unwrap()
+            .status,
+        401
+    );
+    assert_eq!(
+        http_request("GET", &bootstrap, None, &worker_b)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+}

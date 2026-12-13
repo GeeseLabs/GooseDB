@@ -58,7 +58,7 @@ impl FullCoord {
         if let Some(tok) = auth_token {
             let opts = JobOptions {
                 auth: Some(BearerToken::new(tok.to_owned()).unwrap()),
-                cluster_auth: Some(BearerToken::new("worker-fixture".into()).unwrap()),
+                cluster_auth: BearerToken::new("worker-fixture".into()).unwrap().into(),
                 ..Default::default()
             };
             control = control

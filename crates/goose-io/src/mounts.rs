@@ -87,6 +87,8 @@ pub struct MountSpec {
     pub source: String,
     pub kind: MountKind,
     pub read_only: bool,
+    pub allow_roles: Vec<String>,
+    pub write_roles: Vec<String>,
     pub restricted: bool,
     pub secret_name: Option<String>,
     pub(crate) delegated_auth: Option<crate::workspace::AuthMode>,
@@ -106,6 +108,27 @@ impl fmt::Debug for MountSpec {
             .field("read_only", &self.read_only)
             .finish_non_exhaustive()
     }
+}
+
+fn parse_roles(value: Option<String>) -> exn::Result<Vec<String>, IoError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<String> = if value.trim_start().starts_with('[') {
+        serde_json::from_str(&value)
+            .map_err(|_| IoError::invalid_sql("Expected an array of role names"))?
+    } else {
+        value.split(',').map(str::to_owned).collect()
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            if name.trim().is_empty() || name.chars().any(char::is_control) {
+                exn::bail!(IoError::invalid_sql("Invalid mount role name"));
+            }
+            Ok(name.trim().to_owned())
+        })
+        .collect()
 }
 
 impl MountSpec {
@@ -134,6 +157,8 @@ impl MountSpec {
             None | Some("false" | "0" | "off") => false,
             _ => exn::bail!(IoError::invalid_sql("Invalid mount READ_ONLY value")),
         };
+        let allow_roles = parse_roles(options.remove("allow_roles"))?;
+        let write_roles = parse_roles(options.remove("write_roles"))?;
         let secret_name = options.remove("secret");
         let endpoint = options.remove("endpoint");
         let prefix = options.remove("prefix");
@@ -199,6 +224,8 @@ impl MountSpec {
             source,
             kind,
             read_only: read_only || kind == MountKind::Sample,
+            allow_roles,
+            write_roles,
             restricted: false,
             secret_name,
             delegated_auth: None,
@@ -361,6 +388,8 @@ static SAMPLE_CATALOG: std::sync::LazyLock<MountSpec> = std::sync::LazyLock::new
     source: "sample://*".into(),
     kind: MountKind::Sample,
     read_only: true,
+    allow_roles: Vec::new(),
+    write_roles: Vec::new(),
     restricted: false,
     secret_name: None,
     delegated_auth: None,

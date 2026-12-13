@@ -25,16 +25,26 @@ GooseDB 将运维侧挂载的受信任基线与客户端按请求提交的不可
 
 ### 内部集群令牌（`--cluster-token-file`）
 
-- 内部 Worker HTTP 接口（`/api/v1/internal/worker/*`）、Worker 直连 TCP RPC 与分布式 `OPTIMIZE` 仅接受 `--cluster-token-file <PATH>`（环境变量 `GOOSE_CLUSTER_TOKEN_FILE` 或 `[auth].cluster_token_file`）。
+- 内部 Worker HTTP 接口（`/api/v1/internal/worker/*`）、Worker 直连 TCP RPC 与分布式 `OPTIMIZE` 使用 `--cluster-token-file <PATH>`、环境变量 `GOOSE_CLUSTER_TOKEN_FILE`、`[auth].cluster_token_file` 或 `[auth].cluster_token_files` 指定的集群密钥。
 - 客户端令牌访问 Worker 内部接口会被拒绝，集群令牌访问 `/api/v1/*` 或 `/metrics` 则返回 `401`；若启用了客户端认证但未显式配置集群令牌，Coordinator 会自动生成不落日志的进程内随机密钥。
 - 令牌文件大小上限为 `32 KiB`（自动去除末尾 `\r` / `\n`，仅允许可打印 ASCII `0x21..=0x7E`），服务端通过常量时间 SHA-256 比对且绝不在错误信息中回显密钥。
+
+### 集群密钥轮换与热重载
+
+`--cluster-token-file` 每行一个密钥，忽略空行与以 `#` 开头的注释。也可在 TOML 的 `[auth]` 中按顺序设置 `cluster_token_files = ["current.key", "next.key"]`，相对路径从配置文件所在目录解析。发起连接时使用第一个密钥，接收新连接时校验全部密钥。
+
+1. 在所有节点上将新密钥追加到旧密钥之后，逐一重载协调器并滚动重启 Worker。
+2. 确认所有接收端均接受两个密钥后，将新密钥移到首位，再次重载协调器并滚动重启 Worker。
+3. 确认所有发送端均使用新密钥且旧作业已结束后，移除旧密钥并重复上述重载和重启操作。
+
+管理员向 `POST /api/v1/cluster/reload` 发送空请求体或 JSON `{}`。Unix 上也可向协调器发送 `SIGHUP`。服务端会一起校验并替换 Goosefile、静态令牌（含 TOML 令牌和 `--token-file`）与集群密钥。失败时保留原配置，运行中的作业继续使用原工作区快照。关闭客户端或集群身份验证需要重启。监听地址和存储层级等启动参数需重启后生效。
 
 ### 监听策略与客户端认证模式
 
 回环地址 `--http`（`127.0.0.1`、`::1`、`localhost`）默认允许免认证本地调试（仍启用 `Host`、`Origin` 与 `415` 校验）；绑定非回环地址时，必须显式配置以下三种互斥模式之一，否则拒绝启动：
 
 1. **生产客户端认证**（通过 CLI 参数、环境变量或 `--config` TOML 的 `[auth]` 段配置）：
-   - **单静态令牌**：`--token` 或 `--token-file`（`GOOSE_TOKEN`、`GOOSE_TOKEN_FILE`、`[auth].token_file`），授予全部三个权限作用域。
+   - **单静态令牌**：`--token` 或 `--token-file`（`GOOSE_TOKEN`、`GOOSE_TOKEN_FILE`、`[auth].token_file`），授予全部六个权限作用域。
    - **多租户作用域令牌（`[[auth.tokens]]`）**：声明 `subject`、`tenant`、明文 `token` 或 64 位十六进制 `sha256` 摘要（禁止空值或重复摘要），可选 `roles`、`scopes`（空数组 `scopes = []` 表示零权限；省略 `scopes` 时按 `roles` 映射，两者均省略时授予全部作用域）及 `quota`。
    - **HMAC（`HS256`）或 OIDC + JWKS（`RS256`、`ES256`）**：配置 `[auth].hmac_secret*`（至少 `32` 字节）加签发方/受众（`GOOSE_HMAC_*`），或配置 `oidc_jwks_uri`、`oidc_issuer`、`oidc_audience`（`GOOSE_OIDC_*`，拒绝 `alg: none` / `crit` / `b64`，公钥缓存 `300 s` TTL、`5 s` 刷新冷却、上限 `256 KiB` / `128` 把密钥）。校验项涵盖 `iss`、`aud`、`exp`/`nbf`（允许 `60 s` 时钟偏移）、`sub`、`tenant_claim`（`GOOSE_TENANT_CLAIM`，默认 `"tenant"`，自定义声明缺失时直接拒绝）、`roles`/`scope`/`scp` 与配额声明。
 2. **临时开发令牌（`--dev-token`）**：启动时向 `stderr` 打印一次性 256 位随机 Bearer 令牌。
@@ -64,22 +74,42 @@ quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes 
 
 ## 精细权限作用域、多租户 WFQ 与传输层防护
 
-三个权限作用域彼此独立（拥有 `cluster:admin` 不会自动获得 `query:read` 或 `query:write`），缺少所需作用域的请求均返回 HTTP `403`：
+六个权限作用域彼此独立（拥有 `cluster:admin` 不会自动获得 `query:read` 或 `query:write`），缺少所需作用域的请求均返回 HTTP `403`：
 
 | 权限作用域 | 允许执行的操作 |
 | --- | --- |
 | `query:read` | 只读 SQL（`SELECT`、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`CALL tpch` / `sample_query`）、`GET /api/v1/tables`、表详情以及查询/取消调用方自己的作业 |
-| `query:write` | 引擎支持的写与维护 SQL（`CREATE`、`DROP`、`INSERT`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL`，如 `CALL dbgen` / `load_sample`）以及单次作业的 `workspace` 覆盖 |
-| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/cluster/autoscaler`、`/api/v1/workers/{id}`（查看槽位或排空）、`/api/v1/tables/{name}`、跨调用方作业管理以及 `X-Goose-Tenant*` 请求头 |
+| `query:write` | 引擎支持的写与维护 SQL（`CREATE`、`DROP`、`INSERT`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL`，如 `CALL dbgen` / `load_sample`） |
+| `workspace:override` | 提交作业或校验工作区时提供非空的 `workspace` |
+| `notebook:read` | 列出、读取笔记本并检查数据源版本 |
+| `notebook:write` | 保存和删除笔记本 |
+| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/cluster/autoscaler`、`/api/v1/workers/{id}`（查看槽位或排空）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant*` 请求头 |
 
-`POST /api/v1/workspaces/validate` 需要 `query:read` 或 `query:write` 权限。只读模式下需要读取权限。
+写入语句读取源表时还需 `query:read`。校验空工作区可使用查询权限或工作区覆盖权限。`--read-only` 禁止 SQL 写入、非空工作区覆盖和笔记本修改。
 
 > [!NOTE]
 > 引擎当前未实现的其余 SQL 写关键字（如 `ALTER`、`UPDATE`、`DELETE`、`MERGE`）在 HTTP 鉴权层同样归入 `query:write` 作用域拦截，拥有 `query:write` 的请求通过鉴权后会由 SQL Binder 明确拒绝。
 
-- **多租户 WFQ 权重与租户隔离**：非管理员仅能访问自己的作业（访问他人作业返回 `404`），`idempotency_key` 按调用方与工作区摘要严格隔离。每个租户按加权公平队列（WFQ，`weight` 范围 `1..=10_000`，默认 `100`）成比例分配 CPU 时间片、对象存储并发读取与 Worker 槽位；启用认证时，仅拥有 `cluster:admin` 的网关可传入 `X-Goose-Tenant` 与 `X-Goose-Tenant-Weight` 请求头覆写租户标识与权重（否则返回 `403`）。
+- **多租户 WFQ 权重与作业归属**：非管理员仅能访问自己的作业（访问他人作业返回 `404`），`idempotency_key` 按调用方与工作区摘要严格隔离。每个租户按加权公平队列（WFQ，`weight` 范围 `1..=10_000`，默认 `100`）成比例分配 CPU 时间片、对象存储并发读取与 Worker 槽位；启用认证时，仅拥有 `cluster:admin` 的网关可传入 `X-Goose-Tenant` 与 `X-Goose-Tenant-Weight` 请求头覆写租户标识与权重（否则返回 `403`）。
 - **租户资源配额**：单次作业的 `memory_limit`、`timeout_ms` 与 `max_scan_bytes` 取 `min(服务端上限, 调用方配额, 请求参数)`；超出 `max_concurrency` 时返回 HTTP `429`（附 `Retry-After: 1`）。
 - **HTTP、Worker TCP 与 TLS 边界**：服务端拒绝缺失或重复的 `Host`、`Origin`、`Authorization`、`Content-Type`、`Content-Length` 与 `X-Goose-Tenant*` 头（`400`），拦截非法 `Origin` / `Origin: null` 与跨站回环请求（`403`），强制 JSON 请求体声明 `Content-Type: application/json`（`415`），限制 Worker 认证前握手帧不超过 `64 KiB`（最大 `256` 并发连接），并要求 `--cors-allow-origin` 指定精确来源（拒绝通配符 `*`）。生产环境建议在 Ingress 或反向代理层终止 HTTPS。
+
+## 服务端挂载策略与作业归属
+
+仅服务端 Goosefile 可以设置以下角色字段，远程工作区禁止声明这些字段。
+
+```text
+mount finance directory "s3://corp/finance" {
+    allow_roles = ["analyst", "auditor"]
+    write_roles = "accountant,manager"
+}
+```
+
+`allow_roles` 为空时允许读取，否则调用方至少要匹配任一列表中的一个角色才能查看和读取挂载。写入优先匹配 `write_roles`，该列表为空时沿用读取角色列表。两个列表均为空时不限制角色。角色名称区分大小写。管理员可跳过角色检查，但只读挂载仍禁止写入。
+
+服务端按挂载别名及所有匹配的存储路径前缀检查权限，直接使用路径或覆盖别名同样受限。嵌入方可通过 `ControlPlane::with_table_authorizer` 注册自定义 `TableAuthorizer`。委派目录会收到已验证的调用方身份。
+
+`tenant` 是调度和可观测性标签，其权重影响资源公平分配。标签本身不提供数据隔离。数据权限由挂载策略和下游目录控制。同一标签下的作业也按 `owner_subject` 区分归属。
 
 ## 容器镜像与 Kubernetes 部署（`deploy/k8s/`）
 

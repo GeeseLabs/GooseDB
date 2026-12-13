@@ -136,38 +136,41 @@ impl ControlPlane {
         session: &SessionContext,
         statement: &SqlStatement,
     ) -> exn::Result<(), ControlError> {
-        let location = match statement {
+        let output = match statement {
             SqlStatement::CreateTable {
                 temporary: false,
                 format,
+                name,
                 location,
                 ..
-            } if *format != SinkFormat::Memory => Some(location.as_str()),
+            } if *format != SinkFormat::Memory => Some((Some(name.as_str()), location.as_str())),
             SqlStatement::Query(LogicalPlan::Sink { spec, .. })
             | SqlStatement::Explain {
                 analyze: true,
                 plan: LogicalPlan::Sink { spec, .. },
                 ..
-            } if spec.format != SinkFormat::Memory => Some(spec.target_path.as_str()),
+            } if spec.format != SinkFormat::Memory => {
+                Some((spec.table_name.as_deref(), spec.target_path.as_str()))
+            }
             SqlStatement::LoadSample(spec)
                 if !spec.temporary && spec.format != Some(SinkFormat::Memory) =>
             {
-                spec.location.as_deref().map(str::trim)
+                spec.location.as_deref().map(|path| (None, path.trim()))
             }
             SqlStatement::Context(statement) => match statement.as_ref() {
                 goose_sql::ContextStatement::RegisterTable { location, .. } => {
-                    Some(location.as_str())
+                    Some((None, location.as_str()))
                 }
                 goose_sql::ContextStatement::Optimize {
                     target: Some(goose_sql::ContextTarget::Location(location)),
                     ..
-                } => Some(location.as_str()),
+                } => Some((None, location.as_str())),
                 _ => None,
             },
             _ => None,
         };
-        if let Some(location) = location {
-            self.check_location(session, location, true)?;
+        if let Some((name, location)) = output {
+            self.check_output(session, name, location)?;
             self.validate_durable_output(location)?;
         }
         Ok(())
@@ -642,7 +645,11 @@ impl ControlPlane {
         let tables = self.prepare_sample_load(spec)?;
         for table in &tables {
             if table.sink.format != SinkFormat::Memory {
-                self.check_location(&self.catalog.read_session(), &table.sink.target_path, true)?;
+                self.check_output(
+                    &self.catalog.read_session(),
+                    table.sink.table_name.as_deref(),
+                    &table.sink.target_path,
+                )?;
                 self.validate_durable_output(&table.sink.target_path)?;
             }
         }
@@ -973,7 +980,7 @@ impl ControlPlane {
             let (plan, temp_sink) = SessionContext::split_temp_sink(opt_res.plan);
             let (sink_post_commit, sink_runtime_override, staged_commit) =
                 if let LogicalPlan::Sink { ref spec, .. } = plan {
-                    self.check_location(guard, &spec.target_path, true)?;
+                    self.check_output(guard, spec.table_name.as_deref(), &spec.target_path)?;
                     let target_rec = spec
                         .table_name
                         .as_deref()

@@ -553,6 +553,43 @@ impl JobRecord {
         }
     }
 }
+
+/// Ordered cluster credentials. The first key authenticates outbound connections.
+#[derive(Default)]
+pub struct ClusterTokens(Vec<BearerToken>);
+
+impl From<BearerToken> for ClusterTokens {
+    fn from(token: BearerToken) -> Self {
+        Self(vec![token])
+    }
+}
+
+impl ClusterTokens {
+    pub fn new(tokens: Vec<BearerToken>) -> Self {
+        Self(tokens)
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn authenticate(&self, header: Option<&str>) -> bool {
+        let Some((scheme, value)) = header.and_then(|h| h.split_once(' ')) else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case("Bearer")
+            && goose_io::auth::matches_any_digest(self.0.iter().map(|token| &token.digest), value)
+    }
+
+    pub(crate) fn rpc_auth(&self) -> Option<goose_exec::distributed::transport::RpcAuthToken> {
+        let (primary, additional) = self.0.split_first()?;
+        Some(
+            goose_exec::distributed::transport::RpcAuthToken::new(primary.as_str())
+                .with_additional(additional.iter().map(BearerToken::as_str)),
+        )
+    }
+}
+
 pub enum Authenticator {
     Static(goose_io::auth::StaticTokens),
     Jwt(goose_io::auth::JwtVerifier),
@@ -618,9 +655,39 @@ pub struct JobOptions {
     pub max_input_bytes: usize,
     pub notebooks_dir: Option<PathBuf>,
     pub auth: Option<BearerToken>,
-    pub cluster_auth: Option<BearerToken>,
+    pub cluster_auth: ClusterTokens,
 }
+
 impl JobOptions {
+    pub(super) fn take_auth(&mut self) -> AuthState {
+        AuthState {
+            auth: self.auth.take(),
+            authenticator: self.authenticator.take(),
+            cluster_auth: std::mem::take(&mut self.cluster_auth),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AuthState {
+    pub auth: Option<BearerToken>,
+    pub authenticator: Option<Authenticator>,
+    pub cluster_auth: ClusterTokens,
+}
+
+impl AuthState {
+    pub(super) fn static_count(&self) -> usize {
+        match &self.authenticator {
+            Some(Authenticator::Static(table)) => table.count(),
+            Some(Authenticator::Jwt(_)) => 0,
+            None => usize::from(self.auth.is_some()),
+        }
+    }
+
+    pub(super) fn requires_cluster_auth(&self) -> bool {
+        self.cluster_auth.count() > 0 || self.requires_auth()
+    }
+
     pub fn requires_auth(&self) -> bool {
         self.auth.is_some() || self.authenticator.is_some()
     }
@@ -631,10 +698,7 @@ impl JobOptions {
     /// arrived, so any non-empty bearer value passes here; `caller` makes the final decision.
     pub(crate) fn may_authenticate(&self, internal: bool, header: Option<&str>) -> bool {
         if internal {
-            return self
-                .cluster_auth
-                .as_ref()
-                .map_or(!self.requires_auth(), |token| token.authenticate(header));
+            return !self.requires_cluster_auth() || self.cluster_auth.authenticate(header);
         }
         if !self.requires_auth() {
             return true;
@@ -664,11 +728,8 @@ impl JobOptions {
     )> {
         use goose_io::auth::Principal;
         if !self.requires_auth() {
-            return (!self
-                .cluster_auth
-                .as_ref()
-                .is_some_and(|token| token.authenticate(header)))
-            .then(|| (Principal::operator(), None));
+            return (!self.cluster_auth.authenticate(header))
+                .then(|| (Principal::operator(), None));
         }
         let (scheme, value) = header?.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("Bearer") || value.is_empty() {
@@ -703,7 +764,7 @@ impl Default for JobOptions {
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
             notebooks_dir: None,
             auth: None,
-            cluster_auth: None,
+            cluster_auth: ClusterTokens::default(),
             authenticator: None,
             insecure_no_auth: false,
             read_only: false,
@@ -1509,7 +1570,7 @@ impl JobManager {
             ));
         }
         let scopes = &control.principal.scopes;
-        let write = !self.options.read_only && scopes.contains("query:write");
+
         let mut checks = Vec::with_capacity(statements.len());
         for &(offset, statement) in &statements {
             if let Err(error) = goose_sql::validate_sql_syntax(statement)
@@ -1541,18 +1602,8 @@ impl JobManager {
             }
             checks.push((statement, read_only));
         }
-        if !write
-            && req
-                .workspace
-                .as_ref()
-                .is_some_and(|s| s != &goose_io::workspace::WorkspaceSpec::default())
-        {
-            let msg = if self.options.read_only {
-                "Server is running in read-only mode; workspace overrides are disabled"
-            } else {
-                "Workspace changes require query:write"
-            };
-            return Err(ControlError::access_denied(msg).into());
+        if let Some(spec) = &req.workspace {
+            control.authorize_workspace(spec)?;
         }
         let quota = &control.principal.quota;
         req.timeout_ms = ceiling(

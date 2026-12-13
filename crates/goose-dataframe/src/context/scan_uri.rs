@@ -83,6 +83,13 @@ impl SessionContext {
         } else if goose_io::is_stdin_location(name) {
             self.open_stdin(name, None, Default::default())?
         } else {
+            if self
+                .catalog_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(name, None, Some(name), true))
+            {
+                exn::bail!(goose_io::IoError::access_denied("Table access denied"));
+            }
             self.open_data_location(name, name)?
         };
         Ok(Some(arc))

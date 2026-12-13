@@ -6,7 +6,7 @@
 
 Transport limits cap each coordinator listener at `256` concurrent connections, a `15 s` I/O timeout, `64 KiB` of headers, and a `16 MiB` request body. JSON `POST` routes require `Content-Type: application/json` (`415`); duplicate critical HTTP headers return `400`, and foreign `Origin` headers or DNS-rebinding loopback `Host` headers return `403`.
 
-When client authentication is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer`, or `403` on missing scope). Internal worker routes accept only `--cluster-token-file`. Overriding `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) or `X-Goose-Tenant-Weight` (`1..=10000`, default `100`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback or `--insecure-no-auth` coordinators honor tenant headers directly.
+When client authentication is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer`, or `403` on missing scope). Internal worker routes use separate cluster credentials. Overriding `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) or `X-Goose-Tenant-Weight` (`1..=10000`, default `100`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback or `--insecure-no-auth` coordinators honor tenant headers directly.
 
 For access to a specific job or a submission with `inputs`, send the original `X-Goose-Coordinator-Id` header. A mismatched coordinator returns HTTP 409 before looking up those IDs. A submission can bind previously materialized results with `"inputs":{"prior":"job_01ARZ3NDEKTSV4RRFFQ69G5FAV"}`. Job ownership, availability, row limits and byte limits apply.
 
@@ -29,18 +29,19 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `GET /readyz` | Ops | Unauthenticated | Readiness probe (`200` ready, `503` draining) |
 | `GET /metrics` | Ops | `cluster:admin` | Prometheus text exposition (`0.0.4`) |
 | `POST /api/v1/jobs` | Control | `query:read` / `query:write` | Submit semicolon-separated pure SQL statements (or a single read-only statement when `result_mode` is `"stream_arrow"`) with optional `workspace`, `limits`, and `wait_ms` (`0..=5000`, default `1000`); returns `200`/`202` job metadata JSON (never inline rows) |
-| `GET /api/v1/jobs` | Control | `query:read` / `query:write` / `cluster:admin` | List job history and profiles (`?state=...&limit=50`). Administrators can list jobs across callers |
-| `GET /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Long-poll job state, progress, schema, and chunk manifest (`?wait_ms=0..5000`; `404` across callers) |
-| `GET /api/v1/jobs/{id}/results` | Data | `query:read` / `query:write` / `cluster:admin` | Read a live cursor or page a completed result using zero-based `offset` or `chunk` and optional `limit`; select format via `Accept` |
+| `GET /api/v1/jobs` | Control | `query:read` / `cluster:admin` | List job history and profiles (`?state=...&limit=50`). Administrators can list jobs across callers |
+| `GET /api/v1/jobs/{id}` | Control | `query:read` / `cluster:admin` | Long-poll job state, progress, schema, and chunk manifest (`?wait_ms=0..5000`; `404` across callers) |
+| `GET /api/v1/jobs/{id}/results` | Data | `query:read` / `cluster:admin` | Read a live cursor or page a completed result using zero-based `offset` or `chunk` and optional `limit`; select format via `Accept` |
 | `POST /api/v1/jobs/{id}/results` | Data | Same as GET | Filter, sort and page a materialized result |
 | `POST /api/v1/jobs/{id}/column-stats` | Data | Same as results | Send `{}` for all rows or supply `filters`. An optional `sort` does not affect statistics |
-| `DELETE /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Idempotently cancel a job |
-| `POST /api/v1/workspaces/validate` | Control | `query:read` / `query:write` | Check workspace text or an object without applying it. Text also returns a plan and formatted source |
+| `DELETE /api/v1/jobs/{id}` | Control | `query:read` / `cluster:admin` | Idempotently cancel a job |
+| `POST /api/v1/workspaces/validate` | Control | `workspace:override` for non-empty input | Check workspace text or an object without applying it. Text also returns a plan and formatted source |
 | `GET /api/v1/tables` | Introspection | `query:read` | Baseline catalog and mount listing |
-| `GET /api/v1/tables/{name}` | Introspection | `query:read` / `cluster:admin` | Catalog details in `table` plus file counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
-| `GET /api/v1/notebooks`, `GET /api/v1/notebooks/{name}` | Console | `query:read` | List or read saved SQL Studio notebooks |
-| `PUT /api/v1/notebooks/{name}`, `DELETE /api/v1/notebooks/{name}` | Console | `query:write` (or same-origin local browser) | Save or delete a SQL Studio notebook; see local `Origin` policy below |
-| `POST /api/v1/notebooks/check-versions` | Console | `query:read` | Check notebook source versions against the current catalog |
+| `GET /api/v1/tables/{name}` | Introspection | `query:read` | Catalog details in `table` plus file counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
+| `GET /api/v1/notebooks`, `GET /api/v1/notebooks/{name}` | Console | `notebook:read` | List or read saved SQL Studio notebooks |
+| `PUT /api/v1/notebooks/{name}`, `DELETE /api/v1/notebooks/{name}` | Console | `notebook:write` (or same-origin local browser) | Save or delete a SQL Studio notebook; see local `Origin` policy below |
+| `POST /api/v1/notebooks/check-versions` | Console | `notebook:read` | Check notebook source versions against the current catalog |
+| `POST /api/v1/cluster/reload` | Admin | `cluster:admin` | Reload server workspace and credentials. Send an empty body or JSON `{}` |
 | `GET /api/v1/cluster` | Introspection | `cluster:admin` | Worker registrations, sandbox posture, object cache diagnostics (`cache`) and pool metrics (`autoscaler`) |
 | `GET /api/v1/workers/{id}?after={seq}` | Introspection | `cluster:admin` | Slot occupancy, WFQ drivers and events after an optional sequence number |
 | `PATCH /api/v1/workers/{id}` | Admin | `cluster:admin` | Send `{"state":"draining"}` to stop new assignments. Include the observed `generation` to target a specific registration |
@@ -81,7 +82,7 @@ Treat `job_id` as an opaque string. The coordinator generates a `job_` prefix fo
 - **Multi-statement scripts vs. live Arrow streaming**: `POST /api/v1/jobs` executes semicolon-separated pure SQL scripts sequentially and returns the final statement's result. The coordinator verifies write scopes across the entire script before executing any statement. Setting `"result_mode": "stream_arrow"` requires a single read-only SQL statement. Empty inputs, imperative session commands (`ATTACH`, `DETACH`, `USE`, `SET`), and `TEMP TABLE` DDL are rejected.
 - **Request fields & quotas**:
   - Top-level fields: `sql`, optional `params`, `idempotency_key`, `wait_ms`, `stage_execution_mode`, `result_mode`, `workspace`, and `limits` (`timeout_ms`, `memory_limit`, `max_scan_bytes`, `max_inflight_reads`).
-  - Supplying a non-empty `workspace` overlay requires `query:write`, applies ephemerally in memory for that single job, and never persists credentials. Oversized materialized results require scratch or object storage. Attach to live results within 30 seconds of submission to avoid cancellation.
+  - Supplying a non-empty `workspace` overlay requires `workspace:override`, applies ephemerally in memory for that single job, and never persists credentials. Oversized materialized results require scratch or object storage. Attach to live results within 30 seconds of submission to avoid cancellation.
   - Resource limits clamp to `min(server_default, principal_cap, request_limit)`; exceeding `max_concurrency` returns `429` (`quota_exceeded`, `Retry-After: 1`).
 - **Idempotency & response envelope**:
   - `idempotency_key` binds to the caller's tenant, subject, SQL, parameters, workspace digest, limits, and result mode, returning `409 cas_conflict` on mismatched reuse.
@@ -115,11 +116,19 @@ For single-statement read-only streaming, submit `"result_mode": "stream_arrow"`
 
 Notebook `GET` and `PUT` responses include the same quoted content hash in the `ETag` header and the JSON `etag` field. Send that value unchanged in `If-Match` when saving or deleting the notebook. A stale tag or a missing file returns HTTP 412 and leaves the notebook unchanged. Omitting the header or sending `*` skips the version check.
 
+### Authorization and reload
+
+The six scopes are independent. Writes that read tables require both query scopes. Read-only servers block SQL writes, notebook mutations and non-empty workspace overlays. Job visibility and cancellation follow `owner_subject` unless the caller has administrator access. Tenant labels control fair scheduling and metrics. Data access depends on server mount roles (`allow_roles` and `write_roles`), the configured `TableAuthorizer` and downstream catalog delegation.
+
+The reload endpoint applies the usual Origin and Host checks. Success returns HTTP 200 with counts such as `{"reloaded":true,"mounts":2,"static_tokens":3,"cluster_tokens":2}`. Invalid configuration returns 400 and retains the active generation. An embedded coordinator without a reload callback returns 409.
+
+Unix `SIGHUP` invokes the same reload. For dual-key rotation, supply one key per line in `--cluster-token-file` or use the ordered TOML list `[auth].cluster_token_files`. The first key is primary. See [rotation steps](/guide/cluster/security-and-deployment#rotate-cluster-keys-and-reload-configuration).
+
 ### Unauthenticated Local Notebook Writes (`Origin` Policy)
 
 In unauthenticated loopback mode, `PUT /api/v1/notebooks/{name}` and `DELETE /api/v1/notebooks/{name}` require a browser same-origin `Origin` header matching `Host` (plus `Sec-Fetch-Site: same-origin` when present) and reject DNS-rebinding `Host` mismatches. This prevents external web pages from mutating local notebooks via cross-origin requests.
 
-Automation scripts or `curl` callers without a browser `Origin` header should start `goose serve` with client authentication enabled (`--token`, `--token-file`, or OIDC granting `query:write`) and send `Authorization: Bearer <token>`.
+Automation scripts or `curl` callers without a browser `Origin` header should start `goose serve` with client authentication enabled (`--token`, `--token-file`, or OIDC granting `notebook:write`) and send `Authorization: Bearer <token>`.
 
 ## Prometheus `/metrics`
 

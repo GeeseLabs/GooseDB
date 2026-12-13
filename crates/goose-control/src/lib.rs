@@ -14,6 +14,11 @@
 
 //! Stateless SQL coordination, session overlays, worker routing, and protocol gateways.
 
+pub mod authz;
+pub use authz::MountRoleAuthorizer;
+pub use authz::TableAccess;
+pub use authz::TableAuthorizer;
+pub use authz::TableResource;
 pub mod catalog;
 pub mod cluster;
 mod direct;
@@ -32,7 +37,9 @@ pub use goose_sql::split_sql_prefix;
 pub use goose_sql::split_sql_statement_ranges;
 pub use goose_sql::split_sql_statements;
 pub use goose_sql::validate_sql_syntax;
+pub use jobs::AuthState;
 pub use jobs::BearerToken;
+pub use jobs::ClusterTokens;
 pub use jobs::DEFAULT_MAX_INPUT_BYTES;
 pub use jobs::DEFAULT_MAX_INPUT_ROWS;
 pub use jobs::JobManager;
@@ -297,6 +304,23 @@ struct InstanceBaseline {
     tables: Option<SessionContext>,
 }
 
+#[derive(Clone, Default)]
+struct ServerGeneration {
+    baseline: Arc<InstanceBaseline>,
+    auth: Arc<AuthState>,
+    rpc_auth: Option<goose_exec::distributed::transport::RpcAuthToken>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ReloadSummary {
+    pub reloaded: bool,
+    pub mounts: usize,
+    pub static_tokens: usize,
+    pub cluster_tokens: usize,
+}
+
+pub type Reloader = dyn Fn() -> exn::Result<ReloadSummary, ControlError> + Send + Sync;
+
 /// Unified Control Plane facade coordinating live catalog, RBO/physical planner,
 /// adaptive scale-up/scale-out routing, query history, and white-box telemetry.
 #[derive(Clone)]
@@ -308,8 +332,11 @@ pub struct ControlPlane {
     coordinator: Arc<Coordinator>,
     pub jobs: Arc<JobManager>,
     pub catalog: ControlCatalog,
-    baseline: Arc<parking_lot::RwLock<InstanceBaseline>>,
+    request_generation: Option<ServerGeneration>,
+    reloader: Option<Arc<Reloader>>,
+    reload_lock: Arc<parking_lot::Mutex<()>>,
     operator_runtime: Option<Arc<goose_dataframe::RuntimeContext>>,
+    table_authorizer: Option<Arc<dyn TableAuthorizer>>,
     overlay: bool,
     pub history: Arc<QueryHistory>,
     pub cluster: Arc<ClusterState>,
@@ -433,8 +460,11 @@ impl ControlPlane {
                 cfg.max_history,
             )))),
             catalog,
-            baseline: Arc::default(),
+            request_generation: None,
+            reloader: None,
+            reload_lock: Arc::default(),
             operator_runtime: None,
+            table_authorizer: None,
             overlay: false,
             history: Arc::new(QueryHistory::new(cfg.max_history)),
             cluster,
@@ -481,12 +511,110 @@ impl ControlPlane {
         &self.global
     }
 
+    fn baseline(&self) -> Arc<InstanceBaseline> {
+        self.request_generation
+            .as_ref()
+            .map(|g| g.baseline.clone())
+            .unwrap_or_else(|| self.cluster.generation.read().baseline.clone())
+    }
+
+    fn auth_state(&self) -> Arc<AuthState> {
+        self.request_generation
+            .as_ref()
+            .map(|g| g.auth.clone())
+            .unwrap_or_else(|| self.cluster.generation.read().auth.clone())
+    }
+
+    /// Pin credentials and workspace together before verifying a request, including
+    /// when a JWT key lookup suspends the request across a reload.
+    fn request_snapshot(&self) -> Self {
+        let mut control = self.clone();
+        control.request_generation = Some(self.cluster.generation.read().clone());
+        control
+    }
+
+    pub fn with_reloader(mut self, reload: Arc<Reloader>) -> Self {
+        self.reloader = Some(reload);
+        self
+    }
+
+    pub fn reload(&self) -> exn::Result<ReloadSummary, ControlError> {
+        let _context = self.global.enter();
+        let reload = self
+            .reloader
+            .as_ref()
+            .ok_or_else(|| ControlError::cas_conflict("Server reload is not configured"))?;
+        let _lock = self.reload_lock.lock();
+        reload()
+    }
+
+    /// Stage all fallible work before publishing the new server generation.
+    pub fn reload_server(
+        &self,
+        warehouse: Option<&str>,
+        spec: &goose_io::workspace::WorkspaceSpec,
+        auth: AuthState,
+    ) -> exn::Result<ReloadSummary, ControlError> {
+        let baseline = self.prepare_baseline(warehouse, Some(spec))?;
+        let summary = ReloadSummary {
+            reloaded: true,
+            mounts: baseline.runtime.mounts().iter().count(),
+            static_tokens: auth.static_count(),
+            cluster_tokens: auth.cluster_auth.count(),
+        };
+        self.publish_auth(auth, Some(baseline))?;
+        self.invalidate_adhoc_epoch();
+        Ok(summary)
+    }
+
+    fn publish_auth(
+        &self,
+        auth: AuthState,
+        baseline: Option<InstanceBaseline>,
+    ) -> exn::Result<(), ControlError> {
+        let mut generation = self.cluster.generation.write();
+        if baseline.is_some()
+            && ((generation.auth.requires_auth() && !auth.requires_auth())
+                || (generation.auth.cluster_auth.count() > 0 && auth.cluster_auth.count() == 0))
+        {
+            exn::bail!(ControlError::invalid_sql(
+                "Reload cannot disable client or cluster authentication"
+            ));
+        }
+        let mut rpc_auth = auth.cluster_auth.rpc_auth();
+        if rpc_auth.is_none() && auth.requires_auth() {
+            // Without provisioned worker keys, reject all worker HTTP calls and
+            // keep coordinator-owned RPC listeners private.
+            rpc_auth = Some(goose_exec::distributed::transport::RpcAuthToken::new(
+                goose_io::auth::generate_dev_token().map_err(ControlError::from_io)?,
+            ));
+        }
+        self.coordinator.set_rpc_auth(rpc_auth.clone());
+        generation.rpc_auth = rpc_auth;
+        generation.auth = Arc::new(auth);
+        if let Some(baseline) = baseline {
+            generation.baseline = Arc::new(baseline);
+        }
+        Ok(())
+    }
+
     /// Applies a complete operator bootstrap and publishes it only after every statement succeeds.
     pub fn reload_workspace(
         &self,
         warehouse: Option<&str>,
         spec: Option<&goose_io::workspace::WorkspaceSpec>,
     ) -> exn::Result<(), ControlError> {
+        let baseline = self.prepare_baseline(warehouse, spec)?;
+        self.cluster.generation.write().baseline = Arc::new(baseline);
+        self.invalidate_adhoc_epoch();
+        Ok(())
+    }
+
+    fn prepare_baseline(
+        &self,
+        warehouse: Option<&str>,
+        spec: Option<&goose_io::workspace::WorkspaceSpec>,
+    ) -> exn::Result<InstanceBaseline, ControlError> {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
         let mut session = self
@@ -538,13 +666,11 @@ impl ControlPlane {
                 );
             }
         }
-        *self.baseline.write() = InstanceBaseline {
+        Ok(InstanceBaseline {
             runtime,
             local_roots,
             tables: Some(session),
-        };
-        self.invalidate_adhoc_epoch();
-        Ok(())
+        })
     }
 
     pub(crate) fn sync_adhoc_epoch(&self) {
@@ -562,7 +688,7 @@ impl ControlPlane {
 
     /// Creates an isolated SQL session using the current operator baseline.
     pub fn session_overlay(&self) -> Self {
-        let baseline = self.baseline.read();
+        let baseline = self.baseline();
         let mut overlay = self.clone();
         overlay.overlay = true;
         overlay.operator_runtime = Some(Arc::clone(&baseline.runtime));
@@ -575,6 +701,37 @@ impl ControlPlane {
         {
             let mut state = overlay.catalog.write_state();
             state.session.set_caller_identity(self.caller.clone());
+            if overlay.has_table_policy() {
+                let policy = overlay.table_policy();
+                let principal = self.principal.clone();
+                let locations: std::collections::BTreeMap<_, _> = state
+                    .registrations
+                    .iter()
+                    .map(|(name, stamp)| (name.clone(), stamp.location.clone()))
+                    .collect();
+                state
+                    .session
+                    .set_catalog_filter(move |table_name, mount_alias, location, scan| {
+                        let access = if scan {
+                            TableAccess::Select
+                        } else {
+                            TableAccess::Show
+                        };
+                        let location =
+                            location.or_else(|| locations.get(table_name).map(String::as_str));
+                        policy
+                            .authorize(
+                                &principal,
+                                access,
+                                &TableResource {
+                                    table_name,
+                                    mount_alias,
+                                    location,
+                                },
+                            )
+                            .is_ok()
+                    });
+            }
             state
                 .session
                 .set_catalog_suggestions(self.principal.scopes.contains("query:read"));
@@ -587,10 +744,7 @@ impl ControlPlane {
         overlay: Option<&goose_io::workspace::WorkspaceSpec>,
         submission: Option<std::num::NonZeroU32>,
     ) -> exn::Result<goose_vector::ReadLimits, ControlError> {
-        let host = self
-            .operator_runtime
-            .clone()
-            .unwrap_or_else(|| self.baseline.read().runtime.clone());
+        let host = self.operator_runtime();
         let mut limits = host.read_limits().map_err(ControlError::from_io)?;
         limits.intersect(
             self.catalog
@@ -632,10 +786,7 @@ impl ControlPlane {
         let credentials = match self.shuffle_credentials.as_ref().filter(|c| !c.is_empty()) {
             Some(creds) => creds.clone(),
             None => {
-                let runtime = self
-                    .operator_runtime
-                    .clone()
-                    .unwrap_or_else(|| self.baseline.read().runtime.clone());
+                let runtime = self.operator_runtime();
                 match runtime.secrets().for_operator_location(root) {
                     Some(secret) => secret
                         .storage_credentials(root)
@@ -724,17 +875,6 @@ impl ControlPlane {
         store: Arc<dyn JobStore>,
         mut options: JobOptions,
     ) -> exn::Result<Self, ControlError> {
-        if options.requires_auth() && options.cluster_auth.is_none() {
-            // No worker secret was provisioned. Keep the internal listeners inaccessible.
-            let secret = goose_io::auth::generate_dev_token().map_err(ControlError::from_io)?;
-            options.cluster_auth = Some(BearerToken::new(secret)?);
-        }
-        let auth = options
-            .cluster_auth
-            .as_ref()
-            .map(|token| goose_exec::distributed::transport::RpcAuthToken::new(token.as_str()));
-        self.coordinator.set_rpc_auth(auth.clone());
-        self.cluster.set_rpc_auth(auth);
         if options.job_store_tier == JobStoreTier::ObjectStore
             && let Some(root) = options.state_uri.as_deref()
             && options.state_credentials.is_none()
@@ -742,8 +882,7 @@ impl ControlPlane {
             options.state_credentials = Some(match &self.state_credentials {
                 Some(creds) => creds.clone(),
                 None => match self
-                    .baseline
-                    .read()
+                    .baseline()
                     .runtime
                     .secrets()
                     .for_operator_location(root)
@@ -755,7 +894,9 @@ impl ControlPlane {
                 },
             });
         }
+        let auth = options.take_auth();
         self.jobs = Arc::new(JobManager::new(store, options)?);
+        self.publish_auth(auth, None)?;
         self.cluster
             .set_coordinator_id(self.jobs.coordinator_id().to_owned());
         Ok(self)
@@ -793,7 +934,7 @@ impl ControlPlane {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
         let _limits = self.enter_inspection_limits(None);
-        self.check_location(&self.catalog.read_session(), location, false)?;
+        self.check_location(&self.catalog.read_session(), location, TableAccess::Select)?;
         self.catalog
             .read_session()
             .inspect_adhoc_location(location)

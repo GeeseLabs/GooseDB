@@ -758,7 +758,7 @@ pub struct ServeArgs {
     /// Explicitly serve without client authentication (env: GOOSE_INSECURE_NO_AUTH).
     #[arg(help_heading = "Network & Auth", long)]
     pub insecure_no_auth: bool,
-    /// Internal worker RPC credential file (env: GOOSE_CLUSTER_TOKEN_FILE).
+    /// Worker keys, one per line, primary first (env: GOOSE_CLUSTER_TOKEN_FILE).
     #[arg(help_heading = "Network & Auth", long, value_name = "PATH")]
     pub cluster_token_file: Option<PathBuf>,
     /// Read a declarative workspace from a file or URI (env: GOOSE_WORKSPACE).
@@ -912,7 +912,7 @@ pub enum WorkerTransportArg {
 
 #[derive(Args)]
 pub struct WorkerArgs {
-    /// Internal worker RPC credential file (env: GOOSE_CLUSTER_TOKEN_FILE).
+    /// Worker keys, one per line, primary first (env: GOOSE_CLUSTER_TOKEN_FILE).
     #[arg(help_heading = "Network & Auth", long, value_name = "PATH")]
     pub cluster_token_file: Option<PathBuf>,
     /// Explicit server TOML configuration file (env: GOOSE_SERVER_CONFIG)

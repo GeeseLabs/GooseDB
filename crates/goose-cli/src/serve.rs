@@ -13,9 +13,14 @@
 // limitations under the License.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use asyncband::shutdown as async_shutdown;
+use goose_control::AuthState;
+use goose_control::BearerToken;
+use goose_control::ClusterTokens;
+use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
@@ -71,7 +76,7 @@ pub(crate) struct ResolvedServeConfig {
     drain_timeout: Duration,
     pub(crate) idle_exit_secs: Option<u64>,
     pub(crate) bearer: Option<String>,
-    cluster_token: Option<String>,
+    cluster_tokens: ClusterTokens,
     pub(crate) common_threads: Option<usize>,
     pub(crate) memory_limit_bytes: Option<usize>,
     cache: goose_io::caching::CacheSettings,
@@ -336,7 +341,7 @@ pub(crate) fn resolve_serve_config(
         notebooks_dir,
         drain_timeout,
         idle_exit_secs,
-        cluster_token: config::cluster_credential(args.cluster_token_file.as_deref(), &file.auth)?,
+        cluster_tokens: cluster_tokens(args, &file.auth)?,
         bearer,
         common_threads,
         memory_limit_bytes,
@@ -458,8 +463,6 @@ fn spawn_auto_compact(
 #[cfg(unix)]
 fn spawn_sighup_reloader(
     control: ControlPlane,
-    warehouse: Option<String>,
-    workspace_path: Option<String>,
     mut hup: tokio::signal::unix::Signal,
     watch: async_shutdown::ShutdownWatch,
 ) -> tokio::task::JoinHandle<()> {
@@ -470,22 +473,26 @@ fn spawn_sighup_reloader(
                 _ = watch.shutdown_requested() => break,
                 signal = hup.recv() => if signal.is_none() { break; },
             }
-            let result = async {
-                let spec =
-                    workspace::load(workspace_path.as_deref(), WorkspacePosture::TrustedHost)
-                        .await?;
-                reload_workspace_blocking(control.clone(), warehouse.clone(), spec).await
-            }
-            .await;
-            match result {
-                Ok(()) => log::info!("Reloaded workspace"),
-                Err(error) => {
-                    log::warn!("Workspace reload failed: {error}");
-                    eprintln!("Workspace reload failed: {error}");
-                }
+            let ctrl = control.clone();
+            match tokio::task::spawn_blocking(move || ctrl.reload()).await {
+                Ok(Ok(summary)) => log::info!("Reloaded server configuration: {summary:?}"),
+                Ok(Err(error)) => log::warn!("Server reload failed: {error}"),
+                Err(error) => log::warn!("Server reload task failed: {error}"),
             }
         }
     })
+}
+
+fn cluster_tokens(
+    args: &ServeArgs,
+    auth: &config::AuthSection,
+) -> exn::Result<ClusterTokens, CliError> {
+    let tokens = config::cluster_credentials(args.cluster_token_file.as_deref(), auth)?
+        .into_iter()
+        .map(BearerToken::new)
+        .collect::<exn::Result<Vec<_>, ControlError>>()
+        .map_err(CliError::from_control)?;
+    Ok(ClusterTokens::new(tokens))
 }
 
 struct ServerAuth {
@@ -498,6 +505,7 @@ fn server_auth(
     args: &ServeArgs,
     auth: &config::AuthSection,
     has_bearer_token: bool,
+    existing_dev_secret: Option<&str>,
 ) -> exn::Result<ServerAuth, CliError> {
     use goose_control::jobs::Authenticator;
     use goose_io::auth::JwtClaimsPolicy;
@@ -584,12 +592,12 @@ fn server_auth(
         ))
     } else if args.dev_token || !auth.tokens.is_empty() {
         let mut table = StaticTokens::default();
+        let supported = Principal::operator().scopes;
         for entry in &auth.tokens {
-            let supported = Principal::operator().scopes;
             let scopes = match &entry.scopes {
                 Some(scopes) if scopes.is_subset(&supported) => scopes.clone(),
                 Some(_) => return Err(CliError::invalid_arg("Unknown static token scope").into()),
-                None if entry.roles.is_empty() => supported,
+                None if entry.roles.is_empty() => supported.clone(),
                 None => entry
                     .roles
                     .iter()
@@ -627,7 +635,10 @@ fn server_auth(
             .map_err(CliError::from_io)?;
         }
         if args.dev_token {
-            let secret = goose_io::auth::generate_dev_token().map_err(CliError::from_io)?;
+            let secret = match existing_dev_secret {
+                Some(secret) => secret.to_owned(),
+                None => goose_io::auth::generate_dev_token().map_err(CliError::from_io)?,
+            };
             table
                 .add(&secret, Principal::operator())
                 .map_err(CliError::from_io)?;
@@ -644,6 +655,52 @@ fn server_auth(
     })
 }
 
+fn attach_reloader(
+    control: ControlPlane,
+    args: ServeArgs,
+    warehouse: Option<String>,
+    dev_secret: Option<String>,
+) -> ControlPlane {
+    // Capture the facade before installing the callback to avoid a reference cycle.
+    let target = control.clone();
+    let runtime = tokio::runtime::Handle::current();
+    control.with_reloader(Arc::new(move || {
+        let load = || -> exn::Result<_, CliError> {
+            let file = config::layers::Settings::load(&args.files, true)?.file;
+            let bearer = config::resolve_bearer_credential(
+                args.token.as_deref(),
+                args.token_file.as_deref(),
+                || file.auth_credential(),
+            )?;
+            let server = server_auth(&args, &file.auth, bearer.is_some(), dev_secret.as_deref())?;
+            let auth = AuthState {
+                auth: bearer
+                    .map(BearerToken::new)
+                    .transpose()
+                    .map_err(CliError::from_control)?,
+                authenticator: server.authenticator,
+                cluster_auth: cluster_tokens(&args, &file.auth)?,
+            };
+            let path = workspace::location(args.workspace.clone(), file.server.workspace, false);
+            let spec = runtime.block_on(workspace::load(
+                path.as_deref(),
+                WorkspacePosture::TrustedHost,
+            ))?;
+            Ok((spec, auth))
+        };
+        let (spec, auth) = load().map_err(|error| {
+            log::warn!("Server configuration rejected ({})", error.code);
+            ControlError::invalid_sql("Cannot reload server configuration or credentials")
+        })?;
+        target
+            .reload_server(warehouse.as_deref(), &spec, auth)
+            .map_err(|_| {
+                ControlError::invalid_sql("Server workspace or authentication change rejected")
+                    .into()
+            })
+    }))
+}
+
 pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     let server_file = config::layers::Settings::load(&args.files, true)?.file;
     if server_file.auth.token.is_some() {
@@ -657,7 +714,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         authenticator,
         dev_secret,
         insecure,
-    } = server_auth(&args, &server_file.auth, resolved.bearer.is_some())?;
+    } = server_auth(&args, &server_file.auth, resolved.bearer.is_some(), None)?;
     if authenticator.is_none() && resolved.bearer.is_none() && !insecure {
         let addr = tokio::net::lookup_host(&resolved.http_addr)
             .await
@@ -692,7 +749,8 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         }
         _ => resolved.warehouse.clone(),
     };
-    let workspace_path = workspace::location(args.workspace, server_file.server.workspace, false);
+    let workspace_path =
+        workspace::location(args.workspace.clone(), server_file.server.workspace, false);
     let spec = workspace::load(workspace_path.as_deref(), WorkspacePosture::TrustedHost).await?;
     #[cfg(unix)]
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -764,17 +822,19 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     if let Some(token) = resolved.bearer.clone() {
         jobs.auth = Some(goose_control::BearerToken::new(token).map_err(CliError::from_control)?);
     }
-    jobs.cluster_auth = resolved
-        .cluster_token
-        .clone()
-        .map(goose_control::BearerToken::new)
-        .transpose()
-        .map_err(CliError::from_control)?;
+    jobs.cluster_auth = std::mem::take(&mut resolved.cluster_tokens);
     reload_workspace_blocking(control.clone(), warehouse_location.clone(), spec).await?;
     let store = std::sync::Arc::new(goose_control::MemoryJobStore::new(200));
     let control = control
         .with_job_store(store, jobs)
         .map_err(CliError::from_control)?;
+
+    let control = attach_reloader(
+        control,
+        args,
+        warehouse_location.clone(),
+        dev_secret.clone(),
+    );
 
     crate::execution_log::startup(
         "serve",
@@ -844,13 +904,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
 
     let mut h_http = tokio::spawn(async move { http_server.serve(watch_http).await });
     #[cfg(unix)]
-    let reload = spawn_sighup_reloader(
-        control.clone(),
-        warehouse_location,
-        workspace_path,
-        hup,
-        guard.watch(),
-    );
+    let reload = spawn_sighup_reloader(control.clone(), hup, guard.watch());
 
     let http_result = tokio::select! {
         result = &mut h_http => {

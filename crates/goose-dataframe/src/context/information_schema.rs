@@ -182,7 +182,7 @@ impl SessionContext {
         let mounts = self.runtime.mounts();
         for mount in mounts
             .catalogs()
-            .filter(|m| database.is_none_or(|db| db == m.alias))
+            .filter(|m| database.is_none_or(|db| db == m.alias) && self.visible_mount(m))
         {
             found = true;
             let namespaces = (|| {

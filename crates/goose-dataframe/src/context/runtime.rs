@@ -259,7 +259,7 @@ impl SessionContext {
             return Ok(None);
         };
         Ok(self
-            .resolve_mount_table(mount, namespace, table, name)?
+            .resolve_mount_table(mount, namespace, table, name, true)?
             .map(|table| table.source))
     }
 
@@ -277,7 +277,7 @@ impl SessionContext {
             .mounts
             .resolve(database)
             .ok_or_else(|| IoError::table_not_found("Database is not attached"))?;
-        self.resolve_mount_table(mount, namespace, table, name)
+        self.resolve_mount_table(mount, namespace, table, name, false)
     }
 
     fn resolve_mount_table(
@@ -286,7 +286,19 @@ impl SessionContext {
         namespace: Option<&str>,
         table: &str,
         name: &str,
+        scan: bool,
     ) -> exn::Result<Option<MountedTable>, IoError> {
+        let check = |path: &str| -> exn::Result<(), IoError> {
+            if self
+                .catalog_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(name, Some(&mount.alias), Some(path), scan))
+            {
+                exn::bail!(IoError::access_denied("Table access denied"));
+            }
+            Ok(())
+        };
+        check(&mount.source)?;
         mount.check_caller(self.caller.as_ref())?;
         let (source, location, credentials): (Arc<dyn TableSource>, _, _) = match mount.kind {
             MountKind::Sample => {
@@ -328,7 +340,7 @@ impl SessionContext {
                 (Arc::new(source), mount.source.clone(), credentials)
             }
             MountKind::Directory => {
-                return self.open_directory_table(mount, namespace, table, name);
+                return self.open_directory_table(mount, namespace, table, name, check);
             }
             MountKind::IcebergDirectory => {
                 let credentials = self.mount_credentials(mount, &mount.source)?;
@@ -341,6 +353,7 @@ impl SessionContext {
                     return Ok(None);
                 };
                 let location = revision.metadata_location;
+                check(&location)?;
                 let source =
                     IcebergTableSource::open_location(name, &location, None, credentials.clone())?;
                 (Arc::new(source), location, credentials)
@@ -357,6 +370,7 @@ impl SessionContext {
                     Err(err) if err.code == ErrorCode::TableNotFound => return Ok(None),
                     Err(err) => return Err(err),
                 };
+                check(&location)?;
                 self.location_policy().check_read_path(&location)?;
                 if mount.is_delegated() {
                     if grants.is_empty() || !goose_io::is_remote_uri(&location) {
@@ -389,8 +403,10 @@ impl SessionContext {
         namespace: Option<&str>,
         table: &str,
         name: &str,
+        check: impl Fn(&str) -> exn::Result<(), IoError>,
     ) -> exn::Result<Option<MountedTable>, IoError> {
         let open = |location: &str| -> exn::Result<MountedTable, IoError> {
+            check(location)?;
             let credentials = self.mount_credentials(mount, location)?;
             let source = goose_io::open_any_location_with_registry(
                 name,
@@ -454,7 +470,13 @@ impl SessionContext {
         let _context = self.enter_context();
         let mut metadata = crate::CatalogMetadata::default();
         let mut registered = self.catalog.clone();
-        for mount in self.runtime.mounts.catalogs() {
+        registered.retain(|name, _| self.visible_table(name));
+        for mount in self
+            .runtime
+            .mounts
+            .catalogs()
+            .filter(|m| self.visible_mount(m))
+        {
             metadata.databases.push(mount.alias.clone());
             let Ok(tables) = self.list_mounted_tables(&mount.alias, None) else {
                 continue;
@@ -643,6 +665,16 @@ impl SessionContext {
                 }
             }
         }
+        if let Some(filter) = &self.catalog_filter {
+            names.retain(|(table, ns)| {
+                let name = if ns == "main" && mount.kind != MountKind::IcebergRest {
+                    format!("{database}.{table}")
+                } else {
+                    format!("{database}.{}.{table}", ns.replace('\x1f', "."))
+                };
+                filter(&name, Some(database), Some(&mount.source), false)
+            });
+        }
         Ok(names.into_iter().collect())
     }
 
@@ -656,6 +688,7 @@ impl SessionContext {
                 .runtime
                 .mounts
                 .catalogs()
+                .filter(|mount| self.visible_mount(mount))
                 .map(|mount| {
                     vec![
                         ScalarValue::Utf8(mount.alias.clone()),

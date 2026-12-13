@@ -172,7 +172,7 @@ pub(crate) mod generation_json {
 /// adaptive scale-up-first routing, and Kubernetes autoscaling metrics.
 pub struct ClusterState {
     pub(crate) pool: std::sync::OnceLock<Arc<crate::pool::Pool>>,
-    rpc_auth: RwLock<Option<goose_exec::distributed::transport::RpcAuthToken>>,
+    pub(super) generation: RwLock<crate::ServerGeneration>,
     workers: RwLock<BTreeMap<String, WorkerEntry>>,
     coordinator_id: RwLock<String>,
     shuffle_uri: RwLock<Option<String>>,
@@ -238,7 +238,7 @@ impl ClusterState {
     pub fn new(scale_out_threshold_bytes: u64) -> Self {
         Self {
             pool: Default::default(),
-            rpc_auth: RwLock::new(None),
+            generation: RwLock::default(),
             workers: RwLock::new(BTreeMap::new()),
             coordinator_id: RwLock::new(String::new()),
             shuffle_uri: RwLock::new(None),
@@ -607,15 +607,8 @@ impl ClusterState {
         }
     }
 
-    pub(crate) fn set_rpc_auth(
-        &self,
-        auth: Option<goose_exec::distributed::transport::RpcAuthToken>,
-    ) {
-        *self.rpc_auth.write() = auth;
-    }
-
     pub(crate) fn rpc_auth(&self) -> Option<goose_exec::distributed::transport::RpcAuthToken> {
-        self.rpc_auth.read().clone()
+        self.generation.read().rpc_auth.clone()
     }
 
     /// Verify transport independently of the SQL error. A worker which replied

@@ -126,7 +126,7 @@ fn authenticate_connection(
 ) -> bool {
     let authenticated = matches!(
         timeouts.read_frame_bounded(stream, 4096, initial_timeout),
-        Ok(WireMessage::Authenticate { token }) if token == *expected
+        Ok(WireMessage::Authenticate { token }) if expected.accepts(&token)
     );
     let response = if authenticated {
         WireMessage::Ack

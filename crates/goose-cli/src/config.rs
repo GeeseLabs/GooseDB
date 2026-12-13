@@ -314,6 +314,7 @@ pub struct ServerSection {
 #[serde(default, deny_unknown_fields)]
 pub struct AuthSection {
     pub cluster_token_file: Option<PathBuf>,
+    pub cluster_token_files: Vec<PathBuf>,
     #[serde(skip_serializing)]
     pub tokens: Vec<StaticEntry>,
     #[serde(skip_serializing)]
@@ -391,6 +392,7 @@ impl std::fmt::Debug for AuthSection {
                 &(self.token.is_some()
                     || self.token_file.is_some()
                     || self.cluster_token_file.is_some()
+                    || !self.cluster_token_files.is_empty()
                     || !self.tokens.is_empty()
                     || self.hmac_secret.is_some()
                     || self.hmac_secret_file.is_some()
@@ -571,19 +573,55 @@ pub fn env_credential() -> exn::Result<Option<String>, CliError> {
     Ok(None)
 }
 
-pub fn cluster_credential(
+pub fn cluster_credentials(
     explicit: Option<&Path>,
     file: &AuthSection,
-) -> exn::Result<Option<String>, CliError> {
+) -> exn::Result<Vec<String>, CliError> {
     let env_path = non_empty_env("GOOSE_CLUSTER_TOKEN_FILE").map(PathBuf::from);
-    explicit
-        .or(env_path.as_deref())
-        .or(file.cluster_token_file.as_deref())
-        .map(read_token)
-        .transpose()
+    let paths = if let Some(path) = explicit.or(env_path.as_deref()) {
+        vec![path]
+    } else if let Some(path) = file.cluster_token_file.as_deref() {
+        if !file.cluster_token_files.is_empty() {
+            exn::bail!(CliError::invalid_arg(
+                "Choose cluster_token_file or cluster_token_files"
+            ));
+        }
+        vec![path]
+    } else {
+        file.cluster_token_files
+            .iter()
+            .map(PathBuf::as_path)
+            .collect()
+    };
+    let mut tokens = Vec::new();
+    for path in paths {
+        let text = read_credential_file(path)?;
+        let start = tokens.len();
+        for line in text.lines() {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            if !goose_io::auth::valid_bearer(line) {
+                exn::bail!(CliError::auth_required("Invalid cluster credential"));
+            }
+            tokens.push(line.to_owned());
+        }
+        if tokens.len() == start {
+            exn::bail!(CliError::auth_required("Empty cluster credential file"));
+        }
+    }
+    Ok(tokens)
 }
 
 pub fn read_token(path: &Path) -> exn::Result<String, CliError> {
+    let value = read_credential_file(path)?;
+    if !goose_io::auth::valid_bearer(&value) {
+        return Err(CliError::auth_required("Invalid credential file").into());
+    }
+    Ok(value)
+}
+
+fn read_credential_file(path: &Path) -> exn::Result<String, CliError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -606,8 +644,5 @@ pub fn read_token(path: &Path) -> exn::Result<String, CliError> {
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| CliError::auth_required("Invalid credential file"))?;
     let value = text.trim_end_matches(['\r', '\n']);
-    if !goose_io::auth::valid_bearer(value) {
-        return Err(CliError::auth_required("Invalid credential file").into());
-    }
     Ok(value.into())
 }

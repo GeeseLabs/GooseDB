@@ -104,7 +104,10 @@ enum TableStorageOwnership {
     PinnedOrExternal { reason: &'static str },
 }
 
+type CatalogFilter = dyn Fn(&str, Option<&str>, Option<&str>, bool) -> bool + Send + Sync;
+
 pub struct SessionContext {
+    catalog_filter: Option<Arc<CatalogFilter>>,
     catalog_suggestions: bool,
     caller: Option<goose_io::auth::CallerIdentity>,
     tenant: goose_ir::TenantTag,
@@ -237,7 +240,12 @@ impl SchemaProvider for SessionContext {
         if !self.catalog_suggestions {
             return Vec::new();
         }
-        let mut names: Vec<_> = self.catalog.keys().cloned().collect();
+        let mut names: Vec<_> = self
+            .catalog
+            .keys()
+            .filter(|name| self.visible_table(name))
+            .cloned()
+            .collect();
         names.extend(
             [
                 "information_schema.schemata",
@@ -248,7 +256,8 @@ impl SchemaProvider for SessionContext {
         );
         let active = self.runtime.database();
         for mount in self.runtime.mounts().catalogs() {
-            if mount.kind == MountKind::IcebergRest
+            if !self.visible_mount(mount)
+                || mount.kind == MountKind::IcebergRest
                 || mount.is_delegated()
                 || goose_io::is_remote_uri(&mount.source)
                 || (mount.kind != MountKind::Sample
@@ -578,6 +587,7 @@ impl SessionContext {
         let optimizer = Self::optimizer_for(&config);
         let global = goose_ir::GlobalContext::current();
         Self {
+            catalog_filter: None,
             catalog_suggestions: true,
             caller: None,
             tenant: Default::default(),
@@ -605,6 +615,37 @@ impl SessionContext {
             spill_dir: None,
             optimizer,
         }
+    }
+
+    /// Filter SQL metadata and resolved mount locations. The final argument
+    /// distinguishes a data scan from metadata enumeration.
+    pub fn set_catalog_filter(
+        &mut self,
+        filter: impl Fn(&str, Option<&str>, Option<&str>, bool) -> bool + Send + Sync + 'static,
+    ) {
+        self.catalog_filter = Some(Arc::new(filter));
+    }
+
+    /// Return the path already bound to a registered table without probing a mount.
+    pub fn registered_table_location(&self, name: &str) -> Option<&str> {
+        self.sink_targets
+            .get(name)
+            .map(|target| target.path.as_str())
+    }
+
+    fn visible_table(&self, name: &str) -> bool {
+        self.catalog_filter.as_ref().is_none_or(|filter| {
+            let alias = self
+                .runtime_mount_for_table(name)
+                .map(|(m, _, _)| m.alias.as_str());
+            filter(name, alias, self.registered_table_location(name), false)
+        })
+    }
+
+    fn visible_mount(&self, mount: &goose_io::mounts::MountSpec) -> bool {
+        self.catalog_filter.as_ref().is_none_or(|filter| {
+            filter(&mount.alias, Some(&mount.alias), Some(&mount.source), false)
+        })
     }
 
     /// Limits diagnostic name discovery to callers authorized to read the catalog.
@@ -692,6 +733,7 @@ impl SessionContext {
     /// Clones registered tables and settings for an isolated request or connection.
     pub fn fork(&self) -> Self {
         Self {
+            catalog_filter: self.catalog_filter.clone(),
             catalog_suggestions: self.catalog_suggestions,
             caller: self.caller.clone(),
             tenant: self.tenant.clone(),

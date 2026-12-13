@@ -5,7 +5,7 @@ description: Fail-closed authentication, RBAC scopes, local path confinement, ou
 
 # Security & Deployment
 
-GooseDB enforces fail-closed authentication, tenant isolation, path confinement, and outbound SSRF protections across multi-tenant clusters.
+GooseDB enforces fail-closed authentication, job ownership checks, path confinement, and outbound SSRF protections across multi-tenant clusters.
 
 ## Isolation & Confinement
 
@@ -20,17 +20,27 @@ GooseDB stores no user database; every Bearer token resolves to `(subject, tenan
 
 ### Internal Cluster Token (`--cluster-token-file`)
 
-- `/api/v1/internal/worker/*` HTTP routes, direct worker TCP RPCs, and distributed `OPTIMIZE` accept only `--cluster-token-file <PATH>` (`GOOSE_CLUSTER_TOKEN_FILE` or `[auth].cluster_token_file`).
+- `/api/v1/internal/worker/*` HTTP routes, direct worker TCP RPCs, and distributed `OPTIMIZE` use the cluster keys from `--cluster-token-file <PATH>`, `GOOSE_CLUSTER_TOKEN_FILE`, `[auth].cluster_token_file` or `[auth].cluster_token_files`.
 - Client credentials are rejected on worker endpoints, and cluster credentials return `401` on `/api/v1/*` and `/metrics`. When client authentication is enabled without a cluster credential, the coordinator generates an unprinted internal secret.
 - Token files (`<= 32 KiB`, trailing `\r`/`\n` trimmed, printable ASCII `0x21..=0x7E`) compare with constant-time SHA-256 without echoing secrets.
+
+### Rotate cluster keys and reload configuration
+
+Put one key per line in `--cluster-token-file`. Blank lines and lines beginning with `#` are ignored. Alternatively, list files in order under `[auth]` with `cluster_token_files = ["current.key", "next.key"]`. Relative paths resolve from the TOML file. The first key authenticates outbound connections. Listeners check every configured key on new connections.
+
+1. Add the new key after the old key on every coordinator and worker. Reload each coordinator and restart workers in batches.
+2. Once every listener accepts both keys, put the new key first. Reload coordinators and restart workers in batches again.
+3. Once all senders use the new key and old jobs finish, remove the old key. Repeat the reload and worker restarts.
+
+Send `POST /api/v1/cluster/reload` with an admin bearer token and an empty body or JSON `{}`. On Unix, sending `SIGHUP` to the coordinator runs the same operation. The coordinator validates the server Goosefile, client credentials (including scoped TOML tokens and `--token-file`) and cluster keys together. A failed reload keeps the previous configuration. Disabling client or cluster authentication requires a restart. Running jobs keep their workspace snapshot. Listener addresses, storage tiers and other startup settings require a restart.
 
 ### Bind Policy & Client AuthN Modes
 
 Loopback `--http` (`127.0.0.1`, `::1`, `localhost`) runs unauthenticated with `Host`, `Origin`, and `415` defenses. Non-loopback `--http` fails startup unless configured with one exclusive mode:
 
 1. **Client AuthN mode** via CLI/env or `--config` TOML (`[auth]`):
-   - **Single static token**: `--token` or `--token-file` (`GOOSE_TOKEN`, `GOOSE_TOKEN_FILE`, `[auth].token*`) granting `query:read`, `query:write`, and `cluster:admin`.
-   - **Scoped tokens (`[[auth.tokens]]`)**: `subject`, `tenant`, `token` or 64-hex `sha256` (no empty or duplicate digests), optional `roles`, `scopes`, and optional `quota`. `scopes` accepts a subset of `query:read`, `query:write`, and `cluster:admin`; `scopes = []` grants zero permissions, while omitting `scopes` intersects `roles` or grants full scopes when `roles` is empty.
+   - **Single static token**: `--token` or `--token-file` (`GOOSE_TOKEN`, `GOOSE_TOKEN_FILE`, `[auth].token*`) granting all six scopes.
+   - **Scoped tokens (`[[auth.tokens]]`)**: `subject`, `tenant`, `token` or 64-hex `sha256` (no empty or duplicate digests), optional `roles`, `scopes`, and optional `quota`. `scopes` accepts any subset of the six scopes below. `scopes = []` grants zero permissions, while omitting `scopes` intersects `roles` or grants full scopes when `roles` is empty.
    - **HMAC (`HS256`) / OIDC + JWKS (`RS256`, `ES256`)**: Configure `[auth].hmac_secret*` (`>= 32` B) with `hmac_issuer`/`hmac_audience` (`GOOSE_HMAC_*`), or `oidc_jwks_uri`, `oidc_issuer`, and `oidc_audience` (`GOOSE_OIDC_*`). Rejects `alg: none`, `crit`, and `b64`, and caches JWKS keys (`300 s` TTL, `5 s` refresh cooldown, `256 KiB` / `128`-key cap). Validates `iss`, `aud`, `exp`/`nbf` (`60 s` skew), `sub`, `tenant_claim` (`GOOSE_TENANT_CLAIM`, default `"tenant"`, failing closed if missing), `roles`/`scope`/`scp`, and optional quota claims.
 2. **`--dev-token`**: Prints one ephemeral 256-bit Bearer token to `stderr` only.
 3. **`--insecure-no-auth`** (`GOOSE_INSECURE_NO_AUTH=true`): Allows unauthenticated non-loopback traffic with a `WARN` banner.
@@ -57,15 +67,35 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 | Scope | Permitted Operations |
 | --- | --- |
 | `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `CALL tpch` / `sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
-| `query:write` | Supported write SQL (`CREATE`, `DROP`, `INSERT`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders), notebook writes, and per-job `workspace` overrides |
-| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/cluster/autoscaler`, `/api/v1/workers/{id}` (slots and drain), `/api/v1/tables/{name}`, cross-caller jobs, and `X-Goose-Tenant*` headers |
+| `query:write` | Supported write SQL (`CREATE`, `DROP`, `INSERT`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
+| `workspace:override` | Supply a non-empty workspace when submitting a job or validating a workspace |
+| `notebook:read` | List and read notebooks and check source versions |
+| `notebook:write` | Save and delete notebooks |
+| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/cluster/autoscaler`, `/api/v1/workers/{id}` (slots and drain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, and `X-Goose-Tenant*` headers |
 
-`POST /api/v1/workspaces/validate` accepts either compute scope. A read-only server requires read access.
+A write that reads a source table also requires `query:read`. Empty workspace validation accepts a query scope or the workspace scope. The `--read-only` flag blocks SQL writes, non-empty workspace overrides and notebook mutations.
 
 Scopes are independent (`cluster:admin` does not grant `query:read` or `query:write`; missing scopes return `403`). Unsupported DML or DDL verbs (such as `ALTER`, `DELETE`, `UPDATE`, or `MERGE`) are also classified under `query:write` during pre-execution authorization before the SQL binder rejects them.
 
 - **Job isolation & quotas**: Non-admin callers see only their own jobs (`404` on others), `idempotency_key` is isolated per caller and workspace, and `X-Goose-Tenant*` requires `cluster:admin` when AuthN is active (`403`). Per-job `memory_limit`, `timeout_ms`, and `max_scan_bytes` clamp to `min(server, caller, request)`, while `max_concurrency` violations return `429` (`Retry-After: 1`).
 - **HTTP, worker TCP & TLS**: Missing or duplicate security headers return `400`, untrusted `Origin` or loopback `Host` mismatches return `403`, and non-JSON `POST` bodies return `415`. Pre-auth worker TCP handshakes cap frames at `64 KiB` (`256` max concurrent connections). `--cors-allow-origin` requires exact origins (rejecting `*`), permits `Authorization`, `Content-Type`, `X-Goose-Tenant*`, and `X-Goose-Timeout-Ms`, and exposes `X-Goose-Coordinator-Id`. Terminate HTTPS at a reverse proxy or Ingress.
+
+## Server mount policies and job ownership
+
+Set role lists on a server Goosefile mount. Remote workspaces cannot set either field.
+
+```text
+mount finance directory "s3://corp/finance" {
+    allow_roles = ["analyst", "auditor"]
+    write_roles = "accountant,manager"
+}
+```
+
+An empty `allow_roles` permits reads. Otherwise a caller needs a role in either list to see or read the mount. Writes require a role in `write_roles` when set, falling back to `allow_roles` when empty. Two empty lists impose no role restriction. Role names are case-sensitive. The admin scope bypasses role checks. Read-only mounts still block writes.
+
+GooseDB checks the server alias and every matching storage prefix, including direct paths and workspace aliases. Embedders can replace the default policy with a `TableAuthorizer` via `ControlPlane::with_table_authorizer`. Delegated catalogs receive the verified caller identity.
+
+The `tenant` label groups scheduling and metrics. Its weight controls fair sharing of compute and I/O. The label grants no data permissions. Mount policies and downstream catalogs control data access. Job ownership follows `owner_subject`, including when callers share a label.
 
 ## Container Image & Kubernetes (`deploy/k8s/`)
 

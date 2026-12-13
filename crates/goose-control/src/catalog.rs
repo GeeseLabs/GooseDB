@@ -43,6 +43,7 @@ use serde::Serialize;
 
 use crate::ControlError;
 use crate::ControlPlane;
+use crate::TableAccess;
 use crate::catalog_refresh::FileStamp;
 
 pub const SMALL_FILE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
@@ -790,7 +791,7 @@ pub struct CatalogView {
 
 pub(crate) struct ResolvedCatalogTable {
     pub record: TableRecord,
-    source: Option<Arc<dyn TableSource>>,
+    pub(crate) source: Option<Arc<dyn TableSource>>,
     pub read_only: bool,
 }
 
@@ -802,7 +803,7 @@ impl ResolvedCatalogTable {
 
 impl ControlPlane {
     pub(crate) fn catalog_context(&self) -> Self {
-        if self.overlay || self.baseline.read().tables.is_none() {
+        if self.overlay || self.baseline().tables.is_none() {
             self.clone()
         } else {
             self.session_overlay()
@@ -827,12 +828,31 @@ impl ControlPlane {
         drop(state);
         if let Some(tenant) = &self.tenant {
             session.set_tenant(tenant.clone());
-            session.set_caller_identity(self.caller.clone());
         }
+        session.set_caller_identity(self.caller.clone());
         let mut catalogs: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let runtime = session.runtime_context();
         let mounts = runtime.mounts();
+        tables.retain(|name, record| {
+            let alias = session
+                .runtime_mount_for_table(name)
+                .map(|(m, _, _)| m.alias.as_str());
+            control
+                .authorize_table(TableAccess::Show, name, alias, Some(&record.location))
+                .is_ok()
+        });
         for mount in mounts.catalogs().filter(|mount| include(mount)) {
+            if control
+                .authorize_table(
+                    TableAccess::Show,
+                    &mount.alias,
+                    Some(&mount.alias),
+                    Some(&mount.source),
+                )
+                .is_err()
+            {
+                continue;
+            }
             let members = catalogs.entry(mount.alias.clone()).or_default();
             let entries = match session.list_mounted_tables(&mount.alias, None) {
                 Ok(entries) => entries,
@@ -847,12 +867,23 @@ impl ControlPlane {
             };
             for (table, namespace) in entries {
                 if mounts.get(&mount.alias).is_none() {
-                    members.push(format!("{}.{namespace}.{table}", mount.alias));
+                    let name = format!("{}.{namespace}.{table}", mount.alias);
+                    if control
+                        .authorize_table(
+                            TableAccess::Show,
+                            &name,
+                            Some(&mount.alias),
+                            Some(&mount.source),
+                        )
+                        .is_ok()
+                    {
+                        members.push(name);
+                    }
                     continue;
                 }
                 let namespace =
                     Some(namespace.as_str()).filter(|&ns| is_rest_mount(mount) || ns != "main");
-                match mounted_table(&session, mount, namespace, &table) {
+                match mounted_table(&control, &session, mount, namespace, &table) {
                     Ok(Some(entry)) => {
                         members.push(entry.record.name.clone());
                         tables
@@ -860,7 +891,11 @@ impl ControlPlane {
                             .or_insert(entry.record);
                     }
                     Ok(None) => {}
-                    Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => {}
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            goose_ir::ErrorCode::TableNotFound | goose_ir::ErrorCode::AccessDenied
+                        ) => {}
                     Err(error) => {
                         log::warn!(
                             "Could not inspect table in catalog '{}' ({}).",
@@ -887,6 +922,11 @@ impl ControlPlane {
         let control = self.catalog_context();
         let state = control.catalog.read_state();
         if let Some(record) = state.table_record(name) {
+            let alias = state
+                .session
+                .runtime_mount_for_table(name)
+                .map(|(m, _, _)| m.alias.as_str());
+            control.authorize_table(TableAccess::Show, name, alias, Some(&record.location))?;
             return Ok(ResolvedCatalogTable {
                 source: state.session.catalog().get(&record.name).cloned(),
                 record,
@@ -897,8 +937,8 @@ impl ControlPlane {
         drop(state);
         if let Some(tenant) = &self.tenant {
             session.set_tenant(tenant.clone());
-            session.set_caller_identity(self.caller.clone());
         }
+        session.set_caller_identity(self.caller.clone());
         let runtime = session.runtime_context();
         let (mount, namespace, table) = if let Some((alias, rest)) = name.split_once('.') {
             if let Some(mount) = runtime.mounts().resolve(alias) {
@@ -925,6 +965,12 @@ impl ControlPlane {
             )
         };
         if let Some(mount) = mount {
+            control.authorize_table(
+                TableAccess::Show,
+                name,
+                Some(&mount.alias),
+                Some(&mount.source),
+            )?;
             let namespace = namespace.map(|ns| {
                 if is_rest_mount(mount) {
                     ns.replace('.', "\u{1f}")
@@ -932,7 +978,9 @@ impl ControlPlane {
                     ns.to_owned()
                 }
             });
-            if let Some(resolved) = mounted_table(&session, mount, namespace.as_deref(), table)? {
+            if let Some(resolved) =
+                mounted_table(&control, &session, mount, namespace.as_deref(), table)?
+            {
                 return Ok(resolved);
             }
         }
@@ -965,6 +1013,7 @@ pub(crate) fn is_rest_mount(mount: &MountSpec) -> bool {
 }
 
 fn mounted_table(
+    control: &ControlPlane,
     session: &SessionContext,
     mount: &MountSpec,
     namespace: Option<&str>,
@@ -983,15 +1032,142 @@ fn mounted_table(
         mount.alias.clone()
     };
     let name = format!("{}.{table}", rest_namespace.replace('\x1f', "."));
+    control.authorize_table(
+        TableAccess::Show,
+        &name,
+        Some(&mount.alias),
+        Some(&mount.source),
+    )?;
     let Some(resolved) = session
         .inspect_mount_table(&mount.alias, namespace, table, &name)
         .map_err(ControlError::from_io)?
     else {
         return Ok(None);
     };
+    control.authorize_table(
+        TableAccess::Show,
+        &name,
+        Some(&mount.alias),
+        Some(&resolved.location),
+    )?;
     Ok(Some(ResolvedCatalogTable {
         source: Some(resolved.source.clone()),
         record: TableRecord::from_mounted_table(name, rest_namespace, table, mount, resolved),
         read_only: mount.read_only,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use std::time::UNIX_EPOCH;
+
+    use goose_io::auth::JwtClaimsPolicy;
+    use goose_io::auth::JwtVerifier;
+    use goose_io::workspace::WorkspaceParseMode;
+    use goose_io::workspace::WorkspacePosture;
+    use goose_io::workspace::WorkspaceSpec;
+    use tokio::io::AsyncBufReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn delegated_catalog_forwards_identity_without_a_tenant() {
+        let global = goose_ir::GlobalContext::isolated()
+            .fixed_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .build();
+        let mut control = ControlPlane::new(crate::ControlPlaneConfig {
+            mode: "cli".into(),
+            allow_local_paths: true,
+            ..Default::default()
+        })
+        .with_global_context(global.clone());
+        let jwt = serde_json::from_str::<serde_json::Value>(include_str!(
+            "../tests/it/auth_vectors.json"
+        ))
+        .unwrap()["tokens"]["HS256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let verifier = JwtVerifier::hmac(
+            JwtClaimsPolicy {
+                issuer: "urn:goose:test".into(),
+                audience: "goose".into(),
+                tenant_claim: "tenant".into(),
+            },
+            &[23; 32],
+        )
+        .unwrap();
+        let (_, identity) = global.scope(verifier.verify_caller(&jwt)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let spec = WorkspaceSpec::parse(
+            &format!(
+                r#"mount lake iceberg_rest "http://{endpoint}" {{ auth = auth.passthrough }}"#
+            ),
+            WorkspaceParseMode::File,
+            WorkspacePosture::TrustedHost,
+        )
+        .unwrap();
+        // Use an existing session so session_overlay cannot install the caller on our behalf.
+        control
+            .apply_workspace(&spec, WorkspacePosture::TrustedHost)
+            .unwrap();
+        control.caller = Some(identity);
+        assert!(control.tenant.is_none());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let mock = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).await.unwrap();
+                let mut authorized = false;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        authorized |= key.eq_ignore_ascii_case("authorization")
+                            && value.trim() == format!("Bearer {jwt}");
+                    }
+                }
+                let (status, body) = if request.contains("/namespaces") {
+                    assert!(authorized);
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    if request.contains("/tables/") {
+                        ("404 Not Found", "{}")
+                    } else {
+                        ("200 OK", r#"{"namespaces":[]}"#)
+                    }
+                } else {
+                    ("200 OK", "{}")
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            let _ = control.catalog_view();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(
+                control
+                    .resolve_catalog_table("lake.default.missing")
+                    .is_err()
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        })
+        .await
+        .unwrap();
+        mock.abort();
+    }
 }

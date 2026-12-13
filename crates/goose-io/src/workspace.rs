@@ -210,11 +210,16 @@ pub fn scalar_text(value: &Value) -> exn::Result<String, IoError> {
         _ => exn::bail!(IoError::invalid_sql("Expected a workspace scalar")),
     }
 }
-fn options(values: &BTreeMap<String, Value>) -> exn::Result<BTreeMap<String, String>, IoError> {
+fn options(
+    values: &BTreeMap<String, Value>,
+    mount: bool,
+) -> exn::Result<BTreeMap<String, String>, IoError> {
     values
         .iter()
         .map(|(k, v)| {
-            if v.is_array()
+            let roles = mount && matches!(k.as_str(), "allow_roles" | "write_roles");
+            if (roles && !v.is_string() && !v.is_array())
+                || (!roles && v.is_array())
                 || !ident(k)
                 || k.to_ascii_lowercase() != *k
                 || matches!(
@@ -245,7 +250,7 @@ impl WorkspaceSecret {
             }
             return SecretSpec::aws_workload(name, &self.kind, &self.options);
         }
-        let mut props = options(&self.options)?;
+        let mut props = options(&self.options, false)?;
         props.insert("type".into(), self.kind.clone());
         let secret = SecretSpec::new(name, props)?;
         if posture == WorkspacePosture::RemoteUntrusted {
@@ -267,7 +272,15 @@ impl WorkspaceMount {
         posture: WorkspacePosture,
         policy: &LocationPolicy,
     ) -> exn::Result<MountSpec, IoError> {
-        let mut props = options(&self.options)?;
+        if posture == WorkspacePosture::RemoteUntrusted
+            && self
+                .options
+                .keys()
+                .any(|key| matches!(key.as_str(), "allow_roles" | "write_roles"))
+        {
+            exn::bail!(IoError::access_denied("Mount roles are server policy"));
+        }
+        let mut props = options(&self.options, true)?;
         props.remove("max_inflight_reads");
         props.insert("type".into(), self.kind.clone());
         if props.contains_key("secret") {
@@ -739,6 +752,39 @@ mod tests {
     use WorkspacePosture::TrustedHost;
 
     use super::*;
+
+    #[test]
+    fn mount_roles_accept_lists_and_csv_only_on_the_server() {
+        let dsl = r#"mount finance directory "s3://corp/finance" {
+            allow_roles = [" analyst ", "reporting"]
+            write_roles = " accounting, manager "
+        }"#;
+        let spec = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
+        let mount = spec.mounts["finance"]
+            .compile("finance", TrustedHost, &LocationPolicy::default())
+            .unwrap();
+        assert_eq!(mount.allow_roles, ["analyst", "reporting"]);
+        assert_eq!(mount.write_roles, ["accounting", "manager"]);
+        assert!(WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err());
+        for key in ["allow_roles", "write_roles"] {
+            for value in [
+                r#"" ""#,
+                r#""one,,two""#,
+                r#"["one",""]"#,
+                r#"["a\nb"]"#,
+                r#"[1]"#,
+                "false",
+            ] {
+                let bad = format!(r#"mount x directory "s3://corp/data" {{ {key} = {value} }}"#);
+                assert!(
+                    WorkspaceSpec::parse(&bad, File, TrustedHost).is_err(),
+                    "{bad}"
+                );
+            }
+            let json = serde_json::json!({"mounts":{"x":{"kind":"directory","uri":"s3://corp/data",(key):["r"]}}});
+            assert!(WorkspaceSpec::from_remote_json(json).is_err());
+        }
+    }
 
     #[test]
     fn startup_settings_require_launch_configuration() {

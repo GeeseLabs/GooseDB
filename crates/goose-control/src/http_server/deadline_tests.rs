@@ -20,19 +20,71 @@ async fn test_request(mut req: ParsedHttpRequest, control: &ControlPlane) -> Htt
 }
 
 #[tokio::test]
+async fn read_only_blocks_workspace_and_notebook_mutations_even_for_operators() {
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(crate::MemoryJobStore::new(4)),
+            crate::JobOptions {
+                read_only: true,
+                auth: Some(crate::BearerToken::new("fixture".into()).unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for (method, path, body) in [
+        (
+            "POST",
+            "/api/v1/workspaces/validate",
+            json!({"settings":{"timezone":"UTC"}}),
+        ),
+        (
+            "PUT",
+            "/api/v1/notebooks/example.goose.sql",
+            json!({"content":"SELECT 1"}),
+        ),
+        ("DELETE", "/api/v1/notebooks/example.goose.sql", json!(null)),
+    ] {
+        let req = ParsedHttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: Default::default(),
+            headers: HashMap::from([("authorization".into(), "Bearer fixture".into())]),
+            body: serde_json::to_vec(&body).unwrap(),
+            keep_alive: false,
+            http_11: true,
+        };
+        assert_eq!(
+            test_request(req, &control).await.status,
+            403,
+            "{method} {path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn authenticated_requests_check_origin_and_json_media_type() {
     let control = ControlPlane::new(Default::default())
         .with_job_store(
             Arc::new(crate::MemoryJobStore::new(4)),
             crate::JobOptions {
                 auth: Some(crate::BearerToken::new("fixture".into()).unwrap()),
-                cluster_auth: Some(crate::BearerToken::new("worker-fixture".into()).unwrap()),
+                cluster_auth: crate::BearerToken::new("worker-fixture".into())
+                    .unwrap()
+                    .into(),
                 ..Default::default()
             },
         )
         .unwrap();
     for (method, path, credential, extra, status) in [
         ("POST", "/api/v1/jobs", "fixture", None, 415),
+        ("POST", "/api/v1/cluster/reload", "fixture", None, 409),
+        (
+            "POST",
+            "/api/v1/cluster/reload",
+            "fixture",
+            Some(("origin", "https://ui.invalid")),
+            403,
+        ),
         ("POST", "/api/v1/workspaces/validate", "fixture", None, 415),
         ("PATCH", "/api/v1/workers/test", "fixture", None, 415),
         (
