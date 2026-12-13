@@ -77,6 +77,82 @@ pub(super) struct Packed {
 }
 
 #[inline]
+fn u32_slice_enc(values: &[u32], nulls: Option<&Bitmap>) -> IntEnc {
+    let mut bits = 0u32;
+    match nulls {
+        None => {
+            for &v in values {
+                bits |= v;
+            }
+        }
+        Some(bm) if bm.all_set() => {
+            for &v in values {
+                bits |= v;
+            }
+        }
+        Some(bm) => {
+            for (r, &v) in values.iter().enumerate() {
+                if bm.is_set(r) {
+                    bits |= v;
+                }
+            }
+        }
+    }
+    u32_scalar_enc(bits)
+}
+
+#[inline]
+fn i32_slice_enc(values: &[i32], nulls: Option<&Bitmap>) -> IntEnc {
+    let mut bits = 0u32;
+    match nulls {
+        None => {
+            for &v in values {
+                bits |= v as u32;
+            }
+        }
+        Some(bm) if bm.all_set() => {
+            for &v in values {
+                bits |= v as u32;
+            }
+        }
+        Some(bm) => {
+            for (r, &v) in values.iter().enumerate() {
+                if bm.is_set(r) {
+                    bits |= v as u32;
+                }
+            }
+        }
+    }
+    u32_scalar_enc(bits)
+}
+
+#[inline]
+fn u32_scalar_enc(u: u32) -> IntEnc {
+    if u < (1u32 << 8) {
+        IntEnc::U8
+    } else if u < (1u32 << 16) {
+        IntEnc::U16
+    } else if u < (1u32 << 31) {
+        IntEnc::U31
+    } else {
+        IntEnc::Full
+    }
+}
+
+#[inline]
+fn int32_enc_from_bits(or_bits: u64) -> IntEnc {
+    if or_bits < (1u64 << 8) {
+        IntEnc::U8
+    } else if or_bits < (1u64 << 16) {
+        IntEnc::U16
+    } else if or_bits < (1u64 << 31) {
+        IntEnc::U31
+    } else {
+        IntEnc::Full
+    }
+}
+
+#[inline]
 fn i64_slice_enc(values: &[i64], nulls: Option<&Bitmap>) -> IntEnc {
     match nulls {
         None => {
@@ -296,9 +372,52 @@ impl Layout {
                 DataType::Boolean => (1, IntEnc::Full),
                 DataType::Int8 | DataType::UInt8 => (8, IntEnc::Full),
                 DataType::Int16 | DataType::UInt16 => (16, IntEnc::Full),
-                DataType::UInt32 => (32, IntEnc::Full),
+                DataType::UInt32 => {
+                    let mut enc = match reader {
+                        KeyColReader::Integer(FlatVector::UInt32 { values, nulls }) => {
+                            u32_slice_enc(values.as_slice(), nulls.as_ref())
+                        }
+                        KeyColReader::Const(ScalarValue::UInt32(v)) => u32_scalar_enc(*v),
+                        KeyColReader::Const(ScalarValue::Null(_)) => IntEnc::U8,
+                        _ => IntEnc::Full,
+                    };
+                    for t in tables {
+                        if let StoredKeyCol::Fixed { or_bits, .. } = &t.keys.key_cols[i] {
+                            enc = widen_enc(enc, int32_enc_from_bits(*or_bits));
+                        }
+                    }
+                    let w = match enc {
+                        IntEnc::U8 => 8,
+                        IntEnc::U16 => 16,
+                        IntEnc::U31 => 31,
+                        IntEnc::I32 | IntEnc::Full => 32,
+                    };
+                    (w, enc)
+                }
                 DataType::UInt64 => (64, IntEnc::Full),
-                DataType::Int32 | DataType::Date32 | DataType::Float32 => (32, IntEnc::Full),
+                DataType::Int32 | DataType::Date32 => {
+                    let mut enc = match reader {
+                        KeyColReader::I32 { values, nulls } => i32_slice_enc(values, *nulls),
+                        KeyColReader::Const(ScalarValue::Int32(v) | ScalarValue::Date32(v)) => {
+                            u32_scalar_enc(*v as u32)
+                        }
+                        KeyColReader::Const(ScalarValue::Null(_)) => IntEnc::U8,
+                        _ => IntEnc::Full,
+                    };
+                    for t in tables {
+                        if let StoredKeyCol::Fixed { or_bits, .. } = &t.keys.key_cols[i] {
+                            enc = widen_enc(enc, int32_enc_from_bits(*or_bits));
+                        }
+                    }
+                    let w = match enc {
+                        IntEnc::U8 => 8,
+                        IntEnc::U16 => 16,
+                        IntEnc::U31 => 31,
+                        IntEnc::I32 | IntEnc::Full => 32,
+                    };
+                    (w, enc)
+                }
+                DataType::Float32 => (32, IntEnc::Full),
                 DataType::Float64 => (64, IntEnc::Full),
                 DataType::Int64 | DataType::TimestampMicros => {
                     let mut enc = match reader {
@@ -829,7 +948,11 @@ impl GenericAggTable {
             .packed
             .take()
             .filter(|p| p.layout == batch.layout)
-            .unwrap_or_else(|| Packed::empty(batch.layout.clone()));
+            .unwrap_or_else(|| {
+                let mut packed = Packed::empty(batch.layout.clone());
+                packed.reserve(self.hashes.capacity().max(self.num_groups));
+                packed
+            });
         // Re-encode existing keys directly when widening the layout. Inline words
         // need no backing slab even if the input batch also carried external views.
         fn refill<T: Word>(
@@ -967,14 +1090,14 @@ impl GenericAggTable {
                     or_bits,
                     i32_ok,
                 } => {
-                    if *signed64 {
-                        match field.enc {
-                            IntEnc::U8 => *or_bits |= 0xFF,
-                            IntEnc::U16 => *or_bits |= 0xFFFF,
-                            IntEnc::U31 => *or_bits |= (1u64 << 31) - 1,
-                            IntEnc::I32 => *or_bits |= 1u64 << 31,
-                            IntEnc::Full => {
-                                *or_bits = u64::MAX;
+                    match field.enc {
+                        IntEnc::U8 => *or_bits |= 0xFF,
+                        IntEnc::U16 => *or_bits |= 0xFFFF,
+                        IntEnc::U31 => *or_bits |= (1u64 << 31) - 1,
+                        IntEnc::I32 => *or_bits |= 1u64 << 31,
+                        IntEnc::Full => {
+                            *or_bits = u64::MAX;
+                            if *signed64 {
                                 *i32_ok = false;
                             }
                         }
@@ -1501,5 +1624,153 @@ mod tests {
         gids.clear();
         table.probe_batch(Some(&batch), &readers, &hashes, &[], &mut gids);
         assert_eq!(table.num_groups, 4);
+    }
+
+    #[test]
+    fn nullable_i32_and_u32_pairs_pack_into_u64_and_widen_on_high_bit() {
+        use DataType::*;
+        // 1. Nullable `(Int32, Int32)` with non-negative keys (0..=i32::MAX) + NULLs fits in 64-bit
+        //    `Words::Small` (31+1 + 31+1 = 64 bits), then widens to `Words::Large` when a negative
+        //    i32 arrives while keeping every existing & new group distinct.
+        let key_types = vec![Int32, Int32];
+        let mut table = GenericAggTable::new(key_types, Arc::new(vec![]), 16);
+        let probe_pair = |table: &mut GenericAggTable, a: &[Option<i32>], b: &[Option<i32>]| {
+            let va = Vector::from_scalars(
+                &Int32,
+                &a.iter()
+                    .map(|v| v.map_or(ScalarValue::Null(Int32), ScalarValue::Int32))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let vb = Vector::from_scalars(
+                &Int32,
+                &b.iter()
+                    .map(|v| v.map_or(ScalarValue::Null(Int32), ScalarValue::Int32))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let vecs = [va, vb];
+            let resolved: Vec<ResolvedKeyVec<'_>> =
+                vecs.iter().map(ResolvedKeyVec::from_vector).collect();
+            let readers: Vec<KeyColReader<'_>> =
+                resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+            let mut hashes = vec![0u64; a.len()];
+            for (ki, kv) in vecs.iter().enumerate() {
+                goose_vector::hash_key_column(kv, &mut hashes, ki, vecs.len());
+            }
+            let batch = Packed::batch(std::slice::from_ref(table), &readers, a.len(), None)
+                .expect("nullable Int32 pair packs");
+            let mut gids = Vec::new();
+            table.probe_batch(Some(&batch), &readers, &hashes, &[], &mut gids);
+            gids
+        };
+
+        let g1 = probe_pair(
+            &mut table,
+            &[Some(0), None, Some(12_000_000), Some(i32::MAX), None],
+            &[Some(0), Some(0), Some(300_000), None, None],
+        );
+        assert_eq!(table.num_groups, 5);
+        assert!(matches!(
+            table.keys.packed.as_ref().map(|p| &p.words),
+            Some(Words::Small(_))
+        ));
+
+        // Re-probing existing non-negative & NULL groups hits the same gids in `Words::Small`.
+        let g1_dup = probe_pair(
+            &mut table,
+            &[None, Some(0), Some(i32::MAX)],
+            &[Some(0), Some(0), None],
+        );
+        assert_eq!(g1_dup, vec![g1[1], g1[0], g1[3]]);
+        assert_eq!(table.num_groups, 5);
+        assert!(matches!(
+            table.keys.packed.as_ref().map(|p| &p.words),
+            Some(Words::Small(_))
+        ));
+
+        // Introducing negative `i32` values widens to `Words::Large` without colliding with
+        // previously stored positive or NULL groups.
+        let g2 = probe_pair(
+            &mut table,
+            &[Some(-1), Some(i32::MIN), Some(0), None, Some(-1)],
+            &[Some(0), None, Some(0), Some(0), Some(0)],
+        );
+        assert_eq!(table.num_groups, 7);
+        assert_eq!(g2[2], g1[0]);
+        assert_eq!(g2[3], g1[1]);
+        assert_eq!(g2[0], g2[4]);
+        assert!(matches!(
+            table.keys.packed.as_ref().map(|p| &p.words),
+            Some(Words::Large(_))
+        ));
+
+        // Subsequent non-negative batch stays in `Words::Large` because stored `or_bits`
+        // recorded bit 31, avoiding layout ping-pong.
+        let g3 = probe_pair(
+            &mut table,
+            &[Some(-1), Some(12_000_000)],
+            &[Some(0), Some(300_000)],
+        );
+        assert_eq!(g3, vec![g2[0], g1[2]]);
+        assert!(matches!(
+            table.keys.packed.as_ref().map(|p| &p.words),
+            Some(Words::Large(_))
+        ));
+
+        // 2. Nullable `(UInt32, Date32)` with `< 2^31` packs into `Words::Small`, then widens to
+        //    `Words::Large` on `u32::MAX`.
+        let mut u32_table = GenericAggTable::new(vec![UInt32, Date32], Arc::new(vec![]), 16);
+        let probe_u32_date = |table: &mut GenericAggTable, a: &[Option<u32>], b: &[Option<i32>]| {
+            let va = Vector::from_scalars(
+                &UInt32,
+                &a.iter()
+                    .map(|v| v.map_or(ScalarValue::Null(UInt32), ScalarValue::UInt32))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let vb = Vector::from_scalars(
+                &Date32,
+                &b.iter()
+                    .map(|v| v.map_or(ScalarValue::Null(Date32), ScalarValue::Date32))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let vecs = [va, vb];
+            let resolved: Vec<ResolvedKeyVec<'_>> =
+                vecs.iter().map(ResolvedKeyVec::from_vector).collect();
+            let readers: Vec<KeyColReader<'_>> =
+                resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+            let mut hashes = vec![0u64; a.len()];
+            for (ki, kv) in vecs.iter().enumerate() {
+                goose_vector::hash_key_column(kv, &mut hashes, ki, vecs.len());
+            }
+            let batch = Packed::batch(std::slice::from_ref(table), &readers, a.len(), None)
+                .expect("nullable UInt32+Date32 pair packs");
+            let mut gids = Vec::new();
+            table.probe_batch(Some(&batch), &readers, &hashes, &[], &mut gids);
+            gids
+        };
+        let ug1 = probe_u32_date(
+            &mut u32_table,
+            &[Some(500_000), None],
+            &[Some(11_000), None],
+        );
+        assert_eq!(u32_table.num_groups, 2);
+        assert!(matches!(
+            u32_table.keys.packed.as_ref().map(|p| &p.words),
+            Some(Words::Small(_))
+        ));
+        let ug2 = probe_u32_date(
+            &mut u32_table,
+            &[Some(u32::MAX), Some(500_000)],
+            &[Some(11_000), Some(11_000)],
+        );
+        assert_eq!(u32_table.num_groups, 3);
+        assert_eq!(ug2[1], ug1[0]);
+        assert!(matches!(
+            u32_table.keys.packed.as_ref().map(|p| &p.words),
+            Some(Words::Large(_))
+        ));
     }
 }

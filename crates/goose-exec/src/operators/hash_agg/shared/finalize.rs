@@ -442,6 +442,7 @@ where
         .collect();
     run_partition_merge_tasks(tasks, params.num_drivers, |(mut locals, stages)| {
         let total_staged: usize = stages.iter().map(|s| s.part.num_rows).sum();
+        let p1_raw_groups: usize = locals.iter().map(|t| t.num_groups).sum();
         let mut charge = MemoryReservation::new(params.pool.cloned(), "HashAggRadixPartition");
         let mut tbl = crate::operators::hash_agg::adaptive::take_largest(&mut locals, |table| {
             table.num_groups
@@ -461,12 +462,21 @@ where
                 return Ok(Vec::new());
             }
         }
+        let cross_driver_survival = if p1_raw_groups > 0 {
+            (tbl.num_groups as f64 / p1_raw_groups as f64).clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
         let rehashes_before = tbl.rehash_count;
         prepare_part(&mut tbl, &stages);
         let mut gids = Vec::new();
         let mut pieces = stages.into_iter();
         let entry_bytes =
             crate::operators::hash_agg::exec::est_agg_entry_bytes(params.key_types, params.specs);
+        let logical_entry_bytes = crate::operators::hash_agg::exec::est_table_logical_entry_bytes(
+            params.key_types,
+            params.specs,
+        );
         let mut seen_pieces = 0usize;
         let mut consumed_rows = 0usize;
         let mut extrapolated = false;
@@ -502,8 +512,28 @@ where
             if seen_pieces == 0 {
                 if !piece_final_stage {
                     // Raw-row Radix carries a measured Phase-1 uniqueness ratio (>= 0.75).
-                    let hint = ((n as f64) * p1_unique_ratio * 1.1).ceil().min(n as f64) as usize;
-                    tbl.reserve_for_additional(hint);
+                    // When Phase-1 cross-driver merges also stayed mostly disjoint, reserve for
+                    // the whole partition in one step to avoid a throwaway piece-0 rehash.
+                    let full_hint = if p1_unique_ratio >= 0.75 && cross_driver_survival >= 0.5 {
+                        ((total_staged as f64) * p1_unique_ratio * cross_driver_survival * 1.05)
+                            .ceil()
+                            .min(total_staged as f64) as usize
+                    } else {
+                        0
+                    };
+                    if full_hint > n
+                        && (params.pool.is_none()
+                            || charge
+                                .try_grow(full_hint.saturating_mul(logical_entry_bytes))
+                                .is_ok())
+                    {
+                        tbl.reserve_for_additional(full_hint);
+                        extrapolated = true;
+                    } else {
+                        let hint =
+                            ((n as f64) * p1_unique_ratio * 1.1).ceil().min(n as f64) as usize;
+                        tbl.reserve_for_additional(hint);
+                    }
                 } else if tbl.num_groups == 0 {
                     // Pre-aggregated pieces (`piece_final_stage`) may still carry cross-flush
                     // duplicates within a driver and cross-driver duplicates across pieces, so

@@ -120,18 +120,25 @@ pub(super) fn assemble_join_batch(
 struct NullableGather {
     indices: Vec<u32>,
     valid: Bitmap,
+    len: usize,
     all_null: bool,
 }
 
 impl NullableGather {
     fn new(rows: &[u32]) -> Self {
+        if rows.iter().all(|&r| r == NULL_ROW_SENTINEL) {
+            return Self {
+                indices: Vec::new(),
+                valid: Bitmap::new_all_unset(0),
+                len: rows.len(),
+                all_null: true,
+            };
+        }
         let mut valid = MutableBitmap::with_capacity(rows.len());
-        let mut all_null = true;
         let indices = rows
             .iter()
             .map(|&r| {
                 let keep = r != NULL_ROW_SENTINEL;
-                all_null &= !keep;
                 valid.push(keep);
                 if keep { r } else { 0 }
             })
@@ -139,7 +146,8 @@ impl NullableGather {
         Self {
             indices,
             valid: valid.freeze(),
-            all_null,
+            len: rows.len(),
+            all_null: false,
         }
     }
 
@@ -154,7 +162,7 @@ impl NullableGather {
     fn take_impl(&self, v: &Vector, dt: &DataType, repack: bool) -> Vector {
         if self.all_null || v.is_empty() || *dt == DataType::Null || v.data_type() == DataType::Null
         {
-            return Vector::new_null(dt.clone(), self.indices.len());
+            return Vector::new_null(dt.clone(), self.len);
         }
         if let Vector::Dictionary(dict) = v {
             let indices = self
