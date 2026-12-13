@@ -2036,23 +2036,14 @@ const memoryKpiTooltip = computed(() => {
           <h2 class="card-title">
             {{ isZh ? '执行数据流' : 'Execution Dataflow' }}
           </h2>
-          <span v-if="trace && !trace.header.synthetic" class="pill accent">
-            {{ isZh ? '实测采样' : 'Real trace' }}
-          </span>
         </div>
         <p v-if="trace" class="bench-sub">
           <span>{{ headerQueryLabel }}</span>
           <span>·</span>
-          <span>{{ isZh ? `${trace.header.plan.length} 个算子` : `${trace.header.plan.length} ops` }}</span>
-          <span>·</span>
-          <span>{{ headerCapacityLabel }}</span>
-          <span>·</span>
-          <span>{{ trace.header.sample_ms }} ms</span>
-          <span>·</span>
           <span>{{ headerDurationLabel }}</span>
         </p>
         <p v-else class="bench-sub">
-          {{ isZh ? '正在加载采样数据…' : 'Loading sample trace…' }}
+          {{ isZh ? '加载中…' : 'Loading…' }}
         </p>
       </div>
 
@@ -2126,27 +2117,16 @@ const memoryKpiTooltip = computed(() => {
     </div>
 
     <template v-if="trace && currentFrame">
-      <!-- Compact 2-KPI Strip (Active edge flow + Memory by default; Disk/S3 only when > 0) -->
+      <!-- Compact KPI Strip -->
       <dl class="bench-kpis flow-kpis" :style="{ '--kpi-cols': String(kpiCount) }">
         <div class="bench-kpi">
           <dt :title="peakEdgeKpiTooltip">
             <span class="swatch swatch-goose" />
-            <span>{{ isZh ? '当前边流量' : 'Active edge flow' }}</span>
-            <span v-if="trace.maxEdgeBytesPerS > 0" class="flow-kpi-edge-peak">
-              {{ isZh ? `峰值 ${formatByteRate(trace.maxEdgeBytesPerS)}` : `peak ${formatByteRate(trace.maxEdgeBytesPerS)}` }}
-            </span>
-            <span class="flow-kpi-info" :title="peakEdgeKpiTooltip" aria-hidden="true">?</span>
+            <span>{{ isZh ? '边流量' : 'Edge flow' }}</span>
           </dt>
           <dd class="bench-kpi-val flow-kpi-val-row">
             <span class="accent-num">
               {{ kpiPeakEdge.rate === null ? '—' : formatByteRate(kpiPeakEdge.rate) }}
-            </span>
-            <span
-              class="flow-kpi-edge"
-              :class="{ 'is-empty': !peakEdgeLabel }"
-              :title="peakEdgeLabel"
-            >
-              {{ peakEdgeLabel || '\u00A0' }}
             </span>
           </dd>
         </div>
@@ -2154,11 +2134,7 @@ const memoryKpiTooltip = computed(() => {
         <div class="bench-kpi">
           <dt :title="memoryKpiTooltip">
             <span class="swatch swatch-mem" />
-            <span>{{ isZh ? '当前帧内存' : 'Memory at cursor' }}</span>
-            <span v-if="trace.maxMemoryBytes > 0" class="flow-kpi-mem-peak">
-              {{ isZh ? `峰值 ${formatBytes(trace.maxMemoryBytes)}` : `peak ${formatBytes(trace.maxMemoryBytes)}` }}
-            </span>
-            <span class="flow-kpi-info" :title="memoryKpiTooltip" aria-hidden="true">?</span>
+            <span>{{ isZh ? '内存' : 'Memory' }}</span>
           </dt>
           <dd class="bench-kpi-val">
             <span>
@@ -2168,14 +2144,9 @@ const memoryKpiTooltip = computed(() => {
         </div>
 
         <div v-if="hasDiskActivity" class="bench-kpi">
-          <dt :title="isZh ? '当前在盘活跃字节' : 'Active bytes currently on local disk / spill'">
+          <dt :title="isZh ? '本地盘 / 落盘' : 'Local disk / spill'">
             <span class="swatch swatch-disk" />
-            <span>{{ isZh ? '本地盘 / 落盘' : 'Local disk / spill' }}</span>
-            <span
-              class="flow-kpi-info"
-              :title="isZh ? '当前在盘活跃字节' : 'Active bytes currently on local disk / spill'"
-              aria-hidden="true"
-            >?</span>
+            <span>{{ isZh ? '落盘' : 'Disk spill' }}</span>
           </dt>
           <dd class="bench-kpi-val">
             <span>
@@ -2193,16 +2164,7 @@ const memoryKpiTooltip = computed(() => {
             "
           >
             <span class="swatch swatch-s3" />
-            <span>{{ isZh ? 'S3 对象存储' : 'S3 / object store' }}</span>
-            <span
-              class="flow-kpi-info"
-              :title="
-                isZh
-                  ? `累计读取 ${formatBytes((textDisplayFrame ?? currentFrame).total_s3_bytes_read)}`
-                  : `Cumulative read ${formatBytes((textDisplayFrame ?? currentFrame).total_s3_bytes_read)}`
-              "
-              aria-hidden="true"
-            >?</span>
+            <span>S3</span>
           </dt>
           <dd class="bench-kpi-val">
             <span>
@@ -2216,23 +2178,6 @@ const memoryKpiTooltip = computed(() => {
       <div class="bench-body flow-body">
         <!-- Hero Operator DAG Stage -->
         <div class="flow-panel flow-dag-panel">
-          <div class="flow-stage-hd">
-            <p class="flow-takeaway">{{ headlineTakeaway }}</p>
-            <div class="bench-legend">
-              <span
-                class="legend-item"
-                :title="
-                  isZh
-                    ? '边宽映射上游瞬时字节流速；虚线表示 Build 侧输入'
-                    : 'Edge width encodes upstream bytes/s; dashed lines mark build inputs'
-                "
-              >
-                <span class="flow-line-sample active" />
-                {{ isZh ? '边宽 = 字节流速' : 'Edge width = bytes/s' }}
-              </span>
-            </div>
-          </div>
-
           <div class="flow-svg-wrap flow-dag-canvas">
             <div class="flow-dag-stage-inner">
               <svg
@@ -2436,33 +2381,6 @@ const memoryKpiTooltip = computed(() => {
                       {{ node.subtitle }}
                     </text>
 
-                    <!-- Non-shifting thread-activity pill straddling top-right corner -->
-                    <g
-                      v-if="nodeThreadBadge(node.id)"
-                      class="dag-node-thread-badge"
-                      :class="{ 'is-stall': nodeThreadBadge(node.id)!.isStall }"
-                      pointer-events="none"
-                    >
-                      <rect
-                        :x="node.x + node.width - nodeThreadBadge(node.id)!.width + 2"
-                        :y="node.y - 7"
-                        :width="nodeThreadBadge(node.id)!.width"
-                        height="14"
-                        rx="7"
-                        :fill="nodeThreadBadge(node.id)!.fill"
-                        :stroke="nodeThreadBadge(node.id)!.stroke"
-                        stroke-width="1"
-                      />
-                      <text
-                        class="dag-thread-badge-text"
-                        :x="node.x + node.width - nodeThreadBadge(node.id)!.width / 2 + 2"
-                        :y="node.y + 3"
-                        text-anchor="middle"
-                        :fill="nodeThreadBadge(node.id)!.text"
-                      >
-                        {{ nodeThreadBadge(node.id)!.label }}
-                      </text>
-                    </g>
                   </g>
                 </g>
 
@@ -2481,39 +2399,6 @@ const memoryKpiTooltip = computed(() => {
                       {{ item.metrics.rateLabel }}
                     </text>
                   </template>
-                </g>
-
-                <!-- Subtle editorial callout arrow pointing directly at the hero thick edge -->
-                <g
-                  v-if="heroCallout"
-                  class="dag-hero-callout"
-                  :opacity="heroCallout.opacity.toFixed(3)"
-                  pointer-events="none"
-                >
-                  <line
-                    class="dag-callout-line"
-                    :x1="heroCallout.edge.midX"
-                    :y1="heroCallout.pillY - 1"
-                    :x2="heroCallout.edge.midX"
-                    :y2="heroCallout.tipY"
-                    :marker-end="`url(#${arrowCalloutId})`"
-                  />
-                  <rect
-                    class="dag-callout-pill"
-                    :x="heroCallout.pillX - heroCallout.pillW / 2"
-                    :y="heroCallout.pillY"
-                    :width="heroCallout.pillW"
-                    height="20"
-                    rx="10"
-                  />
-                  <text
-                    class="dag-callout-text"
-                    :x="heroCallout.pillX"
-                    :y="heroCallout.pillY + 13.5"
-                    text-anchor="middle"
-                  >
-                    {{ heroCallout.label }}
-                  </text>
                 </g>
               </svg>
 
@@ -2659,35 +2544,14 @@ const memoryKpiTooltip = computed(() => {
           <div class="flow-heat-hd">
             <div class="flow-heat-hd-left">
               <h3 class="flow-heat-title">
-                {{ isZh ? '线程 CPU 热度' : 'Worker / Thread CPU Heat' }}
+                {{ isZh ? '线程 CPU 热度' : 'CPU Heat' }}
               </h3>
-              <span
-                class="flow-heat-active-pill"
-                :class="{
-                  'is-stall': threadActivity?.isSingleThreadStall,
-                  'is-zh': isZh,
-                }"
-                :title="
-                  isZh
-                    ? '当前时刻 CPU 忙度 ≥ 25% 的活跃线程数'
-                    : 'Active threads (CPU busy >= 25%) at the playhead'
-                "
-              >
-                {{ threadActivityLabel }}
-              </span>
             </div>
 
-            <div
-              class="flow-heat-legend"
-              :title="
-                isZh
-                  ? '点击或拖动热力图定位时间轴；悬停单元格查看线程、耗时与算子'
-                  : 'Click or drag to scrub; hover any cell to inspect thread, timestamp, CPU, and operator'
-              "
-            >
+            <div class="flow-heat-legend">
               <span class="flow-heat-legend-bound">0%</span>
               <span class="flow-heat-legend-bar" :style="{ background: heatLegendGradient }" />
-              <span class="flow-heat-legend-bound">100% CPU</span>
+              <span class="flow-heat-legend-bound">100%</span>
             </div>
           </div>
 
@@ -2805,31 +2669,24 @@ const memoryKpiTooltip = computed(() => {
         <div v-if="!isSingleWorker" class="flow-panel">
           <div class="panel-hd panel-hd-wrap">
             <h3>
-              {{ isZh ? 'Worker 存储层泳道（拖动或点击以定位时间轴）' : 'Worker Storage-Tier Swimlane (click or drag to scrub)' }}
+              {{ isZh ? 'Worker 内存与存储' : 'Worker Storage' }}
             </h3>
             <div class="bench-legend">
               <span class="legend-item">
                 <span class="swatch swatch-mem" />
-                {{ isZh ? '内存（pool）' : 'Memory (pool)' }}
+                {{ isZh ? '内存' : 'Memory' }}
               </span>
               <span v-if="hasDiskActivity" class="legend-item">
                 <span class="swatch swatch-disk" />
-                {{ isZh ? '本地盘 / 落盘' : 'Local disk' }}
+                {{ isZh ? '落盘' : 'Disk' }}
               </span>
               <span v-if="hasS3Activity" class="legend-item">
                 <span class="swatch swatch-s3" />
-                {{ isZh ? 'S3 读取' : 'S3 read' }}
+                S3
               </span>
               <span v-if="trace.globalGaps.length > 0" class="legend-item">
                 <span class="swatch swatch-gap" />
-                {{ isZh ? '采样缺口' : 'Sample gap' }}
-              </span>
-              <span class="legend-item flow-legend-scale">
-                {{
-                  isZh
-                    ? `纵轴 0 – ${formatBytes(workerByteScale)}/worker · 透明度 = CPU 忙度`
-                    : `Scale 0 – ${formatBytes(workerByteScale)}/worker · opacity = CPU busy`
-                }}
+                {{ isZh ? '缺口' : 'Gap' }}
               </span>
             </div>
           </div>
@@ -3050,45 +2907,6 @@ const memoryKpiTooltip = computed(() => {
             </svg>
           </div>
         </div>
-      </div>
-
-      <!-- Phase Chapter Jump Chips + Slow-Mo Track Legend -->
-      <div v-if="queryPhases.length > 0" class="flow-phase-bar">
-        <div
-          class="flow-phase-chips"
-          role="group"
-          :aria-label="isZh ? '查询执行阶段跳转' : 'Query execution phase chapters'"
-        >
-          <span class="flow-phase-prefix">{{ isZh ? '阶段' : 'Phases' }}</span>
-          <button
-            v-for="phase in queryPhases"
-            :key="phase.id"
-            type="button"
-            class="flow-phase-chip"
-            :class="{ active: activePhaseId === phase.id, 'is-stall': phase.kind === 'stall' }"
-            @click="jumpToPhase(phase)"
-          >
-            <span class="flow-phase-name">{{ isZh ? phase.labelZh : phase.labelEn }}</span>
-            <span class="flow-phase-range">({{ formatPhaseRangeSec(phase.startMs, phase.endMs) }})</span>
-          </button>
-        </div>
-
-        <span
-          class="flow-slowmo-legend"
-          :class="{ 'is-hidden': !smartPacing || !pacingSchedule || pacingSchedule.slowMoBands.length === 0 }"
-          :title="
-            isZh
-              ? '时间轴保持真实毫秒线性刻度；高亮区间自动以 0.35× 慢放，静默段自动快进'
-              : 'Scrubber axis stays linear in real milliseconds; highlighted bands auto-play at 0.35× slow-mo while flatlines fast-forward'
-          "
-        >
-          <span class="swatch-slowmo" />
-          {{
-            isZh
-              ? `高亮区 = ${SMART_SLOWMO_SPEED}× 慢放`
-              : `Highlighted = ${SMART_SLOWMO_SPEED}× slow-mo`
-          }}
-        </span>
       </div>
 
       <!-- Shared Playback Controls (with embedded single-worker storage-tier timeline when workers === 1) -->
@@ -3406,34 +3224,9 @@ const memoryKpiTooltip = computed(() => {
             <span class="flow-time-cur" :style="{ width: maxTimeMinWidth }">{{ formatTimeMs(displayTimeMs) }}</span>
             <span class="flow-time-sep">/</span>
             <span class="flow-time-max">{{ formatTimeMs(trace.maxT) }}</span>
-            <span
-              class="flow-pacing-chip"
-              :class="`is-${pacingChipState.tone}`"
-              :title="pacingChipState.title"
-            >
-              {{ pacingChipState.label }}
-            </span>
-            <span v-if="cursorState.inGlobalGap" class="flow-gap-chip">
-              {{ isZh ? '缺口' : 'GAP' }}
-            </span>
           </div>
         </div>
       </div>
-
-      <!-- Quiet collapsed-by-default methodology footer -->
-      <footer class="bench-foot flow-foot">
-        <details class="flow-about">
-          <summary>{{ isZh ? '关于采样数据' : 'About the data' }}</summary>
-          <p class="bench-method">
-            <template v-if="isZh">
-              格式 <code>{{ trace.header.format }}</code><template v-if="trace.header.commit && trace.header.commit !== 'unknown'">（commit <code>{{ trace.header.commit }}</code>）</template>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；查询中途采样为无锁非原子快照（单输入算子瞬时入速以上游出速为界，查询结束时总行数与总字节数严格守恒）。超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入任意采样文件。
-            </template>
-            <template v-else>
-              Format <code>{{ trace.header.format }}</code><template v-if="trace.header.commit && trace.header.commit !== 'unknown'"> (commit <code>{{ trace.header.commit }}</code>)</template>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Mid-frame ticks are lock-free non-atomic snapshots (single-input rates are bounded by upstream output; end-of-query totals conserve rows and bytes exactly). Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect runs.
-            </template>
-          </p>
-        </details>
-      </footer>
     </template>
   </section>
 </template>
