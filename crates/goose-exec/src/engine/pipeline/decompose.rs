@@ -63,6 +63,7 @@ pub(super) fn decompose_for_sink<'plan>(
     let mut rev_nodes: Vec<&PhysicalPlan> = Vec::new();
     let mut preserved_build = None;
     let mut crossed_mark = false;
+    let mut copartitioned_join = false;
     loop {
         if ctx.paired_exchanges.is_some()
             && runtime_filters.is_empty()
@@ -157,6 +158,17 @@ pub(super) fn decompose_for_sink<'plan>(
             PhysicalPlan::HashJoin {
                 left, join_type, ..
             } if !join_type.appends_subquery_value() => {
+                if runtime_filters.is_empty()
+                    && rank.is_none()
+                    && !crossed_mark
+                    && !rev_nodes
+                        .iter()
+                        .any(|n| matches!(n, PhysicalPlan::HashJoin { .. }))
+                    && super::copartitioned_join::is_copartitioned_agg_join_candidate(plan, ctx)
+                {
+                    copartitioned_join = true;
+                    break;
+                }
                 rev_nodes.push(plan);
                 plan = left;
             }
@@ -458,6 +470,12 @@ pub(super) fn decompose_for_sink<'plan>(
         }
     }
 
+    if copartitioned_join
+        && let Some(source) =
+            super::copartitioned_join::try_build_copartitioned_agg_join(plan, ctx)?
+    {
+        return Ok((source, steps));
+    }
     if let Some(build) = preserved_build {
         let (source, step) = match build {
             crate::planner::LeftBuild::Witness(spec) => {

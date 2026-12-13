@@ -21,6 +21,7 @@
 //! - [`stage`] runs a decomposed pipeline; [`driver_source`] and [`table_scan`] drive its sources.
 //! - [`sink`] builds per-driver sinks and merges them; [`scheduling`] runs the driver tasks.
 
+mod copartitioned_join;
 mod decompose;
 mod driver_source;
 mod join_build;
@@ -47,6 +48,7 @@ use goose_vector::SinkDriverWriter;
 use goose_vector::SinkRuntime;
 use parking_lot::Mutex;
 
+pub(super) use self::copartitioned_join::CoPartitionedJoinSource;
 use self::decompose::decompose_for_sink;
 pub(super) use self::decompose::decompose_pipeline;
 pub(super) use self::join_build::join_materialized_probe;

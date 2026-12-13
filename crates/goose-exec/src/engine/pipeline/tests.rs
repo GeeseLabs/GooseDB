@@ -14,6 +14,7 @@
 
 //! Pipeline execution tests grouped by the layer they exercise.
 
+mod copartitioned_join;
 mod decompose;
 mod join_build;
 mod join_filters;

@@ -807,6 +807,14 @@ impl Packed {
             _ => unreachable!(),
         }
     }
+
+    #[inline]
+    pub(super) fn small_words(&self) -> Option<&[u64]> {
+        match &self.words {
+            Words::Small(words) => Some(words.as_slice()),
+            _ => None,
+        }
+    }
     pub(super) fn push_from(&mut self, other: &Self, i: usize) {
         match (&mut self.words, &other.words) {
             (Words::Small(a), Words::Small(b)) => a.push(b[i]),

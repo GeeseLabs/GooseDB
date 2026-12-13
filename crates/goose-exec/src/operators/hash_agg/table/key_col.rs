@@ -386,7 +386,7 @@ impl StoredKeyCol {
             }
         }
     }
-    pub(super) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
+    pub(in super::super) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
         match (self, other) {
             (Self::Fixed { values: a, .. }, Self::Fixed { values: b, .. }) => {
                 a.word(gid) == b.word(o_gid)
@@ -433,6 +433,64 @@ impl StoredKeyCol {
         }
     }
 
+    /// Compares two stored keys after `prepare_emit()` has moved each side's string arena slabs
+    /// into its `StringBuffer` backing vector.
+    #[inline]
+    pub(in super::super) fn eq_emitted(
+        &self,
+        gid: usize,
+        self_bufs: &[StringBuffer],
+        other: &Self,
+        o_gid: usize,
+        other_bufs: &[StringBuffer],
+    ) -> bool {
+        match (self, other) {
+            (Self::Fixed { values: a, .. }, Self::Fixed { values: b, .. }) => {
+                a.word(gid) == b.word(o_gid)
+            }
+            (
+                Self::Bytes {
+                    dt,
+                    views: va,
+                    nulls: na,
+                    has_null: ha,
+                    ..
+                },
+                Self::Bytes {
+                    views: vb,
+                    nulls: nb,
+                    has_null: hb,
+                    ..
+                },
+            ) => {
+                let an = *ha && na[gid] != 0;
+                let bn = *hb && nb[o_gid] != 0;
+                if an || bn {
+                    return an == bn;
+                }
+                if *dt == DataType::Variant {
+                    return VariantRef::from_bytes(va[gid].as_bytes(self_bufs))
+                        .expect("stored group key contains valid Variant bytes")
+                        == VariantRef::from_bytes(vb[o_gid].as_bytes(other_bufs))
+                            .expect("stored group key contains valid Variant bytes");
+                }
+                let sa = va[gid];
+                let sb = vb[o_gid];
+                if sa.len != sb.len || sa.prefix_bytes() != sb.prefix_bytes() {
+                    return false;
+                }
+                if sa.is_inline() {
+                    sa.eq_inline(&sb)
+                } else {
+                    let a = sa.as_bytes(self_bufs);
+                    let b = sb.as_bytes(other_bufs);
+                    a.as_ptr() == b.as_ptr() || a == b
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn push_from_stored(&mut self, other: &Self, o_gid: usize, base: u32) {
         match (self, other) {
             (dest @ Self::Fixed { .. }, Self::Fixed { values, .. }) => {
@@ -456,6 +514,27 @@ impl StoredKeyCol {
                 va.push(rebase(vb[o_gid], base));
             }
             _ => unreachable!(),
+        }
+    }
+
+    pub(in super::super) fn has_nulls(&self) -> bool {
+        match self {
+            Self::Fixed { values, .. } => values.has_null(),
+            Self::Bytes { has_null, .. } => *has_null,
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn is_null(&self, gid: usize) -> bool {
+        match self {
+            Self::Fixed { values, .. } => {
+                let (raw, valid) = values.view();
+                matches!(raw, goose_vector::FixedColumnRef::Null)
+                    || valid.is_some_and(|bm| !bm.is_set(gid))
+            }
+            Self::Bytes {
+                nulls, has_null, ..
+            } => *has_null && nulls[gid] != 0,
         }
     }
 

@@ -87,7 +87,7 @@ pub(super) fn remap_view(mut v: StringView, remap: &[u32]) -> StringView {
 }
 
 /// Columnar staging buffer for one radix partition of one driver.
-pub(super) enum StageCol {
+pub(in super::super) enum StageCol {
     Values(ColumnBuilder),
     // The driver adopts each source slab once across all radix partitions.
     Views {
@@ -197,7 +197,7 @@ impl StageCol {
         Ok(())
     }
 
-    pub(super) fn into_vector(self, slabs: Option<&Arc<Vec<StringBuffer>>>) -> Vector {
+    pub(in super::super) fn into_vector(self, slabs: Option<&Arc<Vec<StringBuffer>>>) -> Vector {
         match self {
             Self::Values(builder) => builder.finish(),
             Self::Views {
@@ -244,7 +244,7 @@ pub(in super::super) fn radix_stage_needs_hashes(key_types: &[DataType]) -> bool
             .any(|dt| matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant))
 }
 
-pub(super) fn fill_row_hashes(
+pub(in super::super) fn fill_row_hashes(
     part: &mut StagePart,
     packed: Option<&packed::Packed>,
     has_static_layout: bool,
@@ -264,12 +264,12 @@ pub(super) fn fill_row_hashes(
     hashes
 }
 
-pub(super) struct StagePart {
+pub(in super::super) struct StagePart {
     pub(super) charge: Option<MemoryReservation>,
-    pub(super) num_rows: usize,
-    pub(super) hashes: Vec<u64>,
-    pub(super) key_cols: Vec<StageCol>,
-    pub(super) arg_cols: Vec<Option<StageCol>>,
+    pub(in super::super) num_rows: usize,
+    pub(in super::super) hashes: Vec<u64>,
+    pub(in super::super) key_cols: Vec<StageCol>,
+    pub(in super::super) arg_cols: Vec<Option<StageCol>>,
 }
 
 impl StagePart {
@@ -315,11 +315,11 @@ impl StagePart {
     }
 }
 
-pub(super) struct PartitionPiece {
-    pub(super) part: StagePart,
-    pub(super) final_stage: bool,
-    pub(super) key_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
-    pub(super) arg_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
+pub(in super::super) struct PartitionPiece {
+    pub(in super::super) part: StagePart,
+    pub(in super::super) final_stage: bool,
+    pub(in super::super) key_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
+    pub(in super::super) arg_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
 }
 
 impl PartitionPiece {
@@ -394,10 +394,10 @@ pub(super) const PREAGG_COMPACT_SEAL_ROWS: usize = 4096;
 const PREAGG_SAMPLE_PARTITIONS: usize = 2;
 
 pub(crate) struct DriverRadixStage {
-    pub(super) saved_local: Option<SavedLocal>,
+    pub(in super::super) saved_local: Option<SavedLocal>,
     pub(super) saved_local_bytes: usize,
     pub(in super::super) pre_agg: Option<PreAggBuffer>,
-    pub(super) local_rows_seen: usize,
+    pub(in super::super) local_rows_seen: usize,
     pub(super) num_partitions: usize,
     pub(super) store_hashes: bool,
     pub(super) single_null_route: bool,
@@ -1072,7 +1072,7 @@ impl DriverRadixStage {
                 .fold(0usize, usize::saturating_add)
     }
 
-    pub(super) fn into_pieces(self) -> impl Iterator<Item = (usize, PartitionPiece)> {
+    pub(in super::super) fn into_pieces(self) -> impl Iterator<Item = (usize, PartitionPiece)> {
         let freeze = |cols: Vec<Option<DriverUtf8Slabs>>| {
             Arc::new(
                 cols.into_iter()
@@ -1396,7 +1396,7 @@ pub(super) fn scatter_column(
 
 /// Pre-adopts any `StringBuffer` slab shared across multiple drivers in a partition so
 /// even driver 0's out-of-line strings never copy bytes into `StringArena::tail`.
-pub(super) fn pre_adopt_partition_utf8_slabs(
+pub(in super::super) fn pre_adopt_partition_utf8_slabs(
     arena: &mut StringArena,
     pieces: &[PartitionPiece],
     col_idx: usize,

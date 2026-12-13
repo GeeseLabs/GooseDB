@@ -15,6 +15,7 @@
 mod adaptive;
 #[cfg(feature = "bench-internals")]
 pub mod bench_support;
+pub(crate) mod copartition_join;
 mod count_distinct;
 mod exec;
 mod extended;

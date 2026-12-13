@@ -21,9 +21,9 @@ use super::*;
 
 pub(crate) struct I64KeyStore {
     key_type: DataType,
-    keys: Vec<i64>,
+    pub(in super::super) keys: Vec<i64>,
     index_origin: i64,
-    index: Vec<u32>,
+    pub(in super::super) index: Vec<u32>,
     next_index_check: usize,
     null_group: Option<u32>,
 }
@@ -67,7 +67,7 @@ impl I64KeyStore {
         }
     }
     #[inline]
-    fn index_slot(&self, key: i64) -> usize {
+    pub(in super::super) fn index_slot(&self, key: i64) -> usize {
         usize::try_from(key.wrapping_sub(self.index_origin) as u64).unwrap_or(usize::MAX)
     }
 

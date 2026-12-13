@@ -79,7 +79,7 @@ fn components(
         .then_some(result)
 }
 
-pub(super) struct Ownership<'a> {
+pub(in crate::engine) struct Ownership<'a> {
     component: &'a Component,
     contradicted: &'a AtomicBool,
 }

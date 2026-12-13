@@ -60,6 +60,10 @@ pub(super) enum PipelineSource<'plan> {
         source: Box<crate::operators::hash_join::spill::GraceSource>,
         profile: Box<ExecutionProfileNode>,
     },
+    CoPartitionedAggJoin {
+        source: Box<super::pipeline::CoPartitionedJoinSource>,
+        profile: Box<ExecutionProfileNode>,
+    },
     Table {
         scan_table: String,
         scan_pass: Option<goose_vector::ScanPass>,
