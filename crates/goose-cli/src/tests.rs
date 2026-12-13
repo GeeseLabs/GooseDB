@@ -800,3 +800,23 @@ fn nr_open_ceiling_reads_through_the_host_boundary() {
     let _missing = missing.enter();
     assert_eq!(super::nr_open_ceiling(), None);
 }
+
+#[test]
+fn serve_read_only_resolves_from_flag_env_and_server_config() {
+    let Command::Serve(args_flag) = super::cli::parse_cli_from(["goose", "serve", "--read-only"])
+        .unwrap()
+        .command
+    else {
+        panic!("expected serve");
+    };
+    assert!(args_flag.read_only);
+
+    let cfg: ServerConfigFile = toml::from_str("[server]\nread_only = true\n").unwrap();
+    assert_eq!(cfg.server.read_only, Some(true));
+
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_READ_ONLY", "true")
+        .build();
+    let _guard = host.enter();
+    assert!(super::config::resolve_bool_env(false, "GOOSE_READ_ONLY", false).unwrap());
+}

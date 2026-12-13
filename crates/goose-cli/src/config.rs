@@ -288,6 +288,7 @@ impl std::fmt::Debug for NamedConnection {
 #[serde(default, deny_unknown_fields)]
 pub struct ServerSection {
     pub allow_local_paths: Option<bool>,
+    pub read_only: Option<bool>,
     pub cors_allow_origins: Vec<String>,
     pub warehouse: Option<String>,
     pub workspace: Option<String>,
@@ -462,20 +463,28 @@ pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {
     }
 }
 
-pub(crate) fn resolve_allow_local_paths(flag: bool, fallback: bool) -> exn::Result<bool, CliError> {
+pub(crate) fn resolve_bool_env(
+    flag: bool,
+    key: &str,
+    fallback: bool,
+) -> exn::Result<bool, CliError> {
     if flag {
         return Ok(true);
     }
-    let Some(value) = non_empty_env("GOOSE_ALLOW_LOCAL_PATHS") else {
+    let Some(value) = non_empty_env(key) else {
         return Ok(fallback);
     };
     match value.trim() {
         "1" | "true" => Ok(true),
         "0" | "false" => Ok(false),
-        _ => exn::bail!(CliError::invalid_arg(
-            "GOOSE_ALLOW_LOCAL_PATHS must be true or false"
-        )),
+        _ => exn::bail!(CliError::invalid_arg(format!(
+            "{key} must be true or false"
+        ))),
     }
+}
+
+pub(crate) fn resolve_allow_local_paths(flag: bool, fallback: bool) -> exn::Result<bool, CliError> {
+    resolve_bool_env(flag, "GOOSE_ALLOW_LOCAL_PATHS", fallback)
 }
 
 pub fn parse_env_size(key: &str) -> exn::Result<Option<ByteSize>, CliError> {

@@ -107,6 +107,8 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 两类临时存储职责完全解耦：**`--scratch-dir` 仅用于节点本地 spill 与 L2 对象缓存**（无盘或只读容器环境省略即可）；**`--shuffle-uri`（`GOOSE_SHUFFLE_URI`）必须为跨节点共享的远程对象存储 URI**（如 `s3://bucket/_goose_shuffle`），入口会直接拒绝本地目录路径。
 
+在共享或公开只读 Flock 中，可在服务端 `Goosefile` 中为运维级存储凭证加上 `internal = true`（仅对 Coordinator 托管 Shuffle 及服务端显式绑定的 `mount ... { auth = secret.<name> }` 生效，对用户即席 SQL 与客户端 `Goosefile` 叠加层完全不可见），并配合 `goose serve --read-only`（`GOOSE_READ_ONLY=true`）强制只读沙箱边界。
+
 ## 多租户公平调度
 
 多租户工作负载按租户权重（`tenant_id` 默认 `"default"`，`weight` 范围 `1..=10_000`，默认 `100`）成比例共享 CPU、远程 I/O 与集群槽位，无竞争时保持约 `1 ns` 的快速路径：

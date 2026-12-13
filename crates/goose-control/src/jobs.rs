@@ -501,6 +501,7 @@ pub enum Authenticator {
 pub struct JobOptions {
     pub authenticator: Option<Authenticator>,
     pub insecure_no_auth: bool,
+    pub read_only: bool,
     pub scratch_dir: Option<PathBuf>,
     pub default_timeout_ms: Option<u64>,
     pub default_max_scan_bytes: Option<u64>,
@@ -594,6 +595,7 @@ impl Default for JobOptions {
             cluster_auth: None,
             authenticator: None,
             insecure_no_auth: false,
+            read_only: false,
         }
     }
 }
@@ -1320,7 +1322,7 @@ impl JobManager {
             ));
         }
         let scopes = &control.principal.scopes;
-        let write = scopes.contains("query:write");
+        let write = !self.options.read_only && scopes.contains("query:write");
         let mut checks = Vec::with_capacity(statements.len());
         for &(offset, statement) in &statements {
             if let Err(error) = goose_sql::validate_sql_syntax(statement)
@@ -1333,6 +1335,12 @@ impl JobManager {
             if stream && !read_only {
                 return Err(ControlError::invalid_sql(
                     "stream_arrow requires a single read-only statement",
+                )
+                .into());
+            }
+            if self.options.read_only && !read_only {
+                return Err(ControlError::access_denied(
+                    "Server is running in read-only mode; only read-only queries are allowed",
                 )
                 .into());
             }
@@ -1352,9 +1360,12 @@ impl JobManager {
                 .as_ref()
                 .is_some_and(|s| s != &goose_io::workspace::WorkspaceSpec::default())
         {
-            return Err(
-                ControlError::access_denied("Workspace changes require query:write").into(),
-            );
+            let msg = if self.options.read_only {
+                "Server is running in read-only mode; workspace overrides are disabled"
+            } else {
+                "Workspace changes require query:write"
+            };
+            return Err(ControlError::access_denied(msg).into());
         }
         let quota = &control.principal.quota;
         req.timeout_ms = ceiling(

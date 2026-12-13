@@ -67,6 +67,8 @@ The default cold threshold is the larger of 1 GiB and the scale-out threshold. I
 
 Storage roles stay strictly separated: `--scratch-dir` is **node-local** ephemeral disk for operator spill, TCP shuffle spill, coordinator result spill, and L2 object cache (omit on diskless/read-only containers); `--shuffle-uri` (`GOOSE_SHUFFLE_URI`) must be a **remote object-store URI** (such as `s3://bucket/_goose_shuffle`) shared across workers.
 
+To isolate operator storage from user SQL in shared or public Flocks, mark infrastructure secrets in the server `Goosefile` with `internal = true` (available only to coordinator-managed shuffle and explicit trusted server `mount ... { auth = secret.<name> }`, never to ad-hoc user queries or untrusted client workspaces), and start `goose serve --read-only` (`GOOSE_READ_ONLY=true`) when serving read-only sandboxes.
+
 Multi-tenant workloads share CPU, remote object-store range permits, and worker slots proportionally by `tenant_id` and `weight` (`1..=10,000`, default `100`). See [Distributed Execution](/architecture/distributed) for adaptive query execution (broadcast switching, partition coalescing, skew splitting) and three-layer fair-scheduling internals.
 
 ## Protect a small coordinator

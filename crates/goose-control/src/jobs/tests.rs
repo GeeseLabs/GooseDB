@@ -91,6 +91,56 @@ fn history_and_catalog_display_redact_embedded_credentials() {
     assert_eq!(record.location, raw);
 }
 
+#[tokio::test]
+async fn read_only_server_mode_allows_select_and_blocks_writes_and_workspace_overrides() {
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(16)),
+            JobOptions {
+                read_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Read-only SELECT succeeds through JobManager::submit.
+    let record = control
+        .jobs
+        .submit(control.clone(), JobRequest::sql("SELECT 42 AS answer"))
+        .unwrap();
+    let done = control
+        .jobs
+        .wait(record.job_id, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(done.state, JobState::Succeeded);
+
+    // DDL and COPY TO mutations are rejected with AccessDenied.
+    for sql in [
+        "CREATE TABLE blocked_tbl AS SELECT 1 AS a",
+        "COPY (SELECT 1 AS a) TO 's3://bucket/out.parquet'",
+        "DROP TABLE IF EXISTS blocked_tbl",
+    ] {
+        let err = control
+            .jobs
+            .submit(control.clone(), JobRequest::sql(sql))
+            .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied, "{sql}");
+    }
+
+    // Per-job workspace overrides are rejected in read-only mode.
+    let spec = goose_io::workspace::WorkspaceSpec::parse(
+        r#"secret ext s3 { scope = "s3://ext/" endpoint = "https://objects.invalid" }"#,
+        goose_io::workspace::WorkspaceParseMode::File,
+        goose_io::workspace::WorkspacePosture::RemoteUntrusted,
+    )
+    .unwrap();
+    let mut req = JobRequest::sql("SELECT 1");
+    req.workspace = Some(spec);
+    let err = control.jobs.submit(control.clone(), req).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied);
+}
+
 #[test]
 fn failed_jobs_publish_the_original_error_code() {
     let control = ControlPlane::new(Default::default());
