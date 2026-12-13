@@ -43,6 +43,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Local Parquet scans account for aligned reads and gaps between column chunks when reserving space to prefetch a full row group. This lets the next group finish reading in the background more often. Query progress still counts only the requested data.
 
+- Local multi-file Parquet opens and planning now scale beyond 8 threads up to host parallelism (`<= 64`), read footers into reusable per-worker buffers without redundant `ParquetMetaData` clones, extract row-group column statistics lazily per referenced column, parallelize local row-group planning with lock-free Bloom bailout, and skip page-index lookups when no predicate column carries a Parquet `ColumnIndex`. On a 256-file, 23-column cold pruned scan on a 16-core Linux host, internal profile wall time fell from 132.9 ms to 114.6 ms (10/10 pairs faster) with ~20 MiB lower peak RSS.
+
 - Integer membership filters can replace a hash join when the bitmap fits within both the filter budget and the space used by the hash buckets, row links and packed keys.
 
 - Parallel hash joins initialize large integer membership bitmaps in contiguous ranges before setting individual bits. This reduces page fault overhead when filtering 30 million rows against 2.67 million distinct keys spread over 200 million values.

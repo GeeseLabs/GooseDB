@@ -42,14 +42,14 @@ use super::row_group_stride;
 use super::wrap_planned_morsel;
 use crate::error::IoError;
 use crate::object_store::ObjectStore;
+use crate::object_store::meta_pipeline::local_metadata_threads;
 use crate::prefetch::MorselPrefetchHub;
 use crate::prefetch::ObjectStoreScanMode;
 use crate::prefetch::ObjectStoreScanOptions;
 use crate::prefetch::RgPrefetchPlan;
 use crate::runtime_filter::RuntimeFilter;
 use crate::runtime_filter::RuntimeFilterKind;
-use crate::stats::ColumnStats;
-use crate::stats::can_prune_with_filters;
+use crate::stats::can_prune_with_stats;
 use crate::table_source::AdaptiveFilterFeedback;
 use crate::table_source::IoMorsel;
 use crate::table_source::ObjectStoreMorselContext;
@@ -57,10 +57,13 @@ use crate::table_source::ParquetMorsel;
 use crate::table_source::ScanPlanStats;
 use crate::table_source::TableSource;
 
+const LOCAL_PARALLEL_PLAN_MIN_FILES: usize = 16;
+
 struct FileRowGroupPlan<'a> {
     file_schema: &'a Schema,
+    full_schema: &'a Arc<Schema>,
     projection: &'a [usize],
-    morsel_projection: Option<Vec<usize>>,
+    morsel_projection: Option<&'a Arc<[usize]>>,
     page_predicates: &'a [(usize, Vec<crate::parquet_decoder::EarlyPredicate>)],
     planned_columns: &'a [usize],
     runtime_filters: &'a Arc<Vec<RuntimeFilter>>,
@@ -144,22 +147,30 @@ impl ParquetTableSource {
         }
 
         let sparse = SparseRowGroups::new(&self.physical_schema, runtime_filters);
-        let excludes = |stats: &[Option<ColumnStats>]| {
-            sparse.excludes(stats)
-                || can_prune_with_filters(&zone_filters, &self.physical_schema, stats)
+        let excludes = |cf: &CachedParquetFile, rg_idx: usize| {
+            sparse.excludes_by(|col| cf.rg_col_stats(rg_idx, col))
+                || can_prune_with_stats(&zone_filters, &self.physical_schema, |col| {
+                    cf.rg_col_stats(rg_idx, col)
+                })
         };
         let threshold = parallel_row_group_threshold(drivers);
         let whole_groups = !has_empty_rf
-            && files.iter().map(|cf| cf.rg_stats.len()).sum::<usize>() >= threshold
             && files
                 .iter()
-                .flat_map(|cf| &cf.rg_stats)
-                .filter(|rg| !excludes(rg))
+                .map(|cf| cf.metadata.num_row_groups())
+                .sum::<usize>()
+                >= threshold
+            && files
+                .iter()
+                .flat_map(|cf| (0..cf.metadata.num_row_groups()).map(move |rg| (*cf, rg)))
+                .filter(|&(cf, rg)| !excludes(cf, rg))
                 .take(threshold)
                 .count()
                 == threshold;
         let rf_arc = Arc::new(runtime_filters.to_vec());
         let sf_arc = Arc::new(filters.to_vec());
+        let full_schema_arc = Arc::new(self.physical_schema.clone());
+        let morsel_proj_arc: Option<Arc<[usize]>> = proj_opt.as_deref().map(Arc::from);
         let proj_indices: Vec<usize> = match projection {
             Some(p) => p.to_vec(),
             None => (0..self.schema().len()).collect(),
@@ -184,35 +195,145 @@ impl ParquetTableSource {
         let requested = requested_columns(physical, &proj_indices, filters, runtime_filters);
         let page_predicates = collect_table_early_predicates(physical, runtime_filters, filters);
         let planned_columns = scan_chunk_columns(&proj_indices, &page_predicates);
-        let mut bloom_state = bloom::BloomProbeState::default();
-        let mut page_state = PageIndexProbeState::default();
-        for cf in files {
-            cf.validate_selected(physical, &requested)?;
-            self.plan_cached_file_row_groups(
-                cf,
-                &FileRowGroupPlan {
-                    file_schema: &self.physical_schema,
-                    projection: &proj_indices,
-                    morsel_projection: proj_opt.clone(),
-                    page_predicates: &page_predicates,
-                    planned_columns: &planned_columns,
-                    runtime_filters: &rf_arc,
-                    scan_filters: &sf_arc,
-                    filter_feedback: filter_feedback.as_ref(),
-                    alignment: None,
-                    m_size,
-                    whole_groups,
-                    file_prefetch: enable_prefetch
-                        && cf.resident_object().is_none()
-                        && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata),
-                },
-                |rg| has_empty_rf || excludes(rg),
-                &mut bloom_state,
-                &mut page_state,
-                &mut stats,
-                &mut rg_plans,
-                &mut pending,
-            )?;
+        let bloom_state = bloom::BloomProbeState::for_columns(physical.len());
+        let parallel_workers =
+            if self.object_store.is_none() && files.len() >= LOCAL_PARALLEL_PLAN_MIN_FILES {
+                local_metadata_threads(files.len())
+            } else {
+                1
+            };
+        if parallel_workers > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            let first_error: parking_lot::Mutex<Option<exn::Exn<IoError>>> =
+                parking_lot::Mutex::new(None);
+            type PlannedFileSlot =
+                std::sync::OnceLock<(ScanPlanStats, Vec<(PlannedParquetMorsel, Option<usize>)>)>;
+            let slots: Vec<PlannedFileSlot> = (0..files.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect();
+            let host = goose_ir::GlobalContext::current();
+            let tenant = goose_ir::TenantTag::current();
+            let deadline = crate::object_store::io_deadline();
+            let base_plan = FileRowGroupPlan {
+                file_schema: &self.physical_schema,
+                full_schema: &full_schema_arc,
+                projection: &proj_indices,
+                morsel_projection: morsel_proj_arc.as_ref(),
+                page_predicates: &page_predicates,
+                planned_columns: &planned_columns,
+                runtime_filters: &rf_arc,
+                scan_filters: &sf_arc,
+                filter_feedback: filter_feedback.as_ref(),
+                alignment: None,
+                m_size,
+                whole_groups,
+                file_prefetch: false,
+            };
+            let work = || {
+                let mut unused_page_state = PageIndexProbeState::default();
+                let mut unused_rg_plans = Vec::new();
+                loop {
+                    if failed.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= files.len() {
+                        break;
+                    }
+                    let cf = files[idx];
+                    let mut file_stats = ScanPlanStats::default();
+                    let mut file_pending = Vec::new();
+                    let result = cf.validate_selected(physical, &requested).and_then(|()| {
+                        self.plan_cached_file_row_groups(
+                            cf,
+                            &base_plan,
+                            |rg_idx| has_empty_rf || excludes(cf, rg_idx),
+                            &bloom_state,
+                            &mut unused_page_state,
+                            &mut file_stats,
+                            &mut unused_rg_plans,
+                            &mut file_pending,
+                        )
+                    });
+                    match result {
+                        Ok(()) => {
+                            let _ = slots[idx].set((file_stats, file_pending));
+                        }
+                        Err(err) => {
+                            let mut guard = first_error.lock();
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            drop(guard);
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..parallel_workers {
+                    let work = &work;
+                    let host = host.clone();
+                    let tenant = tenant.clone();
+                    scope.spawn(move || {
+                        let _host = host.enter();
+                        let _tenant = tenant.enter();
+                        let _deadline = deadline.replace();
+                        work();
+                    });
+                }
+                work();
+            });
+            if let Some(err) = first_error.into_inner() {
+                return Err(err);
+            }
+            let total_morsels: usize = slots
+                .iter()
+                .map(|slot| slot.get().expect("planned local parquet file").1.len())
+                .sum();
+            pending.reserve(total_morsels);
+            for slot in slots {
+                let (file_stats, mut file_pending) =
+                    slot.into_inner().expect("planned local parquet file");
+                stats.pruned_files += file_stats.pruned_files;
+                stats.total_row_groups += file_stats.total_row_groups;
+                stats.pruned_row_groups += file_stats.pruned_row_groups;
+                stats.bytes_scanned += file_stats.bytes_scanned;
+                pending.append(&mut file_pending);
+            }
+        } else {
+            let mut page_state = PageIndexProbeState::default();
+            for cf in files {
+                cf.validate_selected(physical, &requested)?;
+                self.plan_cached_file_row_groups(
+                    cf,
+                    &FileRowGroupPlan {
+                        file_schema: &self.physical_schema,
+                        full_schema: &full_schema_arc,
+                        projection: &proj_indices,
+                        morsel_projection: morsel_proj_arc.as_ref(),
+                        page_predicates: &page_predicates,
+                        planned_columns: &planned_columns,
+                        runtime_filters: &rf_arc,
+                        scan_filters: &sf_arc,
+                        filter_feedback: filter_feedback.as_ref(),
+                        alignment: None,
+                        m_size,
+                        whole_groups,
+                        file_prefetch: enable_prefetch
+                            && cf.resident_object().is_none()
+                            && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata),
+                    },
+                    |rg_idx| has_empty_rf || excludes(cf, rg_idx),
+                    &bloom_state,
+                    &mut page_state,
+                    &mut stats,
+                    &mut rg_plans,
+                    &mut pending,
+                )?;
+            }
         }
 
         Ok((self.finish_morsels(pending, rg_plans), stats))
@@ -313,7 +434,7 @@ impl ParquetTableSource {
             self.prefetch_lazy_files(&surviving_indices)?;
         }
 
-        let mut shared_bloom_state = bloom::BloomProbeState::default();
+        let shared_bloom_state = bloom::BloomProbeState::for_columns(phys_len);
         let mut shared_page_state = PageIndexProbeState::default();
         let shared_feedback = (!phys_filters.is_empty() || !phys_rfs.is_empty())
             .then(|| AdaptiveFilterFeedback::new(self.physical_schema.len()));
@@ -439,16 +560,18 @@ impl ParquetTableSource {
                         .unwrap_or_default(),
                 })
             });
-            let mut local_bloom_state = bloom::BloomProbeState::default();
+            let local_bloom_state = bloom::BloomProbeState::for_columns(cf.file_schema.len());
             let mut local_page_state = PageIndexProbeState::default();
             let (bloom_state, page_state) = if is_identity {
-                (&mut shared_bloom_state, &mut shared_page_state)
+                (&shared_bloom_state, &mut shared_page_state)
             } else {
-                (&mut local_bloom_state, &mut local_page_state)
+                (&local_bloom_state, &mut local_page_state)
             };
-            let excludes = |rg: &[Option<ColumnStats>]| {
-                sparse.excludes(rg)
-                    || can_prune_with_filters(&phys_zone_filters, &self.physical_schema, rg)
+            let excludes = |rg_idx: usize| {
+                sparse.excludes_by(|col| cf.rg_col_stats(rg_idx, col))
+                    || can_prune_with_stats(&phys_zone_filters, &self.physical_schema, |col| {
+                        cf.rg_col_stats(rg_idx, col)
+                    })
             };
             // Sending only some footers makes every file lazy. An owned file can still
             // use the eager reader's bounded stride if it alone supplies enough groups
@@ -456,20 +579,21 @@ impl ParquetTableSource {
             let threshold = parallel_row_group_threshold(drivers);
             let whole_groups = owned.is_some()
                 && is_identity
-                && cf.rg_stats.len() >= threshold
-                && cf
-                    .rg_stats
-                    .iter()
-                    .filter(|rg| !excludes(rg))
+                && cf.metadata.num_row_groups() >= threshold
+                && (0..cf.metadata.num_row_groups())
+                    .filter(|&rg_idx| !excludes(rg_idx))
                     .take(threshold)
                     .count()
                     == threshold;
+            let file_schema_arc = Arc::new(cf.file_schema.clone());
+            let file_proj_arc: Arc<[usize]> = Arc::from(file_projection.as_slice());
             self.plan_cached_file_row_groups(
                 cf,
                 &FileRowGroupPlan {
                     file_schema: &cf.file_schema,
+                    full_schema: &file_schema_arc,
                     projection: &file_projection,
-                    morsel_projection: Some(file_projection.clone()),
+                    morsel_projection: Some(&file_proj_arc),
                     page_predicates: &page_predicates,
                     planned_columns: &planned_columns,
                     runtime_filters: &runtime_filters,
@@ -505,8 +629,8 @@ impl ParquetTableSource {
         &self,
         cf: &CachedParquetFile,
         plan: &FileRowGroupPlan<'_>,
-        skip_rg: impl Fn(&[Option<ColumnStats>]) -> bool,
-        bloom_state: &mut bloom::BloomProbeState,
+        skip_rg: impl Fn(usize) -> bool,
+        bloom_state: &bloom::BloomProbeState,
         page_state: &mut PageIndexProbeState,
         stats: &mut ScanPlanStats,
         rg_plans: &mut Vec<RgPrefetchPlan>,
@@ -514,9 +638,6 @@ impl ParquetTableSource {
     ) -> exn::Result<(), IoError> {
         let meta = cf.metadata.as_ref();
         let file_key: Arc<str> = Arc::from(cf.key.as_str());
-        let full_schema = Arc::new(plan.file_schema.clone());
-        let morsel_projection: Option<Arc<[usize]>> =
-            plan.morsel_projection.as_deref().map(Arc::from);
         let mut file_row_offset = 0u64;
         let mut file_had_surviving_rg = false;
 
@@ -527,7 +648,7 @@ impl ParquetTableSource {
             let rg_offset = file_row_offset;
             file_row_offset += rg_rows as u64;
 
-            if skip_rg(&cf.rg_stats[rg_idx])
+            if skip_rg(rg_idx)
                 || bloom::excludes(
                     cf,
                     rg_idx,
@@ -542,15 +663,26 @@ impl ParquetTableSource {
             }
             // Page-index reads from object storage are synchronous round trips, so a
             // column whose index stops rejecting pages is no longer probed. Local reads
-            // cost a `pread` and always probe.
-            let pages = cf.plan_pages(
-                rg_idx,
-                plan.planned_columns,
-                &cf.page_predicates_for_group(rg_idx, plan.file_schema, plan.page_predicates),
-                self.object_store.as_ref(),
-                self.object_store_opts.coalesce,
-                self.object_store.is_some().then_some(&mut *page_state),
-            )?;
+            // cost a `pread` and always probe. Skip page-index planning altogether when
+            // no predicate column carries a Parquet ColumnIndex in this row group.
+            let has_page_index = cf.arrow_cache.is_none()
+                && !plan.page_predicates.is_empty()
+                && plan.page_predicates.iter().any(|&(col, _)| {
+                    col < rg_meta.num_columns()
+                        && rg_meta.column(col).column_index_range().is_some()
+                });
+            let pages = if has_page_index {
+                cf.plan_pages(
+                    rg_idx,
+                    plan.planned_columns,
+                    &cf.page_predicates_for_group(rg_idx, plan.file_schema, plan.page_predicates),
+                    self.object_store.as_ref(),
+                    self.object_store_opts.coalesce,
+                    self.object_store.is_some().then_some(&mut *page_state),
+                )?
+            } else {
+                None
+            };
             if pages.as_ref().is_some_and(|p| p.rows.is_empty()) {
                 stats.pruned_row_groups += 1;
                 continue;
@@ -603,11 +735,12 @@ impl ParquetTableSource {
                     rg_file_row_offset: rg_offset,
                     rg_planned_bytes,
                     rg_rows,
-                    projection: morsel_projection.as_ref().map(Arc::clone),
+                    projection: plan.morsel_projection.map(Arc::clone),
                     struct_leaf_paths: None,
-                    full_schema: Arc::clone(&full_schema),
+                    full_schema: Arc::clone(plan.full_schema),
                     delete_positions: None,
                     cached_reader: cf.reader.as_ref().map(Arc::clone),
+                    cached_metadata: Some(Arc::clone(&cf.metadata)),
                     pread_file: cf.pread.clone(),
                     runtime_filters: Arc::clone(plan.runtime_filters),
                     scan_filters: Arc::clone(plan.scan_filters),

@@ -142,18 +142,25 @@ pub(crate) fn planning_stats(
 /// Conservative zone-map pruning backed by `goose-function`'s co-located `eval_range`:
 /// returns `true` ONLY when `filters` mathematically guarantee that zero rows in a chunk
 /// with `col_stats` can match.
+pub(crate) fn can_prune_with_stats<'a>(
+    filters: &[Expr],
+    schema: &Schema,
+    col_stats: impl Fn(usize) -> Option<&'a ColumnStats>,
+) -> bool {
+    let range =
+        |index: usize| col_stats(index)?.to_data_range(&schema.fields.get(index)?.data_type);
+    filters.iter().any(|f| {
+        eval_expr_range_with(f, schema, &range).is_some_and(|r| r.is_always_false_or_null())
+    })
+}
+
+/// Conservative zone-map pruning backed by `goose-function`'s co-located `eval_range`:
+/// returns `true` ONLY when `filters` mathematically guarantee that zero rows in a chunk
+/// with `col_stats` can match.
 pub fn can_prune_with_filters(
     filters: &[Expr],
     schema: &Schema,
     col_stats: &[Option<ColumnStats>],
 ) -> bool {
-    let range = |index: usize| {
-        col_stats
-            .get(index)?
-            .as_ref()?
-            .to_data_range(&schema.fields.get(index)?.data_type)
-    };
-    filters.iter().any(|f| {
-        eval_expr_range_with(f, schema, &range).is_some_and(|r| r.is_always_false_or_null())
-    })
+    can_prune_with_stats(filters, schema, |index| col_stats.get(index)?.as_ref())
 }
