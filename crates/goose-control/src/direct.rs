@@ -78,6 +78,11 @@ impl ControlPlane {
         let _update = snapshot.catalog_update.write();
         let _active = snapshot.cluster.begin_query();
         let table = snapshot.resolve_catalog_table(name)?;
+        snapshot.check_output(
+            &snapshot.catalog.read_session(),
+            Some(name),
+            &table.record.location,
+        )?;
         if table.read_only {
             exn::bail!(ControlError::new(
                 ErrorCode::AccessDenied,
@@ -109,7 +114,11 @@ impl ControlPlane {
         options: &goose_dataframe::context::OptimizeOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<goose_dataframe::context::MaintenanceCounts, ControlError> {
-        self.check_location(&self.catalog.read_session(), &target.location, true)?;
+        self.check_location(
+            &self.catalog.read_session(),
+            &target.location,
+            TableAccess::Write,
+        )?;
         self.validate_durable_output(&target.location)?;
         let uses_workers = options.data
             && target.format != SinkFormat::Goose

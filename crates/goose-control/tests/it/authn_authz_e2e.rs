@@ -324,12 +324,12 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
         ("GET", format!("{owned}/results")),
         ("DELETE", owned.clone()),
     ] {
-        assert_eq!(
-            request(&base, method, &path, "inactive-fixture", None, None)
-                .await
-                .0,
-            403
-        );
+        for token in ["inactive-fixture", "writer-fixture"] {
+            assert_eq!(
+                request(&base, method, &path, token, None, None).await.0,
+                403
+            );
+        }
     }
     for sql in [
         "SELECT 1",
@@ -868,4 +868,162 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
         .await;
     http_server.stop().await;
     mock.abort();
+}
+
+#[tokio::test]
+async fn mount_policies_cover_catalog_jobs_paths_and_workspace_overrides() {
+    use goose_io::workspace::WorkspaceParseMode;
+    use goose_io::workspace::WorkspacePosture;
+    use goose_io::workspace::WorkspaceSpec;
+
+    let mut tokens = StaticTokens::default();
+    for (token, role, scopes) in [
+        ("reader-key", "analyst", vec!["query:read"]),
+        (
+            "writer-key",
+            "accountant",
+            vec!["query:read", "query:write"],
+        ),
+        ("sql-key", "guest", vec!["query:read", "query:write"]),
+        (
+            "overlay-key",
+            "guest",
+            vec!["query:read", "workspace:override"],
+        ),
+        ("admin-key", "guest", vec!["cluster:admin"]),
+    ] {
+        let mut p = Principal::operator();
+        p.subject = role.into();
+        p.roles = vec![role.into()];
+        p.scopes = scopes.into_iter().map(str::to_owned).collect();
+        tokens.add(token, p).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("ledger.jsonl");
+    std::fs::write(&input, "{\"amount\":42}\n").unwrap();
+    let dsl = format!(
+        r#"mount finance directory {} {{ allow_roles = ["analyst"] write_roles = "accountant" }}"#,
+        json!(dir.path())
+    );
+    let spec = WorkspaceSpec::parse(
+        &dsl,
+        WorkspaceParseMode::File,
+        WorkspacePosture::TrustedHost,
+    )
+    .unwrap();
+    let plane = control(Authenticator::Static(tokens));
+    plane.reload_workspace(None, Some(&spec)).unwrap();
+    let http_server = crate::common::TestHttpServer::start(plane).await;
+    let base = http_server.url();
+    let tables = "/api/v1/tables";
+    for (key, visible) in [
+        ("reader-key", true),
+        ("writer-key", true),
+        ("sql-key", false),
+    ] {
+        let (status, body) = request(&base, "GET", tables, key, None, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["catalogs"]["finance"].is_array(), visible);
+        assert_eq!(
+            body["tables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "finance.ledger"),
+            visible
+        );
+    }
+    for key in ["sql-key", "admin-key"] {
+        assert_eq!(
+            request(
+                &base,
+                "GET",
+                "/api/v1/tables/finance.ledger",
+                key,
+                None,
+                None
+            )
+            .await
+            .0,
+            403
+        );
+    }
+    let jobs = "/api/v1/jobs";
+    let workspace = json!({"settings":{"timezone":"UTC"}});
+    for (key, status) in [("sql-key", 403), ("overlay-key", 200)] {
+        assert_eq!(
+            request(
+                &base,
+                "POST",
+                "/api/v1/workspaces/validate",
+                key,
+                None,
+                Some(workspace.clone())
+            )
+            .await
+            .0,
+            status
+        );
+        assert_eq!(
+            request(
+                &base,
+                "POST",
+                jobs,
+                key,
+                None,
+                Some(json!({"sql":"SELECT 1","workspace":workspace,"wait_ms":5000}))
+            )
+            .await
+            .0,
+            status
+        );
+    }
+    for (method, path) in [
+        ("GET", "/api/v1/notebooks"),
+        ("POST", "/api/v1/cluster/reload"),
+    ] {
+        assert_eq!(
+            request(&base, method, path, "sql-key", None, None).await.0,
+            403
+        );
+    }
+    for sql in [
+        "SELECT * FROM finance.ledger".to_owned(),
+        "DESCRIBE finance.ledger".to_owned(),
+        format!("SELECT * FROM '{}'", input.display()),
+        format!(
+            "COPY (SELECT 1 AS id) TO '{}/out.parquet'",
+            dir.path().display()
+        ),
+        "DROP TABLE IF EXISTS finance.ledger".to_owned(),
+    ] {
+        let (status, body) = request(
+            &base,
+            "POST",
+            jobs,
+            "sql-key",
+            None,
+            Some(json!({"sql":sql})),
+        )
+        .await;
+        assert_eq!(status, 403, "{sql}: {body}");
+    }
+    let shadow = json!({"sql":"SELECT * FROM finance.orders","workspace":{"mounts":{"finance":{"kind":"sample","uri":"sample://tpch"}}}});
+    assert_eq!(
+        request(&base, "POST", jobs, "overlay-key", None, Some(shadow))
+            .await
+            .0,
+        403
+    );
+    let (_, job) = request(
+        &base,
+        "POST",
+        jobs,
+        "writer-key",
+        None,
+        Some(json!({"sql":"SELECT amount FROM finance.ledger","wait_ms":5000})),
+    )
+    .await;
+    assert_eq!(job["state"], "SUCCEEDED", "{job}");
+    http_server.stop().await;
 }

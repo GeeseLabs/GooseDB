@@ -61,9 +61,16 @@ impl Principal {
             subject: "operator".into(),
             tenant: TenantTag::default().id().into(),
             roles: Vec::new(),
-            scopes: ["query:read", "query:write", "cluster:admin"]
-                .map(String::from)
-                .into(),
+            scopes: [
+                "query:read",
+                "query:write",
+                "workspace:override",
+                "notebook:read",
+                "notebook:write",
+                "cluster:admin",
+            ]
+            .map(String::from)
+            .into(),
             quota: PrincipalQuota::default(),
         }
     }
@@ -102,6 +109,19 @@ pub fn matches_digest(expected: &[u8; 32], candidate: &str) -> bool {
     bool::from(expected.ct_eq(&token_digest(candidate)))
 }
 
+/// Hash once and compare every configured key, independent of match position.
+pub fn matches_any_digest<'a>(
+    expected: impl Iterator<Item = &'a [u8; 32]>,
+    candidate: &str,
+) -> bool {
+    let digest = token_digest(candidate);
+    let mut matched = false;
+    for hash in expected {
+        matched |= bool::from(hash.ct_eq(&digest));
+    }
+    matched
+}
+
 pub fn generate_dev_token() -> exn::Result<String, IoError> {
     let mut bytes = [0; 32];
     loop {
@@ -119,6 +139,10 @@ pub fn generate_dev_token() -> exn::Result<String, IoError> {
 pub struct StaticTokens(Vec<([u8; 32], Principal)>);
 
 impl StaticTokens {
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn add(&mut self, secret: &str, principal: Principal) -> exn::Result<(), IoError> {
         if !valid_bearer(secret) {
             return Err(denied());
@@ -534,6 +558,13 @@ mod tests {
         assert_eq!((p.subject.as_str(), p.tenant.as_str()), ("reader", "alpha"));
         assert_eq!(p.quota.max_scan_bytes, Some(100));
         assert_eq!(p.scopes, ["query:read".to_string()].into());
+        let mut all = claims.clone();
+        all["scope"] = Value::from("query:write workspace:override notebook:read");
+        all["scp"] = serde_json::json!(["query:read", "notebook:write", "cluster:admin"]);
+        assert_eq!(
+            verifier.verify(&sign(&all)).await.unwrap().scopes,
+            Principal::operator().scopes
+        );
         for (field, value) in [
             ("aud", Value::from("other")),
             ("exp", Value::from(now - 61)),

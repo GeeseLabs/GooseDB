@@ -34,7 +34,7 @@ struct ControlSchemaProvider<'a> {
 impl ControlSchemaProvider<'_> {
     fn check_source(&self, name: &str) -> exn::Result<(), goose_sql::SqlError> {
         self.control
-            .check_table_location(self.state, name, false)
+            .check_table_location(self.state, name, TableAccess::Select)
             .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()).into())
     }
 }
@@ -79,6 +79,9 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         name: &str,
         temporary: bool,
     ) -> exn::Result<(), goose_sql::SqlError> {
+        self.control
+            .check_table_location(self.state, name, TableAccess::Write)
+            .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
         self.session.validate_table_write(name, temporary)
     }
 
@@ -131,6 +134,9 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         &self,
         name: &str,
     ) -> exn::Result<Option<SinkTableTarget>, goose_sql::SqlError> {
+        self.control
+            .check_table_location(self.state, name, TableAccess::Write)
+            .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
         let rec = self.state.table_record(name);
         if let Some(rec) = rec {
             if rec.kind == TableKind::Temp {
@@ -204,7 +210,7 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         replace: bool,
     ) -> exn::Result<Option<goose_ir::plan::IcebergCatalogWrite>, goose_sql::SqlError> {
         self.control
-            .check_location(self.session, location, true)
+            .check_output(self.session, Some(name), location)
             .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
         self.session
             .iceberg_catalog_for_create(name, location, format, replace)
@@ -374,14 +380,41 @@ impl ControlPlane {
         &self,
         session: &SessionContext,
         location: &str,
-        write: bool,
+        access: TableAccess,
     ) -> exn::Result<(), ControlError> {
-        use goose_dataframe::context::location_within_directory as within;
+        self.check_resource(session, location, None, location, access)
+    }
+
+    pub(super) fn check_output(
+        &self,
+        session: &SessionContext,
+        name: Option<&str>,
+        location: &str,
+    ) -> exn::Result<(), ControlError> {
+        let alias = name
+            .and_then(|n| session.runtime_mount_for_table(n))
+            .map(|(m, _, _)| m.alias.as_str());
+        self.check_resource(
+            session,
+            name.unwrap_or(location),
+            alias,
+            location,
+            TableAccess::Write,
+        )
+    }
+
+    fn check_resource(
+        &self,
+        session: &SessionContext,
+        name: &str,
+        alias: Option<&str>,
+        location: &str,
+        access: TableAccess,
+    ) -> exn::Result<(), ControlError> {
         let location = location.trim();
+        self.authorize_table(access, name, alias, Some(location))?;
         let opts = &self.jobs.options;
         let shuffle = self.cluster.shuffle_uri();
-        let glob = goose_io::contains_glob(location)
-            .then(|| goose_io::glob_hive::split_glob_root(location).0);
         for root in [
             shuffle.as_deref(),
             opts.state_uri.as_deref(),
@@ -391,24 +424,17 @@ impl ControlPlane {
         .into_iter()
         .flatten()
         {
-            if within(root, location)
-                || glob
-                    .as_ref()
-                    .is_some_and(|base| within(root, base) || within(base, root))
-            {
+            if authz::matches_location(root, location) {
                 exn::bail!(ControlError::access_denied(
                     "Access to coordinator internal storage is denied"
                 ));
             }
         }
-        if write {
-            let host = self
-                .operator_runtime
-                .clone()
-                .unwrap_or_else(|| self.baseline.read().runtime.clone());
+        if access == TableAccess::Write {
+            let host = self.operator_runtime();
             let local = session.runtime_context();
             for mount in host.mounts().iter().chain(local.mounts().iter()) {
-                if mount.read_only && within(&mount.source, location) {
+                if mount.read_only && authz::matches_location(&mount.source, location) {
                     exn::bail!(ControlError::access_denied(format!(
                         "Cannot write into read-only mount '{}'",
                         mount.alias
@@ -419,34 +445,47 @@ impl ControlPlane {
         Ok(())
     }
 
-    fn check_table_location(
+    pub(super) fn check_table_location(
         &self,
         state: &CatalogState,
         name: &str,
-        write: bool,
+        access: TableAccess,
     ) -> exn::Result<(), ControlError> {
         let session = &state.session;
-        if let Some((_, query)) = name
+        if let Some((kind, query)) = name
             .strip_prefix("goose_scan://")
             .and_then(|s| s.split_once('?'))
         {
             for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
                 if goose_io::percent::decode_lossy(key) == "uri" {
-                    self.check_location(session, &goose_io::percent::decode_lossy(value), write)?;
+                    let uri = goose_io::percent::decode_lossy(value);
+                    if kind == "iceberg_snapshot" && !uri.starts_with("goose_scan://") {
+                        self.check_table_location(state, &uri, access)?;
+                    } else {
+                        self.check_resource(session, name, None, &uri, access)?;
+                    }
                 }
             }
             return Ok(());
         }
+        let mount = session
+            .runtime_mount_for_table(name)
+            .map(|(mount, _, _)| mount);
+        let alias = mount.map(|mount| mount.alias.as_str());
         if let Some(record) = state.registrations.get(name) {
-            return self.check_location(session, &record.location, write);
+            return self.check_resource(session, name, alias, &record.location, access);
         }
-        if let Some((mount, _, _)) = session.runtime_mount_for_table(name) {
-            self.check_location(session, &mount.source, write)?;
+        if let Some(path) = session.registered_table_location(name) {
+            return self.check_resource(session, name, alias, path, access);
+        }
+        if let Some(mount) = mount {
+            self.check_resource(session, name, alias, &mount.source, access)?;
             if let Some(path) = session.default_table_location(name) {
-                self.check_location(session, &path, write)?;
+                self.check_resource(session, name, alias, &path, access)?;
             }
+            return Ok(());
         }
-        self.check_location(session, name, write)
+        self.check_location(session, name, access)
     }
 
     fn authorize_statement(
@@ -456,26 +495,59 @@ impl ControlPlane {
     ) -> exn::Result<(), ControlError> {
         match stmt {
             SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } => {
+                if let LogicalPlan::Sink { spec, .. } = plan {
+                    self.check_output(
+                        &state.session,
+                        spec.table_name.as_deref(),
+                        &spec.target_path,
+                    )?;
+                }
                 for name in plan.referenced_tables() {
-                    self.check_table_location(state, &name, false)?;
+                    self.check_table_location(state, &name, TableAccess::Select)?;
                 }
             }
             SqlStatement::DescribeTable { table_name } => {
-                self.check_table_location(state, table_name, false)?
+                self.check_table_location(state, table_name, TableAccess::Select)?
             }
-            SqlStatement::DropTable {
-                name, purge: true, ..
-            } => self.check_table_location(state, name, true)?,
+            SqlStatement::DropTable { name, .. } | SqlStatement::CreateTable { name, .. } => {
+                self.check_table_location(state, name, TableAccess::Write)?
+            }
+            SqlStatement::ShowTables => {
+                let runtime = state.session.runtime_context();
+                if let Some(mount) = runtime
+                    .database()
+                    .and_then(|db| runtime.mounts().resolve(db))
+                {
+                    self.check_resource(
+                        &state.session,
+                        &mount.alias,
+                        Some(&mount.alias),
+                        &mount.source,
+                        TableAccess::Show,
+                    )?;
+                }
+            }
             SqlStatement::Context(command) => {
                 use goose_sql::ContextStatement;
                 let runtime = state.session.runtime_context();
                 let alias = match command.as_ref() {
+                    ContextStatement::RegisterTable { name, .. } => {
+                        self.check_table_location(state, &name.join("."), TableAccess::Write)?;
+                        None
+                    }
+                    ContextStatement::Optimize {
+                        target: Some(goose_sql::ContextTarget::Location(path)),
+                        ..
+                    } => {
+                        self.check_location(&state.session, path, TableAccess::Write)?;
+                        None
+                    }
                     ContextStatement::Optimize {
                         target: Some(goose_sql::ContextTarget::Name(parts)),
                         ..
                     } => {
-                        self.check_table_location(state, &parts.join("."), true)?;
-                        parts.first().map(String::as_str)
+                        self.check_table_location(state, &parts.join("."), TableAccess::Write)?;
+                        None
                     }
                     ContextStatement::Optimize { target: None, .. } => runtime.database(),
                     ContextStatement::ShowSchemas { database } => {
@@ -485,10 +557,17 @@ impl ControlPlane {
                     _ => None,
                 };
                 if let Some(mount) = alias.and_then(|a| runtime.mounts().resolve(a)) {
-                    self.check_location(
+                    let access = if matches!(command.as_ref(), ContextStatement::Optimize { .. }) {
+                        TableAccess::Write
+                    } else {
+                        TableAccess::Show
+                    };
+                    self.check_resource(
                         &state.session,
+                        &mount.alias,
+                        Some(&mount.alias),
                         &mount.source,
-                        matches!(command.as_ref(), ContextStatement::Optimize { .. }),
+                        access,
                     )?;
                 }
             }
@@ -613,6 +692,7 @@ impl ControlPlane {
         let options = &self.jobs.options;
         if read_only
             && scopes.contains("query:read")
+            && !self.has_table_policy()
             && options.state_uri.is_none()
             && options.scratch_dir.is_none()
             && options.notebooks_dir.is_none()
@@ -642,8 +722,8 @@ impl ControlPlane {
         let provider = control.schema_provider(&state, PivotDiscovery::Reject);
         let statement =
             session.runtime_statement(sql_to_plan(sql, &provider).map_err(ControlError::from_sql)?);
-        self.authorize_statement(&state, &statement)?;
-        self.validate_statement_output(&state.session, &statement)?;
+        control.authorize_statement(&state, &statement)?;
+        control.validate_statement_output(&state.session, &statement)?;
         session
             .validate_statement_location(&statement)
             .map_err(ControlError::from_dataframe)?;

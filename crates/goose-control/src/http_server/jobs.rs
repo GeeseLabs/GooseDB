@@ -264,6 +264,9 @@ pub(super) fn validate_workspace(req: &ParsedHttpRequest, control: &ControlPlane
     let dsl = value.as_str().map(str::to_owned);
     match crate::jobs::parse_remote_workspace(value) {
         Ok(spec) => {
+            if let Err(err) = control.authorize_workspace(&spec) {
+                return HttpOut::error(&err);
+            }
             let mut body = serde_json::json!({
                 "declarations": spec.mounts.len() + spec.secrets.len(),
                 "default_stage_execution_mode": control.catalog.read_session().config().stage_execution_mode.as_str(),

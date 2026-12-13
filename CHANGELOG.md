@@ -4,6 +4,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- **Breaking change**. Grant `workspace:override` for non-empty workspace submissions and validation. Grant `notebook:read` and `notebook:write` separately. Keep `query:write` for SQL mutations and `query:read` for reads, table details and the caller's jobs. Use `cluster:admin` for operations and cross-caller job access.
+- Server Goosefile mounts now support `allow_roles` and `write_roles` for catalog visibility, SQL and direct storage paths. Embedders can provide a `TableAuthorizer`. Delegated catalog inspection preserves caller identity without an explicit tenant. Tenant labels govern scheduling and metrics, while `owner_subject` identifies the job owner.
+- `POST /api/v1/cluster/reload` and Unix `SIGHUP` reload the server workspace and credentials together. Rotate cluster keys with multiple lines in `--cluster-token-file` or ordered `[auth].cluster_token_files`. The first key is primary.
 - Equijoins over two pure group-deduplicating single-stage `HashAgg` or `Distinct` subplans whose group keys match the join keys 1-to-1 with identical non-float types now execute via co-partitioned radix aggregation and per-partition direct hash-table probing (`HashJoinExec (..., co-partitioned)`), eliminating redundant build-side hash table construction and DRAM random probes while preserving runtime filter pushdown and spilling cleanly to Grace join under tight memory budgets.
 
 - **Breaking change**. HTTP v1 clients now read history and profiles from `GET /api/v1/jobs`. Poll `GET /api/v1/jobs/{id}?wait_ms=1000` for progress and use DELETE on the job to cancel. Send POST to the job's `column-stats` resource with `{}` for all rows or a filter specification.

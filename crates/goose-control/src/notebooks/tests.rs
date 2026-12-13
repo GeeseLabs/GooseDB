@@ -865,7 +865,7 @@ async fn notebooks_api_blocks_dns_rebinding_missing_or_null_origin_and_bad_names
 }
 
 #[tokio::test]
-async fn notebooks_write_requires_query_write_scope_when_auth_enabled() {
+async fn notebook_read_and_write_scopes_are_independent() {
     let dir = tempfile::tempdir().unwrap();
     let nb_dir = dir.path().join("notebooks");
     let mut tokens = goose_io::auth::StaticTokens::default();
@@ -875,7 +875,7 @@ async fn notebooks_write_requires_query_write_scope_when_auth_enabled() {
             goose_io::auth::Principal {
                 subject: "reader".into(),
                 tenant: "default".into(),
-                scopes: BTreeSet::from(["query:read".into()]),
+                scopes: BTreeSet::from(["notebook:read".into()]),
                 roles: Vec::new(),
                 quota: Default::default(),
             },
@@ -887,7 +887,7 @@ async fn notebooks_write_requires_query_write_scope_when_auth_enabled() {
             goose_io::auth::Principal {
                 subject: "writer".into(),
                 tenant: "default".into(),
-                scopes: BTreeSet::from(["query:read".into(), "query:write".into()]),
+                scopes: BTreeSet::from(["notebook:write".into()]),
                 roles: Vec::new(),
                 quota: Default::default(),
             },
@@ -917,6 +917,18 @@ async fn notebooks_write_requires_query_write_scope_when_auth_enabled() {
             .await
             .status,
         200
+    );
+    let writer_get = make_req(
+        "GET",
+        "/api/v1/notebooks",
+        &[("authorization", "Bearer writer-tok")],
+        Vec::new(),
+    );
+    assert_eq!(
+        route_request(writer_get, ([127, 0, 0, 1], 8080).into(), &control)
+            .await
+            .status,
+        403
     );
     let reader_put = make_req(
         "PUT",

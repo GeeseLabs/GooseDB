@@ -104,7 +104,7 @@ impl SessionContext {
                 .map_err(DataFrameError::from_io)?
                 .into_iter()
                 .collect();
-            for name in self.catalog.keys() {
+            for name in self.catalog.keys().filter(|name| self.visible_table(name)) {
                 tables.entry(name.clone()).or_default();
             }
             let rows = tables
@@ -125,7 +125,11 @@ impl SessionContext {
             return Ok((batches, schema));
         }
         let schema = show_tables_schema();
-        let mut names: Vec<&String> = self.catalog.keys().collect();
+        let mut names: Vec<&String> = self
+            .catalog
+            .keys()
+            .filter(|name| self.visible_table(name))
+            .collect();
         names.sort();
         let mut t_names = Vec::with_capacity(names.len());
         let mut kinds = Vec::with_capacity(names.len());

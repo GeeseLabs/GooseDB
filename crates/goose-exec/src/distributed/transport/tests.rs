@@ -217,7 +217,7 @@ fn direct_rpc_auth_precedes_requests_and_limits_pool_reuse() {
         listener,
         shutdown.clone(),
         false,
-        Some(token.clone()),
+        Some(token.clone().with_additional(["previous-fixture-token"])),
         |_| WireMessage::Ack,
     )
     .unwrap();
@@ -231,6 +231,11 @@ fn direct_rpc_auth_precedes_requests_and_limits_pool_reuse() {
         }
     }
     assert_denied();
+    {
+        let previous = RpcAuthToken::new("previous-fixture-token");
+        let _scope = RpcAuthScope::enter(Some(&previous));
+        assert!(matches!(send().unwrap(), WireMessage::Ack));
+    }
     {
         let wrong = RpcAuthToken::new("different-fixture-token");
         let _scope = RpcAuthScope::enter(Some(&wrong));

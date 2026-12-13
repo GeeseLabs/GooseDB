@@ -91,7 +91,7 @@ with OnDemandCompute(open_reader) as pool:
 
 这个提供方在当前进程中管理一个实例。需要跨进程查找实例时，按[接口说明](/reference/clients/python#catalog-placement)实现两个方法。作业引用只包含作业 ID 和 Coordinator ID。原实例重启或结果被淘汰后，引用就会失效。
 
-用带 `query:read` 权限的[只读令牌](/zh/guide/cluster/security-and-deployment)读取服务端目录时，写出完整表名。覆盖工作区设置（例如 `use prod`）需要 `query:write` 权限。每次 HTTP 请求前都会调用令牌函数，可以为同一身份轮换凭据。基础设施凭据和 Worker 注册密钥留在运维侧。
+用带 `query:read` 权限的[只读令牌](/zh/guide/cluster/security-and-deployment)读取服务端目录时，写出完整表名。覆盖工作区设置（例如 `use prod`）需要 `workspace:override` 权限。每次 HTTP 请求前都会调用令牌函数，可以为同一身份轮换凭据。基础设施凭据和 Worker 注册密钥留在运维侧。
 
 ## 先在本机验证
 

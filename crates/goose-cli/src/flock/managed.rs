@@ -661,9 +661,9 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
         Arc::new(goose_control::MemoryJobStore::new(200)),
         goose_control::JobOptions {
             authenticator: Some(goose_control::jobs::Authenticator::Static(tokens)),
-            cluster_auth: Some(
-                goose_control::BearerToken::new(secret.clone()).map_err(CliError::from_control)?,
-            ),
+            cluster_auth: goose_control::BearerToken::new(secret.clone())
+                .map_err(CliError::from_control)?
+                .into(),
             job_store_tier: goose_control::JobStoreTier::Scratch,
             scratch_dir: Some(scratch_dir),
             ..Default::default()

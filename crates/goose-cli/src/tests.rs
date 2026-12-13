@@ -661,9 +661,9 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     let resolved_env = crate::serve::resolve_serve_config(&serve_bare, &file).unwrap();
     assert_eq!(resolved_env.bearer.as_deref(), Some("env-secret"));
     assert!(
-        crate::config::cluster_credential(None, &file.auth)
+        crate::config::cluster_credentials(None, &file.auth)
             .unwrap()
-            .is_none()
+            .is_empty()
     );
 }
 

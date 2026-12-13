@@ -125,7 +125,9 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
         Arc::new(goose_control::MemoryJobStore::new(64)),
         goose_control::JobOptions {
             auth: Some(goose_control::BearerToken::new("maintenance-client".into()).unwrap()),
-            cluster_auth: Some(goose_control::BearerToken::new(token.into()).unwrap()),
+            cluster_auth: goose_control::BearerToken::new(token.into())
+                .unwrap()
+                .into(),
             ..Default::default()
         },
     )

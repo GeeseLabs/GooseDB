@@ -168,6 +168,13 @@ impl Settings {
                         || (section == "repl" && name == "history_file")
                     {
                         qualify(value, base)?;
+                    } else if section == "auth" && name == "cluster_token_files" {
+                        let files = value.as_array_mut().ok_or_else(|| {
+                            CliError::invalid_arg("Expected cluster token file paths")
+                        })?;
+                        for path in files {
+                            qualify(path, base)?;
+                        }
                     } else if section == "connection" {
                         if let Some(file) = value.get_mut("token_file") {
                             qualify(file, base)?;

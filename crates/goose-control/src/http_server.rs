@@ -89,7 +89,7 @@ impl SandboxPosture {
                 session.location_policy().local,
                 goose_io::LocalPathPolicy::Confined { .. }
             ),
-            auth_required: job.requires_auth(),
+            auth_required: control.auth_state().requires_auth(),
             read_only: job.read_only,
             memory_limit_bytes: session.config().memory_limit_bytes,
             default_max_scan_bytes: job.default_max_scan_bytes,
@@ -120,7 +120,7 @@ impl HttpControlServer {
             .local_addr()
             .map_err(|e| ControlError::transport(format!("HTTP local_addr error: {e}")))?;
         if !local_addr.ip().to_canonical().is_loopback()
-            && !control.jobs.options.requires_auth()
+            && !control.auth_state().requires_auth()
             && !control.jobs.options.insecure_no_auth
         {
             return Err(ControlError::auth_required("Non-loopback HTTP requires [auth], --token-file, --dev-token or explicit --insecure-no-auth").into());
@@ -191,12 +191,10 @@ async fn handle_http_connection(
     let options = &control.jobs.options;
     let refuses_credential = |path: &str, authorization: Option<&str>| {
         let internal = path.starts_with("/api/v1/internal/worker/");
-        let requires_bearer = if internal {
-            options.cluster_auth.is_some() || options.requires_auth()
-        } else {
-            options.requires_auth() && (path.starts_with("/api/v1/") || path == "/metrics")
-        };
-        requires_bearer && !options.may_authenticate(internal, authorization)
+        (path.starts_with("/api/v1/") || path == "/metrics")
+            && !control
+                .auth_state()
+                .may_authenticate(internal, authorization)
     };
     loop {
         let (resp, keep_alive, chunked) = match tokio::time::timeout(
@@ -208,8 +206,9 @@ async fn handle_http_connection(
             Ok(Ok(Some(req))) => {
                 if req.method == "GET" && req.path == "/api/v1/internal/worker/channel" {
                     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
-                    if control.jobs.options.cluster_auth.is_none()
-                        && !control.jobs.options.insecure_no_auth
+                    let auth = control.auth_state();
+                    if !auth.requires_cluster_auth()
+                        && !options.insecure_no_auth
                         && !authority.is_some_and(|host| host.matches_socket(local))
                     {
                         let resp = HttpOut::error(&ControlError::access_denied(
@@ -219,10 +218,7 @@ async fn handle_http_connection(
                         return Ok(());
                     }
                     let header = req.headers.get("authorization").map(String::as_str);
-                    let authorized = options
-                        .cluster_auth
-                        .as_ref()
-                        .map_or(!options.requires_auth(), |token| token.authenticate(header));
+                    let authorized = auth.may_authenticate(true, header);
                     if !authorized {
                         let resp = HttpOut::error(&ControlError::auth_required(
                             "Bearer authorization required",
@@ -343,7 +339,7 @@ pub(crate) async fn route_request(
     let needs_affinity = req.path == "/api/v1/jobs"
         || req.path.starts_with("/api/v1/jobs/")
         || req.path == "/api/v1/cluster/autoscaler";
-    let response = route_with_cors(req, local, control).await;
+    let response = route_with_cors(req, local, &control.request_snapshot()).await;
     if needs_affinity {
         response.with_header("X-Goose-Coordinator-Id", &control.jobs.coordinator_id)
     } else {
@@ -359,9 +355,9 @@ async fn route_with_cors(
     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
     let internal = req.path.starts_with("/api/v1/internal/worker/");
     let public_without_auth = if internal {
-        control.jobs.options.cluster_auth.is_none()
+        !control.auth_state().requires_cluster_auth()
     } else {
-        !control.jobs.options.requires_auth()
+        !control.auth_state().requires_auth()
     };
     if public_without_auth
         && !control.jobs.options.insecure_no_auth
@@ -419,14 +415,12 @@ async fn route_authorized_request(
     let options = &control.jobs.options;
     let header = req.headers.get("authorization").map(String::as_str);
     let internal = req.path.starts_with("/api/v1/internal/worker/");
+    let auth = control.auth_state();
     let principal = if internal {
-        options
-            .cluster_auth
-            .as_ref()
-            .map_or(!options.requires_auth(), |token| token.authenticate(header))
+        auth.may_authenticate(true, header)
             .then(|| (goose_io::auth::Principal::operator(), None))
     } else if req.path.starts_with("/api/v1/") || req.path == "/metrics" {
-        options.caller(header).await
+        auth.caller(header).await
     } else {
         Some((goose_io::auth::Principal::operator(), None))
     };
@@ -448,8 +442,9 @@ async fn route_authorized_request(
             | "/api/v1/notebooks/check-versions"
             | "/api/v1/internal/worker/register"
             | "/api/v1/internal/worker/heartbeat"
-    ) || (req.path.starts_with("/api/v1/jobs/")
-        && (req.path.ends_with("/results") || req.path.ends_with("/column-stats")))
+    ) || (req.path == "/api/v1/cluster/reload" && !req.body.is_empty())
+        || (req.path.starts_with("/api/v1/jobs/")
+            && (req.path.ends_with("/results") || req.path.ends_with("/column-stats")))
         || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
             && internal
             && req.path.ends_with("/drain"));
@@ -473,7 +468,7 @@ async fn route_authorized_request(
     if req.path.starts_with("/api/v1/") {
         let id = explicit_tenant;
         let weight = req.headers.get("x-goose-tenant-weight").map(String::as_str);
-        if options.requires_auth()
+        if auth.requires_auth()
             && !principal.scopes.contains("cluster:admin")
             && (id.is_some_and(|id| id != principal.tenant) || weight.is_some())
         {
@@ -481,7 +476,7 @@ async fn route_authorized_request(
                 "Tenant override requires cluster:admin",
             ));
         }
-        if id.is_some() || weight.is_some() || options.requires_auth() {
+        if id.is_some() || weight.is_some() || auth.requires_auth() {
             tenant = match crate::parse_tenant(id.or(Some(&principal.tenant)), weight) {
                 Ok(t) => t,
                 Err(e) => return HttpOut::error(&e),
@@ -499,33 +494,44 @@ async fn route_authorized_request(
         .filter(|name| !name.is_empty() && !name.contains('/'));
     if validate_workspace {
         if !principal.scopes.contains("query:read")
+            && !principal.scopes.contains("workspace:override")
             && (options.read_only || !principal.scopes.contains("query:write"))
         {
             return HttpOut::error(&ControlError::access_denied(
-                "Workspace validation requires a compute scope",
+                "Workspace validation requires a query or workspace scope",
             ));
         }
     } else if job_route {
-        let query =
-            principal.scopes.contains("query:read") || principal.scopes.contains("query:write");
-        if !query && (!admin || (req.method == "POST" && req.path == "/api/v1/jobs")) {
-            return HttpOut::error(&ControlError::access_denied(
-                "Job access requires a compute scope",
-            ));
+        let submit = req.method == "POST" && req.path == "/api/v1/jobs";
+        let allowed = principal.scopes.contains("query:read")
+            || if submit {
+                principal.scopes.contains("query:write")
+            } else {
+                admin
+            };
+        if !allowed {
+            return HttpOut::error(&ControlError::access_denied(if submit {
+                "Job submission requires a query scope"
+            } else {
+                "Job access requires query:read or cluster:admin"
+            }));
         }
     } else if !internal && (req.path.starts_with("/api/v1/") || req.path == "/metrics") {
         let scope = if notebook_route {
             match req.method.as_str() {
-                "PUT" | "DELETE" => "query:write",
-                _ => "query:read",
+                "PUT" | "DELETE" => "notebook:write",
+                _ => "notebook:read",
             }
         } else if req.method == "GET"
-            && (req.path == "/api/v1/tables" || (maintenance_table.is_some() && !admin))
+            && (req.path == "/api/v1/tables" || maintenance_table.is_some())
         {
             "query:read"
         } else if matches!(
             req.path.as_str(),
-            "/metrics" | "/api/v1/cluster" | "/api/v1/cluster/autoscaler"
+            "/metrics"
+                | "/api/v1/cluster"
+                | "/api/v1/cluster/autoscaler"
+                | "/api/v1/cluster/reload"
         ) || worker_id.is_some()
             || maintenance_table.is_some()
             || req.path == "/api/v1/tables"
@@ -534,7 +540,7 @@ async fn route_authorized_request(
         } else {
             return unknown_route(&req);
         };
-        if options.read_only && scope == "query:write" {
+        if options.read_only && scope == "notebook:write" {
             return HttpOut::error(&ControlError::access_denied(
                 "Server is running in read-only mode",
             ));
@@ -615,7 +621,7 @@ async fn route_authorized_request(
             let scoped = request_control();
             crate::notebooks::route(&req, local, &scoped).await
         }
-        _ if validate_workspace => jobs::validate_workspace(&req, control),
+        _ if validate_workspace => jobs::validate_workspace(&req, &request_control()),
         _ if job_route => {
             let scoped = request_control();
             jobs::route(
@@ -661,6 +667,20 @@ async fn route_authorized_request(
             .await
             {
                 Ok(response) => response,
+                Err(error) => HttpOut::error(&error),
+            }
+        }
+        ("POST", "/api/v1/cluster/reload") => {
+            if !req.body.is_empty()
+                && serde_json::from_slice::<serde_json::Value>(&req.body).ok() != Some(json!({}))
+            {
+                return HttpOut::error(&ControlError::invalid_sql(
+                    "Expected an empty body or empty JSON object",
+                ));
+            }
+            let ctrl = control.clone();
+            match spawn_checked("Server reload task failed", move || ctrl.reload()).await {
+                Ok(summary) => HttpOut::json(200, &summary),
                 Err(error) => HttpOut::error(&error),
             }
         }

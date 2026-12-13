@@ -867,8 +867,8 @@ fn pre_body_credential_check_mirrors_route_authorization() {
     let client = bearer("client-secret");
 
     // Cluster token only: internal routes need exactly that token; public routes are open.
-    let cluster_only = JobOptions {
-        cluster_auth: token("cluster-secret"),
+    let cluster_only = AuthState {
+        cluster_auth: token("cluster-secret").unwrap().into(),
         ..Default::default()
     };
     assert!(cluster_only.may_authenticate(true, Some(&cluster)));
@@ -878,9 +878,9 @@ fn pre_body_credential_check_mirrors_route_authorization() {
     assert!(cluster_only.may_authenticate(false, None));
 
     // Client token and cluster token never stand in for each other.
-    let both = JobOptions {
+    let both = AuthState {
         auth: token("client-secret"),
-        cluster_auth: token("cluster-secret"),
+        cluster_auth: token("cluster-secret").unwrap().into(),
         ..Default::default()
     };
     assert!(both.may_authenticate(false, Some(&client)));
@@ -890,12 +890,12 @@ fn pre_body_credential_check_mirrors_route_authorization() {
     assert!(!both.may_authenticate(true, Some(&client)));
 
     // Without a cluster token, internal routes follow whether client auth is configured.
-    let client_only = JobOptions {
+    let client_only = AuthState {
         auth: token("client-secret"),
         ..Default::default()
     };
     assert!(!client_only.may_authenticate(true, Some(&client)));
-    assert!(JobOptions::default().may_authenticate(true, None));
+    assert!(AuthState::default().may_authenticate(true, None));
 
     // A signed token is verified after the body arrives, but internal routes still need the
     // cluster token and the cluster token is not a client credential.
@@ -904,19 +904,19 @@ fn pre_body_credential_check_mirrors_route_authorization() {
         audience: "goose".into(),
         tenant_claim: "tenant".into(),
     };
-    let jwt = JobOptions {
+    let jwt = AuthState {
         authenticator: Some(Authenticator::Jwt(
             goose_io::auth::JwtVerifier::hmac(policy, &[23; 32]).unwrap(),
         )),
-        cluster_auth: token("cluster-secret"),
+        cluster_auth: token("cluster-secret").unwrap().into(),
         ..Default::default()
     };
     assert!(jwt.may_authenticate(false, Some("Bearer header.payload.signature")));
     assert!(!jwt.may_authenticate(false, None));
     assert!(!jwt.may_authenticate(true, Some("Bearer header.payload.signature")));
     assert!(jwt.may_authenticate(true, Some(&cluster)));
-    let jwt_without_cluster = JobOptions {
-        cluster_auth: None,
+    let jwt_without_cluster = AuthState {
+        cluster_auth: Default::default(),
         ..jwt
     };
     assert!(!jwt_without_cluster.may_authenticate(true, Some(&cluster)));
@@ -925,9 +925,9 @@ fn pre_body_credential_check_mirrors_route_authorization() {
     table
         .add("client-secret", goose_io::auth::Principal::operator())
         .unwrap();
-    let table = JobOptions {
+    let table = AuthState {
         authenticator: Some(Authenticator::Static(table)),
-        cluster_auth: token("cluster-secret"),
+        cluster_auth: token("cluster-secret").unwrap().into(),
         ..Default::default()
     };
     assert!(table.may_authenticate(false, Some(&client)));
@@ -958,4 +958,65 @@ async fn unattached_stream_releases_its_slot() {
     assert_eq!(done.error_code.as_deref(), Some("cancelled"));
     assert_eq!(c.jobs.active_job_count(), 0);
     c.jobs.execute(&c, "select 2", None).unwrap();
+}
+
+#[test]
+fn reload_pins_request_policy_and_updates_outbound_rpc_keys() {
+    use goose_exec::distributed::transport::RpcAuthToken;
+    use goose_io::workspace::WorkspaceParseMode;
+    use goose_io::workspace::WorkspacePosture;
+    use goose_io::workspace::WorkspaceSpec;
+
+    let control = ControlPlane::new(Default::default());
+    let reload = |client: &str, keys: &[&str], alias: &str| {
+        let spec = WorkspaceSpec::parse(
+            &format!(r#"mount {alias} sample "sample://market""#),
+            WorkspaceParseMode::File,
+            WorkspacePosture::TrustedHost,
+        )
+        .unwrap();
+        let auth = AuthState {
+            auth: Some(BearerToken::new(client.into()).unwrap()),
+            cluster_auth: ClusterTokens::new(
+                keys.iter()
+                    .map(|k| BearerToken::new(k.to_string()).unwrap())
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        control.reload_server(None, &spec, auth).unwrap();
+    };
+    reload("first-client", &["first-worker"], "original");
+    let request = control.request_snapshot();
+    reload("next-client", &["next-worker", "first-worker"], "updated");
+    assert!(
+        request
+            .auth_state()
+            .may_authenticate(false, Some("Bearer first-client"))
+    );
+    assert!(
+        !control
+            .auth_state()
+            .may_authenticate(false, Some("Bearer first-client"))
+    );
+    assert!(
+        request
+            .session_overlay()
+            .operator_runtime()
+            .mounts()
+            .get("original")
+            .is_some()
+    );
+    assert!(
+        control
+            .session_overlay()
+            .operator_runtime()
+            .mounts()
+            .get("updated")
+            .is_some()
+    );
+    assert_eq!(
+        control.cluster.rpc_auth(),
+        Some(RpcAuthToken::new("next-worker").with_additional(["first-worker"]))
+    );
 }

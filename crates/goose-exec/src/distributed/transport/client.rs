@@ -45,6 +45,8 @@ use crate::distributed::result_stream;
 #[derive(Clone)]
 pub struct RpcAuthToken {
     value: Arc<str>,
+    // Only the primary value is ever serialized.
+    additional: Arc<[Arc<str>]>,
     fingerprint: u64,
 }
 
@@ -56,11 +58,16 @@ impl std::fmt::Debug for RpcAuthToken {
 
 impl PartialEq for RpcAuthToken {
     fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.additional == other.additional
+    }
+}
+
+impl Eq for RpcAuthToken {}
+
+impl RpcAuthToken {
+    fn matches_value(&self, expected: &str) -> bool {
         let a = self.value.as_bytes();
-        let b = other.value.as_bytes();
-        if Arc::ptr_eq(&self.value, &other.value) {
-            return true;
-        }
+        let b = expected.as_bytes();
         // In a handshake self is the presented value. Visit every supplied byte,
         // regardless of the expected length or first mismatching position.
         let mut diff = a.len() ^ b.len();
@@ -69,15 +76,31 @@ impl PartialEq for RpcAuthToken {
         }
         std::hint::black_box(diff) == 0
     }
-}
 
-impl Eq for RpcAuthToken {}
+    pub(super) fn accepts(&self, presented: &Self) -> bool {
+        let mut matched = presented.matches_value(&self.value);
+        for value in self.additional.iter() {
+            matched |= presented.matches_value(value);
+        }
+        matched
+    }
 
-impl RpcAuthToken {
+    pub fn with_additional(
+        mut self,
+        tokens: impl IntoIterator<Item = impl Into<Arc<str>>>,
+    ) -> Self {
+        self.additional = tokens.into_iter().map(Into::into).collect();
+        self
+    }
+
     pub fn new(value: impl Into<Arc<str>>) -> Self {
         let value = value.into();
         let fingerprint = goose_ir::hash::TableHashBuilder.hash_one(&value);
-        Self { value, fingerprint }
+        Self {
+            value,
+            additional: Arc::default(),
+            fingerprint,
+        }
     }
 
     pub(in super::super) fn value(&self) -> &str {

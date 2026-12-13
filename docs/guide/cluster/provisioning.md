@@ -90,7 +90,7 @@ To run a temporary coordinator, replace `open_reader` with a context manager tha
 
 The provider owns one instance in this process. For discovery across processes, implement the [two provider methods](/reference/clients/python#catalog-placement) against your service. A reference contains only the job and coordinator IDs. It expires when the original coordinator restarts or evicts the result.
 
-Use a [scoped token](/guide/cluster/security-and-deployment) with `query:read` for fully qualified reads of server catalogs. Workspace overrides such as `use prod` require `query:write`. The token callback runs before each HTTP request so you can rotate credentials for the same identity. Keep infrastructure credentials and worker registration secrets out of client sessions.
+Use a [scoped token](/guide/cluster/security-and-deployment) with `query:read` for fully qualified reads of server catalogs. Workspace overrides such as `use prod` require `workspace:override`. The token callback runs before each HTTP request so you can rotate credentials for the same identity. Keep infrastructure credentials and worker registration secrets out of client sessions.
 
 ## Try a local controller
 

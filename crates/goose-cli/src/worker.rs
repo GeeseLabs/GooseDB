@@ -130,8 +130,13 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
     let scope = goose_io::caching::worker_cache_scope(&wid);
     open_cache(&resolved.cache, &scope).await?;
 
-    let coord_token =
-        config::cluster_credential(args.cluster_token_file.as_deref(), &server_file.auth)?;
+    let cluster_tokens =
+        config::cluster_credentials(args.cluster_token_file.as_deref(), &server_file.auth)?;
+    let coord_token = cluster_tokens.first().cloned();
+    let rpc_auth = cluster_tokens.split_first().map(|(primary, additional)| {
+        goose_exec::distributed::transport::RpcAuthToken::new(primary.as_str())
+            .with_additional(additional.iter().map(String::as_str))
+    });
     let endpoint = explicit_url
         .ok_or_else(|| CliError::invalid_arg("Missing required --join <coordinator_http_url>"))?;
     let seed_urls = goose_control::parse_coordinator_urls(&endpoint);
@@ -169,6 +174,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
             seed_urls,
             coord_url,
             coord_token,
+            rpc_auth,
         })
         .await;
     }
@@ -196,9 +202,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         &bind.to_string(),
         exec_cfg,
         goose_io::io_storage_provider_with_spill_dir(worker_spill),
-        coord_token
-            .as_deref()
-            .map(goose_exec::distributed::transport::RpcAuthToken::new),
+        rpc_auth,
         observer,
     )
     .map_err(CliError::from_distributed)?;
@@ -366,6 +370,7 @@ struct TunnelWorkerRun {
     seed_urls: Vec<String>,
     coord_url: String,
     coord_token: Option<String>,
+    rpc_auth: Option<goose_exec::distributed::transport::RpcAuthToken>,
 }
 
 async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
@@ -376,6 +381,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         seed_urls,
         mut coord_url,
         coord_token,
+        rpc_auth,
     } = run;
     let worker_spill = resolved.scratch_dir.as_ref().map(|d| d.join("spill"));
     let observer = if goose_io::execution_log::enabled() {
@@ -386,9 +392,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     let mut worker = WorkerNode::start_tunnel_only(
         exec_cfg,
         goose_io::io_storage_provider_with_spill_dir(worker_spill),
-        coord_token
-            .as_deref()
-            .map(goose_exec::distributed::transport::RpcAuthToken::new),
+        rpc_auth,
         observer,
     )
     .map_err(CliError::from_distributed)?;

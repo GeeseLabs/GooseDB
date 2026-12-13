@@ -480,6 +480,11 @@ pub(crate) fn collect_source_versions(
         }
         table_names
             .into_iter()
+            .filter(|name| {
+                control
+                    .check_table_location(&state, name, crate::TableAccess::Show)
+                    .is_ok()
+            })
             .map(|name| {
                 let source = effective
                     .get(&name)
@@ -567,6 +572,11 @@ pub(crate) fn check_source_versions(
         if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
             exn::bail!(ControlError::timeout("Source version check timed out"));
         }
+        probe.check_table_location(
+            &probe.catalog.read_state(),
+            &prev.table,
+            crate::TableAccess::Show,
+        )?;
         let mut current_ver = None;
         if let Some(record) = probe.catalog.get_table(&prev.table) {
             let staged =
@@ -595,38 +605,17 @@ pub(crate) fn check_source_versions(
                     ));
                 }
             }
-        } else {
-            // Resolve lazy workspace-mounted tables using ONLY server/workspace definitions,
-            // never trusting client-supplied `prev.location`.
-            let quoted = prev
-                .table
-                .split('.')
-                .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
-                .collect::<Vec<_>>()
-                .join(".");
-            let probe_sql = format!("SELECT * FROM {quoted} LIMIT 0");
-            if let Ok((discovered_state, _)) = probe.prepare_discovered_sql(&probe_sql, None) {
-                let eff = discovered_state.session.effective_catalog();
-                let found = eff.get(&prev.table).or_else(|| {
-                    eff.iter()
-                        .find(|(k, _)| {
-                            k.eq_ignore_ascii_case(&prev.table)
-                                || k.rsplit('.')
-                                    .next()
-                                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&prev.table))
-                        })
-                        .map(|(_, v)| v)
-                });
-                if let Some(src) = found {
-                    let rec = discovered_state.table_record(&prev.table);
-                    let creds = rec
-                        .as_ref()
-                        .map(|r| r.storage_credentials())
-                        .unwrap_or_default();
-                    let loc = rec.as_ref().map(|r| r.location.as_str());
-                    current_ver = Some(version_for_source(&prev.table, src.as_ref(), loc, &creds));
-                }
-            }
+        } else if let Ok(resolved) = probe.resolve_catalog_table(&prev.table)
+            && let Some(source) = resolved.source
+        {
+            // Version checks are metadata operations. Use only the server-resolved
+            // source, never a location supplied in the notebook.
+            current_ver = Some(version_for_source(
+                &prev.table,
+                source.as_ref(),
+                None,
+                &resolved.record.storage_credentials(),
+            ));
         }
 
         match current_ver {
@@ -980,7 +969,7 @@ pub(crate) async fn route(
     if !matches!(req.method.as_str(), "PUT" | "DELETE") {
         return HttpOut::json(405, &json!({ "error": "Method not allowed" }));
     }
-    if !control.jobs.options.requires_auth()
+    if !control.auth_state().requires_auth()
         && let Err(e) = verify_same_origin_write(req, local)
     {
         return HttpOut::error(&e);

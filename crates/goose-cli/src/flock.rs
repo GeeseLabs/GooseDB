@@ -131,7 +131,9 @@ mod tests {
             .with_job_store(
                 Arc::new(goose_control::MemoryJobStore::new(1)),
                 goose_control::JobOptions {
-                    cluster_auth: Some(goose_control::BearerToken::new(secret.clone()).unwrap()),
+                    cluster_auth: goose_control::BearerToken::new(secret.clone())
+                        .unwrap()
+                        .into(),
                     ..Default::default()
                 },
             )
