@@ -468,19 +468,59 @@ fn execute_charged(
             .as_deref()
             .or(dense.as_deref())
             .unwrap_or(input_batches.as_slice());
-        if let Some(result) =
-            unordered::decimal_window(src, input, first, schema, reservation, check_cancelled)?
-        {
+        if let Some(result) = unordered::decimal_window(
+            src,
+            input,
+            first,
+            schema,
+            workers,
+            reservation,
+            check_cancelled,
+        )? {
             let pre_filter_rows: u64 = result.iter().map(|b| b.active_rows() as u64).sum();
             let pre_filter_batches = result.len() as u64;
             let batches = if let Some(filter) = post_filter {
-                let mut kept = Vec::with_capacity(result.len());
-                for b in result {
-                    if let Some(f) = filter.process(b)? {
-                        kept.push(f);
+                if workers > 1 && result.len() >= 2 && pre_filter_rows >= 32_768 {
+                    let eff =
+                        MorselThreadPool::effective_workers(pre_filter_rows as usize, 16, workers)
+                            .min(result.len());
+                    let num_chunks = eff.saturating_mul(4).min(result.len()).max(1);
+                    let chunk_size = result.len().div_ceil(num_chunks);
+                    let mut chunks: Vec<parking_lot::Mutex<Vec<RowVector>>> =
+                        Vec::with_capacity(num_chunks);
+                    let mut iter = result.into_iter();
+                    loop {
+                        let piece: Vec<RowVector> = iter.by_ref().take(chunk_size).collect();
+                        if piece.is_empty() {
+                            break;
+                        }
+                        chunks.push(parking_lot::Mutex::new(piece));
                     }
+                    let filtered = MorselThreadPool::global().map(chunks.len(), eff, |ci| {
+                        let piece = std::mem::take(&mut *chunks[ci].lock());
+                        let mut out = Vec::with_capacity(piece.len());
+                        for batch in piece {
+                            check_cancelled()?;
+                            if let Some(f) = filter.process(batch)? {
+                                out.push(f);
+                            }
+                        }
+                        Ok::<Vec<RowVector>, exn::Exn<ExecError>>(out)
+                    });
+                    let mut kept = Vec::new();
+                    for chunk in filtered {
+                        kept.extend(chunk?);
+                    }
+                    kept
+                } else {
+                    let mut kept = Vec::with_capacity(result.len());
+                    for b in result {
+                        if let Some(f) = filter.process(b)? {
+                            kept.push(f);
+                        }
+                    }
+                    kept
                 }
-                kept
             } else {
                 result
             };
