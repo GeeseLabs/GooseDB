@@ -173,10 +173,22 @@ pub(crate) fn resolve_serve_config(
     );
 
     let auto_compact = args.auto_compact || file.server.auto_compact.unwrap_or(false);
-    let shuffle_mode = args
-        .shuffle_mode
-        .or(file.server.shuffle_mode)
-        .unwrap_or(ShuffleModeArg::Auto);
+    let shuffle_mode = if let Some(value) = args.shuffle_mode {
+        value
+    } else if let Some(raw) = config::non_empty_env("GOOSE_SHUFFLE_MODE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => ShuffleModeArg::Auto,
+            "direct_tcp" | "direct-tcp" => ShuffleModeArg::DirectTcp,
+            "object_store" | "object-store" => ShuffleModeArg::ObjectStore,
+            other => {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Invalid GOOSE_SHUFFLE_MODE '{other}' (expected auto, direct_tcp, or object_store)"
+                )));
+            }
+        }
+    } else {
+        file.server.shuffle_mode.unwrap_or(ShuffleModeArg::Auto)
+    };
     let shuffle_compression = if let Some(value) = args.shuffle_compression {
         value
     } else if let Some(raw) = config::non_empty_env("GOOSE_SHUFFLE_COMPRESSION") {
@@ -189,7 +201,15 @@ pub(crate) fn resolve_serve_config(
     let shuffle_uri = args
         .shuffle_uri
         .clone()
+        .or_else(|| config::non_empty_env("GOOSE_SHUFFLE_URI"))
         .or_else(|| file.server.shuffle_uri.clone());
+    if let Some(uri) = shuffle_uri.as_deref()
+        && !goose_io::is_remote_uri(uri)
+    {
+        exn::bail!(CliError::invalid_arg(
+            "--shuffle-uri must be a remote object-store URI (for example s3://bucket/_goose_shuffle); use --scratch-dir for local node spill and cache"
+        ));
+    }
 
     let default_timeout_ms = args
         .default_timeout_secs

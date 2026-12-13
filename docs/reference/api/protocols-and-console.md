@@ -44,7 +44,7 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `GET /api/v1/cache`, `GET /api/v1/cache/stats` | Introspection | `cluster:admin` | Coordinator and worker L1/L2 object `cache2` diagnostics |
 | `GET /api/v1/autoscaler/metrics` | Introspection | `cluster:admin` | `desired_workers`, active/queued queries, `scale_to_zero_ready`, `drain_worker_ids` |
 | `GET /api/v1/autoscaler/plan` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](/guide/cluster/provisioning) |
-| `/api/v1/internal/worker/*` | Internal | Cluster token (`--cluster-token-file`) | Worker bootstrap, registration, heartbeat, internal drain |
+| `/api/v1/internal/worker/*` | Internal | Cluster token (`--cluster-token-file`) | Worker bootstrap, registration, WebSocket control channel (`/channel`), heartbeat, internal drain |
 
 ### Worker provisioning plan
 

@@ -193,8 +193,26 @@ impl Drop for ShuffleJobCleanupGuard {
 
 fn resolve_object_store_shuffle(
     config: &ExecutionConfig,
+    worker_addrs: &[String],
 ) -> exn::Result<Option<ObjectStoreShuffleSpec>, DistributedError> {
-    if config.shuffle_mode != crate::ShuffleMode::ObjectStore {
+    let tunnel_only_multi = worker_addrs.len() > 1
+        && worker_addrs
+            .iter()
+            .any(|addr| crate::distributed::transport::is_tunnel_addr(addr));
+    let use_object_store = match config.shuffle_mode {
+        crate::ShuffleMode::ObjectStore => true,
+        crate::ShuffleMode::Auto => tunnel_only_multi,
+        crate::ShuffleMode::DirectTcp => {
+            if tunnel_only_multi {
+                exn::bail!(DistributedError::new(
+                    ErrorCode::InvalidSql,
+                    "DirectTcp shuffle cannot be used with tunnel-only workers; use --shuffle-mode auto or object_store with --shuffle-uri"
+                ));
+            }
+            false
+        }
+    };
+    if !use_object_store {
         return Ok(None);
     }
     let uri = config
@@ -204,7 +222,11 @@ fn resolve_object_store_shuffle(
         .ok_or_else(|| {
             Exn::new(DistributedError::new(
                 ErrorCode::InvalidSql,
-                "ShuffleMode::ObjectStore requires shuffle_uri (--shuffle-uri or remote warehouse)",
+                if tunnel_only_multi && config.shuffle_mode == crate::ShuffleMode::Auto {
+                    "Multi-worker queries on tunnel-only workers require --shuffle-uri (or a remote warehouse) for object-store shuffle"
+                } else {
+                    "ShuffleMode::ObjectStore requires shuffle_uri (--shuffle-uri or remote warehouse)"
+                },
             ))
         })?;
     Ok(Some(ObjectStoreShuffleSpec {
@@ -636,7 +658,7 @@ impl Coordinator {
                         "DistributedTcp requires at least one worker address"
                     ));
                 }
-                let shuffle_spec = resolve_object_store_shuffle(config)?;
+                let shuffle_spec = resolve_object_store_shuffle(config, worker_addrs)?;
                 let shuffle_cleanup_store = match (&shuffle_spec, &effective_sink_runtime) {
                     (Some(spec), Some(rt)) => rt
                         .open_query_shuffle_store(

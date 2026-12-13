@@ -753,7 +753,12 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
                             );
                         }
                     }
-                    super::worker::handle_stage_request(msg, &state, &stopped, socket)
+                    super::worker::handle_stage_request(
+                        msg,
+                        &state,
+                        &stopped,
+                        socket.map(crate::distributed::result_stream::ResultChannel::Tcp),
+                    )
                 },
             )
             .unwrap();
@@ -1156,8 +1161,12 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                     {
                         keys.truncate(1);
                     }
-                    let reply =
-                        super::worker::handle_stage_request(msg, &state, &shutting_down, stream);
+                    let reply = super::worker::handle_stage_request(
+                        msg,
+                        &state,
+                        &shutting_down,
+                        stream.map(crate::distributed::result_stream::ResultChannel::Tcp),
+                    );
                     if matches!(
                         reply,
                         WireMessage::CommittedChunk { .. } | WireMessage::CommittedChunks { .. }
@@ -1166,7 +1175,12 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                     }
                     return reply;
                 }
-                super::worker::handle_stage_request(msg, &state, &shutting_down, stream)
+                super::worker::handle_stage_request(
+                    msg,
+                    &state,
+                    &shutting_down,
+                    stream.map(crate::distributed::result_stream::ResultChannel::Tcp),
+                )
             },
         )
         .unwrap();

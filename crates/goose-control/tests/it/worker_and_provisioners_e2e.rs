@@ -596,3 +596,301 @@ async fn manual_and_authenticated_webhook_provisioners() {
     wh_shutdown.request_shutdown();
     let _ = wh_handle.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_budget() {
+    let mut initial_objects = HashMap::new();
+    initial_objects.insert(
+        "datasets/sales/part_0.parquet".into(),
+        encode_sales_parquet(&[1, 2, 3], &[100, 200, 300]),
+    );
+    initial_objects.insert(
+        "datasets/sales/part_1.parquet".into(),
+        encode_sales_parquet(&[4, 5, 6], &[400, 500, 600]),
+    );
+    initial_objects.insert(
+        "datasets/customers/part_0.parquet".into(),
+        encode_customers_parquet(&[1, 2, 7], &["gold", "silver", "bronze"]),
+    );
+    initial_objects.insert(
+        "datasets/customers/part_1.parquet".into(),
+        encode_customers_parquet(&[3, 4, 8], &["gold", "platinum", "silver"]),
+    );
+
+    let s3_state = Arc::new(MockS3Server::new(initial_objects));
+    let (s3_addr, s3_shutdown, s3_handle) =
+        common::mock_s3::start(Arc::clone(&s3_state), BUCKET, None).await;
+    let creds = s3_creds(s3_addr);
+
+    let token_str = "tunnel-cluster-token";
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        scale_out_threshold_bytes: 0,
+        num_threads: 2,
+        max_history: 64,
+        warehouse_dir: None,
+        warehouse_location: Some(format!("s3://{BUCKET}/warehouse")),
+        default_storage_credentials: creds.clone(),
+        memory_limit_bytes: None,
+        // Keep Auto so multi-worker tunnel execution must automatically choose ObjectStore shuffle
+        // using the warehouse-derived `<warehouse>/_goose_shuffle` URI.
+        shuffle_mode: ShuffleMode::Auto,
+        shuffle_uri: None,
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(64)),
+        JobOptions {
+            cluster_auth: Some(BearerToken::new(token_str.into()).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let http_server = crate::common::TestHttpServer::start(control.clone()).await;
+    let http_url = format!("http://{}", http_server.addr);
+
+    // 1. Unauthenticated WebSocket upgrade is rejected, and REST register cannot spoof tunnel://.
+    let unauth_ws = goose_io::ws::connect_websocket(
+        &format!("{http_url}/api/v1/internal/worker/channel"),
+        &[],
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert!(unauth_ws.is_err(), "unauthenticated WS upgrade must fail");
+    let spoof_err = control
+        .register_worker("spoof".into(), "tunnel://spoof#1".into(), None, 2)
+        .unwrap_err();
+    assert_eq!(spoof_err.code, goose_ir::ErrorCode::InvalidSql);
+
+    // 2. Start two tunnel-only workers with NO inbound TCP sockets bound (`direct_addr() == None`).
+    let storage = goose_io::io_storage_provider_with_spill_dir(None);
+    let worker_cfg = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+    let mut w1 = goose_exec::WorkerNode::start_tunnel_only(
+        worker_cfg.clone(),
+        Arc::clone(&storage),
+        Some(goose_exec::distributed::transport::RpcAuthToken::new(
+            token_str,
+        )),
+        None,
+    )
+    .unwrap();
+    let mut w2 = goose_exec::WorkerNode::start_tunnel_only(
+        worker_cfg,
+        storage,
+        Some(goose_exec::distributed::transport::RpcAuthToken::new(
+            token_str,
+        )),
+        None,
+    )
+    .unwrap();
+    assert!(w1.direct_addr().is_none());
+    assert!(w2.direct_addr().is_none());
+
+    let ch1 = goose_control::worker_channel::WorkerChannelClient::connect(
+        &w1,
+        &goose_control::worker_channel::WorkerChannelConfig {
+            coordinator_url: http_url.clone(),
+            worker_id: "w-tunnel-1".into(),
+            direct_tcp_addr: None,
+            http_addr: None,
+            auth_token: Some(token_str.into()),
+        },
+    )
+    .await
+    .unwrap();
+    let ch2 = goose_control::worker_channel::WorkerChannelClient::connect(
+        &w2,
+        &goose_control::worker_channel::WorkerChannelConfig {
+            coordinator_url: http_url.clone(),
+            worker_id: "w-tunnel-2".into(),
+            direct_tcp_addr: None,
+            http_addr: None,
+            auth_token: Some(token_str.into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let healthy = control.cluster.healthy_workers();
+    assert_eq!(healthy.len(), 2);
+    for entry in &healthy {
+        assert!(entry.rpc_addr.starts_with("tunnel://"));
+        assert!(entry.direct_tcp_addr.is_none());
+    }
+
+    // 3. Register remote Parquet tables on coordinator only; execute a multi-stage JOIN + GROUP BY
+    //    across both tunnel-only workers under ShuffleMode::Auto (auto-selecting ObjectStore).
+    control
+        .catalog
+        .register_parquet_locations(
+            "sales",
+            vec![
+                format!("s3://{BUCKET}/datasets/sales/part_0.parquet"),
+                format!("s3://{BUCKET}/datasets/sales/part_1.parquet"),
+            ],
+            creds.clone(),
+        )
+        .unwrap();
+    control
+        .catalog
+        .register_parquet_locations(
+            "customers",
+            vec![
+                format!("s3://{BUCKET}/datasets/customers/part_0.parquet"),
+                format!("s3://{BUCKET}/datasets/customers/part_1.parquet"),
+            ],
+            creds.clone(),
+        )
+        .unwrap();
+
+    let ctrl_exec = control.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        ctrl_exec
+            .execute_sql(
+                "SELECT c.tier, SUM(s.amount) AS total \
+                 FROM sales s JOIN customers c ON s.id = c.id \
+                 GROUP BY c.tier ORDER BY c.tier",
+                Some(100),
+            )
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        res.routing_mode,
+        goose_control::history::RoutingMode::DistributedCluster
+    );
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![json!("gold"), json!(400)],
+            vec![json!("platinum"), json!(400)],
+            vec![json!("silver"), json!(200)],
+        ]
+    );
+
+    // 4. Verify bidirectional scan-byte budget accounting (Worker -> Coordinator ChargeScanBytes
+    //    over the exact same outbound WebSocket channel, with no coordinator TCP credit listener).
+    let budget_body = serde_json::to_vec(&json!({
+        "sql": "SELECT COUNT(*), SUM(o_totalprice) FROM sample.tpch.orders",
+        "limits": { "max_scan_bytes": 100_000_000 },
+        "wait_ms": 10000
+    }))
+    .unwrap();
+    let budget_resp = goose_control::http_request(
+        "POST",
+        &format!("{http_url}/api/v1/jobs"),
+        Some(&budget_body),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    let budget_json: Value = serde_json::from_slice(&budget_resp.body).unwrap();
+    assert_eq!(
+        budget_json["state"],
+        json!("SUCCEEDED"),
+        "bounded remote scan over tunnel must succeed and debit scan credit: {budget_json}"
+    );
+    assert_eq!(budget_json["routing_mode"], json!("DistributedCluster"));
+    let charged = budget_json["progress"]["charged_scan_bytes"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(
+        charged > 0,
+        "workers must charge scan bytes back to coordinator over the tunnel: {budget_json}"
+    );
+
+    // 4b. Verify streaming root stage results (`StageResultBatch` + `ResultCredit`) over the
+    //     WebSocket tunnel via `/api/v1/jobs` with `result_mode: "stream_arrow"` + live cursor.
+    let stream_body = serde_json::to_vec(&json!({
+        "sql": "SELECT c.tier, SUM(s.amount) AS total FROM sales s JOIN customers c ON s.id = c.id GROUP BY c.tier ORDER BY c.tier",
+        "result_mode": "stream_arrow",
+        "wait_ms": 0
+    }))
+    .unwrap();
+    let stream_resp = goose_control::http_request(
+        "POST",
+        &format!("{http_url}/api/v1/jobs"),
+        Some(&stream_body),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(stream_resp.status, 202);
+    let stream_job: Value = serde_json::from_slice(&stream_resp.body).unwrap();
+    let stream_job_id = stream_job["job_id"].as_u64().unwrap();
+    let arrow_resp = goose_control::http_request(
+        "GET",
+        &format!("{http_url}/api/v1/jobs/{stream_job_id}/results?format=arrow"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(arrow_resp.status, 200);
+    assert!(
+        !arrow_resp.body.is_empty(),
+        "stream_arrow job over tunnel workers must stream Arrow IPC bytes"
+    );
+
+    // 5. Closing worker 2's outbound channel immediately marks it Offline (no 30s heartbeat wait),
+    //    while single-worker queries continue cleanly on worker 1.
+    ch2.close().await;
+    let deadline = fastant::Instant::now() + std::time::Duration::from_secs(3);
+    while control.cluster.healthy_workers().len() != 1 {
+        assert!(
+            fastant::Instant::now() < deadline,
+            "disconnected tunnel worker must be marked offline immediately"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(control.cluster.healthy_workers()[0].worker_id, "w-tunnel-1");
+
+    let ctrl_single = control.clone();
+    let single_res = tokio::task::spawn_blocking(move || {
+        ctrl_single
+            .execute_sql("SELECT SUM(amount) FROM sales", Some(100))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(single_res.rows, vec![vec![json!(2100)]]);
+
+    // 6. Local-path shuffle_uri is rejected on ControlPlane (local disk is for scratch_dir only).
+    let local_shuffle = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        scale_out_threshold_bytes: 0,
+        default_storage_credentials: creds.clone(),
+        shuffle_mode: ShuffleMode::ObjectStore,
+        shuffle_uri: Some("/tmp/not-a-remote-uri".into()),
+        ..Default::default()
+    });
+    let _local_w = common::registered_worker(&local_shuffle, "w-local", None);
+    local_shuffle
+        .catalog
+        .register_parquet_locations(
+            "sales",
+            vec![format!("s3://{BUCKET}/datasets/sales/part_0.parquet")],
+            creds.clone(),
+        )
+        .unwrap();
+    let local_err = tokio::task::spawn_blocking(move || {
+        local_shuffle.execute_sql("SELECT COUNT(*) FROM sales", None)
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(local_err.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(local_err.message.contains("remote object-store URI"));
+
+    ch1.close().await;
+    tokio::task::spawn_blocking(move || {
+        w1.stop();
+        w2.stop();
+    })
+    .await
+    .unwrap();
+    drop(http_server);
+    s3_shutdown.request_shutdown();
+    let _ = s3_handle.await;
+}

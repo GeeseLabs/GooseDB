@@ -55,6 +55,7 @@ mod pool;
 pub mod provisioner;
 mod routing;
 mod worker_bootstrap;
+pub mod worker_channel;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -596,16 +597,28 @@ impl ControlPlane {
     }
 
     fn configure_shuffle(&self, config: &mut ExecutionConfig) -> exn::Result<(), ControlError> {
-        if !matches!(
-            config.execution_mode,
-            goose_exec::ExecutionMode::DistributedTcp { .. }
-        ) || config.shuffle_mode != goose_exec::ShuffleMode::ObjectStore
-        {
+        let goose_exec::ExecutionMode::DistributedTcp { ref worker_addrs } = config.execution_mode
+        else {
+            return Ok(());
+        };
+        let tunnel_multi = worker_addrs.len() > 1
+            && worker_addrs
+                .iter()
+                .any(|addr| goose_exec::distributed::transport::is_tunnel_addr(addr));
+        if config.shuffle_mode == goose_exec::ShuffleMode::Auto && tunnel_multi {
+            config.shuffle_mode = goose_exec::ShuffleMode::ObjectStore;
+        }
+        if config.shuffle_mode != goose_exec::ShuffleMode::ObjectStore {
             return Ok(());
         }
         let Some(root) = config.shuffle_uri.as_deref() else {
             return Ok(());
         };
+        if !goose_io::is_remote_uri(root) {
+            exn::bail!(ControlError::invalid_sql(
+                "shuffle_uri must be a remote object-store URI (for example s3://bucket/_goose_shuffle); use scratch_dir for local node spill and cache"
+            ));
+        }
         let runtime = self
             .operator_runtime
             .clone()

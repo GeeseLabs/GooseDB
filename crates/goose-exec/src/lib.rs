@@ -43,6 +43,7 @@ pub use config::StageExecutionMode;
 pub use distributed::Coordinator;
 pub use distributed::DistributedError;
 pub use distributed::WorkerNode;
+pub use distributed::WorkerTunnelDispatcher;
 pub use engine::ExchangeBatchStream;
 pub use engine::ExchangeStreamOverride;
 pub use engine::ExecutionContext;

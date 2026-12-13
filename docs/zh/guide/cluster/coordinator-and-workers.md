@@ -71,7 +71,8 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 | 传输机制 | 启动参数 / 环境变量 | 注册、心跳与排空流程 |
 | --- | --- | --- |
-| **Direct TCP P2P（默认）** | `--join <COORDINATOR_URL>`（或 `GOOSE_COORDINATOR_URL`）；可选 `--direct-bind <HOST:PORT>`（启用集群认证或 `GOOSE_INSECURE_NO_AUTH=true` 时默认 `0.0.0.0:0`，否则为 `127.0.0.1:0`）；可选 `--advertise <HOST:PORT>` / `GOOSE_ADVERTISE_HOST` / `POD_IP`；以及 `--cluster-token-file <PATH>` | 从 `GET /api/v1/internal/worker/bootstrap` 获取元数据，经 `POST /api/v1/internal/worker/register` 注册，使用集群令牌认证 RPC，每 `3s` 发送心跳（`30s` 超时驱逐），并通过 `POST /api/v1/internal/worker/{id}/drain`（或管理员接口 `/api/v1/admin/workers/{id}/drain`）优雅排空。 |
+| **Direct TCP P2P（`--transport direct`，默认）** | `--join <COORDINATOR_URL>`（或 `GOOSE_COORDINATOR_URL`）；可选 `--direct-bind <HOST:PORT>`（启用集群认证或 `GOOSE_INSECURE_NO_AUTH=true` 时默认 `0.0.0.0:0`，否则为 `127.0.0.1:0`）；可选 `--advertise <HOST:PORT>` / `GOOSE_ADVERTISE_HOST` / `POD_IP`；以及 `--cluster-token-file <PATH>` | 从 `GET /api/v1/internal/worker/bootstrap` 获取元数据，经 `POST /api/v1/internal/worker/register` 注册，使用集群令牌认证 RPC，每 `3s` 发送心跳（`30s` 超时驱逐），并通过 `POST /api/v1/internal/worker/{id}/drain`（或管理员接口 `/api/v1/admin/workers/{id}/drain`）优雅排空。 |
+| **出站 WebSocket 隧道（`--transport tunnel`）** | `--join <COORDINATOR_URL>`、`--transport tunnel`（或 `GOOSE_WORKER_TRANSPORT=tunnel`、`[server].worker_transport = "tunnel"`）与 `--cluster-token-file <PATH>`；**不绑定任何入站 TCP 端口** | Worker 主动通过 `GET /api/v1/internal/worker/channel` 与 Coordinator 建立认证 WebSocket 长连接，复用同一条双向通道承载阶段 RPC、流式结果回传、心跳、排空以及扫描预算扣减（`ChargeScanBytes`）；连接断开即刻标记离线，适合 NAT、七层代理与 Serverless 容器环境。 |
 
 `--cluster-token-file`（`GOOSE_CLUSTER_TOKEN_FILE`、`[auth].cluster_token_file`）将内部 Worker HTTP/TCP RPC 与客户端鉴权隔离。通配监听（`0.0.0.0` / `::`）未显式设置广播地址时，Worker 通过朝向 Coordinator 的 UDP 路由查询自动选定出站本地 IP。Coordinator 在每个阶段载荷中内嵌预裁剪的扫描描述符与表级临时存储授权，实时汇总进度并在取消时排空活跃阶段。
 
@@ -98,11 +99,13 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 分区数据通过 **64 个虚拟 Shuffle 桶**交换（发送端 `32 MiB` 信用窗口；Worker 收件箱上限为 `2 GiB` 或容器 cgroup 内存的 `15%`）。阶段间 AQE 会将小表关联输入自动切换为广播（`<= 16 MiB`），按每 Worker `64 MiB` 目标合并细碎分桶，并自动切分倾斜分桶（`>= 64 MiB` 且不低于中位数的 `8×`）。
 
-| `--shuffle-mode` | 数据交换行为 |
+| `--shuffle-mode`（`GOOSE_SHUFFLE_MODE`） | 数据交换行为 |
 | --- | --- |
-| `auto`（默认） | 使用 `direct-tcp` Worker 点对点传输，并根据实测链路带宽按需启用自适应 LZ4 帧压缩 |
-| `direct-tcp` | Worker 之间直接通过 TCP 流式交换 Shuffle 分区（低带宽链路自动启用 LZ4 压缩，高速同可用区网络自动跳过压缩开销） |
-| `object-store` | 通过对象存储路径 `<shuffle_uri>/job_<id>/...` 交换物化分区，作业结束后自动清理 |
+| `auto`（默认） | 当所有参与 Worker 均有直连 TCP 时走 `direct-tcp`；若多机查询包含出站隧道（无直连 TCP）Worker，自动切换至 `object-store`（单 Worker 查询仅在节点内完成，不依赖 `shuffle_uri`） |
+| `direct-tcp` | Worker 之间通过 TCP 流式交换 Shuffle 分区，内存不足时溢写到各自节点的本地 `--scratch-dir/spill`；多机包含无直连隧道 Worker 时拒绝执行 |
+| `object-store` | 通过远程对象存储 `--shuffle-uri`（`<shuffle_uri>/job_<id>/...`，远程 warehouse 默认自动派生 `<warehouse>/_goose_shuffle`）交换物化分区，作业结束后自动清理 |
+
+两类临时存储职责完全解耦：**`--scratch-dir` 仅用于节点本地 spill 与 L2 对象缓存**（无盘或只读容器环境省略即可）；**`--shuffle-uri`（`GOOSE_SHUFFLE_URI`）必须为跨节点共享的远程对象存储 URI**（如 `s3://bucket/_goose_shuffle`），入口会直接拒绝本地目录路径。
 
 ## 多租户公平调度
 

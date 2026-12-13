@@ -40,10 +40,11 @@ goose worker --join http://127.0.0.1:8080 \
 
 ## Worker Registration & Network Topology
 
-Workers receive scoped storage grants for their work. Each worker connects outbound to the coordinator, binds a direct-TCP peer listener for stage RPCs and shuffles, and drains cleanly on shutdown:
+Workers receive scoped storage grants for their work and support two control-plane transports:
 
-- **Internal cluster auth**: `--cluster-token-file <PATH>` (`GOOSE_CLUSTER_TOKEN_FILE`, `[auth].cluster_token_file`) authenticates worker registration, heartbeats (`3 s` interval, `30 s` eviction), and peer TCP streams separately from client Bearer tokens.
-- **Bind & advertise addresses**: `--direct-bind <HOST:PORT>` defaults to `0.0.0.0:0` when cluster auth is configured (or `127.0.0.1:0` on unauthenticated loopback). On Kubernetes or firewalled networks, bind a fixed port (`--direct-bind 0.0.0.0:9001`) and set `POD_IP` or `--advertise <HOST:PORT>` if outbound route auto-detection does not match the routable address.
+- **Direct TCP (`--transport direct`, default)**: Worker registers over HTTP and binds a direct TCP listener for coordinator RPCs and peer-to-peer shuffles. `--direct-bind <HOST:PORT>` defaults to `0.0.0.0:0` when cluster auth is configured (or `127.0.0.1:0` on unauthenticated loopback). On Kubernetes or firewalled networks, bind a fixed port (`--direct-bind 0.0.0.0:9001`) and set `POD_IP` or `--advertise <HOST:PORT>` if route auto-detection does not match the routable address.
+- **Outbound WebSocket Tunnel (`--transport tunnel` / `GOOSE_WORKER_TRANSPORT=tunnel`)**: Worker binds **no inbound TCP port** and opens an authenticated outbound WebSocket to `GET /api/v1/internal/worker/channel` over the coordinator's HTTP/HTTPS endpoint. Stage RPCs, streaming results, heartbeats, drain signals, and scan-credit debits multiplex over this channel; disconnect marks the worker offline immediately. Ideal for NAT, L7 proxies, and serverless containers.
+- **Internal cluster auth**: `--cluster-token-file <PATH>` (`GOOSE_CLUSTER_TOKEN_FILE`, `[auth].cluster_token_file`) authenticates worker bootstrap, registration, WebSocket channels, heartbeats (`3 s` interval, `30 s` eviction), and direct TCP streams separately from client Bearer tokens.
 
 ## Adaptive Routing & Shuffle Modes
 
@@ -58,11 +59,13 @@ The default `--scale-out-threshold` determines when to consider distributed exec
 
 The default cold threshold is the larger of 1 GiB and the scale-out threshold. Initial demand targets 256 MiB per worker, capped by pool size. A distributed read that runs out of memory can retry once with twice the workers up to that cap.
 
-| `--shuffle-mode` | Behavior |
+| `--shuffle-mode` (`GOOSE_SHUFFLE_MODE`) | Behavior |
 | --- | --- |
-| `auto` (default) | Streams compressed partitions worker-to-worker over direct TCP. |
-| `direct-tcp` | Requires direct worker-to-worker TCP connectivity on the worker RPC port. |
-| `object-store` | Exchanges shuffle partitions through `<shuffle_uri>/job_<id>/...` with automatic cleanup. |
+| `auto` (default) | Uses `direct-tcp` when all participating workers expose direct TCP; automatically switches multi-worker queries to `object-store` when any participating worker is tunnel-only (single-worker queries stay in worker memory). |
+| `direct-tcp` | Streams partitions peer-to-peer over direct TCP (spilling to each node's local `--scratch-dir/spill` when memory fills). Fails if participating multi-worker nodes are tunnel-only. |
+| `object-store` | Exchanges shuffle partitions through remote `--shuffle-uri` (`<shuffle_uri>/job_<id>/...`, defaulting to `<warehouse>/_goose_shuffle` for remote warehouses) with automatic cleanup. |
+
+Storage roles stay strictly separated: `--scratch-dir` is **node-local** ephemeral disk for operator spill, TCP shuffle spill, coordinator result spill, and L2 object cache (omit on diskless/read-only containers); `--shuffle-uri` (`GOOSE_SHUFFLE_URI`) must be a **remote object-store URI** (such as `s3://bucket/_goose_shuffle`) shared across workers.
 
 Multi-tenant workloads share CPU, remote object-store range permits, and worker slots proportionally by `tenant_id` and `weight` (`1..=10,000`, default `100`). See [Distributed Execution](/architecture/distributed) for adaptive query execution (broadcast switching, partition coalescing, skew splitting) and three-layer fair-scheduling internals.
 

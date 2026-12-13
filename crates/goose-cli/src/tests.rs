@@ -104,7 +104,14 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
         ),
         (
             "worker",
-            vec!["--drain-timeout-secs", "2", "--idle-exit-secs", "3"],
+            vec![
+                "--transport",
+                "tunnel",
+                "--drain-timeout-secs",
+                "2",
+                "--idle-exit-secs",
+                "3",
+            ],
         ),
     ] {
         let help = super::cli::parse_cli_from(["goose", subcommand, "--help"])

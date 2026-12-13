@@ -28,7 +28,10 @@ use super::NEXT_DISTRIBUTED_ID;
 use crate::distributed::DistributedError;
 use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::TUNNEL_COORDINATOR_ADDR;
+use crate::distributed::transport::is_tunnel_addr;
 use crate::distributed::transport::start_listener_with_auth;
+use crate::distributed::transport::tunnel_coordinator_addr;
 struct ScanLedger {
     budget: goose_vector::ScanByteBudget,
     workers: RwLock<Option<HashSet<String>>>,
@@ -75,10 +78,18 @@ impl CreditJob {
             .as_mut()
             .expect("registered credit job")
             .insert(addr.to_owned());
+        let endpoint = if is_tunnel_addr(addr) {
+            ScanCreditEndpoint {
+                addr: tunnel_coordinator_addr(addr),
+                instance: job.server.endpoint.instance,
+            }
+        } else {
+            job.server.endpoint.clone()
+        };
         Ok(WireMessage::OpenJob {
             profile_shuffle: crate::metrics::shuffle::enabled(),
             job_id,
-            scan_credit: Some((addr.into(), job.server.endpoint.clone())),
+            scan_credit: Some((addr.into(), endpoint)),
             read_limits,
         })
     }
@@ -119,6 +130,9 @@ fn is_loopback_worker_addr(addr: &str) -> bool {
 impl Drop for CreditJob {
     fn drop(&mut self) {
         self.server.jobs.write().remove(&self.id);
+        crate::ExecGlobalContext::current()
+            .rpc_pool()
+            .unregister_tunnel_credit(self.id);
         self.job.workers.write().take();
     }
 }
@@ -126,23 +140,33 @@ impl Drop for CreditJob {
 impl Coordinator {
     fn insert_credit_job(
         &self,
-        bind: &str,
-        host: &str,
+        bind: Option<(&str, &str)>,
         job_id: u64,
         keys: &[String],
     ) -> exn::Result<CreditJob, DistributedError> {
         let mut servers = self.credit_servers.lock();
-        let server = match servers.entry(bind.to_owned()) {
+        let key = bind.map_or_else(|| TUNNEL_COORDINATOR_ADDR.to_owned(), |(b, _)| b.to_owned());
+        let server = match servers.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
-            std::collections::hash_map::Entry::Vacant(e) => Arc::clone(e.insert(Arc::new(
-                CreditServer::start(bind, host, self.auth.lock().clone())?,
-            ))),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let created = match bind {
+                    Some((bind_addr, host)) => {
+                        CreditServer::start(bind_addr, host, self.auth.lock().clone())?
+                    }
+                    None => CreditServer::start_tunnel_only(),
+                };
+                Arc::clone(e.insert(Arc::new(created)))
+            }
         };
         let job = Arc::new(ScanLedger {
             budget: goose_vector::ScanByteBudget::current(),
             workers: RwLock::new(Some(keys.iter().cloned().collect())),
         });
         server.jobs.write().insert(job_id, job.clone());
+        let jobs_ref = Arc::clone(&server.jobs);
+        crate::ExecGlobalContext::current()
+            .rpc_pool()
+            .register_tunnel_credit(job_id, Arc::new(move |msg| charge(msg, &jobs_ref)));
         Ok(CreditJob {
             server,
             id: job_id,
@@ -152,7 +176,10 @@ impl Coordinator {
 
     /// Whether every candidate can reach a shared coordinator ledger.
     pub fn supports_scan_credit(&self, workers: &[String]) -> bool {
-        self.advertise_host.is_some() || workers.iter().all(|addr| is_loopback_worker_addr(addr))
+        self.advertise_host.is_some()
+            || workers
+                .iter()
+                .all(|addr| is_loopback_worker_addr(addr) || is_tunnel_addr(addr))
     }
 
     pub(super) fn register_credit_job(
@@ -160,7 +187,12 @@ impl Coordinator {
         job_id: u64,
         worker_addrs: &[String],
     ) -> exn::Result<Option<CreditJob>, DistributedError> {
-        let needs_advertise = worker_addrs.iter().any(|a| !is_loopback_worker_addr(a));
+        if worker_addrs.iter().all(|a| is_tunnel_addr(a)) {
+            return self.insert_credit_job(None, job_id, worker_addrs).map(Some);
+        }
+        let needs_advertise = worker_addrs
+            .iter()
+            .any(|a| !is_loopback_worker_addr(a) && !is_tunnel_addr(a));
         let host = if !needs_advertise {
             "127.0.0.1"
         } else {
@@ -180,11 +212,23 @@ impl Coordinator {
         } else {
             "0.0.0.0:0"
         };
-        self.insert_credit_job(bind, host, job_id, worker_addrs)
+        self.insert_credit_job(Some((bind, host)), job_id, worker_addrs)
             .map(Some)
     }
 }
 impl CreditServer {
+    fn start_tunnel_only() -> Self {
+        Self {
+            endpoint: ScanCreditEndpoint {
+                addr: TUNNEL_COORDINATOR_ADDR.to_owned(),
+                instance: NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed),
+            },
+            jobs: CreditJobs::default(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
     fn start(
         bind_addr: &str,
         host: &str,

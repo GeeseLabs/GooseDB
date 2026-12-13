@@ -14,6 +14,7 @@
 
 //! Worker RPC authentication context, connection pooling, and outbound RPC / shuffle push clients.
 
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::io::{self};
 use std::net::TcpStream;
@@ -26,6 +27,7 @@ use std::time::Duration;
 use exn::Exn;
 use fastant::Instant;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use super::CONNECT_TIMEOUT;
 use super::FRAME_TIMEOUT;
@@ -234,13 +236,58 @@ pub(super) fn retain_idle<T>(
 }
 
 // Bound idle connections across worker and coordinator endpoints.
+pub(crate) type TunnelCreditHandler = Arc<dyn Fn(WireMessage) -> WireMessage + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct ConnectionPool {
     idle: Mutex<Vec<IdleConnection>>,
     pub(super) mux: Mutex<Vec<(String, ConnectionScope, Arc<mux_client::Peer>)>>,
+    tunnels: RwLock<HashMap<String, Arc<super::tunnel::TunnelSession>>>,
+    credit_handlers: RwLock<HashMap<u64, TunnelCreditHandler>>,
 }
 
 impl ConnectionPool {
+    pub(super) fn register_tunnel(&self, addr: String, session: Arc<super::tunnel::TunnelSession>) {
+        self.tunnels.write().insert(addr, session);
+    }
+
+    pub(super) fn unregister_tunnel(
+        &self,
+        addr: &str,
+        session: &Arc<super::tunnel::TunnelSession>,
+    ) {
+        let mut tunnels = self.tunnels.write();
+        if tunnels
+            .get(addr)
+            .is_some_and(|existing| Arc::ptr_eq(existing, session))
+        {
+            tunnels.remove(addr);
+        }
+    }
+
+    pub(super) fn get_tunnel(&self, addr: &str) -> Option<Arc<super::tunnel::TunnelSession>> {
+        self.tunnels.read().get(addr).cloned()
+    }
+
+    pub(in super::super) fn register_tunnel_credit(
+        &self,
+        job_id: u64,
+        handler: TunnelCreditHandler,
+    ) {
+        self.credit_handlers.write().insert(job_id, handler);
+    }
+
+    pub(in super::super) fn unregister_tunnel_credit(&self, job_id: u64) {
+        self.credit_handlers.write().remove(&job_id);
+    }
+
+    pub(super) fn dispatch_tunnel_credit(&self, job_id: u64, msg: WireMessage) -> WireMessage {
+        let handler = self.credit_handlers.read().get(&job_id).cloned();
+        match handler {
+            Some(handler) => handler(msg),
+            None => WireMessage::error(goose_ir::ErrorCode::Cancelled, "Scan budget is closed"),
+        }
+    }
     pub(super) fn checkout(
         &self,
         addr: &str,
@@ -333,7 +380,7 @@ pub(in super::super) fn clear_credit_connections(job: u64) {
         .retain(|(_, owner, _, _)| owner.credit != Some(job));
 }
 
-fn prefix_worker_error(addr: &str, err: Exn<DistributedError>) -> Exn<DistributedError> {
+pub(super) fn prefix_worker_error(addr: &str, err: Exn<DistributedError>) -> Exn<DistributedError> {
     let code = err.code;
     let msg = format!("Worker {addr}: {}", err.message);
     err.raise(DistributedError::new(code, msg))
@@ -488,10 +535,10 @@ fn tcp_info_rtt_ns(_stream: &TcpStream) -> Option<u64> {
     None
 }
 
-struct ResultReceiver<'a> {
-    sink: &'a crate::engine::RootOutput,
-    pool: Arc<crate::MemoryPool>,
-    on_failure: &'a mut dyn FnMut(&DistributedError),
+pub(super) struct ResultReceiver<'a> {
+    pub(super) sink: &'a crate::engine::RootOutput,
+    pub(super) pool: Arc<crate::MemoryPool>,
+    pub(super) on_failure: &'a mut dyn FnMut(&DistributedError),
 }
 
 fn exchange_payload_typed_timed(
@@ -502,9 +549,15 @@ fn exchange_payload_typed_timed(
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
+    let pool = crate::ExecGlobalContext::current().rpc_pool();
+    if super::tunnel::is_tunnel_addr(addr) {
+        let session = pool.get_tunnel(addr).ok_or_else(|| {
+            DistributedError::transport(format!("Worker {addr}: control tunnel is not connected"))
+        })?;
+        return session.call_rpc(addr, payload, timeout, output, receive_pool);
+    }
     // Never replay a partially written request. A checkout error precedes every byte.
     let scope = ConnectionScope::current(credit_scope);
-    let pool = crate::ExecGlobalContext::current().rpc_pool();
     let (mut pooled, reused, since) = pool.send_request(addr, &scope, payload, &[])?;
     let result = (|| loop {
         let reply = pooled
@@ -701,6 +754,17 @@ pub(crate) fn push_chunk_vectored(
 
 /// A fresh, idempotent health check independent of any stale pooled socket.
 pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
+    if super::tunnel::is_tunnel_addr(addr) {
+        let session = crate::ExecGlobalContext::current()
+            .rpc_pool()
+            .get_tunnel(addr)
+            .ok_or_else(|| {
+                DistributedError::transport(format!(
+                    "Worker {addr}: control tunnel is not connected"
+                ))
+            })?;
+        return session.probe(addr);
+    }
     let mut stream = connect(addr).map_err(|e| DistributedError::transport(e.to_string()))?;
     let mut timeouts = TimeoutCache::default();
     if let Some(token) = RPC_AUTH.with(|auth| auth.borrow().clone()) {

@@ -23,6 +23,7 @@ pub(super) mod mux_client;
 mod reactor;
 #[cfg(test)]
 mod tests;
+pub mod tunnel;
 
 use std::time::Duration;
 
@@ -67,3 +68,17 @@ pub use framing::write_frame;
 pub(crate) use listener::start_listener;
 pub(crate) use listener::start_listener_with_auth;
 pub(crate) use listener::start_stage_listener;
+pub use tunnel::TUNNEL_ADDR_PREFIX;
+pub use tunnel::TUNNEL_COORDINATOR_ADDR;
+pub use tunnel::TUNNEL_FRAME_CONTROL;
+pub use tunnel::TUNNEL_FRAME_REPLY;
+pub use tunnel::TUNNEL_FRAME_REQUEST;
+pub use tunnel::TunnelSender;
+pub use tunnel::TunnelSession;
+pub use tunnel::decode_tunnel_frame;
+pub use tunnel::dispatch_coordinator_tunnel_request;
+pub use tunnel::encode_tunnel_frame;
+pub use tunnel::is_tunnel_addr;
+pub use tunnel::register_worker_tunnel;
+pub use tunnel::tunnel_coordinator_addr;
+pub use tunnel::unregister_worker_tunnel;

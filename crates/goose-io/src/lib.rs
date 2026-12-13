@@ -76,6 +76,7 @@ pub mod text_source;
 mod text_stream;
 mod uring;
 pub mod workspace;
+pub mod ws;
 
 pub use adaptive_encoder::AdaptiveEncoderConfig;
 pub use adaptive_encoder::AdaptiveParquetWriter;
