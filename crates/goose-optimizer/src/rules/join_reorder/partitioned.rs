@@ -55,7 +55,6 @@ impl HashLayout {
         Self::from_classes(&[mask])
     }
 
-    #[cfg(test)]
     fn from_classes(classes: &[HashKeys]) -> Self {
         if classes.is_empty() || classes.len() > MAX_HASH_COMPONENTS || classes.contains(&0) {
             return Self::ANY;
@@ -66,6 +65,25 @@ impl HashLayout {
             len: classes.len() as u8,
             classes: out,
         }
+    }
+
+    fn mask(self) -> HashKeys {
+        self.classes[..self.len as usize]
+            .iter()
+            .fold(0, |acc, &c| acc | c)
+    }
+
+    /// True iff every ordered component class of `self` matches some component
+    /// class in `target`, mirroring physical `Distribution::positions` subset
+    /// alignment against a parent join's required keys.
+    fn satisfies_target(self, target: Self) -> bool {
+        if self.len == 0 || target.len == 0 {
+            return false;
+        }
+        let target_slice = &target.classes[..target.len as usize];
+        self.classes[..self.len as usize]
+            .iter()
+            .all(|&class| target_slice.iter().any(|&req| class & req != 0))
     }
 
     /// Retain only slots referenced by edges leaving the current subset.
@@ -190,6 +208,24 @@ fn retain<const N: usize>(front: &mut [Witness; N], candidate: Witness, local: b
     }
 }
 
+fn expand_class(mut class: HashKeys, crossing: &[(HashKeys, HashKeys)]) -> HashKeys {
+    loop {
+        let before = class;
+        for &(lm, rm) in crossing {
+            if class & lm != 0 {
+                class |= rm;
+            }
+            if class & rm != 0 {
+                class |= lm;
+            }
+        }
+        if class == before {
+            break;
+        }
+    }
+    class
+}
+
 /// Estimate which input layout survives the pairwise physical join choice and
 /// its exchange cost under the shared `goose_ir::stats` contract. Actual worker
 /// routing is never inferred from this estimate.
@@ -229,15 +265,7 @@ fn estimated_delivery(
             if right_aligned {
                 class |= right.classes[j];
             }
-            for &(lm, rm) in crossing {
-                if class & lm != 0 {
-                    class |= rm;
-                }
-                if right_aligned && class & rm != 0 {
-                    class |= lm;
-                }
-            }
-            *dst = class;
+            *dst = expand_class(class, crossing);
         }
         HashLayout {
             len: idx.len,
@@ -246,13 +274,7 @@ fn estimated_delivery(
     } else if !crossing.is_empty() && crossing.len() <= MAX_HASH_COMPONENTS {
         let mut classes = [0; MAX_HASH_COMPONENTS];
         for (j, &(lk, rk)) in crossing.iter().enumerate() {
-            let mut class = lk | rk;
-            for &(lm, rm) in crossing {
-                if class & lm != 0 {
-                    class |= rm;
-                }
-            }
-            classes[j] = class;
+            classes[j] = expand_class(lk | rk, crossing);
         }
         HashLayout {
             len: crossing.len() as u8,
@@ -302,17 +324,32 @@ type KeyPair = ((usize, HashKeys), (usize, HashKeys));
 
 pub(super) struct Layout {
     keys: Vec<KeyPair>,
+    edge_masks: Vec<usize>,
+    leaf_layouts: Vec<HashLayout>,
+    root_target: Option<HashLayout>,
     bytes: Vec<u64>,
     row_width: f64,
     pool: JoinReorder,
 }
 
 impl Layout {
+    #[cfg(test)]
     pub(super) fn new(
         leaves: &[LogicalPlan],
         edges: &[EquiEdge],
         rows: &[f64],
         pool: JoinReorder,
+    ) -> Option<Self> {
+        Self::new_with_hints(leaves, edges, rows, pool, &[], None)
+    }
+
+    pub(super) fn new_with_hints(
+        leaves: &[LogicalPlan],
+        edges: &[EquiEdge],
+        rows: &[f64],
+        pool: JoinReorder,
+        leaf_hints: &[Option<Vec<usize>>],
+        root_target: Option<&[(usize, usize)]>,
     ) -> Option<Self> {
         // Bound crossing-edge work as well as subset count and witnesses per subset.
         if edges.len() > 32 {
@@ -331,14 +368,36 @@ impl Layout {
                     .then_some(((e.left_leaf, a), (e.right_leaf, b)))
             })
             .collect::<Option<_>>()?;
-        // With unknown leaf layouts a hash can matter to an ancestor only when a
-        // later edge uses the same output slot. Otherwise retain the row-cost plan.
-        let mut seen = HashSet::new();
-        if !slots
-            .iter()
-            .flat_map(|&(a, b)| [a, b])
-            .any(|key| !seen.insert(key))
-        {
+        let mut edge_slots = HashSet::new();
+        let mut has_reused_slot = false;
+        for &(a, b) in &slots {
+            if !edge_slots.insert(a) {
+                has_reused_slot = true;
+            }
+            if !edge_slots.insert(b) {
+                has_reused_slot = true;
+            }
+        }
+        let target_slots: HashSet<(usize, usize)> =
+            root_target.into_iter().flatten().copied().collect();
+        let has_leaf_alignment = leaf_hints.iter().enumerate().any(|(leaf, hint)| {
+            hint.as_ref().is_some_and(|cols| {
+                !cols.is_empty()
+                    && cols.len() <= MAX_HASH_COMPONENTS
+                    && cols.iter().all(|&c| {
+                        edge_slots.contains(&(leaf, c)) || target_slots.contains(&(leaf, c))
+                    })
+            })
+        });
+        let has_target_alignment = root_target.is_some_and(|target| {
+            !target.is_empty()
+                && target.len() <= MAX_HASH_COMPONENTS
+                && target.iter().any(|slot| edge_slots.contains(slot))
+        });
+        // A hash layout can save an exchange only when a slot repeats across edges,
+        // a leaf enters already partitioned on a join/target key, or an enclosing
+        // parent join requests a key produced inside this component.
+        if !(has_reused_slot || has_leaf_alignment || has_target_alignment) {
             return None;
         }
         let mut indices = HashMap::new();
@@ -357,6 +416,33 @@ impl Layout {
             .iter()
             .map(|&(a, b)| Some(((a.0, bit(a)?), (b.0, bit(b)?))))
             .collect::<Option<_>>()?;
+        let edge_masks: Vec<_> = slots
+            .iter()
+            .map(|&(a, b)| (1usize << a.0) | (1usize << b.0))
+            .collect();
+        let root_target = root_target
+            .filter(|t| !t.is_empty() && t.len() <= MAX_HASH_COMPONENTS)
+            .and_then(|target| {
+                let bits: Vec<HashKeys> = target
+                    .iter()
+                    .map(|&slot| bit(slot))
+                    .collect::<Option<_>>()?;
+                Some(HashLayout::from_classes(&bits))
+            })
+            .filter(|layout| layout.len > 0);
+        let mut leaf_layouts = vec![HashLayout::ANY; leaves.len()];
+        for (leaf, hint) in leaf_hints.iter().enumerate().take(leaves.len()) {
+            if let Some(cols) = hint
+                && !cols.is_empty()
+                && cols.len() <= MAX_HASH_COMPONENTS
+                && let Some(bits) = cols
+                    .iter()
+                    .map(|&c| indices.get(&(leaf, c)).map(|&idx| 1u64 << idx))
+                    .collect::<Option<Vec<_>>>()
+            {
+                leaf_layouts[leaf] = HashLayout::from_classes(&bits);
+            }
+        }
         let mut widths = vec![0usize; rows.len()];
         let mut bytes = vec![0u64; rows.len()];
         // The existing build/probe work model is in rows. A typical leaf row width
@@ -371,6 +457,9 @@ impl Layout {
         }
         Some(Self {
             keys,
+            edge_masks,
+            leaf_layouts,
+            root_target,
             bytes,
             row_width,
             pool,
@@ -386,15 +475,15 @@ pub(super) fn search<const N: usize>(
     layout: Option<&Layout>,
 ) -> Option<(JoinTree, f64)> {
     let keys = layout.map_or(&[][..], |layout| &layout.keys);
+    let edge_masks = layout.map_or(&[][..], |layout| &layout.edge_masks);
     let row_width = layout.map_or(1., |layout| layout.row_width);
+    let root_target = layout.and_then(|layout| layout.root_target);
+    let root_target_mask = root_target.map_or(0, HashLayout::mask);
+    let full_set = rows.len() - 1;
     let mut front = vec![[Witness::EMPTY; N]; rows.len()];
     for set in 1..rows.len() {
-        if set.is_power_of_two() {
-            front[set][0].traffic = 0.;
-            continue;
-        }
         let inside = |leaf| set & (1usize << leaf) != 0;
-        let future = keys
+        let mut future = keys
             .iter()
             .filter_map(|&(a, b)| match (inside(a.0), inside(b.0)) {
                 (true, false) => Some(a.1),
@@ -402,13 +491,21 @@ pub(super) fn search<const N: usize>(
                 _ => None,
             })
             .fold(0, |mask, bit| mask | bit);
+        future |= root_target_mask;
+        if set.is_power_of_two() {
+            let leaf = set.trailing_zeros() as usize;
+            front[set][0].hash =
+                layout.map_or(HashLayout::ANY, |l| l.leaf_layouts[leaf].project(future));
+            front[set][0].traffic = 0.;
+            continue;
+        }
         let mut winners = [Witness::EMPTY; N];
         for (left, right) in connected_splits(set, neighbors) {
             if front[left][0].traffic.is_finite() && front[right][0].traffic.is_finite() {
                 let mut crossing = [(0u64, 0u64); 32];
                 let mut crossing_len = 0usize;
-                for &(a, b) in keys {
-                    if !inside(a.0) || !inside(b.0) {
+                for (&(a, b), &mask) in keys.iter().zip(edge_masks) {
+                    if set & mask != mask {
                         continue;
                     }
                     let pair = match (left & (1 << a.0) != 0, left & (1 << b.0) != 0) {
@@ -443,11 +540,25 @@ pub(super) fn search<const N: usize>(
                                 layout.pool,
                             )
                         });
+                        let exit_cost = if set == full_set {
+                            match (layout, root_target) {
+                                (Some(layout), Some(target)) if !hash.satisfies_target(target) => {
+                                    goose_ir::stats::repartition_exchange_cost(
+                                        layout.bytes[set],
+                                        layout.pool.broadcast_threshold,
+                                        layout.pool.workers,
+                                    ) as f64
+                                }
+                                _ => 0.0,
+                            }
+                        } else {
+                            0.0
+                        };
                         retain(
                             &mut winners,
                             Witness {
                                 hash: hash.project(future),
-                                traffic: l.traffic + r.traffic + work + net as f64,
+                                traffic: l.traffic + r.traffic + work + net as f64 + exit_cost,
                                 left_set: left,
                                 left_variant: li,
                                 right_variant: ri,
@@ -1509,6 +1620,216 @@ mod tests {
         assert!(
             is_fact_outside,
             "subset alignment must join (d1 ⋈ d2) before composite join with fact, got {tree_sub}"
+        );
+    }
+
+    #[test]
+    fn diamond_equality_expands_both_sides_in_estimated_delivery() {
+        let a: HashKeys = 1 << 0;
+        let b: HashKeys = 1 << 1;
+        let x: HashKeys = 1 << 2;
+        let network = JoinReorder {
+            workers: 4,
+            broadcast_threshold: 0,
+        };
+        // Unaligned repartition on diamond crossing [(a, x), (b, x)]: a = x AND b = x implies
+        // a, b, and x all share the same partition equivalence class.
+        let (delivered, cost) = estimated_delivery(
+            HashLayout::ANY,
+            HashLayout::ANY,
+            &[(a, x), (b, x)],
+            500,
+            400,
+            network,
+        );
+        assert_eq!(cost, 900);
+        assert_eq!(delivered, HashLayout::from_classes(&[a | b | x, a | b | x]));
+
+        // Left-aligned on `a` also discovers `b` via the shared right key `x`.
+        let (aligned_del, aligned_cost) = estimated_delivery(
+            HashLayout::single(a),
+            HashLayout::ANY,
+            &[(a, x), (b, x)],
+            500,
+            400,
+            network,
+        );
+        assert_eq!(aligned_cost, 400);
+        assert_eq!(aligned_del, HashLayout::single(a | b | x));
+    }
+
+    #[test]
+    fn leaf_hints_and_root_target_drive_left_semi_anti_colocation_in_join_reorder() {
+        let fact = scan_plan("fact", &[("k1", DataType::Int64), ("k2", DataType::Int64)]);
+        let d1 = scan_plan("d1", &[("d1_k", DataType::Int64)]);
+        let d2 = scan_plan("d2", &[("d2_k", DataType::Int64)]);
+        let r_left = scan_plan("r_left", &[("rl_k", DataType::Int64)]);
+        let tiny = scan_plan("tiny", &[("t_k", DataType::Int64)]);
+
+        let stats = MapStats::new(&[
+            ("fact", 10_000, &[("k1", 10_000), ("k2", 10_000)]),
+            ("d1", 10_000, &[("d1_k", 10_000)]),
+            ("d2", 10_000, &[("d2_k", 10_000)]),
+            ("r_left", 10_000, &[("rl_k", 10_000)]),
+            ("tiny", 8, &[("t_k", 8)]),
+        ]);
+        let rule_no_bcast = JoinReorder {
+            workers: 4,
+            broadcast_threshold: 0,
+        };
+
+        // 1. Top-down root_target from enclosing Left / LeftSemi / LeftAnti join: ((fact ⋈ d1 on
+        //    k1) ⋈ d2 on k2) feeding LeftAnti(on k1) must reorder the inner component so d1 (k1)
+        //    joins LAST, delivering Hash([k1]) to avoid repartitioning the entire inner result
+        //    before LeftAnti.
+        let inner_bad_order = inner_join(
+            inner_join(fact.clone(), d1.clone(), "k1", "d1_k"),
+            d2.clone(),
+            "k2",
+            "d2_k",
+        );
+        for parent_kind in [JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti] {
+            let parent_schema = if parent_kind == JoinType::Left {
+                inner_bad_order.schema().merge(&r_left.schema())
+            } else {
+                inner_bad_order.schema()
+            };
+            let plan = LogicalPlan::Join {
+                left: Box::new(inner_bad_order.clone()),
+                right: Box::new(r_left.clone()),
+                join_type: parent_kind,
+                on: vec![(col("k1"), col("rl_k"))],
+                filter: None,
+                schema: parent_schema,
+            };
+            let (reordered, _) = rule_no_bcast.search(plan, Some(&stats), None).unwrap();
+            let LogicalPlan::Join { left: outer_l, .. } = &reordered else {
+                panic!("expected outer {parent_kind:?} join");
+            };
+            // Unwrap optional root Project to inspect top inner join keys.
+            let top_inner = match outer_l.as_ref() {
+                LogicalPlan::Project { input, .. } => input.as_ref(),
+                other => other,
+            };
+            let LogicalPlan::Join { on: top_on, .. } = top_inner else {
+                panic!("expected inner join under {parent_kind:?}");
+            };
+            let uses_k1 = top_on
+                .iter()
+                .any(|(l, r)| l.to_string().contains("k1") || r.to_string().contains("k1"));
+            assert!(
+                uses_k1,
+                "enclosing {parent_kind:?} on k1 must pull k1 join to top of inner component, got {top_on:?}"
+            );
+        }
+
+        // 2. Top-down target flows THROUGH a broadcastable LeftJoin(tiny) into the inner component.
+        let rule_with_bcast = JoinReorder {
+            workers: 4,
+            broadcast_threshold: 4_096,
+        };
+        let through_tiny_schema = inner_bad_order.schema().merge(&tiny.schema());
+        let through_tiny = LogicalPlan::Join {
+            left: Box::new(inner_bad_order),
+            right: Box::new(tiny),
+            join_type: JoinType::Left,
+            on: vec![(col("k2"), col("t_k"))],
+            filter: None,
+            schema: through_tiny_schema.clone(),
+        };
+        let wrapped_anti = LogicalPlan::Join {
+            left: Box::new(through_tiny),
+            right: Box::new(r_left.clone()),
+            join_type: JoinType::LeftAnti,
+            on: vec![(col("k1"), col("rl_k"))],
+            filter: None,
+            schema: through_tiny_schema,
+        };
+        let (reordered_through, _) = rule_with_bcast
+            .search(wrapped_anti, Some(&stats), None)
+            .unwrap();
+        let LogicalPlan::Join { left: mid_left, .. } = &reordered_through else {
+            panic!("expected outer LeftAnti");
+        };
+        let LogicalPlan::Join {
+            left: inner_root, ..
+        } = mid_left.as_ref()
+        else {
+            panic!("expected middle broadcast LeftJoin");
+        };
+        let top_inner = match inner_root.as_ref() {
+            LogicalPlan::Project { input, .. } => input.as_ref(),
+            other => other,
+        };
+        let LogicalPlan::Join { on: top_on, .. } = top_inner else {
+            panic!("expected inner join under broadcast LeftJoin");
+        };
+        assert!(
+            top_on
+                .iter()
+                .any(|(l, r)| l.to_string().contains("k1") || r.to_string().contains("k1")),
+            "target k1 must flow through broadcastable LeftJoin into inner component, got {top_on:?}"
+        );
+
+        // 3. Bottom-up leaf_hints from LeftJoin leaf: ((fact LEFT JOIN r_left ON k1) ⋈ d2 ON k2) ⋈
+        //    d1 ON k1 must join d1 FIRST to reuse the incoming Hash([k1]) layout of the LeftJoin
+        //    leaf.
+        let left_leaf_schema = fact.schema().merge(&r_left.schema());
+        let left_leaf = LogicalPlan::Join {
+            left: Box::new(fact),
+            right: Box::new(r_left),
+            join_type: JoinType::Left,
+            on: vec![(col("k1"), col("rl_k"))],
+            filter: None,
+            schema: left_leaf_schema,
+        };
+        let cx_dist = Context {
+            stats: Some(&stats),
+            pool: rule_no_bcast,
+            admission: false,
+            trace: None,
+        };
+        assert_eq!(
+            estimated_leaf_layout(&left_leaf, cx_dist, &HashMap::new(), &HashMap::new()),
+            Some(vec![0]),
+            "LeftJoin leaf must expose left join key slot 0 as incoming hash layout"
+        );
+        // 4. Single-gather barriers (Limit / Sort / TopN) and global Distinct must stop layout
+        //    propagation instead of pretending Hash partitioning survives them.
+        let limited_leaf = LogicalPlan::Limit {
+            input: Box::new(left_leaf.clone()),
+            skip: 0,
+            fetch: Some(100),
+        };
+        assert_eq!(
+            estimated_leaf_layout(&limited_leaf, cx_dist, &HashMap::new(), &HashMap::new()),
+            None
+        );
+        let distinct_leaf = LogicalPlan::Distinct {
+            input: Box::new(left_leaf.clone()),
+        };
+        assert_eq!(
+            estimated_leaf_layout(&distinct_leaf, cx_dist, &HashMap::new(), &HashMap::new()),
+            None
+        );
+
+        let bottom_up_plan = inner_join(inner_join(left_leaf, d2, "k2", "d2_k"), d1, "k1", "d1_k");
+        let (reordered_bu, _) = rule_no_bcast
+            .search(bottom_up_plan, Some(&stats), None)
+            .unwrap();
+        let top_bu = match &reordered_bu {
+            LogicalPlan::Project { input, .. } => input.as_ref(),
+            other => other,
+        };
+        let LogicalPlan::Join { on: bu_top_on, .. } = top_bu else {
+            panic!("expected top inner join");
+        };
+        // Top join should now be on k2 (meaning k1 joined FIRST with the LeftJoin leaf).
+        assert!(
+            bu_top_on
+                .iter()
+                .any(|(l, r)| l.to_string().contains("k2") || r.to_string().contains("k2")),
+            "incoming Hash([k1]) from LeftJoin leaf must join d1(k1) before d2(k2), top_on={bu_top_on:?}"
         );
     }
 }

@@ -1105,3 +1105,159 @@ fn composite_key_logical_reorder_matches_physical_colocation_and_parity() {
         );
     }
 }
+
+#[test]
+fn left_semi_anti_probe_distribution_and_multitable_reorder_parity() {
+    let make_table =
+        |name: &str, prefix: &str, shift: i64| -> (String, Arc<dyn TableSource>, LogicalPlan) {
+            let schema = Schema::new(vec![
+                Field::new(format!("{prefix}_k1"), DataType::Int64, true),
+                Field::new(format!("{prefix}_k2"), DataType::Int64, true),
+                Field::new(format!("{prefix}_v"), DataType::Int64, true),
+            ]);
+            let mut batches = Vec::new();
+            for chunk in (0..48i64).collect::<Vec<_>>().chunks(8) {
+                let mut k1 = Vec::with_capacity(chunk.len());
+                let mut k2 = Vec::with_capacity(chunk.len());
+                let mut v = Vec::with_capacity(chunk.len());
+                for &i in chunk {
+                    k1.push(if i % 11 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64((i + shift) % 7)
+                    });
+                    k2.push(if i % 13 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64((i * 3 + shift) % 5)
+                    });
+                    v.push(ScalarValue::Int64(i * 10 + shift));
+                }
+                let batch = RowVector::new(
+                    Arc::new(schema.clone()),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &k1).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
+                    ],
+                )
+                .unwrap();
+                batches.push(batch);
+            }
+            let src: Arc<dyn TableSource> =
+                Arc::new(MemoryTableSource::new(name, schema.clone(), batches));
+            let scan = LogicalPlan::TableScan(TableScanSpec::new(name, schema));
+            (name.to_owned(), src, scan)
+        };
+
+    let (nf, sf, fact) = make_table("fact", "f", 0);
+    let (n1, s1, d1) = make_table("d1", "d1", 1);
+    let (n2, s2, d2) = make_table("d2", "d2", 2);
+    let (nr, sr, ext) = make_table("ext", "e", 3);
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(nf, sf);
+    catalog.insert(n1, s1);
+    catalog.insert(n2, s2);
+    catalog.insert(nr, sr);
+    let stats = CatalogStats(&catalog);
+
+    let join = |left: LogicalPlan,
+                right: LogicalPlan,
+                join_type: JoinType,
+                lk: &str,
+                rk: &str|
+     -> LogicalPlan {
+        let schema = match join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti => left.schema(),
+            _ => left.schema().merge(&right.schema()),
+        };
+        LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type,
+            on: vec![(col(lk), col(rk))],
+            filter: None,
+            schema,
+        }
+    };
+
+    // Case 1 (Top-down LeftAnti target): ((fact ⋈ d1 on k1) ⋈ d2 on k2) LEFT ANTI JOIN ext on k1.
+    // Un-reordered needs 6 Hash exchanges (k1 -> k2 -> k1). Reordering pulls k1 to the top of
+    // the inner component, cutting Hash exchanges from 6 to 5.
+    let top_down = join(
+        join(
+            join(fact.clone(), d1.clone(), JoinType::Inner, "f_k1", "d1_k1"),
+            d2.clone(),
+            JoinType::Inner,
+            "f_k2",
+            "d2_k2",
+        ),
+        ext.clone(),
+        JoinType::LeftAnti,
+        "f_k1",
+        "e_k1",
+    );
+
+    // Case 2 (Bottom-up LeftJoin leaf): ((fact LEFT JOIN ext on k1) ⋈ d2 on k2) ⋈ d1 on k1.
+    // Un-reordered breaks Hash([k1]) with d2(k2) then re-hashes to k1 (6 Hash exchanges).
+    // Reordering consumes Hash([k1]) from the LeftJoin leaf with d1 first (5 Hash exchanges).
+    let bottom_up = join(
+        join(
+            join(fact, ext, JoinType::Left, "f_k1", "e_k1"),
+            d2,
+            JoinType::Inner,
+            "f_k2",
+            "d2_k2",
+        ),
+        d1,
+        JoinType::Inner,
+        "f_k1",
+        "d1_k1",
+    );
+
+    let cfg_1w = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::Local);
+    let mut cfg_4w = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_4w.broadcast_threshold_bytes = 0;
+
+    for (label, logical) in [("top_down_anti", top_down), ("bottom_up_left", bottom_up)] {
+        let unopt_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+            .plan_for_workers(&logical, 4)
+            .unwrap();
+        assert_eq!(
+            count_exchanges_by_kind(&unopt_4w),
+            (0, 6),
+            "{label}: un-reordered baseline should incur 6 Hash exchanges:\n{}",
+            unopt_4w.display_tree()
+        );
+
+        let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+            .plan_for_workers(&logical, 1)
+            .unwrap();
+        assert_eq!(count_exchanges(&plan_1w), 0);
+        let (batches_1w, _) = Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap();
+        let expected = extract_sorted_rows(&batches_1w);
+
+        let optimized = goose_optimizer::Optimizer::for_worker_pool(4, 0)
+            .optimize_with_stats(logical.clone(), Some(&stats))
+            .unwrap();
+        let plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+            .plan_for_workers(&optimized, 4)
+            .unwrap();
+        crate::distributed::verify_plan_layouts(&plan_4w, 4, &catalog)
+            .unwrap_or_else(|e| panic!("{label}: verify_plan_layouts failed: {e}"));
+        assert_eq!(
+            count_exchanges_by_kind(&plan_4w),
+            (0, 5),
+            "{label}: distributed JoinReorder must eliminate 1 Hash exchange (6 -> 5):\n{}",
+            plan_4w.display_tree()
+        );
+
+        let (batches_4w, _) = Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap();
+        let actual = extract_sorted_rows(&batches_4w);
+        assert_eq!(actual, expected, "{label}: 1w vs 4w parity mismatch");
+    }
+}

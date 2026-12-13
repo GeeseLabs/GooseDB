@@ -83,8 +83,8 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=16 ex=8(H:6,B:1,S:1,RR:0) joins=[RSemi(k=1,b=R,H(1):Join+H(1):Join), Inner(k=2,b=R,Agg(F)+H(2):Join), LSemi(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] sort
 === Q21 ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LSemi(k=1,b=L:Wit,Join+Scan(lineitem)), LAnti(k=1,b=L:Wit,Join+Scan(lineitem)), Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(lineitem)+Scan(orders)), Inner(k=1,b=R,Scan(supplier)+Scan(nation))] aggs=[S] topn
-  w=4  ex=10(H:8,B:1,S:1,RR:0) joins=[LSemi(k=1,b=R,Join+H(1):lineitem), LAnti(k=1,b=R,H(1):Join+H(1):lineitem), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):lineitem+H(1):orders), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] topn
-  w=16 ex=10(H:8,B:1,S:1,RR:0) joins=[LSemi(k=1,b=R,Join+H(1):lineitem), LAnti(k=1,b=R,H(1):Join+H(1):lineitem), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):lineitem+H(1):orders), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] topn
+  w=4  ex=9(H:7,B:1,S:1,RR:0) joins=[LSemi(k=1,b=R,Join+H(1):lineitem), LAnti(k=1,b=R,Join+H(1):lineitem), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] topn
+  w=16 ex=9(H:7,B:1,S:1,RR:0) joins=[LSemi(k=1,b=R,Join+H(1):lineitem), LAnti(k=1,b=R,Join+H(1):lineitem), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] topn
 === Q22 ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LAnti(k=1,b=L:Mem,Join+Scan(orders)), Single(k=0,b=R,Cte+Agg(S))] aggs=[S,S] cte=(defs:1,refs:[Any,Any]) sort
   w=4  ex=6(H:3,B:1,S:2,RR:0) joins=[LAnti(k=1,b=R,H(1):Join+H(1):orders), Single(k=0,b=R,Cte+B:Agg(F))] aggs=[F,P,F,P] cte=(defs:1,refs:[Any,Any]) sort

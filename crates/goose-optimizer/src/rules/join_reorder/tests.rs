@@ -310,6 +310,7 @@ fn missing_key_multiplicity_plans() {
             },
             &HashMap::new(),
             &HashMap::new(),
+            &[],
         )
         .unwrap()
         .data;
@@ -345,6 +346,7 @@ fn binary_unmeasured_join_reports_point_risk_and_an_independent_bound() {
         },
         &HashMap::new(),
         &HashMap::new(),
+        &[],
     )
     .unwrap()
     .data;
@@ -402,6 +404,7 @@ fn cte_literal_count_and_limit_bound_an_unmeasured_composite_join() {
         },
         &HashMap::new(),
         &HashMap::new(),
+        &[],
     )
     .unwrap();
     let text = trace.into_inner().text;
