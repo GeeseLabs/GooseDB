@@ -38,6 +38,7 @@ GooseDB 是使用 Rust 编写的分析型 SQL 引擎。同一套核心执行引�
 - **`goose-sql`**：SQL 词法/语法解析器与目录绑定器。本身保持纯内存确定性，但因持有语法解析器依赖而与执行核心分离。
 - **`goose-io`**：Parquet、Apache Iceberg、CSV/JSON 与原生 `.goose` 格式读写、基于 OpenDAL 的对象存储客户端、多级缓存、云凭据链以及声明式 `Goosefile` 解析。它是全工作区唯一允许依赖 OpenDAL、缓存库、Arrow/Parquet 与压缩编解码器的 Crate，且严禁反向依赖规划器或执行器。
 - **`goose-dataframe`**：进程内嵌入层——提供 `Database` / `Session` 流式 API、共享内存分配器以及稳定的 12 符号 C11 ABI（`goose.h`），负责将核心层与 `goose-io` 组装在一起。→ [进程内嵌入与 C11 ABI (EN)](/architecture/embedding)
+- **`goose-cabi`** 将 `goose-dataframe` 的 C 接口链接为动态库和静态库。
 - **`goose-control`**：无状态集群控制面——提供 HTTP `/api/v1/jobs` 服务、Worker 成员管理与弹性扩缩容、Prometheus 指标以及单文件离线 Web Console。→ [Coordinator 服务与 CLI (EN)](/architecture/coordinator)
 - **`goose-cli`**：单一 `goose` 命令行可执行文件及其全部子命令（`sql`、`serve`、`worker`、`profile`、`job`、`workspace`、`config`）。
 

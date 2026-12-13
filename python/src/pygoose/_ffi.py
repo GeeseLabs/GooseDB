@@ -126,7 +126,7 @@ def find_library_path() -> Path | None:
     candidates = [package / "_lib" / name]
     # An installed wheel can live at any depth. Only walk up for a source checkout.
     for parent in package.parents:
-        if (parent / "crates" / "goose-dataframe" / "Cargo.toml").is_file():
+        if (parent / "crates" / "goose-cabi" / "Cargo.toml").is_file():
             candidates.extend(parent / "target" / profile / name for profile in ("release", "debug"))
             break
     for path in candidates:
@@ -144,7 +144,7 @@ def _library_path() -> Path:
         }.get(sys.platform, "libgoose_dataframe.so")
         raise GooseError(
             f"Could not find {name}. Set GOOSE_LIB_PATH or run "
-            "cargo build --release --locked -p goose-dataframe in the Goose checkout."
+            "cargo build --release --locked -p goose-cabi in the Goose checkout."
         )
     return path
 

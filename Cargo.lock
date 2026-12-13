@@ -1339,6 +1339,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-cabi"
+version = "0.1.0"
+dependencies = [
+ "goose-dataframe",
+]
+
+[[package]]
 name = "goose-cli"
 version = "0.1.0"
 dependencies = [

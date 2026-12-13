@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 构建动态库与静态库（头文件位于 `crates/goose-dataframe/include/goose.h`）：
 
 ```sh
-cargo build --locked --release -p goose-dataframe
+cargo build --locked --release -p goose-cabi
 # 或在无本地 Rust 环境下使用 Docker 导出 Linux 库文件与头文件：
 docker build --target cabi --output dist .
 ```

@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Build `libgoose_dataframe` from source or export Linux artifacts via Docker:
 
 ```sh
-cargo build --locked --release -p goose-dataframe
+cargo build --locked --release -p goose-cabi
 docker build --target cabi --output dist .   # exports Linux libgoose_dataframe.{so,a} + goose.h
 ```
 

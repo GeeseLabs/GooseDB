@@ -46,6 +46,7 @@ The rule behind the split: **the engine core never touches the outside world.** 
 - **`goose-sql`**: parser and binder. Pure, but kept apart from the core because it owns the grammar dependencies.
 - **`goose-io`**: Parquet, Iceberg, CSV/JSON and the native `.goose` format; object stores through OpenDAL; the cache; credentials and authentication; the workspace file (`Goosefile`). It is the only crate allowed to use OpenDAL, the cache and the compression libraries. It may use the core data crates, but not the planner or executor.
 - **`goose-dataframe`**: the embeddable API: databases, sessions, streaming results and the C ABI (`goose.h`). It wires the core to `goose-io`. → [Embedding API](docs/architecture/embedding.md)
+- **`goose-cabi`** links the shared and static C libraries from the exports in `goose-dataframe`.
 - **`goose-control`**: the coordinator service — HTTP job API, cluster membership, metrics, the web console. → [Coordinator service and CLI](docs/architecture/coordinator.md)
 - **`goose-cli`**: the single `goose` binary and its subcommands.
 

@@ -17,6 +17,16 @@ rustup toolchain install nightly --profile minimal --component rustfmt
 cargo install --locked hawkeye cargo-deny taplo-cli typos-cli
 ```
 
+## Building locally
+
+Use `cargo build -p goose-cli` for the CLI and `cargo build -p goose-dataframe` for the Rust library. The `goose-cabi` package links the shared and static C libraries for C and Python callers. Select both packages in one command to build the CLI and C libraries with a common set of dependency features.
+
+```sh
+cargo build --locked -p goose-cli -p goose-cabi --timings
+```
+
+Open `target/cargo-timings/cargo-timing.html` to see which crates block downstream work. For a cold build, set `CARGO_TARGET_DIR` to an empty directory and look for the report there.
+
 ## Verification Gates
 
 Run all workspace checks before opening a pull request (CI runs these alongside C ABI packaging verification and quick benchmarks):
@@ -29,7 +39,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 RUSTFLAGS="-D warnings" cargo x test
 RUSTUP_TOOLCHAIN=1.98.0 RUSTFLAGS="-D warnings" cargo x check
 cargo x bench --quick
-cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
+cargo build --locked -p goose-cli -p goose-cabi && ./scripts/verify-release.sh target/debug
 ```
 
 Pull requests that only change `docs/` (or `scripts/bench/export_site_json.py`) skip the engine gates in CI. They still run `typos`, `hawkeye check`, `cargo x policy` and the documentation site build, and every gate job still reports so required checks are satisfied. Pushes to `main` always run the full suite.
@@ -223,6 +233,7 @@ The policy also checks normal dependencies against the crate boundaries below. `
 - `goose-control`: `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` only.
 - Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-schema`, `parquet`, and every `IO_ONLY` crate.
 - `goose-io`: Exclusively owns the `IO_ONLY` crates (and isolates `arrow-*` and `parquet`). Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
+- `goose-cabi`: `goose-dataframe` only. Keep the `cdylib` and `staticlib` targets here so Rust consumers only build an rlib.
 - `goose-dataframe` owns the Rust allocator shared by the CLI and embedded library. Linux glibc on x86-64 and arm64 uses prefixed jemalloc. macOS and other targets use the system allocator. This crate must not depend on `goose-control` or `goose-cli`.
 - `goose-control`: Must not depend on `goose-cli` or `IO_ONLY` crates.
 - Test-only fixtures in `goose-io` (`SimulatedObjectStore`, the credential rotation fixture) compile only under `cfg(test)` or the `test-utils` / `credential-test-fixtures` features. Enable those features from `[dev-dependencies]`, or from `goose-bench`, never from a crate that ships. Workspace test runs enable them through dev-dependencies; run `cargo test -p goose-io --features test-utils` to include the simulated-store integration suites when testing `goose-io` alone.

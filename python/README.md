@@ -9,7 +9,7 @@ Platform wheels (`py3-none-manylinux_2_28_*`, `py3-none-macosx_14_0_arm64`) bund
 ```sh
 uv pip install pygoose                                 # from PyPI (equivalent: pip install pygoose)
 uv pip install ./pygoose-<version>-py3-none-<platform>.whl   # prebuilt wheel
-cargo build --release --locked -p goose-dataframe && uv pip install -e ./python   # from source
+cargo build --release --locked -p goose-cabi && uv pip install -e ./python   # from source
 ```
 
 Lookup order: `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.

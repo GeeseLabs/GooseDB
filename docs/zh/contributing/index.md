@@ -31,7 +31,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 RUSTFLAGS="-D warnings" cargo x test
 RUSTUP_TOOLCHAIN=1.98.0 RUSTFLAGS="-D warnings" cargo x check
 cargo x bench --quick
-cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
+cargo build --locked -p goose-cli -p goose-cabi && ./scripts/verify-release.sh target/debug
 ```
 
 - **依赖与纯净度门禁（`cargo x policy`）**：校验全部 13 个工作区 Crate 的直接依赖白名单（确保核心层零 I/O，并将 OpenDAL、缓存与编解码依赖严格隔离在 `goose-io` 内）、单一宿主系统访问边界（`goose_ir::GlobalContext`）、库代码零 `println!`/`eprintln!` 与零 `Result<_, String>`，以及 Clean-Sheet 源码与文档措辞规范。跨 Crate 引入依赖前请先阅读 [系统架构总览](/zh/architecture/) 与 [Crate 依赖边界 (EN)](/architecture/crates)。
