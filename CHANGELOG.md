@@ -28,6 +28,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Parallel hash joins initialize large integer membership bitmaps in contiguous ranges before setting individual bits. This reduces page fault overhead when filtering 30 million rows against 2.67 million distinct keys spread over 200 million values.
 
+- Parallel hash join builds now write concatenated fixed-width and UTF-8 columns directly into uninitialized 64-byte aligned buffers across workers and initialize outer/right-semi build-match flags in parallel, removing single-threaded pre-zeroing page faults on large build tables.
+
 - Correlated `EXISTS` expressions with a single dense integer equality key and no additional join predicate can use a bitmap. Duplicate keys share one bit, so these checks no longer need to store a row number for every match.
 
 - Multi-column hash aggregations dynamically pack non-negative `Int32`/`Date32`/`UInt32` keys into 31-bit fields so nullable 32-bit pairs fit in 64-bit `Words::Small` storage (widening to 128-bit only if bit 31 is set), pre-size raw-row radix partitions in a single step when Phase-1 cross-driver merges remain high-cardinality, and skip temporary gather allocations on all-null outer-join probe batches.
