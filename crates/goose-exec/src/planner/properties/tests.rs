@@ -748,22 +748,22 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         filter: None,
         schema: ab_schema.clone(),
     };
-    let abd_schema = ab_schema.merge(&dim.schema());
-    let abd_join = L::Join {
+    let ab_dim_schema = ab_schema.merge(&dim.schema());
+    let ab_dim_join = L::Join {
         left: Box::new(ab_join),
         right: Box::new(dim),
         join_type: JoinType::Inner,
         on: vec![(col("a_dk"), col("d_dk"))],
         filter: None,
-        schema: abd_schema.clone(),
+        schema: ab_dim_schema.clone(),
     };
     let top_bcast_chain = L::Join {
-        left: Box::new(abd_join),
+        left: Box::new(ab_dim_join),
         right: Box::new(c.clone()),
         join_type: JoinType::Inner,
         on: vec![(col("a_k1"), col("c_k1"))],
         filter: None,
-        schema: abd_schema.merge(&c.schema()),
+        schema: ab_dim_schema.merge(&c.schema()),
     };
     let p1 = PhysicalPlanner::new(&cfg_1w, &catalog)
         .plan_for_workers(&top_bcast_chain, 1)
@@ -934,5 +934,38 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         vec![HashAggMode::Single],
         "Aggregate whose input is already Hash([k1, k2]) must stay Single when k1 narrowing is rejected:\n{}",
         s4.display_tree()
+    );
+
+    // Case 4: RightSemi outputs `r_schema` directly (slots `0..r_schema.len()`), so parent
+    // preference on `b_k1` must map onto the right join key rather than left slot 0.
+    let rs_schema = catalog["tb"].schema().clone();
+    let rs_inner = L::Join {
+        left: Box::new(a),
+        right: Box::new(L::TableScan(TableScanSpec::new("tb", rs_schema.clone()))),
+        join_type: JoinType::RightSemi,
+        on: vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
+        filter: None,
+        schema: rs_schema.clone(),
+    };
+    let rs_top = L::Join {
+        left: Box::new(rs_inner),
+        right: Box::new(L::TableScan(TableScanSpec::new(
+            "tc",
+            catalog["tc"].schema().clone(),
+        ))),
+        join_type: JoinType::Inner,
+        on: vec![(col("b_k1"), col("c_k1"))],
+        filter: None,
+        schema: rs_schema.merge(catalog["tc"].schema()),
+    };
+    let rs4 = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
+        .plan_for_workers(&rs_top, 4)
+        .unwrap();
+    verify_plan_layouts(&rs4, 4, &catalog).unwrap();
+    assert_eq!(
+        count_exchanges(&rs4),
+        (0, 3),
+        "RightSemi must map output slot 0 onto right key b_k1 and eliminate parent left Hash exchange:\n{}",
+        rs4.display_tree()
     );
 }

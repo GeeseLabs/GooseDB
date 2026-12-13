@@ -680,8 +680,18 @@ pub(crate) fn distribution_from_children(
                     let source_slot = column_index(key, source);
                     (0..schema.len())
                         .filter(|&out| {
-                            let (l, r) =
-                                join_input_slots(out, ls.len(), output_projection.as_ref());
+                            let (l, r) = if matches!(
+                                plan,
+                                P::HashJoin {
+                                    join_type: JoinType::RightSemi,
+                                    ..
+                                }
+                            ) && output_projection.is_none()
+                            {
+                                (None, Some(out))
+                            } else {
+                                join_input_slots(out, ls.len(), output_projection.as_ref())
+                            };
                             source_slot.is_some_and(|i| {
                                 if right_owner {
                                     r == Some(i)
