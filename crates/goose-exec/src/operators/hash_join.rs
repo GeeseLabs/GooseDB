@@ -82,6 +82,20 @@ pub(crate) fn emits_build_after_probe(join_type: JoinType) -> bool {
     )
 }
 
+/// The consumer also needs working space to replay its probe. Use the
+/// same floor when deciding whether to move replayable exchange frames.
+pub(crate) const REPLAY_HEADROOM_DIVISOR: usize = 10;
+
+/// Estimate a regular chained lookup, excluding optional parallel scratch.
+/// Direct and bitset lookups can be smaller. This only guides cache eviction.
+pub(crate) fn estimated_replay_join_bytes(rows: usize, row_width: usize) -> Option<usize> {
+    let slots = hash_bucket_count(rows).ok()?;
+    let index = slots.checked_mul(size_of::<u32>())?;
+    let entry = row_width.checked_add(size_of::<u64>() + size_of::<u32>())?;
+    let table = rows.checked_mul(entry)?.checked_add(index)?;
+    table.checked_add(table.div_ceil(REPLAY_HEADROOM_DIVISOR - 1))
+}
+
 pub(super) fn hash_bucket_count(rows: usize) -> exn::Result<usize, ExecError> {
     rows.checked_mul(2)
         .and_then(|count| count.max(16).checked_next_power_of_two())
