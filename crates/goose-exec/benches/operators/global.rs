@@ -29,10 +29,10 @@ use goose_ir::col_typed;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+const ROWS: usize = 4096;
+
 #[divan::bench(args = [AggFunc::AnyValue, AggFunc::BoolAnd, AggFunc::BoolOr], sample_count = 15, sample_size = 1)]
 fn nullable(bencher: Bencher, func: AggFunc) {
-    const ROWS: usize = 4096;
-    let batches = if super::smoke() { 2 } else { 64 };
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Boolean, true)]));
     let values = (0..ROWS)
         .map(|i| {
@@ -53,7 +53,62 @@ fn nullable(bencher: Bencher, func: AggFunc) {
         order_by: vec![],
         data_type: DataType::Boolean,
     };
-    let agg = Aggregation::new(vec![], &[expr], &schema, schema.clone(), 1, None);
+    run(bencher, expr, batch, ScalarValue::Boolean(true));
+}
+
+#[divan::bench(args = [AggFunc::ArgMin, AggFunc::ArgMax], sample_count = 15, sample_size = 1)]
+fn extrema(bencher: Bencher, func: AggFunc) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("v", DataType::Int64, true),
+        Field::new("k", DataType::Float64, true),
+    ]));
+    let column = |ty: DataType, period, value: fn(usize) -> ScalarValue| {
+        let values = (0..ROWS)
+            .map(|i| {
+                if i % period == 0 {
+                    ScalarValue::Null(ty.clone())
+                } else {
+                    value(i)
+                }
+            })
+            .collect::<Vec<_>>();
+        Arc::new(Vector::from_scalars(&ty, &values).unwrap())
+    };
+    let batch = RowVector::new(
+        schema,
+        vec![
+            column(DataType::Int64, 7, |i| ScalarValue::Int64(i as i64)),
+            column(DataType::Float64, 13, |i| ScalarValue::Float64(i as f64)),
+        ],
+    )
+    .unwrap();
+    let expr = Expr::Aggregate {
+        func,
+        args: vec![
+            col_typed(None, "v", DataType::Int64),
+            col_typed(None, "k", DataType::Float64),
+        ],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Int64,
+    };
+    let expected = if func == AggFunc::ArgMin {
+        1
+    } else {
+        ROWS as i64 - 2
+    };
+    run(bencher, expr, batch, ScalarValue::Int64(expected));
+}
+
+fn run(bencher: Bencher, expr: Expr, batch: RowVector, expected: ScalarValue) {
+    let batches = if super::smoke() { 2 } else { 64 };
+    let output = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        expected.data_type(),
+        true,
+    )]));
+    let agg = Aggregation::new(vec![], &[expr], &batch.schema, output, 1, None);
     let ingest = |driver: &mut _| {
         for _ in 0..batches {
             agg.ingest(driver, &batch);
@@ -64,10 +119,7 @@ fn nullable(bencher: Bencher, func: AggFunc) {
     let output = agg.finalize(vec![driver], ROWS);
     assert_eq!(output.len(), 1);
     assert_eq!(output[0].num_rows, 1);
-    assert_eq!(
-        output[0].column(0).get_scalar(0),
-        ScalarValue::Boolean(true)
-    );
+    assert_eq!(output[0].column(0).get_scalar(0), expected);
     bencher
         .counter(ItemsCount::new(ROWS * batches))
         .with_inputs(|| agg.driver())

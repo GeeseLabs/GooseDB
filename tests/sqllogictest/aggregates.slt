@@ -664,6 +664,14 @@ SELECT ARG_MAX(v,k),MIN_BY(v,k) FROM (VALUES ('bad',NULL),(NULL,9)) t(v,k)
 ----
 NULL NULL
 
+# Winners come from different batches. The outermost keys have NULL payloads.
+query II nosort
+SELECT ARG_MIN(v,k), ARG_MAX(v,k)
+FROM (SELECT CASE WHEN i BETWEEN 1 AND 19998 THEN i END AS v,
+             CASE WHEN i NOT IN (1,19998) THEN i END AS k FROM range(20000) t(i)) t
+----
+2 19997
+
 query TTT nosort
 SELECT LISTAGG(v,'/' ORDER BY i),EVERY(b),BOOL_AND(b)
 FROM (VALUES (1,'b',true),(2,NULL,NULL),(3,'b',false),(4,'a',NULL)) t(i,v,b)
