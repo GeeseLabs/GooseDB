@@ -195,6 +195,16 @@ fn unwrap_passthrough_project(
     None
 }
 
+fn has_unique_column_resolution(schema: &Schema) -> bool {
+    schema.fields.iter().enumerate().all(|(idx, f)| {
+        schema.resolve_column(
+            f.id.unwrap_or(goose_ir::ColumnId::UNBOUND),
+            f.qualifier.as_deref(),
+            &f.name,
+        ) == Some(idx)
+    })
+}
+
 /// Pre-evaluates pure, infallible single-side disjuncts of a `Filter` over an `Inner` join
 /// (optionally separated by a pure non-renaming pass-through `Project`) as a single `Boolean`
 /// flag on that join input, avoiding re-evaluating multi-arm or expensive predicates on every
@@ -205,6 +215,9 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
         return false;
     };
     let orig_filter_schema = input.schema();
+    if !has_unique_column_resolution(&orig_filter_schema) {
+        return false;
+    }
     let Some((join_node, mut mid_proj)) = unwrap_passthrough_project(input.as_mut()) else {
         return false;
     };
@@ -221,6 +234,13 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
 
     let left_schema = left.schema();
     let right_schema = right.schema();
+    let can_push_right = has_unique_column_resolution(&right_schema);
+    // Avoid pushing expensive disjuncts onto the probe side (`left`) when `right` is a filtered
+    // input or sub-join, since unmatched probe rows would otherwise pay the pre-evaluation cost.
+    let can_push_left = is_unfiltered_scan(right) && has_unique_column_resolution(&left_schema);
+    if !can_push_right && !can_push_left {
+        return false;
+    }
     let conjuncts = split_conjunction(predicate.clone());
 
     let mut new_conjuncts = Vec::with_capacity(conjuncts.len());
@@ -292,9 +312,16 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
 
         let has_non_right = !left_arms.is_empty() || !mixed_arms.is_empty();
         let has_non_left = !right_arms.is_empty() || !mixed_arms.is_empty();
-        let (r_flag, r_rest) =
-            push_side(right_arms, &right_schema, &mut pushed_right, has_non_right);
-        let (l_flag, l_rest) = push_side(left_arms, &left_schema, &mut pushed_left, has_non_left);
+        let (r_flag, r_rest) = if can_push_right {
+            push_side(right_arms, &right_schema, &mut pushed_right, has_non_right)
+        } else {
+            (None, right_arms)
+        };
+        let (l_flag, l_rest) = if can_push_left {
+            push_side(left_arms, &left_schema, &mut pushed_left, has_non_left)
+        } else {
+            (None, left_arms)
+        };
         if r_flag.is_none() && l_flag.is_none() {
             new_conjuncts.push(conj);
             continue;
@@ -1090,5 +1117,132 @@ mod tests {
             predicate: pred,
         };
         assert!(!NarrowJoinProject.optimize(renamed_plan).unwrap().1);
+    }
+
+    #[test]
+    fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
+        use goose_ir::BinaryOp;
+        use goose_ir::ScalarFunc;
+        use goose_ir::ScalarValue;
+
+        let scan_fields = |name: &str, fields: Vec<Field>| {
+            LogicalPlan::TableScan(goose_ir::TableScanSpec {
+                table_name: name.into(),
+                schema: Schema::new(fields),
+                projection: None,
+                filters: Vec::new(),
+                limit: None,
+                key_sets: Vec::new(),
+            })
+        };
+
+        // 1) Duplicate unbound (qualifier, name) columns in the filter schema or pushed side must
+        //    NOT be rewritten, since rebuilding via `col_ref` would alias the second slot to the
+        //    first.
+        let dup_k1 = Field::new("k", DataType::Int64, false);
+        let dup_k2 = Field::new("k", DataType::Int64, false);
+        let dup_a = Field::new("a", DataType::Utf8, true);
+        let dup_b = Field::new("b", DataType::Int64, true);
+        let dup_left = scan_fields("l", vec![dup_k1.clone(), dup_b.clone()]);
+        let dup_right = scan_fields("r", vec![dup_k2.clone(), dup_a.clone()]);
+        let dup_join = LogicalPlan::Join {
+            left: Box::new(dup_left),
+            right: Box::new(dup_right),
+            join_type: JoinType::Inner,
+            on: vec![(col_ref(&dup_k1), col_ref(&dup_k2))],
+            filter: None,
+            schema: Schema::new(vec![dup_k1, dup_b.clone(), dup_k2, dup_a.clone()]),
+        };
+        let dup_pred = Expr::InList {
+            expr: Box::new(col_ref(&dup_a)),
+            list: vec![Expr::Literal(ScalarValue::Utf8("CA".into()))],
+            negated: false,
+        }
+        .or(Expr::BinaryExpr {
+            left: Box::new(col_ref(&dup_b)),
+            op: BinaryOp::Gt,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(10))),
+            data_type: DataType::Boolean,
+        });
+        let dup_plan = LogicalPlan::Filter {
+            input: Box::new(dup_join),
+            predicate: dup_pred,
+        };
+        assert!(!NarrowJoinProject.optimize(dup_plan).unwrap().1);
+
+        // 2) Expensive disjunct on `left` must NOT be pushed when `right` is a filtered scan
+        //    (selective partner), whereas the same disjunct DOES push onto `left` when `right` is
+        //    an unfiltered scan.
+        let f_lk = Field::new("lk", DataType::Int64, false).with_id(next_column_id());
+        let f_lzip = Field::new("lzip", DataType::Utf8, true).with_id(next_column_id());
+        let f_rk = Field::new("rk", DataType::Int64, false).with_id(next_column_id());
+        let f_rval = Field::new("rval", DataType::Int64, true).with_id(next_column_id());
+
+        let left_scan = scan_fields("fact", vec![f_lk.clone(), f_lzip.clone()]);
+        let right_unfiltered = scan_fields("dim", vec![f_rk.clone(), f_rval.clone()]);
+        let right_filtered = LogicalPlan::TableScan(goose_ir::TableScanSpec {
+            table_name: "dim".into(),
+            schema: Schema::new(vec![f_rk.clone(), f_rval.clone()]),
+            projection: None,
+            filters: vec![Expr::BinaryExpr {
+                left: Box::new(col_ref(&f_rval)),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Literal(ScalarValue::Int64(42))),
+                data_type: DataType::Boolean,
+            }],
+            limit: None,
+            key_sets: Vec::new(),
+        });
+        let left_expensive = Expr::InList {
+            expr: Box::new(Expr::ScalarFunction {
+                func: ScalarFunc::Substring,
+                args: vec![
+                    col_ref(&f_lzip),
+                    Expr::Literal(ScalarValue::Int64(1)),
+                    Expr::Literal(ScalarValue::Int64(5)),
+                ],
+                data_type: DataType::Utf8,
+            }),
+            list: vec![Expr::Literal(ScalarValue::Utf8("85669".into()))],
+            negated: false,
+        };
+        let right_simple = Expr::BinaryExpr {
+            left: Box::new(col_ref(&f_rval)),
+            op: BinaryOp::Gt,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(100))),
+            data_type: DataType::Boolean,
+        };
+        let cross_pred = left_expensive.or(right_simple);
+        let make_plan = |right_plan: LogicalPlan| LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Join {
+                left: Box::new(left_scan.clone()),
+                right: Box::new(right_plan),
+                join_type: JoinType::Inner,
+                on: vec![(col_ref(&f_lk), col_ref(&f_rk))],
+                filter: None,
+                schema: Schema::new(vec![
+                    f_lk.clone(),
+                    f_lzip.clone(),
+                    f_rk.clone(),
+                    f_rval.clone(),
+                ]),
+            }),
+            predicate: cross_pred.clone(),
+        };
+
+        assert!(
+            !NarrowJoinProject
+                .optimize(make_plan(right_filtered))
+                .unwrap()
+                .1,
+            "must not push expensive left disjunct when right side is filtered"
+        );
+        assert!(
+            NarrowJoinProject
+                .optimize(make_plan(right_unfiltered))
+                .unwrap()
+                .1,
+            "should still push expensive left disjunct when right side is an unfiltered scan"
+        );
     }
 }
