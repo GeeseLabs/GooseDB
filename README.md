@@ -8,7 +8,7 @@
 </h1>
 
 <p align="center">
-  <strong>Run SQL on Parquet and Iceberg, from a Python process to a cluster.</strong>
+  <strong>One engine to run them all — from a single goose to a flock.</strong>
 </p>
 
 <p align="center">
@@ -20,18 +20,19 @@
 
 <p align="center">
   <a href="https://goosedb.org/guide/quickstart">Quickstart</a> ·
-  <a href="https://goosedb.org/reference/">SQL reference</a> ·
-  <a href="https://goosedb.org/benchmarks/flow?query=q9">Replay a query</a> ·
+  <a href="https://goosedb.org/reference/">SQL Reference</a> ·
+  <a href="https://goosedb.org/reference/stability">v1.0 Stability</a> ·
   <a href="https://goosedb.org/benchmarks/">Benchmarks</a> ·
+  <a href="https://goosedb.org/benchmarks/flow?query=q9">Query Replay</a> ·
   <a href="https://goosedb.org/blog/">Blog</a> ·
   <a href="https://goosedb.org/zh/">中文文档</a>
 </p>
 
-GooseDB is an analytical SQL engine written in Rust. Run it inside your application or distribute a query across workers using the same SQL and execution operators.
+GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV inside a Python, C, or Rust process — or scale the exact same SQL and execution operators across an elastic cluster over TCP or object storage.
 
 ## Quick Start
 
-With Python 3.10 or newer, query the built-in sample data without starting a server or downloading a dataset.
+Install `pygoose` (Python 3.10+, zero third-party Python dependencies) and query the built-in sample datasets with no server or downloads:
 
 ```sh
 python -m pip install pygoose
@@ -40,12 +41,18 @@ python -m pip install pygoose
 ```python
 import pygoose
 
+# Query built-in sample data in-process
 pygoose.sql("""
-    SELECT side, count(*) AS trades
+    SELECT side, COUNT(*) AS trades
     FROM sample.market.trades
     GROUP BY side
     ORDER BY side
 """).show()
+
+# Query local Parquet or pass zero-copy Arrow streams to PyArrow / Polars
+result = pygoose.sql("SELECT * FROM read_parquet('events/*.parquet') LIMIT 10")
+# reader = pyarrow.RecordBatchReader.from_stream(result)
+# frame  = polars.from_arrow(result)
 ```
 
 | side | trades |
@@ -53,154 +60,121 @@ pygoose.sql("""
 | buy | 1,221 |
 | sell | 1,279 |
 
-For your own files, try `pygoose.sql("SELECT * FROM read_parquet('events/*.parquet') LIMIT 10").show()`. See [Python](#python) for persistent databases or [From Laptop to Cluster](#from-laptop-to-cluster) for remote execution.
-
-## What you can do
-
-- **Read files and tables.** Query Parquet, JSONL, CSV and Iceberg on local disk or object storage. Save a working set in a native `.goose` file.
-- **Embed the engine.** The Python package has no third-party Python dependencies. It exposes results through the Apache Arrow C Stream interface.
-- **Distribute a query.** Workers exchange partitions over TCP or through object storage. Credits bound bytes in flight.
-- **Limit resources.** Set a memory limit, scan budget and deadline. Operators can spill to a scratch directory. A `Goosefile` scopes storage credentials to individual mounts.
-- **Share a Flock.** Operators manage elastic pools (`goose serve` + `WorkerController`, or locally with `goose flock up analytics --profile dev` / `pygoose.Flock`), while CLI, Python, and `Goosefile` sessions join via `--flock analytics` or `pygoose.connect(flock="analytics")` and leave without owning pool lifecycle.
-
-GooseDB is pre-1.0. Its native format and wire protocol are at version 1 and may change before release.
-
-## Command Line
-
-After [building the CLI](#build-from-source), run `goose` to see the available commands. Run `goose sql` in a terminal to open the REPL. Type `?` for help or `.quit` to exit.
-
-For scripts, pass SQL as an argument or on standard input. Queries lasting over two seconds show the scan percentage and eight seconds of query CPU usage on an interactive color terminal. `--timing` writes elapsed time to stderr, so a pipe can consume the rows on stdout. `goose config show` lists the active client settings and their sources.
-
-Run `goose serve` and open the printed Console address to write SQL in your browser. Press Ctrl+Enter (⌘+Enter on macOS) to run a statement. Scroll through the results or use **Export CSV** to download all rows.
+Or try the live read-only serverless endpoint with zero setup:
 
 ```sh
+curl -sS -X POST -H "Content-Type: application/json" \
+  -d '{"sql":"SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1 ORDER BY 1","wait_ms":15000}' \
+  https://play.goosedb.org/api/v1/jobs
+```
+
+## Benchmarks
+
+All results below are 100% cold-cache (`posix_fadvise(DONTNEED)` + `mincore()`), verified row for row on AWS Graviton4 (`i8g`) instances.
+
+| Workload | Setup | GooseDB | Highlights |
+| --- | --- | ---: | --- |
+| **SF100 (100 GB, 121 queries)** | `1 × i8g.4xlarge` (16 cores, local NVMe) | **93.8 s** | 1.67× faster vs DuckDB 2.0.1 (156.4 s), 0 spill ([Part 1](https://goosedb.org/blog/2026/single-node-performance)) |
+| **SF1000 (1 TB, 121 queries)** | `1 × i8g.8xlarge` (32 cores, local NVMe) | **449.8 s** | 1.83× faster vs DuckDB 2.0.1 (825.1 s), 117/121 wins, TPC-H 22/22 sweep, 62–71% lower peak RSS ([Part 2](https://goosedb.org/blog/2026/scaling-to-one-terabyte)) |
+| **SF1000 (1 TB, TPC-H 22)** | `16 × i8g.2xlarge` (128 cores, cold S3 Standard) | **246.0 s** | 4 min 06 s, 0 spill, Q01 5.85 s (1.03B rows/s), ~$0.21 Spot compute ([Part 2](https://goosedb.org/blog/2026/scaling-to-one-terabyte)) |
+
+Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](https://goosedb.org/benchmarks/).
+
+## Why GooseDB
+
+- **One engine, zero client sizing.** Write SQL once. Clients connect to an embedded session or a logical Flock (`--endpoint`, `--flock`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
+- **Open formats & lakehouse tables.** Read and write Parquet, Apache Iceberg (v2/v3), JSONL, and CSV on local NVMe or object storage (`s3://`, `gs://`, `az://`).
+- **Elastic, topology-aware execution.** One lightweight zero-external-database coordinator manages an elastic worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
+- **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
+- **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose profile` exports self-contained HTML operator timelines and sampled CPU stacks.
+
+See the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) for Tier 1 SemVer guarantees across CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`.
+
+## CLI & Embedded Console
+
+Run `goose sql` for an interactive REPL, pass SQL inline or over stdin for scripts, or launch the embedded Web Console with `goose serve`:
+
+```sh
+# Query local Parquet, JSONL, CSV, and Iceberg directly
+goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet' (FORMAT PARQUET)"
+goose "SELECT o_orderstatus, COUNT(*) FROM read_parquet('./orders.parquet') GROUP BY 1"
+goose "CREATE TABLE orders_iceberg USING ICEBERG LOCATION './ice' AS SELECT * FROM './orders.parquet'"
+goose "SELECT COUNT(*) FROM iceberg_scan('./ice')"
+
+# Script-friendly output (rows on stdout, elapsed time on stderr)
 printf 'SELECT 42 AS n;\n' | goose sql --format jsonl --timing
-goose config show
+
+# Start the HTTP API and embedded Web Console
+goose serve --http 127.0.0.1:8080
 ```
 
-To query local files, start in an empty directory.
+Unquoted names (`FROM orders`) resolve catalog tables; single-quoted paths (`'./orders.parquet'`) or `read_*()` / `iceberg_scan()` scan files explicitly.
+
+## From Single Goose to a Flock
+
+Start a coordinator and attach workers on one host or across machines — clients use the exact same CLI and Python APIs:
 
 ```sh
-project_dir=$(mktemp -d) && cd "$project_dir"
-mkdir events logs
-printf '%s\n' '{"payload":{"service":"api"}}' > logs/app.jsonl
-printf '%s\n' service api > services.csv
-goose "COPY (SELECT 'api' AS service) TO './events/part.parquet' (FORMAT PARQUET)"
-goose "SELECT COUNT(*) FROM read_parquet('./events/*.parquet')"
-goose "SELECT payload ->> 'service' AS svc, COUNT(*) FROM read_json('./logs/*.jsonl') GROUP BY 1"
-goose "SELECT e.service, COUNT(*) AS rows FROM read_parquet('./events/*.parquet') e
-       JOIN read_csv('./services.csv') s ON e.service = s.service GROUP BY 1"
-goose "DESCRIBE './events/*.parquet'"
-goose "CREATE ICEBERG TABLE service_counts LOCATION './ice' AS SELECT service FROM 'events'"
-goose "SELECT service FROM './ice'"
-goose "CALL tpch(6)"
-goose "SHOW CATALOGS"
+# Coordinator + elastic workers
+goose serve --http 127.0.0.1:8080
+goose worker --join http://127.0.0.1:8080
+
+# Or bring up a 1-coordinator + 2-worker Docker Compose cluster with Web Console
+docker compose -f deploy/compose.yaml up --build
 ```
 
-Unquoted names (`FROM events`) resolve catalog tables only; single-quoted paths (`'events'`) or `read_*()` scan files explicitly. Built-in `sample` datasets are listed in `information_schema.tables` under the `sample` catalog.
-
-## Python
-
-With Python 3.10 or newer, build the engine and install the package from the repository root.
+Submit interactive or detached jobs from the CLI or Python:
 
 ```sh
-cargo build --release --locked -p goose-dataframe
-uv pip install ./python   # from PyPI: uv pip install pygoose
+export GOOSE_ENDPOINT=http://127.0.0.1:8080
+job_id=$(goose sql --detach "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1")
+goose job result "$job_id" --format jsonl
 ```
 
 ```python
 import pygoose
 
-with pygoose.connect("app.goose") as db:
-    db.sql("SELECT r_name FROM sample.tpch.region WHERE r_regionkey < $k ORDER BY r_name", params={"k": 3}).show()
-
-with pygoose.connect(workspace="Goosefile") as db:
-    db.sql("SHOW TABLES").show()
-```
-
-To consume an Arrow stream, pass the query result to the adapter you use.
-
-```python
-reader = pyarrow.RecordBatchReader.from_stream(result)
-# or
-frame = polars.from_arrow(result)
-```
-
-To run SQL on a cluster, supply your coordinator URL and token.
-
-```python
-with pygoose.connect(url, token=token) as db:
+# Connect to a remote coordinator or a locally managed Flock
+with pygoose.connect("http://127.0.0.1:8080", token=token) as db:
     db.sql("SHOW CATALOGS").show()
-```
 
-[Python Package](python/README.md) · [Python Guide](docs/guide/embed/python.md)
-
-## From Laptop to Cluster
-
-```sh
-# Run each command in a separate terminal. For cross-host deployments, configure authentication and shared storage.
-goose serve app.goose --http 127.0.0.1:8080
-goose worker --join http://127.0.0.1:8080
-goose sql --endpoint http://127.0.0.1:8080 "SHOW CATALOGS"
-
-# Or a 1-coordinator + 2-worker Docker Compose cluster with the embedded Web Console
-docker compose -f deploy/compose.yaml up --build
-```
-
-Use `goose sql --detach` to submit one statement and close the client while the coordinator runs it. The command prints the job ID. Run these commands in a client terminal with the coordinator running.
-
-```sh
-export GOOSE_ENDPOINT=http://127.0.0.1:8080
-job_id=$(goose sql --detach 'SELECT 42 AS n')
-goose job result "$job_id" --format jsonl
+# Or manage a local shared Flock that multiple sessions can join and leave
+with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
+    with pygoose.connect(flock="analytics") as db:
+        db.sql("SELECT COUNT(*) FROM sample.tpch.orders").show()
 ```
 
 [From Local to Cluster](docs/guide/local-to-cluster.md) · [Flock Provisioning](docs/guide/cluster/provisioning.md) · [Coordinator & Workers](docs/guide/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/guide/cluster/security-and-deployment.md) · [Operations Runbook](docs/guide/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
 
-## Working Sets (`.goose`) & Workspaces (`Goosefile`)
+## Workspaces (`Goosefile`) & Open Tables
 
-```sh
-goose app.goose -c "CREATE TABLE daily_events AS SELECT * FROM read_parquet('./events/*.parquet')"
-goose app.goose "SELECT COUNT(*) FROM daily_events"
-goose app.goose "OPTIMIZE DATABASE"
-```
-
-Save mounts, catalogs and scoped credentials in `./Goosefile` (loaded automatically, paths relative to the file):
+Declare mounts, Iceberg warehouses, and mount-scoped credentials in `./Goosefile` (loaded automatically):
 
 ```hcl
-use work
-mount work goose "./app.goose"
-mount raw  directory "./events" { read_only = true }
-```
+use lake
 
-Mount an Iceberg warehouse in the Goosefile with `mount lake iceberg "./warehouse"`. Register an existing table once, then query it by name:
+mount raw  directory "./events" { read_only = true }
+mount lake iceberg   "./warehouse"
+```
 
 ```sql
-REGISTER TABLE lake.sales.events USING ICEBERG LOCATION './warehouse/events';
-SELECT * FROM lake.sales.events LIMIT 10;
+CREATE TABLE lake.sales.clicks (id BIGINT, kind VARCHAR);
+INSERT INTO lake.sales.clicks VALUES (1, 'click'), (2, 'view');
+SELECT * FROM lake.sales.clicks;
 ```
 
-To create a table in the same warehouse, run `CREATE TABLE lake.sales.clicks (id BIGINT)` and `INSERT INTO lake.sales.clicks VALUES (42)`. A new CLI process with the same Goosefile can read the row by name.
+Validate or inspect a workspace with `goose workspace check`, `goose workspace plan`, and `goose workspace fmt --check`, or generate a starter file with `goose sql --init-workspace`. [Workspace DSL](docs/reference/workspace-dsl.md)
 
-Registration records the current metadata revision. To inspect a table directly by path, use `iceberg_scan('path/to/table')`.
+## Profiling & Diagnostics
 
-Validate a local Goosefile with `goose workspace check`, inspect mounts and credential sources with `goose workspace plan`, and check formatting with `goose workspace fmt --check`. In the SQL REPL, `.settings` shows session values and their sources. [Workspace guide](docs/reference/workspace-dsl.md)
+Inspect query plans with `EXPLAIN` / `EXPLAIN ANALYZE`, or capture an offline self-contained HTML profile with operator timelines, wait attribution, and sampled CPU stacks:
 
-Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/reference/workspace-dsl.md) · [DDL & DML](docs/reference/sql/dml-and-ddl.md)
+```sh
+goose profile --out ./prof "CALL tpch(9)"
+goose profile export ./prof --out report.html --no-sql
+```
 
-## Execution and Testing
-
-Run `goose profile --out DIR` and open the self-contained `profile.html` to inspect the operator tree, timeline, waits and sampled CPU stacks offline. Regenerate it with `goose profile export DIR --out report.html`. Use `--no-sql` to omit the statement and plan arguments when sharing a report. An SVG export is a static preview.
-
-The Rust workspace contains the SQL binder, optimizer, vectorized execution engine, native file format, scheduler and exchange protocol.
-
-- Use `EXPLAIN` to see the plan and `EXPLAIN ANALYZE` to see what happened during execution.
-- Text fixtures check filter pushdown, join rewrites and properties of the generated plans. [Optimizer tests](tests/sqllogictest/rbo.slt)
-- The SQL test suite runs queries locally, in parallel, with forced spill and over TCP. Differential tests compare values against a reference evaluator. [SQL test harness](crates/goose-test-utils/tests/sql_logic.rs)
-
-For performance work, track bytes read, exchange traffic, intermediate row counts and elapsed time. [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
-
-## Build From Source
+## Build From Source & Ecosystem
 
 ```sh
 # Rust 1.98+
@@ -209,6 +183,7 @@ export PATH="$PWD/target/release:$PATH"
 cargo x bench --quick
 ```
 
-- **C & Rust embedding**: [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-dataframe`) · [C ABI & Rust Guide](docs/guide/embed/c-abi-and-rust.md)
+- **Python**: `cargo build --release --locked -p goose-dataframe && pip install -e ./python` · [Python Package](python/README.md) · [Python Guide](docs/guide/embed/python.md)
+- **C11 ABI & Rust**: [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-dataframe`) · [C ABI & Rust Guide](docs/guide/embed/c-abi-and-rust.md)
 - **HTTP SDKs**: [TypeScript SDK](sdks/typescript/README.md) · [Go SDK](sdks/go/README.md) · [HTTP SDK Guide](docs/guide/embed/sdks.md)
-- **Project**: [Documentation Site](docs/) (`npm --prefix docs ci && npm --prefix docs run dev`) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
+- **Project**: [v1.0 Stability](docs/reference/stability.md) · [Documentation Site](docs/) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)

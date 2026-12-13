@@ -2,7 +2,7 @@
 
 `.goose` is GooseDB's single-file, multi-table columnar container format with atomic dual-root commits, page-aligned stripes, and encoded-domain predicate pushdown. Use `.goose` files for self-contained local working sets, immutable analytical snapshots, and single-object remote datasets that open in one tail range read.
 
-> **v1.0 Stability Boundary**: `.goose` v1 is stabilized as an **immutable single-table columnar data file** (including native `GOOSE` DataFiles inside Apache Iceberg v2/v3 tables). Mutable single-file multi-table database updates (`OPTIMIZE DATABASE` / in-place catalog delta chains) are deprecated and excluded from the `1.x` format stability contract. See [v1.0 Stability & Interface Contracts](/reference/stability).
+> **Unstable / Excluded from v1.0**: The `.goose` format is **unstable (experimental)** and excluded from GooseDB `v1.0` stability guarantees. Its on-disk layout and write options may change before stabilization in a later release; for durable cross-version storage in `1.x`, use [Apache Iceberg or Parquet](/reference/formats/open-formats). See [v1.0 Stability & Interface Contracts](/reference/stability).
 >
 > **Binary wire specification**: For the v1 byte layout, 80-byte root slots, FlatBuffers metadata, `PGI1` page headers, skip-index bitmaps, and compatibility fixtures, see [`.goose` v1 Wire Specification](/architecture/goose-format-spec).
 
