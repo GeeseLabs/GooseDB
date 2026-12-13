@@ -277,12 +277,20 @@ impl PhysicalPlanner<'_> {
                     num_workers,
                 )
             };
-            let right_cost = (!matches!(join_type, JoinType::Right | JoinType::Full))
-                .then(|| broadcast_cost(r_est.broadcast_bytes, lbytes))
-                .flatten();
-            let left_cost = matches!(join_type, JoinType::Inner | JoinType::Right)
-                .then(|| broadcast_cost(l_est.broadcast_bytes, rbytes))
-                .flatten();
+            let right_already_broadcast = !matches!(join_type, JoinType::Right | JoinType::Full)
+                && properties::delivered_distribution(&p_right)
+                    == properties::Distribution::Broadcast;
+            let right_cost = if right_already_broadcast {
+                Some(0)
+            } else {
+                (!matches!(join_type, JoinType::Right | JoinType::Full))
+                    .then(|| broadcast_cost(r_est.broadcast_bytes, lbytes))
+                    .flatten()
+            };
+            let left_cost = (!right_already_broadcast
+                && matches!(join_type, JoinType::Inner | JoinType::Right))
+            .then(|| broadcast_cost(l_est.broadcast_bytes, rbytes))
+            .flatten();
             // Only construct the inverted tree if it can beat the known legal alternatives.
             let flipped = left_cost
                 .filter(|c| {
@@ -301,32 +309,35 @@ impl PhysicalPlanner<'_> {
                         Some(num_workers),
                     )
                 });
-            let strategy = if join_type == JoinType::LeftMarkIn && !can_hash {
-                // Without a hashable correlation key, every probe needs the full domain.
-                Some(size::Strategy::BroadcastRight)
-            } else {
-                sizes.choose_cost(
-                    "join distribution (exchange bytes)",
-                    &[
-                        (
-                            size::Strategy::BroadcastRight,
-                            right_cost.map(|c| {
-                                size::Cost::broadcast(c, r_est.broadcast_bytes, num_workers)
-                            }),
-                        ),
-                        (
-                            size::Strategy::BroadcastLeft,
-                            flipped.as_ref().and(left_cost).map(|c| {
-                                size::Cost::broadcast(c, l_est.broadcast_bytes, num_workers)
-                            }),
-                        ),
-                        (
-                            size::Strategy::Repartition,
-                            repart_cost.map(|c| size::Cost::repartition(c, rbytes)),
-                        ),
-                    ],
-                )
-            };
+            let strategy =
+                if right_already_broadcast || (join_type == JoinType::LeftMarkIn && !can_hash) {
+                    // Reuse an already-broadcasted build (e.g. a shared Broadcast CTE) directly
+                    // even if the probe is already hash-partitioned, and without a hashable
+                    // correlation key every LeftMarkIn probe needs the full domain.
+                    Some(size::Strategy::BroadcastRight)
+                } else {
+                    sizes.choose_cost(
+                        "join distribution (exchange bytes)",
+                        &[
+                            (
+                                size::Strategy::BroadcastRight,
+                                right_cost.map(|c| {
+                                    size::Cost::broadcast(c, r_est.broadcast_bytes, num_workers)
+                                }),
+                            ),
+                            (
+                                size::Strategy::BroadcastLeft,
+                                flipped.as_ref().and(left_cost).map(|c| {
+                                    size::Cost::broadcast(c, l_est.broadcast_bytes, num_workers)
+                                }),
+                            ),
+                            (
+                                size::Strategy::Repartition,
+                                repart_cost.map(|c| size::Cost::repartition(c, rbytes)),
+                            ),
+                        ],
+                    )
+                };
             if let (Some(size::Strategy::BroadcastLeft), Some(flipped)) = (strategy, flipped) {
                 return Ok(flipped);
             }
@@ -543,7 +554,7 @@ fn extract_null_join_keys(
 
 /// The final IN key tests membership. Rows with different values, including NULL,
 /// must still meet on the same worker when they belong to the same outer binding.
-fn distribution_keys(join_type: JoinType, on: &[(Expr, Expr)]) -> &[(Expr, Expr)] {
+pub(super) fn distribution_keys(join_type: JoinType, on: &[(Expr, Expr)]) -> &[(Expr, Expr)] {
     if join_type == JoinType::LeftMarkIn {
         on.split_last().map_or(&[], |(_, domain)| domain)
     } else {

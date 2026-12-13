@@ -4613,6 +4613,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 Field::new(format!("{prefix}_k2"), DataType::Int64, true),
                 Field::new(format!("{prefix}_k3"), DataType::Int64, true),
                 Field::new(format!("{prefix}_flag"), DataType::Int64, false),
+                Field::new(format!("{prefix}_bool"), DataType::Boolean, false),
                 Field::new(format!("{prefix}_v"), DataType::Int64, false),
             ]);
             let mut batches = Vec::new();
@@ -4625,7 +4626,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                         if i % 17 == 0 {
                             ScalarValue::Null(DataType::Int64)
                         } else {
-                            ScalarValue::Int64(((i as i64) + shift) % 19)
+                            ScalarValue::Int64(((i as i64) + shift) % 128)
                         }
                     })
                     .collect();
@@ -4644,6 +4645,9 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 let flag: Vec<ScalarValue> = (off..off + len)
                     .map(|i| ScalarValue::Int64((i % 20) as i64))
                     .collect();
+                let bflag: Vec<ScalarValue> = (off..off + len)
+                    .map(|i| ScalarValue::Boolean(i % 2 == 0))
+                    .collect();
                 let v: Vec<ScalarValue> = (off..off + len)
                     .map(|i| ScalarValue::Int64((i as i64) * 7 + shift))
                     .collect();
@@ -4654,6 +4658,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                         Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
                         Arc::new(Vector::from_scalars(&DataType::Int64, &k3).unwrap()),
                         Arc::new(Vector::from_scalars(&DataType::Int64, &flag).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Boolean, &bflag).unwrap()),
                         Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
                     ],
                 )
@@ -4779,10 +4784,34 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             schema: base_schema.merge(&big_schema).merge(&subset_agg_schema),
         }),
     };
-    let sub_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+    struct NdvStats;
+    impl goose_ir::StatisticsProvider for NdvStats {
+        fn table_stats(&self, _: &str) -> Option<goose_ir::TableStatistics> {
+            None
+        }
+
+        fn column_stats(&self, _: &str, column: &str) -> Option<goose_ir::ColumnStatistics> {
+            let distinct = match column {
+                "b_k1" | "p_k1" => 128,
+                "b_k2" | "p_k2" => 13,
+                "b_k3" | "p_k3" => 11,
+                "b_bool" | "p_bool" => 2,
+                _ => return None,
+            };
+            Some(goose_ir::ColumnStatistics {
+                distinct_count: Some(goose_ir::stats::Estimate::Exact {
+                    value: distinct,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
+                ..Default::default()
+            })
+        }
+    }
+
+    let sub_1w = PhysicalPlanner::new_with_stats(&cfg_1w, &catalog, Some(&NdvStats))
         .plan(&subset_logical)
         .unwrap();
-    let sub_4w = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
+    let sub_4w = PhysicalPlanner::new_with_stats(&cfg_4w_no_bcast, &catalog, Some(&NdvStats))
         .plan(&subset_logical)
         .unwrap();
     let sub_tree = sub_4w.display_tree();
@@ -5061,4 +5090,190 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
     let (unsafe_rows_1w, _) = Coordinator::execute(&unsafe_1w, &cfg_1w, &catalog).unwrap();
     let (unsafe_rows_4w, _) = Coordinator::execute(&unsafe_4w, &cfg_4w_bcast, &catalog).unwrap();
     assert_eq!(sorted_rows(&unsafe_rows_4w), sorted_rows(&unsafe_rows_1w));
+
+    // 6. Safety guard: `Filter(CteRef)` on the right build side of two joins must NOT pre-broadcast
+    //    the unfiltered CTE (avoids `LayoutRepair` on physical unary operators and wasted wire).
+    let filtered_build = |id: u64, flag_val: i64| -> L {
+        L::Filter {
+            input: Box::new(L::CteRef {
+                id,
+                schema: small_schema.clone(),
+            }),
+            predicate: binary(col("d_flag"), BinaryOp::Eq, lit(flag_val)),
+        }
+    };
+    let filtered_bcast_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 7,
+            plan: L::TableScan(TableScanSpec::new("small_dim", small_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(L::Join {
+                left: Box::new(L::TableScan(TableScanSpec::new(
+                    "big_probe",
+                    big_schema.clone(),
+                ))),
+                right: Box::new(filtered_build(7, 1)),
+                join_type: JoinType::Inner,
+                on: vec![(col("p_k1"), col("d_k1"))],
+                filter: None,
+                schema: big_schema.merge(&small_schema),
+            }),
+            right: Box::new(filtered_build(7, 2)),
+            join_type: JoinType::Left,
+            on: vec![(col("p_k2"), col("d_k2"))],
+            filter: None,
+            schema: big_schema.merge(&small_schema).merge(&small_schema),
+        }),
+    };
+    let fb_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan(&filtered_bcast_logical)
+        .unwrap();
+    let fb_4w = PhysicalPlanner::new(&cfg_4w_bcast, &catalog)
+        .plan(&filtered_bcast_logical)
+        .unwrap();
+    let PhysicalPlan::WithCtes { ctes: fb_ctes, .. } = &fb_4w else {
+        panic!("expected WithCtes");
+    };
+    assert!(
+        !matches!(
+            &fb_ctes[0].plan,
+            PhysicalPlan::Exchange {
+                partitioning: Partitioning::Broadcast,
+                ..
+            }
+        ),
+        "Filter(CteRef) build consumers must not pre-broadcast CTE:\n{}",
+        fb_4w.display_tree()
+    );
+    verify_plan_layouts(&fb_4w, 4, &catalog).unwrap();
+    let (fb_rows_1w, _) = Coordinator::execute(&fb_1w, &cfg_1w, &catalog).unwrap();
+    let (fb_rows_4w, _) = Coordinator::execute(&fb_4w, &cfg_4w_bcast, &catalog).unwrap();
+    assert_eq!(sorted_rows(&fb_rows_4w), sorted_rows(&fb_rows_1w));
+
+    // 7. Shared Broadcast CTE joined against an already Hash-partitioned probe (`HashAgg(p_k1) JOIN
+    //    small_cte` + `big_probe JOIN small_cte`): `join.rs` reuses the already-broadcasted build
+    //    directly with zero `LayoutRepair` and exact 1w/4w parity.
+    let hashed_probe_schema = Schema::new(vec![
+        Field::new("p_k1", DataType::Int64, true),
+        Field::new("p_k2", DataType::Int64, true),
+        Field::new("p_sum", DataType::Int64, true),
+    ]);
+    let hashed_probe = L::Aggregate {
+        input: Box::new(L::TableScan(TableScanSpec::new(
+            "big_probe",
+            big_schema.clone(),
+        ))),
+        group_exprs: vec![col("p_k1"), col("p_k2")],
+        aggr_exprs: vec![goose_ir::sum(col("p_v")).alias("p_sum")],
+        default_groups: vec![],
+        schema: hashed_probe_schema.clone(),
+    };
+    let hashed_bcast_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 8,
+            plan: L::TableScan(TableScanSpec::new("small_dim", small_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(L::Join {
+                left: Box::new(hashed_probe),
+                right: Box::new(L::CteRef {
+                    id: 8,
+                    schema: small_schema.clone(),
+                }),
+                join_type: JoinType::Inner,
+                on: vec![(col("p_k1"), col("d_k1"))],
+                filter: None,
+                schema: hashed_probe_schema.merge(&small_schema),
+            }),
+            right: Box::new(L::CteRef {
+                id: 8,
+                schema: small_schema.clone(),
+            }),
+            join_type: JoinType::Left,
+            on: vec![(col("p_k2"), col("d_k2"))],
+            filter: None,
+            schema: hashed_probe_schema
+                .merge(&small_schema)
+                .merge(&small_schema),
+        }),
+    };
+    let hb_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan(&hashed_bcast_logical)
+        .unwrap();
+    let hb_4w = PhysicalPlanner::new(&cfg_4w_bcast, &catalog)
+        .plan(&hashed_bcast_logical)
+        .unwrap();
+    let hb_tree = hb_4w.display_tree();
+    assert_eq!(
+        hb_tree.matches("ShuffleExchangeExec: Broadcast").count(),
+        1,
+        "shared Broadcast CTE joined with hashed probe must reuse single Broadcast:\n{hb_tree}"
+    );
+    verify_plan_layouts(&hb_4w, 4, &catalog).unwrap();
+    let (hb_rows_1w, _) = Coordinator::execute(&hb_1w, &cfg_1w, &catalog).unwrap();
+    let (hb_rows_4w, _) = Coordinator::execute(&hb_4w, &cfg_4w_bcast, &catalog).unwrap();
+    assert_eq!(sorted_rows(&hb_rows_4w), sorted_rows(&hb_rows_1w));
+
+    // 8. Low-NDV skew guard: two consumers sharing only a `Boolean` column (`(b_bool, b_k2)` and
+    //    `(b_bool, b_k3)`) must NOT synthesize `[b_bool]` as a shared subset pre-partition.
+    let skew_agg_schema = Schema::new(vec![
+        Field::new("b_bool", DataType::Boolean, false),
+        Field::new("b_k3", DataType::Int64, true),
+        Field::new("sum_v", DataType::Int64, true),
+    ]);
+    let skew_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 9,
+            plan: L::TableScan(TableScanSpec::new("base_fact", base_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(L::Join {
+                left: Box::new(L::CteRef {
+                    id: 9,
+                    schema: base_schema.clone(),
+                }),
+                right: Box::new(L::TableScan(TableScanSpec::new(
+                    "big_probe",
+                    big_schema.clone(),
+                ))),
+                join_type: JoinType::Inner,
+                on: vec![(col("b_bool"), col("p_bool")), (col("b_k2"), col("p_k2"))],
+                filter: None,
+                schema: base_schema.merge(&big_schema),
+            }),
+            right: Box::new(L::Aggregate {
+                input: Box::new(L::CteRef {
+                    id: 9,
+                    schema: base_schema.clone(),
+                }),
+                group_exprs: vec![col("b_bool"), col("b_k3")],
+                aggr_exprs: vec![goose_ir::sum(col("b_v")).alias("sum_v")],
+                default_groups: vec![],
+                schema: skew_agg_schema.clone(),
+            }),
+            join_type: JoinType::Inner,
+            on: vec![(col("b_k3"), col("b_k3"))],
+            filter: None,
+            schema: base_schema.merge(&big_schema).merge(&skew_agg_schema),
+        }),
+    };
+    let skew_4w = PhysicalPlanner::new_with_stats(&cfg_4w_no_bcast, &catalog, Some(&NdvStats))
+        .plan(&skew_logical)
+        .unwrap();
+    let PhysicalPlan::WithCtes {
+        ctes: skew_ctes, ..
+    } = &skew_4w
+    else {
+        panic!("expected WithCtes");
+    };
+    assert!(
+        !matches!(&skew_ctes[0].plan, PhysicalPlan::Exchange { .. }),
+        "low-NDV Boolean subset must not trigger shared CTE pre-partition:\n{}",
+        skew_4w.display_tree()
+    );
+    verify_plan_layouts(&skew_4w, 4, &catalog).unwrap();
 }
