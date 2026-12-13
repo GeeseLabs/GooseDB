@@ -47,6 +47,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Correlated `EXISTS` expressions with a single dense integer equality key and no additional join predicate can use a bitmap. Duplicate keys share one bit, so these checks no longer need to store a row number for every match.
 
+- Grouping on multiple string columns can encode independent columns concurrently, avoiding a second pass over long labels to combine partial dictionaries. Large inputs still split each column across workers. In an eight-driver join of 9.6 million rows with 90,000 selected dimension keys, grouping by an identifier and a description took 192 ms, down from 220 ms.
+
 - Multi-column hash aggregations dynamically pack non-negative `Int32`/`Date32`/`UInt32` keys into 31-bit fields so nullable 32-bit pairs fit in 64-bit `Words::Small` storage (widening to 128-bit only if bit 31 is set), pre-size raw-row radix partitions in a single step when Phase-1 cross-driver merges remain high-cardinality, and skip temporary gather allocations on all-null outer-join probe batches.
 
 - Distributed hash joins can move committed shuffle frames to scratch storage to keep the build table in memory. In a local two-worker join of 30 million rows with 7.5 million orders at 192 MiB per worker, this avoided about 256 MiB of join spill. The frames remain available for retries.

@@ -54,6 +54,25 @@ const MAX_UNIQUE_BUILD_DICT_ROWS: usize = 512_000;
 // Packed keys already encode strings of 3 bytes or fewer directly without a dictionary.
 const PACKED_INLINE_STR_MAX: u32 = 3;
 
+// For long strings, merging chunk-local dictionaries hashes labels a second time.
+// Prefer independent columns when they already provide enough parallel work.
+// Inline strings have cheap merges and benefit from splitting rows earlier.
+fn split_dictionary_rows<'a>(
+    rows: usize,
+    drivers: usize,
+    mut columns: impl ExactSizeIterator<Item = &'a Vector>,
+) -> bool {
+    if drivers <= 1 || rows < PARALLEL_ENCODE_MIN_ROWS {
+        return false;
+    }
+    let workers = drivers.min(columns.len());
+    workers <= 1
+        || rows / workers >= PARALLEL_ENCODE_MIN_ROWS
+        || !columns.any(|column| {
+            matches!(column, Vector::Flat(goose_vector::FlatVector::Utf8 { buffers, .. }) if !buffers.is_empty())
+        })
+}
+
 pub(in crate::engine) struct GroupDictionary {
     pub input_slot: usize,
     pub group_slot: usize,
@@ -398,52 +417,57 @@ pub(super) fn prepare(
         if candidates.is_empty() {
             continue;
         }
-        let encoded_results: Vec<(Option<EncodedColumn>, u128)> =
-            if build_rows >= PARALLEL_ENCODE_MIN_ROWS && ctx.config.num_drivers > 1 {
-                candidates
-                    .iter()
-                    .map(|cand| {
-                        let start = Instant::now();
-                        let encoded = encode_with_drivers(
-                            &table.build_batch.columns[cand.packed],
-                            cand.max_labels,
-                            cand.allow_inline,
-                            ctx.memory_pool.clone(),
-                            ctx.config.num_drivers,
-                        );
-                        (encoded, start.elapsed().as_micros())
-                    })
-                    .collect()
-            } else if candidates.len() >= 2 && build_rows >= 4096 && ctx.config.num_drivers > 1 {
-                let workers = ctx.config.num_drivers.min(candidates.len());
-                let columns = &table.build_batch.columns;
-                let pool = &ctx.memory_pool;
-                crate::pool::MorselThreadPool::global().map(candidates.len(), workers, |i| {
-                    let cand = &candidates[i];
+        let encoded_results: Vec<(Option<EncodedColumn>, u128)> = if split_dictionary_rows(
+            build_rows,
+            ctx.config.num_drivers,
+            candidates
+                .iter()
+                .map(|c| table.build_batch.columns[c.packed].as_ref()),
+        ) {
+            candidates
+                .iter()
+                .map(|cand| {
                     let start = Instant::now();
-                    let encoded = encode(
-                        &columns[cand.packed],
+                    let encoded = encode_with_drivers(
+                        &table.build_batch.columns[cand.packed],
                         cand.max_labels,
                         cand.allow_inline,
-                        pool.clone(),
+                        ctx.memory_pool.clone(),
+                        ctx.config.num_drivers,
                     );
                     (encoded, start.elapsed().as_micros())
                 })
-            } else {
-                candidates
-                    .iter()
-                    .map(|cand| {
-                        let start = Instant::now();
-                        let encoded = encode(
-                            &table.build_batch.columns[cand.packed],
-                            cand.max_labels,
-                            cand.allow_inline,
-                            ctx.memory_pool.clone(),
-                        );
-                        (encoded, start.elapsed().as_micros())
-                    })
-                    .collect()
-            };
+                .collect()
+        } else if candidates.len() >= 2 && build_rows >= 4096 && ctx.config.num_drivers > 1 {
+            let workers = ctx.config.num_drivers.min(candidates.len());
+            let columns = &table.build_batch.columns;
+            let pool = &ctx.memory_pool;
+            crate::pool::MorselThreadPool::global().map(candidates.len(), workers, |i| {
+                let cand = &candidates[i];
+                let start = Instant::now();
+                let encoded = encode(
+                    &columns[cand.packed],
+                    cand.max_labels,
+                    cand.allow_inline,
+                    pool.clone(),
+                );
+                (encoded, start.elapsed().as_micros())
+            })
+        } else {
+            candidates
+                .iter()
+                .map(|cand| {
+                    let start = Instant::now();
+                    let encoded = encode(
+                        &table.build_batch.columns[cand.packed],
+                        cand.max_labels,
+                        cand.allow_inline,
+                        ctx.memory_pool.clone(),
+                    );
+                    (encoded, start.elapsed().as_micros())
+                })
+                .collect()
+        };
         for (cand, (encoded, encode_us)) in candidates.into_iter().zip(encoded_results) {
             let Some(encoded) = encoded else {
                 continue;
