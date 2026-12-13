@@ -106,6 +106,7 @@ export function ColumnStatsPanel({
   totalRows,
   filters,
   onClose,
+  variant = "sidebar",
 }: {
   jobId: string;
   schema: FieldDto[];
@@ -113,7 +114,8 @@ export function ColumnStatsPanel({
   offset: number;
   totalRows: number;
   filters?: ResultFilterSpec[];
-  onClose: () => void;
+  onClose?: () => void;
+  variant?: "sidebar" | "full";
 }) {
   const [query, setQuery] = useState("");
   const [serverStats, setServerStats] = useState<JobColumnStatsResponse | null>(null);
@@ -180,15 +182,20 @@ export function ColumnStatsPanel({
           : `${fmtNum(schema.length)} columns · all ${fmtNum(totalRows)} rows`;
 
   return (
-    <aside className="col-panel" aria-label="Column details">
+    <aside
+      className={variant === "full" ? "col-panel col-panel-full" : "col-panel"}
+      aria-label="Column details"
+    >
       <div className="col-panel-head">
         <div>
-          <div className="col-panel-title">Columns</div>
+          <div className="col-panel-title">Column Stats</div>
           <div className="col-panel-scope">{scopeLabel}</div>
         </div>
-        <button className="icon-btn !h-6 !w-6" title="Close column details" onClick={onClose}>
-          <X size={13} />
-        </button>
+        {onClose && (
+          <button className="icon-btn !h-6 !w-6" title="Close column details" onClick={onClose}>
+            <X size={13} />
+          </button>
+        )}
       </div>
       {schema.length > 4 && (
         <div className="col-panel-filter">

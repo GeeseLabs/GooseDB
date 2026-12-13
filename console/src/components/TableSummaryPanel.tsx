@@ -52,6 +52,7 @@ interface TableSummaryPanelProps {
   authEpoch: number;
   widthPx: number;
   maxScanBytes?: number | null;
+  readOnly?: boolean;
   onQueryInEditor: (sql: string, label?: string) => void;
   onInsertColumn: (columnName: string) => void;
   onClose: () => void;
@@ -198,6 +199,7 @@ export function TableSummaryPanel({
   authEpoch,
   widthPx,
   maxScanBytes,
+  readOnly = false,
   onQueryInEditor,
   onInsertColumn,
   onClose,
@@ -1185,9 +1187,28 @@ export function TableSummaryPanel({
               <div className="ts-section">
                 <div className="flex items-center justify-between gap-2">
                   <span className="ts-section-title">Storage &amp; Snapshots</span>
-                  <span className={`pill !py-0 !text-[10px] ${maint.compaction_recommended ? "warn" : "ok"}`}>
-                    {maint.compaction_recommended ? "Compaction suggested" : "Healthy"}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {(target.kind === "iceberg" || target.kind === "goose") && (
+                      <button
+                        className="soft-btn soft-btn-outlined !h-5 !px-1.5 !text-[10px]"
+                        disabled={readOnly}
+                        title={readOnly ? "Disabled in read-only mode" : "Load OPTIMIZE TABLE statement into editor"}
+                        onClick={() =>
+                          onQueryInEditor(
+                            target.kind === "iceberg"
+                              ? `OPTIMIZE TABLE ${quoteIdent(target.fq)} (DATA, MANIFESTS);`
+                              : `OPTIMIZE TABLE ${quoteIdent(target.fq)};`,
+                            `optimize ${target.fq}`,
+                          )
+                        }
+                      >
+                        Optimize
+                      </button>
+                    )}
+                    <span className={`pill !py-0 !text-[10px] ${maint.compaction_recommended ? "warn" : "ok"}`}>
+                      {maint.compaction_recommended ? "Compaction suggested" : "Healthy"}
+                    </span>
+                  </div>
                 </div>
                 <div className="grid grid-cols-3 gap-2 text-[11.5px]">
                   <div className="rounded p-2" style={{ background: "var(--surface-subtle)" }}>

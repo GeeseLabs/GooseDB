@@ -1,5 +1,5 @@
 export type Palette = "paper" | "slate" | "dark";
-export type PageId = "overview" | "sql" | "jobs" | "sources" | "cluster" | "cache";
+export type PageId = "sql" | "jobs" | "cluster";
 export type StageExecutionMode = "auto" | "interactive" | "batch";
 
 export interface HealthResponse {
@@ -121,6 +121,13 @@ export interface ClusterResponse {
   autoscaler: AutoscalerMetrics;
   cache: CacheStatsResponse;
   sandbox: SandboxPosture;
+}
+
+export interface ClusterReloadResponse {
+  reloaded: boolean;
+  mounts: number;
+  static_tokens: number;
+  cluster_tokens: number;
 }
 
 export interface FieldDto {

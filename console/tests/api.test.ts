@@ -96,3 +96,14 @@ test("table inspection, workspace validation and column statistics use v1 resour
   assert.equal(calls[2].init?.body, "{}");
   assert.equal(calls[3].init?.body, JSON.stringify({ filters }));
 });
+
+test("cluster reload posts empty JSON object to /api/v1/cluster/reload", async (t) => {
+  const calls = respond(t, 200, JSON.stringify({ reloaded: true, mounts: 3, static_tokens: 1, cluster_tokens: 1 }));
+  const summary = await api.reloadCluster();
+  assert.equal(summary.reloaded, true);
+  assert.equal(summary.mounts, 3);
+  assert.equal(calls[0].url, "/api/v1/cluster/reload");
+  assert.equal(calls[0].init?.method, "POST");
+  assert.equal(new Headers(calls[0].init?.headers).get("Content-Type"), "application/json");
+  assert.equal(calls[0].init?.body, "{}");
+});

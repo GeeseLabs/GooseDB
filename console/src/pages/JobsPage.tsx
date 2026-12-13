@@ -3,11 +3,16 @@ import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react
 import { api } from "../api";
 import { HighlightedSql, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
 import { fmtBytes, fmtMs, fmtNum, formatCell, statePillTone } from "../lib/format";
-import type { JobRecord, ResultChunkResponse } from "../types";
+import { formatErrorGuidance } from "../lib/posture";
+import type { JobRecord, ResultChunkResponse, SandboxPosture } from "../types";
 
 interface JobsPageProps {
   jobs: JobRecord[];
   totalCount: number;
+  nextCursor?: string | null;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  sandbox?: SandboxPosture | null;
   selectedJobId: string | null;
   onSelectJob: (jobId: string) => void;
   authEpoch: number;
@@ -22,6 +27,10 @@ const JOB_STATES = ["ALL", "RUNNING", "QUEUED", "PROVISIONING", "SUCCEEDED", "FA
 export function JobsPage({
   jobs,
   totalCount,
+  nextCursor,
+  loadingMore = false,
+  onLoadMore,
+  sandbox = null,
   selectedJobId,
   onSelectJob,
   authEpoch,
@@ -227,6 +236,23 @@ export function JobsPage({
               </tbody>
             </table>
           </div>
+          {nextCursor && onLoadMore && (
+            <div
+              className="flex items-center justify-between px-3.5 py-2 text-[11.5px]"
+              style={{ borderTop: "1px solid var(--border-faint)", background: "var(--surface-subtle)", color: "var(--ink-3)" }}
+            >
+              <span className="mono">
+                Showing {fmtNum(jobs.length)} of {fmtNum(totalCount)} jobs
+              </span>
+              <button
+                className="soft-btn soft-btn-outlined !h-6 !px-2.5 !text-[11px]"
+                disabled={loadingMore}
+                onClick={onLoadMore}
+              >
+                {loadingMore ? "Loading..." : "Load older jobs"}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Job Inspector */}
@@ -247,7 +273,7 @@ export function JobsPage({
                 )}
               </div>
               <button className="nb-btn nb-btn-sm" onClick={() => onOpenJobInStudio(activeJob)}>
-                Open in SQL Studio
+                Open in SQL
               </button>
             </div>
 
@@ -285,11 +311,18 @@ export function JobsPage({
               {tab === "lineage" && (
                 <div className="flex flex-col gap-4">
                   {activeJob.error && (
-                    <div
-                      className="mono rounded px-3.5 py-2.5 text-[12px]"
-                      style={{ background: "var(--err-soft)", color: "var(--err-text)", border: "1px solid var(--err)" }}
-                    >
-                      {activeJob.error}
+                    <div className="flex flex-col gap-1.5">
+                      <div
+                        className="mono rounded px-3.5 py-2.5 text-[12px]"
+                        style={{ background: "var(--err-soft)", color: "var(--err-text)", border: "1px solid var(--err)" }}
+                      >
+                        {activeJob.error}
+                      </div>
+                      {formatErrorGuidance(activeJob.error_code, sandbox) && (
+                        <div className="query-error-hint rounded">
+                          {formatErrorGuidance(activeJob.error_code, sandbox)}
+                        </div>
+                      )}
                     </div>
                   )}
 

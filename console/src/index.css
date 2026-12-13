@@ -284,62 +284,9 @@ html, body, #root {
   min-width: 0;
 }
 
-.nb-bento-main {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
-  min-width: 0;
-}
-
-.nb-grid-2 {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-  align-items: stretch;
-  min-width: 0;
-}
-
-.nb-grid-3 {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-  align-items: stretch;
-  min-width: 0;
-}
-
-.nb-split-master {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
-  min-width: 0;
-}
-
 @container page (min-width: 560px) {
   .nb-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container page (min-width: 680px) {
-  .nb-grid-3 {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container page (min-width: 960px) {
-  .nb-grid-2 {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .nb-split-master {
-    grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr);
-    align-items: stretch;
-  }
-  .nb-split-master > .nb-card {
-    height: calc(100vh - 156px);
-    min-height: 460px;
-    max-height: 820px;
   }
 }
 
@@ -347,20 +294,6 @@ html, body, #root {
   .nb-kpi-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
-  .nb-bento-main {
-    grid-template-columns: minmax(0, 1.85fr) minmax(310px, 1fr);
-  }
-  .nb-grid-3 {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-.nb-subcard {
-  background: var(--surface-subtle);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius);
-  padding: 9px 11px;
-  min-width: 0;
 }
 
 .nb-scroll-body {
@@ -776,38 +709,6 @@ html, body, #root {
   height: 100%;
 }
 
-/* Swiss Editorial (Style A) Chart Swatches & Hatched Tracks */
-.chart-hatch-swatch {
-  display: inline-block;
-  width: 11px;
-  height: 11px;
-  border: 1px solid var(--chart-frame);
-  background: repeating-linear-gradient(
-    -45deg,
-    var(--chart-canvas),
-    var(--chart-canvas) 2px,
-    var(--chart-hatch) 2px,
-    var(--chart-hatch) 3.4px
-  );
-}
-
-.bar-track-editorial {
-  height: 10px;
-  width: 100%;
-  border-radius: 0;
-  background: repeating-linear-gradient(
-    -45deg,
-    var(--chart-canvas),
-    var(--chart-canvas) 3px,
-    var(--chart-hatch) 3px,
-    var(--chart-hatch) 4.2px
-  );
-  border: 1px solid var(--chart-frame);
-  overflow: hidden;
-  display: flex;
-  gap: 1px;
-}
-
 /* Code / Plan Pre */
 .plan-pre {
   margin: 0;
@@ -1153,6 +1054,16 @@ html[data-palette="dark"] {
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+.col-panel-full {
+  width: 100%;
+  height: 100%;
+  border-left: none;
+}
+.col-panel-full .col-panel-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  align-content: start;
 }
 .col-panel-head {
   display: flex;

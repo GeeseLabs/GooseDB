@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatErrorGuidance, getConsoleCapabilities } from "../src/lib/posture.ts";
+import { canReloadCluster, formatErrorGuidance, getConsoleCapabilities } from "../src/lib/posture.ts";
 import type { SandboxPosture } from "../src/types.ts";
 
 const sandbox: SandboxPosture = {
@@ -81,6 +81,14 @@ test("access guidance distinguishes server read-only mode from other restriction
 test("quota guidance suggests waiting for a slot", () => {
   assert.equal(formatErrorGuidance("quota_exceeded"),
     "Concurrent query quota reached. Wait for an active query to finish and retry.");
+});
+
+test("cluster reload requires writable posture and cluster:admin access", () => {
+  assert.equal(canReloadCluster(sandbox, false), true);
+  assert.equal(canReloadCluster(null, false), true);
+  assert.equal(canReloadCluster({ ...sandbox, read_only: true }, false), false);
+  assert.equal(canReloadCluster(sandbox, true), false);
+  assert.equal(canReloadCluster({ ...sandbox, read_only: true }, true), false);
 });
 
 test("other or absent codes add no guidance", () => {
