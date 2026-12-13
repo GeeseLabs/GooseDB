@@ -96,6 +96,7 @@ pub struct SecretSpec {
     name: String,
     kind: SecretType,
     scope: Option<String>,
+    internal: bool,
     options: BTreeMap<String, String>,
     http_policy: HttpUrlPolicy,
     workload: Option<(Chain, Arc<OnceLock<Arc<Resolver>>>)>,
@@ -153,6 +154,14 @@ impl SecretSpec {
             exn::bail!(IoError::invalid_sql("Secret PROVIDER must be config"));
         }
         let scope = options.remove("scope");
+        let internal = match options.remove("internal") {
+            Some(v) if v.eq_ignore_ascii_case("true") => true,
+            Some(v) if v.eq_ignore_ascii_case("false") => false,
+            Some(_) => exn::bail!(IoError::invalid_sql(
+                "Secret INTERNAL must be true or false"
+            )),
+            None => false,
+        };
         const ALLOWED: &[&str] = &[
             "key_id",
             "secret",
@@ -195,6 +204,7 @@ impl SecretSpec {
             name,
             kind,
             scope,
+            internal,
             options,
             http_policy: HttpUrlPolicy::default(),
             workload: None,
@@ -246,6 +256,7 @@ impl SecretSpec {
                 && !matches!(
                     key.as_str(),
                     "scope"
+                        | "internal"
                         | "region"
                         | "profile"
                         | "url_style"
@@ -261,13 +272,21 @@ impl SecretSpec {
                     "Unsupported property on an AWS workload secret"
                 ));
             }
-            opts.insert(
-                key,
+            let text = if key == "internal" {
+                match value {
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    serde_json::Value::String(s) => s,
+                    _ => exn::bail!(IoError::invalid_sql(
+                        "Secret INTERNAL must be true or false"
+                    )),
+                }
+            } else {
                 value
                     .as_str()
                     .ok_or_else(|| IoError::invalid_sql("AWS property requires a string"))?
-                    .to_owned(),
-            );
+                    .to_owned()
+            };
+            opts.insert(key, text);
         }
         if sources.contains(&Source::AliyunEcs)
             && (!opts.contains_key("endpoint") || opts.contains_key("role_arn"))
@@ -356,6 +375,11 @@ impl SecretSpec {
 
     /// Rejects local or ambient authentication when the definition comes from confined SQL.
     pub fn confined(mut self) -> exn::Result<Self, IoError> {
+        if self.internal {
+            exn::bail!(IoError::access_denied(
+                "Internal secrets require a trusted host workspace"
+            ));
+        }
         if self.workload.is_some()
             || self.options.contains_key("token_file")
             || self.options.contains_key("credential_path")
@@ -375,6 +399,10 @@ impl SecretSpec {
 
     pub fn is_confined(&self) -> bool {
         self.http_policy == HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback
+    }
+
+    pub fn is_internal(&self) -> bool {
+        self.internal
     }
 
     fn validate_endpoints(&self) -> exn::Result<(), IoError> {
@@ -622,7 +650,10 @@ impl SecretRegistry {
     }
 
     pub fn metadata(&self) -> impl Iterator<Item = SecretMetadata<'_>> {
-        self.0.values().map(SecretSpec::metadata)
+        self.0
+            .values()
+            .filter(|secret| !secret.is_internal())
+            .map(SecretSpec::metadata)
     }
 
     pub fn scoped(&self, location: &str) -> Option<&SecretSpec> {
@@ -632,9 +663,17 @@ impl SecretRegistry {
     pub fn for_object_location(&self, location: &str, restricted: bool) -> Option<&SecretSpec> {
         canonicalize_location_for_prefix(location)?;
         self.matching(location, |secret| {
-            secret.kind.matches_object_uri(location)
+            !secret.is_internal()
+                && secret.kind.matches_object_uri(location)
                 && (!restricted || secret.is_confined() || secret.scope.is_some())
         })
+    }
+
+    /// Resolves operator-owned storage credentials (including `internal = true` secrets)
+    /// for coordinator-managed infrastructure such as distributed object-store shuffle.
+    pub fn for_operator_location(&self, location: &str) -> Option<&SecretSpec> {
+        canonicalize_location_for_prefix(location)?;
+        self.matching(location, |secret| secret.kind.matches_object_uri(location))
     }
 
     pub(crate) fn matching(
@@ -884,5 +923,51 @@ mod tests {
             grant.endpoint_policy(),
             HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback
         );
+    }
+
+    #[test]
+    fn internal_secrets_are_operator_only_and_rejected_when_confined() {
+        let invalid = SecretSpec::new("bad_internal", entries([("internal", "yes")])).unwrap_err();
+        assert_eq!(invalid.message, "Secret INTERNAL must be true or false");
+
+        let internal = SecretSpec::new(
+            "shuffle_r2",
+            entries([
+                ("type", "r2"),
+                ("scope", "s3://flock/shuffle/"),
+                ("key_id", "sample-id"),
+                ("secret", "sample-secret"),
+                ("endpoint", "https://objects.invalid"),
+                ("region", "auto"),
+                ("internal", "true"),
+            ]),
+        )
+        .unwrap();
+        assert!(internal.is_internal());
+
+        let confined_err = internal.clone().confined().unwrap_err();
+        assert_eq!(confined_err.code, goose_ir::ErrorCode::AccessDenied);
+
+        let mut registry = SecretRegistry::default();
+        registry.insert(internal);
+        assert!(registry.metadata().next().is_none());
+        assert!(
+            registry
+                .for_object_location("s3://flock/shuffle/stage_1.bin", false)
+                .is_none()
+        );
+        assert!(
+            registry
+                .for_object_location("s3://flock/shuffle/stage_1.bin", true)
+                .is_none()
+        );
+        assert_eq!(
+            registry
+                .for_operator_location("s3://flock/shuffle/stage_1.bin")
+                .unwrap()
+                .name,
+            "shuffle_r2"
+        );
+        assert_eq!(registry.get("shuffle_r2").unwrap().name, "shuffle_r2");
     }
 }

@@ -761,6 +761,10 @@ pub struct ServeArgs {
     /// Permit SQL and API access to all local filesystem paths (env: GOOSE_ALLOW_LOCAL_PATHS).
     #[arg(help_heading = "Workspace & Data", long)]
     pub allow_local_paths: bool,
+    /// Restrict API and SQL execution to read-only queries and disable client workspace/notebook
+    /// writes (env: GOOSE_READ_ONLY).
+    #[arg(help_heading = "Network & Auth", long)]
+    pub read_only: bool,
     /// Allow a specific CORS origin. Repeat the option or separate origins with commas.
     #[arg(help_heading = "Network & Auth", long, value_delimiter = ',')]
     pub cors_allow_origin: Vec<String>,

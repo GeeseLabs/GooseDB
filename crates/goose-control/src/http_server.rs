@@ -57,6 +57,7 @@ struct ClusterResponse {
 struct SandboxPosture {
     local_path_confinement: bool,
     auth_required: bool,
+    read_only: bool,
     memory_limit_bytes: Option<usize>,
     default_max_scan_bytes: Option<u64>,
     default_timeout_ms: Option<u64>,
@@ -78,6 +79,7 @@ impl SandboxPosture {
                 goose_io::LocalPathPolicy::Confined { .. }
             ),
             auth_required: job.requires_auth(),
+            read_only: job.read_only,
             memory_limit_bytes: session.config().memory_limit_bytes,
             default_max_scan_bytes: job.default_max_scan_bytes,
             default_timeout_ms: job.default_timeout_ms,
@@ -505,6 +507,11 @@ async fn route_authorized_request(
         } else {
             "cluster:admin"
         };
+        if options.read_only && scope == "query:write" {
+            return HttpOut::error(&ControlError::access_denied(
+                "Server is running in read-only mode",
+            ));
+        }
         if !principal.scopes.contains(scope) {
             return HttpOut::error(&ControlError::access_denied(format!("Requires {scope}")));
         }

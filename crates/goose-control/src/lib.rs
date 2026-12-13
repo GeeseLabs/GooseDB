@@ -163,6 +163,9 @@ pub struct ControlPlaneConfig {
     /// and `warehouse_location` is a remote URI, defaults to
     /// `<warehouse_location>/_goose_shuffle`.
     pub shuffle_uri: Option<String>,
+    /// Optional operator-only storage credentials used exclusively for distributed object-store
+    /// shuffle. Never exposed to user SQL sessions or catalog mounts.
+    pub shuffle_credentials: Option<goose_io::credentials::StorageCredentials>,
     /// Optional explicit local spill directory (`<scratch_dir>/spill`) enabling external operator
     /// spill (`Sort`, `HashAgg`, `HashJoin`). `None` by default (100% zero-disk).
     pub spill_dir: Option<PathBuf>,
@@ -208,6 +211,7 @@ impl Default for ControlPlaneConfig {
             shuffle_mode: goose_exec::ShuffleMode::Auto,
             shuffle_wire_compression: goose_exec::ShuffleWireCompression::Auto,
             shuffle_uri: None,
+            shuffle_credentials: None,
             spill_dir: None,
         }
     }
@@ -316,6 +320,7 @@ pub struct ControlPlane {
     pub warehouse_location: Option<String>,
     pub spill_dir: Option<PathBuf>,
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
+    shuffle_credentials: Option<goose_io::credentials::StorageCredentials>,
     catalog_update: Arc<CatalogGate>,
     adhoc_write_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -439,6 +444,7 @@ impl ControlPlane {
             warehouse_location: cfg.warehouse_location,
             spill_dir: cfg.spill_dir,
             default_storage_credentials: cfg.default_storage_credentials,
+            shuffle_credentials: cfg.shuffle_credentials,
             catalog_update: Arc::default(),
             adhoc_write_epoch: Arc::default(),
         }
@@ -619,15 +625,20 @@ impl ControlPlane {
                 "shuffle_uri must be a remote object-store URI (for example s3://bucket/_goose_shuffle); use scratch_dir for local node spill and cache"
             ));
         }
-        let runtime = self
-            .operator_runtime
-            .clone()
-            .unwrap_or_else(|| self.baseline.read().runtime.clone());
-        let credentials = match runtime.secrets().for_object_location(root, false) {
-            Some(secret) => secret
-                .storage_credentials(root)
-                .map_err(ControlError::from_io)?,
-            None => self.default_storage_credentials.clone(),
+        let credentials = match self.shuffle_credentials.as_ref().filter(|c| !c.is_empty()) {
+            Some(creds) => creds.clone(),
+            None => {
+                let runtime = self
+                    .operator_runtime
+                    .clone()
+                    .unwrap_or_else(|| self.baseline.read().runtime.clone());
+                match runtime.secrets().for_operator_location(root) {
+                    Some(secret) => secret
+                        .storage_credentials(root)
+                        .map_err(ControlError::from_io)?,
+                    None => self.default_storage_credentials.clone(),
+                }
+            }
         };
         config.shuffle_credentials = credentials
             .wire_entries_for_root(root)
@@ -896,5 +907,96 @@ mod shuffle_tests {
             assert_eq!(prefix, root);
             assert!(properties.contains(&("s3.region".into(), region.into())));
         }
+    }
+
+    #[test]
+    fn internal_shuffle_secret_and_explicit_shuffle_credentials_are_isolated_from_user_sessions() {
+        let root = "s3://flock/shuffle";
+        let spec = WorkspaceSpec::parse(
+            r#"
+            secret shuffle_r2 r2 {
+                scope = "s3://flock/shuffle/"
+                region = "auto"
+                endpoint = "https://objects.invalid"
+                key_id = "sample-id"
+                secret = "sample-secret"
+                internal = true
+            }
+            "#,
+            WorkspaceParseMode::File,
+            WorkspacePosture::TrustedHost,
+        )
+        .unwrap();
+        let control = ControlPlane::new(ControlPlaneConfig {
+            shuffle_uri: Some(root.into()),
+            shuffle_mode: goose_exec::ShuffleMode::Auto,
+            ..Default::default()
+        });
+        control.reload_workspace(None, Some(&spec)).unwrap();
+        let session = control.session_overlay();
+
+        // User SQL sessions cannot resolve the internal shuffle secret for direct reads or writes.
+        let user_creds = session
+            .catalog
+            .read_session()
+            .credentials_for_location("s3://flock/shuffle/part_0.parquet")
+            .unwrap();
+        assert!(user_creds.is_empty());
+
+        // Multi-worker tunnel execution still resolves the internal secret for object-store
+        // shuffle.
+        let mut cfg = session
+            .catalog
+            .read_session()
+            .config()
+            .clone()
+            .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+                worker_addrs: vec!["tunnel://w-1#1".into(), "tunnel://w-2#2".into()],
+            });
+        session.configure_shuffle(&mut cfg).unwrap();
+        assert_eq!(cfg.shuffle_mode, goose_exec::ShuffleMode::ObjectStore);
+        assert_eq!(cfg.shuffle_credentials.len(), 1);
+        let (prefix, properties, _) = &cfg.shuffle_credentials[0];
+        assert_eq!(prefix, root);
+        assert!(properties.contains(&("s3.endpoint".into(), "https://objects.invalid".into())));
+
+        // Explicit ControlPlaneConfig::shuffle_credentials takes precedence and stays isolated.
+        let explicit = goose_io::credentials::StorageCredentials::from_properties(
+            root,
+            std::collections::HashMap::from([
+                ("s3.region".into(), "explicit-region".into()),
+                ("s3.endpoint".into(), "https://explicit.invalid".into()),
+            ]),
+        )
+        .unwrap();
+        let isolated = ControlPlane::new(ControlPlaneConfig {
+            shuffle_uri: Some(root.into()),
+            shuffle_mode: goose_exec::ShuffleMode::ObjectStore,
+            shuffle_credentials: Some(explicit),
+            ..Default::default()
+        });
+        isolated.reload_workspace(None, Some(&spec)).unwrap();
+        let isolated_session = isolated.session_overlay();
+        assert!(
+            isolated_session
+                .catalog
+                .read_session()
+                .credentials_for_location("s3://flock/shuffle/part_0.parquet")
+                .unwrap()
+                .is_empty()
+        );
+        let mut isolated_cfg = isolated_session
+            .catalog
+            .read_session()
+            .config()
+            .clone()
+            .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+                worker_addrs: vec!["worker:1".into()],
+            });
+        isolated_session
+            .configure_shuffle(&mut isolated_cfg)
+            .unwrap();
+        let (_, explicit_props, _) = &isolated_cfg.shuffle_credentials[0];
+        assert!(explicit_props.contains(&("s3.region".into(), "explicit-region".into())));
     }
 }

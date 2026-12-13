@@ -337,6 +337,7 @@ async fn console_html_includes_six_pages_without_external_assets() {
                 json!({
                     "local_path_confinement": false,
                     "auth_required": false,
+                    "read_only": false,
                     "memory_limit_bytes": null,
                     "default_max_scan_bytes": null,
                     "default_timeout_ms": null,
@@ -414,6 +415,7 @@ async fn console_reports_the_coordinators_scoped_sandbox_settings() {
         json!({
             "local_path_confinement": true,
             "auth_required": true,
+            "read_only": false,
             "memory_limit_bytes": 64 << 20,
             "default_max_scan_bytes": 1 << 20,
             "default_timeout_ms": 1500,

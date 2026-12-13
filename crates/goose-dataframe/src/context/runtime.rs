@@ -241,6 +241,11 @@ impl SessionContext {
             .secrets
             .get(secret_name)
             .ok_or_else(|| IoError::auth_required("Mount secret no longer exists"))?;
+        if mount.is_confined() && secret.is_internal() {
+            exn::bail!(IoError::access_denied(
+                "Untrusted mount cannot reference an internal secret"
+            ));
+        }
         Ok(secret
             .storage_credentials(location)?
             .with_location_policy(self.location_policy().clone()))

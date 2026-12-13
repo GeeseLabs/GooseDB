@@ -85,6 +85,7 @@ goose --flock analytics "SELECT 42"
 | `--dev-token` | — | — | `false` | Generate a one-time 256-bit Bearer token and print it to `stderr`. |
 | `--insecure-no-auth` | `GOOSE_INSECURE_NO_AUTH` | — | `false` | Allow unauthenticated non-loopback listening (logs a startup warning). |
 | `--allow-local-paths` | `GOOSE_ALLOW_LOCAL_PATHS` | `[server].allow_local_paths` | `false` | Permit local filesystem reads outside declared mounts. |
+| `--read-only` | `GOOSE_READ_ONLY` | `[server].read_only` | `false` | Restrict SQL and API access to read-only queries and disable client workspace/notebook writes. |
 | `--cors-allow-origin <ORIGIN>` | `GOOSE_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` | Allowed cross-origin browser origins (repeatable). |
 | `--shuffle-mode <MODE>` | `GOOSE_SHUFFLE_MODE` | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto` (`direct-tcp` when all workers expose direct TCP, `object-store` automatically for multi-worker tunnel pools), `direct-tcp`, or `object-store`. |
 | `--shuffle-uri <URI>` | `GOOSE_SHUFFLE_URI` | `[server].shuffle_uri` | `<warehouse>/_goose_shuffle` (remote warehouse) | Remote object-store URI for `object-store` shuffle mode (local paths are rejected; use `--scratch-dir` for local spill and cache). |
@@ -179,7 +180,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[cache]` | `cache_dir`, `cache_disk`, `cache_memory` |
 | `[output]` | `format`, `timing` |
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `history_file`, `history_size`, `color` |
-| `[server]` | `http`, `workspace`, `warehouse`, `allow_local_paths`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `auto_compact`, `default_timeout_secs`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input_bytes`, `notebooks_dir`, `drain_timeout_secs`, `idle_exit_secs` |
+| `[server]` | `http`, `workspace`, `warehouse`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `worker_transport`, `auto_compact`, `default_timeout_secs`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input_bytes`, `notebooks_dir`, `drain_timeout_secs`, `idle_exit_secs` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens`, `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
 | `[pool]` | `provisioner`, `min_workers`, `max_workers`, `idle_ttl_secs`, `scale_out_threshold`, `max_local_scan`, `provisioner_webhook`, `provisioner_webhook_token` |
 

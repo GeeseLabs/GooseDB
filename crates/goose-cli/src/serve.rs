@@ -52,6 +52,7 @@ const AUTO_COMPACT_INTERVAL_SECS: u64 = 60;
 
 pub(crate) struct ResolvedServeConfig {
     allow_local_paths: bool,
+    read_only: bool,
     cors_allow_origins: Vec<String>,
     warehouse: Option<String>,
     pub(crate) http_addr: String,
@@ -154,6 +155,11 @@ pub(crate) fn resolve_serve_config(
     let allow_local_paths = config::resolve_allow_local_paths(
         args.allow_local_paths,
         file.server.allow_local_paths.unwrap_or(false),
+    )?;
+    let read_only = config::resolve_bool_env(
+        args.read_only,
+        "GOOSE_READ_ONLY",
+        file.server.read_only.unwrap_or(false),
     )?;
     let cors_allow_origins = parse_cors_origins(args, file)?;
     let warehouse = resolve_string(
@@ -293,6 +299,7 @@ pub(crate) fn resolve_serve_config(
     }
     Ok(ResolvedServeConfig {
         allow_local_paths,
+        read_only,
         cors_allow_origins,
         warehouse,
         http_addr,
@@ -716,6 +723,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     let mut jobs = goose_control::JobOptions {
         authenticator,
         insecure_no_auth: insecure,
+        read_only: resolved.read_only,
         default_timeout_ms: resolved.default_timeout_ms,
         default_max_scan_bytes: resolved.default_max_scan_bytes,
         max_input_rows: resolved
