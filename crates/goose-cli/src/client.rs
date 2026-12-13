@@ -101,6 +101,38 @@ impl RemoteCatalogCache {
     }
 }
 
+const COORDINATOR_HEADER: &str = "X-Goose-Coordinator-Id";
+
+pub(crate) struct JobRef {
+    pub id: u64,
+    pub coordinator: Option<String>,
+}
+
+impl From<u64> for JobRef {
+    fn from(id: u64) -> Self {
+        Self {
+            id,
+            coordinator: None,
+        }
+    }
+}
+
+fn check_affinity(
+    response: &reqwest::Response,
+    coordinator: Option<&str>,
+) -> exn::Result<(), CliError> {
+    if let Some(expected) = coordinator
+        && let Some(actual) = response.headers().get(COORDINATOR_HEADER)
+        && actual != expected
+    {
+        let active = actual.to_str().unwrap_or("<non-utf8>");
+        exn::bail!(CliError::transport(format!(
+            "HTTP 409: Coordinator changed while accessing a job (expected '{expected}', active '{active}'). Re-run the query on the active coordinator or check 'goose flock status'."
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Remote {
     http: Client,
@@ -168,7 +200,20 @@ impl Remote {
         path: &str,
         body: Option<&Value>,
     ) -> exn::Result<Value, CliError> {
+        self.call_on(method, path, body, None).await
+    }
+
+    pub(crate) async fn call_on(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        coordinator: Option<&str>,
+    ) -> exn::Result<Value, CliError> {
         let mut req = self.http.request(method, format!("{}{path}", self.base));
+        if let Some(coordinator) = coordinator {
+            req = req.header(COORDINATOR_HEADER, coordinator);
+        }
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
@@ -179,6 +224,7 @@ impl Remote {
             .send()
             .await
             .map_err(|error| CliError::transport(error.without_url().to_string()))?;
+        check_affinity(&response, coordinator)?;
         let status = response.status();
         let limit = if status.is_success() {
             64 * 1024 * 1024
@@ -234,17 +280,32 @@ impl Remote {
         }
     }
 
-    pub(crate) async fn wait(&self, id: u64, color: bool) -> exn::Result<Value, CliError> {
+    pub(crate) async fn wait(
+        &self,
+        reference: &JobRef,
+        color: bool,
+    ) -> exn::Result<Value, CliError> {
         let mut progress = repl::ProgressLine::new(color);
         let wait_ms = if progress.enabled() { 150 } else { 1000 };
         loop {
             let j = self
-                .call(
+                .call_on(
                     Method::GET,
-                    &format!("/api/v1/jobs/{id}?wait_ms={wait_ms}"),
+                    &format!("/api/v1/jobs/{}?wait_ms={wait_ms}", reference.id),
                     None,
+                    reference.coordinator.as_deref(),
                 )
                 .await?;
+            if j["job_id"].as_u64() != Some(reference.id)
+                || reference
+                    .coordinator
+                    .as_ref()
+                    .is_some_and(|c| j["coordinator_id"].as_str() != Some(c))
+            {
+                exn::bail!(CliError::transport(
+                    "Job reference does not match its coordinator"
+                ));
+            }
             match j["state"].as_str() {
                 Some("SUCCEEDED") => {
                     if progress.enabled() {
@@ -271,7 +332,10 @@ impl Remote {
                 }
                 Some("QUEUED" | "RUNNING" | "PROVISIONING") => {
                     if progress.enabled() {
-                        progress.update(&Self::scan_progress(&j["progress"]));
+                        progress.update_remote(
+                            &Self::scan_progress(&j["progress"]),
+                            j["needed_workers"].as_u64().unwrap_or(0),
+                        );
                     }
                 }
                 _ => return Err(CliError::internal("Unknown job state").into()),
@@ -355,11 +419,75 @@ impl Remote {
         self.run_query(sql, settings, out, interrupt).await
     }
 
-    pub(crate) async fn submit(&self, sql: &str) -> exn::Result<u64, CliError> {
-        let body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
-        self.call(Method::POST, "/api/v1/jobs", Some(&body)).await?["job_id"]
-            .as_u64()
-            .ok_or_else(|| CliError::internal("Missing job ID").into())
+    pub(crate) async fn submit(&self, sql: &str) -> exn::Result<JobRef, CliError> {
+        self.submit_with_inputs(sql, &std::collections::BTreeMap::new(), None)
+            .await
+    }
+
+    pub(crate) async fn submit_with_inputs(
+        &self,
+        sql: &str,
+        inputs: &std::collections::BTreeMap<String, u64>,
+        coordinator_id: Option<&str>,
+    ) -> exn::Result<JobRef, CliError> {
+        let mut body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
+        if !inputs.is_empty() {
+            body["inputs"] = json!(inputs);
+        }
+        let record = self
+            .call_on(Method::POST, "/api/v1/jobs", Some(&body), coordinator_id)
+            .await?;
+        Ok(JobRef {
+            id: record["job_id"]
+                .as_u64()
+                .ok_or_else(|| CliError::internal("Missing job ID"))?,
+            coordinator: record["coordinator_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        })
+    }
+
+    pub(crate) async fn query_timed_with_inputs(
+        &self,
+        sql: &str,
+        inputs: &std::collections::BTreeMap<String, u64>,
+        coordinator_id: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+        interrupt: Option<&mut repl::Interrupt>,
+    ) -> exn::Result<Option<f64>, CliError> {
+        let submitted = self.submit_with_inputs(sql, inputs, coordinator_id);
+        tokio::pin!(submitted);
+        let Some(interrupt) = interrupt else {
+            let reference = submitted.await?;
+            return self
+                .render_waited_job(&reference, Some(sql), settings, out)
+                .await;
+        };
+        let reference = tokio::select! {
+            biased;
+            received = interrupt.recv() => {
+                received?;
+                if let Ok(Ok(reference)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2), &mut submitted
+                ).await {
+                    self.cancel_interrupted_job(&reference).await;
+                }
+                exn::bail!(CliError::interrupted());
+            }
+            response = &mut submitted => response?,
+        };
+
+        tokio::select! {
+            biased;
+            received = interrupt.recv() => {
+                received?;
+                self.cancel_interrupted_job(&reference).await;
+                exn::bail!(CliError::interrupted());
+            }
+            result = self.render_waited_job(&reference, Some(sql), settings, out) => result,
+        }
     }
 
     async fn run_query(
@@ -372,19 +500,21 @@ impl Remote {
         let submitted = self.submit(sql);
         tokio::pin!(submitted);
         let Some(interrupt) = interrupt else {
-            let id = submitted.await?;
-            return self.render_waited_job(id, Some(sql), settings, out).await;
+            let reference = submitted.await?;
+            return self
+                .render_waited_job(&reference, Some(sql), settings, out)
+                .await;
         };
-        let id = tokio::select! {
+        let reference = tokio::select! {
             biased;
             received = interrupt.recv() => {
                 received?;
                 // Reservation can already have reached the server. Give the immediate
                 // submission response time to deliver its ID so the job can be cancelled.
-                if let Ok(Ok(id)) = tokio::time::timeout(
+                if let Ok(Ok(reference)) = tokio::time::timeout(
                     std::time::Duration::from_secs(2), &mut submitted
                 ).await {
-                    self.cancel_interrupted_job(id).await;
+                    self.cancel_interrupted_job(&reference).await;
                 }
                 exn::bail!(CliError::interrupted());
             }
@@ -395,36 +525,76 @@ impl Remote {
             biased;
             received = interrupt.recv() => {
                 received?;
-                self.cancel_interrupted_job(id).await;
+                self.cancel_interrupted_job(&reference).await;
                 exn::bail!(CliError::interrupted());
             }
-            result = self.render_waited_job(id, Some(sql), settings, out) => result,
+            result = self.render_waited_job(&reference, Some(sql), settings, out) => result,
         }
     }
 
-    async fn cancel_interrupted_job(&self, id: u64) {
-        let path = format!("/api/v1/jobs/{id}");
+    async fn cancel_interrupted_job(&self, reference: &JobRef) {
+        let path = format!("/api/v1/jobs/{}", reference.id);
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            self.call(Method::DELETE, &path, None),
+            self.call_on(
+                Method::DELETE,
+                &path,
+                None,
+                reference.coordinator.as_deref(),
+            ),
         )
         .await;
     }
 
     pub(crate) async fn render_waited_job(
         &self,
-        id: u64,
+        reference: &JobRef,
+        submitted_sql: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+    ) -> exn::Result<Option<f64>, CliError> {
+        self.render_job_results(reference, None, submitted_sql, settings, out)
+            .await
+    }
+
+    pub(crate) async fn render_preview(
+        &self,
+        reference: &JobRef,
+        offset: usize,
+        limit: usize,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+    ) -> exn::Result<Option<f64>, CliError> {
+        self.render_job_results(reference, Some((offset, limit)), None, settings, out)
+            .await
+    }
+
+    async fn render_job_results(
+        &self,
+        reference: &JobRef,
+        page: Option<(usize, usize)>,
         submitted_sql: Option<&str>,
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
     ) -> exn::Result<Option<f64>, CliError> {
         let mut job: goose_control::JobRecord =
-            serde_json::from_value(self.wait(id, settings.editor.color).await?)
+            serde_json::from_value(self.wait(reference, settings.editor.color).await?)
                 .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
+        let url = match page {
+            Some((offset, limit)) => format!(
+                "{}/api/v1/jobs/{}/results?offset={offset}&limit={limit}",
+                self.base, reference.id
+            ),
+            None => format!("{}/api/v1/jobs/{}/results", self.base, reference.id),
+        };
         let mut request = self
             .http
-            .get(format!("{}/api/v1/jobs/{id}/results", self.base))
+            .get(url)
             .header("Accept", "application/vnd.apache.arrow.stream");
+        let coordinator = (!job.coordinator_id.is_empty()).then_some(job.coordinator_id.as_str());
+        if let Some(id) = coordinator {
+            request = request.header(COORDINATOR_HEADER, id);
+        }
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
@@ -432,6 +602,7 @@ impl Remote {
             .send()
             .await
             .map_err(|e| CliError::transport(e.without_url().to_string()))?;
+        check_affinity(&response, coordinator)?;
         if !response.status().is_success() {
             let status = response.status();
             let mut err_body = Vec::new();
@@ -483,8 +654,38 @@ impl Remote {
             .await
             .map_err(|e| CliError::internal(e.to_string()))?
             .map_err(CliError::from_io)?;
+        let total_job_rows = job.total_rows;
+        let job_coordinator = job.coordinator_id.clone();
         let stored_sql = std::mem::take(&mut job.sql);
         let result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
+        if let Some((offset, limit)) = page
+            && settings.render.format == crate::cli::OutputFormat::Json
+        {
+            let (cols, rows, returned_rows, _) =
+                goose_control::batches_to_json_rows(&result.schema, &result.batches, usize::MAX);
+            let has_more = offset.saturating_add(returned_rows) < total_job_rows;
+            let payload = serde_json::json!({
+                "job_id": reference.id,
+                "coordinator_id": job_coordinator,
+                "offset": offset,
+                "limit": limit,
+                "returned_rows": returned_rows,
+                "total_rows": returned_rows,
+                "total_job_rows": total_job_rows,
+                "has_more": has_more,
+                "wall_ms": result.wall_ms,
+                "columns": cols,
+                "rows": rows,
+            });
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| CliError::internal(e.to_string()))?
+            )
+            .map_err(repl::output_error)?;
+            return Ok(Some(result.wall_ms));
+        }
         crate::output::render_sql_output(
             &result,
             &settings.render,
@@ -739,6 +940,45 @@ mod workspace_edits {
     use tokio::io::BufReader;
 
     use super::*;
+
+    #[tokio::test]
+    async fn polling_and_cancellation_pin_the_submitting_coordinator() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for method in ["GET", "DELETE"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(&format!("{method} /api/v1/jobs/7")));
+                let mut pinned = false;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    pinned |= line
+                        .trim()
+                        .eq_ignore_ascii_case("x-goose-coordinator-id: one");
+                }
+                assert!(pinned);
+                stream.get_mut().write_all(
+                    b"HTTP/1.1 200 OK\r\nX-Goose-Coordinator-Id: two\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                ).await.unwrap();
+            }
+        });
+        let remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None).unwrap();
+        let reference = JobRef {
+            id: 7,
+            coordinator: Some("one".into()),
+        };
+        let error = remote.wait(&reference, false).await.unwrap_err();
+        assert!(error.to_string().contains("Coordinator changed"));
+        remote.cancel_interrupted_job(&reference).await;
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace() {

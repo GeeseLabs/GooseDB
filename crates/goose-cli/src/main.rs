@@ -20,6 +20,7 @@ mod config;
 mod diagnostic;
 mod error;
 mod execution_log;
+mod flock;
 mod job;
 mod output;
 mod platform;
@@ -176,7 +177,8 @@ fn main() {
                 unreachable!("handled before runtime startup")
             }
             Command::Job(args) => job::run(args).await,
-            Command::Sql(args) => sql::run(args).await,
+            Command::Flock(cmd) => flock::handle_command(cmd).await,
+            Command::Sql(args) => sql::run(*args).await,
             Command::Serve(args) => serve::run(*args).await,
             Command::Worker(args) => worker::run(args).await,
             Command::Config(ConfigCommand::Show(opts)) => config::client::ClientSettings::resolve(

@@ -847,3 +847,212 @@ quota = { max_memory_bytes = 671088640 }
         assert_eq!(data["rows"], json!([[7], [9]]));
     }
 }
+
+#[test]
+fn flock_profiles_and_client_rejects_removed_size_flags() {
+    let home = CliFixture::new();
+    let run = |args: &[&str]| {
+        command(&home.0)
+            .env_remove("GOOSE_CONNECTION")
+            .current_dir(&home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let details: Value = serde_json::from_str(&checked_output(run(&[
+        "flock",
+        "profiles",
+        "--format",
+        "json",
+        "--threads",
+        "1",
+        "--memory-limit",
+        "128MiB",
+    ])))
+    .unwrap();
+    assert_eq!(details["resolved"]["threads"], 1);
+    assert_eq!(details["resolved"]["memory_bytes"], 128 << 20);
+    assert_eq!(details["resolved"]["min_workers"], 0);
+    assert_eq!(details["resolved"]["max_workers"], 0);
+    assert!(!details["profiles"].as_array().unwrap().is_empty());
+
+    // Client SQL commands must not accept sizing flags; capacity belongs to Flock management.
+    for options in [
+        &["--size", "XS", "SELECT 1"][..],
+        &["--max-nodes", "2", "SELECT 1"],
+        &["flock", "profiles", "--profile", "unknown"],
+        &[
+            "flock",
+            "profiles",
+            "--threads",
+            "1",
+            "--min-workers",
+            "2",
+            "--max-workers",
+            "1",
+        ],
+    ] {
+        assert!(!run(options).status.success(), "{options:?}");
+    }
+}
+
+#[test]
+fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
+    let home = CliFixture::new();
+    let run = |args: &[&str]| {
+        command(&home.0)
+            .env_remove("GOOSE_CONNECTION")
+            .current_dir(&home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let started: Value = serde_json::from_str(&checked_output(run(&[
+        "flock",
+        "up",
+        "analytics-pool",
+        "--threads",
+        "1",
+        "--memory-limit",
+        "128MiB",
+        "--idle-secs",
+        "30",
+        "--format",
+        "json",
+    ])))
+    .unwrap();
+    let coordinator_id = started["coordinator_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["name"], "analytics-pool");
+    assert_eq!(started["state"], "Running");
+    assert_eq!(started["threads"], 1);
+    assert_eq!(started["memory_bytes"], 128 << 20);
+    assert_eq!(started["min_workers"], 0);
+    assert_eq!(started["max_workers"], 0);
+
+    let listed: Value =
+        serde_json::from_str(&checked_output(run(&["flock", "ls", "--format", "json"]))).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["name"], "analytics-pool");
+
+    let status: Value = serde_json::from_str(&checked_output(run(&[
+        "flock",
+        "status",
+        "analytics-pool",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(status["coordinator_id"], coordinator_id);
+    assert_eq!(status["workers"], 0);
+    assert_eq!(status["max_workers"], 0);
+
+    // EXPLAIN PLACEMENT works cleanly when targeting a Flock directly.
+    let explain: Value = serde_json::from_str(&checked_output(run(&[
+        "--flock",
+        "analytics-pool",
+        "EXPLAIN PLACEMENT SELECT 1",
+    ])))
+    .unwrap();
+    assert_eq!(explain["compute"], "analytics-pool");
+
+    // Goosefile remote mount accepts hyphenated names and resolves live local Flocks.
+    let client_ws = home.0.join("client.goosefile");
+    std::fs::write(&client_ws, "mount lake remote \"analytics-pool\"\n").unwrap();
+    let ws_out = checked_output(run(&[
+        "-w",
+        client_ws.to_str().unwrap(),
+        "EXPLAIN PLACEMENT SELECT * FROM lake.items",
+    ]));
+    assert!(ws_out.contains("analytics-pool"), "{ws_out}");
+
+    // Join the Flock with --flock, detach with --format json, preview a bounded page,
+    // verify compact job show, coordinator affinity rejection, and remote chaining via --input.
+    let detached: Value = serde_json::from_str(&checked_output(run(&[
+        "--flock",
+        "analytics-pool",
+        "--detach",
+        "--format",
+        "json",
+        "SELECT x, x * 2 AS doubled FROM range(0, 20) t(x) ORDER BY x",
+    ])))
+    .unwrap();
+    let job_id = detached["job_id"].as_u64().unwrap().to_string();
+    assert_eq!(detached["coordinator_id"], coordinator_id);
+
+    // Compact `goose job wait` omits bulky plans/profiles by default.
+    let compact_wait: Value = serde_json::from_str(&checked_output(run(&[
+        "job",
+        "--flock",
+        "analytics-pool",
+        "--coordinator-id",
+        &coordinator_id,
+        "wait",
+        &job_id,
+    ])))
+    .unwrap();
+    assert!(compact_wait.get("logical_plan").is_none());
+    assert!(compact_wait.get("profile").is_none());
+
+    // JSON preview includes pagination metadata (offset, limit, total_job_rows, has_more).
+    let preview_json: Value = serde_json::from_str(&checked_output(run(&[
+        "job",
+        "--flock",
+        "analytics-pool",
+        "--coordinator-id",
+        &coordinator_id,
+        "preview",
+        &job_id,
+        "--offset",
+        "2",
+        "--limit",
+        "3",
+        "--format",
+        "json",
+    ])))
+    .unwrap();
+    assert_eq!(preview_json["offset"], 2);
+    assert_eq!(preview_json["limit"], 3);
+    assert_eq!(preview_json["returned_rows"], 3);
+    assert_eq!(preview_json["total_job_rows"], 20);
+    assert_eq!(preview_json["has_more"], true);
+    assert_eq!(preview_json["rows"].as_array().unwrap().len(), 3);
+
+    // Wrong coordinator ID must be rejected cleanly with HTTP 409 details.
+    let bad = run(&[
+        "job",
+        "--flock",
+        "analytics-pool",
+        "--coordinator-id",
+        "wrong-coordinator",
+        "show",
+        &job_id,
+    ]);
+    assert!(!bad.status.success());
+
+    let input_arg = format!("prior={job_id}");
+    let followup_out = checked_output(run(&[
+        "--flock",
+        "analytics-pool",
+        "--input",
+        &input_arg,
+        "--coordinator-id",
+        &coordinator_id,
+        "--format",
+        "jsonl",
+        "SELECT count(*) AS n, sum(doubled) AS total FROM prior",
+    ]));
+    let followup: Value = serde_json::from_str(followup_out.trim()).unwrap();
+    assert_eq!(followup, json!({"n": 20, "total": 380}));
+
+    let stopped: Value = serde_json::from_str(&checked_output(run(&[
+        "flock",
+        "down",
+        "analytics-pool",
+        "--format",
+        "json",
+    ])))
+    .unwrap();
+    assert_eq!(stopped["state"], "Stopped");
+    let after: Value =
+        serde_json::from_str(&checked_output(run(&["flock", "ls", "--json"]))).unwrap();
+    assert_eq!(after.as_array().unwrap().len(), 0);
+}

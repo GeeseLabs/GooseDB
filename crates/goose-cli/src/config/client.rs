@@ -43,7 +43,10 @@ enum Credential {
     File(PathBuf),
 }
 
+pub(crate) type ComputeConnections = std::collections::BTreeMap<String, super::NamedConnection>;
+
 pub(crate) struct ClientSettings {
+    pub compute: ComputeConnections,
     pub warehouse: Option<String>,
     pub workspace: Option<String>,
     pub format: OutputFormat,
@@ -109,20 +112,29 @@ impl ClientSettings {
         let mut endpoint = direct;
         let mut selected_token = None;
         if let Some(name) = &named {
-            let conn = file.connection.get(&name.value).ok_or_else(|| {
-                CliError::invalid_arg(format!("Unknown connection '{}'", name.value))
-            })?;
-            if name.source == "project" && conn.token_file.is_some() {
-                exn::bail!(CliError::invalid_arg(
-                    "Select the authenticated connection with --connection, GOOSE_CONNECTION or a trusted default"
-                ));
+            if let Some(conn) = file.connection.get(&name.value) {
+                if name.source == "project" && conn.token_file.is_some() {
+                    exn::bail!(CliError::invalid_arg(
+                        "Select the authenticated connection with --connection, GOOSE_CONNECTION or a trusted default"
+                    ));
+                }
+                let origin = configured("connection", &name.value);
+                endpoint = Some(Value::new(conn.endpoint.clone(), origin));
+                selected_token = conn
+                    .token_file
+                    .clone()
+                    .map(|p| Value::new(Credential::File(p), origin));
+            } else if name.source != "project"
+                && let Some((flock_endpoint, token_file)) = crate::flock::lookup_live(&name.value)
+            {
+                endpoint = Some(Value::new(flock_endpoint, "local flock"));
+                selected_token = Some(Value::new(Credential::File(token_file), "local flock"));
+            } else {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Unknown connection or Flock '{}'",
+                    name.value
+                )));
             }
-            let origin = configured("connection", &name.value);
-            endpoint = Some(Value::new(conn.endpoint.clone(), origin));
-            selected_token = conn
-                .token_file
-                .clone()
-                .map(|p| Value::new(Credential::File(p), origin));
         }
         // A project can select an anonymous URL, but cannot supply the destination
         // for an ambient or command-line credential. A different explicit URL also
@@ -414,7 +426,21 @@ impl ClientSettings {
         } else {
             "local".into()
         };
+        // An auto-discovered project cannot redirect SQL to a connection or
+        // activate that connection's credential. Opt in with an explicit workspace.
+        let mut compute = ComputeConnections::new();
+        if opts.workspace.is_some()
+            || non_empty_env("GOOSE_WORKSPACE").is_some()
+            || file.client.workspace.is_some()
+        {
+            for (key, connection) in &file.connection {
+                if settings.source("connection", key) != Some(Layer::Project) {
+                    compute.insert(key.clone(), connection.clone());
+                }
+            }
+        }
         Ok(Self {
+            compute,
             warehouse,
             workspace,
             format,

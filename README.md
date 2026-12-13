@@ -61,6 +61,7 @@ For your own files, try `pygoose.sql("SELECT * FROM read_parquet('events/*.parqu
 - **Embed the engine.** The Python package has no third-party Python dependencies. It exposes results through the Apache Arrow C Stream interface.
 - **Distribute a query.** Workers exchange partitions over TCP or through object storage. Credits bound bytes in flight.
 - **Limit resources.** Set a memory limit, scan budget and deadline. Operators can spill to a scratch directory. A `Goosefile` scopes storage credentials to individual mounts.
+- **Share a Flock.** Operators manage elastic pools (`goose serve` + `WorkerController`, or locally with `goose flock up analytics --profile dev` / `pygoose.Flock`), while CLI, Python, and `Goosefile` sessions join via `--flock analytics` or `pygoose.connect(flock="analytics")` and leave without owning pool lifecycle.
 
 GooseDB is pre-1.0. Its native format and wire protocol are at version 1 and may change before release.
 
@@ -154,7 +155,7 @@ job_id=$(goose sql --detach 'SELECT 42 AS n')
 goose job result "$job_id" --format jsonl
 ```
 
-[Coordinator & Workers](docs/guide/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/guide/cluster/security-and-deployment.md) · [Operations Runbook](docs/guide/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
+[From Local to Cluster](docs/guide/local-to-cluster.md) · [Flock Provisioning](docs/guide/cluster/provisioning.md) · [Coordinator & Workers](docs/guide/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/guide/cluster/security-and-deployment.md) · [Operations Runbook](docs/guide/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
 
 ## Working Sets (`.goose`) & Workspaces (`Goosefile`)
 

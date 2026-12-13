@@ -33,6 +33,7 @@ use crate::error::CliError;
     after_help = r#"Examples:
   goose sql
   goose "SELECT 1"
+  goose --size XS "SELECT 1"
   goose sql data.goose
   goose serve --http 127.0.0.1:8080"#
 )]
@@ -48,6 +49,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "profile",
     "config",
     "job",
+    "flock",
     "workspace",
 ];
 
@@ -82,7 +84,16 @@ where
             index += 1;
         } else if matches!(
             arg,
-            "--endpoint" | "--token" | "--token-file" | "--config" | "--connection"
+            "--endpoint"
+                | "--token"
+                | "--token-file"
+                | "--config"
+                | "--connection"
+                | "--flock"
+                | "--size"
+                | "--max-nodes"
+                | "--input"
+                | "--coordinator-id"
         ) {
             index += 2;
         } else if [
@@ -91,6 +102,11 @@ where
             "--token-file=",
             "--config=",
             "--connection=",
+            "--flock=",
+            "--size=",
+            "--max-nodes=",
+            "--input=",
+            "--coordinator-id=",
         ]
         .iter()
         .any(|flag| arg.starts_with(flag))
@@ -135,6 +151,9 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "--endpoint",
         "--config",
         "--connection",
+        "--flock",
+        "--input",
+        "--coordinator-id",
         "--token",
         "--token-file",
         "--format",
@@ -246,7 +265,7 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
 pub enum Command {
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = CONFIG_ORDER)]
-    Sql(SqlArgs),
+    Sql(Box<SqlArgs>),
     /// Profile a single local query with a timeline and CPU samples
     Profile(crate::profile::Args),
     /// Serve SQL over HTTP with an embedded console
@@ -256,12 +275,131 @@ pub enum Command {
     Worker(WorkerArgs),
     /// Manage jobs on a remote coordinator
     Job(JobArgs),
+    /// Manage shared local Flocks (start, inspect, stop)
+    #[command(subcommand)]
+    Flock(FlockCommand),
     /// Inspect the effective client configuration
     #[command(subcommand)]
     Config(ConfigCommand),
     /// Check, format, or inspect a Goosefile offline
     #[command(subcommand)]
     Workspace(crate::workspace_tools::Tools),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FlockOutputFormat {
+    Table,
+    Json,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FlockCommand {
+    /// List recommended physical Flock profiles or validate a local capacity request
+    Profiles {
+        /// Optional profile name to resolve (dev, small, medium, large)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Execution threads per node
+        #[arg(long, value_name = "N")]
+        threads: Option<usize>,
+        /// Memory limit per node (e.g. 2GiB, 512MiB)
+        #[arg(long, value_name = "SIZE")]
+        memory_limit: Option<ByteSize>,
+        /// Minimum resident workers (default 0)
+        #[arg(long, default_value_t = 0)]
+        min_workers: usize,
+        /// Maximum workers for elastic scale-out (default 0)
+        #[arg(long, default_value_t = 0)]
+        max_workers: usize,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
+    },
+    /// Start a shared local Flock with physical resource limits and optional elastic idle shutdown
+    Up {
+        /// Lowercase Flock name (used with `--flock <NAME>`)
+        name: String,
+        /// Recommended physical profile (dev, small, medium, large); explicit flags override it
+        #[arg(long)]
+        profile: Option<String>,
+        /// Execution threads per node (defaults to profile or host share)
+        #[arg(long, value_name = "N")]
+        threads: Option<usize>,
+        /// Memory limit per node (e.g. 2GiB, 512MiB; defaults to profile or unlimited)
+        #[arg(long, value_name = "SIZE")]
+        memory_limit: Option<ByteSize>,
+        /// Minimum resident workers (default 0; set equal to --max-workers for a fixed pool)
+        #[arg(long, default_value_t = 0)]
+        min_workers: usize,
+        /// Maximum workers for local elastic scale-out (default 0: coordinator-only pool)
+        #[arg(long, default_value_t = 0)]
+        max_workers: usize,
+        /// Idle shutdown timeout in seconds (default 300; 0 disables idle auto-exit)
+        #[arg(long, default_value_t = 300)]
+        idle_secs: u64,
+        /// Optional server Goosefile loaded by the coordinator
+        #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
+        workspace: Option<String>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
+    },
+    /// List running local Flocks
+    Ls {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
+    },
+    /// Show live coordinator and worker status for a local Flock
+    Status {
+        name: String,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
+    },
+    /// Stop a running local Flock and clean up its scratch state
+    Down {
+        name: String,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (table or json)
+        #[arg(long, value_enum)]
+        format: Option<FlockOutputFormat>,
+    },
+    #[command(hide = true, name = "_serve")]
+    ServeInternal {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        threads: usize,
+        #[arg(long)]
+        memory_bytes: Option<usize>,
+        #[arg(long)]
+        min_workers: usize,
+        #[arg(long)]
+        max_workers: usize,
+        #[arg(long)]
+        idle_secs: u64,
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        workspace: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -410,6 +548,7 @@ pub struct ConnectionArgs {
     pub files: ConfigFiles,
     /// Select a named coordinator connection (env: GOOSE_CONNECTION).
     #[arg(
+        visible_alias = "flock",
         long,
         global = true,
         value_name = "NAME",
@@ -450,6 +589,12 @@ pub struct ConnectionArgs {
 pub struct JobArgs {
     #[command(flatten)]
     pub remote: ConnectionArgs,
+    /// Pin job requests to this coordinator ID (returns 409 if the coordinator changed)
+    #[arg(long, global = true, value_name = "ID", help_heading = "Connection")]
+    pub coordinator_id: Option<String>,
+    /// Include full query plans and execution profiles in job JSON output
+    #[arg(short = 'v', long, global = true, help_heading = "Output")]
+    pub verbose: bool,
     #[command(subcommand)]
     pub operation: JobCommand,
 }
@@ -475,6 +620,18 @@ pub enum JobCommand {
     /// Wait for the result and write it in the selected format
     Result {
         id: u64,
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+    /// Fetch a bounded page of a retained job result
+    Preview {
+        id: u64,
+        /// Maximum rows to return (default 10)
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Starting row offset (default 0)
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
     },
@@ -524,9 +681,16 @@ pub struct SqlOptions {
 
 #[derive(Args)]
 pub struct SqlArgs {
-    /// Submit one SQL statement to the coordinator, print its job ID, and exit.
+    /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
+    /// and exit.
     #[arg(long, conflicts_with_all=["init_workspace", "explain", "profile", "export", "timing"])]
     pub detach: bool,
+    /// Bind a retained remote job result as a table input (`ALIAS=JOB_ID`; repeatable)
+    #[arg(long = "input", value_name = "ALIAS=JOB_ID", conflicts_with_all = ["init_workspace"], help_heading = "Connection")]
+    pub inputs: Vec<String>,
+    /// Pin submitted remote queries (and `--input` bindings) to a specific coordinator ID
+    #[arg(long, value_name = "ID", conflicts_with_all = ["init_workspace"], help_heading = "Connection")]
+    pub coordinator_id: Option<String>,
     #[arg(skip)]
     pub shorthand_directory: bool,
     /// Write a starter workspace (default: ./Goosefile), then exit.
@@ -655,6 +819,9 @@ pub struct ServeArgs {
     /// GOOSE_SCALE_OUT_THRESHOLD)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub scale_out_threshold: Option<ByteSize>,
+    /// Require workers above this estimated scan size (env: GOOSE_MAX_LOCAL_SCAN)
+    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    pub max_local_scan: Option<ByteSize>,
     /// Distributed shuffle transfer strategy (default: auto)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub shuffle_mode: Option<ShuffleModeArg>,
@@ -673,6 +840,9 @@ pub struct ServeArgs {
     /// seconds (env: GOOSE_IDLE_EXIT_SECS)
     #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]
     pub idle_exit_secs: Option<u64>,
+    /// Skip speculative worker starts for queries that run locally on a cold pool
+    #[arg(help_heading = "Worker Pool", long)]
+    pub no_prewarm: bool,
     /// Minimum warm workers in the pool (env: GOOSE_MIN_WORKERS)
     #[arg(help_heading = "Worker Pool", long, value_name = "N")]
     pub min_workers: Option<usize>,

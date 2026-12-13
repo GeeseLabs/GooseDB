@@ -11,7 +11,8 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | `goose worker` | Starts a stateless distributed execution worker and registers it with a coordinator. |
 | `goose profile` | Captures an offline HTML/SVG execution, CPU, and memory timeline for one query, or re-exports a saved capture. |
 | `goose config` | Displays effective client settings and their configuration sources (`goose config show`). |
-| `goose job` | Lists, inspects, waits on, cancels, or downloads results for remote coordinator jobs. |
+| `goose job` | Lists, inspects, waits on, previews, cancels, or downloads results for remote coordinator jobs. |
+| `goose flock` | Manages shared local Flocks (`up`, `ls`, `status`, `down`) that clients join via `--flock <NAME>`. |
 | `goose workspace` | Validates (`check`), summarizes (`plan`), or formats (`fmt`) a declarative `Goosefile`. |
 
 ## Global Flags
@@ -22,7 +23,7 @@ Configuration and authentication flags apply across `goose sql`, `goose config s
 | --- | --- | --- | --- |
 | `--config <FILE>` | `GOOSE_CONFIG` (`GOOSE_SERVER_CONFIG` on `serve`/`worker`) | Implicit layers | Explicit TOML configuration file path. |
 | `--no-config` | `GOOSE_NO_CONFIG=1` | `false` | Skip implicit `/etc/goose/config.toml`, XDG user config, and `./goose.toml` files. |
-| `--connection <NAME>` | `GOOSE_CONNECTION` | `[client].connection` | Named coordinator entry from `[connection.<NAME>]` (conflicts with `--endpoint` and `--warehouse`). |
+| `--connection <NAME>` or `--flock <NAME>` | `GOOSE_CONNECTION` | `[client].connection` | Named coordinator entry from `[connection.<NAME>]` (conflicts with `--endpoint` and `--warehouse`). |
 | `--endpoint <URL>` | `GOOSE_ENDPOINT` | none | Remote coordinator HTTP(S) base URL. |
 | `--token <TOKEN>` | `GOOSE_TOKEN` | none | Bearer token for coordinator authentication (conflicts with `--token-file`). |
 | `--token-file <PATH>` | `GOOSE_TOKEN_FILE` | none | File containing the Bearer token (conflicts with `--token`; keep mode `0600` on Unix). |
@@ -44,7 +45,9 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--init-workspace [PATH]` | — | — | `Goosefile` | Write a starter `Goosefile` without overwriting existing files and exit. |
 | `--command <SQL>` | `-c`, `<SQL>` | — | Interactive REPL | Execute SQL string and exit. |
 | `--file <FILE>` | `-f` | — | none | Execute SQL statements from `FILE` (`-f -` reads `stdin`). |
-| `--detach` | — | — | `false` | Submit a remote job with `--endpoint` and print its job ID without waiting. |
+| `--detach` | — | — | `false` | Submit a remote job and print its job ID (or `{job_id, coordinator_id}` with `--format json`) without waiting. |
+| `--input <ALIAS=JOB_ID>` | — | — | none | Bind a retained remote job result as table `ALIAS` on the coordinator (repeatable). |
+| `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
 | `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, or `line`. |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING=1` | `false` | Enable or suppress elapsed `Time: <ms> ms` output on `stderr`. |
 | `--explain` | — | — | `false` | Print logical and physical plans to `stderr`. |
@@ -56,6 +59,17 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--cache-dir <DIR>` | — | `GOOSE_CACHE_DIR` | `<scratch-dir>/cache` | L2 disk object cache directory. |
 | `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `1GiB` (`min(1GiB, L / 8)`) | L2 disk object cache capacity (`256 KiB` blocks). |
 | `--cache-memory <SIZE>` | — | `GOOSE_CACHE_MEMORY` | `256MiB` (`min(256MiB, L / 4)`) | In-RAM object cache capacity. |
+
+### `goose flock profiles`
+
+List recommended physical Flock profiles (`dev`, `small`, `medium`, `large`) along with local host capacity and optional request validation. Clients (`goose`, `goose sql`, `goose job`) never specify sizing; physical limits and elasticity belong exclusively to Flock management.
+
+```sh
+goose flock profiles
+goose flock profiles --profile dev --max-workers 1 --format json
+goose flock up analytics --profile dev --idle-secs 300 --format json
+goose --flock analytics "SELECT 42"
+```
 
 ### `goose serve`
 
@@ -80,8 +94,10 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--drain-timeout-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `[server].drain_timeout_secs` | `25` | Grace window for in-flight jobs on `SIGTERM`. |
 | `--idle-exit-secs <N>` | `GOOSE_IDLE_EXIT_SECS` | `[server].idle_exit_secs` | none | Exit cleanly after `N` idle seconds with zero active jobs. |
 | `--provisioner <KIND>` | `GOOSE_PROVISIONER` | `[pool].provisioner` | `manual` | Worker scaling backend (`manual` or `webhook`). |
+| `--no-prewarm` | — | — | `false` | Suppress speculative worker starts for cold queries that execute on the coordinator. Sized local Flocks enable this flag. |
 | `--min-workers <N>` / `--max-workers <N>` | `GOOSE_MIN_WORKERS` / `GOOSE_MAX_WORKERS` | `[pool].min_workers` / `max_workers` | `0` / `16` | Desired worker pool bounds for autoscaling. |
 | `--idle-ttl-secs <N>` | `GOOSE_IDLE_TTL_SECS` | `[pool].idle_ttl_secs` | `120` | Worker idle TTL before scale-in drain recommendation. |
+| `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[pool].max_local_scan` | Unset | Require a worker lease when the estimated scan exceeds this size, including on cold pools and after provisioning timeouts. |
 | `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across workers. |
 
 `goose serve` also accepts `--config` (`GOOSE_SERVER_CONFIG`), `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*`.
@@ -126,11 +142,17 @@ goose profile export ./capture-dir --out report.html [--no-sql]
 | Command | Flags & Arguments | Behavior |
 | --- | --- | --- |
 | `goose config show` | Global config/connection flags + `goose sql` option overrides | Prints effective client settings and their resolved sources without reading token contents. |
-| `goose job ls` | `--endpoint`/`--connection`, `--token*` | Prints caller job records from `/api/v1/jobs` as JSON. |
-| `goose job show <ID>` | `<ID>` (`u64`), auth flags | Prints the current JSON job record and progress counters for `<ID>`. |
-| `goose job wait <ID>` | `<ID>` (`u64`), auth flags | Long-polls until `<ID>` finishes; exits non-zero if `FAILED` or `CANCELLED`. |
-| `goose job cancel <ID>` | `<ID>` (`u64`), auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
-| `goose job result <ID>` | `--format <FMT>`, auth flags | Streams and formats results for a `SUCCEEDED` job (`box`, `csv`, `jsonl`, etc.). |
+| `goose job ls` | `--endpoint`/`--connection`, `--token*`, `--verbose` | Prints compact caller job records from `/api/v1/jobs` as JSON (pass `-v`/`--verbose` for full query plans and profiles). |
+| `goose job show <ID>` | `<ID>` (`u64`), `--coordinator-id`, `--verbose`, auth flags | Prints the compact JSON job record and progress counters for `<ID>` (pass `-v`/`--verbose` for full plans and profiles). |
+| `goose job wait <ID>` | `<ID>` (`u64`), `--coordinator-id`, `--verbose`, auth flags | Long-polls until `<ID>` finishes and prints the compact job summary; exits non-zero if `FAILED` or `CANCELLED`. |
+| `goose job cancel <ID>` | `<ID>` (`u64`), `--coordinator-id`, `--verbose`, auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
+| `goose job result <ID>` | `--format <FMT>`, `--coordinator-id`, auth flags | Streams and formats results for a `SUCCEEDED` job (`box`, `csv`, `jsonl`, etc.). |
+| `goose job preview <ID>` | `--limit <N>`, `--offset <N>`, `--format <FMT>`, `--coordinator-id` | Fetches a bounded page of a retained job result without downloading the full table (`--format json` includes `offset`, `limit`, `returned_rows`, `total_job_rows`, and `has_more`). |
+| `goose flock profiles` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--json`/`--format json` | Lists recommended physical Flock profiles and checks local host capacity without starting compute. |
+| `goose flock up <NAME>` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--idle-secs <S>`, `-w <FILE>`, `--json`/`--format json` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_CACHE_HOME/goose/flocks`, auto-exits on idle unless `--idle-secs 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
+| `goose flock ls` | `--json`/`--format json` | Lists running shared local Flocks. |
+| `goose flock status <NAME>` | `--json`/`--format json` | Queries live coordinator and healthy worker counts for a local Flock. |
+| `goose flock down <NAME>` | `--json`/`--format json` | Drains and stops a running local Flock and cleans up its state directory. |
 | `goose workspace check [FILE]` | `--posture trusted\|remote`, `--format text\|json` | Validates syntax, secret references, scopes, and endpoint posture offline (`FILE` defaults to `Goosefile`). |
 | `goose workspace plan [FILE]` | `--posture trusted\|remote`, `--format text\|json` | Lists declared mounts, static sample tables, and redacted credential sources. |
 | `goose workspace fmt [FILE]` | `--check` or `--write` | Prints canonical formatting to `stdout`, verifies formatting (`--check`), or rewrites `FILE` atomically (`--write`). |
@@ -158,7 +180,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `history_file`, `history_size`, `color` |
 | `[server]` | `http`, `workspace`, `warehouse`, `allow_local_paths`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `auto_compact`, `default_timeout_secs`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input_bytes`, `notebooks_dir`, `drain_timeout_secs`, `idle_exit_secs` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens`, `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
-| `[pool]` | `provisioner`, `min_workers`, `max_workers`, `idle_ttl_secs`, `scale_out_threshold`, `provisioner_webhook`, `provisioner_webhook_token` |
+| `[pool]` | `provisioner`, `min_workers`, `max_workers`, `idle_ttl_secs`, `scale_out_threshold`, `max_local_scan`, `provisioner_webhook`, `provisioner_webhook_token` |
 
 ## Output Formats & Exit Codes
 
