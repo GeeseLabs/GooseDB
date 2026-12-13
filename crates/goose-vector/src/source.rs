@@ -561,6 +561,12 @@ pub enum ScanMorsels {
 pub type FileOwners<'a> = dyn FnMut(&[(&str, u64)]) -> Option<Vec<bool>> + 'a;
 
 pub trait TableSource: Send + Sync {
+    /// An unbounded scan can be repeated within a query with identical logical
+    /// rows, in any order. One-shot and mutable sources must keep the default.
+    fn supports_stable_rescan(&self) -> bool {
+        false
+    }
+
     /// Splits expose stable immutable storage ranges shared by all stage participants.
     fn prefers_cache_affinity(&self) -> bool {
         false
@@ -992,6 +998,10 @@ impl MemoryTableSource {
 }
 
 impl TableSource for MemoryTableSource {
+    fn supports_stable_rescan(&self) -> bool {
+        true
+    }
+
     fn supports_distributed_scan(&self) -> bool {
         self.distributed_scan
     }

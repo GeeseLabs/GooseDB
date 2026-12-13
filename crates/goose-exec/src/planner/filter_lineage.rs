@@ -139,6 +139,9 @@ pub(crate) struct JoinFilterSpec {
     pub(crate) grouped: bool,
     pub(crate) rev_idx: usize,
     pub(crate) keys: Vec<(usize, String)>,
+    /// Restrictions from completed probes that can prune this build only.
+    /// Never publish a left join's membership back to its preserved input.
+    pub(crate) build_only: Vec<(usize, String)>,
     pub(crate) residual_bounds: Vec<ResidualBoundSpec>,
 }
 
@@ -541,6 +544,7 @@ pub(crate) fn keys(
                 ..
             } => {
                 let mut keys = vec![];
+                let mut build_only = vec![];
                 let mut residual_bounds = vec![];
                 let ls = left.schema();
                 let rs = right.schema();
@@ -561,10 +565,29 @@ pub(crate) fn keys(
                     if let Some(flt) = filter {
                         collect_residual_bounds(flt, &ls, &rs, &columns, &mut residual_bounds);
                     }
+                } else if *join_type == JoinType::Left
+                    && grouped.is_none()
+                    && matches!(source, PhysicalPlan::Scan { .. })
+                    && matches!(right.as_ref(), PhysicalPlan::Scan { .. })
+                    && filter.is_none()
+                    && !null_equals_null.iter().any(|v| *v)
+                    && on
+                        .iter()
+                        .all(|(l, r)| goose_ir::properties::equal_slots(l, r, &ls, &rs).is_some())
+                {
+                    for (i, (probe, _)) in on.iter().enumerate() {
+                        if let Some(slot) = column_index(probe, &ls)
+                            && ls.field(slot).data_type.is_integer()
+                            && let Some(Some(name)) = columns.get(slot)
+                        {
+                            build_only.push((i, name.clone()));
+                        }
+                    }
                 }
                 joins.push(JoinFilterSpec {
                     grouped: grouped.is_some(),
                     rev_idx: index,
+                    build_only,
                     keys,
                     residual_bounds,
                 });

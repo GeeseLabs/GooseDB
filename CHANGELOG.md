@@ -30,6 +30,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Distributed hash joins can move committed shuffle frames to scratch storage to keep the build table in memory. In a local two-worker join of 30 million rows with 7.5 million orders at 192 MiB per worker, this avoided about 256 MiB of join spill. The frames remain available for retries.
 
+- A local left join can reuse a completed inner join’s integer key filter to skip build rows that cannot match. Unmatched left rows and duplicate matches are preserved.
+
 - When estimating the cost of grouping rows before a join, GooseDB counts keys that may have no match. This avoids unnecessary grouping when one side has many distinct keys and the other side has few.
 
 - Local queries with a memory limit and scratch storage can skip a second hash aggregation when the joined rows have a verified unique integer group key. Repeated keys and spilled input keep the regular grouping path.

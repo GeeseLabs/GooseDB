@@ -286,3 +286,96 @@ fn incoming_advisory_rf_forwards_to_inner_build_and_skips_null_safe_or_outer() {
         "full outer join must not forward advisory RF to build side"
     );
 }
+
+#[test]
+fn left_build_reuses_only_a_completed_inner_domain_and_preserves_unmatched_rows() {
+    use goose_ir::BinaryOp;
+    use goose_ir::Expr;
+    use goose_ir::JoinType;
+    use goose_ir::col;
+    use goose_vector::MemoryTableSource;
+
+    let mut catalog = std::collections::HashMap::new();
+    let path = std::env::temp_dir().join(format!("{}.parquet", goose_io::new_run_id()));
+    let mut scan = |name: &str, keys: Vec<i64>| {
+        let schema = Schema::new(vec![Field::new(name, DataType::Int64, true)]);
+        let values: Vec<_> = keys.into_iter().map(ScalarValue::Int64).collect();
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+            )],
+        )
+        .unwrap();
+        let source: Arc<dyn TableSource> = if name == "dk" {
+            let mut writer = goose_io::StreamingParquetWriter::new(&path, &schema, 32).unwrap();
+            writer.write_batch(&batch).unwrap();
+            writer.finish().unwrap();
+            Arc::new(goose_io::ParquetTableSource::open(name, vec![path.clone()]).unwrap())
+        } else {
+            Arc::new(MemoryTableSource::new(name, schema.clone(), vec![batch]))
+        };
+        catalog.insert(name.to_owned(), source);
+        TableScanSpec::new(name, schema)
+    };
+    let fact = scan("fk", vec![0, 1, 2]);
+    let mut dimension = scan("dk", (0..512).collect());
+    dimension.filters.push(Expr::BinaryExpr {
+        left: Box::new(col("dk")),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(2))),
+        data_type: DataType::Boolean,
+    });
+    let detail = scan("rk", std::iter::once(0).chain(2..512).chain([0]).collect());
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_morsel_size(64);
+    let ctx = ExecutionContext::local(&cfg, &catalog);
+    for (producer_null_safe, consumer_null_safe, expected_build) in
+        [(false, false, 2), (true, false, 512), (false, true, 512)]
+    {
+        let join = |left: PhysicalPlan, spec: TableScanSpec, ty, key: &str, null_safe| {
+            let mut fields = left.schema().fields;
+            fields.extend(spec.schema.fields.clone());
+            PhysicalPlan::HashJoin {
+                left: Box::new(left),
+                right: Box::new(PhysicalPlan::Scan { spec }),
+                join_type: ty,
+                on: vec![(col("fk"), col(key))],
+                null_equals_null: vec![null_safe],
+                filter: None,
+                output_projection: None,
+                build_side: crate::planner::BuildSide::Right,
+                schema: Schema::new(fields),
+            }
+        };
+        let inner = join(
+            PhysicalPlan::Scan { spec: fact.clone() },
+            dimension.clone(),
+            JoinType::Inner,
+            "dk",
+            producer_null_safe,
+        );
+        let plan = join(
+            inner,
+            detail.clone(),
+            JoinType::Left,
+            "rk",
+            consumer_null_safe,
+        );
+        let (out, prof) = crate::engine::execute_node(&plan, &ctx, &mut None).unwrap();
+        assert_eq!(
+            prof.children[1].metrics.rows_out, expected_build,
+            "{prof:?}"
+        );
+        let mut rows = Vec::new();
+        for batch in out {
+            for i in 0..batch.num_rows {
+                rows.push((batch.columns[0].is_null(i), batch.columns[2].is_null(i)));
+            }
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, [(false, false), (false, false), (false, true)]);
+    }
+    std::fs::remove_file(path).unwrap();
+}
