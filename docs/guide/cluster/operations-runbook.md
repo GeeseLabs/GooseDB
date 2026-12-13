@@ -87,6 +87,20 @@ The included manifests enforce:
 - **Automatic cgroup sizing**: Workers omit `--threads` and `--memory-limit` so thread count, operator memory envelope (`50%` of container limit shared across stages), and shuffle inbox cap (`15%` of container limit) adjust automatically when you resize pod requests/limits.
 - **Network isolation (`networkpolicy.yaml`)**: Worker RPC port `9001` accepts traffic exclusively from `app: goose-coordinator` and peer `app: goose-worker` pods, while coordinator port `8080` serves client API, Console, probes, and worker registration/heartbeats.
 
+### Retain job state across restarts
+
+With `--job-store-tier object-store`, give each active coordinator its own `--state-uri`. Stop the old coordinator before its replacement uses the same prefix. The replacement serves completed jobs and retained results by job ID. It marks unfinished records from the previous coordinator as `FAILED` with error code `transport` when first read.
+
+A retry with the same idempotency key and payload returns the original job, including a recovered failure. Check for committed changes before submitting a new key. A failed job record alone cannot tell you whether a write committed before the restart.
+
+Configure S3 or R2 bucket lifecycle rules to expire objects under these three prefixes. For a seven-day retention window, set each rule to expire objects after seven days.
+
+- `<state-uri>/jobs/` holds job records.
+- `<state-uri>/idempotency/` maps retry keys to jobs.
+- `<state-uri>/results/` holds materialized results.
+
+Use the key prefix relative to the bucket in each rule. Choose a retention period longer than the longest job plus the time clients need to retry or fetch results. Objects have different creation times. Once a binding expires, a retry on a fresh coordinator can execute the SQL again.
+
 ## 3. Zero-Downtime Upgrades & Worker Protocol Compatibility
 
 The worker protocol is **v1**. Handshake and job admission check the layout marker for exchange hashes and CTE profile identifiers.

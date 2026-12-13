@@ -22,7 +22,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use asyncband::event::ManualResetEvent;
 use asyncband::shutdown as async_shutdown;
+use parking_lot::Mutex;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -48,6 +50,22 @@ pub struct MockS3Server {
     pub get_log: RwLock<Vec<String>>,
     pub get_ranges: RwLock<Vec<(String, Option<String>)>>,
     pub data_get_delay: RwLock<Duration>,
+    gate: Mutex<Option<Arc<RequestGate>>>,
+}
+
+pub struct RequestGate {
+    method: &'static str,
+    prefix: &'static str,
+    entered: ManualResetEvent,
+    pub release: ManualResetEvent,
+}
+
+impl RequestGate {
+    pub async fn wait(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.wait())
+            .await
+            .expect("expected object request");
+    }
 }
 
 impl MockS3Server {
@@ -56,6 +74,17 @@ impl MockS3Server {
             objects: RwLock::new(objects),
             ..Default::default()
         }
+    }
+
+    pub fn pause_next(&self, method: &'static str, prefix: &'static str) -> Arc<RequestGate> {
+        let gate = Arc::new(RequestGate {
+            method,
+            prefix,
+            entered: Default::default(),
+            release: Default::default(),
+        });
+        *self.gate.lock() = Some(gate.clone());
+        gate
     }
 
     pub fn with_forced_etag(mut self, etag: impl Into<String>) -> Self {
@@ -251,6 +280,20 @@ async fn handle_s3_conn(
                 return;
             }
             continue;
+        }
+
+        let gate = state
+            .gate
+            .lock()
+            .take_if(|g| method == g.method && obj_key.starts_with(g.prefix));
+        if let Some(gate) = gate {
+            gate.entered.set();
+            if tokio::time::timeout(Duration::from_secs(15), gate.release.wait())
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
 
         // Batch DeleteObjects (`POST /bucket?delete`) used by OpenDAL `remove_all`.

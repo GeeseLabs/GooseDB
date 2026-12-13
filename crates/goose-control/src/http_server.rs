@@ -17,7 +17,6 @@ mod jobs;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::net::SocketAddr;
-#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +42,10 @@ use crate::http_protocol::write_http_response;
 /// Self-contained Console bundle, also used for offline query profiles.
 pub const CONSOLE_HTML: &str = include_str!("../assets/console.html");
 pub(super) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_CONNECTIONS: usize = 256;
+const MAX_EXTERNAL_CONNECTIONS: usize = 256;
+const MAX_INTERNAL_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS: usize = MAX_EXTERNAL_CONNECTIONS + MAX_INTERNAL_CONNECTIONS;
+const WORKER_PREFIX: &str = "/api/v1/internal/worker/";
 /// Pause after a failed accept. A pending connection that cannot be accepted (for example at
 /// the descriptor limit) keeps the listener readable, so retrying at once would spin.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -109,6 +111,7 @@ pub struct HttpControlServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     control: ControlPlane,
+    max_external_connections: usize,
 }
 
 impl HttpControlServer {
@@ -129,6 +132,7 @@ impl HttpControlServer {
             listener,
             local_addr,
             control,
+            max_external_connections: MAX_EXTERNAL_CONNECTIONS,
         })
     }
 
@@ -138,7 +142,9 @@ impl HttpControlServer {
 
     pub async fn serve(self, shutdown: ShutdownWatch) -> exn::Result<(), ControlError> {
         let mut handlers = tokio::task::JoinSet::new();
-        let connections = std::sync::Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let external = Arc::new(Semaphore::new(self.max_external_connections));
+        let internal = Arc::new(Semaphore::new(MAX_INTERNAL_CONNECTIONS));
         loop {
             tokio::select! {
                 biased;
@@ -150,15 +156,17 @@ impl HttpControlServer {
                     match accept_res {
                         Ok((stream, peer)) => {
                             let _ = stream.set_nodelay(true);
-                            let Some(permit) = std::sync::Arc::clone(&connections).try_acquire_owned(1) else {
+                            let Some(permit) = connections.clone().try_acquire_owned(1) else {
                                 log::warn!("HTTP connection limit reached; rejecting connection from {peer}");
                                 continue;
                             };
+                            let external = external.clone();
+                            let internal = internal.clone();
                             let ctrl = self.control.clone();
                             let global = ctrl.global.clone();
                             handlers.spawn(global.scope(async move {
                                 let _permit = permit;
-                                if let Err(e) = handle_http_connection(stream, ctrl).await {
+                                if let Err(e) = handle_http_connection(stream, ctrl, external, internal).await {
                                     log::warn!("HTTP connection error from {peer}: {e}");
                                 }
                             }));
@@ -182,15 +190,17 @@ impl HttpControlServer {
 async fn handle_http_connection(
     mut stream: TcpStream,
     control: ControlPlane,
+    external: Arc<Semaphore>,
+    internal: Arc<Semaphore>,
 ) -> exn::Result<(), ControlError> {
     let local = stream
         .local_addr()
         .map_err(|e| ControlError::transport(format!("HTTP socket address: {e}")))?;
     let mut leftover = Vec::with_capacity(4096);
-    let mut first = true;
+    let mut connection = None;
     let options = &control.jobs.options;
     let refuses_credential = |path: &str, authorization: Option<&str>| {
-        let internal = path.starts_with("/api/v1/internal/worker/");
+        let internal = path.starts_with(WORKER_PREFIX);
         (path.starts_with("/api/v1/") || path == "/metrics")
             && !control
                 .auth_state()
@@ -204,6 +214,22 @@ async fn handle_http_connection(
         .await
         {
             Ok(Ok(Some(req))) => {
+                // Keep the permit through idle reads and WebSocket upgrades. A
+                // keep-alive peer switching routes must enter the new pool.
+                let worker = req.path.starts_with(WORKER_PREFIX);
+                if connection.as_ref().map(|(kind, _)| *kind) != Some(worker) {
+                    let (pool, error) = if worker {
+                        (&internal, "Too many concurrent worker connections")
+                    } else {
+                        (&external, "Too many concurrent client connections")
+                    };
+                    let Some(permit) = Arc::clone(pool).try_acquire_owned(1) else {
+                        let response = HttpOut::json(503, &json!({ "error": error }));
+                        return write_http_response(&mut stream, response, false, req.http_11)
+                            .await;
+                    };
+                    connection = Some((worker, permit));
+                }
                 if req.method == "GET" && req.path == "/api/v1/internal/worker/channel" {
                     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
                     let auth = control.auth_state();
@@ -267,14 +293,13 @@ async fn handle_http_connection(
                 false,
                 true,
             ),
-            Err(_) if !first && leftover.is_empty() => return Ok(()),
+            Err(_) if connection.is_some() && leftover.is_empty() => return Ok(()),
             Err(_) => (
                 HttpOut::json(408, &json!({ "error": "HTTP request deadline expired" })),
                 false,
                 true,
             ),
         };
-        first = false;
         // A close-delimited HTTP/1.0 stream also ends the connection.
         let keep_alive = keep_alive && (chunked || resp.stream.is_none());
         write_http_response(&mut stream, resp, keep_alive, chunked).await?;
@@ -353,7 +378,7 @@ async fn route_with_cors(
     control: &ControlPlane,
 ) -> HttpOut {
     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
-    let internal = req.path.starts_with("/api/v1/internal/worker/");
+    let internal = req.path.starts_with(WORKER_PREFIX);
     let public_without_auth = if internal {
         !control.auth_state().requires_cluster_auth()
     } else {
@@ -414,7 +439,7 @@ async fn route_authorized_request(
 ) -> HttpOut {
     let options = &control.jobs.options;
     let header = req.headers.get("authorization").map(String::as_str);
-    let internal = req.path.starts_with("/api/v1/internal/worker/");
+    let internal = req.path.starts_with(WORKER_PREFIX);
     let auth = control.auth_state();
     let principal = if internal {
         auth.may_authenticate(true, header)

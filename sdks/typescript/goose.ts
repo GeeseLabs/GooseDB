@@ -165,7 +165,9 @@ export class Client {
     if (affinity) headers.set("X-Goose-Coordinator-Id", affinity);
     const res = await fetch(this.base + path, {method, headers, body: opts.body, signal: opts.signal, redirect: "error"});
     const id = res.headers.get("X-Goose-Coordinator-Id");
-    if (id && opts.coordinator && id !== opts.coordinator) {
+    // Only successful status and result reads can cross a coordinator restart.
+    const jobRead = method === "GET" && res.status === 200 && /^\/[A-Za-z0-9_-]{1,64}(?:\/results)?(?:\?.*)?$/.test(path);
+    if (id && opts.coordinator && id !== opts.coordinator && !jobRead) {
       await res.body?.cancel();
       throw new Error("Job coordinator changed");
     }
@@ -243,6 +245,7 @@ export class JobHandle {
   get state(): string { return this.record.state; }
 
   private update(record: JobRecord) {
+    if (record.job_id !== this.jobId) throw new Error("Unexpected job ID");
     if (terminal.has(this.state)) return;
     this.record = record;
     if (terminal.has(record.state)) this.detach();

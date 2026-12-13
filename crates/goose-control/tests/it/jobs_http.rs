@@ -32,7 +32,10 @@ use goose_ir::Schema;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::common::TestHttpServer;
 use crate::common::counting_source::PacedCountingSource;
+use crate::common::mock_s3;
+use crate::open_data_lakehouse_e2e::s3_credentials;
 use crate::parquet_fixture::rows_from_columns;
 use crate::worker_fixture::local_worker;
 
@@ -1240,37 +1243,37 @@ async fn memory_limit_applies_only_to_materialized_results() {
     server.stop().await;
 }
 
+const JOB_BUCKET: &str = "jobs";
+
+async fn durable_server(addr: std::net::SocketAddr) -> TestHttpServer {
+    let root = format!("s3://{JOB_BUCKET}/state");
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(8)),
+            JobOptions {
+                job_store_tier: JobStoreTier::ObjectStore,
+                state_credentials: Some(s3_credentials(addr, &root)),
+                state_uri: Some(root),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    TestHttpServer::start(control).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_results_and_idempotency_survive_restart() {
-    use crate::common::mock_s3;
-    use crate::open_data_lakehouse_e2e::s3_credentials;
-
-    const BUCKET: &str = "jobs";
-    let data = Arc::new(mock_s3::MockS3Server::new(Default::default()));
-    let (addr, shutdown, task) = mock_s3::start(data.clone(), BUCKET, None).await;
-    let root = format!("s3://{BUCKET}/state");
-    let start = || {
-        let c = ControlPlane::new(Default::default())
-            .with_job_store(
-                Arc::new(MemoryJobStore::new(8)),
-                JobOptions {
-                    job_store_tier: JobStoreTier::ObjectStore,
-                    state_uri: Some(root.clone()),
-                    state_credentials: Some(s3_credentials(addr, &root)),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        crate::common::TestHttpServer::start(c)
-    };
-    let first = start().await;
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let root = format!("s3://{JOB_BUCKET}/state");
+    let first = durable_server(addr).await;
     let body = json!({"sql":"SELECT 42 AS n","idempotency_key":"restart","wait_ms":5000});
     let (_, job) = call(&first.url(), "POST", "/api/v1/jobs", Some(body.clone())).await;
     let id = job["job_id"].as_str().unwrap();
     assert_eq!(job["result_uri"], format!("{root}/results/{id}.parquet"));
     first.stop().await;
 
-    let second = start().await;
+    let second = durable_server(addr).await;
     let path = format!("{}/api/v1/jobs/{id}", second.url());
     let old = job["coordinator_id"].as_str().unwrap();
     let headers = [
@@ -1300,11 +1303,143 @@ async fn terminal_results_and_idempotency_survive_restart() {
     );
     second.stop().await;
     // Retry against an empty cache to exercise the durable key lookup.
-    let restarted = start().await;
+    let restarted = durable_server(addr).await;
     let (_, retry) = call(&restarted.url(), "POST", "/api/v1/jobs", Some(body)).await;
     assert_eq!(retry["job_id"], id);
-    assert_eq!(data.count_puts_with_prefix("state/jobs/"), 1);
+    assert_eq!(data.count_puts_with_prefix("state/jobs/"), 2);
     restarted.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_and_dangling_claims_replay_as_transport_failures() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let first = durable_server(addr).await;
+    let body = json!({"sql":"SELECT 42", "idempotency_key":"interrupted", "wait_ms":5000});
+    // Snapshot the actual initial record before the conditional claim lands.
+    let claim = data.pause_next("PUT", "state/idempotency/");
+    let submit = tokio::spawn({
+        let url = first.url();
+        let body = body.clone();
+        async move { call(&url, "POST", "/api/v1/jobs", Some(body)).await }
+    });
+    claim.wait().await;
+    let path = data.keys_with_prefix("state/jobs/").pop().unwrap();
+    let mut queued: Value = serde_json::from_slice(&data.objects.read().unwrap()[&path]).unwrap();
+    assert_eq!(queued["state"], "QUEUED");
+    assert!(queued["payload_hash"].is_string());
+    claim.release.set();
+    let (status, job) = submit.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(job["job_id"], queued["job_id"]);
+    first.stop().await;
+
+    let key = data.keys_with_prefix("state/idempotency/").pop().unwrap();
+    let binding = data.objects.write().unwrap().remove(&key).unwrap();
+    // A competing claimant wins between the lookup and conditional write.
+    *data.cas_inject_once.write().unwrap() = Some((key, binding));
+    let loser = durable_server(addr).await;
+    assert_eq!(
+        call(&loser.url(), "POST", "/api/v1/jobs", Some(body.clone()))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        data.keys_with_prefix("state/jobs/"),
+        std::slice::from_ref(&path)
+    );
+    loser.stop().await;
+
+    queued["coordinator_id"] = json!("coord-dead");
+    data.insert(&path, serde_json::to_vec(&queued).unwrap());
+    for missing in [false, true] {
+        if missing {
+            data.objects.write().unwrap().remove(&path);
+        }
+        let replacement = durable_server(addr).await;
+        let url = replacement.url();
+        let mut changed = body.clone();
+        changed["sql"] = json!("SELECT 43");
+        // A hash mismatch must also release the temporary pending key.
+        assert_eq!(
+            call(&url, "POST", "/api/v1/jobs", Some(changed)).await.0,
+            409
+        );
+        let (status, failed) = call(&url, "POST", "/api/v1/jobs", Some(body.clone())).await;
+        assert_eq!(status, 200);
+        assert_eq!(failed["job_id"], queued["job_id"]);
+        assert_eq!(failed["state"], "FAILED");
+        assert_eq!(failed["error_code"], "transport");
+        assert_eq!(
+            failed["error"],
+            "Coordinator restarted before job completed"
+        );
+        if !missing {
+            assert_eq!(failed["coordinator_id"], "coord-dead");
+        }
+        let saved: Value = serde_json::from_slice(&data.objects.read().unwrap()[&path]).unwrap();
+        assert_eq!(saved["state"], "FAILED");
+        assert_eq!(saved["payload_hash"], queued["payload_hash"]);
+        assert_eq!(data.count_puts_with_prefix("state/idempotency/"), 1);
+        replacement.stop().await;
+    }
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_state_requests_do_not_serialize_unrelated_jobs() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let server = durable_server(addr).await;
+    let url = server.url();
+    let lookup = data.pause_next("GET", "state/idempotency/");
+    let submit = tokio::spawn({
+        let url = url.clone();
+        async move {
+            let body = json!({"sql":"SELECT 1", "idempotency_key":"slow", "wait_ms":5000});
+            call(&url, "POST", "/api/v1/jobs", Some(body)).await
+        }
+    });
+    lookup.wait().await;
+    // Without a key the only job PUT is the terminal write.
+    let publish = data.pause_next("PUT", "state/jobs/");
+    let (_, running) = tokio::time::timeout(
+        Duration::from_secs(5),
+        call(
+            &url,
+            "POST",
+            "/api/v1/jobs",
+            Some(json!({"sql":"SELECT 2","wait_ms":0})),
+        ),
+    )
+    .await
+    .expect("unrelated submission blocked on key lookup");
+    publish.wait().await;
+    let id = running["job_id"].as_str().unwrap();
+    let (_, waiting) = call(&url, "GET", &format!("/api/v1/jobs/{id}?wait_ms=1"), None).await;
+    assert_eq!(waiting["state"], "RUNNING");
+    let (status, other) = tokio::time::timeout(
+        Duration::from_secs(5),
+        call(
+            &url,
+            "POST",
+            "/api/v1/jobs",
+            Some(json!({"sql":"SELECT 3","wait_ms":5000})),
+        ),
+    )
+    .await
+    .expect("independent job blocked on state I/O");
+    assert_eq!(status, 200);
+    assert_eq!(other["state"], "SUCCEEDED");
+    publish.release.set();
+    assert_eq!(terminal(&url, id).await["state"], "SUCCEEDED");
+    lookup.release.set();
+    assert_eq!(submit.await.unwrap().1["state"], "SUCCEEDED");
+    server.stop().await;
     shutdown.request_shutdown();
     task.await.unwrap();
 }

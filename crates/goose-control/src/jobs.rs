@@ -777,7 +777,8 @@ pub struct JobManager {
     pub store: Arc<dyn JobStore>,
     pub options: JobOptions,
     results: Results,
-    // This lock serializes idempotency lookup/creation and all state transitions.
+    // Only the local store may be accessed under active.
+    hot: Arc<dyn JobStore>,
     active: Mutex<HashMap<String, Active>>,
     preflight_finished: parking_lot::Condvar,
 }
@@ -789,6 +790,10 @@ struct DurableAttempt {
 struct Active {
     pool_wait: Option<(JobState, Instant)>,
     pending_key: Option<String>,
+    admitted: bool,
+    // Serialize terminal writes with cancellation and reservation cleanup.
+    // Never wait for this lock while holding active.
+    publication: Arc<Mutex<()>>,
     tenant: String,
     subject: String,
     cluster: std::sync::Weak<crate::ClusterState>,
@@ -815,15 +820,18 @@ impl Active {
             }
         }
     }
-}
-impl Drop for Active {
-    fn drop(&mut self) {
+    fn stop_timers(&mut self) {
         if let Some(timer) = self.timer.take() {
-            timer.abort()
+            timer.abort();
         }
         if let Some(timer) = self.attach_timer.take() {
             timer.abort();
         }
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.stop_timers();
         if let Some(live) = self.live.take() {
             live.publish(false);
         }
@@ -838,18 +846,13 @@ struct JobReservation {
 
 impl Drop for JobReservation {
     fn drop(&mut self) {
-        // The normal completion and cancellation paths have already published a terminal state.
-        let mut active = self.manager.active.lock();
-        if let Some(entry) = active.remove(&self.id) {
-            if entry.pending_key.is_some() {
-                self.manager.preflight_finished.notify_all();
-            }
-            if !self.published {
-                return;
-            }
-            let store = &self.manager.store;
+        let Some(publication) = self.manager.publication(&self.id) else {
+            return;
+        };
+        let _publishing = publication.lock();
+        if self.published {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Some(mut record) = store.get(&self.id)
+                if let Some(mut record) = self.manager.hot.get(&self.id)
                     && !record.state.terminal()
                 {
                     record.finish(
@@ -859,11 +862,11 @@ impl Drop for JobReservation {
                             "Job execution interrupted".into(),
                         )),
                     );
-                    let _ = store.update(&record);
+                    let _ = self.manager.store.update(&record);
                 }
             }));
-            drop(entry);
         }
+        self.manager.release(&self.id, false);
     }
 }
 
@@ -917,7 +920,7 @@ impl JobManager {
             options.max_inline_result_bytes,
             options.max_cached_result_bytes,
         )?;
-        let store: Arc<dyn JobStore> = if tier == JobStoreTier::ObjectStore {
+        if tier == JobStoreTier::ObjectStore {
             let root = options
                 .state_uri
                 .as_deref()
@@ -930,25 +933,50 @@ impl JobManager {
                 )
                 .map_err(ControlError::from_io)?,
             );
-            results.remote = Some(remote.clone());
-            Arc::new(store::ObjectStoreJobStore { hot: store, remote })
-        } else {
-            store
-        };
+            results.remote = Some(remote);
+        }
         Ok(Self::with_results(store, options, results))
     }
 
-    fn with_results(store: Arc<dyn JobStore>, options: JobOptions, results: Results) -> Self {
+    fn with_results(hot: Arc<dyn JobStore>, options: JobOptions, results: Results) -> Self {
+        let coordinator_id = goose_io::new_run_id();
+        let store: Arc<dyn JobStore> = match &results.remote {
+            Some(remote) => Arc::new(store::ObjectStoreJobStore {
+                hot: hot.clone(),
+                remote: remote.clone(),
+                coordinator_id: coordinator_id.clone(),
+            }),
+            None => hot.clone(),
+        };
         Self {
             store,
+            hot,
             options,
             results,
             submitted_jobs: AtomicU64::new(0),
-            coordinator_id: goose_io::new_run_id(),
+            coordinator_id,
             active: Mutex::default(),
             preflight_finished: parking_lot::Condvar::new(),
         }
     }
+    fn publication(&self, id: &str) -> Option<Arc<Mutex<()>>> {
+        self.active.lock().get(id).map(|a| a.publication.clone())
+    }
+
+    fn release(&self, id: &str, succeeded: bool) {
+        // Keep the event reachable by wait() until the terminal write has finished.
+        // Drop the entry outside the lock since it can abort a multipart upload.
+        let Some(mut entry) = self.active.lock().remove(id) else {
+            return;
+        };
+        if entry.pending_key.is_some() {
+            self.preflight_finished.notify_all();
+        }
+        if let Some(stream) = entry.live.take() {
+            stream.publish(succeeded);
+        }
+    }
+
     fn reserve<T>(
         self: &Arc<Self>,
         control: &ControlPlane,
@@ -993,6 +1021,14 @@ impl JobManager {
         }
         let read_limits =
             control.query_read_limits(req.workspace.as_ref(), req.limits.max_inflight_reads)?;
+        let replay = |existing: JobRecord| {
+            if existing.payload_hash != hash {
+                exn::bail!(ControlError::cas_conflict(
+                    "Idempotency key already binds a different request"
+                ));
+            }
+            Ok((existing, None))
+        };
         let mut active = self.active.lock();
         if let Some(key) = &req.idempotency_key {
             // Concurrent retries share the first submission even when it occupies the last slot.
@@ -1004,15 +1040,10 @@ impl JobManager {
                 self.preflight_finished.wait(&mut active);
             }
             if let Some(existing) =
-                self.store
+                self.hot
                     .find_for_owner(req.tenant.id(), &control.principal.subject, key)
             {
-                if existing.payload_hash != hash {
-                    exn::bail!(ControlError::cas_conflict(
-                        "Idempotency key already binds a different request"
-                    ));
-                }
-                return Ok((existing, None));
+                return replay(existing);
             }
         }
         if !matches!(
@@ -1023,35 +1054,17 @@ impl JobManager {
                 "Invalid result_mode",
             )));
         }
-        if control.principal.quota.max_concurrency.is_some_and(|max| {
-            active
-                .values()
-                .filter(|entry| {
-                    entry.tenant == req.tenant.id() && entry.subject == control.principal.subject
-                })
-                .count()
-                >= max as usize
-        }) {
-            return Err(ControlError::new(
-                goose_ir::ErrorCode::QuotaExceeded,
-                "Principal concurrent job quota reached",
-            )
-            .into());
-        }
         let mut job = JobRecord::new(control.history.next_id(), req);
         job.owner_subject = control.principal.subject.clone();
         if req.result_mode.as_deref() == Some("stream_arrow") {
             job.result_uri = Some("stream://pending".into());
         }
-        job.payload_hash = hash;
         job.coordinator_id = self.coordinator_id.clone();
         let timeout = ceiling(req.timeout_ms, self.options.default_timeout_ms);
-        let deadline_scope = goose_vector::QueryDeadline::after_ms(ceiling(
+        let deadline = goose_vector::QueryDeadline::after_ms(ceiling(
             timeout,
             control.principal.quota.max_timeout_ms,
-        ))
-        .enter();
-        let deadline = goose_vector::QueryDeadline::current();
+        ));
         let flag = Arc::<AtomicBool>::default();
         let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
             ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes),
@@ -1066,10 +1079,13 @@ impl JobManager {
             req.max_scan_bytes,
             self.options.default_max_scan_bytes,
         ));
+        let publication = Arc::new(Mutex::new(()));
         active.insert(
             job.job_id.clone(),
             Active {
                 pool_wait: None,
+                admitted: false,
+                publication: publication.clone(),
                 tenant: req.tenant.id().into(),
                 subject: control.principal.subject.clone(),
                 cluster: Arc::downgrade(&control.cluster),
@@ -1093,6 +1109,41 @@ impl JobManager {
             id: job.job_id.clone(),
             published: false,
         };
+        // The reservation owns the pending key even on a remote hit or a
+        // payload conflict. Its Drop wakes retries on every early return.
+        if self.results.remote.is_some()
+            && let Some(key) = &req.idempotency_key
+            && let Some(existing) =
+                self.store
+                    .find_for_owner(req.tenant.id(), &job.owner_subject, key)
+        {
+            return replay(existing);
+        }
+        job.payload_hash = hash;
+        let deadline_scope = deadline.enter();
+        let deadline = goose_vector::QueryDeadline::current();
+        let mut active = self.active.lock();
+        if control.principal.quota.max_concurrency.is_some_and(|max| {
+            active
+                .values()
+                .filter(|entry| {
+                    entry.admitted
+                        && entry.tenant == req.tenant.id()
+                        && entry.subject == control.principal.subject
+                })
+                .count()
+                >= max as usize
+        }) {
+            return Err(ControlError::new(
+                goose_ir::ErrorCode::QuotaExceeded,
+                "Principal concurrent job quota reached",
+            )
+            .into());
+        }
+        let entry = active.get_mut(&job.job_id).expect("pending reservation");
+        entry.admitted = true;
+        entry.deadline = deadline;
+        drop(active);
         // Preflight and execution consume the same deadline. A deadline failure must
         // publish a terminal job even if a lower layer reports cancellation first.
         let prepared = if deadline.remaining_ms() == Some(0) {
@@ -1112,8 +1163,8 @@ impl JobManager {
         };
         drop(deadline_scope);
         // The pending key still serializes retries while the remote claim is in flight.
+        let _publishing = publication.lock();
         self.store.create(&job)?;
-        let mut active = self.active.lock();
         self.submitted_jobs.fetch_add(1, Ordering::Relaxed);
         reservation.published = true;
         self.results.prune_expired_files(&*self.store);
@@ -1145,6 +1196,7 @@ impl JobManager {
                 }))
                 .abort_handle()
         };
+        let mut active = self.active.lock();
         let entry = active
             .get_mut(&job.job_id)
             .expect("reserved job remains active until publication");
@@ -1161,32 +1213,44 @@ impl JobManager {
         Ok((job, Some((reservation, prepared))))
     }
     fn stop(&self, id: &str, reason: StopReason) -> exn::Result<JobRecord, ControlError> {
+        let publication = self.publication(id);
+        let _publishing = publication.as_ref().map(|lock| lock.lock());
         let mut active = self.active.lock();
+        let Some(a) = active.get_mut(id) else {
+            drop(active);
+            return self
+                .store
+                .get(id)
+                .ok_or_else(|| ControlError::table_not_found("Unknown job").into());
+        };
         let mut job = self
-            .store
+            .hot
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
-        let cluster = active.get(id).and_then(|a| a.cluster.upgrade());
-        if let Some(a) = active.get_mut(id) {
-            if reason == StopReason::Unattached
-                && !a.live.as_ref().is_some_and(|live| live.cancel_unattached())
-            {
-                return Ok(job);
-            }
-            let reason = *a.reason.get_or_insert(reason);
-            a.flag.store(true, Ordering::Release);
-            if matches!(job.state, JobState::Queued | JobState::Provisioning) {
-                a.observe_pool_wait(&mut job.progress);
-                a.pool_wait = None;
-                job.finish_error(&reason.error());
-                self.store.update(&job)?;
-                // The entry keeps its concurrency slot until the worker that owns the
-                // reservation observes the cancellation and releases it.
-            }
+        if job.state.terminal()
+            || (reason == StopReason::Unattached
+                && !a.live.as_ref().is_some_and(|live| live.cancel_unattached()))
+        {
+            return Ok(job);
+        }
+        let cluster = a.cluster.upgrade();
+        let reason = *a.reason.get_or_insert(reason);
+        a.flag.store(true, Ordering::Release);
+        let queued = matches!(job.state, JobState::Queued | JobState::Provisioning);
+        if queued {
+            a.stop_timers();
+            a.observe_pool_wait(&mut job.progress);
+            a.pool_wait = None;
+            job.finish_error(&reason.error());
         }
         drop(active);
         if let Some(c) = cluster {
             c.wake_pool();
+        }
+        if queued {
+            // The worker retains its concurrency slot and waits to set `done`
+            // until it unwinds its pool admission and drops the reservation.
+            self.store.update(&job)?;
         }
         Ok(job)
     }
@@ -1195,7 +1259,7 @@ impl JobManager {
             if let Some(active) = self.active.lock().get(&job.job_id) {
                 active.observe_pool_wait(&mut job.progress);
                 job.observe_scan(&active.budget);
-            } else if let Some(finished) = self.store.get(&job.job_id) {
+            } else if let Some(finished) = self.hot.get(&job.job_id) {
                 // Publication can complete after the caller reads the running record.
                 // The terminal record already contains the final observation.
                 job = finished;
@@ -1234,8 +1298,11 @@ impl JobManager {
             writer: self.results.writer(id, &schema, force),
             logical_bytes: 0,
         }));
-        job.attempt = Some(attempt.clone());
+        let previous = job.attempt.replace(attempt.clone());
         let flag = job.flag.clone();
+        drop(active);
+        // Aborting a previous remote writer may block on storage.
+        drop(previous);
         Some(Arc::new(move |mut batch| {
             if flag.load(Ordering::Acquire) {
                 return Err(goose_exec::ExecError::cancelled(CANCELLED).into());
@@ -1261,9 +1328,9 @@ impl JobManager {
         if let Some(live) = &job.live {
             return Some(live.rows.load(Ordering::Acquire));
         }
-        job.attempt
-            .as_ref()
-            .map(|attempt| attempt.lock().writer.rows())
+        let attempt = job.attempt.clone()?;
+        drop(active);
+        Some(attempt.lock().writer.rows())
     }
 
     pub(crate) fn live_output(&self, id: &str) -> Option<Arc<live::LiveArrow>> {
@@ -1709,7 +1776,7 @@ impl JobManager {
             exn::bail!(reason.error());
         }
         let mut j = self
-            .store
+            .hot
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
         a.observe_pool_wait(&mut j.progress);
@@ -1720,7 +1787,7 @@ impl JobManager {
         j.progress.phase = format!("{state:?}").to_ascii_lowercase();
         j.needed_workers = need;
         j.routing_mode = Some(RoutingMode::DistributedCluster);
-        self.store.update(&j)
+        self.hot.update(&j)
     }
     pub(crate) fn routed(
         &self,
@@ -1738,7 +1805,7 @@ impl JobManager {
             exn::bail!(reason.error());
         }
         let mut j = self
-            .store
+            .hot
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
         a.observe_pool_wait(&mut j.progress);
@@ -1752,7 +1819,7 @@ impl JobManager {
         }
         j.routing_mode = Some(mode);
         j.needed_workers = workers;
-        self.store.update(&j)
+        self.hot.update(&j)
     }
     fn run(
         &self,
@@ -1764,10 +1831,10 @@ impl JobManager {
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let _context = control.global.enter();
         let _tenant = req.tenant.enter();
-        let (flag, deadline, budget) = {
+        let (flag, deadline, budget, publish_lock) = {
             let active = self.active.lock();
             let mut r = self
-                .store
+                .hot
                 .get(id)
                 .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
             let Some(a) = active.get(id) else {
@@ -1789,8 +1856,13 @@ impl JobManager {
                 r.state = JobState::Running;
                 r.progress.phase = "running".into();
             }
-            self.store.update(&r)?;
-            (a.flag.clone(), a.deadline, a.budget.clone())
+            self.hot.update(&r)?;
+            (
+                a.flag.clone(),
+                a.deadline,
+                a.budget.clone(),
+                a.publication.clone(),
+            )
         };
         let live = self.live_output(id);
         let deadline_scope = deadline.enter();
@@ -1912,12 +1984,13 @@ impl JobManager {
         };
         // Persist the terminal record and clean up even after the query deadline.
         drop(deadline_scope);
+        let _publishing = publish_lock.lock();
         let mut active = self.active.lock();
         let a = active
             .get_mut(id)
             .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
         let mut r = self
-            .store
+            .hot
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
         if deadline.remaining_ms() == Some(0) {
@@ -1932,13 +2005,16 @@ impl JobManager {
         }
         a.observe_pool_wait(&mut r.progress);
         r.observe_scan(&budget);
+        a.stop_timers();
+        let reason = a.reason;
+        drop(active);
         // A queued cancellation already published the terminal record.
         let cancelled_while_queued = r.state.terminal();
         let answer = match result {
             _ if cancelled_while_queued => Err(exn::Exn::new(
-                a.reason.unwrap_or(StopReason::Cancelled).error(),
+                reason.unwrap_or(StopReason::Cancelled).error(),
             )),
-            Ok((q, uri, bytes)) if a.reason.is_none() || q.committed => {
+            Ok((q, uri, bytes)) if reason.is_none() || q.committed => {
                 r.routing_mode = Some(q.routing_mode);
                 r.total_rows = q.total_rows;
                 r.result.total_rows = Some(q.total_rows);
@@ -1982,7 +2058,7 @@ impl JobManager {
                 Ok(q)
             }
             other => {
-                let err = if let Some(reason) = a.reason {
+                let err = if let Some(reason) = reason {
                     exn::Exn::new(reason.error())
                 } else if let Err(e) = other {
                     e
@@ -2005,12 +2081,7 @@ impl JobManager {
         } else {
             self.store.update(&r)
         };
-        let stream = a.live.take();
-        active.remove(id);
-        drop(active);
-        if let Some(stream) = stream {
-            stream.publish(update.is_ok() && answer.is_ok());
-        }
+        self.release(id, update.is_ok() && answer.is_ok());
         update?;
         publication.keep = answer.is_ok();
         answer
