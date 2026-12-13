@@ -325,13 +325,21 @@ fn a_disconnected_mux_retains_the_sent_frame_until_failure_reaches_its_owner() {
                 read_frame(&mut peer).unwrap(),
                 WireMessage::MuxShuffleChunk { sequence: 0, .. }
             ));
+            // The writer drops its local frame before sending Finish. Leave the
+            // chunk unacknowledged so only the in-flight queue still owns it.
+            assert!(matches!(
+                read_frame(&mut peer).unwrap(),
+                WireMessage::MuxStreamFinish { stream: id, sequence: 1 } if id == stream
+            ));
             accepted.send(()).unwrap();
             close.recv_timeout(Duration::from_secs(5)).unwrap();
         });
         let out = MuxStream::open(&addr, key(77), 1, 1 << 20).unwrap();
         assert!(out.offer(&frame).unwrap());
         drop(frame);
+        assert!(!out.finish().unwrap());
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(out.outstanding().unwrap());
         assert_eq!(pool.reserved_bytes(), charged);
         disconnect.send(()).unwrap();
         until(|| out.finish().is_err());

@@ -677,30 +677,34 @@ fn chained_ctes_o_of_k_and_single_pass_order_by() {
         ));
     }
     let cte_sql = format!("WITH {} SELECT COUNT(*) FROM w12", parts.join(", "));
-    let t0 = goose_ir::GlobalContext::current().now_system_time();
     let df = ctx.fixture_query(&cte_sql).unwrap();
-    let logical = df.logical_plan().clone();
-    let optimized = df.optimized_plan().unwrap();
-    let elapsed_ms = t0.elapsed().unwrap_or_default().as_millis();
+    let logical = df.logical_plan();
 
     fn count_nodes(plan: &LogicalPlan) -> usize {
         1 + plan.children().into_iter().map(count_nodes).sum::<usize>()
     }
     assert!(
-        matches!(&logical, LogicalPlan::WithCtes { ctes, .. } if ctes.len() == 12),
+        matches!(logical, LogicalPlan::WithCtes { ctes, .. } if ctes.len() == 12),
         "Expected plan-root WithCtes with 12 definitions:\n{}",
         logical.display_tree()
     );
-    let opt_nodes = count_nodes(&optimized);
-    assert!(
-        opt_nodes < 120,
-        "Expected O(k) optimized plan size (< 120 nodes), got {opt_nodes}:\n{}",
-        optimized.display_tree()
-    );
-    assert!(
-        elapsed_ms < 500,
-        "12-level chained multi-ref CTE planning took too long: {elapsed_ms}ms"
-    );
+    // Catch a rule expanding the shared definitions even if a later rule
+    // shrinks the plan again. Keep the same size bound at each step.
+    let check_size = |stage: &str, plan: &LogicalPlan| {
+        let nodes = count_nodes(plan);
+        assert!(
+            nodes < 120,
+            "{stage} expanded the CTE plan to {nodes} nodes"
+        );
+    };
+    check_size("binder", logical);
+    let optimized = ctx
+        .optimizer()
+        .optimize_with_observer(logical.clone(), Some(&ctx), |_, rule, _, plan| {
+            check_size(rule, plan);
+        })
+        .unwrap();
+    check_size("optimizer", &optimized);
 
     // Execute locally and on 2 in-process workers; 2^11 = 2048 rows.
     assert_eq!(

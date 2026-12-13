@@ -21,14 +21,18 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use asyncband::mpsc;
+use goose_ir::GlobalContext;
 use goose_vector::QueryDeadline;
 use goose_vector::ShuffleSegmentId;
 use goose_vector::ShuffleStore;
 use tokio::time::Instant;
 
+use crate::IoGlobalContext;
 use crate::shuffle_store::OpenDalShuffleStore;
 
-fn interrupt_upload(stall_part: bool) {
+fn interrupt_upload(completion_stalled: Option<mpsc::UnboundedSender<()>>) {
+    let stall_part = completion_stalled.is_none();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let credentials =
         super::fixture_s3(format!("http://{}", listener.local_addr().unwrap())).credentials;
@@ -51,21 +55,18 @@ fn interrupt_upload(stall_part: bool) {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
                 }
-                Err(e) => panic!("missing multipart request: {e}"),
+                Err(e) => panic!(
+                    "missing multipart request (stalled={}, abort started={}): {e}",
+                    stalled.is_some(),
+                    abort_start.is_some()
+                ),
             };
             s.set_nonblocking(false).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut r = BufReader::new(&mut s);
             let headers = super::read_headers(&mut r);
             let line = headers.lines().next().unwrap();
-            let len = headers
-                .lines()
-                .find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                })
-                .unwrap_or(0);
+            let len = content_length(&headers);
             std::io::copy(&mut r.take(len), &mut std::io::sink()).unwrap();
             let (status, extras, body) = if line.starts_with("DELETE ") {
                 assert!(stalled.is_some() && line.contains("uploadId=fixture"));
@@ -97,16 +98,17 @@ fn interrupt_upload(stall_part: bool) {
                     stalled.is_none() && line.contains("uploadId=fixture"),
                     "{line}"
                 );
-                if stall_part {
-                    assert!(line.starts_with("PUT "));
-                    cancel.store(true, Ordering::Release);
-                } else {
+                if let Some(notify) = &completion_stalled {
                     assert!(line.starts_with("POST "));
                     write!(
                         s,
                         "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n<"
                     )
                     .unwrap();
+                    notify.send(()).unwrap();
+                } else {
+                    assert!(line.starts_with("PUT "));
+                    cancel.store(true, Ordering::Release);
                 }
                 stalled = Some(s);
                 continue;
@@ -125,11 +127,6 @@ fn interrupt_upload(stall_part: bool) {
         for _ in 0..3 {
             writer.append(vec![1; 5 << 20])?;
         }
-        // Flush the last full part before starting the deadline for the stalled
-        // completion response. Uploading 15 MiB can itself take longer on busy hosts.
-        if !stall_part {
-            writer.append(vec![0])?;
-        }
         let _completion_deadline = QueryDeadline::after_ms((!stall_part).then_some(800)).enter();
         writer.finish()
     })();
@@ -140,12 +137,35 @@ fn interrupt_upload(stall_part: bool) {
 
 #[test]
 fn cancellation_during_upload_part_retries_abort_after_server_cooldown() {
-    interrupt_upload(true);
+    interrupt_upload(None);
 }
 
 #[test]
 fn deadline_during_multipart_completion_body_still_aborts_upload() {
-    interrupt_upload(false);
+    // finish() can still upload buffered parts. Keep the full query budget
+    // available and start the transport timer on the incomplete response.
+    let host = GlobalContext::builder_from_host()
+        .fixed_time(GlobalContext::current().now_system_time())
+        .build();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let io = Arc::new(IoGlobalContext::with_runtime(runtime));
+    host.set_extension(io.clone());
+    io.runtime().block_on(async {
+        let (notify, mut stalled) = mpsc::unbounded();
+        let upload = tokio::task::spawn_blocking(move || {
+            let _host = host.enter();
+            interrupt_upload(Some(notify));
+        });
+        // Resume even if the peer failed so cleanup can still use timers.
+        let ready = stalled.recv().await;
+        tokio::time::resume();
+        upload.await.unwrap();
+        ready.expect("peer exited before stalling multipart completion");
+    });
 }
 
 fn parse_part_number(request_line: &str) -> Option<usize> {

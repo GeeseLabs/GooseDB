@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use fastant::Instant;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::col;
@@ -927,17 +928,22 @@ fn cross_join_probe_excludes_downstream_emit_time_from_wall_ns() {
     };
     let mut scratch = JoinProbeScratch::default();
     let mut rows = 0usize;
+    let mut emit_ns = 0;
+    let start = Instant::now();
     ht.probe_with_scratch(&probe, &spec, &mut scratch, |batch| {
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        let emit = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
         rows += batch.num_rows;
+        emit_ns += emit.elapsed().as_nanos();
         Ok(())
     })
     .unwrap();
+    let total_ns = start.elapsed().as_nanos();
     assert_eq!(rows, 4);
     let probe_wall_ns = metrics.snapshot().wall_time_ns.saturating_sub(before);
     assert!(
-        probe_wall_ns < 20_000_000,
-        "cross join wall_ns ({probe_wall_ns} ns) should exclude 40ms downstream emit"
+        u128::from(probe_wall_ns) + emit_ns <= total_ns,
+        "probe ({probe_wall_ns} ns) and emit ({emit_ns} ns) overlap in {total_ns} ns"
     );
 }
 

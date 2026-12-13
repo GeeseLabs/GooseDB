@@ -966,7 +966,15 @@ mod replay_tests {
         for _ in 0..3 {
             assert_eq!(stream.next_batch().unwrap().unwrap().num_rows, 2048);
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let mut cursor = stream.inner.cursor.lock();
+            stream.inner.cv.wait_while_for(
+                &mut cursor,
+                |cursor| cursor.encoded.is_empty() && cursor.prefetch_error.is_none(),
+                std::time::Duration::from_secs(5),
+            );
+            assert!(!cursor.encoded.is_empty(), "prefetch did not queue a frame");
+        }
         // Early drop (non-cancelled, like LIMIT) must clear reservations and join cleanly.
         drop(stream);
         assert_eq!(stage_pool.reserved_bytes(), 0);
