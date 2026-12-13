@@ -302,14 +302,16 @@ fn write_build_swap_inputs(dir: &Path) -> (PathBuf, PathBuf) {
         &[make_batch(&p_schema, vec![p_k, p_id, p_dkey, p_tag])],
     );
 
-    // c1 == c2 so `c1 = 1 AND c2 = 1` keeps 1/10 of rows (~2,000 wide rows, ~170 KiB) while
-    // static independence estimates 1/100 (~200 rows), leaving `b` on the build side.
+    // c1 == c2 == c3 so `c1 = 1 AND c2 = 1 AND c3 = 1` keeps 1/10 of rows (~2,000 wide rows,
+    // ~170 KiB) while static independence estimates 1/1000 (~20 rows, smaller in both rows and
+    // bytes than `p_side`), leaving `b` on the build side until AQE observes the real size.
     let b_schema = Schema::new(vec![
         Field::new("k", DataType::Int64, true),
         Field::new("id", DataType::Int64, false),
         Field::new("tag", DataType::Utf8, false),
         Field::new("c1", DataType::Int64, false),
         Field::new("c2", DataType::Int64, false),
+        Field::new("c3", DataType::Int64, false),
         Field::new("payload", DataType::Utf8, false),
     ]);
     let b_rows = 20_000usize;
@@ -337,10 +339,14 @@ fn write_build_swap_inputs(dir: &Path) -> (PathBuf, PathBuf) {
             .map(|i| ScalarValue::Int64((i % 10) as i64))
             .collect();
         let c2 = c1.clone();
+        let c3 = c1.clone();
         let payload: Vec<ScalarValue> = (off..off + len)
             .map(|i| ScalarValue::Utf8(high_entropy_tag(i as u64 + 9001, 64)))
             .collect();
-        b_batches.push(make_batch(&b_schema, vec![bk, bid, btag, c1, c2, payload]));
+        b_batches.push(make_batch(
+            &b_schema,
+            vec![bk, bid, btag, c1, c2, c3, payload],
+        ));
         off += len;
     }
     write_parquet_file(&b_path, &b_schema, 4_096, &b_batches);
@@ -763,14 +769,14 @@ fn aqe_swap_build_sides_reverses_misestimated_join_with_nulls_and_duplicate_colu
         (
             "inner_dup_cols",
             "SELECT p.k, b.k, p.id, b.id, p.tag, b.tag \
-             FROM p_side p INNER JOIN (SELECT * FROM b_side WHERE c1 = 1 AND c2 = 1) b \
+             FROM p_side p INNER JOIN (SELECT * FROM b_side WHERE c1 = 1 AND c2 = 1 AND c3 = 1) b \
              ON p.k = b.k",
             false,
         ),
         (
             "left_dup_cols",
             "SELECT p.k, b.k, p.id, b.id, p.tag, b.tag, b.payload \
-             FROM p_side p LEFT JOIN (SELECT * FROM b_side WHERE c1 = 1 AND c2 = 1) b \
+             FROM p_side p LEFT JOIN (SELECT * FROM b_side WHERE c1 = 1 AND c2 = 1 AND c3 = 1) b \
              ON p.k = b.k",
             true,
         ),
