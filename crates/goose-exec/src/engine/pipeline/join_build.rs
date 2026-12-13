@@ -483,6 +483,7 @@ pub(super) fn full_join_step(
         output_schema: Arc::new(schema.clone()),
         output_projection: output_projection.clone(),
         batch_size: ctx.config.batch_size,
+        early_stop: false,
         name: match filtered {
             Some(applied) => format!("HashJoinExec ({join_type}, build scan filtered={applied})"),
             None => format!("HashJoinExec ({join_type})"),

@@ -67,6 +67,7 @@ pub(super) enum PipelineSource<'plan> {
         source: Arc<dyn TableSource>,
         morsels: ScanMorsels,
         output_schema: Arc<Schema>,
+        infallible_filters: bool,
         metrics: Arc<OperatorMetrics>,
         name: String,
     },
@@ -153,6 +154,7 @@ pub(super) enum StreamStep {
         output_schema: Arc<Schema>,
         output_projection: Option<(Vec<usize>, Vec<usize>)>,
         batch_size: usize,
+        early_stop: bool,
         name: String,
         right_profile: ExecutionProfileNode,
     },
@@ -372,9 +374,20 @@ pub(super) fn coerce_join_key(
     (wrap(left, l_dt), wrap(right, r_dt))
 }
 
+pub(super) fn pipeline_has_early_stop(steps: &[StreamStep]) -> bool {
+    steps.iter().any(|s| match s {
+        StreamStep::Limit { .. } => true,
+        StreamStep::HashJoinProbe { early_stop, .. } => *early_stop,
+        _ => false,
+    })
+}
+
 pub(super) fn pipeline_limit_exhausted(steps: &[StreamStep]) -> bool {
     steps.iter().any(|s| match s {
         StreamStep::Limit { op, .. } => op.is_exhausted(),
+        StreamStep::HashJoinProbe {
+            table, early_stop, ..
+        } => *early_stop && table.is_right_semi_exhausted(),
         _ => false,
     })
 }

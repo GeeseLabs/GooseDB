@@ -254,12 +254,12 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
     /// A right semi join emits matched build rows once, after the last probe.
     /// Probing only sets their flags and skips the store for a flag already set.
     fn mark_build_rows(&self, keys: &impl MatchRows) -> exn::Result<bool, ExecError> {
+        if self.table.is_right_semi_exhausted() {
+            return Ok(false);
+        }
         let mark = |row| {
             keys.visit(row, |hit| {
-                let flag = &self.table.matched_build[hit as usize];
-                if !flag.load(Ordering::Relaxed) {
-                    flag.store(true, Ordering::Relaxed);
-                }
+                self.table.mark_right_semi_row(hit as usize);
                 true
             })
         };
@@ -612,6 +612,18 @@ fn probe_direct_slice<const LEFT: bool, const ANTI: bool, T: Copy + Into<i64>>(
 }
 
 impl HashJoinTable {
+    #[inline]
+    fn mark_right_semi_row(&self, build_row: usize) {
+        let flag = &self.matched_build[build_row];
+        if !flag.load(Ordering::Relaxed)
+            && !flag.swap(true, Ordering::AcqRel)
+            && let Some(rem) = &self.unmatched_build
+        {
+            let prev = rem.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "RightSemi unmatched_build underflow");
+        }
+    }
+
     #[cfg(test)]
     pub fn probe(
         &self,
@@ -1073,10 +1085,7 @@ impl HashJoinTable {
                         }
                     }
                     JoinType::RightSemi => {
-                        let mb = &self.matched_build[b_row as usize];
-                        if !mb.load(Ordering::Relaxed) {
-                            mb.store(true, Ordering::Relaxed);
-                        }
+                        self.mark_right_semi_row(b_row as usize);
                     }
                     JoinType::LeftAnti | JoinType::Cross => {}
                 }

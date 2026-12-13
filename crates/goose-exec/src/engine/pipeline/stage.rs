@@ -108,6 +108,77 @@ pub(super) fn seal_pipeline_output<'plan>(
     Ok(PipelineSource::replay(batches, schema, run.profile))
 }
 
+/// Enables early probe termination for the first `RightSemi` join in `steps` when
+/// the source and every preceding step are strictly infallible and non-build-emitting.
+/// Once every matchable build row has been marked, no further probe row can affect
+/// the output or raise an error from the checked SQL filters and pipeline expressions
+/// (matching `LIMIT` early-stop semantics for unread source records).
+fn enable_right_semi_early_stop(source: &PipelineSource<'_>, steps: &mut [StreamStep]) {
+    let mut cur_schema: &goose_ir::Schema = match source {
+        PipelineSource::Table {
+            infallible_filters: true,
+            output_schema,
+            ..
+        } => output_schema.as_ref(),
+        PipelineSource::Materialized { schema, .. } => schema,
+        _ => return,
+    };
+    let mut target_idx = None;
+    for (idx, step) in steps.iter().enumerate() {
+        match step {
+            StreamStep::RuntimeFilter { .. } => {}
+            StreamStep::ElidedJoinProject { output_schema, .. } => {
+                cur_schema = output_schema.as_ref();
+            }
+            StreamStep::Filter { op, .. } => {
+                if !goose_function::expr_is_infallible(&op.predicate, Some(cur_schema)) {
+                    return;
+                }
+            }
+            StreamStep::Project { op, .. } => {
+                if !op
+                    .exprs
+                    .iter()
+                    .all(|e| goose_function::expr_is_infallible(e, Some(cur_schema)))
+                {
+                    return;
+                }
+                cur_schema = op.output_schema.as_ref();
+            }
+            StreamStep::HashJoinProbe {
+                table,
+                probe_keys,
+                residual_filter,
+                probe_schema,
+                output_schema,
+                ..
+            } => {
+                if residual_filter.is_some()
+                    || !probe_keys
+                        .iter()
+                        .all(|e| goose_function::expr_is_infallible(e, Some(probe_schema)))
+                {
+                    return;
+                }
+                if table.join_type == goose_ir::JoinType::RightSemi {
+                    target_idx = Some(idx);
+                    break;
+                }
+                if crate::operators::hash_join::emits_build_after_probe(table.join_type) {
+                    return;
+                }
+                cur_schema = output_schema.as_ref();
+            }
+            _ => return,
+        }
+    }
+    if let Some(idx) = target_idx
+        && let StreamStep::HashJoinProbe { early_stop, .. } = &mut steps[idx]
+    {
+        *early_stop = true;
+    }
+}
+
 pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
     mut source: PipelineSource,
     mut steps: Vec<StreamStep>,
@@ -152,6 +223,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
         }
     }
     crate::engine::variant_projection::apply(&mut source, &mut steps, &mut sink_kind);
+    enable_right_semi_early_stop(&source, &mut steps);
     let num_drivers = if matches!(sink_kind, PipelineSinkKind::Branch { ordered: true, .. })
         || needs_ordered_numbering(&steps, &sink_kind)
     {

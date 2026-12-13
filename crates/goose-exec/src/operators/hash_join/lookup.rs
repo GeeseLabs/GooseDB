@@ -87,6 +87,7 @@ pub(crate) struct Lookup {
     buckets: Vec<u32>,
     next: Vec<u32>,
     rows: usize,
+    matchable_rows: usize,
     unique_single_int: OnceLock<bool>,
 }
 
@@ -365,6 +366,7 @@ impl Lookup {
                 buckets: vec![],
                 next: vec![],
                 rows,
+                matchable_rows: rows,
                 unique_single_int: OnceLock::new(),
             });
         }
@@ -372,6 +374,7 @@ impl Lookup {
         let all_int = !null_equals_null.iter().any(|&flag| flag)
             && keys.iter().all(|v| width(&v.data_type()).is_some());
         let valid = validity(&keys, null_equals_null);
+        let matchable_rows = valid.as_ref().map_or(rows, |bits| bits.count_ones());
         let mut allocations = goose_ir::hash::TableSet::default();
         let mut key_bytes = null_equals_null.len();
         let mut visit = |id, bytes| {
@@ -392,7 +395,7 @@ impl Lookup {
                 .saturating_add(slots.saturating_mul(4))
         };
         let storage = if keys.len() == 1 && all_int {
-            let valid_cnt = valid.as_ref().map_or(rows, |bits| bits.count_ones());
+            let valid_cnt = matchable_rows;
             let single_stats = compute_domain_bounds(&keys, valid.as_ref(), rows, workers)
                 .map(|bounds| (bounds[0].0, bounds[0].1, valid_cnt));
             let Some((min, max, valid_cnt)) = single_stats else {
@@ -404,6 +407,7 @@ impl Lookup {
                     buckets: Vec::new(),
                     next: Vec::new(),
                     rows,
+                    matchable_rows: 0,
                     unique_single_int: OnceLock::new(),
                 });
             };
@@ -446,6 +450,7 @@ impl Lookup {
                             buckets,
                             next,
                             rows,
+                            matchable_rows: valid_cnt,
                             unique_single_int: OnceLock::new(),
                         });
                     }
@@ -471,6 +476,7 @@ impl Lookup {
                         buckets: vec![],
                         next: vec![],
                         rows,
+                        matchable_rows: 0,
                         unique_single_int: OnceLock::new(),
                     });
                 }
@@ -613,6 +619,7 @@ impl Lookup {
             null_equals_null: null_equals_null.to_vec(),
             storage,
             rows,
+            matchable_rows,
             next,
             buckets,
             unique_single_int: OnceLock::new(),
@@ -693,6 +700,10 @@ impl Lookup {
         true
     }
 
+    pub(crate) fn matchable_rows(&self) -> usize {
+        self.matchable_rows
+    }
+
     pub(crate) fn is_null_safe_key(&self, idx: usize) -> bool {
         self.null_equals_null.get(idx) == Some(&true)
     }
@@ -717,6 +728,7 @@ impl Lookup {
             buckets: Vec::new(),
             next: Vec::new(),
             rows,
+            matchable_rows: 0,
             unique_single_int: OnceLock::new(),
         }
     }
@@ -730,6 +742,7 @@ impl Lookup {
             buckets: Vec::new(),
             next: Vec::new(),
             rows,
+            matchable_rows: 0,
             unique_single_int: OnceLock::new(),
         }
     }

@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
 use goose_ir::BinaryOp;
@@ -855,6 +856,7 @@ fn try_build_existence_int_bitset(
             rf_pool: memory_pool.clone(),
             build_key_col: None,
             matched_build: Vec::new(),
+            unmatched_build: None,
             drivers,
             rf_memory_budget,
             join_type,
@@ -915,6 +917,7 @@ fn try_build_existence_int_bitset(
         rf_pool: memory_pool.clone(),
         build_key_col: None,
         matched_build: Vec::new(),
+        unmatched_build: None,
         drivers,
         rf_memory_budget,
         join_type,
@@ -1322,6 +1325,7 @@ impl HashJoinTable {
                 rf_pool: memory_pool,
                 build_key_col: None,
                 matched_build,
+                unmatched_build: (join_type == JoinType::RightSemi).then(|| AtomicUsize::new(n)),
                 drivers,
                 rf_memory_budget,
                 join_type,
@@ -1360,6 +1364,9 @@ impl HashJoinTable {
             )?
         };
         let index = (!lookup.is_all_null_single_int()).then_some(lookup);
+        let matchable = index.as_ref().map_or(0, Lookup::matchable_rows);
+        let unmatched_build =
+            (join_type == JoinType::RightSemi).then(|| AtomicUsize::new(matchable));
         let total_table_bytes = build_batch
             .approx_memory_bytes()
             .saturating_add(matched_bytes)
@@ -1381,6 +1388,7 @@ impl HashJoinTable {
             build_key_col,
             index,
             matched_build,
+            unmatched_build,
             drivers,
             rf_memory_budget,
             join_type,

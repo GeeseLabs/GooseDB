@@ -102,6 +102,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
             source: src,
             morsels: goose_vector::ScanMorsels::Fixed(vec![]),
             output_schema: Arc::clone(&schema),
+            infallible_filters: true,
             metrics: OperatorMetrics::new_arc(),
             name: "ScanExec (t)".into(),
         }
@@ -247,6 +248,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         output_schema: Arc::clone(&join_out),
         output_projection: Some((vec![0, 1], vec![0])),
         batch_size: 1024,
+        early_stop: false,
         name: "HashJoinExec (Inner)".into(),
         right_profile: ExecutionProfileNode {
             kind: Kind::Values,
