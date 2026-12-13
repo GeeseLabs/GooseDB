@@ -4381,3 +4381,133 @@ fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
     let expected_wide = run(&wide_batches, false);
     assert_eq!(got_narrow_radix, expected_wide);
 }
+
+#[test]
+fn tight_pool_raw_radix_negative_nullable_i32_duplicates_do_not_oom_on_speculative_reserve() {
+    // Regression for speculative raw-row radix pre-sizing under a tight bounded pool
+    // (no spill coordinator): negative + nullable `(Int32, Int32)` keys require 128-bit
+    // `Words::Large`. Phase 1 sees high-uniqueness keys and transitions to raw Radix, then
+    // subsequent staged pieces repeat a bounded key set heavily. Conservative budget
+    // admission must decline speculative whole-partition over-reservation so finalize
+    // succeeds with exact counts instead of failing with MemoryLimitExceeded.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int32, true),
+        Field::new("k2", DataType::Int32, true),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int32, true),
+        Field::new("k2", DataType::Int32, true),
+        Field::new("cnt", DataType::Int64, false),
+    ]));
+
+    let make_batch = |k1: &[Option<i32>], k2: &[Option<i32>]| {
+        let v1 = Vector::from_scalars(
+            &DataType::Int32,
+            &k1.iter()
+                .map(|v| v.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let v2 = Vector::from_scalars(
+            &DataType::Int32,
+            &k2.iter()
+                .map(|v| v.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        RowVector::new(Arc::clone(&schema), vec![Arc::new(v1), Arc::new(v2)]).unwrap()
+    };
+
+    // Build 2 drivers: first 2 batches of 4,096 unique negative/nullable keys (triggers fast
+    // exit into raw Radix with high p1_unique_ratio), followed by 10 batches repeating the
+    // exact same 1,024 keys (high total_staged, small true distinct count).
+    let mut driver_batches: Vec<Vec<RowVector>> = Vec::new();
+    let mut expected: std::collections::BTreeMap<(Option<i32>, Option<i32>), i64> =
+        std::collections::BTreeMap::new();
+    for d in 0..2i32 {
+        let mut batches = Vec::new();
+        for b in 0..2i32 {
+            let mut k1 = Vec::with_capacity(4_096);
+            let mut k2 = Vec::with_capacity(4_096);
+            for i in 0..4_096i32 {
+                let id = d * 100_000 + b * 4_096 + i;
+                let a = if i % 17 == 0 { None } else { Some(-id - 1) };
+                let c = if i % 23 == 0 { None } else { Some(id) };
+                *expected.entry((a, c)).or_insert(0) += 1;
+                k1.push(a);
+                k2.push(c);
+            }
+            batches.push(make_batch(&k1, &k2));
+        }
+        for _rep in 0..10 {
+            let mut k1 = Vec::with_capacity(4_096);
+            let mut k2 = Vec::with_capacity(4_096);
+            for i in 0..4_096i32 {
+                let id = i % 1_024;
+                let a = if id % 17 == 0 { None } else { Some(-id - 1) };
+                let c = if id % 23 == 0 { None } else { Some(id) };
+                *expected.entry((a, c)).or_insert(0) += 1;
+                k1.push(a);
+                k2.push(c);
+            }
+            batches.push(make_batch(&k1, &k2));
+        }
+        driver_batches.push(batches);
+    }
+
+    // Tight pool: enough for the staged pieces + ~16K real distinct groups (~3 MiB) but smaller
+    // than speculative full_hint for all ~98K raw staged rows (~6+ MiB with Words::Large).
+    let pool = crate::MemoryPool::new(6 * 1024 * 1024);
+    let mut agg = HashAggExec::new(
+        vec![col("k1"), col("k2")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        Arc::clone(&output),
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    agg.enable_shared_partitions(&schema, 2, Some(pool.limit_bytes()), false);
+
+    let mut states = Vec::new();
+    let mut saw_raw_radix = false;
+    for batches in &driver_batches {
+        let mut st = agg.new_driver_state();
+        for batch in batches {
+            agg.ingest_batch(&mut st, batch).unwrap();
+            if matches!(st, DriverAggState::Radix(ref s) if s.pre_agg.is_none()) {
+                saw_raw_radix = true;
+            }
+        }
+        states.push(st);
+    }
+    assert!(saw_raw_radix, "expected raw Radix transition");
+
+    let out = agg
+        .finalize_parallel(states, 2, 1024)
+        .expect("tight pool must not fail due to speculative full-partition reserve");
+    let mut got: std::collections::BTreeMap<(Option<i32>, Option<i32>), i64> =
+        std::collections::BTreeMap::new();
+    for batch in out {
+        for r in 0..batch.num_rows {
+            let row = batch.get_row(r);
+            let a = match &row[0] {
+                ScalarValue::Int32(v) => Some(*v),
+                ScalarValue::Null(_) => None,
+                other => panic!("unexpected k1: {other:?}"),
+            };
+            let b = match &row[1] {
+                ScalarValue::Int32(v) => Some(*v),
+                ScalarValue::Null(_) => None,
+                other => panic!("unexpected k2: {other:?}"),
+            };
+            let ScalarValue::Int64(cnt) = row[2] else {
+                panic!("unexpected cnt: {:?}", row[2]);
+            };
+            assert!(got.insert((a, b), cnt).is_none());
+        }
+    }
+    assert_eq!(got, expected);
+}
