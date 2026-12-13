@@ -23,6 +23,26 @@ use super::*;
 use crate::operators::hash_agg::decode_dict_column;
 
 #[test]
+fn dictionary_parallelism_uses_independent_columns_for_long_labels() {
+    let text = |s: &str| {
+        Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(s.to_owned())]).unwrap()
+    };
+    let short = text("north");
+    let long = text("an out-of-line string");
+    let rows = PARALLEL_ENCODE_MIN_ROWS;
+    let split =
+        |n, drivers, cols: &[&Vector]| split_dictionary_rows(n, drivers, cols.iter().copied());
+    assert!(!split(rows - 1, 4, &[&short]));
+    assert!(!split(rows, 1, &[&long]));
+    assert!(split(rows, 4, &[&long]));
+    assert!(split(rows, 4, &[&short, &short]));
+    assert!(!split(rows, 4, &[&short, &long]));
+    assert!(!split(2 * rows - 1, 4, &[&long, &long]));
+    assert!(split(2 * rows, 4, &[&long, &long]));
+    assert!(split(2 * rows, 2, &[&short, &long, &long]));
+}
+
+#[test]
 fn decoded_batches_share_labels_and_preserve_values_through_disk_spill() {
     use goose_ir::Field;
 
