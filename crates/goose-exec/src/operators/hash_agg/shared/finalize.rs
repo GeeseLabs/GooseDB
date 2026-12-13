@@ -462,11 +462,8 @@ where
                 return Ok(Vec::new());
             }
         }
-        let cross_driver_survival = if p1_raw_groups > 0 {
-            (tbl.num_groups as f64 / p1_raw_groups as f64).clamp(0.05, 1.0)
-        } else {
-            1.0
-        };
+        let cross_driver_survival = (p1_raw_groups > 0)
+            .then(|| (tbl.num_groups as f64 / p1_raw_groups as f64).clamp(0.05, 1.0));
         let rehashes_before = tbl.rehash_count;
         prepare_part(&mut tbl, &stages);
         let mut gids = Vec::new();
@@ -477,6 +474,23 @@ where
             params.key_types,
             params.specs,
         );
+        // Conservative estimate for speculative partition pre-sizing: covers exact power-of-two
+        // slot allocation plus worst-case packed word widening (u128/U192) and per-key null bytes.
+        let packed_extra = match params.key_types.len() {
+            0..=1 => 0usize,
+            2 => 8,
+            _ => 16,
+        };
+        let speculative_entry_bytes = logical_entry_bytes
+            .saturating_add(packed_extra)
+            .saturating_add(params.key_types.len());
+        let speculative_reserve_bytes = |cur_groups: usize, extra: usize| -> usize {
+            let target_slots =
+                ((cur_groups.saturating_add(extra)) * 10 / 7 + 1).next_power_of_two();
+            extra
+                .saturating_mul(speculative_entry_bytes)
+                .saturating_add(target_slots.saturating_mul(size_of::<u32>()))
+        };
         let mut seen_pieces = 0usize;
         let mut consumed_rows = 0usize;
         let mut extrapolated = false;
@@ -512,19 +526,21 @@ where
             if seen_pieces == 0 {
                 if !piece_final_stage {
                     // Raw-row Radix carries a measured Phase-1 uniqueness ratio (>= 0.75).
-                    // When Phase-1 cross-driver merges also stayed mostly disjoint, reserve for
-                    // the whole partition in one step to avoid a throwaway piece-0 rehash.
-                    let full_hint = if p1_unique_ratio >= 0.75 && cross_driver_survival >= 0.5 {
-                        ((total_staged as f64) * p1_unique_ratio * cross_driver_survival * 1.05)
-                            .ceil()
-                            .min(total_staged as f64) as usize
-                    } else {
-                        0
+                    // When Phase-1 cross-driver merges also stayed mostly disjoint (with
+                    // observed Phase-1 groups in this partition), reserve for the whole
+                    // partition in one step to avoid a throwaway piece-0 rehash.
+                    let full_hint = match cross_driver_survival {
+                        Some(survival) if p1_unique_ratio >= 0.75 && survival >= 0.5 => {
+                            ((total_staged as f64) * p1_unique_ratio * survival * 1.05)
+                                .ceil()
+                                .min(total_staged as f64) as usize
+                        }
+                        _ => 0,
                     };
                     if full_hint > n
                         && (params.pool.is_none()
                             || charge
-                                .try_grow(full_hint.saturating_mul(logical_entry_bytes))
+                                .try_grow(speculative_reserve_bytes(tbl.num_groups, full_hint))
                                 .is_ok())
                     {
                         tbl.reserve_for_additional(full_hint);
@@ -571,7 +587,9 @@ where
                 // the hint and admit real pieces one at a time.
                 if extra > 0
                     && (params.pool.is_none()
-                        || charge.try_grow(extra.saturating_mul(entry_bytes)).is_ok())
+                        || charge
+                            .try_grow(speculative_reserve_bytes(tbl.num_groups, extra))
+                            .is_ok())
                 {
                     tbl.reserve_for_additional(extra);
                 }
