@@ -33,7 +33,7 @@ use crate::error::CliError;
     after_help = r#"Examples:
   goose sql
   goose "SELECT 1"
-  goose --size XS "SELECT 1"
+  goose --flock dev "SELECT 1"
   goose sql data.goose
   goose serve --http 127.0.0.1:8080"#
 )]
@@ -90,8 +90,6 @@ where
                 | "--config"
                 | "--connection"
                 | "--flock"
-                | "--size"
-                | "--max-nodes"
                 | "--input"
                 | "--coordinator-id"
         ) {
@@ -103,8 +101,6 @@ where
             "--config=",
             "--connection=",
             "--flock=",
-            "--size=",
-            "--max-nodes=",
             "--input=",
             "--coordinator-id=",
         ]

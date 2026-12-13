@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
     GooseSession *producer = goose_session_open(a, NULL, &diagnostic);
     GooseSessionOptions options = {
         .struct_size = sizeof(options), .num_threads = 1, .read_only = 1,
-        .tenant_id = "embedded", .tenant_weight = 300,
+        .tenant_id = "embedded",
     };
     GooseSession *reader = goose_session_open(a, &options, &diagnostic);
     GooseSession *peer = goose_session_open(b, NULL, &diagnostic);

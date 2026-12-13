@@ -267,9 +267,7 @@ pub(super) async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
         {
             return Err(HttpFrameError::BadRequest(format!("Duplicate HTTP {key}")));
         }
-        if matches!(key.as_str(), "x-goose-tenant" | "x-goose-tenant-weight")
-            && headers.contains_key(&key)
-        {
+        if key.as_str() == "x-goose-tenant" && headers.contains_key(&key) {
             return Err(HttpFrameError::BadRequest("Duplicate tenant header".into()));
         }
         headers.insert(key, val.trim().to_string());

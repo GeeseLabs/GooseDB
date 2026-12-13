@@ -64,18 +64,18 @@ print(pygoose.version())
 q6 = pygoose.sql("CALL tpch(6)").to_pylist()
 with pygoose.connect("./demo.goose", workspace='set timezone = "UTC"', memory_limit_bytes=256 * 1024 * 1024,
                    num_threads=4, scratch_dir="/tmp/goose-cache", read_only=False,
-                   tenant_id="analytics", tenant_weight=200) as db:
+                   tenant_id="analytics") as db:
     res = db.sql(
         "SELECT CAST($tag AS UINT8) AS tag, $payload AS payload, PARSE_JSON('{\"ok\":true}') AS meta",
         params={"tag": 42, "payload": b"\xde\xad\xbe\xef"},
     )
     print(res.schema, res.to_pylist(), db.progress())
-    with db.session(read_only=True, tenant_id="readers", tenant_weight=100) as s:
+    with db.session(read_only=True, tenant_id="readers") as s:
         trades = s.sql("SELECT * FROM sample.market.trades LIMIT $n", params={"n": 5}).to_pylist()
 ```
 
 - `params` binds mapping (`$name`) or positional (`?`) parameters supporting `None`, `bool`, finite `int`/`float`, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and `list`; `sql(...)` / `execute(...)` runs semicolon-separated SQL scripts in order and returns the last statement's result (`RemoteSession` also exposes `.mount()` / `.unmount()`).
-- `workspace` accepts a `Goosefile` path or DSL text (`use`, `set`, `secret`, `mount`); `scratch_dir` isolates spill and disk cache per `connect()` call; `.tenant_id` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`) and `.tenant_weight` (`1..=10_000`, default `100`) are immutable from SQL.
+- `workspace` accepts a `Goosefile` path or DSL text (`use`, `set`, `secret`, `mount`); `scratch_dir` isolates spill and disk cache per `connect()` call; `.tenant_id` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`) is immutable from SQL.
 - `read_only=True` blocks writes (`CREATE TABLE`, `INSERT`, `COPY`, `DROP`, `CALL dbgen`, `CALL load_sample`) while permitting `import_arrow_stream` and `sample.*` reads.
 
 ## Results & Arrow / Polars Interop

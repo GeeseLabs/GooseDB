@@ -129,21 +129,7 @@ fn compute_ident(s: &str) -> bool {
 }
 fn parse_workspace_byte_size(raw: &str) -> Option<u64> {
     let s = raw.trim().replace('_', "");
-    if s.is_empty() {
-        return None;
-    }
-    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let num = s[..split].parse::<u64>().ok()?;
-    let unit = s[split..].trim().to_ascii_lowercase();
-    let mult: u64 = match unit.as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1024,
-        "m" | "mb" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-        "t" | "tb" | "tib" => 1024u64 * 1024 * 1024 * 1024,
-        _ => return None,
-    };
-    num.checked_mul(mult)
+    s.parse::<bsize::BSize64>().ok().map(bsize::BSize64::bytes)
 }
 
 const STAGE_MODE: &str = "stage_execution_mode";
@@ -1145,5 +1131,26 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn workspace_byte_sizes_use_bsize_si_and_iec_units() {
+        let si = serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
+            "settings": { "max_cell_input_bytes": "1GB" }
+        }))
+        .unwrap();
+        assert_eq!(si.max_cell_input_bytes().unwrap(), Some(1_000_000_000));
+
+        let iec = serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
+            "settings": { "max_cell_input_bytes": "1GiB" }
+        }))
+        .unwrap();
+        assert_eq!(iec.max_cell_input_bytes().unwrap(), Some(1 << 30));
+
+        let frac = serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
+            "settings": { "max_cell_input_bytes": "1.5MiB" }
+        }))
+        .unwrap();
+        assert_eq!(frac.max_cell_input_bytes().unwrap(), Some(1536 << 10));
     }
 }

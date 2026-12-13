@@ -86,7 +86,6 @@ pub struct SessionOptions {
     pub num_threads: Option<usize>,
     pub read_only: bool,
     pub tenant_id: Option<String>,
-    pub tenant_weight: Option<u32>,
 }
 
 /// Names and schemas for local catalog completion. Each name retains its SQL identifier components.
@@ -267,12 +266,9 @@ impl Database {
 
     pub fn session(self: &Arc<Self>, opts: SessionOptions) -> exn::Result<Session, DataFrameError> {
         let mut ctx = self.baseline.lock().fork();
-        if opts.tenant_id.is_some() || opts.tenant_weight.is_some() {
-            let tenant = TenantTag::new(
-                opts.tenant_id.as_deref().unwrap_or(ctx.tenant().id()),
-                opts.tenant_weight.unwrap_or(ctx.tenant().weight()),
-            )
-            .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
+        if let Some(tenant_id) = opts.tenant_id.as_deref() {
+            let tenant = TenantTag::new(tenant_id, ctx.tenant().weight())
+                .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
             ctx = ctx.with_tenant(tenant);
         }
         ctx = ctx.with_session_read_only(opts.read_only);

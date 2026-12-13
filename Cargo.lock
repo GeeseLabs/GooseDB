@@ -562,6 +562,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bsize"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c872febc3a9f154d82c27a6510b1529553e8524e17b40943d73f0621c4b61a97"
+dependencies = [
+ "macroweave",
+ "serde_core",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1344,6 +1354,7 @@ version = "0.1.0"
 dependencies = [
  "annotate-snippets",
  "asyncband 0.8.0",
+ "bsize",
  "clap",
  "exn",
  "fastant",
@@ -1462,6 +1473,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "blake3",
+ "bsize",
  "bytes",
  "cache2",
  "chrono",

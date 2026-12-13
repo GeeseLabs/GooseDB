@@ -253,7 +253,7 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
     )
     .await
     .unwrap();
-    assert_eq!(weight.status, 403);
+    assert_eq!(weight.status, 200);
     assert_eq!(
         request(
             &base,

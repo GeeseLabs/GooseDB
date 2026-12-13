@@ -526,11 +526,11 @@ fn context_sessions_preserve_the_database_tenant_and_read_only_posture() {
     assert_eq!(session.ctx.lock().tenant(), &tenant);
     let other = db
         .session(SessionOptions {
-            tenant_weight: Some(500),
+            tenant_id: Some("analytics".into()),
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(other.ctx.lock().tenant().id(), "baseline");
+    assert_eq!(other.ctx.lock().tenant().id(), "analytics");
 }
 
 #[test]

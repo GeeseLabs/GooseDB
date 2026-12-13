@@ -178,7 +178,7 @@ pub struct ProfileNodeDto {
 pub struct QueryRecord {
     #[serde(default = "default_tenant_id")]
     pub tenant_id: String,
-    #[serde(default = "default_tenant_weight")]
+    #[serde(default = "default_tenant_weight", skip_serializing)]
     pub tenant_weight: u32,
     pub query_id: String,
     pub sql: String,

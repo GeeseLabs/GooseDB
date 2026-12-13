@@ -42,6 +42,7 @@ pub use jobs::BearerToken;
 pub use jobs::ClusterTokens;
 pub use jobs::DEFAULT_MAX_INPUT_BYTES;
 pub use jobs::DEFAULT_MAX_INPUT_ROWS;
+pub use jobs::JobLimits;
 pub use jobs::JobManager;
 pub use jobs::JobOptions;
 pub use jobs::JobRecord;

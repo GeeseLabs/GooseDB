@@ -94,7 +94,10 @@ struct ArrowArrayStream {
 typedef struct GooseDatabase GooseDatabase;
 typedef struct GooseSession GooseSession;
 
-/* Initialize struct_size to sizeof(the struct). Zero limits use database defaults. */
+/* Initialize struct_size to sizeof(the struct) and zero unused fields.
+ * Zero limits use database defaults. Future minor versions only append fields:
+ * older caller prefixes are zero-extended and newer trailing bytes must be zero
+ * when targeting an older library. */
 typedef struct GooseDbOptions {
   size_t struct_size;
   uint64_t memory_limit_bytes;
@@ -111,10 +114,11 @@ typedef struct GooseSessionOptions {
   size_t num_threads;
   int read_only;
   const char *tenant_id;
-  uint32_t tenant_weight;
 } GooseSessionOptions;
 
-/* Phases: 0 idle, 1 planning, 2 running, 3 succeeded, 4 failed, 5 cancelled. */
+/* Initialize struct_size to sizeof(GooseProgress). On return struct_size reports
+ * the populated prefix length and any trailing caller bytes are zeroed.
+ * Phases: 0 idle, 1 planning, 2 running, 3 succeeded, 4 failed, 5 cancelled. */
 typedef struct GooseProgress {
   uint32_t struct_size;
   uint32_t phase;

@@ -437,18 +437,11 @@ fn byte_size_parses_si_iec_raw_and_rejects_invalid() {
         ByteSize::from_str(" 256 MiB ").unwrap(),
         ByteSize(256 << 20)
     );
+    assert_eq!(ByteSize::from_str("1.5GiB").unwrap(), ByteSize(1536 << 20));
     assert_eq!(ByteSize(256 << 20).to_string(), "256MiB");
     assert_eq!(ByteSize(0).to_string(), "0B");
 
-    for bad in [
-        "",
-        "-1",
-        "-64MiB",
-        "MiB",
-        "12XB",
-        "99999999999999TiB",
-        "1.5GiB",
-    ] {
+    for bad in ["", "-1", "-64MiB", "MiB", "12XB", "99999999999999TiB"] {
         assert!(
             ByteSize::from_str(bad).is_err(),
             "expected ByteSize to reject '{bad}'"

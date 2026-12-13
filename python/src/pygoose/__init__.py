@@ -178,7 +178,7 @@ class Session(_Handle):
     """An isolated SQL session. Cancellation and progress can be used from another thread."""
 
     def __init__(self, database, *, memory_limit_bytes=None, num_threads=None,
-                 read_only=False, tenant_id=None, tenant_weight=None):
+                 read_only=False, tenant_id=None):
         if not isinstance(database, Database):
             raise TypeError("Session requires a Database")
         self._read_only = read_only or database._read_only
@@ -187,15 +187,12 @@ class Session(_Handle):
         self._job_gate = _RLock()
         self._active_job = None
         self._tenant_id = "default" if tenant_id is None else tenant_id
-        self._tenant_weight = 100 if tenant_weight is None else _operator.index(tenant_weight)
-        if isinstance(tenant_weight, bool) or not 1 <= self._tenant_weight <= 10000:
-            raise ValueError("tenant_weight must be between 1 and 10000")
         if not (isinstance(self._tenant_id, str) and 1 <= len(self._tenant_id) <= 128
                 and self._tenant_id.isascii() and all(c.isalnum() or c in "-_.:@/" for c in self._tenant_id)):
             raise ValueError("invalid tenant_id")
         options = _ffi.SessionOptions(_C.sizeof(_ffi.SessionOptions), _limit("memory_limit_bytes", memory_limit_bytes, 64),
                                  _limit("num_threads", num_threads, _C.sizeof(_C.c_size_t) * 8),
-                                 int(self._read_only), self._tenant_id.encode("ascii"), self._tenant_weight)
+                                 int(self._read_only), self._tenant_id.encode("ascii"))
         error = _C.c_char_p()
         with database._borrow() as db:
             lib = database._lib
@@ -207,10 +204,6 @@ class Session(_Handle):
     @property
     def tenant_id(self):
         return self._tenant_id
-
-    @property
-    def tenant_weight(self):
-        return self._tenant_weight
 
     def _check(self, status, handle):
         if status:
@@ -407,7 +400,7 @@ class Database(_Handle):
     """An embedded database with a default session and independently openable sessions."""
 
     def __init__(self, uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None,
-                 scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None,
+                 scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None,
                  compute=None):
         self._default = None
         self._compute = dict(compute or {})
@@ -426,28 +419,24 @@ class Database(_Handle):
             raise GooseError(error.value.decode() if error.value else "Database open failed")
         self._init_handle(lib, handle, lib.goose_db_close)
         try:
-            self._default = self.session(read_only=read_only, tenant_id=tenant_id, tenant_weight=tenant_weight)
+            self._default = self.session(read_only=read_only, tenant_id=tenant_id)
         except BaseException:
             self.close()
             raise
 
     def session(self, *, memory_limit_bytes=None, num_threads=None, read_only=False,
-                tenant_id=None, tenant_weight=None):
+                tenant_id=None):
         return Session(self, memory_limit_bytes=memory_limit_bytes, num_threads=num_threads,
-                       read_only=read_only, tenant_id=tenant_id, tenant_weight=tenant_weight)
+                       read_only=read_only, tenant_id=tenant_id)
 
     def __repr__(self):
         return (f"Database(read_only={self._read_only!r}, memory_limit_bytes={self._memory_limit_bytes!r}, "
                 f"num_threads={self._num_threads!r}, scratch_dir={self._scratch_dir!r}, "
-                f"tenant_id={self.tenant_id!r}, tenant_weight={self.tenant_weight!r})")
+                f"tenant_id={self.tenant_id!r})")
 
     @property
     def tenant_id(self):
         return self._default.tenant_id
-
-    @property
-    def tenant_weight(self):
-        return self._default.tenant_weight
 
     def close(self):
         if self._default is not None:
@@ -484,20 +473,20 @@ class Database(_Handle):
 
 
 def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None,
-            allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None,
+            allow_local_paths=True, read_only=False, tenant_id=None,
             token: str | _Callable[[], str] | None = None,
             timeout=30, tls_ca_file=None, ssl_context=None, compute=None,
             flock: str | Flock | None = None) -> Database | RemoteSession | FlockSession:
     if flock is not None:
         if (uri != ":memory:" or not allow_local_paths or timeout != 30 or
                 any(v is not None for v in (workspace, memory_limit_bytes, num_threads, scratch_dir,
-                                            tenant_id, tenant_weight, token, tls_ca_file, ssl_context))):
+                                            tenant_id, token, tls_ca_file, ssl_context))):
             raise ValueError("A Flock uses the workspace and credentials of its compute binding")
         from .compute import FlockSession
 
         return FlockSession(flock, compute)
     if isinstance(uri, str) and uri.startswith(("http://", "https://")):
-        if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, tenant_weight, compute)) or read_only or not allow_local_paths:
+        if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, compute)) or read_only or not allow_local_paths:
             raise ValueError("Embedded session options cannot be applied to a remote coordinator")
         from ._remote import RemoteSession
 
@@ -507,7 +496,7 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
         raise ValueError("HTTP credentials and TLS configuration require a remote endpoint")
     return Database(uri, workspace=workspace, memory_limit_bytes=memory_limit_bytes, num_threads=num_threads,
                     scratch_dir=scratch_dir, allow_local_paths=allow_local_paths, read_only=read_only,
-                    tenant_id=tenant_id, tenant_weight=tenant_weight, compute=compute)
+                    tenant_id=tenant_id, compute=compute)
 
 
 def sql(sql, params=None) -> QueryResult:

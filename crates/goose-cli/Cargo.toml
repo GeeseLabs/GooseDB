@@ -37,6 +37,7 @@ path = "src/main.rs"
 [dependencies]
 annotate-snippets = { workspace = true }
 asyncband = { workspace = true }
+bsize = { workspace = true }
 clap = { workspace = true }
 exn = { workspace = true }
 fastant = { workspace = true }
