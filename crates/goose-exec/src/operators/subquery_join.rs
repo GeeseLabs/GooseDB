@@ -306,13 +306,34 @@ impl<'a> SubqueryJoin<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut build_keys = MemoryReservation::new(memory.clone(), "SubqueryJoinKeys");
         build_keys.sync_shared_slabs(key_slabs(&build))?;
-        let mut charges = vec![build_keys];
+        // An unfiltered EXISTS only calls contains(). Scalar joins and residual
+        // predicates need row IDs, and IN must distinguish NULL from an empty domain.
+        let bitmap = if kind == JoinType::LeftMark
+            && residual.is_none()
+            && let ([(probe, _)], [key]) = (on, build.as_slice())
+            && probe.data_type(left).ok() == Some(key.data_type())
+        {
+            let mut charge = MemoryReservation::new(memory.clone(), "SubqueryJoinLookup");
+            Lookup::try_existence_bitset(key, drivers, &mut charge).map(|index| (index, charge))
+        } else {
+            None
+        };
+        let (domain, domain_charge) = match bitmap {
+            Some(pair) => pair,
+            None => reserved_lookup(
+                build[..domain_len].to_vec(),
+                right.num_rows,
+                drivers,
+                memory.clone(),
+                None,
+            )?,
+        };
+        let mut charges = vec![build_keys, domain_charge];
         let mut lookup = |keys, rows| {
             let (index, charge) = reserved_lookup(keys, rows, drivers, memory.clone(), None)?;
             charges.push(charge);
             Ok::<_, exn::Exn<ExecError>>(index)
         };
-        let domain = lookup(build[..domain_len].to_vec(), right.num_rows)?;
         let residual = residual
             .map(|predicate| ResidualProjection::new(predicate, left, &right.schema))
             .transpose()?;
@@ -600,6 +621,108 @@ mod tests {
 
     fn int_field(name: &str) -> Field {
         Field::new(name, DataType::Int64, true)
+    }
+
+    #[test]
+    fn exists_bitmap_tracks_only_present_non_null_keys_and_releases_memory() {
+        let left = batch(
+            vec![int_field("probe")],
+            vec![vec![
+                Int64(-65),
+                Int64(-64),
+                Int64(0),
+                Int64(1),
+                Null(DataType::Int64),
+            ]],
+        );
+        let right = batch(
+            vec![int_field("member")],
+            vec![
+                (0..65_536)
+                    .map(|i| match i % 3 {
+                        0 => Int64(-65),
+                        1 => Int64(0),
+                        _ => Null(DataType::Int64),
+                    })
+                    .collect(),
+            ],
+        );
+        let keys = [(
+            col_ref(&left.schema.fields[0]),
+            col_ref(&right.schema.fields[0]),
+        )];
+        let output = Arc::new(left.schema.merge(&Schema::new(vec![Field::new(
+            "mark",
+            DataType::Boolean,
+            false,
+        )])));
+        let pool = MemoryPool::new(600 * 1024);
+        let join = SubqueryJoin::build(
+            &left.schema,
+            &right,
+            JoinType::LeftMark,
+            &keys,
+            None,
+            output,
+            2,
+            64,
+            Some(pool.clone()),
+        )
+        .unwrap();
+        let (min, _, bits, _) = join.domain.int_bitset_info().unwrap();
+        assert_eq!((min, bits), (-65, [1, 2].as_slice()));
+        let held = pool.reserved_bytes();
+        assert_eq!(held, key_slabs(&join.build).values().sum::<usize>() + 16);
+        let out = join.probe(&[left]).unwrap();
+        for (i, expected) in [true, false, true, false, false].into_iter().enumerate() {
+            assert_eq!(out[0].column(1).get_scalar(i), Boolean(expected));
+        }
+        drop(join);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn exists_preserves_row_ids_for_residuals_and_falls_back_for_sparse_keys() {
+        let left = batch(vec![int_field("probe")], vec![vec![Int64(1), Int64(2)]]);
+        let output = Arc::new(left.schema.merge(&Schema::new(vec![Field::new(
+            "mark",
+            DataType::Boolean,
+            false,
+        )])));
+        let right = batch(
+            vec![int_field("member"), int_field("flag")],
+            vec![
+                vec![Int64(1), Int64(1), Int64(2)],
+                vec![Int64(0), Int64(1), Int64(0)],
+            ],
+        );
+        let predicate = col_ref(&right.schema.fields[1]).eq(lit(1_i64));
+        let sparse = batch(
+            vec![int_field("member")],
+            vec![vec![Int64(i64::MIN), Int64(1), Int64(i64::MAX)]],
+        );
+        for (build, filter) in [(&right, Some(&predicate)), (&sparse, None)] {
+            let keys = [(
+                col_ref(&left.schema.fields[0]),
+                col_ref(&build.schema.fields[0]),
+            )];
+            let join = SubqueryJoin::build(
+                &left.schema,
+                build,
+                JoinType::LeftMark,
+                &keys,
+                filter,
+                output.clone(),
+                1,
+                64,
+                None,
+            )
+            .unwrap();
+            assert!(join.domain.int_bitset_info().is_none());
+            let out = join.probe(std::slice::from_ref(&left)).unwrap();
+            assert_eq!(out[0].column(1).get_scalar(0), Boolean(true));
+            assert_eq!(out[0].column(1).get_scalar(1), Boolean(false));
+        }
     }
 
     #[test]

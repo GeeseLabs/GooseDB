@@ -24,6 +24,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Parallel hash joins initialize large integer membership bitmaps in contiguous ranges before setting individual bits. This reduces page fault overhead when filtering 30 million rows against 2.67 million distinct keys spread over 200 million values.
 
+- Correlated `EXISTS` expressions with a single dense integer equality key and no additional join predicate can use a bitmap. Duplicate keys share one bit, so these checks no longer need to store a row number for every match.
+
 - Distributed hash joins can move committed shuffle frames to scratch storage to keep the build table in memory. In a local two-worker join of 30 million rows with 7.5 million orders at 192 MiB per worker, this avoided about 256 MiB of join spill. The frames remain available for retries.
 
 - When estimating the cost of grouping rows before a join, GooseDB counts keys that may have no match. This avoids unnecessary grouping when one side has many distinct keys and the other side has few.

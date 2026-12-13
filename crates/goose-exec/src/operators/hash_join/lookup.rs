@@ -33,9 +33,13 @@ use self::pack::*;
 use super::EMPTY_BUCKET;
 use super::PARALLEL_INIT_MIN_ELEMS;
 use super::alloc_empty_buckets;
+use super::filter::IntKeyChunk;
+use super::filter::IntKeySource;
+use super::filter::fill_exact_bitset_chunks;
 use super::hash_bucket_count;
 use super::hash_u64;
 use crate::error::ExecError;
+use crate::memory_pool::MemoryReservation;
 use crate::pool::MorselThreadPool;
 
 /// Default upper cap on direct-mapped integer bucket table bytes when query memory is unbounded.
@@ -317,7 +321,57 @@ fn validity(keys: &[FlatVector], null_equals_null: &[bool]) -> Option<Bitmap> {
         .reduce(|a, b| a.bitwise_and(&b))
 }
 
+/// Cap the bitmap by both the lookup budget and the cost of retaining raw keys.
+/// Compare in words before converting the inclusive domain to a byte count.
+pub(super) fn existence_bitset_bytes(span: u64, valid: usize, budget: usize) -> Option<usize> {
+    let cap = budget
+        .min(1024 * 1024 * 1024)
+        .min(valid.saturating_mul(8).max(4096));
+    (span / 64 < (cap / 8) as u64).then(|| (span / 64 + 1) as usize * 8)
+}
+
 impl Lookup {
+    /// Only for membership tests. The bitmap cannot return a matching row ID.
+    pub(crate) fn try_existence_bitset(
+        key: &FlatVector,
+        drivers: usize,
+        charge: &mut MemoryReservation,
+    ) -> Option<Self> {
+        let rows = key.len();
+        let dt = key.data_type();
+        width(&dt)?;
+        if rows > EMPTY_BUCKET as usize {
+            return None;
+        }
+        let workers = MorselThreadPool::effective_workers(rows, 8, drivers);
+        let valid = key.nulls();
+        let Some(bounds) = compute_domain_bounds(std::slice::from_ref(key), valid, rows, workers)
+        else {
+            return Some(Self::empty_existence(rows));
+        };
+        let (lo, hi) = bounds[0];
+        let budget = super::direct_memory_budget_from_pool(charge.pool());
+        let bytes = existence_bitset_bytes(
+            lo.abs_diff(hi),
+            valid.map_or(rows, Bitmap::count_ones),
+            budget,
+        )?;
+        charge.try_grow(bytes).ok()?;
+        let chunk = rows.div_ceil(workers);
+        let chunks = (0..rows)
+            .step_by(chunk)
+            .map(|start| {
+                IntKeyChunk::new(
+                    IntKeySource::Flat(key),
+                    None,
+                    start..(start + chunk).min(rows),
+                )
+            })
+            .collect::<Vec<_>>();
+        let words = fill_exact_bitset_chunks(&chunks, (lo, hi), false, false, workers > 1, None)?;
+        Some(Self::from_int_bitset(lo, hi, dt, Arc::new(words), rows))
+    }
+
     #[cfg(test)]
     pub(crate) fn build(
         keys: Vec<FlatVector>,
