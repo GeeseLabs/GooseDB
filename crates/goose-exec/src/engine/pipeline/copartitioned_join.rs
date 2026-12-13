@@ -200,87 +200,41 @@ impl CoPartitionedJoinSource {
     }
 }
 
-/// Checks if `node` is a `HashJoin` over two co-partitionable `HashAgg(Single)` / `Distinct`
-/// inputs whose group keys match the join keys 1-to-1 with identical types.
-pub(super) fn is_copartitioned_agg_join_candidate(
-    node: &PhysicalPlan,
+fn is_identity_perm(order: &[usize]) -> bool {
+    order.iter().enumerate().all(|(i, &p)| i == p)
+}
+
+pub(super) struct PreparedCoPartitionedPlan<'plan> {
+    node: &'plan PhysicalPlan,
+    join_type: JoinType,
+    null_equals_null: Vec<bool>,
+    schema: &'plan Schema,
+    left_side: UnwrappedAggSide<'plan>,
+    right_side: UnwrappedAggSide<'plan>,
+    left_agg_schema: Schema,
+    right_agg_schema: Schema,
+    left_out_cols: Vec<usize>,
+    right_out_cols: Vec<usize>,
+    left_exec: HashAggExec,
+    right_exec: HashAggExec,
+    left_metrics: Arc<OperatorMetrics>,
+    right_metrics: Arc<OperatorMetrics>,
+    shared_parts: usize,
+}
+
+/// Validates and prepares a `HashJoin` over two pure group-deduplicating `HashAgg(Single)` /
+/// `Distinct` inputs whose group keys match the join keys 1-to-1 with identical non-float types.
+///
+/// Returns `Ok(None)` whenever any structural, key-ordering, null-semantics, or radix-aggregate
+/// precondition is not met, so the caller continues standard pipeline decomposition without
+/// re-entering this node.
+pub(super) fn prepare_copartitioned_agg_join<'plan>(
+    node: &'plan PhysicalPlan,
     ctx: &ExecutionContext<'_>,
-) -> bool {
+) -> exn::Result<Option<PreparedCoPartitionedPlan<'plan>>, ExecError> {
     if ctx.memory_pool.as_ref().is_some_and(|p| {
         p.is_bounded() && p.limit_bytes() < ctx.config.num_drivers.saturating_mul(16 << 20)
     }) {
-        return false;
-    }
-    let PhysicalPlan::HashJoin {
-        left,
-        right,
-        join_type,
-        on,
-        filter,
-        ..
-    } = node
-    else {
-        return false;
-    };
-    if filter.is_some()
-        || on.is_empty()
-        || join_type.appends_subquery_value()
-        || *join_type == JoinType::Cross
-    {
-        return false;
-    }
-    if matches!(
-        join_type,
-        JoinType::Inner | JoinType::LeftSemi | JoinType::Right | JoinType::RightSemi
-    ) && filter_lineage::grouped_columns(left, ctx.catalog).is_some()
-    {
-        return false;
-    }
-    let Some(left_side) = unwrap_agg_side(left) else {
-        return false;
-    };
-    let Some(right_side) = unwrap_agg_side(right) else {
-        return false;
-    };
-    let num_keys = on.len();
-    if left_side.group_exprs.len() != num_keys || right_side.group_exprs.len() != num_keys {
-        return false;
-    }
-    let left_schema = left.schema();
-    let right_schema = right.schema();
-    let mut seen_l = vec![false; num_keys];
-    let mut seen_r = vec![false; num_keys];
-    for (l_expr, r_expr) in on {
-        let Some(l_col) = bare_column_index(l_expr, &left_schema) else {
-            return false;
-        };
-        let Some(r_col) = bare_column_index(r_expr, &right_schema) else {
-            return false;
-        };
-        let l_agg = left_side.col_map[l_col];
-        let r_agg = right_side.col_map[r_col];
-        if l_agg >= num_keys || r_agg >= num_keys || seen_l[l_agg] || seen_r[r_agg] {
-            return false;
-        }
-        seen_l[l_agg] = true;
-        seen_r[r_agg] = true;
-        let lt = &left_side.agg_schema.field(l_agg).data_type;
-        let rt = &right_side.agg_schema.field(r_agg).data_type;
-        if lt != rt || !supports_exact_copartitioned_key_type(lt) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Runs both sides of a co-partitioned `HashAgg`-to-`HashJoin` into aligned radix partition
-/// states and returns a streaming `PipelineSource::CoPartitionedAggJoin` (or
-/// `PipelineSource::Grace` fallback if either side spilled during ingestion).
-pub(super) fn try_build_copartitioned_agg_join<'plan>(
-    node: &'plan PhysicalPlan,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<Option<PipelineSource<'plan>>, ExecError> {
-    if !is_copartitioned_agg_join_candidate(node, ctx) {
         return Ok(None);
     }
     let PhysicalPlan::HashJoin {
@@ -288,28 +242,88 @@ pub(super) fn try_build_copartitioned_agg_join<'plan>(
         right,
         join_type,
         on,
+        filter,
         null_equals_null,
         output_projection,
         schema,
         ..
     } = node
     else {
-        unreachable!()
+        return Ok(None);
+    };
+    if filter.is_some()
+        || on.is_empty()
+        || join_type.appends_subquery_value()
+        || *join_type == JoinType::Cross
+    {
+        return Ok(None);
+    }
+    if matches!(
+        join_type,
+        JoinType::Inner | JoinType::LeftSemi | JoinType::Right | JoinType::RightSemi
+    ) && filter_lineage::grouped_columns(left, ctx.catalog).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(left_side) = unwrap_agg_side(left) else {
+        return Ok(None);
+    };
+    let Some(right_side) = unwrap_agg_side(right) else {
+        return Ok(None);
+    };
+    // Admit pure group deduplication only so skipped empty opposite partitions or unprojected
+    // aggregate columns can never hide aggregate finalization errors (such as SUM overflow).
+    if !left_side.aggr_exprs.is_empty() || !right_side.aggr_exprs.is_empty() {
+        return Ok(None);
+    }
+    let num_keys = on.len();
+    if left_side.group_exprs.len() != num_keys || right_side.group_exprs.len() != num_keys {
+        return Ok(None);
+    }
+    if !null_equals_null.is_empty() && null_equals_null.len() != num_keys {
+        return Ok(None);
+    }
+    let normalized_null_equals_null = if null_equals_null.is_empty() {
+        vec![false; num_keys]
+    } else {
+        null_equals_null.clone()
     };
 
-    let left_side = unwrap_agg_side(left).expect("verified candidate");
-    let right_side = unwrap_agg_side(right).expect("verified candidate");
     let left_schema = left.schema();
     let right_schema = right.schema();
-    let num_keys = on.len();
-
+    let mut seen_l = vec![false; num_keys];
+    let mut seen_r = vec![false; num_keys];
     let mut l_key_order = Vec::with_capacity(num_keys);
     let mut r_key_order = Vec::with_capacity(num_keys);
     for (l_expr, r_expr) in on {
-        let l_col = bare_column_index(l_expr, &left_schema).expect("verified key");
-        let r_col = bare_column_index(r_expr, &right_schema).expect("verified key");
-        l_key_order.push(left_side.col_map[l_col]);
-        r_key_order.push(right_side.col_map[r_col]);
+        let Some(l_col) = bare_column_index(l_expr, &left_schema) else {
+            return Ok(None);
+        };
+        let Some(r_col) = bare_column_index(r_expr, &right_schema) else {
+            return Ok(None);
+        };
+        let l_agg = left_side.col_map[l_col];
+        let r_agg = right_side.col_map[r_col];
+        if l_agg >= num_keys || r_agg >= num_keys || seen_l[l_agg] || seen_r[r_agg] {
+            return Ok(None);
+        }
+        seen_l[l_agg] = true;
+        seen_r[r_agg] = true;
+        let lt = &left_side.agg_schema.field(l_agg).data_type;
+        let rt = &right_side.agg_schema.field(r_agg).data_type;
+        if lt != rt || !supports_exact_copartitioned_key_type(lt) {
+            return Ok(None);
+        }
+        l_key_order.push(l_agg);
+        r_key_order.push(r_agg);
+    }
+
+    // `Distinct` reads group columns positionally (`0..num_keys`) from its input batch, so
+    // non-identity key permutations would bind the wrong input columns.
+    if (left_side.positional_groups && !is_identity_perm(&l_key_order))
+        || (right_side.positional_groups && !is_identity_perm(&r_key_order))
+    {
+        return Ok(None);
     }
 
     let (left_group_exprs, left_agg_schema, left_inv_perm) =
@@ -416,6 +430,51 @@ pub(super) fn try_build_copartitioned_agg_join<'plan>(
     left_exec_inner.set_shared_radix_partitions(shared_parts);
     right_exec_inner.set_shared_radix_partitions(shared_parts);
 
+    Ok(Some(PreparedCoPartitionedPlan {
+        node,
+        join_type: *join_type,
+        null_equals_null: normalized_null_equals_null,
+        schema,
+        left_side,
+        right_side,
+        left_agg_schema,
+        right_agg_schema,
+        left_out_cols,
+        right_out_cols,
+        left_exec: left_exec_inner,
+        right_exec: right_exec_inner,
+        left_metrics,
+        right_metrics,
+        shared_parts,
+    }))
+}
+
+/// Runs both sides of a validated co-partitioned `HashAgg`-to-`HashJoin` into aligned radix
+/// partition states and returns a streaming `PipelineSource::CoPartitionedAggJoin` (or
+/// `PipelineSource::Grace` fallback if either side spilled or bounded memory headroom is tight).
+pub(super) fn build_copartitioned_agg_join<'plan>(
+    prepared: PreparedCoPartitionedPlan<'plan>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<PipelineSource<'plan>, ExecError> {
+    let PreparedCoPartitionedPlan {
+        node,
+        join_type,
+        null_equals_null,
+        schema,
+        left_side,
+        right_side,
+        left_agg_schema,
+        right_agg_schema,
+        left_out_cols,
+        right_out_cols,
+        left_exec: left_exec_inner,
+        right_exec: right_exec_inner,
+        left_metrics,
+        right_metrics,
+        shared_parts,
+    } = prepared;
+    let num_keys = left_side.group_exprs.len();
+
     ctx.register_flow_plan(left_side.agg_plan, &left_metrics);
     ctx.register_flow_plan(right_side.agg_plan, &right_metrics);
     let join_metrics = OperatorMetrics::new_join();
@@ -450,12 +509,8 @@ pub(super) fn try_build_copartitioned_agg_join<'plan>(
         unreachable!()
     };
 
-    let right_spilled = right_spill
-        .as_ref()
-        .is_some_and(|c| c.handles_finalization(&right_parts));
-    let left_spilled = left_spill
-        .as_ref()
-        .is_some_and(|c| c.handles_finalization(&left_parts));
+    let right_spilled = right_spill.as_ref().is_some_and(|c| c.has_spilled());
+    let left_spilled = left_spill.as_ref().is_some_and(|c| c.has_spilled());
     let tight_pool = ctx.spill_runtime.is_some()
         && ctx.memory_pool.as_ref().is_some_and(|pool| {
             if !pool.is_bounded() {
@@ -564,19 +619,19 @@ pub(super) fn try_build_copartitioned_agg_join<'plan>(
                 .zip(probe_readers)
                 .filter(|(b, p)| b.is_some() || p.is_some())
                 .collect(),
-            join_type: *join_type,
+            join_type,
             probe_schema: Arc::new(left_agg_schema),
             build_schema: Arc::new(right_agg_schema),
             output_schema: Arc::new(schema.clone()),
             probe_keys,
             build_keys,
-            null_equals_null: null_equals_null.clone(),
+            null_equals_null,
             residual_filter: None,
             output_projection: grace_proj,
             metrics: Arc::clone(&join_metrics),
             spill_runtime: spill_rt,
         };
-        return Ok(Some(PipelineSource::Grace {
+        return Ok(PipelineSource::Grace {
             source: Box::new(source),
             profile: Box::new(ExecutionProfileNode {
                 metrics: Default::default(),
@@ -603,12 +658,12 @@ pub(super) fn try_build_copartitioned_agg_join<'plan>(
                     },
                 ],
             }),
-        }));
+        });
     }
 
     let spec = CoPartitionedJoinSpec {
-        join_type: *join_type,
-        null_equals_null: null_equals_null.clone(),
+        join_type,
+        null_equals_null,
         output_schema: Arc::new(schema.clone()),
         left_out_cols,
         right_out_cols,
@@ -650,12 +705,12 @@ pub(super) fn try_build_copartitioned_agg_join<'plan>(
         children: vec![left_profile, right_profile],
     };
 
-    Ok(Some(PipelineSource::CoPartitionedAggJoin {
+    Ok(PipelineSource::CoPartitionedAggJoin {
         source: Box::new(CoPartitionedJoinSource {
             tables,
             left_operator: left_side.operator,
             right_operator: right_side.operator,
         }),
         profile: Box::new(profile),
-    }))
+    })
 }

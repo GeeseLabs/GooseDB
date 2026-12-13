@@ -1058,8 +1058,9 @@ impl<'a> RowProbeMode<'a> {
         let right_bufs = &right_em.backing;
         let left_bufs = &left_em.backing;
         if check_nulls {
-            for (i, &neq) in null_equals_null.iter().enumerate() {
-                if !neq && left.keys.key_cols[i].is_null(lg) {
+            for (i, col) in left.keys.key_cols.iter().enumerate() {
+                let neq = null_equals_null.get(i).copied().unwrap_or(false);
+                if !neq && col.is_null(lg) {
                     return None;
                 }
             }
@@ -1714,11 +1715,10 @@ impl CoPartitionedJoinTables {
                     )?)
                 };
                 let check_nulls = left_tbl.as_ref().is_some_and(|lt| {
-                    self.spec
-                        .null_equals_null
-                        .iter()
-                        .enumerate()
-                        .any(|(i, &neq)| !neq && lt.keys.key_cols[i].has_nulls())
+                    lt.keys.key_cols.iter().enumerate().any(|(i, col)| {
+                        let neq = self.spec.null_equals_null.get(i).copied().unwrap_or(false);
+                        !neq && col.has_nulls()
+                    })
                 });
                 let neq = &self.spec.null_equals_null;
                 emit_join_tables(

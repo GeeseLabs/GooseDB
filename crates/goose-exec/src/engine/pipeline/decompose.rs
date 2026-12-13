@@ -63,7 +63,7 @@ pub(super) fn decompose_for_sink<'plan>(
     let mut rev_nodes: Vec<&PhysicalPlan> = Vec::new();
     let mut preserved_build = None;
     let mut crossed_mark = false;
-    let mut copartitioned_join = false;
+    let mut copartitioned_plan = None;
     loop {
         if ctx.paired_exchanges.is_some()
             && runtime_filters.is_empty()
@@ -164,9 +164,10 @@ pub(super) fn decompose_for_sink<'plan>(
                     && !rev_nodes
                         .iter()
                         .any(|n| matches!(n, PhysicalPlan::HashJoin { .. }))
-                    && super::copartitioned_join::is_copartitioned_agg_join_candidate(plan, ctx)
+                    && let Some(prepared) =
+                        super::copartitioned_join::prepare_copartitioned_agg_join(plan, ctx)?
                 {
-                    copartitioned_join = true;
+                    copartitioned_plan = Some(prepared);
                     break;
                 }
                 rev_nodes.push(plan);
@@ -470,10 +471,8 @@ pub(super) fn decompose_for_sink<'plan>(
         }
     }
 
-    if copartitioned_join
-        && let Some(source) =
-            super::copartitioned_join::try_build_copartitioned_agg_join(plan, ctx)?
-    {
+    if let Some(prepared) = copartitioned_plan {
+        let source = super::copartitioned_join::build_copartitioned_agg_join(prepared, ctx)?;
         return Ok((source, steps));
     }
     if let Some(build) = preserved_build {
