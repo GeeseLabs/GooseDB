@@ -430,6 +430,7 @@ pub(super) fn decompose_for_sink<'plan>(
                     table: ht,
                     right_profile: right_prof,
                     filters,
+                    ..
                 } => {
                     runtime_filters.extend(filters);
                     steps.push(full_join_step(node, ht, right_prof, ctx, None));

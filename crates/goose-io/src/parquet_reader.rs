@@ -1608,6 +1608,10 @@ impl ParquetTableSource {
 }
 
 impl TableSource for ParquetTableSource {
+    fn supports_stable_rescan(&self) -> bool {
+        true
+    }
+
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.object_store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);

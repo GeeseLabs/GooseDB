@@ -61,6 +61,7 @@ pub(super) enum BuiltJoin {
         table: Arc<HashJoinTable>,
         right_profile: ExecutionProfileNode,
         filters: Vec<RuntimeFilter>,
+        independent_build: bool,
     },
     ElidedExactRf {
         charge: MemoryReservation,
@@ -153,6 +154,7 @@ pub(super) fn build_one_join(
     };
     let join_metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(node, &join_metrics);
+    let independent_build = build_filters.is_empty();
     for rf in &mut build_filters {
         rf.producer_join_id.get_or_insert(join_metrics.join_id);
     }
@@ -446,6 +448,7 @@ pub(super) fn build_one_join(
         table: Arc::new(ht),
         right_profile: right_prof,
         filters,
+        independent_build,
     })
 }
 

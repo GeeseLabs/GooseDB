@@ -153,8 +153,43 @@ pub(super) fn collect_join_advisory_filters(
     filters
 }
 
+// Grace can discard the producer and evaluate it again. A stale filter on the
+// non-preserved side of a left join would manufacture unmatched rows. Restrict
+// reuse to direct scans without transient upstream restrictions or volatile keys.
+fn stable_membership(node: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        on,
+        filter: None,
+        null_equals_null,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    let [(l, r)] = on.as_slice() else {
+        return false;
+    };
+    let PhysicalPlan::Scan { spec } = right.as_ref() else {
+        return false;
+    };
+    !null_equals_null.contains(&true)
+        && goose_ir::properties::equal_slots(l, r, &left.schema_ref(), &right.schema_ref())
+            .is_some()
+        && spec.limit.is_none()
+        && spec.filters.iter().all(|e| {
+            e.is_infallible_with(Some(&spec.schema), false, &|_| false, None)
+                && !e.any_expr(&mut |x| matches!(x, Expr::Try(_)))
+        })
+        && ctx
+            .catalog
+            .get(&spec.table_name)
+            .is_some_and(|s| s.supports_stable_rescan())
+}
+
 /// If an earlier inner (or semi) join has already restricted the probe key, every
-/// matching row of this inner build has that membership too. Reuse the completed
+/// matching row of this build has that membership too. Reuse the completed
 /// filter's shared payload; the original joins still check equality and multiplicity.
 pub(super) fn sibling_filters(
     nodes: &[&PhysicalPlan],
@@ -169,12 +204,16 @@ pub(super) fn sibling_filters(
         right,
         on,
         null_equals_null,
-        join_type: JoinType::Inner | JoinType::LeftSemi,
+        join_type: JoinType::Inner | JoinType::LeftSemi | JoinType::Left,
         ..
     } = nodes[spec.rev_idx]
     else {
         return Vec::new();
     };
+    let build_only = !spec.build_only.is_empty();
+    if build_only && ctx.worker_shard.is_some() {
+        return Vec::new();
+    }
     let schema = right.schema();
     if !on
         .iter()
@@ -183,7 +222,7 @@ pub(super) fn sibling_filters(
         return Vec::new();
     }
     let mut filters = Vec::new();
-    for (i, name) in &spec.keys {
+    for (i, name) in spec.keys.iter().chain(&spec.build_only) {
         if null_equals_null.get(*i) == Some(&true) {
             continue;
         }
@@ -201,7 +240,8 @@ pub(super) fn sibling_filters(
             continue;
         };
         for rf in incoming.iter().filter(|rf| {
-            rf.is_advisory()
+            !build_only
+                && rf.is_advisory()
                 && &rf.column_name == name
                 && rf.estimated_selectivity < RF_MAX_SELECTIVITY
         }) {
@@ -217,6 +257,17 @@ pub(super) fn sibling_filters(
                     ..
                 }
             ) {
+                continue;
+            }
+            if build_only
+                && (!matches!(
+                    built,
+                    Some(BuiltJoin::Full {
+                        independent_build: true,
+                        ..
+                    })
+                ) || !stable_membership(node, ctx))
+            {
                 continue;
             }
             let previous = match built {
