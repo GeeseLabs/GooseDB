@@ -124,26 +124,40 @@ pub fn eval_extract_year(vec: &Vector) -> exn::Result<Vector, VectorError> {
     Ok(Vector::Flat(out))
 }
 
+#[inline]
 pub fn write_string_case(
     input: &str,
     upper: bool,
     out: &mut String,
 ) -> exn::Result<(), VectorError> {
-    let overflow = || VectorError::overflow("String result exceeds 16 MiB");
     out.clear();
     if input.is_ascii() {
-        if input.len() > MAX_STRING_BYTES {
-            exn::bail!(overflow());
-        }
-        out.try_reserve(input.len()).map_err(|_| overflow())?;
-        out.push_str(input);
-        if upper {
-            out.make_ascii_uppercase();
-        } else {
-            out.make_ascii_lowercase();
-        }
-        return Ok(());
+        return append_ascii_case(input, upper, out);
     }
+    write_unicode_case(input, upper, out)
+}
+
+#[inline]
+fn append_ascii_case(input: &str, upper: bool, out: &mut String) -> exn::Result<(), VectorError> {
+    let overflow = || VectorError::overflow("String result exceeds 16 MiB");
+    let start = out.len();
+    if input.len() > MAX_STRING_BYTES - start {
+        exn::bail!(overflow());
+    }
+    out.try_reserve(input.len()).map_err(|_| overflow())?;
+    out.push_str(input);
+    if upper {
+        out[start..].make_ascii_uppercase();
+    } else {
+        out[start..].make_ascii_lowercase();
+    }
+    Ok(())
+}
+
+// Keep the Unicode loop out of the per-row ASCII path.
+#[inline(never)]
+fn write_unicode_case(input: &str, upper: bool, out: &mut String) -> exn::Result<(), VectorError> {
+    let overflow = || VectorError::overflow("String result exceeds 16 MiB");
     if !upper && input.contains('Σ') {
         // The standard library handles contextual final sigma across case-ignorable characters.
         let bytes = input
@@ -159,6 +173,20 @@ pub fn write_string_case(
         out.push_str(&lowercase);
         return Ok(());
     }
+    // Only the span between the first and last non-ASCII characters
+    // needs Unicode mapping. Both cut points are UTF-8 boundaries.
+    let bytes = input.as_bytes();
+    let first = bytes.iter().take_while(|b| b.is_ascii()).count();
+    let end = bytes.len()
+        - bytes[first..]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii())
+            .count();
+    if first != 0 {
+        append_ascii_case(&input[..first], upper, out)?;
+    }
+    let middle = &input[first..end];
     let mut append = |ch: char| {
         if out.len() + ch.len_utf8() > MAX_STRING_BYTES {
             return Err(overflow());
@@ -168,15 +196,18 @@ pub fn write_string_case(
         Ok(())
     };
     if upper {
-        input
+        middle
             .chars()
             .flat_map(char::to_uppercase)
             .try_for_each(&mut append)?;
     } else {
-        input
+        middle
             .chars()
             .flat_map(char::to_lowercase)
             .try_for_each(&mut append)?;
+    }
+    if end < input.len() {
+        append_ascii_case(&input[end..], upper, out)?;
     }
     Ok(())
 }
@@ -223,11 +254,11 @@ pub fn eval_string_upper_lower_with_active(
     let mut builder = StringViewBuilder::with_capacity(len);
     let mut scratch = String::new();
     for (i, view) in views.as_slice().iter().enumerate() {
-        if valid.as_ref().is_none_or(|valid| valid.is_set(i)) {
+        if valid.as_ref().is_some_and(|valid| !valid.is_set(i)) {
+            builder.append_null();
+        } else if !builder.append_inline_ascii_case(*view, upper) {
             write_string_case(view.try_as_str(&buffers)?, upper, &mut scratch)?;
             builder.try_append_str(&scratch)?;
-        } else {
-            builder.append_null();
         }
     }
     Ok(Vector::Flat(builder.finish()))

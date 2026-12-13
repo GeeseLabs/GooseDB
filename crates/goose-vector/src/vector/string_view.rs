@@ -414,6 +414,23 @@ impl StringViewBuilder {
         self.0.try_append_bytes(s.as_bytes())
     }
 
+    /// Map the entire zero-padded payload in place on a copy of the view.
+    /// Non-ASCII or out-of-line inputs still need the checked text path.
+    #[inline]
+    pub(crate) fn append_inline_ascii_case(&mut self, mut view: StringView, upper: bool) -> bool {
+        if !view.is_inline() || !view.inline.is_ascii() {
+            return false;
+        }
+        if upper {
+            view.inline.make_ascii_uppercase();
+        } else {
+            view.inline.make_ascii_lowercase();
+        }
+        self.0.views.push(view);
+        self.0.nulls.push(true);
+        true
+    }
+
     pub fn append_null(&mut self) {
         self.0.append_null();
     }
