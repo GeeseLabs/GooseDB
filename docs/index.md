@@ -1,8 +1,8 @@
 ---
 layout: page
 sidebar: false
-title: GooseDB — Natively Distributed SQL Engine from Laptop to Cloud Scale
-description: Open-source Rust analytical SQL engine for Parquet and Iceberg — start in-process on a laptop and scale the same engine out to stateless cloud clusters.
+title: GooseDB — One Engine to Run Them All
+description: One engine to run them all — from a single goose to a flock. Open-source Rust SQL engine for Parquet and Iceberg.
 ---
 
 <script setup>
