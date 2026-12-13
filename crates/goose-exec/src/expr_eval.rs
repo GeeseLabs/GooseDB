@@ -343,6 +343,9 @@ pub fn eval_expr_with_active(
             list,
             negated,
         } => {
+            if let Some(out) = conditional::short_prefix_in_vector(expr, list, *negated, batch) {
+                return Ok(Arc::new(out));
+            }
             let v = eval_expr_with_active(expr, batch, active)?;
             if let Some(out) = conditional::literal_in(&v, list, *negated) {
                 return Ok(Arc::new(out));

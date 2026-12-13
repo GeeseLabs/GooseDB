@@ -62,6 +62,192 @@ fn membership<T: Eq + Hash>(
     })
 }
 
+struct ShortPrefixMatcher<'a> {
+    views: &'a [goose_vector::StringView],
+    buffers: &'a [goose_vector::StringBuffer],
+    nulls: Option<&'a Bitmap>,
+    dict: Option<&'a goose_vector::DictionaryVector>,
+    bytes: usize,
+    has_null: bool,
+    keys128: Vec<u128>,
+}
+
+impl<'a> ShortPrefixMatcher<'a> {
+    fn try_new(input: &Expr, list: &[Expr], batch: &'a RowVector) -> Option<Self> {
+        let Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Substring,
+            args,
+            ..
+        } = input
+        else {
+            return None;
+        };
+        let [
+            Expr::Column {
+                id,
+                name,
+                qualifier,
+                data_type: DataType::Utf8,
+            },
+            start,
+            length,
+        ] = args.as_slice()
+        else {
+            return None;
+        };
+        let integer = |arg: &Expr| match arg {
+            Expr::Literal(ScalarValue::Int64(n)) => Some(*n),
+            Expr::Literal(ScalarValue::Int32(n)) => Some(i64::from(*n)),
+            _ => None,
+        };
+        let length = integer(length)?;
+        if integer(start)? != 1 || !(1..=12).contains(&length) {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut keys128 = Vec::new();
+        let mut has_null = false;
+        for item in list {
+            match item {
+                Expr::Literal(ScalarValue::Utf8(s))
+                    if s.len() <= 12
+                        && s.chars().count() == length as usize
+                        && (bytes == 0 || bytes == s.len()) =>
+                {
+                    bytes = s.len();
+                    let mut word = [0u8; 16];
+                    word[..bytes].copy_from_slice(s.as_bytes());
+                    keys128.push(u128::from_le_bytes(word));
+                }
+                Expr::Literal(v) if v.is_null() => has_null = true,
+                _ => return None,
+            }
+        }
+        if keys128.is_empty() {
+            return None;
+        }
+        let column = batch
+            .schema
+            .resolve_column(*id, qualifier.as_deref(), name)?;
+        let (values, dict) = match batch.columns[column].as_ref() {
+            Vector::Flat(flat) => (flat, None),
+            Vector::Dictionary(d) => match d.values.as_ref() {
+                Vector::Flat(flat) => (flat, Some(d)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+            ..
+        } = values
+        else {
+            return None;
+        };
+        Some(Self {
+            views,
+            buffers,
+            nulls: nulls.as_ref(),
+            dict,
+            bytes,
+            has_null,
+            keys128,
+        })
+    }
+
+    fn eval_rows(
+        self,
+        num_rows: usize,
+        active: Option<&SelectivityVector>,
+        mut on_row: impl FnMut(usize, bool, bool),
+    ) {
+        let Self {
+            views,
+            buffers,
+            nulls,
+            dict,
+            bytes,
+            mut keys128,
+            ..
+        } = self;
+        if bytes <= 4 {
+            let mut keys: Vec<u32> = keys128.into_iter().map(|k| k as u32).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            let word_mask = u32::MAX >> (8 * (4 - bytes));
+            let mut check = |row| {
+                let mut index = row;
+                if let Some(d) = dict {
+                    if d.nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+                        on_row(row, false, false);
+                        return;
+                    }
+                    index = d.indices[row] as usize;
+                }
+                if nulls.is_some_and(|mask| !mask.is_set(index)) {
+                    on_row(row, false, false);
+                    return;
+                }
+                let view = &views[index];
+                let found = view.len >= bytes as u32
+                    && keys
+                        .binary_search(&(view.prefix_u32_le() & word_mask))
+                        .is_ok();
+                on_row(row, true, found);
+            };
+            if let Some(active) = active {
+                active.iter_selected().for_each(&mut check);
+            } else {
+                (0..num_rows).for_each(check);
+            }
+        } else {
+            keys128.sort_unstable();
+            keys128.dedup();
+            let mut prefix4: Vec<u32> = keys128.iter().map(|&k| k as u32).collect();
+            prefix4.sort_unstable();
+            prefix4.dedup();
+            let word_mask = u128::MAX >> (8 * (16 - bytes));
+            let mut check = |row| {
+                let mut index = row;
+                if let Some(d) = dict {
+                    if d.nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+                        on_row(row, false, false);
+                        return;
+                    }
+                    index = d.indices[row] as usize;
+                }
+                if nulls.is_some_and(|mask| !mask.is_set(index)) {
+                    on_row(row, false, false);
+                    return;
+                }
+                let view = &views[index];
+                let found = if view.len < bytes as u32 {
+                    false
+                } else if view.is_inline() {
+                    let w = (u128::from(view.prefix_u32_le())
+                        | (u128::from(view.payload_u64_le()) << 32))
+                        & word_mask;
+                    keys128.binary_search(&w).is_ok()
+                } else if prefix4.binary_search(&view.prefix_u32_le()).is_ok() {
+                    let mut word = [0u8; 16];
+                    word[..bytes].copy_from_slice(&view.as_bytes(buffers)[..bytes]);
+                    keys128.binary_search(&u128::from_le_bytes(word)).is_ok()
+                } else {
+                    false
+                };
+                on_row(row, true, found);
+            };
+            if let Some(active) = active {
+                active.iter_selected().for_each(&mut check);
+            } else {
+                (0..num_rows).for_each(check);
+            }
+        }
+    }
+}
+
 /// When every literal is exactly K Unicode scalars and the same number of bytes,
 /// SUBSTRING(text, 1, K) equals a literal iff text starts with its bytes. Up to
 /// four bytes sit in every StringView prefix; 5–12 bytes sit inline for inline
@@ -73,158 +259,105 @@ pub(super) fn short_prefix_in_filter(
     batch: &RowVector,
     active: Option<&SelectivityVector>,
 ) -> Option<SelectivityVector> {
-    let Expr::ScalarFunction {
-        func: goose_ir::ScalarFunc::Substring,
-        args,
-        ..
-    } = input
-    else {
-        return None;
-    };
-    let [
-        Expr::Column {
-            id,
-            name,
-            qualifier,
-            data_type: DataType::Utf8,
-        },
-        start,
-        length,
-    ] = args.as_slice()
-    else {
-        return None;
-    };
-    let integer = |arg: &Expr| match arg {
-        Expr::Literal(ScalarValue::Int64(n)) => Some(*n),
-        Expr::Literal(ScalarValue::Int32(n)) => Some(i64::from(*n)),
-        _ => None,
-    };
-    let length = integer(length)?;
-    if integer(start)? != 1 || !(1..=12).contains(&length) {
-        return None;
-    }
-    let mut bytes = 0;
-    let mut keys128 = Vec::new();
-    let mut has_null = false;
-    for item in list {
-        match item {
-            Expr::Literal(ScalarValue::Utf8(s))
-                if s.len() <= 12
-                    && s.chars().count() == length as usize
-                    && (bytes == 0 || bytes == s.len()) =>
-            {
-                bytes = s.len();
-                let mut word = [0u8; 16];
-                word[..bytes].copy_from_slice(s.as_bytes());
-                keys128.push(u128::from_le_bytes(word));
-            }
-            Expr::Literal(v) if v.is_null() => has_null = true,
-            _ => return None,
-        }
-    }
-    if keys128.is_empty() {
-        return None;
-    }
-    let column = batch
-        .schema
-        .resolve_column(*id, qualifier.as_deref(), name)?;
-    let (values, dict) = match batch.columns[column].as_ref() {
-        Vector::Flat(flat) => (flat, None),
-        Vector::Dictionary(d) => match d.values.as_ref() {
-            Vector::Flat(flat) => (flat, Some(d)),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let FlatVector::Utf8 {
-        views,
-        buffers,
-        nulls,
-        ..
-    } = values
-    else {
-        return None;
-    };
-    if negated && has_null {
+    let matcher = ShortPrefixMatcher::try_new(input, list, batch)?;
+    if negated && matcher.has_null {
         return Some(SelectivityVector::empty(batch.num_rows));
     }
     let mut selected = MutableBitmap::new_all_unset(batch.num_rows);
-    if bytes <= 4 {
-        let mut keys: Vec<u32> = keys128.into_iter().map(|k| k as u32).collect();
-        keys.sort_unstable();
-        let word_mask = u32::MAX >> (8 * (4 - bytes));
-        let mut check = |row| {
-            let mut index = row;
-            if let Some(d) = dict {
-                if d.nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
-                    return;
-                }
-                index = d.indices[row] as usize;
-            }
-            if nulls.as_ref().is_some_and(|mask| !mask.is_set(index)) {
-                return;
-            }
-            let view = &views[index];
-            let found = view.len >= bytes as u32
-                && keys
-                    .binary_search(&(view.prefix_u32_le() & word_mask))
-                    .is_ok();
-            if found != negated {
-                selected.set(row);
-            }
-        };
-        if let Some(active) = active {
-            active.iter_selected().for_each(&mut check);
-        } else {
-            (0..batch.num_rows).for_each(check);
+    matcher.eval_rows(batch.num_rows, active, |row, present, found| {
+        if present && found != negated {
+            selected.set(row);
         }
-    } else {
-        keys128.sort_unstable();
-        keys128.dedup();
-        let mut prefix4: Vec<u32> = keys128.iter().map(|&k| k as u32).collect();
-        prefix4.sort_unstable();
-        prefix4.dedup();
-        let word_mask = u128::MAX >> (8 * (16 - bytes));
-        let mut check = |row| {
-            let mut index = row;
-            if let Some(d) = dict {
-                if d.nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
-                    return;
-                }
-                index = d.indices[row] as usize;
-            }
-            if nulls.as_ref().is_some_and(|mask| !mask.is_set(index)) {
-                return;
-            }
-            let view = &views[index];
-            let found = if view.len < bytes as u32 {
-                false
-            } else if view.is_inline() {
-                let w = (u128::from(view.prefix_u32_le())
-                    | (u128::from(view.payload_u64_le()) << 32))
-                    & word_mask;
-                keys128.binary_search(&w).is_ok()
-            } else if prefix4.binary_search(&view.prefix_u32_le()).is_ok() {
-                let mut word = [0u8; 16];
-                word[..bytes].copy_from_slice(&view.as_bytes(buffers)[..bytes]);
-                keys128.binary_search(&u128::from_le_bytes(word)).is_ok()
-            } else {
-                false
-            };
-            if found != negated {
-                selected.set(row);
-            }
-        };
-        if let Some(active) = active {
-            active.iter_selected().for_each(&mut check);
-        } else {
-            (0..batch.num_rows).for_each(check);
-        }
-    }
+    });
     Some(SelectivityVector::from_bitmap(selected.freeze()))
 }
 
+/// Evaluates `SUBSTRING(col, 1, K) [NOT] IN (...)` directly into a three-valued `Boolean`
+/// vector without allocating intermediate substring strings.
+pub(super) fn short_prefix_in_vector(
+    input: &Expr,
+    list: &[Expr],
+    negated: bool,
+    batch: &RowVector,
+) -> Option<Vector> {
+    let matcher = ShortPrefixMatcher::try_new(input, list, batch)?;
+    let has_null = matcher.has_null;
+    let may_have_nulls =
+        has_null || matcher.nulls.is_some() || matcher.dict.is_some_and(|d| d.nulls.is_some());
+    let len = batch.num_rows;
+    let mut values = MutableBitmap::with_capacity(len);
+    if may_have_nulls {
+        let mut valid = MutableBitmap::with_capacity(len);
+        let mut any_null = false;
+        matcher.eval_rows(len, None, |_row, present, found| {
+            let is_valid = present && (found || !has_null);
+            any_null |= !is_valid;
+            values.push(present && found != negated);
+            valid.push(is_valid);
+        });
+        Some(Vector::Flat(FlatVector::Boolean {
+            values: values.freeze(),
+            nulls: any_null.then(|| valid.freeze()),
+            len,
+        }))
+    } else {
+        matcher.eval_rows(len, None, |_row, _present, found| {
+            values.push(found != negated);
+        });
+        Some(Vector::Flat(FlatVector::Boolean {
+            values: values.freeze(),
+            nulls: None,
+            len,
+        }))
+    }
+}
+
 pub(super) fn literal_in(input: &Vector, list: &[Expr], negated: bool) -> Option<Vector> {
+    if let Vector::Dictionary(d) = input
+        && d.values.len() < d.indices.len()
+    {
+        let dict_res = literal_in(&d.values, list, negated)?;
+        let FlatVector::Boolean {
+            values: dv,
+            nulls: dn,
+            ..
+        } = dict_res.to_flat()
+        else {
+            return None;
+        };
+        let len = d.indices.len();
+        let mut out_vals = MutableBitmap::with_capacity(len);
+        if d.nulls.is_some() || dn.is_some() {
+            let mut out_valid = MutableBitmap::with_capacity(len);
+            let mut any_null = false;
+            for (row, &code) in d.indices.as_slice().iter().enumerate() {
+                if d.nulls.as_ref().is_some_and(|m| !m.is_set(row)) {
+                    out_vals.push(false);
+                    out_valid.push(false);
+                    any_null = true;
+                } else {
+                    let c = code as usize;
+                    let v_valid = dn.as_ref().is_none_or(|m| m.is_set(c));
+                    out_vals.push(v_valid && dv.is_set(c));
+                    out_valid.push(v_valid);
+                    any_null |= !v_valid;
+                }
+            }
+            return Some(Vector::Flat(FlatVector::Boolean {
+                values: out_vals.freeze(),
+                nulls: any_null.then(|| out_valid.freeze()),
+                len,
+            }));
+        }
+        for &code in d.indices.as_slice() {
+            out_vals.push(dv.is_set(code as usize));
+        }
+        return Some(Vector::Flat(FlatVector::Boolean {
+            values: out_vals.freeze(),
+            nulls: None,
+            len,
+        }));
+    }
     let mut items = Vec::with_capacity(list.len());
     let mut has_null = false;
     for expr in list {
@@ -914,5 +1047,89 @@ mod tests {
             [v.get_scalar(0), v.get_scalar(1)],
             [true.into(), false.into()]
         );
+    }
+
+    #[test]
+    fn short_prefix_in_vector_and_dict_literal_in_match_flat_with_nulls_and_negated() {
+        use goose_vector::AlignedBuffer;
+        use goose_vector::DictionaryVector;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("z", DataType::Utf8, true)]));
+        let raw_values = vec![
+            ScalarValue::Utf8("856691234".into()),
+            ScalarValue::Utf8("86197".into()),
+            ScalarValue::Utf8("85669_out_of_line_long_suffix".into()),
+            ScalarValue::Utf8("30000_miss_out_of_line_long".into()),
+            ScalarValue::Utf8("856".into()),
+            ScalarValue::Null(DataType::Utf8),
+        ];
+        let flat_col = Arc::new(Vector::from_scalars(&DataType::Utf8, &raw_values).unwrap());
+        let dict_vals = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("856691234".into()),
+                    ScalarValue::Utf8("30000_miss_out_of_line_long".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                ],
+            )
+            .unwrap(),
+        );
+        let dict_col = Arc::new(Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0u32, 1, 0, 2, 1, 0]),
+            values: dict_vals,
+            nulls: Some(Bitmap::from_bools(&[true, true, false, true, true, true])),
+        }));
+
+        let substr_expr = |len: i64| Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Substring,
+            args: vec![
+                goose_ir::col_typed(None, "z", DataType::Utf8),
+                lit(1i64),
+                lit(len),
+            ],
+            data_type: DataType::Utf8,
+        };
+        for col_vec in [Arc::clone(&flat_col), Arc::clone(&dict_col)] {
+            let batch = RowVector::new(Arc::clone(&schema), vec![col_vec]).unwrap();
+            for (k, items) in [
+                (3i64, vec![lit("856"), lit("861")]),
+                (
+                    3i64,
+                    vec![lit("856"), lit(ScalarValue::Null(DataType::Utf8))],
+                ),
+                (5i64, vec![lit("85669"), lit("86197")]),
+                (
+                    5i64,
+                    vec![lit("85669"), lit(ScalarValue::Null(DataType::Utf8))],
+                ),
+            ] {
+                let s_expr = substr_expr(k);
+                let sub_vec = eval_expr(&s_expr, &batch).unwrap();
+                for negated in [false, true] {
+                    let fast = short_prefix_in_vector(&s_expr, &items, negated, &batch).unwrap();
+                    let ref_v = literal_in(&sub_vec, &items, negated).unwrap();
+                    let got: Vec<_> = (0..batch.num_rows).map(|i| fast.get_scalar(i)).collect();
+                    let exp: Vec<_> = (0..batch.num_rows).map(|i| ref_v.get_scalar(i)).collect();
+                    assert_eq!(got, exp, "k={k} negated={negated}");
+                }
+            }
+        }
+
+        // Verify Dictionary `literal_in` matches flat `literal_in` across row nulls, dict nulls,
+        // NULL list entries, and IN / NOT IN.
+        let flat_from_dict = Vector::Flat(dict_col.to_flat());
+        for items in [
+            vec![lit("856691234")],
+            vec![lit("856691234"), lit(ScalarValue::Null(DataType::Utf8))],
+        ] {
+            for negated in [false, true] {
+                let got_v = literal_in(&dict_col, &items, negated).unwrap();
+                let exp_v = literal_in(&flat_from_dict, &items, negated).unwrap();
+                let got: Vec<_> = (0..dict_col.len()).map(|i| got_v.get_scalar(i)).collect();
+                let exp: Vec<_> = (0..dict_col.len()).map(|i| exp_v.get_scalar(i)).collect();
+                assert_eq!(got, exp, "dict literal_in negated={negated}");
+            }
+        }
     }
 }

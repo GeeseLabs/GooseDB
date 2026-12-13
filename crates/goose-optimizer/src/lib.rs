@@ -149,6 +149,9 @@ const POST_LAYOUT_RULES: &[&dyn OptimizerRule] = &[
     &rules::narrow_join_project::NarrowJoinProject,
     &rules::projection_pruning::FinalProjectionPruning,
     &RedundantElimination,
+    &rules::narrow_join_project::NarrowJoinProject,
+    &rules::projection_pruning::FinalProjectionPruning,
+    &RedundantElimination,
 ];
 
 impl Optimizer {

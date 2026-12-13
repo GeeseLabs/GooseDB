@@ -24,7 +24,10 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
 use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
+use goose_ir::stats::disjunction_arms;
 use goose_ir::transform_plan_up;
 use stacksafe::stacksafe;
 
@@ -128,6 +131,244 @@ fn narrow_project_node(node: &mut LogicalPlan) -> bool {
     did_change
 }
 
+fn is_expensive_disjunct(expr: &Expr) -> bool {
+    expr.any_expr(&mut |node| {
+        matches!(
+            node,
+            Expr::InList { .. }
+                | Expr::ScalarFunction { .. }
+                | Expr::Case { .. }
+                | Expr::Between { .. }
+        )
+    })
+}
+
+type PassthroughProjectMut<'a> = (&'a mut Vec<Expr>, &'a mut Schema);
+
+fn unwrap_passthrough_project(
+    plan: &mut LogicalPlan,
+) -> Option<(&mut LogicalPlan, Option<PassthroughProjectMut<'_>>)> {
+    if matches!(
+        plan,
+        LogicalPlan::Join {
+            join_type: JoinType::Inner,
+            ..
+        }
+    ) {
+        return Some((plan, None));
+    }
+    if let LogicalPlan::Project {
+        exprs,
+        input,
+        schema,
+    } = plan
+        && matches!(
+            input.as_ref(),
+            LogicalPlan::Join {
+                join_type: JoinType::Inner,
+                ..
+            }
+        )
+    {
+        let in_schema = input.schema();
+        let all_passthrough = exprs.iter().zip(&schema.fields).all(|(e, out_f)| {
+            let (inner, _) = unwrap_alias(e);
+            let Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = inner
+            else {
+                return false;
+            };
+            let Some(src_idx) = in_schema.resolve_column(*id, qualifier.as_deref(), name) else {
+                return false;
+            };
+            let src_f = in_schema.field(src_idx);
+            src_f.name == out_f.name && src_f.qualifier == out_f.qualifier && src_f.id == out_f.id
+        });
+        if all_passthrough {
+            return Some((input.as_mut(), Some((exprs, schema))));
+        }
+    }
+    None
+}
+
+/// Pre-evaluates pure, infallible single-side disjuncts of a `Filter` over an `Inner` join
+/// (optionally separated by a pure non-renaming pass-through `Project`) as a single `Boolean`
+/// flag on that join input, avoiding re-evaluating multi-arm or expensive predicates on every
+/// joined row and letting subsequent projection pruning drop columns only used by those arms.
+#[stacksafe]
+fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
+    let LogicalPlan::Filter { predicate, input } = node else {
+        return false;
+    };
+    let orig_filter_schema = input.schema();
+    let Some((join_node, mut mid_proj)) = unwrap_passthrough_project(input.as_mut()) else {
+        return false;
+    };
+    let LogicalPlan::Join {
+        left,
+        right,
+        join_type: JoinType::Inner,
+        schema: join_schema,
+        ..
+    } = join_node
+    else {
+        return false;
+    };
+
+    let left_schema = left.schema();
+    let right_schema = right.schema();
+    let conjuncts = split_conjunction(predicate.clone());
+
+    let mut new_conjuncts = Vec::with_capacity(conjuncts.len());
+    let mut pushed_left: Vec<(Field, Expr)> = Vec::new();
+    let mut pushed_right: Vec<(Field, Expr)> = Vec::new();
+    let mut changed = false;
+
+    for conj in conjuncts {
+        let arms = disjunction_arms(&conj);
+        if arms.len() < 2 {
+            new_conjuncts.push(conj);
+            continue;
+        }
+        let mut right_arms: Vec<Expr> = Vec::new();
+        let mut left_arms: Vec<Expr> = Vec::new();
+        let mut mixed_arms: Vec<Expr> = Vec::new();
+        for arm in arms {
+            let mut r_slots = HashSet::new();
+            let mut l_slots = HashSet::new();
+            if collect_right_only_slots(arm, &left_schema, &right_schema, &mut r_slots)
+                && !r_slots.is_empty()
+                && goose_function::expr_is_infallible(arm, Some(&right_schema))
+            {
+                right_arms.push(arm.clone());
+            } else if collect_right_only_slots(arm, &right_schema, &left_schema, &mut l_slots)
+                && !l_slots.is_empty()
+                && goose_function::expr_is_infallible(arm, Some(&left_schema))
+            {
+                left_arms.push(arm.clone());
+            } else {
+                mixed_arms.push(arm.clone());
+            }
+        }
+        let push_side = |arms: Vec<Expr>,
+                         target_schema: &Schema,
+                         pushed: &mut Vec<(Field, Expr)>,
+                         has_other: bool|
+         -> (Option<Expr>, Vec<Expr>) {
+            let worth = has_other
+                && !arms.is_empty()
+                && (arms.len() >= 2 || arms.iter().any(is_expensive_disjunct));
+            if !worth {
+                return (None, arms);
+            }
+            let pred = arms
+                .clone()
+                .into_iter()
+                .reduce(Expr::or)
+                .expect("non-empty arms");
+            let Ok(out_field) = pred.to_field(target_schema) else {
+                return (None, arms);
+            };
+            if out_field.data_type != DataType::Boolean {
+                return (None, arms);
+            }
+            let id = next_column_id();
+            let name = format!("__narrow_or_{}", id.0);
+            let field = Field::new(name.clone(), DataType::Boolean, out_field.nullable).with_id(id);
+            let flag_col = col_ref(&field);
+            pushed.push((
+                field,
+                Expr::Alias {
+                    expr: Box::new(pred),
+                    name,
+                },
+            ));
+            (Some(flag_col), Vec::new())
+        };
+
+        let has_non_right = !left_arms.is_empty() || !mixed_arms.is_empty();
+        let has_non_left = !right_arms.is_empty() || !mixed_arms.is_empty();
+        let (r_flag, r_rest) =
+            push_side(right_arms, &right_schema, &mut pushed_right, has_non_right);
+        let (l_flag, l_rest) = push_side(left_arms, &left_schema, &mut pushed_left, has_non_left);
+        if r_flag.is_none() && l_flag.is_none() {
+            new_conjuncts.push(conj);
+            continue;
+        }
+        let rebuilt = r_flag
+            .into_iter()
+            .chain(l_flag)
+            .chain(r_rest)
+            .chain(l_rest)
+            .chain(mixed_arms)
+            .reduce(Expr::or)
+            .expect("non-empty rebuilt disjunction");
+        new_conjuncts.push(rebuilt);
+        changed = true;
+    }
+
+    if !changed {
+        return false;
+    }
+
+    let mut new_left_fields = left_schema.fields.clone();
+    if !pushed_left.is_empty() {
+        let mut new_left_exprs: Vec<Expr> = left_schema.fields.iter().map(col_ref).collect();
+        for (field, aliased_expr) in pushed_left {
+            new_left_exprs.push(aliased_expr);
+            new_left_fields.push(field.clone());
+            if let Some((ref mut proj_exprs, ref mut proj_schema)) = mid_proj {
+                proj_exprs.push(col_ref(&field));
+                proj_schema.fields.push(field);
+            }
+        }
+        let orig_left = left.take();
+        **left = LogicalPlan::Project {
+            exprs: new_left_exprs,
+            input: Box::new(orig_left),
+            schema: Schema::new(new_left_fields.clone()),
+        };
+    }
+
+    let mut new_right_fields = right_schema.fields.clone();
+    if !pushed_right.is_empty() {
+        let mut new_right_exprs: Vec<Expr> = right_schema.fields.iter().map(col_ref).collect();
+        for (field, aliased_expr) in pushed_right {
+            new_right_exprs.push(aliased_expr);
+            new_right_fields.push(field.clone());
+            if let Some((ref mut proj_exprs, ref mut proj_schema)) = mid_proj {
+                proj_exprs.push(col_ref(&field));
+                proj_schema.fields.push(field);
+            }
+        }
+        let orig_right = right.take();
+        **right = LogicalPlan::Project {
+            exprs: new_right_exprs,
+            input: Box::new(orig_right),
+            schema: Schema::new(new_right_fields.clone()),
+        };
+    }
+
+    let mut new_join_fields = Vec::with_capacity(new_left_fields.len() + new_right_fields.len());
+    new_join_fields.extend(new_left_fields);
+    new_join_fields.extend(new_right_fields);
+    *join_schema = Schema::new(new_join_fields);
+    *predicate = combine_conjunction(new_conjuncts).expect("non-empty conjuncts");
+
+    let wrapped_filter = node.take();
+    let preserve_exprs: Vec<Expr> = orig_filter_schema.fields.iter().map(col_ref).collect();
+    *node = LogicalPlan::Project {
+        exprs: preserve_exprs,
+        input: Box::new(wrapped_filter),
+        schema: orig_filter_schema,
+    };
+    true
+}
+
 impl OptimizerRule for NarrowJoinProject {
     fn name(&self) -> &'static str {
         "NarrowJoinProject"
@@ -135,7 +376,7 @@ impl OptimizerRule for NarrowJoinProject {
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
         let res = transform_plan_up(plan, &mut |mut node| {
-            let changed = narrow_project_node(&mut node);
+            let changed = narrow_project_node(&mut node) || narrow_filter_disjunction(&mut node);
             Ok(if changed {
                 Transformed::yes(node)
             } else {
@@ -289,7 +530,12 @@ fn try_narrow_side(
             && collect_right_only_slots(inner, other_schema, target_schema, &mut right_slots)
             && !right_slots.is_empty();
         let infallible = target_only
-            && inner.is_infallible_with(Some(target_schema), false, &|_| false, Some((true, None)));
+            && inner.is_infallible_with(
+                Some(target_schema),
+                false,
+                &goose_function::scalar_is_total,
+                Some((true, None)),
+            );
         let out_field = if infallible {
             inner
                 .to_field(target_schema)
@@ -645,5 +891,204 @@ mod tests {
             panic!("expected Inner Join");
         };
         assert_eq!(left.schema().len(), 2);
+    }
+
+    #[test]
+    fn pushes_infallible_disjuncts_through_inner_joins_and_guards_fallible_outer_and_renames() {
+        use goose_ir::ScalarFunc;
+
+        let f_cs_k = Field::new("cs_k", DataType::Int32, true).with_id(next_column_id());
+        let f_cs_p = Field::new("cs_price", DataType::Int64, true).with_id(next_column_id());
+        let f_c_k = Field::new("c_k", DataType::Int32, true).with_id(next_column_id());
+        let f_c_a = Field::new("c_addr", DataType::Int32, true).with_id(next_column_id());
+        let f_ca_k = Field::new("ca_k", DataType::Int32, true).with_id(next_column_id());
+        let f_ca_zip = Field::new("ca_zip", DataType::Utf8, true).with_id(next_column_id());
+        let f_ca_state = Field::new("ca_state", DataType::Utf8, true).with_id(next_column_id());
+
+        let cs = LogicalPlan::TableScan(TableScanSpec::new(
+            "cs",
+            Schema::new(vec![f_cs_k.clone(), f_cs_p.clone()]),
+        ));
+        let c = LogicalPlan::TableScan(TableScanSpec::new(
+            "c",
+            Schema::new(vec![f_c_k.clone(), f_c_a.clone()]),
+        ));
+        let ca = LogicalPlan::TableScan(TableScanSpec::new(
+            "ca",
+            Schema::new(vec![f_ca_k.clone(), f_ca_zip.clone(), f_ca_state.clone()]),
+        ));
+        let c_ca = LogicalPlan::Join {
+            left: Box::new(c),
+            right: Box::new(ca),
+            join_type: JoinType::Inner,
+            on: vec![(col_ref(&f_c_a), col_ref(&f_ca_k))],
+            filter: None,
+            schema: Schema::new(vec![
+                f_c_k.clone(),
+                f_c_a.clone(),
+                f_ca_k.clone(),
+                f_ca_zip.clone(),
+                f_ca_state.clone(),
+            ]),
+        };
+        let join_schema = Schema::new(vec![
+            f_cs_k.clone(),
+            f_cs_p.clone(),
+            f_c_k.clone(),
+            f_c_a.clone(),
+            f_ca_k.clone(),
+            f_ca_zip.clone(),
+            f_ca_state.clone(),
+        ]);
+        let outer_join = LogicalPlan::Join {
+            left: Box::new(cs),
+            right: Box::new(c_ca),
+            join_type: JoinType::Inner,
+            on: vec![(col_ref(&f_cs_k), col_ref(&f_c_k))],
+            filter: None,
+            schema: join_schema.clone(),
+        };
+
+        let substr_in = Expr::InList {
+            expr: Box::new(Expr::ScalarFunction {
+                func: ScalarFunc::Substring,
+                args: vec![
+                    col_ref(&f_ca_zip),
+                    Expr::Literal(ScalarValue::Int64(1)),
+                    Expr::Literal(ScalarValue::Int64(5)),
+                ],
+                data_type: DataType::Utf8,
+            }),
+            list: vec![
+                Expr::Literal(ScalarValue::Utf8("85669".into())),
+                Expr::Literal(ScalarValue::Utf8("86197".into())),
+            ],
+            negated: false,
+        };
+        let state_in = Expr::InList {
+            expr: Box::new(col_ref(&f_ca_state)),
+            list: vec![
+                Expr::Literal(ScalarValue::Utf8("CA".into())),
+                Expr::Literal(ScalarValue::Utf8("WA".into())),
+            ],
+            negated: false,
+        };
+        let price_gt = Expr::BinaryExpr {
+            left: Box::new(col_ref(&f_cs_p)),
+            op: BinaryOp::Gt,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(500))),
+            data_type: DataType::Boolean,
+        };
+        let pred = substr_in.clone().or(state_in.clone()).or(price_gt.clone());
+
+        // 1) Infallible right-side disjuncts push to right, preserve schema, and are idempotent.
+        let plan = LogicalPlan::Filter {
+            input: Box::new(outer_join.clone()),
+            predicate: pred.clone(),
+        };
+        let (opt1, changed1) = NarrowJoinProject.optimize(plan).unwrap();
+        assert!(changed1);
+        assert_eq!(opt1.schema(), join_schema);
+        let (opt2, changed2) = NarrowJoinProject.optimize(opt1.clone()).unwrap();
+        assert!(
+            !changed2,
+            "rule must be idempotent: {}",
+            opt2.display_tree()
+        );
+
+        // 2) Full post-layout cascade prunes `ca_state` from both joins and evaluates the flag on
+        //    `ca`.
+        let top_proj = LogicalPlan::Project {
+            exprs: vec![col_ref(&f_ca_zip), col_ref(&f_cs_p)],
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(outer_join.clone()),
+                predicate: pred.clone(),
+            }),
+            schema: Schema::new(vec![f_ca_zip.clone(), f_cs_p.clone()]),
+        };
+        let full_opt = crate::Optimizer::new().optimize(top_proj).unwrap();
+        let tree = full_opt.display_tree();
+        assert!(
+            tree.contains("__narrow_or_"),
+            "expected disjunction flag in plan:\n{tree}"
+        );
+        // `ca_state` must not survive above the `ca` scan projection.
+        let LogicalPlan::Project { input: flt, .. } = &full_opt else {
+            panic!("expected outer Project:\n{tree}");
+        };
+        let LogicalPlan::Filter {
+            input: top_join, ..
+        } = flt.as_ref()
+        else {
+            panic!("expected Filter:\n{tree}");
+        };
+        assert!(
+            top_join
+                .schema()
+                .fields
+                .iter()
+                .all(|f| f.name != "ca_state"),
+            "ca_state should be pruned from outer join:\n{tree}"
+        );
+
+        // 3) Outer join must NOT be rewritten.
+        let LogicalPlan::Join {
+            ref left,
+            ref right,
+            ref on,
+            ref schema,
+            ..
+        } = outer_join
+        else {
+            unreachable!()
+        };
+        let left_join_plan = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Join {
+                left: left.clone(),
+                right: right.clone(),
+                join_type: JoinType::Left,
+                on: on.clone(),
+                filter: None,
+                schema: schema.clone(),
+            }),
+            predicate: pred.clone(),
+        };
+        assert!(!NarrowJoinProject.optimize(left_join_plan).unwrap().1);
+
+        // 4) Fallible right-side arm (e.g. CAST(ca_zip AS INT)) must NOT be pushed.
+        let fallible_arm = Expr::BinaryExpr {
+            left: Box::new(Expr::Cast {
+                expr: Box::new(col_ref(&f_ca_zip)),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(1))),
+            data_type: DataType::Boolean,
+        };
+        let fallible_plan = LogicalPlan::Filter {
+            input: Box::new(outer_join.clone()),
+            predicate: fallible_arm.or(price_gt),
+        };
+        assert!(!NarrowJoinProject.optimize(fallible_plan).unwrap().1);
+
+        // 5) Renamed pass-through Project between Filter and Join must NOT be unwrapped blindly.
+        let renamed_field =
+            Field::new("renamed_zip", DataType::Utf8, true).with_id(next_column_id());
+        let renamed_plan = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Project {
+                exprs: vec![
+                    col_ref(&f_cs_p),
+                    Expr::Alias {
+                        expr: Box::new(col_ref(&f_ca_zip)),
+                        name: "renamed_zip".into(),
+                    },
+                    col_ref(&f_ca_state),
+                ],
+                input: Box::new(outer_join),
+                schema: Schema::new(vec![f_cs_p, renamed_field, f_ca_state]),
+            }),
+            predicate: pred,
+        };
+        assert!(!NarrowJoinProject.optimize(renamed_plan).unwrap().1);
     }
 }
