@@ -19,6 +19,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Global `ANY_VALUE` took 0.52 ms, down from 0.95 ms, on 250,000 Parquet rows. Computing `BOOL_AND` and `BOOL_OR` together took 0.61 ms, down from 1.57 ms. When both aggregates had to inspect every row, the query took 0.64 ms, down from 4.28 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `85f6c600`.
 
+- Local Parquet scans account for aligned reads and gaps between column chunks when reserving space to prefetch a full row group. This lets the next group finish reading in the background more often. Query progress still counts only the requested data.
+
 - Parallel hash joins initialize large integer membership bitmaps in contiguous ranges before setting individual bits. This reduces page fault overhead when filtering 30 million rows against 2.67 million distinct keys spread over 200 million values.
 
 - Distributed hash joins can move committed shuffle frames to scratch storage to keep the build table in memory. In a local two-worker join of 30 million rows with 7.5 million orders at 192 MiB per worker, this avoided about 256 MiB of join spill. The frames remain available for retries.

@@ -668,3 +668,37 @@ fn scan_strategy_cache_probes_distinct_files_concurrently_outside_lock() {
         }
     });
 }
+
+#[test]
+fn lookahead_covers_alignment_and_merged_gaps_without_wrapping() {
+    let block = DIRECT_ALIGN as u64;
+    let gap = COALESCE_MAX_GAP_BYTES;
+    for distance in [0, gap, gap + 1, 2 * gap] {
+        let reqs = vec![
+            ColumnRangeReq {
+                col_idx: 0,
+                start: block - 1,
+                len: 2,
+            },
+            ColumnRangeReq {
+                col_idx: 1,
+                start: block + 1 + distance,
+                len: 3,
+            },
+        ];
+        let budget = local_read_budget(5, reqs.len());
+        let (spans, deferred) = coalesce_column_ranges(reqs, gap);
+        assert!(deferred.is_empty());
+        let needed: u64 = spans
+            .iter()
+            .map(|span| {
+                let end = span.start + span.len as u64;
+                (end.div_ceil(block) - span.start / block) * block
+            })
+            .sum();
+        assert!(needed > 5 && needed <= budget);
+    }
+    assert_eq!(local_read_budget(2, 1), 2 * block);
+    assert_eq!(local_read_budget(0, 4), 0);
+    assert_eq!(local_read_budget(u64::MAX - 1, 2), u64::MAX);
+}

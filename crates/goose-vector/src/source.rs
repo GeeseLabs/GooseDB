@@ -322,6 +322,12 @@ pub trait CustomMorsel: Any + fmt::Debug + Send + Sync {
         None
     }
 
+    /// Reservation hint for a local lookahead read, including physical read padding.
+    /// Separate from the logical scan progress charged for this split.
+    fn local_prefetch_bytes(&self) -> Option<u64> {
+        self.planned_scan_bytes()
+    }
+
     /// Estimated storage bytes for this split, from resident range metadata.
     fn estimated_storage_bytes(&self) -> Option<u64> {
         None
@@ -469,6 +475,14 @@ impl IoMorsel {
     pub fn planned_scan_bytes(&self) -> Option<u64> {
         match self {
             Self::Custom(split) => split.planned_scan_bytes(),
+            Self::Memory(_) => None,
+        }
+    }
+
+    /// Estimated local lookahead buffer space, before the driver applies its cap.
+    pub fn local_prefetch_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Custom(split) => split.local_prefetch_bytes(),
             Self::Memory(_) => None,
         }
     }

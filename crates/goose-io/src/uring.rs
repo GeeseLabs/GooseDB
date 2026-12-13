@@ -83,8 +83,21 @@ struct CoalescedSpan {
     slices: Vec<(usize, usize, usize)>,
 }
 
-#[cfg(any(target_os = "linux", test))]
 const COALESCE_MAX_GAP_BYTES: u64 = 16 * 1024;
+const DIRECT_ALIGN: usize = 4096;
+
+/// Every coalesced span can add a partial block at either end. Each additional
+/// column either starts another span or adds at most one coalescing gap.
+pub(crate) fn local_read_budget(bytes: u64, columns: usize) -> u64 {
+    if bytes == 0 || columns == 0 {
+        return bytes;
+    }
+    let padding = 2 * (DIRECT_ALIGN as u64 - 1);
+    bytes
+        .saturating_add(padding)
+        .saturating_add(((columns - 1) as u64).saturating_mul(COALESCE_MAX_GAP_BYTES.max(padding)))
+}
+
 #[cfg(any(target_os = "linux", test))]
 const COALESCE_MAX_SPAN_BYTES: usize = 4 * 1024 * 1024;
 /// Single chunks above this cap bypass `io_uring` pooling and fall back to `PreadFile`.
@@ -178,6 +191,7 @@ mod imp {
     use super::COALESCE_MAX_GAP_BYTES;
     use super::CoalescedSpan;
     use super::ColumnRangeReq;
+    use super::DIRECT_ALIGN;
     use super::DIRECT_MIN_FILE_BYTES;
     use super::LocalIoMode;
     use super::coalesce_column_ranges;
@@ -189,7 +203,6 @@ mod imp {
     const RING_ENTRIES: u32 = 64;
     /// Reserve half the ring for demand batches so speculative lookahead never starves them.
     const MAX_SPECULATIVE_SLOTS: usize = 24;
-    const DIRECT_ALIGN: usize = 4096;
     const MAX_POOLED_ALIGNED_BUFS_PER_THREAD: usize = 16;
     const MAX_POOLED_ALIGNED_BYTES: usize = 16 * 1024 * 1024;
     const CANCEL_USER_DATA: u64 = u64::MAX;
