@@ -27,6 +27,7 @@ use goose_vector::Vector;
 
 use super::hash_join::lookup::KeyScratch;
 use super::hash_join::lookup::Lookup;
+use super::hash_join::lookup::LookupUse;
 use super::hash_join::lookup::Probe;
 use super::hash_join::lookup::equal_value;
 use super::hash_join::take_with_null_sentinel;
@@ -204,19 +205,33 @@ pub(crate) fn reserved_lookup(
     memory: Option<Arc<MemoryPool>>,
     donor: Option<&mut MemoryReservation>,
 ) -> exn::Result<(Lookup, MemoryReservation), ExecError> {
+    lookup_for(keys, rows, drivers, memory, donor, LookupUse::Rows(&[]))
+}
+
+fn lookup_for(
+    keys: Vec<FlatVector>,
+    rows: usize,
+    drivers: usize,
+    memory: Option<Arc<MemoryPool>>,
+    donor: Option<&mut MemoryReservation>,
+    usage: LookupUse<'_>,
+) -> exn::Result<(Lookup, MemoryReservation), ExecError> {
     let mut charge = MemoryReservation::new(memory.clone(), "SubqueryJoinLookup");
     let slabs = key_slabs(&keys);
     let key_bytes = slabs.values().sum::<usize>();
     charge.charge_batch(0, slabs, donor)?;
-    let index = Lookup::build_reserved(
+    let index = Lookup::build_for(
         keys,
         rows,
         drivers,
         super::hash_join::direct_memory_budget_from_pool(memory.as_ref()),
-        &[],
+        usage,
         |total| charge.try_resize(total.saturating_sub(key_bytes)),
     )?;
-    charge.try_resize(index.approx_memory_bytes().saturating_sub(key_bytes))?;
+    // A bitmap does not retain key slabs. Its complete size is already reserved.
+    if index.int_bitset_info().is_none() {
+        charge.try_resize(index.approx_memory_bytes().saturating_sub(key_bytes))?;
+    }
     Ok((index, charge))
 }
 
@@ -260,26 +275,23 @@ impl<'a> SubqueryJoin<'a> {
         build_keys.sync_shared_slabs(key_slabs(&build))?;
         // An unfiltered EXISTS only calls contains(). Scalar joins and residual
         // predicates need row IDs, and IN must distinguish NULL from an empty domain.
-        let bitmap = if kind == JoinType::LeftMark
+        let usage = if kind == JoinType::LeftMark
             && residual.is_none()
             && let ([(probe, _)], [key]) = (on, build.as_slice())
             && probe.data_type(left).ok() == Some(key.data_type())
         {
-            let mut charge = MemoryReservation::new(memory.clone(), "SubqueryJoinLookup");
-            Lookup::try_existence_bitset(key, drivers, &mut charge).map(|index| (index, charge))
+            LookupUse::Exists
         } else {
-            None
+            LookupUse::Rows(&[])
         };
-        let (domain, domain_charge) = match bitmap {
-            Some(pair) => pair,
-            None => reserved_lookup(
-                build[..domain_len].to_vec(),
-                right.num_rows,
-                drivers,
-                memory.clone(),
-                None,
-            )?,
-        };
+        let (domain, domain_charge) = lookup_for(
+            build[..domain_len].to_vec(),
+            right.num_rows,
+            drivers,
+            memory.clone(),
+            None,
+            usage,
+        )?;
         let mut charges = vec![build_keys, domain_charge];
         let mut lookup = |keys, rows| {
             let (index, charge) = reserved_lookup(keys, rows, drivers, memory.clone(), None)?;
