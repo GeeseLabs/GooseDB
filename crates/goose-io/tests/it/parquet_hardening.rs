@@ -154,6 +154,119 @@ fn scan_tail_bisects_only_independently_seekable_pages() {
 }
 
 #[test]
+fn bitset_matches_keep_logical_positions_across_null_pages() {
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        for dictionary in [false, true] {
+            let fixture = Fixture::new("nullable-keys.parquet");
+            let mut file = writer(
+                &fixture.0,
+                "message r { OPTIONAL INT64 k; }",
+                WriterProperties::builder()
+                    .set_writer_version(version)
+                    .set_dictionary_enabled(dictionary)
+                    .set_encoding(Encoding::PLAIN)
+                    .set_data_page_row_count_limit(384)
+                    .set_write_batch_size(384)
+                    .build(),
+            );
+            // Start after several nulls, span an all-null page, end inside a partial word.
+            let defs: Vec<i16> = (0..1920)
+                .map(|i| i16::from(!(768..1152).contains(&i) && i % 7 != 0))
+                .collect();
+            let data: Vec<i64> = (0..1920)
+                .filter(|&i| defs[i] != 0)
+                .map(|i| i as i64)
+                .collect();
+            let mut group = file.next_row_group().unwrap();
+            let mut col = group.next_column().unwrap().unwrap();
+            let ColumnWriter::Int64ColumnWriter(w) = col.untyped() else {
+                unreachable!()
+            };
+            w.write_batch(&data, Some(&defs), None).unwrap();
+            col.close().unwrap();
+            group.close().unwrap();
+            file.close().unwrap();
+
+            let pread = PreadFile::open(&fixture.0).unwrap();
+            let reader = SerializedFileReader::new(pread.clone()).unwrap();
+            let rg = reader.get_row_group(0).unwrap();
+            let mut pages = rg.get_column_page_reader(0).unwrap();
+            if dictionary {
+                assert!(matches!(
+                    pages.get_next_page().unwrap(),
+                    Some(Page::DictionaryPage { .. })
+                ));
+            }
+            for _ in 0..5 {
+                let page = pages.get_next_page().unwrap().unwrap();
+                assert_eq!(page.num_values(), 384);
+                assert_eq!(
+                    page.encoding(),
+                    if dictionary {
+                        Encoding::RLE_DICTIONARY
+                    } else {
+                        Encoding::PLAIN
+                    }
+                );
+            }
+            let meta = reader.metadata().row_group(0);
+            let active: Vec<u32> = (0..1862).step_by(3).collect();
+            for stride in [1, 23] {
+                let mut bits = vec![0u64; 30];
+                for i in (0..1920).step_by(stride) {
+                    bits[i / 64] |= 1 << (i % 64);
+                }
+                let pred = EarlyPredicate::Runtime(RuntimeFilter::from_exact_i64_bitset(
+                    "k",
+                    0,
+                    1919,
+                    bits,
+                    1.0 / stride as f64,
+                ));
+                for selected in [None, Some(active.as_slice())] {
+                    let expected: Vec<u32> = (0..1862)
+                        .filter(|r| {
+                            let i = *r as usize + 39;
+                            selected.is_none_or(|s| s.contains(r))
+                                && defs[i] != 0
+                                && i.is_multiple_of(stride)
+                        })
+                        .collect();
+                    for keep in [false, true] {
+                        let (rows, cached) = filter_column_morsel(
+                            &pread,
+                            meta,
+                            0,
+                            &DataType::Int64,
+                            39,
+                            1862,
+                            selected,
+                            std::slice::from_ref(&pred),
+                            keep,
+                        )
+                        .unwrap()
+                        .unwrap();
+                        assert_eq!(rows, expected);
+                        if keep {
+                            let values =
+                                cached.unwrap().narrow_to(&rows, &DataType::Int64).unwrap();
+                            for (i, r) in rows.into_iter().enumerate() {
+                                assert_eq!(
+                                    values.get_scalar(i),
+                                    ScalarValue::Int64(i64::from(r) + 39)
+                                );
+                            }
+                        } else {
+                            assert!(cached.is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn nullable_dictionary_keeps_cache_aligned_across_page_transitions() {
     use parquet::basic::Compression;
 
