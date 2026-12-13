@@ -1783,6 +1783,36 @@ mod tests {
             filter: None,
             schema: left_leaf_schema,
         };
+        let cx_dist = Context {
+            stats: Some(&stats),
+            pool: rule_no_bcast,
+            admission: false,
+            trace: None,
+        };
+        assert_eq!(
+            estimated_leaf_layout(&left_leaf, cx_dist, &HashMap::new(), &HashMap::new()),
+            Some(vec![0]),
+            "LeftJoin leaf must expose left join key slot 0 as incoming hash layout"
+        );
+        // 4. Single-gather barriers (Limit / Sort / TopN) and global Distinct must stop layout
+        //    propagation instead of pretending Hash partitioning survives them.
+        let limited_leaf = LogicalPlan::Limit {
+            input: Box::new(left_leaf.clone()),
+            skip: 0,
+            fetch: Some(100),
+        };
+        assert_eq!(
+            estimated_leaf_layout(&limited_leaf, cx_dist, &HashMap::new(), &HashMap::new()),
+            None
+        );
+        let distinct_leaf = LogicalPlan::Distinct {
+            input: Box::new(left_leaf.clone()),
+        };
+        assert_eq!(
+            estimated_leaf_layout(&distinct_leaf, cx_dist, &HashMap::new(), &HashMap::new()),
+            None
+        );
+
         let bottom_up_plan = inner_join(inner_join(left_leaf, d2, "k2", "d2_k"), d1, "k1", "d1_k");
         let (reordered_bu, _) = rule_no_bcast
             .search(bottom_up_plan, Some(&stats), None)

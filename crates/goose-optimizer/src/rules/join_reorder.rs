@@ -238,7 +238,9 @@ fn filter_desired_for_schema(desired: &[ColumnKey], schema: &Schema) -> Vec<Colu
 /// Derive the expected output hash-partitioning slots of a leaf subplan when
 /// planning for a multi-worker pool, propagating probe partitioning through
 /// `Left`, `LeftSemi`, `LeftAnti`, `LeftMark`, `LeftMarkIn`, `Single`,
-/// `Right`, `RightSemi`, and distribution-preserving unary operators.
+/// `Right`, `RightSemi`, and distribution-preserving unary operators (`Filter`,
+/// `SubqueryAlias`, `Project`). Operators that gather to `Single` (`Sort`,
+/// `Limit`, `TopN`) or repartition globally (`Distinct`) stop propagation.
 fn estimated_leaf_layout(
     plan: &LogicalPlan,
     cx: Context,
@@ -249,12 +251,9 @@ fn estimated_leaf_layout(
         return None;
     }
     match plan {
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::TopN { input, .. }
-        | LogicalPlan::Distinct { input } => estimated_leaf_layout(input, cx, cte_plans, cte_ests),
+        LogicalPlan::Filter { input, .. } | LogicalPlan::SubqueryAlias { input, .. } => {
+            estimated_leaf_layout(input, cx, cte_plans, cte_ests)
+        }
         LogicalPlan::Project {
             input,
             exprs,
@@ -451,12 +450,7 @@ fn reorder(
                 transformed: lr.transformed || rr.transformed,
             })
         }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::TopN { input, .. }
-        | LogicalPlan::Distinct { input }
+        LogicalPlan::Filter { input, .. } | LogicalPlan::SubqueryAlias { input, .. }
             if cx.pool.workers > 1 && !desired.is_empty() =>
         {
             let r = reorder(input.take(), cx, cte_plans, cte_ests, desired)?;
