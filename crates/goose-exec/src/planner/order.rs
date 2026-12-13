@@ -92,7 +92,11 @@ impl PhysicalPlanner<'_> {
                     fetch: Some(fetch),
                 },
                 _ => PhysicalPlan::TopN {
-                    input: Box::new(child),
+                    input: Box::new(if workers == 1 {
+                        trim_union(child, input, keys, fetch, self.config, sizes)
+                    } else {
+                        child
+                    }),
                     exprs: keys.clone(),
                     fetch,
                 },
@@ -105,4 +109,130 @@ impl PhysicalPlanner<'_> {
         };
         bounded(required.enforce_distribution(input), sizes)
     }
+}
+
+/// A row outside a branch's first K already has K peers ahead of it or
+/// tied with it. Keep the final heap to order candidates across branches.
+fn trim_union(
+    mut child: PhysicalPlan,
+    mut logical: &LogicalPlan,
+    keys: &[SortExpr],
+    fetch: usize,
+    config: &ExecutionConfig,
+    sizes: &mut size::PlanSizer,
+) -> PhysicalPlan {
+    use goose_ir::properties::column_slot;
+    use goose_ir::properties::direct_slot;
+    let Some(limit) = config.memory_limit_bytes.filter(|&b| b != usize::MAX) else {
+        return child;
+    };
+    if fetch == 0 || fetch > config.batch_size || keys.is_empty() {
+        return child;
+    }
+    let mut node = &mut child;
+    let mut slots = Vec::new();
+    loop {
+        // Subquery aliases disappear during planning. Only cross projections
+        // made entirely of references so no fallible expression can be skipped.
+        while let LogicalPlan::SubqueryAlias { input, .. } = logical {
+            logical = input;
+        }
+        if !matches!(
+            node,
+            PhysicalPlan::Project { .. } | PhysicalPlan::Union { .. }
+        ) {
+            return child;
+        }
+        if slots.is_empty() {
+            let schema = node.schema();
+            for key in keys {
+                let Some(slot) = column_slot(&key.expr, &schema) else {
+                    return child;
+                };
+                slots.push(slot);
+            }
+        }
+        if matches!(node, PhysicalPlan::Union { .. }) {
+            break;
+        }
+        let (
+            PhysicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            },
+            LogicalPlan::Project { input: inner, .. },
+        ) = (node, logical)
+        else {
+            return child;
+        };
+        let source = input.schema();
+        let Some(mapping) = exprs
+            .iter()
+            .map(|e| direct_slot(e, &source))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return child;
+        };
+        if mapping.len() != schema.len()
+            || mapping
+                .iter()
+                .zip(&schema.fields)
+                .any(|(&i, f)| source.field(i).data_type != f.data_type)
+        {
+            return child;
+        }
+        for slot in &mut slots {
+            *slot = mapping[*slot];
+        }
+        node = input;
+        logical = inner;
+    }
+    let (
+        PhysicalPlan::Union { inputs, schema },
+        LogicalPlan::Union {
+            inputs: plans,
+            all: true,
+            ..
+        },
+    ) = (node, logical)
+    else {
+        return child;
+    };
+    let heap = crate::operators::sort::heap_candidate_bytes(schema.len(), keys.len())
+        .saturating_mul(fetch)
+        .saturating_mul(config.num_drivers.max(1));
+    if inputs.len() != plans.len() || heap.saturating_mul(inputs.len()) > limit / 4 {
+        return child;
+    }
+    'branches: for (branch, plan) in inputs.iter_mut().zip(plans) {
+        let estimate = sizes.size(plan);
+        if estimate.est_rows <= fetch as f64 || estimate.est_bytes <= heap as u64 {
+            continue;
+        }
+        let local = branch.schema();
+        if local.len() != schema.len()
+            || local
+                .fields
+                .iter()
+                .zip(&schema.fields)
+                .any(|(l, r)| l.data_type != r.data_type)
+        {
+            continue;
+        }
+        let mut exprs = Vec::with_capacity(keys.len());
+        for (key, &slot) in keys.iter().zip(&slots) {
+            let expr = col_ref(local.field(slot));
+            if column_slot(&expr, &local) != Some(slot) {
+                continue 'branches;
+            }
+            exprs.push(SortExpr::new(expr, key.asc, key.nulls_first));
+        }
+        *branch = PhysicalPlan::TopN {
+            input: Box::new(branch.take()),
+            exprs,
+            fetch,
+        };
+    }
+    child
 }
