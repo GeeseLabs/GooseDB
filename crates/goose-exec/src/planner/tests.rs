@@ -4576,3 +4576,489 @@ fn distributed_hash_repartition_flips_smaller_left_onto_build_with_parity() {
     };
     assert!(contains_scan(left, "large") && contains_scan(right, "small"));
 }
+
+#[test]
+fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
+    use goose_ir::BinaryOp;
+    use goose_ir::CteDef;
+    use goose_ir::binary;
+    use goose_vector::MemoryTableSource;
+    use goose_vector::Vector;
+
+    use crate::distributed::Coordinator;
+    use crate::distributed::verify_plan_layouts;
+
+    let sorted_rows = |batches: &[RowVector]| -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let compact = batch.compact();
+            for row in 0..compact.num_rows {
+                out.push(
+                    compact
+                        .columns
+                        .iter()
+                        .map(|c| format!("{:?}", c.get_scalar(row)))
+                        .collect(),
+                );
+            }
+        }
+        out.sort();
+        out
+    };
+
+    let make_source =
+        |name: &str, prefix: &str, n: usize, shift: i64| -> (Schema, Arc<dyn TableSource>) {
+            let schema = Schema::new(vec![
+                Field::new(format!("{prefix}_k1"), DataType::Int64, true),
+                Field::new(format!("{prefix}_k2"), DataType::Int64, true),
+                Field::new(format!("{prefix}_k3"), DataType::Int64, true),
+                Field::new(format!("{prefix}_flag"), DataType::Int64, false),
+                Field::new(format!("{prefix}_v"), DataType::Int64, false),
+            ]);
+            let mut batches = Vec::new();
+            let chunk = 64usize;
+            let mut off = 0usize;
+            while off < n {
+                let len = (n - off).min(chunk);
+                let k1: Vec<ScalarValue> = (off..off + len)
+                    .map(|i| {
+                        if i % 17 == 0 {
+                            ScalarValue::Null(DataType::Int64)
+                        } else {
+                            ScalarValue::Int64(((i as i64) + shift) % 19)
+                        }
+                    })
+                    .collect();
+                let k2: Vec<ScalarValue> = (off..off + len)
+                    .map(|i| {
+                        if i % 23 == 0 {
+                            ScalarValue::Null(DataType::Int64)
+                        } else {
+                            ScalarValue::Int64(((i as i64) * 3 + shift) % 13)
+                        }
+                    })
+                    .collect();
+                let k3: Vec<ScalarValue> = (off..off + len)
+                    .map(|i| ScalarValue::Int64(((i as i64) * 5 + shift) % 11))
+                    .collect();
+                let flag: Vec<ScalarValue> = (off..off + len)
+                    .map(|i| ScalarValue::Int64((i % 20) as i64))
+                    .collect();
+                let v: Vec<ScalarValue> = (off..off + len)
+                    .map(|i| ScalarValue::Int64((i as i64) * 7 + shift))
+                    .collect();
+                let batch = RowVector::new(
+                    Arc::new(schema.clone()),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &k1).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &k3).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &flag).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
+                    ],
+                )
+                .unwrap();
+                batches.push(batch);
+                off += len;
+            }
+            (
+                schema.clone(),
+                Arc::new(MemoryTableSource::new(name, schema, batches)),
+            )
+        };
+
+    let (base_schema, base_src) = make_source("base_fact", "b", 512, 0);
+    let (big_schema, big_src) = make_source("big_probe", "p", 4_096, 1);
+    let (small_schema, small_src) = make_source("small_dim", "d", 32, 2);
+
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert("base_fact".into(), base_src);
+    catalog.insert("big_probe".into(), big_src);
+    catalog.insert("small_dim".into(), small_src);
+
+    let cfg_1w = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::Local);
+    let mut cfg_4w_no_bcast = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_4w_no_bcast.broadcast_threshold_bytes = 0;
+
+    let alias_ref = |id: u64, schema: &Schema, alias: &str| -> L {
+        L::SubqueryAlias {
+            input: Box::new(L::CteRef {
+                id,
+                schema: schema.clone(),
+            }),
+            alias: alias.into(),
+            schema: schema.with_qualifier(alias),
+        }
+    };
+
+    // 1. Explicit Hash pre-partitioning on a Scan CTE referenced by a self-join (`a.k1 = b.k1`):
+    //    without pre-partitioning, both sides of the self-join would insert Hash exchanges (2);
+    //    with pre-partitioning, the CTE hashes ONCE into the shared stage and the self-join
+    //    consumes `CteRef(Hash([k1], 4))` with zero consumer exchanges (total Hash exchanges = 1).
+    let self_join_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 1,
+            plan: L::TableScan(TableScanSpec::new("base_fact", base_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(alias_ref(1, &base_schema, "a")),
+            right: Box::new(alias_ref(1, &base_schema, "b")),
+            join_type: JoinType::Inner,
+            on: vec![(col("b_k1"), col("b_k1"))],
+            filter: None,
+            schema: base_schema
+                .with_qualifier("a")
+                .merge(&base_schema.with_qualifier("b")),
+        }),
+    };
+    let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan(&self_join_logical)
+        .unwrap();
+    let plan_4w = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
+        .plan(&self_join_logical)
+        .unwrap();
+    let tree = plan_4w.display_tree();
+    assert_eq!(
+        tree.matches("ShuffleExchangeExec: Hash").count(),
+        1,
+        "shared Scan CTE self-join must pre-partition once (1 Hash exchange total):\n{tree}"
+    );
+    verify_plan_layouts(&plan_4w, 4, &catalog).unwrap();
+    let (rows_1w, _) = Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap();
+    let (rows_4w, _) = Coordinator::execute(&plan_4w, &cfg_4w_no_bcast, &catalog).unwrap();
+    assert_eq!(sorted_rows(&rows_4w), sorted_rows(&rows_1w));
+
+    // 2. Cross-consumer subset pre-partitioning: Consumer 1 joins on `(b_k1, b_k2)` and Consumer 2
+    //    aggregates on `(b_k1, b_k3)`. Pre-partitioning the CTE on the common subset `[b_k1]`
+    //    colocates BOTH consumers in 1 shared Hash exchange instead of 2 separate exchanges.
+    let subset_agg_schema = Schema::new(vec![
+        Field::new("b_k1", DataType::Int64, true),
+        Field::new("b_k3", DataType::Int64, true),
+        Field::new("sum_v", DataType::Int64, true),
+    ]);
+    let consumer_agg = L::Aggregate {
+        input: Box::new(L::CteRef {
+            id: 2,
+            schema: base_schema.clone(),
+        }),
+        group_exprs: vec![col("b_k1"), col("b_k3")],
+        aggr_exprs: vec![goose_ir::sum(col("b_v")).alias("sum_v")],
+        default_groups: vec![],
+        schema: subset_agg_schema.clone(),
+    };
+    let subset_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 2,
+            plan: L::TableScan(TableScanSpec::new("base_fact", base_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(L::Join {
+                left: Box::new(L::CteRef {
+                    id: 2,
+                    schema: base_schema.clone(),
+                }),
+                right: Box::new(L::TableScan(TableScanSpec::new(
+                    "big_probe",
+                    big_schema.clone(),
+                ))),
+                join_type: JoinType::Inner,
+                on: vec![(col("b_k1"), col("p_k1")), (col("b_k2"), col("p_k2"))],
+                filter: None,
+                schema: base_schema.merge(&big_schema),
+            }),
+            right: Box::new(consumer_agg),
+            join_type: JoinType::Inner,
+            on: vec![(col("b_k1"), col("b_k1"))],
+            filter: None,
+            schema: base_schema.merge(&big_schema).merge(&subset_agg_schema),
+        }),
+    };
+    let sub_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan(&subset_logical)
+        .unwrap();
+    let sub_4w = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
+        .plan(&subset_logical)
+        .unwrap();
+    let sub_tree = sub_4w.display_tree();
+    assert!(
+        sub_tree.contains("ShuffleExchangeExec: Hash([b_k1], 4)"),
+        "expected shared CTE pre-partitioned on common subset [b_k1]:\n{sub_tree}"
+    );
+    let PhysicalPlan::WithCtes { ctes: sub_ctes, .. } = &sub_4w else {
+        panic!("expected WithCtes");
+    };
+    assert!(
+        matches!(
+            &sub_ctes[0].plan,
+            PhysicalPlan::Exchange {
+                partitioning: Partitioning::Hash(keys, 4),
+                ..
+            } if keys.len() == 1
+        ),
+        "expected CTE body wrapped in single-key Hash([k1], 4):\n{sub_tree}"
+    );
+    verify_plan_layouts(&sub_4w, 4, &catalog).unwrap();
+    let (sub_rows_1w, _) = Coordinator::execute(&sub_1w, &cfg_1w, &catalog).unwrap();
+    let (sub_rows_4w, _) = Coordinator::execute(&sub_4w, &cfg_4w_no_bcast, &catalog).unwrap();
+    assert_eq!(sorted_rows(&sub_rows_4w), sorted_rows(&sub_rows_1w));
+
+    // 3. Cost-weighted soft preference: HashAgg CTE on `(p_k1, p_k2)` with two heavily filtered
+    //    `p_k1` consumers vs one unfiltered `p_k2` consumer must prefer `p_k2` (larger saved bytes)
+    //    over unweighted count (`p_k1`).
+    let agg_cte_schema = Schema::new(vec![
+        Field::new("p_k1", DataType::Int64, true),
+        Field::new("p_k2", DataType::Int64, true),
+        Field::new("p_flag", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+    ]);
+    let agg_cte_plan = L::Aggregate {
+        input: Box::new(L::TableScan(TableScanSpec::new(
+            "big_probe",
+            big_schema.clone(),
+        ))),
+        group_exprs: vec![col("p_k1"), col("p_k2"), col("p_flag")],
+        aggr_exprs: vec![goose_ir::sum(col("p_v")).alias("s")],
+        default_groups: vec![],
+        schema: agg_cte_schema.clone(),
+    };
+    let tiny_k1 = |alias: &str, v1: i64, v2: i64| -> L {
+        L::SubqueryAlias {
+            input: Box::new(L::Filter {
+                input: Box::new(L::CteRef {
+                    id: 3,
+                    schema: agg_cte_schema.clone(),
+                }),
+                predicate: binary(
+                    binary(col("p_flag"), BinaryOp::Eq, lit(v1)),
+                    BinaryOp::And,
+                    binary(col("p_k1"), BinaryOp::Eq, lit(v2)),
+                ),
+            }),
+            alias: alias.into(),
+            schema: agg_cte_schema.with_qualifier(alias),
+        }
+    };
+    let k1_pair_schema = agg_cte_schema
+        .with_qualifier("t1")
+        .merge(&agg_cte_schema.with_qualifier("t2"));
+    let k1_pair_proj_schema = Schema::new(vec![
+        Field::new("t1_k2", DataType::Int64, true),
+        Field::new("t1_s", DataType::Int64, true),
+    ]);
+    let k1_pair = L::Project {
+        input: Box::new(L::Join {
+            left: Box::new(tiny_k1("t1", 1, 2)),
+            right: Box::new(tiny_k1("t2", 2, 2)),
+            join_type: JoinType::Inner,
+            on: vec![(col("p_k1"), col("p_k1"))],
+            filter: None,
+            schema: k1_pair_schema,
+        }),
+        exprs: vec![
+            goose_ir::col_typed(Some("t1".into()), "p_k2", DataType::Int64).alias("t1_k2"),
+            goose_ir::col_typed(Some("t1".into()), "s", DataType::Int64).alias("t1_s"),
+        ],
+        schema: k1_pair_proj_schema.clone(),
+    };
+    let big_k2_schema = Schema::new(vec![
+        Field::new("p_k2", DataType::Int64, true),
+        Field::new("tot", DataType::Int64, true),
+    ]);
+    let big_k2 = L::Aggregate {
+        input: Box::new(L::CteRef {
+            id: 3,
+            schema: agg_cte_schema.clone(),
+        }),
+        group_exprs: vec![col("p_k2")],
+        aggr_exprs: vec![goose_ir::sum(col("s")).alias("tot")],
+        default_groups: vec![],
+        schema: big_k2_schema.clone(),
+    };
+    let weighted_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 3,
+            plan: agg_cte_plan,
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(k1_pair),
+            right: Box::new(big_k2),
+            join_type: JoinType::Inner,
+            on: vec![(col("t1_k2"), col("p_k2"))],
+            filter: None,
+            schema: k1_pair_proj_schema.merge(&big_k2_schema),
+        }),
+    };
+    let weighted_4w = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
+        .plan(&weighted_logical)
+        .unwrap();
+    let weighted_tree = weighted_4w.display_tree();
+    assert!(
+        weighted_tree.contains("ShuffleExchangeExec: Hash([p_k2], 4)"),
+        "cost-weighted CTE preference must pick unfiltered [p_k2] over filtered [p_k1]:\n{weighted_tree}"
+    );
+    verify_plan_layouts(&weighted_4w, 4, &catalog).unwrap();
+
+    // 4. Negative cost guard: heavily filtered consumers (`p_flag = 1 AND p_k2 = 3`) must NOT
+    //    trigger wasteful pre-partitioning of the full Scan CTE.
+    let filtered_ref = |alias: &str, fval: i64| -> L {
+        L::SubqueryAlias {
+            input: Box::new(L::Filter {
+                input: Box::new(L::CteRef {
+                    id: 4,
+                    schema: big_schema.clone(),
+                }),
+                predicate: binary(
+                    binary(col("p_flag"), BinaryOp::Eq, lit(fval)),
+                    BinaryOp::And,
+                    binary(col("p_k2"), BinaryOp::Eq, lit(3i64)),
+                ),
+            }),
+            alias: alias.into(),
+            schema: big_schema.with_qualifier(alias),
+        }
+    };
+    let filtered_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 4,
+            plan: L::TableScan(TableScanSpec::new("big_probe", big_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(filtered_ref("f1", 1)),
+            right: Box::new(filtered_ref("f2", 2)),
+            join_type: JoinType::Inner,
+            on: vec![(col("p_k1"), col("p_k1"))],
+            filter: None,
+            schema: big_schema
+                .with_qualifier("f1")
+                .merge(&big_schema.with_qualifier("f2")),
+        }),
+    };
+    let filtered_4w = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
+        .plan(&filtered_logical)
+        .unwrap();
+    let PhysicalPlan::WithCtes {
+        ctes: filtered_ctes,
+        ..
+    } = &filtered_4w
+    else {
+        panic!("expected WithCtes");
+    };
+    assert!(
+        !matches!(&filtered_ctes[0].plan, PhysicalPlan::Exchange { .. }),
+        "heavily filtered consumers must not trigger full-CTE pre-partition:\n{}",
+        filtered_4w.display_tree()
+    );
+    verify_plan_layouts(&filtered_4w, 4, &catalog).unwrap();
+
+    // 5. Shared Broadcast pre-materialization: small CTE referenced strictly on the right build
+    //    side of two large joins broadcasts ONCE in the shared stage (1 Broadcast total instead of
+    //    2) with exact 1w/4w parity (zero row duplication).
+    let mut cfg_4w_bcast = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_4w_bcast.broadcast_threshold_bytes = 1024 * 1024;
+
+    let first_join = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new(
+            "big_probe",
+            big_schema.clone(),
+        ))),
+        right: Box::new(L::CteRef {
+            id: 5,
+            schema: small_schema.clone(),
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col("p_k1"), col("d_k1"))],
+        filter: None,
+        schema: big_schema.merge(&small_schema),
+    };
+    let shared_bcast_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 5,
+            plan: L::TableScan(TableScanSpec::new("small_dim", small_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(first_join),
+            right: Box::new(L::CteRef {
+                id: 5,
+                schema: small_schema.clone(),
+            }),
+            join_type: JoinType::Left,
+            on: vec![(col("p_k2"), col("d_k2"))],
+            filter: None,
+            schema: big_schema.merge(&small_schema).merge(&small_schema),
+        }),
+    };
+    let bcast_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan(&shared_bcast_logical)
+        .unwrap();
+    let bcast_4w = PhysicalPlanner::new(&cfg_4w_bcast, &catalog)
+        .plan(&shared_bcast_logical)
+        .unwrap();
+    let bcast_tree = bcast_4w.display_tree();
+    assert_eq!(
+        bcast_tree.matches("ShuffleExchangeExec: Broadcast").count(),
+        1,
+        "small multi-ref build CTE must broadcast once in shared stage:\n{bcast_tree}"
+    );
+    verify_plan_layouts(&bcast_4w, 4, &catalog).unwrap();
+    let (bcast_rows_1w, _) = Coordinator::execute(&bcast_1w, &cfg_1w, &catalog).unwrap();
+    let (bcast_rows_4w, _) = Coordinator::execute(&bcast_4w, &cfg_4w_bcast, &catalog).unwrap();
+    assert_eq!(sorted_rows(&bcast_rows_4w), sorted_rows(&bcast_rows_1w));
+
+    // Safety guard: if the same small CTE is ALSO consumed on a non-broadcast probe/aggregate
+    // side, it must NOT pre-broadcast (which would duplicate rows by num_workers).
+    let unsafe_bcast_logical = L::WithCtes {
+        ctes: vec![CteDef {
+            id: 6,
+            plan: L::TableScan(TableScanSpec::new("small_dim", small_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(alias_ref(6, &small_schema, "probe_cte")),
+            right: Box::new(alias_ref(6, &small_schema, "build_cte")),
+            join_type: JoinType::Left,
+            on: vec![(col("d_k1"), col("d_k1"))],
+            filter: None,
+            schema: small_schema
+                .with_qualifier("probe_cte")
+                .merge(&small_schema.with_qualifier("build_cte")),
+        }),
+    };
+    let unsafe_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan(&unsafe_bcast_logical)
+        .unwrap();
+    let unsafe_4w = PhysicalPlanner::new(&cfg_4w_bcast, &catalog)
+        .plan(&unsafe_bcast_logical)
+        .unwrap();
+    let PhysicalPlan::WithCtes {
+        ctes: unsafe_ctes, ..
+    } = &unsafe_4w
+    else {
+        panic!("expected WithCtes");
+    };
+    assert!(
+        !matches!(
+            &unsafe_ctes[0].plan,
+            PhysicalPlan::Exchange {
+                partitioning: Partitioning::Broadcast,
+                ..
+            }
+        ),
+        "CTE with probe-side reference must never pre-broadcast:\n{}",
+        unsafe_4w.display_tree()
+    );
+    verify_plan_layouts(&unsafe_4w, 4, &catalog).unwrap();
+    let (unsafe_rows_1w, _) = Coordinator::execute(&unsafe_1w, &cfg_1w, &catalog).unwrap();
+    let (unsafe_rows_4w, _) = Coordinator::execute(&unsafe_4w, &cfg_4w_bcast, &catalog).unwrap();
+    assert_eq!(sorted_rows(&unsafe_rows_4w), sorted_rows(&unsafe_rows_1w));
+}

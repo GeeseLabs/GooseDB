@@ -340,21 +340,102 @@ impl<'a> PhysicalPlanner<'a> {
             }
             LogicalPlan::WithCtes { ctes, body } => sizes.in_cte_scope(ctes, |sizes| {
                 let mut phys_ctes = Vec::with_capacity(ctes.len());
+                let broadcast_threshold =
+                    self.config.effective_broadcast_threshold_bytes(num_workers);
                 for (idx, cte) in ctes.iter().enumerate() {
-                    let cte_pref = if num_workers > 1 {
+                    sizes.record_cte(cte.id, &cte.plan);
+                    let cte_schema = cte.plan.schema();
+                    let summary = if num_workers > 1 {
                         let consumers: Vec<&LogicalPlan> = ctes[idx + 1..]
                             .iter()
                             .map(|c| &c.plan)
                             .chain(std::iter::once(body.as_ref()))
                             .collect();
-                        cte_join_preference(cte.id, &cte.plan.schema(), &consumers)
+                        collect_cte_demands(
+                            cte.id,
+                            &consumers,
+                            sizes,
+                            broadcast_threshold,
+                            num_workers,
+                        )
                     } else {
-                        Vec::new()
+                        CteDemandSummary::default()
                     };
-                    let plan =
+                    let best_hash = if num_workers > 1 {
+                        choose_best_cte_hash_keys(&summary, broadcast_threshold, num_workers)
+                    } else {
+                        None
+                    };
+                    let cte_pref: Vec<Expr> = best_hash
+                        .as_ref()
+                        .map(|(slots, _)| {
+                            slots
+                                .iter()
+                                .filter_map(|&slot| cte_schema.fields.get(slot).map(col_ref))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut plan =
                         self.plan_with_preference(&cte.plan, num_workers, sizes, &cte_pref)?;
-                    sizes.record_cte(cte.id, &cte.plan);
-                    sizes.record_cte_partitioning(cte.id, hash_partitioning(&plan));
+                    if num_workers > 1 && summary.ref_count >= 2 {
+                        let cte_est = sizes.size(&cte.plan);
+                        let shared_bcast = summary
+                            .all_broadcast_right_builds
+                            .then(|| {
+                                goose_ir::stats::broadcast_exchange_cost(
+                                    cte_est.broadcast_bytes,
+                                    u64::MAX,
+                                    None,
+                                    broadcast_threshold,
+                                    num_workers,
+                                )
+                            })
+                            .flatten();
+                        if let Some(bcast_cost) = shared_bcast
+                            && summary.individual_broadcast_cost > bcast_cost
+                            && !matches!(
+                                plan,
+                                PhysicalPlan::Exchange {
+                                    partitioning: Partitioning::Broadcast,
+                                    ..
+                                }
+                            )
+                        {
+                            plan = PhysicalPlan::Exchange {
+                                input: Box::new(plan),
+                                partitioning: Partitioning::Broadcast,
+                            };
+                        } else if let Some((best_slots, best_saved)) = best_hash {
+                            let existing_saved = extract_hash_slots(&plan, &cte_schema)
+                                .map(|slots| {
+                                    cte_hash_saved_cost(
+                                        &slots,
+                                        &summary.hash_demands,
+                                        broadcast_threshold,
+                                        num_workers,
+                                    )
+                                })
+                                .unwrap_or(0);
+                            let pre_part_cost = goose_ir::stats::repartition_exchange_cost(
+                                cte_est.est_bytes,
+                                broadcast_threshold,
+                                num_workers,
+                            );
+                            if best_saved > existing_saved.saturating_add(pre_part_cost) {
+                                let keys: Vec<Expr> = best_slots
+                                    .iter()
+                                    .filter_map(|&slot| cte_schema.fields.get(slot).map(col_ref))
+                                    .collect();
+                                if !keys.is_empty() {
+                                    plan = PhysicalPlan::Exchange {
+                                        input: Box::new(plan),
+                                        partitioning: Partitioning::Hash(keys, num_workers),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    sizes.record_cte_partitioning(cte.id, cte_delivered_partitioning(&plan));
                     phys_ctes.push(PhysicalCteDef { id: cte.id, plan });
                 }
                 let body = self.plan_with_preference(body, num_workers, sizes, preferred)?;
@@ -1095,8 +1176,100 @@ fn resolve_cte_key_slot(mut plan: &LogicalPlan, cte_id: u64, expr: &Expr) -> Opt
     }
 }
 
-fn collect_cte_join_keys(plan: &LogicalPlan, cte_id: u64, counts: &mut Vec<(Vec<usize>, usize)>) {
+fn cte_delivered_partitioning(plan: &PhysicalPlan) -> Option<Partitioning> {
     match plan {
+        PhysicalPlan::Exchange {
+            partitioning: Partitioning::Broadcast,
+            ..
+        } => Some(Partitioning::Broadcast),
+        _ => hash_partitioning(plan),
+    }
+}
+
+fn extract_hash_slots(plan: &PhysicalPlan, cte_schema: &Schema) -> Option<Vec<usize>> {
+    let Partitioning::Hash(keys, _) = hash_partitioning(plan)? else {
+        return None;
+    };
+    let mut slots = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let slot = goose_ir::properties::column_slot(key, cte_schema)?;
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    }
+    (!slots.is_empty()).then_some(slots)
+}
+
+/// Returns true if `plan` is a pure pass-through (`Filter`/`Project`/`SubqueryAlias`)
+/// directly over `CteRef { id: cte_id }`.
+fn is_direct_cte_ref(mut plan: &LogicalPlan, cte_id: u64) -> bool {
+    loop {
+        match plan {
+            LogicalPlan::CteRef { id, .. } => return *id == cte_id,
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Project { input, .. }
+            | LogicalPlan::SubqueryAlias { input, .. } => plan = input,
+            _ => return false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CteHashDemand {
+    slots: Vec<usize>,
+    bytes: u64,
+    broadcast_preferred: bool,
+}
+
+#[derive(Debug, Default)]
+struct CteDemandSummary {
+    ref_count: usize,
+    all_broadcast_right_builds: bool,
+    individual_broadcast_cost: u64,
+    hash_demands: Vec<CteHashDemand>,
+}
+
+fn resolve_cte_expr_slots(plan: &LogicalPlan, cte_id: u64, exprs: &[&Expr]) -> Option<Vec<usize>> {
+    let mut slots = Vec::new();
+    for expr in exprs {
+        let slot = resolve_cte_key_slot(plan, cte_id, expr)?;
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    }
+    (!slots.is_empty()).then_some(slots)
+}
+
+#[stacksafe::stacksafe]
+fn visit_cte_consumers(
+    plan: &LogicalPlan,
+    cte_id: u64,
+    in_broadcast_right_context: bool,
+    sizes: &mut size::PlanSizer<'_>,
+    broadcast_threshold: u64,
+    num_workers: usize,
+    summary: &mut CteDemandSummary,
+) {
+    match plan {
+        LogicalPlan::CteRef { id, .. } if *id == cte_id => {
+            summary.ref_count += 1;
+            if !in_broadcast_right_context {
+                summary.all_broadcast_right_builds = false;
+            }
+        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::SubqueryAlias { input, .. } => {
+            visit_cte_consumers(
+                input,
+                cte_id,
+                in_broadcast_right_context,
+                sizes,
+                broadcast_threshold,
+                num_workers,
+                summary,
+            );
+        }
         LogicalPlan::Join {
             left,
             right,
@@ -1104,32 +1277,166 @@ fn collect_cte_join_keys(plan: &LogicalPlan, cte_id: u64, counts: &mut Vec<(Vec<
             on,
             ..
         } => {
-            let mut record = |side: &LogicalPlan, keys: Vec<&Expr>| {
-                let mut slots = Vec::new();
-                for k in keys {
-                    if let Some(s) = resolve_cte_key_slot(side, cte_id, k) {
-                        if !slots.contains(&s) {
-                            slots.push(s);
-                        }
-                    } else {
-                        slots.clear();
-                        break;
-                    }
-                }
-                if !slots.is_empty() {
-                    if let Some((_, n)) = counts.iter_mut().find(|(k, _)| *k == slots) {
-                        *n += 1;
-                    } else {
-                        counts.push((slots, 1));
-                    }
-                }
+            let l_est = sizes.size(left);
+            let r_est = sizes.size(right);
+            let repart_cost = goose_ir::stats::repartition_exchange_cost(
+                l_est.est_bytes.saturating_add(r_est.est_bytes),
+                broadcast_threshold,
+                num_workers,
+            );
+            let right_bcast = (!matches!(join_type, JoinType::Right | JoinType::Full))
+                .then(|| {
+                    goose_ir::stats::broadcast_exchange_cost(
+                        r_est.broadcast_bytes,
+                        l_est.est_bytes,
+                        Some(repart_cost),
+                        broadcast_threshold,
+                        num_workers,
+                    )
+                })
+                .flatten();
+            let left_bcast = matches!(join_type, JoinType::Inner | JoinType::Right)
+                .then(|| {
+                    goose_ir::stats::broadcast_exchange_cost(
+                        l_est.broadcast_bytes,
+                        r_est.est_bytes,
+                        Some(repart_cost),
+                        broadcast_threshold,
+                        num_workers,
+                    )
+                })
+                .flatten();
+            // `join.rs` is guaranteed to pick `BroadcastRight` when it strictly beats
+            // repartition and is strictly cheaper than `BroadcastLeft`.
+            let guaranteed_right_bcast =
+                right_bcast.filter(|&rc| rc < repart_cost && left_bcast.is_none_or(|lc| rc < lc));
+            let right_is_direct = is_direct_cte_ref(right, cte_id);
+            let right_in_bcast_ctx = if right_is_direct && let Some(rc) = guaranteed_right_bcast {
+                summary.individual_broadcast_cost =
+                    summary.individual_broadcast_cost.saturating_add(rc);
+                true
+            } else {
+                false
             };
+
             if !on.is_empty() && !matches!(join_type, JoinType::Cross) {
-                record(left, on.iter().map(|(l, _)| l).collect());
-                record(right, on.iter().map(|(_, r)| r).collect());
+                let left_keys: Vec<&Expr> = on.iter().map(|(l, _)| l).collect();
+                if let Some(slots) = resolve_cte_expr_slots(left, cte_id, &left_keys) {
+                    let left_prefers_bcast = left_bcast
+                        .is_some_and(|lc| lc < repart_cost && right_bcast.is_none_or(|rc| lc < rc));
+                    summary.hash_demands.push(CteHashDemand {
+                        slots,
+                        bytes: l_est.est_bytes,
+                        broadcast_preferred: left_prefers_bcast,
+                    });
+                }
+                let right_keys: Vec<&Expr> = on.iter().map(|(_, r)| r).collect();
+                if let Some(slots) = resolve_cte_expr_slots(right, cte_id, &right_keys) {
+                    summary.hash_demands.push(CteHashDemand {
+                        slots,
+                        bytes: r_est.est_bytes,
+                        broadcast_preferred: guaranteed_right_bcast.is_some(),
+                    });
+                }
             }
-            collect_cte_join_keys(left, cte_id, counts);
-            collect_cte_join_keys(right, cte_id, counts);
+
+            visit_cte_consumers(
+                left,
+                cte_id,
+                false,
+                sizes,
+                broadcast_threshold,
+                num_workers,
+                summary,
+            );
+            visit_cte_consumers(
+                right,
+                cte_id,
+                right_in_bcast_ctx,
+                sizes,
+                broadcast_threshold,
+                num_workers,
+                summary,
+            );
+        }
+        LogicalPlan::Aggregate {
+            input, group_exprs, ..
+        } => {
+            if !group_exprs.is_empty() {
+                let keys: Vec<&Expr> = group_exprs.iter().collect();
+                if let Some(slots) = resolve_cte_expr_slots(input, cte_id, &keys) {
+                    let bytes = sizes.size(input).est_bytes;
+                    summary.hash_demands.push(CteHashDemand {
+                        slots,
+                        bytes,
+                        broadcast_preferred: false,
+                    });
+                }
+            }
+            visit_cte_consumers(
+                input,
+                cte_id,
+                false,
+                sizes,
+                broadcast_threshold,
+                num_workers,
+                summary,
+            );
+        }
+        LogicalPlan::Distinct { input } => {
+            if is_direct_cte_ref(input, cte_id) {
+                let schema = input.schema();
+                let col_exprs: Vec<Expr> = schema.fields.iter().map(col_ref).collect();
+                let refs: Vec<&Expr> = col_exprs.iter().collect();
+                if let Some(slots) = resolve_cte_expr_slots(input, cte_id, &refs) {
+                    let bytes = sizes.size(input).est_bytes;
+                    summary.hash_demands.push(CteHashDemand {
+                        slots,
+                        bytes,
+                        broadcast_preferred: false,
+                    });
+                }
+            }
+            visit_cte_consumers(
+                input,
+                cte_id,
+                false,
+                sizes,
+                broadcast_threshold,
+                num_workers,
+                summary,
+            );
+        }
+        LogicalPlan::Window {
+            input,
+            window_exprs,
+            ..
+        } => {
+            if let Some(first) = window_exprs.first()
+                && !first.partition_by.is_empty()
+                && window_exprs
+                    .iter()
+                    .all(|w| w.partition_by == first.partition_by)
+            {
+                let keys: Vec<&Expr> = first.partition_by.iter().collect();
+                if let Some(slots) = resolve_cte_expr_slots(input, cte_id, &keys) {
+                    let bytes = sizes.size(input).est_bytes;
+                    summary.hash_demands.push(CteHashDemand {
+                        slots,
+                        bytes,
+                        broadcast_preferred: false,
+                    });
+                }
+            }
+            visit_cte_consumers(
+                input,
+                cte_id,
+                false,
+                sizes,
+                broadcast_threshold,
+                num_workers,
+                summary,
+            );
         }
         LogicalPlan::WithCtes { ctes, body } => {
             let shadowed = ctes.iter().any(|c| c.id == cte_id);
@@ -1137,41 +1444,142 @@ fn collect_cte_join_keys(plan: &LogicalPlan, cte_id: u64, counts: &mut Vec<(Vec<
                 if c.id == cte_id {
                     break;
                 }
-                collect_cte_join_keys(&c.plan, cte_id, counts);
+                visit_cte_consumers(
+                    &c.plan,
+                    cte_id,
+                    false,
+                    sizes,
+                    broadcast_threshold,
+                    num_workers,
+                    summary,
+                );
             }
             if !shadowed {
-                collect_cte_join_keys(body, cte_id, counts);
+                visit_cte_consumers(
+                    body,
+                    cte_id,
+                    false,
+                    sizes,
+                    broadcast_threshold,
+                    num_workers,
+                    summary,
+                );
             }
         }
         other => {
             for child in other.children() {
-                collect_cte_join_keys(child, cte_id, counts);
+                visit_cte_consumers(
+                    child,
+                    cte_id,
+                    false,
+                    sizes,
+                    broadcast_threshold,
+                    num_workers,
+                    summary,
+                );
             }
         }
     }
 }
 
-/// Infer preferred hash-partitioning keys for a shared CTE from how consumers
-/// equi-join against it, so multi-consumer self-joins stay co-located.
-fn cte_join_preference(cte_id: u64, cte_schema: &Schema, consumers: &[&LogicalPlan]) -> Vec<Expr> {
-    let mut counts: Vec<(Vec<usize>, usize)> = Vec::new();
-    for consumer in consumers {
-        collect_cte_join_keys(consumer, cte_id, &mut counts);
-    }
-    let Some((best_slots, _)) = counts
-        .into_iter()
-        .max_by(|(a_slots, a_cnt), (b_slots, b_cnt)| {
-            a_cnt
-                .cmp(b_cnt)
-                .then_with(|| b_slots.len().cmp(&a_slots.len()))
-        })
-    else {
-        return Vec::new();
+fn collect_cte_demands(
+    cte_id: u64,
+    consumers: &[&LogicalPlan],
+    sizes: &mut size::PlanSizer<'_>,
+    broadcast_threshold: u64,
+    num_workers: usize,
+) -> CteDemandSummary {
+    let mut summary = CteDemandSummary {
+        ref_count: 0,
+        all_broadcast_right_builds: true,
+        individual_broadcast_cost: 0,
+        hash_demands: Vec::new(),
     };
-    best_slots
+    for consumer in consumers {
+        visit_cte_consumers(
+            consumer,
+            cte_id,
+            false,
+            sizes,
+            broadcast_threshold,
+            num_workers,
+            &mut summary,
+        );
+    }
+    if summary.ref_count == 0 {
+        summary.all_broadcast_right_builds = false;
+    }
+    summary
+}
+
+fn cte_hash_saved_cost(
+    candidate: &[usize],
+    demands: &[CteHashDemand],
+    broadcast_threshold: u64,
+    num_workers: usize,
+) -> u64 {
+    if candidate.is_empty() {
+        return 0;
+    }
+    let mut saved = 0u64;
+    for d in demands {
+        if d.broadcast_preferred {
+            continue;
+        }
+        // Any non-empty subset of a consumer's equi-join, group-by, distinct, or window
+        // partition key set colocates every matching row on the same worker.
+        if candidate.iter().all(|s| d.slots.contains(s)) {
+            let cost = goose_ir::stats::repartition_exchange_cost(
+                d.bytes,
+                broadcast_threshold,
+                num_workers,
+            );
+            saved = saved.saturating_add(cost);
+        }
+    }
+    saved
+}
+
+/// Choose the cost-weighted hash-partitioning key set for a shared CTE across all
+/// join, aggregate, distinct, and window consumers.
+fn choose_best_cte_hash_keys(
+    summary: &CteDemandSummary,
+    broadcast_threshold: u64,
+    num_workers: usize,
+) -> Option<(Vec<usize>, u64)> {
+    let mut candidates: Vec<Vec<usize>> = Vec::new();
+    for d in &summary.hash_demands {
+        if d.broadcast_preferred {
+            continue;
+        }
+        if !candidates.contains(&d.slots) {
+            candidates.push(d.slots.clone());
+        }
+        for &slot in &d.slots {
+            let single = vec![slot];
+            if !candidates.contains(&single) {
+                candidates.push(single);
+            }
+        }
+    }
+    candidates
         .into_iter()
-        .filter_map(|slot| cte_schema.fields.get(slot).map(col_ref))
-        .collect()
+        .map(|slots| {
+            let saved = cte_hash_saved_cost(
+                &slots,
+                &summary.hash_demands,
+                broadcast_threshold,
+                num_workers,
+            );
+            (slots, saved)
+        })
+        .filter(|(_, saved)| *saved > 0)
+        .max_by(|(a_slots, a_saved), (b_slots, b_saved)| {
+            a_saved
+                .cmp(b_saved)
+                .then_with(|| a_slots.len().cmp(&b_slots.len()))
+                .then_with(|| b_slots.cmp(a_slots))
+        })
 }
 
 // A pass-through project or relation alias may rename a window partition key.

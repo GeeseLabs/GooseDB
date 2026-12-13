@@ -316,16 +316,18 @@ impl StageDag {
                     return Ok(());
                 }
                 *node = plan;
-                let stage = self.emit(
+                let extra = if matches!(
                     node,
-                    inputs,
-                    Some(Partitioning::RoundRobin(build.workers)),
-                    Vec::new(),
-                    None,
-                    None,
-                    true,
-                    build,
-                )?;
+                    PhysicalPlan::Exchange {
+                        partitioning: Partitioning::Hash(..) | Partitioning::Broadcast,
+                        ..
+                    }
+                ) {
+                    None
+                } else {
+                    Some(Partitioning::RoundRobin(build.workers))
+                };
+                let stage = self.emit(node, inputs, extra, Vec::new(), None, None, true, build)?;
                 self.definitions[id] = Definition::Shared(stage, node.clone());
             }
             PhysicalPlan::Scan { spec } => {
@@ -563,7 +565,9 @@ impl StageDag {
         }
         let source = build.state.source(exchange, input);
         let mut inputs = Inputs::default();
-        let preserve_hash = shared && crate::planner::hash_partitioning(input).is_some();
+        let preserve_hash = shared
+            && matches!(part, Partitioning::RoundRobin(_))
+            && crate::planner::hash_partitioning(input).is_some();
         self.cut(input, &mut inputs, preserve_hash, build)?;
         let plan = input.take();
         *node = source;

@@ -57,7 +57,10 @@ impl Layouts {
     }
 
     pub(super) fn publish(&self, id: u64, part: &Partitioning, plan: &P, input: Distribution) {
-        let layout = if id & SHARED_EXCHANGE != 0 && matches!(input, Distribution::Hash(..)) {
+        let layout = if id & SHARED_EXCHANGE != 0
+            && matches!(part, Partitioning::RoundRobin(_))
+            && matches!(input, Distribution::Hash(..))
+        {
             // Shared stage consumers read the bucket of the same producer shard.
             input
         } else {
