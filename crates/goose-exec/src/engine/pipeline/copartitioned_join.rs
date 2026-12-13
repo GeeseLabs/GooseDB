@@ -516,12 +516,23 @@ pub(super) fn build_copartitioned_agg_join<'plan>(
             if !pool.is_bounded() {
                 return false;
             }
-            let held: usize = right_parts
+            let private_held: usize = right_parts
                 .iter()
                 .chain(left_parts.iter())
-                .map(|(_, r)| r.bytes())
+                .map(|(st, _)| st.memory_breakdown().0)
                 .fold(0usize, usize::saturating_add);
-            held > 0 && pool.available_bytes() < held.saturating_mul(2)
+            let fanout_overhead = right_parts
+                .len()
+                .saturating_add(left_parts.len())
+                .saturating_mul(shared_parts)
+                .saturating_mul(2048);
+            // Leave headroom for 2x local-table splitting, per-partition fanout metadata,
+            // and concurrent partition finalization tables so co-partitioned execution does
+            // not hit MemoryLimitExceeded after consuming the raw driver states.
+            let needed = private_held
+                .saturating_mul(3)
+                .saturating_add(fanout_overhead);
+            private_held > 0 && pool.available_bytes() < needed
         });
     if right_spilled || left_spilled || tight_pool {
         let right_stream = finalize_standard_grouping_states(

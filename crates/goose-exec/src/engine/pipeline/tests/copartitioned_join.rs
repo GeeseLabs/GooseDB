@@ -689,15 +689,17 @@ fn copartitioned_wide_pool_with_scratch_stays_direct_and_tight_pool_falls_back_t
     let spill: Arc<dyn goose_vector::SpillRuntime> =
         Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
 
-    // 1) Wide bounded pool + scratch + multi-driver must hit `co-partitioned` (not `grace-spill`).
+    // Compare all memory tiers against the standard HashJoin reference plan (never against itself).
+    let ref_plan = make_reference_plan(&plan);
     let wide_cfg = ExecutionConfig {
         num_drivers: 4,
         batch_size: 64,
         ..Default::default()
     };
     let unbounded = ExecutionContext::local(&wide_cfg, &catalog);
-    let (expected, _) = collect_sorted_rows(&plan, &unbounded);
+    let (expected, _) = collect_sorted_rows(&ref_plan, &unbounded);
 
+    // 1) Wide bounded pool + scratch + multi-driver must hit `co-partitioned` (not `grace-spill`).
     let mut wide = ExecutionContext::local(&wide_cfg, &catalog);
     wide.memory_pool = Some(MemoryPool::new(256 << 20));
     wide.spill_runtime = Some(Arc::clone(&spill));
@@ -709,7 +711,47 @@ fn copartitioned_wide_pool_with_scratch_stays_direct_and_tight_pool_falls_back_t
     );
     assert_eq!(got_wide, expected);
 
-    // 2) Tight bounded pool (16 MiB) + scratch forces `grace-spill` fallback without OOM.
+    // 2) Mid-budget bounded pool (36 MiB, 2 drivers) + scratch on high-cardinality fixed-width
+    //    `(Int64, Int64)` keys where all state is private (`memory_breakdown().0`): ingestion fits
+    //    without spilling, but `available_bytes() < 3 * private_held + fanout`, so the headroom
+    //    guard must divert cleanly to `grace-spill` with zero OOM and exact parity.
+    let mut hc_left = Vec::with_capacity(120_000);
+    let mut hc_right = Vec::with_capacity(120_000);
+    for i in 0..120_000i64 {
+        hc_left.push(vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 3 + 1)]);
+    }
+    for i in 60_000..180_000i64 {
+        hc_right.push(vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 3 + 1)]);
+    }
+    let hc_plan = make_agg_join(
+        hc_left,
+        hc_right,
+        &[DataType::Int64, DataType::Int64],
+        JoinType::Full,
+        vec![false, false],
+        false,
+    );
+    let hc_ref = make_reference_plan(&hc_plan);
+    let mid_cfg = ExecutionConfig {
+        num_drivers: 2,
+        batch_size: 256,
+        ..Default::default()
+    };
+    let hc_unbounded = ExecutionContext::local(&mid_cfg, &catalog);
+    let (hc_expected, _) = collect_sorted_rows(&hc_ref, &hc_unbounded);
+
+    let mut mid = ExecutionContext::local(&mid_cfg, &catalog);
+    mid.memory_pool = Some(MemoryPool::new(36 << 20));
+    mid.spill_runtime = Some(Arc::clone(&spill));
+    let (got_mid, mid_profile) = collect_sorted_rows(&hc_plan, &mid);
+    assert!(
+        has_operator_substr(&mid_profile, "grace-spill"),
+        "expected grace-spill fallback under mid 36 MiB pool + scratch, got: {}",
+        mid_profile.operator
+    );
+    assert_eq!(got_mid, hc_expected);
+
+    // 3) Tight bounded pool (16 MiB) + scratch forces ingestion spill -> `grace-spill` fallback.
     let tight_cfg = ExecutionConfig {
         num_drivers: 1,
         batch_size: 64,
