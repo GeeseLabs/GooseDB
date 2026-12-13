@@ -19,8 +19,8 @@ use goose_ir::Transformed;
 use goose_ir::transform_expr_up;
 
 use super::cardinality::bare;
+use super::cardinality::distinct_key_ndv;
 use super::cardinality::fact_rows as rows;
-use super::cardinality::filtered_key_ndv;
 use super::cardinality::key_ndv;
 use super::cardinality::selectivity;
 use super::*;
@@ -587,6 +587,7 @@ fn join(
     }
 
     let fact_rows = (l.max(r) as f64 * selectivity(fact, catalog, stats)).max(1.0);
+    let composite_distinct = args.is_empty() && keys.len() >= 2;
     let estimate = {
         let mut key_ndvs = Vec::with_capacity(keys.len());
         for k in &keys {
@@ -598,7 +599,12 @@ fn join(
                 .and_then(|(l, r)| bare(if swapped { l } else { r }))
                 .and_then(|n| key_ndv(dim, n, catalog).or_else(|| rows(dim, catalog)));
             let expression_domain = columns.iter().try_fold(1u64, |n, c| {
-                Some(n.saturating_mul(filtered_key_ndv(fact, c, catalog, stats)?))
+                let col_ndv = if composite_distinct {
+                    distinct_key_ndv(fact, c, catalog, stats)?
+                } else {
+                    key_ndv(fact, c, catalog)?
+                };
+                Some(n.saturating_mul(col_ndv))
             });
             // Grouping runs before the join. Keys without a dimension match
             // still allocate a group. Use the opposite domain only as a
@@ -606,7 +612,7 @@ fn join(
             let ndv = expression_domain.or(ndv);
             key_ndvs.push(ndv.map_or(fact_rows, |n| n.max(1) as f64));
         }
-        if args.is_empty() && key_ndvs.len() >= 2 {
+        if composite_distinct {
             // Composite DISTINCT keys (e.g. `(customer_sk, d_date)` over transactional
             // sales) are strongly correlated; apply the same exponential backoff used
             // for composite join keys (`d0 * d1^0.5 * d2^0.25 ...`) so the product does
@@ -626,14 +632,8 @@ fn join(
     // After filtering rows, not every distinct group from the full source
     // survives. A key with n/d occurrences survives with probability 1-(1-f)^(n/d).
     let base_rows = l.max(r) as f64;
-    let estimate = if exact && fact_rows < base_rows {
-        if estimate < base_rows {
-            -estimate * ((-fact_rows / base_rows).ln_1p() * (base_rows / estimate)).exp_m1()
-        } else if args.is_empty() {
-            -estimate * (-fact_rows / estimate).exp_m1()
-        } else {
-            estimate
-        }
+    let estimate = if exact && fact_rows < base_rows && estimate < base_rows {
+        -estimate * ((-fact_rows / base_rows).ln_1p() * (base_rows / estimate)).exp_m1()
     } else {
         estimate
     };

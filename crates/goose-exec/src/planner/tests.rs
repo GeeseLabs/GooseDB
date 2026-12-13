@@ -4065,6 +4065,101 @@ fn distinct_below_customer_pushes_down_with_filtered_date_dim_across_sales_scale
 }
 
 #[test]
+fn filtered_fact_unique_key_declines_eager_agg_and_composite_distinct() {
+    // 1M-row fact table with unique-cardinality key (`ndv = 1_000_000`, stats only,
+    // no unique constraint) filtered on another column down to 100K rows, joined to a
+    // 100K-row dimension with a Utf8 label. Neither ordinary GROUP BY COUNT(*) nor
+    // composite DISTINCT on the filtered fact spine may double-attenuate the filter.
+    let bind = |f: Field| f.with_id(goose_ir::next_column_id());
+    let k_field = bind(Field::new("k", DataType::Int32, false));
+    let k2_field = bind(Field::new("k2", DataType::Int32, false));
+    let flag_field = bind(Field::new("flag", DataType::Int32, false));
+    let fact_schema = Schema::new(vec![k_field, k2_field.clone(), flag_field]);
+    let label_field = bind(Field::new("label", DataType::Utf8, true));
+    let dim_schema = Schema::new(vec![
+        bind(Field::new("id", DataType::Int32, false)),
+        label_field.clone(),
+    ]);
+
+    let mut fact_spec = TableScanSpec::new("fact", fact_schema.clone());
+    fact_spec.filters.push(col("flag").eq(lit(1i32)));
+    let joined = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan { spec: fact_spec }),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("dim", dim_schema.clone()),
+        }),
+        schema: fact_schema.merge(&dim_schema),
+        build_side: BuildSide::Right,
+        join_type: JoinType::Inner,
+        on: vec![(col("k"), col("id"))],
+        filter: None,
+        null_equals_null: vec![],
+        output_projection: None,
+    };
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "fact".into(),
+            Arc::new(MockTable {
+                name: "fact",
+                schema: fact_schema,
+                rows: 1_000_000,
+                bytes: 1_000_000 * 12,
+                ndvs: vec![("k", 1_000_000), ("k2", 10)],
+                eq_rows: vec![("flag", 100_000.0)],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "dim".into(),
+            Arc::new(MockTable {
+                name: "dim",
+                schema: dim_schema,
+                rows: 100_000,
+                bytes: 100_000 * 36,
+                ndvs: vec![("id", 100_000)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+    ]);
+
+    // 1. Filtered single-key GROUP BY label COUNT(*) must decline pushdown.
+    let agg_schema = Schema::new(vec![
+        label_field.clone(),
+        bind(Field::new("cnt", DataType::Int64, false)),
+    ]);
+    for workers in [1, 4] {
+        assert!(
+            eager::plan(
+                &joined,
+                &[col("label")],
+                &[goose_ir::count(col("k"))],
+                &agg_schema,
+                workers,
+                &catalog,
+                None,
+            )
+            .unwrap()
+            .is_none(),
+            "filtered unique fact key must not split GROUP BY COUNT for workers={workers}"
+        );
+    }
+
+    // 2. Filtered composite DISTINCT (label, k2) on the same fact spine must also decline.
+    let projected = PhysicalPlan::Project {
+        input: Box::new(joined),
+        exprs: vec![col("label"), col("k2")],
+        schema: Schema::new(vec![label_field, k2_field]),
+    };
+    for workers in [1, 4] {
+        assert!(
+            eager::plan_distinct(&projected, workers, &catalog, None)
+                .unwrap()
+                .is_none(),
+            "filtered unique fact key must not split composite DISTINCT for workers={workers}"
+        );
+    }
+}
+
+#[test]
 fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
     let fact_schema = Schema::new(vec![
         Field::new("ss_store_sk", DataType::Int32, false),
