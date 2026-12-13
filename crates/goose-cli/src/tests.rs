@@ -828,3 +828,59 @@ fn serve_read_only_resolves_from_flag_env_and_server_config() {
     let _guard = host.enter();
     assert!(super::config::resolve_bool_env(false, "GOOSE_READ_ONLY", false).unwrap());
 }
+
+#[test]
+fn serve_job_storage_resolves_cli_env_and_toml() {
+    use goose_control::JobStoreTier::Memory;
+    use goose_control::JobStoreTier::ObjectStore;
+    use goose_control::JobStoreTier::Scratch;
+    let resolve = |flags: &[&str], config: &str| {
+        let Command::Serve(args) =
+            Cli::try_parse_from(["goose", "serve"].into_iter().chain(flags.iter().copied()))
+                .unwrap()
+                .command
+        else {
+            unreachable!()
+        };
+        crate::serve::resolve_serve_config(&args, &toml::from_str(config).unwrap())
+    };
+    let host = goose_ir::GlobalContext::isolated().build();
+    let _guard = host.enter();
+    for flags in [
+        ["--state-uri", "/tmp/state"],
+        ["--job-store-tier", "scratch"],
+        ["--job-store-tier", "object-store"],
+    ] {
+        assert!(resolve(&flags, "").is_err());
+    }
+    assert!(Cli::try_parse_from(["goose", "serve", "--job-store-tier", "disk"]).is_err());
+    assert_eq!(resolve(&[], "").unwrap().job_store_tier, Memory);
+    assert_eq!(
+        resolve(&["--scratch-dir", "tmp"], "")
+            .unwrap()
+            .job_store_tier,
+        Scratch
+    );
+    let file = "[server]\nstate_uri='s3://bucket/file'\nscratch_dir='tmp'\njob_store_tier='auto'";
+    assert_eq!(resolve(&[], file).unwrap().job_store_tier, ObjectStore);
+    let env = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_STATE_URI", "s3://bucket/env")
+        .env("GOOSE_JOB_STORE_TIER", "scratch")
+        .build();
+    let _env = env.enter();
+    let resolved = resolve(&[], file).unwrap();
+    assert_eq!(resolved.job_store_tier, Scratch);
+    assert_eq!(resolved.state_uri.as_deref(), Some("s3://bucket/env"));
+    let cli = resolve(
+        &[
+            "--job-store-tier",
+            "memory",
+            "--state-uri",
+            "s3://bucket/cli",
+        ],
+        file,
+    )
+    .unwrap();
+    assert_eq!(cli.job_store_tier, Memory);
+    assert_eq!(cli.state_uri.as_deref(), Some("s3://bucket/cli"));
+}

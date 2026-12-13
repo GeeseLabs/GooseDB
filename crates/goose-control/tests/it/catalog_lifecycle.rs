@@ -168,7 +168,7 @@ fn directory_mount_can_append_purge_and_detach_cached_tables() {
         let denied = session
             .execute_sql("DROP TABLE linked PURGE", None)
             .unwrap_err();
-        assert_eq!(denied.code, ErrorCode::InvalidSql);
+        assert_eq!(denied.code, ErrorCode::AccessDenied);
         assert!(sibling.join("keep").exists());
     }
     crate::common::edit_workspace(&session, "unmount main");

@@ -110,6 +110,7 @@ async fn cell_inputs_reuse_materialized_inline_and_spilled_results_without_reexe
     .with_job_store(
         Arc::new(MemoryJobStore::new(32)),
         JobOptions {
+            job_store_tier: crate::JobStoreTier::Scratch,
             scratch_dir: Some(dir.path().join("scratch")),
             ..Default::default()
         },

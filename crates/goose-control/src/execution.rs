@@ -131,6 +131,7 @@ impl ControlPlane {
 
     pub(super) fn validate_statement_output(
         &self,
+        session: &SessionContext,
         statement: &SqlStatement,
     ) -> exn::Result<(), ControlError> {
         let location = match statement {
@@ -164,6 +165,7 @@ impl ControlPlane {
             _ => None,
         };
         if let Some(location) = location {
+            self.check_location(session, location, true)?;
             self.validate_durable_output(location)?;
         }
         Ok(())
@@ -627,6 +629,7 @@ impl ControlPlane {
         let tables = self.prepare_sample_load(spec)?;
         for table in &tables {
             if table.sink.format != SinkFormat::Memory {
+                self.check_location(&self.catalog.read_session(), &table.sink.target_path, true)?;
                 self.validate_durable_output(&table.sink.target_path)?;
             }
         }
@@ -955,6 +958,7 @@ impl ControlPlane {
             let (plan, temp_sink) = SessionContext::split_temp_sink(opt_res.plan);
             let (sink_post_commit, sink_runtime_override, staged_commit) =
                 if let LogicalPlan::Sink { ref spec, .. } = plan {
+                    self.check_location(guard, &spec.target_path, true)?;
                     let target_rec = spec
                         .table_name
                         .as_deref()

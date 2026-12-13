@@ -857,6 +857,12 @@ pub struct ServeArgs {
     /// --scratch-dir for local node spill and cache)
     #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
     pub shuffle_uri: Option<String>,
+    /// Remote coordinator state root (GOOSE_STATE_URI).
+    #[arg(long, value_name = "REMOTE_URI")]
+    pub state_uri: Option<String>,
+    /// Job and result storage (default auto, GOOSE_JOB_STORE_TIER).
+    #[arg(long, value_parser = ["auto", "memory", "scratch", "object-store"])]
+    pub job_store_tier: Option<String>,
     /// Maximum seconds to drain in-flight queries on SIGTERM/shutdown (default: 25; env:
     /// GOOSE_DRAIN_TIMEOUT_SECS)
     #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]

@@ -181,6 +181,15 @@ impl LiveArrow {
     pub fn may_retry(&self) -> bool {
         !self.published.load(Ordering::Acquire) && matches!(*self.cursor.lock(), Cursor::Pending(_))
     }
+    pub fn cancel_unattached(&self) -> bool {
+        let _cursor = self.cursor.lock();
+        if self.published.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cancel.store(true, Ordering::Release);
+        self.attached.notify_all();
+        true
+    }
     pub fn attach(self: &Arc<Self>, format: Format) -> Attachment {
         let mut cursor = self.cursor.lock();
         if self.cancel.load(Ordering::Acquire) {
@@ -212,13 +221,8 @@ impl LiveArrow {
                 *cursor = Cursor::Ready(body);
                 self.ready.set();
             }
-            let started = fastant::Instant::now();
             let format = loop {
-                if self.cancel.load(Ordering::Acquire)
-                    || matches!(*cursor, Cursor::Closed)
-                    || (matches!(*cursor, Cursor::Ready(_))
-                        && started.elapsed() >= Duration::from_secs(30))
-                {
+                if self.cancel.load(Ordering::Acquire) || matches!(*cursor, Cursor::Closed) {
                     *cursor = Cursor::Closed;
                     self.ready.set();
                     exn::bail!(ControlError::cancelled("Result stream was not attached"));

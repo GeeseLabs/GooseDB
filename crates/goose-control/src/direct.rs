@@ -109,6 +109,7 @@ impl ControlPlane {
         options: &goose_dataframe::context::OptimizeOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<goose_dataframe::context::MaintenanceCounts, ControlError> {
+        self.check_location(&self.catalog.read_session(), &target.location, true)?;
         self.validate_durable_output(&target.location)?;
         let uses_workers = options.data
             && target.format != SinkFormat::Goose
@@ -163,6 +164,7 @@ impl ControlPlane {
         t0: Instant,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
+        self.validate_statement_output(&self.catalog.read_session(), &stmt)?;
         let (schema, batches, label, workers_used, committed) = match stmt {
             SqlStatement::Context(statement) => {
                 let (output, workers_used, committed) =

@@ -48,7 +48,7 @@ const EXPECTED_SK: &str = "open-data-sk";
 const EXPECTED_TOKEN: &str = "open-data-session-token";
 const BUCKET: &str = "test-bucket";
 
-fn s3_credentials(endpoint: SocketAddr, prefix: &str) -> StorageCredentials {
+pub(super) fn s3_credentials(endpoint: SocketAddr, prefix: &str) -> StorageCredentials {
     let mut props = HashMap::new();
     props.insert("s3.endpoint".into(), format!("http://{endpoint}"));
     props.insert("s3.region".into(), "us-east-1".into());

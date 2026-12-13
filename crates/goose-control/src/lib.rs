@@ -41,6 +41,7 @@ pub use jobs::JobRecord;
 pub use jobs::JobRequest;
 pub use jobs::JobState;
 pub use jobs::JobStore;
+pub use jobs::JobStoreTier;
 pub use jobs::MemoryJobStore;
 pub use notebooks::SourceVersionDriftDto;
 pub use notebooks::SourceVersionDto;
@@ -165,6 +166,7 @@ pub struct ControlPlaneConfig {
     /// Optional operator-only storage credentials used exclusively for distributed object-store
     /// shuffle. Never exposed to user SQL sessions or catalog mounts.
     pub shuffle_credentials: Option<goose_io::credentials::StorageCredentials>,
+    pub state_credentials: Option<goose_io::credentials::StorageCredentials>,
     /// Optional explicit local spill directory (`<scratch_dir>/spill`) enabling external operator
     /// spill (`Sort`, `HashAgg`, `HashJoin`). `None` by default (100% zero-disk).
     pub spill_dir: Option<PathBuf>,
@@ -211,6 +213,7 @@ impl Default for ControlPlaneConfig {
             shuffle_wire_compression: goose_exec::ShuffleWireCompression::Auto,
             shuffle_uri: None,
             shuffle_credentials: None,
+            state_credentials: None,
             spill_dir: None,
         }
     }
@@ -320,6 +323,7 @@ pub struct ControlPlane {
     pub spill_dir: Option<PathBuf>,
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
     shuffle_credentials: Option<goose_io::credentials::StorageCredentials>,
+    state_credentials: Option<goose_io::credentials::StorageCredentials>,
     catalog_update: Arc<CatalogGate>,
     adhoc_write_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -444,6 +448,7 @@ impl ControlPlane {
             spill_dir: cfg.spill_dir,
             default_storage_credentials: cfg.default_storage_credentials,
             shuffle_credentials: cfg.shuffle_credentials,
+            state_credentials: cfg.state_credentials,
             catalog_update: Arc::default(),
             adhoc_write_epoch: Arc::default(),
         }
@@ -730,6 +735,26 @@ impl ControlPlane {
             .map(|token| goose_exec::distributed::transport::RpcAuthToken::new(token.as_str()));
         self.coordinator.set_rpc_auth(auth.clone());
         self.cluster.set_rpc_auth(auth);
+        if options.job_store_tier == JobStoreTier::ObjectStore
+            && let Some(root) = options.state_uri.as_deref()
+            && options.state_credentials.is_none()
+        {
+            options.state_credentials = Some(match &self.state_credentials {
+                Some(creds) => creds.clone(),
+                None => match self
+                    .baseline
+                    .read()
+                    .runtime
+                    .secrets()
+                    .for_operator_location(root)
+                {
+                    Some(secret) => secret
+                        .storage_credentials(root)
+                        .map_err(ControlError::from_io)?,
+                    None => self.default_storage_credentials.clone(),
+                },
+            });
+        }
         self.jobs = Arc::new(JobManager::new(store, options)?);
         self.cluster
             .set_coordinator_id(self.jobs.coordinator_id().to_owned());
@@ -768,6 +793,7 @@ impl ControlPlane {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
         let _limits = self.enter_inspection_limits(None);
+        self.check_location(&self.catalog.read_session(), location, false)?;
         self.catalog
             .read_session()
             .inspect_adhoc_location(location)

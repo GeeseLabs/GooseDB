@@ -287,7 +287,6 @@ pub(super) async fn route(
             Err(e) => HttpOut::error(&e),
         };
     }
-    // Results and cancellation remain local to the submitting coordinator.
     let wrong_coordinator = req
         .headers
         .get("x-goose-coordinator-id")
@@ -391,20 +390,38 @@ pub(super) async fn route(
         let Some(id) = segments.next().filter(|s| crate::jobs::is_valid_job_id(s)) else {
             return error(404, "Unknown job");
         };
-        if wrong_coordinator {
+        let op = segments.next();
+        let durable = control.jobs.options.job_store_tier == crate::JobStoreTier::ObjectStore;
+        if wrong_coordinator
+            && !(durable && req.method == "GET" && matches!(op, None | Some("results")))
+        {
             return error(409, "Job belongs to another coordinator");
         }
-        let op = segments.next();
         if segments.next().is_some() {
             return error(404, "Unknown route");
         }
-        let Some(j) = control.jobs.store.get(id).filter(|record| {
+        let store = control.jobs.store.clone();
+        let record = if durable {
+            let id = id.to_owned();
+            match crate::spawn_blocking(move || store.get(&id)).await {
+                Ok(job) => job,
+                Err(e) => return error(500, e),
+            }
+        } else {
+            store.get(id)
+        };
+        let Some(j) = record.filter(|record| {
             explicit_tenant.is_none_or(|tid| tid == record.tenant_id)
                 && (control.principal.scopes.contains("cluster:admin")
                     || record.owner_subject == control.principal.subject)
         }) else {
             return error(404, "Unknown job");
         };
+        if wrong_coordinator && !j.state.terminal()
+            || req.method == "DELETE" && j.coordinator_id != control.jobs.coordinator_id
+        {
+            return error(409, "Job belongs to another coordinator");
+        }
         match (req.method.as_str(), op) {
             ("GET", None) => {
                 let wait = match number(req, "wait_ms", 0) {
