@@ -214,7 +214,9 @@ impl<'a> PhysicalPlanner<'a> {
         num_workers: usize,
         sizes: &mut size::PlanSizer,
     ) -> exn::Result<PhysicalPlan, ExecError> {
-        self.plan_with_preference(logical, num_workers, sizes, &[])
+        sizes.with_preference_benefit(None, |sizes| {
+            self.plan_with_preference(logical, num_workers, sizes, &[])
+        })
     }
 
     fn plan_with_preference(
@@ -280,18 +282,23 @@ impl<'a> PhysicalPlanner<'a> {
                 let first = window_exprs
                     .first()
                     .ok_or_else(|| ExecError::internal("Empty window stage"))?;
-                let mut child = match self.try_plan_window_rollup_input(
-                    input,
-                    window_exprs,
-                    *partition_limit,
-                    num_workers,
-                    sizes,
-                )? {
-                    Some(planned) => planned,
-                    None => {
-                        self.plan_with_preference(input, num_workers, sizes, &first.partition_by)?
+                let mut child = sizes.with_preference_benefit(None, |sizes| {
+                    match self.try_plan_window_rollup_input(
+                        input,
+                        window_exprs,
+                        *partition_limit,
+                        num_workers,
+                        sizes,
+                    )? {
+                        Some(planned) => Ok(planned),
+                        None => self.plan_with_preference(
+                            input,
+                            num_workers,
+                            sizes,
+                            &first.partition_by,
+                        ),
                     }
-                };
+                })?;
                 if num_workers > 1 {
                     let partitioning = if first.partition_by.is_empty() {
                         Partitioning::Single
@@ -382,8 +389,9 @@ impl<'a> PhysicalPlanner<'a> {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let mut plan =
-                        self.plan_with_preference(&cte.plan, num_workers, sizes, &cte_pref)?;
+                    let mut plan = sizes.with_preference_benefit(None, |sizes| {
+                        self.plan_with_preference(&cte.plan, num_workers, sizes, &cte_pref)
+                    })?;
                     if num_workers > 1 && summary.ref_count >= 2 {
                         let cte_est = sizes.size(&cte.plan);
                         let shared_bcast = summary
@@ -672,7 +680,9 @@ impl<'a> PhysicalPlanner<'a> {
                 .flatten();
                 let mut inp = match &part_exprs {
                     Some(keys) => {
-                        let inp = self.plan_with_preference(input, num_workers, sizes, keys)?;
+                        let inp = sizes.with_preference_benefit(None, |sizes| {
+                            self.plan_with_preference(input, num_workers, sizes, keys)
+                        })?;
                         // A single stream, or a hash on any subset of the partition
                         // columns, already gives every partition value one writer.
                         let part = Partitioning::Hash(keys.clone(), num_workers);
