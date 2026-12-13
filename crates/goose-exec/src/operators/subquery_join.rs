@@ -220,6 +220,29 @@ pub(crate) fn reserved_lookup(
     Ok((index, charge))
 }
 
+pub(crate) fn is_fixed_width_scalar_type(dt: &goose_ir::DataType) -> bool {
+    match dt {
+        goose_ir::DataType::Null
+        | goose_ir::DataType::Boolean
+        | goose_ir::DataType::Int8
+        | goose_ir::DataType::Int16
+        | goose_ir::DataType::Int32
+        | goose_ir::DataType::Int64
+        | goose_ir::DataType::UInt8
+        | goose_ir::DataType::UInt16
+        | goose_ir::DataType::UInt32
+        | goose_ir::DataType::UInt64
+        | goose_ir::DataType::Float32
+        | goose_ir::DataType::Float64
+        | goose_ir::DataType::Decimal(..)
+        | goose_ir::DataType::Date32
+        | goose_ir::DataType::TimestampMicros => true,
+        goose_ir::DataType::Utf8 | goose_ir::DataType::Binary | goose_ir::DataType::Variant => {
+            false
+        }
+    }
+}
+
 pub(crate) fn single_scalar_value(
     right: &RowVector,
     schema: &Schema,
@@ -348,7 +371,15 @@ impl<'a> SubqueryJoin<'a> {
     }
 
     pub(crate) fn probe(&self, left: &[RowVector]) -> exn::Result<Vec<RowVector>, ExecError> {
-        if self.kind == JoinType::Single && self.on.is_empty() && self.residual.is_none() {
+        if self.kind == JoinType::Single
+            && self.on.is_empty()
+            && self.residual.is_none()
+            && self
+                .schema
+                .fields
+                .last()
+                .is_some_and(|f| is_fixed_width_scalar_type(&f.data_type))
+        {
             let right_rows = self.right.active_rows();
             let has_left_rows = left.iter().any(|b| b.active_rows() > 0);
             if right_rows > 1 && has_left_rows {
@@ -768,7 +799,9 @@ mod tests {
         assert_eq!(err.message, "Scalar subquery returned more than one row");
 
         // >1 right rows with 0 active left rows does not error.
-        let left_inactive = left.with_selection(goose_vector::SelectivityVector::empty(3));
+        let left_inactive = left
+            .clone()
+            .with_selection(goose_vector::SelectivityVector::empty(3));
         let ok = execute(
             vec![left_inactive],
             &right_two,
@@ -781,5 +814,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok[0].active_rows(), 0);
+
+        // Variable-width scalar (e.g. wide Utf8) stays on the regular flat path so each batch
+        // does not deep-clone heap payloads outside the pool reservation.
+        let right_str = batch(
+            vec![Field::new("s", DataType::Utf8, true)],
+            vec![vec![Utf8("wide".repeat(64))]],
+        );
+        let str_schema = Arc::new(left.schema.merge(&right_str.schema));
+        let out_str = execute(
+            vec![left],
+            &right_str,
+            JoinType::Single,
+            &[],
+            None,
+            str_schema,
+            2,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(out_str.len(), 1);
+        assert!(matches!(out_str[0].column(1).as_ref(), Vector::Flat(_)));
+        assert_eq!(out_str[0].column(1).get_scalar(0), Utf8("wide".repeat(64)));
     }
 }
