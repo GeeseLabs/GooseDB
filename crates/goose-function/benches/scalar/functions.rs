@@ -137,6 +137,34 @@ pub(super) fn cases() -> Vec<Case> {
         Replace,
         &[&text, &literal("ok"), &literal("good")],
     );
+    let dense = column(|i| format!("{}:{i}", "a".repeat(256)));
+    let unicode = column(|i| format!("東京から上海へ出発予定です第{i}便"));
+    let mixed = column(|i| format!("a界b語c字d文{i}"));
+    cases.add(
+        "strpos_unicode",
+        Strpos,
+        &[&unicode, &literal("上海")],
+        DataType::Int64,
+    );
+    cases.add(
+        "strpos_near_miss",
+        Strpos,
+        &[&dense, &literal("aaab")],
+        DataType::Int64,
+    );
+    cases.string(
+        "replace_dense",
+        Replace,
+        &[&dense, &literal("aa"), &literal("b")],
+    );
+    cases.string(
+        "replace_missing",
+        Replace,
+        &[&text, &literal("missing"), &literal("!")],
+    );
+    cases.string("upper_unicode", Upper, &[&unicode]);
+    cases.string("upper_alternating", Upper, &[&mixed]);
+    cases.string("upper_ascii", Upper, &[&code]);
     cases.string("reverse", Reverse, &[&text]);
     cases.string("lpad", Lpad, &[&code, &integer(16), &literal("0")]);
     cases.string("rpad", Rpad, &[&code, &integer(16)]);
