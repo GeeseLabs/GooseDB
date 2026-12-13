@@ -49,6 +49,14 @@ fn automatic_query_limits_share_memory_across_server_slots() {
 }
 
 #[test]
+fn job_commands_require_url_safe_ids() {
+    for op in ["show", "wait", "cancel", "result", "preview"] {
+        assert!(Cli::try_parse_from(["goose", "job", op, "job_01-A"]).is_ok());
+        assert!(Cli::try_parse_from(["goose", "job", op, "../x"]).is_err());
+    }
+}
+
+#[test]
 fn clap_command_tree_exposes_the_supported_subcommands() {
     assert!(super::cli::parse_cli_from(["goose", "mcp"]).is_err());
     for kind in ["ecs", "k8s"] {

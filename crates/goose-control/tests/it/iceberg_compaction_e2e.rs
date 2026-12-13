@@ -185,7 +185,7 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     assert_eq!(report["routing_mode"], "DistributedCluster");
     let rows = crate::common::job_rows(
         &format!("{base}/api/v1/jobs"),
-        report["job_id"].as_u64().unwrap(),
+        report["job_id"].as_str().unwrap(),
         &[("Authorization", &auth)],
     )
     .await;

@@ -424,7 +424,7 @@ async fn zero_local_disk_read_only_root_remote_ctas_compact_and_async_spill_e2e(
         result_uri.starts_with("memory://job_"),
         "zero-disk spill must use memory://job_<id>.parquet, got {result_uri}"
     );
-    let job_id = job_resp["job_id"].as_u64().unwrap();
+    let job_id = job_resp["job_id"].as_str().unwrap();
     assert_eq!(job_resp["total_rows"].as_u64(), Some(8));
     assert!(job_resp.get("rows").is_none());
     let url = format!("http://{http_addr}/api/v1/jobs/{job_id}/results?chunk=0&limit=3");
@@ -818,7 +818,7 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
     .unwrap();
     assert_eq!(stream_resp.status, 202);
     let stream_job: Value = serde_json::from_slice(&stream_resp.body).unwrap();
-    let stream_job_id = stream_job["job_id"].as_u64().unwrap();
+    let stream_job_id = stream_job["job_id"].as_str().unwrap();
     let arrow_resp = goose_control::http_request(
         "GET",
         &format!("{http_url}/api/v1/jobs/{stream_job_id}/results?format=arrow"),

@@ -253,9 +253,9 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
             record["tenant_id"],
             if user == "third" { "green" } else { "blue" }
         );
-        let id = record["job_id"].as_u64().unwrap();
+        let id = record["job_id"].as_str().unwrap().to_owned();
         assert!(!ids.contains(&id));
-        ids.push(id);
+        ids.push(id.clone());
         assert_eq!(
             request(&base, "POST", jobs, user, None, Some(query.clone()))
                 .await
@@ -509,7 +509,7 @@ async fn job_quotas_reach_execution_and_release_concurrency_on_cancel() {
     let body = json!({"sql":"SELECT n FROM paced","wait_ms":0,"idempotency_key":"slow"});
     let (status, record) = request(&base, "POST", jobs, "slow", None, Some(body.clone())).await;
     assert_eq!(status, 202);
-    let id = record["job_id"].as_u64().unwrap();
+    let id = record["job_id"].as_str().unwrap();
     assert_eq!(
         request(&base, "POST", jobs, "slow", None, Some(body))
             .await

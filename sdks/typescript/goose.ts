@@ -25,10 +25,11 @@ export type Workspace = Record<string, unknown>;
 export type ConnectOptions = { endpoint: string; token?: string; workspace?: Workspace; headers?: HeadersInit };
 export type QueryOptions = { params?: Record<string, unknown>; signal?: AbortSignal; idempotencyKey?: string; stageExecutionMode?: "auto" | "interactive" | "batch" };
 type Field = { name: string; data_type: string };
-type JobRecord = { job_id: number | string; state: string; progress: Row; schema: Field[];
+type JobRecord = { job_id: string; state: string; progress: Row; schema: Field[];
   coordinator_id?: string; error?: string };
 
 const terminal = new Set(["SUCCEEDED", "CANCELLED", "FAILED"]);
+const jobIdText = /^[A-Za-z0-9_-]{1,64}$/;
 const integerText = /^-?\d+$/;
 // The coordinator encodes non-finite floats as these strings to keep them distinct from SQL NULL.
 const nonFinite = /^(?:NaN|-?Infinity)$/;
@@ -49,7 +50,8 @@ export class GooseHttpError extends Error {
 
 function jobRecord(value: unknown): JobRecord {
   const record = value as JobRecord | null;
-  if (!record || typeof record !== "object" || typeof record.state !== "string" || !integerText.test(String(record.job_id)))
+  if (!record || typeof record !== "object" || typeof record.state !== "string" ||
+      typeof record.job_id !== "string" || !jobIdText.test(record.job_id))
     throw new Error("Invalid job record");
   return record;
 }
@@ -230,8 +232,8 @@ export class JobHandle {
   constructor(client: Client, record: JobRecord, signal?: AbortSignal, affinity?: string | null) {
     this.client = client;
     this.record = record;
-    this.jobId = String(record.job_id);
-    if (!/^\d+$/.test(this.jobId)) throw new Error("Invalid job ID");
+    if (typeof record.job_id !== "string" || !jobIdText.test(record.job_id)) throw new Error("Invalid job ID");
+    this.jobId = record.job_id;
     this.coordinator = record.coordinator_id || affinity || undefined;
     this.signal = signal;
     // An already-aborted signal never fires again; the submitter cancels that job itself.

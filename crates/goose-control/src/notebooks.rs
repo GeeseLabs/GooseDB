@@ -844,6 +844,37 @@ pub(crate) fn verify_same_origin_write(
     Ok(())
 }
 
+fn notebook_etag(content: &str) -> String {
+    let hex = blake3::hash(content.as_bytes()).to_hex();
+    format!("\"blake3:{}\"", &hex[..32])
+}
+
+fn check_if_match(
+    dir: &Path,
+    name: &str,
+    condition: Option<&str>,
+) -> exn::Result<(), ControlError> {
+    let Some(tags) = condition.map(str::trim).filter(|v| *v != "*") else {
+        return Ok(());
+    };
+    match safe_fs::read_notebook(dir, name) {
+        Ok((content, ..)) => {
+            let etag = notebook_etag(&content);
+            if tags.split(',').any(|tag| {
+                let tag = tag.trim();
+                tag.strip_prefix("W/").unwrap_or(tag).trim() == etag
+            }) {
+                return Ok(());
+            }
+        }
+        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {}
+        Err(e) => return Err(e),
+    }
+    exn::bail!(ControlError::cas_conflict(
+        "Notebook was modified concurrently (If-Match precondition failed)"
+    ))
+}
+
 pub(crate) async fn route(
     req: &ParsedHttpRequest,
     local: SocketAddr,
@@ -926,77 +957,89 @@ pub(crate) async fn route(
         );
     };
 
-    match req.method.as_str() {
-        "GET" => match crate::spawn_blocking(move || safe_fs::read_notebook(&dir, &name)).await {
-            Ok(Ok((content, updated_at_ms, size_bytes))) => HttpOut::json(
-                200,
-                &json!({
-                    "name": raw_name,
-                    "content": content,
-                    "updated_at_ms": updated_at_ms,
-                    "size_bytes": size_bytes,
-                }),
-            ),
-            Ok(Err(e)) => HttpOut::error(&e),
-            Err(e) => HttpOut::error(&ControlError::internal(e.to_string())),
-        },
-        "PUT" => {
-            if !control.jobs.options.requires_auth()
-                && let Err(e) = verify_same_origin_write(req, local)
-            {
-                return HttpOut::error(&e);
-            }
-            if !req.headers.get("content-type").is_some_and(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("application/json")
-            }) {
-                return HttpOut::error_with_status(
-                    415,
-                    &ControlError::invalid_sql("Expected Content-Type application/json"),
-                );
-            }
-            let body: PutNotebookBody = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    return HttpOut::error(&ControlError::invalid_sql(format!(
-                        "Invalid notebook save payload: {e}"
-                    )));
-                }
-            };
-            let content = body.content;
-            match crate::spawn_blocking(move || {
-                safe_fs::write_notebook_atomic(&dir, &name, &content)
-            })
-            .await
-            {
-                Ok(Ok((updated_at_ms, size_bytes))) => HttpOut::json(
+    if req.method == "GET" {
+        return match crate::spawn_blocking(move || safe_fs::read_notebook(&dir, &name)).await {
+            Ok(Ok((content, updated_at_ms, size_bytes))) => {
+                let etag = notebook_etag(&content);
+                HttpOut::json(
                     200,
                     &json!({
                         "name": raw_name,
+                        "content": content,
+                        "etag": etag,
                         "updated_at_ms": updated_at_ms,
                         "size_bytes": size_bytes,
                     }),
-                ),
-                Ok(Err(e)) => HttpOut::error(&e),
-                Err(e) => HttpOut::error(&ControlError::internal(e.to_string())),
+                )
+                .with_header("ETag", etag)
             }
+            Ok(Err(e)) => HttpOut::error(&e),
+            Err(e) => HttpOut::error(&ControlError::internal(e.to_string())),
+        };
+    }
+    if !matches!(req.method.as_str(), "PUT" | "DELETE") {
+        return HttpOut::json(405, &json!({ "error": "Method not allowed" }));
+    }
+    if !control.jobs.options.requires_auth()
+        && let Err(e) = verify_same_origin_write(req, local)
+    {
+        return HttpOut::error(&e);
+    }
+    let content = if req.method == "PUT" {
+        if !req.headers.get("content-type").is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        }) {
+            return HttpOut::error_with_status(
+                415,
+                &ControlError::invalid_sql("Expected Content-Type application/json"),
+            );
         }
-        "DELETE" => {
-            if !control.jobs.options.requires_auth()
-                && let Err(e) = verify_same_origin_write(req, local)
-            {
-                return HttpOut::error(&e);
+        let body: PutNotebookBody = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpOut::error(&ControlError::invalid_sql(format!(
+                    "Invalid notebook save payload: {e}"
+                )));
             }
-            match crate::spawn_blocking(move || safe_fs::delete_notebook(&dir, &name)).await {
-                Ok(Ok(())) => HttpOut::json(200, &json!({ "deleted": true, "name": raw_name })),
-                Ok(Err(e)) => HttpOut::error(&e),
-                Err(e) => HttpOut::error(&ControlError::internal(e.to_string())),
-            }
+        };
+        Some(body.content)
+    } else {
+        None
+    };
+    let condition = req.headers.get("if-match").cloned();
+    match spawn_checked("Notebook mutation failed", move || {
+        // Serialize the comparison and mutation, including unconditional writes.
+        static MUTATIONS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = MUTATIONS.lock();
+        check_if_match(&dir, &name, condition.as_deref())?;
+        if let Some(content) = content {
+            let (updated_at_ms, size_bytes) =
+                safe_fs::write_notebook_atomic(&dir, &name, &content)?;
+            Ok(Some((updated_at_ms, size_bytes, notebook_etag(&content))))
+        } else {
+            safe_fs::delete_notebook(&dir, &name)?;
+            Ok(None)
         }
-        _ => HttpOut::json(405, &json!({ "error": "Method not allowed" })),
+    })
+    .await
+    {
+        Ok(Some((updated_at_ms, size_bytes, etag))) => HttpOut::json(
+            200,
+            &json!({
+                "name": raw_name,
+                "etag": etag,
+                "updated_at_ms": updated_at_ms,
+                "size_bytes": size_bytes,
+            }),
+        )
+        .with_header("ETag", etag),
+        Ok(None) => HttpOut::json(200, &json!({ "deleted": true, "name": raw_name })),
+        Err(e) if e.code == goose_ir::ErrorCode::CasConflict => HttpOut::error_with_status(412, &e),
+        Err(e) => HttpOut::error(&e),
     }
 }
 

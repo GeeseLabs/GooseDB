@@ -154,7 +154,7 @@ async fn http_error_and_failed_job_emit_redacted_error_detail() {
     let reply = test_request(submit, &control).await;
     assert_eq!(reply.status, 200);
     let submitted: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
-    let job_id = submitted["job_id"].as_u64().expect("job_id");
+    let job_id = submitted["job_id"].as_str().expect("job_id");
     let poll = ParsedHttpRequest {
         method: "GET".into(),
         path: format!("/api/v1/jobs/{job_id}"),
@@ -171,10 +171,7 @@ async fn http_error_and_failed_job_emit_redacted_error_detail() {
     assert_eq!(record["error_code"], "division_by_zero");
     assert_eq!(record["error_detail"]["category"], "user");
     assert_eq!(record["error_detail"]["retryable"], false);
-    assert_eq!(
-        record["error_detail"]["context"]["query_id"],
-        job_id.to_string()
-    );
+    assert_eq!(record["error_detail"]["context"]["query_id"], job_id);
 }
 
 use super::*;
@@ -254,7 +251,9 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
         .find_for_tenant("acme", "same")
         .unwrap()
         .job_id;
-    let qid = secured.history.list_for_tenant(1, Some("acme"))[0].query_id;
+    let qid = secured.history.list_for_tenant(1, Some("acme"))[0]
+        .query_id
+        .clone();
     for (method, path) in [
         ("GET", format!("/api/v1/jobs/{job}")),
         ("GET", format!("/api/v1/jobs/{job}/results")),
@@ -384,8 +383,11 @@ async fn cors_is_opt_in_and_health_exposes_only_probe_fields() {
     );
     assert!(response.extra_headers.contains(&(
         "Access-Control-Expose-Headers".into(),
-        "X-Goose-Coordinator-Id".into()
+        "X-Goose-Coordinator-Id, ETag".into()
     )));
+    assert!(response.extra_headers.iter().any(|(key, value)| {
+        key == "Access-Control-Allow-Headers" && value.split(", ").any(|name| name == "If-Match")
+    }));
     assert!(response.extra_headers.contains(&(
         "Access-Control-Allow-Origin".into(),
         "https://ui.example".into()
@@ -538,7 +540,7 @@ async fn coordinator_affinity_is_checked_before_accessing_job_ids() {
         (
             "POST",
             "/api/v1/jobs",
-            br#"{"sql":"select * from prior","inputs":{"prior":1}}"#.to_vec(),
+            br#"{"sql":"select * from prior","inputs":{"prior":"job_1"}}"#.to_vec(),
         ),
     ] {
         let req = ParsedHttpRequest {

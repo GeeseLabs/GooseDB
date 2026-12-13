@@ -150,7 +150,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         }
         #[derive(serde::Deserialize)]
         struct ResultProfile {
-            query_id: u64,
+            query_id: String,
             wall_ms: f64,
             profile: Option<goose_control::ProfileNodeDto>,
         }
@@ -162,7 +162,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         serde_json::to_writer(
             fs::File::create(out.join("profile.json"))?,
             &serde_json::json!({
-                "kind": "distributed", "query_id": result.query_id.to_string(), "wall_ms": result.wall_ms, "operators": tree, "shuffle": shuffle
+                "kind": "distributed", "query_id": result.query_id, "wall_ms": result.wall_ms, "operators": tree, "shuffle": shuffle
             }),
         )?;
         if !args.no_sql {

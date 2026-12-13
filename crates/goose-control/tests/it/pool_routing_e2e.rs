@@ -175,10 +175,10 @@ fn retained_inputs_use_a_worker_lease_under_a_local_scan_limit() {
     }
     let run = |sql: &str| {
         let mut req = JobRequest::sql(sql);
-        req.inputs.insert("prior".into(), small.query_id);
+        req.inputs.insert("prior".into(), small.query_id.clone());
         let job = control.jobs.submit(control.clone(), req).unwrap();
         goose_io::io_runtime()
-            .block_on(control.jobs.wait(job.job_id, Duration::from_secs(10)))
+            .block_on(control.jobs.wait(&job.job_id, Duration::from_secs(10)))
             .unwrap()
     };
     for (sql, expected) in [
@@ -249,7 +249,7 @@ fn cancelling_cold_admission_releases_demand_and_records_wait() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let record = goose_io::io_runtime()
-            .block_on(control.jobs.wait(id, Duration::from_millis(10)))
+            .block_on(control.jobs.wait(&id, Duration::from_millis(10)))
             .unwrap();
         if record.state == JobState::Provisioning && record.progress.provisioning_ms > 0 {
             break;
@@ -257,9 +257,9 @@ fn cancelling_cold_admission_releases_demand_and_records_wait() {
         assert!(Instant::now() < deadline, "{:?}", record.state);
     }
     assert_eq!(control.cluster.autoscaler_metrics().desired_workers, 1);
-    let cancelled = control.jobs.cancel_job(id).unwrap();
+    let cancelled = control.jobs.cancel_job(&id).unwrap();
     let record = goose_io::io_runtime()
-        .block_on(control.jobs.wait(id, Duration::from_secs(5)))
+        .block_on(control.jobs.wait(&id, Duration::from_secs(5)))
         .unwrap();
     assert_eq!(record.state, JobState::Cancelled);
     assert_eq!(

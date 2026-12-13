@@ -1093,18 +1093,18 @@ mod tests {
         use std::collections::BTreeSet;
         use std::sync::Mutex;
 
-        static STAGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-        fn record_stage(job: u64, _exec_id: u64, event: crate::config::DispatchEvent<'_>) {
+        static STAGES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+        fn record_stage(job: &str, _exec_id: u64, event: crate::config::DispatchEvent<'_>) {
             if let crate::config::DispatchEvent::Fragment { stage, .. } = event {
-                STAGES.lock().unwrap().push((job, stage));
+                STAGES.lock().unwrap().push((job.into(), stage));
             }
         }
-        let stage_count = |job_tag: u64| -> usize {
+        let stage_count = |job_tag: &str| -> usize {
             STAGES
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|&&(j, _)| j == job_tag)
+                .filter(|(j, _)| j == job_tag)
                 .map(|&(_, s)| s)
                 .collect::<BTreeSet<_>>()
                 .len()
@@ -1130,10 +1130,10 @@ mod tests {
         // Case 1: LeftSemi(unfiltered, !=) over LeftAnti(flag>0, !=) — Q21 shape.
         // Without fusion this executes 5+ stages across two separate witness scans.
         // With stacked witness fusion it executes 4 stages total (cand, fused wit, consumer, root).
-        let job_sa = 91_001u64;
-        STAGES.lock().unwrap().retain(|&(j, _)| j != job_sa);
+        let job_sa = "job_sa";
+        STAGES.lock().unwrap().retain(|(j, _)| j != job_sa);
         cfg.dispatch_observer = Some(crate::config::DispatchObserver {
-            job: job_sa,
+            job: job_sa.into(),
             emit: record_stage,
         });
         let plan_sa = PhysicalPlan::Exchange {
@@ -1158,10 +1158,10 @@ mod tests {
 
         // Case 2: LeftAnti(unfiltered, !=) over LeftAnti(flag>0, !=) — exercises JoinType::Left
         // preservation for unmatched keys (cid=4), NULL keys (cid=6), and NULL left values (cid=5).
-        let job_aa = 91_002u64;
-        STAGES.lock().unwrap().retain(|&(j, _)| j != job_aa);
+        let job_aa = "job_aa";
+        STAGES.lock().unwrap().retain(|(j, _)| j != job_aa);
         cfg.dispatch_observer = Some(crate::config::DispatchObserver {
-            job: job_aa,
+            job: job_aa.into(),
             emit: record_stage,
         });
         let plan_aa = PhysicalPlan::Exchange {
@@ -1188,10 +1188,10 @@ mod tests {
         );
 
         // Case 3: Ordered inequality (< and <) on LeftSemi + LeftAnti.
-        let job_lt = 91_003u64;
-        STAGES.lock().unwrap().retain(|&(j, _)| j != job_lt);
+        let job_lt = "job_lt";
+        STAGES.lock().unwrap().retain(|(j, _)| j != job_lt);
         cfg.dispatch_observer = Some(crate::config::DispatchObserver {
-            job: job_lt,
+            job: job_lt.into(),
             emit: record_stage,
         });
         let plan_lt = PhysicalPlan::Exchange {
@@ -1233,13 +1233,10 @@ mod tests {
                 vec![i32_batch(&cand_schema, &[ck, cv, cid])],
             )),
         );
-        let job_unselective = 91_004u64;
-        STAGES
-            .lock()
-            .unwrap()
-            .retain(|&(j, _)| j != job_unselective);
+        let job_unselective = "job_unselective";
+        STAGES.lock().unwrap().retain(|(j, _)| j != job_unselective);
         cfg.dispatch_observer = Some(crate::config::DispatchObserver {
-            job: job_unselective,
+            job: job_unselective.into(),
             emit: record_stage,
         });
         let (batches_unsel, _) = coord.execute_plan(&plan_sa, &cfg, &dense_catalog).unwrap();

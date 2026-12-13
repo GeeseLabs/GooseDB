@@ -65,7 +65,7 @@ The first query runs locally. The second returns `{"compute":"sg","workspace":{}
 - Select the workspace explicitly with `-w`, `GOOSE_WORKSPACE` or a trusted `client.workspace` setting. The CLI accepts connections from user, system or explicit `--config` files. Automatic project discovery alone cannot enable offload.
 - A read can reference several catalogs on the same connection. With `use prod`, unqualified names resolve there after registered session tables. Paths and table functions count as local sources. Mixed sources, multiple connections and remote writes fail before submission.
 - The client sends SQL, bound parameters, the applicable default namespace and native settings. Local mounts, storage secrets and `custom.*` settings stay on the client. Remote job workspaces reject `remote` declarations. Connection errors propagate to the caller.
-- Submit a background job with `goose sql --config client.toml -w Goosefile --detach -c 'SELECT * FROM prod.region'`. The CLI prints a numeric ID scoped to the lifetime of the original coordinator. Fetch the result from that coordinator with `goose job --config client.toml --connection sg result <id>`. See the [Python example](/guide/embed/python).
+- Submit a background job with `goose sql --config client.toml -w Goosefile --detach -c 'SELECT * FROM prod.region'`. The CLI prints an opaque string ID. Fetch the result from that coordinator with `goose job --config client.toml --connection sg result <id>`. See the [Python example](/guide/embed/python).
 
 ## Example `Goosefile`
 

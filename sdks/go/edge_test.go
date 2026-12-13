@@ -49,7 +49,7 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		f.deletes.Add(1)
 	}
-	fmt.Fprintf(w, `{"state":"SUCCEEDED","job_id":3,"schema":%s}`, f.schema)
+	fmt.Fprintf(w, `{"state":"SUCCEEDED","job_id":"job_3","schema":%s}`, f.schema)
 }
 
 func ndjson(lines ...string) http.HandlerFunc {
@@ -238,7 +238,7 @@ func TestHTTPErrors(t *testing.T) {
 }
 
 func TestMalformedJobRecords(t *testing.T) {
-	for _, body := range []string{``, `{"job_id":1`, `{"job_id":1}`, `null`, `[]`, `{"job_id":"x","state":"RUNNING"}`} {
+	for _, body := range []string{``, `{"job_id":1`, `{"job_id":1}`, `null`, `[]`, `{"job_id":"x/y","state":"RUNNING"}`, `{"job_id":1,"state":"RUNNING"}`} {
 		c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
 		if _, err := c.Submit(context.Background(), "select"); err == nil {
 			t.Fatalf("accepted job record %q", body)
@@ -254,7 +254,7 @@ func TestCoordinatorChangeIsRejected(t *testing.T) {
 			id = "b"
 		}
 		w.Header().Set("X-Goose-Coordinator-Id", id)
-		io.WriteString(w, `{"job_id":1,"state":"RUNNING"}`)
+		io.WriteString(w, `{"job_id":"job_1","state":"RUNNING"}`)
 	}))
 	job, err := c.Submit(context.Background(), "select")
 	if err != nil {
@@ -273,10 +273,10 @@ func TestCancelDuringSubmission(t *testing.T) {
 		switch r.Method {
 		case http.MethodPost:
 			<-release
-			io.WriteString(w, `{"job_id":11,"state":"RUNNING"}`)
+			io.WriteString(w, `{"job_id":"job_11","state":"RUNNING"}`)
 		case http.MethodDelete:
 			deleted <- r.URL.Path
-			io.WriteString(w, `{"job_id":11,"state":"CANCELLED"}`)
+			io.WriteString(w, `{"job_id":"job_11","state":"CANCELLED"}`)
 		default:
 			t.Errorf("unexpected %s", r.Method)
 		}
@@ -293,7 +293,7 @@ func TestCancelDuringSubmission(t *testing.T) {
 	close(release)
 	select {
 	case path := <-deleted:
-		if !strings.HasSuffix(path, "/api/v1/jobs/11") {
+		if !strings.HasSuffix(path, "/api/v1/jobs/job_11") {
 			t.Fatal(path)
 		}
 	case <-time.After(5 * time.Second):
@@ -427,7 +427,7 @@ func TestConcurrentQueriesShareClient(t *testing.T) {
 
 func TestFailedJobAndCancelledContext(t *testing.T) {
 	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		io.WriteString(w, `{"job_id":4,"state":"FAILED","error":"division by zero"}`)
+		io.WriteString(w, `{"job_id":"job_4","state":"FAILED","error":"division by zero"}`)
 	}))
 	if _, err := c.Query(context.Background(), "select 1/0"); err == nil || err.Error() != "job FAILED: division by zero" {
 		t.Fatal(err)

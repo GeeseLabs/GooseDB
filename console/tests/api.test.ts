@@ -43,15 +43,29 @@ test("non-JSON error pages are reported briefly", () => {
 
 test("a 2xx response that is not JSON is an error, not a null record", async (t) => {
   respond(t, 200, "<!doctype html><title>Console</title>", "text/html");
-  await assert.rejects(api.pollJob(5), (e: unknown) => e instanceof ApiError && /Expected a JSON response/.test(e.message));
+  await assert.rejects(api.pollJob("job_5"), (e: unknown) => e instanceof ApiError && /Expected a JSON response/.test(e.message));
 });
 
 test("successful JSON responses and empty bodies pass through", async (t) => {
-  const calls = respond(t, 200, JSON.stringify({ job_id: 5, state: "RUNNING", note: "<script>alert(1)</script>" }));
-  const job = await api.pollJob(5, 250);
+  const calls = respond(t, 200, JSON.stringify({ job_id: "job_5", state: "RUNNING", note: "<script>alert(1)</script>" }));
+  const job = await api.pollJob("job_5", 250);
   assert.equal(job.state, "RUNNING");
   assert.equal((job as unknown as { note: string }).note, "<script>alert(1)</script>");
-  assert.equal(calls[0].url, "/api/v1/jobs/5?wait_ms=250");
+  assert.equal(calls[0].url, "/api/v1/jobs/job_5?wait_ms=250");
   t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
-  assert.equal(await api.cancelJob(5), null);
+  assert.equal(await api.cancelJob("job_5"), null);
+});
+
+test("list cursors and notebook tags pass through unchanged", async (t) => {
+  const calls = respond(t, 200, "{}");
+  await api.jobs(2, undefined, "job_01-A");
+  await api.queries(2, undefined, "job_02-B");
+  assert.equal(calls[0].url, "/api/v1/jobs?limit=2&cursor=job_01-A");
+  assert.equal(calls[1].url, "/api/v1/queries?limit=2&cursor=job_02-B");
+  const tag = '"blake3:1234"';
+  await api.saveNotebook("a.goose.sql", "SELECT 1", undefined, tag);
+  await api.deleteNotebook("a.goose.sql", undefined, tag);
+  for (const call of calls.slice(2)) {
+    assert.equal(new Headers(call.init?.headers).get("If-Match"), tag);
+  }
 });

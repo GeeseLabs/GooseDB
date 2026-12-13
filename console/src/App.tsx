@@ -143,7 +143,7 @@ export function App() {
   const [queries, setQueries] = useState<QueryRecord[]>([]);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
-  const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [cache, setCache] = useState<CacheStatsResponse | null>(null);
   const [workerHistory, setWorkerHistory] = useState<WorkerSamplePoint[]>([]);
 
@@ -387,7 +387,7 @@ export function App() {
     setPage("sql");
   }
 
-  function handleInspectQueryId(queryId: number) {
+  function handleInspectQueryId(queryId: string) {
     const matchingJob = jobs.find((j) => j.job_id === queryId);
     if (matchingJob) {
       handleOpenJobInStudio(matchingJob, "profile");

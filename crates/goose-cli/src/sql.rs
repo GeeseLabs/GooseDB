@@ -17,7 +17,6 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -246,7 +245,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
 
 fn parse_job_inputs(
     raw: &[String],
-) -> exn::Result<std::collections::BTreeMap<String, u64>, CliError> {
+) -> exn::Result<std::collections::BTreeMap<String, String>, CliError> {
     let mut map = std::collections::BTreeMap::new();
     for entry in raw {
         let Some((alias, id_str)) = entry.split_once('=') else {
@@ -267,17 +266,10 @@ fn parse_job_inputs(
                 "Invalid --input alias '{alias}'. Expected an SQL identifier"
             )));
         }
-        let job_id: u64 = id_str.parse().map_err(|_| {
-            CliError::invalid_arg(format!(
-                "Invalid --input job ID '{id_str}'. Expected a positive integer"
-            ))
-        })?;
-        if job_id == 0 {
-            exn::bail!(CliError::invalid_arg(
-                "Invalid --input job ID '0'. Expected a positive integer"
-            ));
+        if !goose_control::jobs::is_valid_job_id(id_str) {
+            exn::bail!(CliError::invalid_arg("Invalid --input job ID"));
         }
-        if map.insert(alias.to_owned(), job_id).is_some() {
+        if map.insert(alias.to_owned(), id_str.to_owned()).is_some() {
             exn::bail!(CliError::invalid_arg(format!(
                 "Duplicate --input alias '{alias}'"
             )));
@@ -489,7 +481,6 @@ struct LocalSql {
     baseline: WorkspaceSpec,
     layers: Mutex<goose_io::workspace::SessionSettings>,
     catalog: Mutex<Option<(fastant::Instant, repl::CatalogSnapshot)>>,
-    next_query_id: AtomicU64,
 }
 
 impl LocalSql {
@@ -506,7 +497,6 @@ impl LocalSql {
             baseline: session.workspace(),
             session,
             catalog: Mutex::new(None),
-            next_query_id: AtomicU64::new(1),
         }))
     }
     fn remote(&self, sql: &str) -> exn::Result<Option<client::Remote>, CliError> {
@@ -587,7 +577,7 @@ impl LocalSql {
             self.invalidate_catalog();
         }
         Ok(QueryOutput {
-            query_id: self.next_query_id.fetch_add(1, Ordering::Relaxed),
+            query_id: goose_control::jobs::new_job_id(),
             routing_mode: goose_control::RoutingMode::LocalScaleUp,
             wall_ms: started.elapsed().as_secs_f64() * 1000.0,
             total_rows: batches

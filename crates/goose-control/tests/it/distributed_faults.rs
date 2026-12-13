@@ -1182,18 +1182,18 @@ mod http {
             .unwrap_or_else(|| panic!("no status line in {response:?}"))
     }
 
-    async fn finished_job(server: &Server, sql: &str) -> u64 {
+    async fn finished_job(server: &Server, sql: &str) -> String {
         let (code, job) = server
             .call("POST", "/api/v1/jobs", Some(json!({ "sql": sql })))
             .await;
         assert!(matches!(code, 200 | 202), "{job}");
-        let id = job["job_id"].as_u64().unwrap();
+        let id = job["job_id"].as_str().unwrap();
         for _ in 0..500 {
             let (_, job) = server
                 .call("GET", &format!("/api/v1/jobs/{id}"), None)
                 .await;
             if job["state"] == "SUCCEEDED" {
-                return id;
+                return id.to_owned();
             }
             assert!(!["FAILED", "CANCELLED"].contains(&job["state"].as_str().unwrap()));
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1355,7 +1355,7 @@ mod http {
                     )
                     .await;
                 assert!(matches!(code, 200 | 202), "{job}");
-                let id = job["job_id"].as_u64().unwrap();
+                let id = job["job_id"].as_str().unwrap();
                 let path = format!("/api/v1/jobs/{id}");
                 match i % 3 {
                     0 => {

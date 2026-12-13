@@ -56,9 +56,9 @@ fn make_req(
     }
 }
 
-async fn wait_job(control: &ControlPlane, id: u64) -> crate::JobRecord {
+async fn wait_job(control: &ControlPlane, id: String) -> crate::JobRecord {
     for _ in 0..100 {
-        if let Some(rec) = control.jobs.wait(id, Duration::from_millis(200)).await
+        if let Some(rec) = control.jobs.wait(&id, Duration::from_millis(200)).await
             && rec.state.terminal()
         {
             return rec;
@@ -248,7 +248,7 @@ async fn cell_input_alias_rejects_exact_leaf_and_lazy_directory_mount_conflicts(
 
     // Leaf conflict: `orders` conflicts with `sales.orders`.
     let mut req_leaf = JobRequest::sql("SELECT * FROM orders");
-    req_leaf.inputs.insert("orders".into(), j1.job_id);
+    req_leaf.inputs.insert("orders".into(), j1.job_id.clone());
     let err = control
         .jobs
         .submit(control.clone(), req_leaf)
@@ -327,7 +327,9 @@ async fn request_workspace_can_only_tighten_never_raise_server_input_limits() {
         .unwrap();
     let j_small = wait_job(&control, j_small.job_id).await;
     let mut req_tighten = JobRequest::sql("SELECT COUNT(*) FROM cell_1");
-    req_tighten.inputs.insert("cell_1".into(), j_small.job_id);
+    req_tighten
+        .inputs
+        .insert("cell_1".into(), j_small.job_id.clone());
     req_tighten.workspace = Some(
         WorkspaceSpec::parse(
             "set max_cell_input_rows = 2",
@@ -348,7 +350,9 @@ async fn request_workspace_can_only_tighten_never_raise_server_input_limits() {
     // Duplicate aliases pointing to the SAME job_id count rows/bytes only ONCE!
     let mut req_dedup =
         JobRequest::sql("SELECT COUNT(*) FROM cell_1 JOIN my_rows ON cell_1.i = my_rows.i");
-    req_dedup.inputs.insert("cell_1".into(), j_small.job_id);
+    req_dedup
+        .inputs
+        .insert("cell_1".into(), j_small.job_id.clone());
     req_dedup.inputs.insert("my_rows".into(), j_small.job_id);
     let j_dedup = control.jobs.submit(control.clone(), req_dedup).unwrap();
     let j_dedup = wait_job(&control, j_dedup.job_id).await;
@@ -390,7 +394,7 @@ async fn byte_limits_unknown_bytes_and_cumulative_multi_input_caps_are_enforced(
 
     // Clear recorded `result.total_bytes` on j1 to prove unknown total_bytes does NOT bypass
     // byte cap!
-    let mut rec1 = store.get(j1.job_id).unwrap();
+    let mut rec1 = store.get(&j1.job_id).unwrap();
     rec1.result.total_bytes = None;
     store.update(&rec1).unwrap();
 
@@ -487,7 +491,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
     )
     .await;
     assert!(
-        store.get(j1.job_id).is_none(),
+        store.get(&j1.job_id).is_none(),
         "j1 should be evicted from store(cap=2)"
     );
 
@@ -501,11 +505,11 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
     assert_eq!(err.code.http_status(), 410);
 
     // 2. Upstream job in FAILED state -> rejected.
-    let mut failed_rec = store.get(j3.job_id).unwrap();
+    let mut failed_rec = store.get(&j3.job_id).unwrap();
     failed_rec.state = JobState::Failed;
     store.update(&failed_rec).unwrap();
     let mut req_failed = JobRequest::sql("SELECT * FROM cell_1");
-    req_failed.inputs.insert("cell_1".into(), j3.job_id);
+    req_failed.inputs.insert("cell_1".into(), j3.job_id.clone());
     let err = control
         .jobs
         .submit(control.clone(), req_failed)
@@ -513,7 +517,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
     assert!(err.message.contains("expected SUCCEEDED"));
 
     // 3. Upstream job in RUNNING state -> rejected.
-    let mut running_rec = store.get(j3.job_id).unwrap();
+    let mut running_rec = store.get(&j3.job_id).unwrap();
     running_rec.state = JobState::Running;
     store.update(&running_rec).unwrap();
     let mut req_running = JobRequest::sql("SELECT * FROM cell_1");
@@ -554,7 +558,9 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
         .clone()
         .with_tenant(crate::parse_tenant(Some("tenant-b"), None).unwrap());
     let mut req_xtenant = JobRequest::sql("SELECT * FROM cell_1");
-    req_xtenant.inputs.insert("cell_1".into(), ja.job_id);
+    req_xtenant
+        .inputs
+        .insert("cell_1".into(), ja.job_id.clone());
     let err = control2
         .jobs
         .submit(tenant_b, req_xtenant)

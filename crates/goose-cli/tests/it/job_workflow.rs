@@ -39,7 +39,7 @@ fn command(home: &Path) -> Command {
 }
 
 async fn result_rows(url: &str, job: &Value) -> Value {
-    let id = job["job_id"].as_u64().unwrap();
+    let id = job["job_id"].as_str().unwrap();
     let result = http_request(
         "GET",
         &format!("{url}/{id}/results"),
@@ -129,10 +129,10 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
     };
     let job_id = run(&["sql", "--detach", "SELECT 42 AS n /* ; */; -- done"]);
     let id = job_id.trim();
-    let numeric: u64 = id.parse().unwrap();
+    assert!(id.starts_with("job_"));
     let wait: Value = serde_json::from_str(&run(&["job", "--no-config", "wait", id])).unwrap();
     assert_eq!(wait["state"], "SUCCEEDED");
-    assert_eq!(wait["job_id"], numeric);
+    assert_eq!(wait["job_id"], id);
     let status: Value = serde_json::from_str(&run(&[
         "job",
         "show",
@@ -142,14 +142,14 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
         &endpoint,
     ]))
     .unwrap();
-    assert_eq!(status["job_id"], numeric);
+    assert_eq!(status["job_id"], id);
     let list: Value = serde_json::from_str(&run(&["job", "ls"])).unwrap();
     assert!(
         list["jobs"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|j| j["job_id"] == numeric)
+            .any(|j| j["job_id"] == id)
     );
     assert_eq!(
         run(&["job", "result", id, "--format", "jsonl"]).trim(),
@@ -161,7 +161,7 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
         "SELECT SUM(a.i * b.i) FROM range(100000) a(i) CROSS JOIN range(100000) b(i)",
     ]);
     let cancelled: Value = serde_json::from_str(&run(&["job", "cancel", pending.trim()])).unwrap();
-    assert_eq!(cancelled["job_id"], pending.trim().parse::<u64>().unwrap());
+    assert_eq!(cancelled["job_id"], pending.trim());
     let mut waiter = ServerGuard(
         command(&home.0)
             .env("GOOSE_ENDPOINT", &endpoint)
@@ -244,7 +244,7 @@ async fn job_result_reports_expiry_after_result_file_is_removed() {
     .await
     .unwrap();
     let job: Value = serde_json::from_slice(&submitted.body).unwrap();
-    let id = job["job_id"].as_u64().unwrap().to_string();
+    let id = job["job_id"].as_str().unwrap().to_string();
     let run = |op| {
         command(&home.0)
             .env("GOOSE_ENDPOINT", &endpoint)
@@ -466,7 +466,8 @@ async fn control_c_cancels_remote_sql_job() {
             .unwrap()
             .iter()
             .find(|job| job["sql"] == sql)
-            .and_then(|job| job["job_id"].as_u64());
+            .and_then(|job| job["job_id"].as_str())
+            .map(str::to_owned);
         if id.is_some() {
             break;
         }
@@ -834,7 +835,7 @@ quota = { max_memory_bytes = 671088640 }
             );
             assert_eq!(stage["effective_bytes"], json!([effective * MIB]));
         }
-        let id = record["job_id"].as_u64().unwrap();
+        let id = record["job_id"].as_str().unwrap();
         let result = http_request(
             "GET",
             &format!("{jobs}/{id}/results"),
@@ -975,7 +976,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         "SELECT x, x * 2 AS doubled FROM range(0, 20) t(x) ORDER BY x",
     ])))
     .unwrap();
-    let job_id = detached["job_id"].as_u64().unwrap().to_string();
+    let job_id = detached["job_id"].as_str().unwrap().to_string();
     assert_eq!(detached["coordinator_id"], coordinator_id);
 
     // Compact `goose job wait` omits bulky plans/profiles by default.

@@ -176,9 +176,12 @@ class _BoundedSource:
         self._source.close()
 
 
+_JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def _validate_job_reference(job_id, coordinator_id):
-    if type(job_id) is not int or not 0 < job_id < 1 << 64:
-        raise ValueError("Expected a positive job ID")
+    if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+        raise ValueError("Expected a valid job ID")
     if not isinstance(coordinator_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id):
         raise ValueError("Expected a coordinator ID")
 
@@ -190,7 +193,7 @@ def _job_record(data):
     except ValueError:
         record = None
     if (not isinstance(record, dict) or not isinstance(record.get("state"), str)
-            or type(record.get("job_id")) is not int):
+            or not isinstance(record.get("job_id"), str) or not _JOB_ID.fullmatch(record["job_id"])):
         raise GooseError("Invalid job record from the coordinator")
     return record
 
@@ -437,7 +440,7 @@ class RemoteJob(Job):
     def __init__(self, session, record, *, stream=False):
         self._stream = stream
         self._session, self._record = session, record
-        self.job_id = int(record["job_id"])
+        self.job_id = record["job_id"]
         self._coordinator = record.get("coordinator_id") or session._coordinator
 
     def _request(self, method, suffix="", **kwargs):

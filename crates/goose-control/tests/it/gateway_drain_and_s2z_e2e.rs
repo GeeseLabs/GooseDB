@@ -147,7 +147,7 @@ async fn active_coordinators_keep_http_batches_isolated() {
                 String::from_utf8_lossy(&response.body)
             );
             let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-            let page = crate::common::job_rows(&url, body["job_id"].as_u64().unwrap(), &auth).await;
+            let page = crate::common::job_rows(&url, body["job_id"].as_str().unwrap(), &auth).await;
             let rows = page.as_array().unwrap();
             assert!(rows.iter().any(|r| r[0] == "shared"));
             assert_eq!(rows.iter().any(|r| r[0] == "private_data"), with_workspace);

@@ -140,11 +140,11 @@ export const api = {
   tableMaintenance(name: string, signal?: AbortSignal): Promise<TableMaintenanceReport> {
     return requestJson(`/api/v1/tables/${encodeURIComponent(name)}/maintenance`, { signal });
   },
-  queries(limit = 30, signal?: AbortSignal): Promise<{ queries: QueryRecord[] }> {
-    return requestJson(`/api/v1/queries?limit=${limit}`, { signal });
+  queries(limit = 30, signal?: AbortSignal, cursor?: string): Promise<{ queries: QueryRecord[]; next_cursor?: string | null }> {
+    return requestJson(`/api/v1/queries?limit=${limit}${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`, { signal });
   },
-  jobs(limit = 1000, signal?: AbortSignal): Promise<JobsListResponse> {
-    return requestJson(`/api/v1/jobs?limit=${limit}`, { signal });
+  jobs(limit = 1000, signal?: AbortSignal, cursor?: string): Promise<JobsListResponse> {
+    return requestJson(`/api/v1/jobs?limit=${limit}${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`, { signal });
   },
   submitJob(
     body: {
@@ -156,7 +156,7 @@ export const api = {
       timeout_ms?: number;
       memory_limit?: number;
       max_scan_bytes?: number;
-      inputs?: Record<string, number>;
+      inputs?: Record<string, string>;
     },
     signal?: AbortSignal,
   ): Promise<JobRecord> {
@@ -167,10 +167,10 @@ export const api = {
       signal,
     });
   },
-  pollJob(jobId: number, waitMs = 1000, signal?: AbortSignal): Promise<JobRecord> {
+  pollJob(jobId: string, waitMs = 1000, signal?: AbortSignal): Promise<JobRecord> {
     return requestJson(`/api/v1/jobs/${jobId}?wait_ms=${waitMs}`, { signal });
   },
-  cancelJob(jobId: number): Promise<JobRecord> {
+  cancelJob(jobId: string): Promise<JobRecord> {
     return requestJson(`/api/v1/jobs/${jobId}`, { method: "DELETE" });
   },
   validateWorkspace(dsl: string, signal?: AbortSignal): Promise<WorkspaceValidationResponse> {
@@ -191,17 +191,19 @@ export const api = {
     name: string,
     content: string,
     signal?: AbortSignal,
-  ): Promise<{ name: string; updated_at_ms: number; size_bytes: number }> {
+    ifMatch?: string,
+  ): Promise<{ name: string; etag: string; updated_at_ms: number; size_bytes: number }> {
     return requestJson(`/api/v1/notebooks/${encodeURIComponent(name)}`, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(ifMatch != null && { "If-Match": ifMatch }) },
       body: JSON.stringify({ content }),
       signal,
     });
   },
-  deleteNotebook(name: string, signal?: AbortSignal): Promise<{ deleted: boolean; name: string }> {
+  deleteNotebook(name: string, signal?: AbortSignal, ifMatch?: string): Promise<{ deleted: boolean; name: string }> {
     return requestJson(`/api/v1/notebooks/${encodeURIComponent(name)}`, {
       method: "DELETE",
+      headers: ifMatch != null ? { "If-Match": ifMatch } : undefined,
       signal,
     });
   },
@@ -217,7 +219,7 @@ export const api = {
     });
   },
   jobResultRows(
-    jobId: number,
+    jobId: string,
     offset: number,
     limit: number,
     signal?: AbortSignal,
@@ -228,7 +230,7 @@ export const api = {
     });
   },
   jobResultView(
-    jobId: number,
+    jobId: string,
     offset: number,
     limit: number,
     view: ResultViewQuery,
@@ -250,7 +252,7 @@ export const api = {
     });
   },
   jobColumnStats(
-    jobId: number,
+    jobId: string,
     signal?: AbortSignal,
     filters?: ResultFilterSpec[],
   ): Promise<JobColumnStatsResponse> {
@@ -271,7 +273,7 @@ export const api = {
     });
   },
   jobResultChunk(
-    jobId: number,
+    jobId: string,
     chunk: number,
     limit: number,
     signal?: AbortSignal,
@@ -282,7 +284,7 @@ export const api = {
     });
   },
   async exportJobResults(
-    jobId: number,
+    jobId: string,
     format: "csv" | "tsv" | "jsonl" | "json",
     view?: ResultViewQuery | null,
   ): Promise<Blob> {

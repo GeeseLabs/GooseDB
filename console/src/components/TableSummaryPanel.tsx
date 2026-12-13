@@ -43,7 +43,7 @@ type SummaryTab = "profile" | "preview" | "definition";
 
 interface InFlightHandle {
   controller: AbortController;
-  jobId: number | null;
+  jobId: string | null;
 }
 
 interface TableSummaryPanelProps {

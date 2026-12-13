@@ -482,6 +482,7 @@ fn reason_phrase(status: u16) -> &'static str {
         406 => "Not Acceptable",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        412 => "Precondition Failed",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",

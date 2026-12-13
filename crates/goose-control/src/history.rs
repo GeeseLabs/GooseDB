@@ -15,8 +15,6 @@
 mod task_tails;
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
 
 use goose_exec::ExecutionProfile;
@@ -182,7 +180,7 @@ pub struct QueryRecord {
     pub tenant_id: String,
     #[serde(default = "default_tenant_weight")]
     pub tenant_weight: u32,
-    pub query_id: u64,
+    pub query_id: String,
     pub sql: String,
     pub status: QueryStatus,
     pub routing_mode: RoutingMode,
@@ -210,7 +208,6 @@ pub(crate) fn default_tenant_weight() -> u32 {
 }
 
 pub struct QueryHistory {
-    next_id: AtomicU64,
     max_entries: usize,
     entries: Mutex<VecDeque<QueryRecord>>,
 }
@@ -218,27 +215,23 @@ pub struct QueryHistory {
 impl QueryHistory {
     pub fn new(max_entries: usize) -> Self {
         Self {
-            next_id: AtomicU64::new(1),
             max_entries: max_entries.max(1),
             entries: Mutex::new(VecDeque::with_capacity(max_entries.min(512))),
         }
     }
 
-    pub(crate) fn resume_after(&self, id: u64) {
-        self.next_id
-            .fetch_max(id.saturating_add(1), Ordering::Relaxed);
-    }
-
-    pub fn next_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
+    pub fn next_id(&self) -> String {
+        crate::jobs::new_job_id()
     }
 
     pub fn record(&self, rec: QueryRecord) {
         let mut guard = self.entries.lock();
-        if guard.len() >= self.max_entries {
+        // Completion can race submission. Keep the ring ordered by ID for stable cursors.
+        let pos = guard.partition_point(|r| r.query_id < rec.query_id);
+        guard.insert(pos, rec);
+        if guard.len() > self.max_entries {
             guard.pop_front();
         }
-        guard.push_back(rec);
     }
 
     /// Returns records newest-first, up to `limit` entries.
@@ -246,17 +239,27 @@ impl QueryHistory {
         self.list_for_tenant(limit, None)
     }
     pub(crate) fn list_for_tenant(&self, limit: usize, tenant: Option<&str>) -> Vec<QueryRecord> {
+        self.page(limit, tenant, None)
+    }
+
+    pub(crate) fn page(
+        &self,
+        limit: usize,
+        tenant: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Vec<QueryRecord> {
         self.entries
             .lock()
             .iter()
             .rev()
+            .filter(|r| cursor.is_none_or(|id| r.query_id.as_str() < id))
             .filter(|r| tenant.is_none_or(|id| id == r.tenant_id))
             .take(limit)
             .cloned()
             .collect()
     }
 
-    pub fn get(&self, query_id: u64) -> Option<QueryRecord> {
+    pub fn get(&self, query_id: &str) -> Option<QueryRecord> {
         let guard = self.entries.lock();
         guard.iter().rev().find(|r| r.query_id == query_id).cloned()
     }

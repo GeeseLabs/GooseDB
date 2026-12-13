@@ -135,7 +135,7 @@ function NotebookCellItem({
   onCancel: () => void;
   onMove: (delta: -1 | 1) => void;
   onDelete: () => void;
-  onExportCsv: (jobId: number, view?: ResultViewQuery | null) => void;
+  onExportCsv: (jobId: string, view?: ResultViewQuery | null) => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }) {
   const editorRef = useRef<SqlEditorHandle | null>(null);
@@ -493,7 +493,7 @@ export function NotebookCellsView({
   onAddCell: (kind?: NotebookCellKind) => void;
   onMoveCell: (cellId: string, delta: -1 | 1) => void;
   onDeleteCell: (cellId: string) => void;
-  onExportCsv: (jobId: number, view?: ResultViewQuery | null) => void;
+  onExportCsv: (jobId: string, view?: ResultViewQuery | null) => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }) {
   const [libraryOpen, setLibraryOpen] = useState(false);

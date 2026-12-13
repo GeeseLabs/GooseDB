@@ -607,25 +607,42 @@ impl std::fmt::Debug for JobArgs {
     }
 }
 
+fn parse_job_id(id: &str) -> Result<String, &'static str> {
+    goose_control::jobs::is_valid_job_id(id)
+        .then(|| id.to_owned())
+        .ok_or("Expected a valid job ID")
+}
+
 #[derive(Debug, Subcommand)]
 pub enum JobCommand {
     /// List recent jobs visible to the caller
     Ls,
     /// Print job metadata as JSON
-    Show { id: u64 },
+    Show {
+        #[arg(value_parser = parse_job_id)]
+        id: String,
+    },
     /// Wait until the job finishes and print its status
-    Wait { id: u64 },
+    Wait {
+        #[arg(value_parser = parse_job_id)]
+        id: String,
+    },
     /// Request cancellation of a job
-    Cancel { id: u64 },
+    Cancel {
+        #[arg(value_parser = parse_job_id)]
+        id: String,
+    },
     /// Wait for the result and write it in the selected format
     Result {
-        id: u64,
+        #[arg(value_parser = parse_job_id)]
+        id: String,
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
     },
     /// Fetch a bounded page of a retained job result
     Preview {
-        id: u64,
+        #[arg(value_parser = parse_job_id)]
+        id: String,
         /// Maximum rows to return (default 10)
         #[arg(long, default_value_t = 10)]
         limit: usize,

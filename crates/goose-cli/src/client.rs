@@ -104,12 +104,12 @@ impl RemoteCatalogCache {
 const COORDINATOR_HEADER: &str = "X-Goose-Coordinator-Id";
 
 pub(crate) struct JobRef {
-    pub id: u64,
+    pub id: String,
     pub coordinator: Option<String>,
 }
 
-impl From<u64> for JobRef {
-    fn from(id: u64) -> Self {
+impl From<String> for JobRef {
+    fn from(id: String) -> Self {
         Self {
             id,
             coordinator: None,
@@ -296,7 +296,7 @@ impl Remote {
                     reference.coordinator.as_deref(),
                 )
                 .await?;
-            if j["job_id"].as_u64() != Some(reference.id)
+            if j["job_id"].as_str() != Some(reference.id.as_str())
                 || reference
                     .coordinator
                     .as_ref()
@@ -427,7 +427,7 @@ impl Remote {
     pub(crate) async fn submit_with_inputs(
         &self,
         sql: &str,
-        inputs: &std::collections::BTreeMap<String, u64>,
+        inputs: &std::collections::BTreeMap<String, String>,
         coordinator_id: Option<&str>,
     ) -> exn::Result<JobRef, CliError> {
         let mut body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
@@ -439,8 +439,10 @@ impl Remote {
             .await?;
         Ok(JobRef {
             id: record["job_id"]
-                .as_u64()
-                .ok_or_else(|| CliError::internal("Missing job ID"))?,
+                .as_str()
+                .filter(|id| goose_control::jobs::is_valid_job_id(id))
+                .ok_or_else(|| CliError::internal("Missing or invalid job ID"))?
+                .to_owned(),
             coordinator: record["coordinator_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -451,7 +453,7 @@ impl Remote {
     pub(crate) async fn query_timed_with_inputs(
         &self,
         sql: &str,
-        inputs: &std::collections::BTreeMap<String, u64>,
+        inputs: &std::collections::BTreeMap<String, String>,
         coordinator_id: Option<&str>,
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
@@ -951,7 +953,7 @@ mod workspace_edits {
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
-                assert!(line.starts_with(&format!("{method} /api/v1/jobs/7")));
+                assert!(line.starts_with(&format!("{method} /api/v1/jobs/job_7")));
                 let mut pinned = false;
                 loop {
                     line.clear();
@@ -971,7 +973,7 @@ mod workspace_edits {
         });
         let remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None).unwrap();
         let reference = JobRef {
-            id: 7,
+            id: "job_7".into(),
             coordinator: Some("one".into()),
         };
         let error = remote.wait(&reference, false).await.unwrap_err();
@@ -1019,7 +1021,10 @@ mod workspace_edits {
                 } else {
                     assert!(first.starts_with("POST /api/v1/jobs "));
                     submissions.push(body["workspace"]["settings"]["stage_execution_mode"].clone());
-                    ("200 OK", json!({"job_id":submissions.len()}))
+                    (
+                        "200 OK",
+                        json!({"job_id":format!("job_{}", submissions.len())}),
+                    )
                 };
                 let reply = response.to_string();
                 let wire = format!(

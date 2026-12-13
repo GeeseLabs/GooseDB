@@ -99,7 +99,7 @@ class RemoteHttpTest(unittest.TestCase):
         return coordinator
 
     def test_compute_provider_separates_new_work_from_reattachment(self):
-        record = {"job_id": 7, "state": "SUCCEEDED", "coordinator_id": "old"}
+        record = {"job_id": "job_7", "state": "SUCCEEDED", "coordinator_id": "old"}
         old = self.serve(lambda h, _: send(h, 200, record))
         new = self.serve(lambda h, _: send(h, 200, dict(record, coordinator_id="new")))
         calls = []
@@ -114,15 +114,15 @@ class RemoteHttpTest(unittest.TestCase):
                 return goose.connect(old.url, token="original-reader")
 
         with goose.connect(workspace='mount prod remote "pool"', compute={"pool": Provider()}) as db:
-            for bad_id, owner in [(False, "old"), (7, None), (7, "invalid\n")]:
+            for bad_id, owner in [(False, "old"), (7, "old"), ("job_7", None), ("job_7", "invalid\n")]:
                 with self.assertRaises(ValueError):
                     db.resume("pool", bad_id, coordinator_id=owner)
             self.assertEqual(calls, [])
-            original = db.resume("pool", 7, coordinator_id="old")
-            self.assertEqual(original.reference, {"job_id": 7, "coordinator_id": "old"})
+            original = db.resume("pool", "job_7", coordinator_id="old")
+            self.assertEqual(original.reference, {"job_id": "job_7", "coordinator_id": "old"})
             self.assertEqual(db.submit("SELECT * FROM prod.x").reference["coordinator_id"], "new")
             with self.assertRaisesRegex(goose.GooseError, "coordinator"):
-                db.resume("pool", 7, coordinator_id="gone")
+                db.resume("pool", "job_7", coordinator_id="gone")
         self.assertEqual(calls, [("attach", "old"), "acquire", ("attach", "gone")])
         self.assertEqual([r[0] for r in old.requests], ["GET", "GET"])
         self.assertEqual(old.requests[0][2]["Authorization"], "Bearer original-reader")
@@ -131,7 +131,7 @@ class RemoteHttpTest(unittest.TestCase):
         self.assertEqual(new.requests[0][2]["Authorization"], "Bearer new-reader")
 
     def test_concurrent_first_queries_share_startup_but_not_session_state(self):
-        api = self.serve(lambda h, _: send(h, 200, {"job_id": 7, "state": "SUCCEEDED"}))
+        api = self.serve(lambda h, _: send(h, 200, {"job_id": "job_7", "state": "SUCCEEDED"}))
         events = []
 
         @contextmanager
@@ -189,7 +189,7 @@ class RemoteHttpTest(unittest.TestCase):
             if handler.headers.get("Authorization") == "Bearer expired":
                 send(handler, 401, {"error": "expired"})
             else:
-                send(handler, 200, {"job_id": 7, "state": "RUNNING", "coordinator_id": "east"})
+                send(handler, 200, {"job_id": "job_7", "state": "RUNNING", "coordinator_id": "east"})
 
         api = self.serve(reply)
         credentials = iter(["first", "second", "expired"])
@@ -200,7 +200,7 @@ class RemoteHttpTest(unittest.TestCase):
             job.cancel()
             with self.assertRaisesRegex(goose.GooseError, "401"):
                 db.submit("SELECT * FROM prod.x")
-            self.assertEqual(job.reference, {"job_id": 7, "coordinator_id": "east"})
+            self.assertEqual(job.reference, {"job_id": "job_7", "coordinator_id": "east"})
         self.assertEqual([(r[0], r[2].get("Authorization")) for r in api.requests], [
             ("POST", "Bearer first"), ("DELETE", "Bearer second"), ("POST", "Bearer expired")])
 
@@ -237,7 +237,7 @@ class RemoteHttpTest(unittest.TestCase):
 
     def test_routed_submission_projects_the_workspace_and_parameters(self):
         coordinator = self.serve(lambda h, _: send(h, 200, {
-            "job_id": 7, "state": "SUCCEEDED", "coordinator_id": "sg-1"}))
+            "job_id": "job_7", "state": "SUCCEEDED", "coordinator_id": "sg-1"}))
         workspace = """
             mount prod remote "sg"
             mount raw directory "./local-files"
@@ -254,7 +254,7 @@ class RemoteHttpTest(unittest.TestCase):
                 db.sql("DROP TABLE prod.x")
             self.assertEqual(coordinator.requests, [])
             job = db.submit("SELECT $n FROM prod.x", {"n": 7, "unused": "do-not-forward"})
-            self.assertEqual(job.reference, {"job_id": 7, "coordinator_id": "sg-1"})
+            self.assertEqual(job.reference, {"job_id": "job_7", "coordinator_id": "sg-1"})
         self.assertEqual(len(coordinator.requests), 1)
         method, path, headers, body = coordinator.requests[0]
         self.assertEqual((method, path), ("POST", "/api/v1/jobs"))
@@ -264,13 +264,13 @@ class RemoteHttpTest(unittest.TestCase):
 
     def test_resume_checks_both_ids_before_fetching_rows(self):
         coordinator = self.serve(lambda h, _: send(h, 200, {
-            "job_id": 5, "state": "SUCCEEDED", "coordinator_id": "original"}))
+            "job_id": "job_5", "state": "SUCCEEDED", "coordinator_id": "original"}))
         with goose.connect(coordinator.url) as db:
-            for job_id, affinity in [(5, "stale"), (7, "original")]:
+            for job_id, affinity in [("job_5", "stale"), ("job_7", "original")]:
                 with self.assertRaisesRegex(goose.GooseError, "coordinator"):
                     db.resume(job_id, coordinator_id=affinity)
             with self.assertRaises(ValueError):
-                db.resume(1, coordinator_id="bad\nheader")
+                db.resume("job_1", coordinator_id="bad\nheader")
         self.assertEqual([r[0] for r in coordinator.requests], ["GET", "GET"])
         self.assertEqual(coordinator.requests[0][2]["X-Goose-Coordinator-Id"], "stale")
 
@@ -296,9 +296,9 @@ class RemoteHttpTest(unittest.TestCase):
                 self.assertEqual(error.code, code)
 
     def test_malformed_job_records_raise_goose_error(self):
-        for body in (b"", b"not json", b"[]", b"null", b'{"job_id": 1}', b'{"state": "RUNNING"}',
-                     b'{"job_id": true, "state": "RUNNING"}', b'{"job_id": "7", "state": "RUNNING"}',
-                     b'{"job_id": 7, "state": null}', b"\xff\xfe"):
+        for body in (b"", b"not json", b"[]", b"null", b'{"job_id": "job_1"}', b'{"state": "RUNNING"}',
+                     b'{"job_id": true, "state": "RUNNING"}', b'{"job_id": 7, "state": "RUNNING"}',
+                     b'{"job_id": "../bad", "state": "RUNNING"}', b'{"job_id": "job_7", "state": null}', b"\xff\xfe"):
             with self.subTest(body=body):
                 coordinator = self.serve(lambda h, _, b=body: send(h, 200, b))
                 with goose.connect(coordinator.url) as db:
@@ -315,7 +315,7 @@ class RemoteHttpTest(unittest.TestCase):
 
     def test_wait_timeout_bounds_long_polls(self):
         def reply(handler, _):
-            send(handler, 200, {"job_id": 4, "state": "RUNNING", "progress": {}})
+            send(handler, 200, {"job_id": "job_4", "state": "RUNNING", "progress": {}})
         coordinator = self.serve(reply)
         with goose.connect(coordinator.url) as db:
             job = db.submit("SELECT 1")
@@ -326,7 +326,7 @@ class RemoteHttpTest(unittest.TestCase):
         polls = [urlsplit(path) for method, path, _, _ in coordinator.requests if method == "GET"]
         self.assertTrue(polls)
         for poll in polls:
-            self.assertEqual(poll.path, "/api/v1/jobs/4")
+            self.assertEqual(poll.path, "/api/v1/jobs/job_4")
             self.assertLessEqual(int(parse_qs(poll.query)["wait_ms"][0]), 150)
 
     def test_cancel_failure_and_coordinator_affinity(self):
@@ -335,11 +335,11 @@ class RemoteHttpTest(unittest.TestCase):
         def reply(handler, _):
             headers = [("X-Goose-Coordinator-Id", state["coordinator"])]
             if handler.command == "DELETE":
-                send(handler, 200, {"job_id": 9, "state": "CANCELLED"}, headers=headers)
+                send(handler, 200, {"job_id": "job_9", "state": "CANCELLED"}, headers=headers)
             elif handler.command == "GET" and "fail" in state:
-                send(handler, 200, {"job_id": 9, "state": "FAILED", "error": "division by zero"}, headers=headers)
+                send(handler, 200, {"job_id": "job_9", "state": "FAILED", "error": "division by zero"}, headers=headers)
             else:
-                send(handler, 200, {"job_id": 9, "state": "RUNNING", "progress": {"rows": 1}}, headers=headers)
+                send(handler, 200, {"job_id": "job_9", "state": "RUNNING", "progress": {"rows": 1}}, headers=headers)
 
         coordinator = self.serve(reply)
         with goose.connect(coordinator.url, token="secret", tenant_id="team-a") as db:
@@ -363,7 +363,7 @@ class RemoteHttpTest(unittest.TestCase):
                 self.assertEqual(headers["X-Goose-Coordinator-Id"], "c1")
 
     def test_parameters_are_typed_and_validated_before_sending(self):
-        coordinator = self.serve(lambda h, _: send(h, 200, {"job_id": 1, "state": "RUNNING"}))
+        coordinator = self.serve(lambda h, _: send(h, 200, {"job_id": "job_1", "state": "RUNNING"}))
         stamp = datetime(2024, 2, 29, 23, 30, tzinfo=timezone(timedelta(hours=-2)))
         with goose.connect(coordinator.url) as db:
             for bad in (math.nan, math.inf, -math.inf, Decimal("NaN"), Decimal("Infinity")):
@@ -399,10 +399,10 @@ class RemoteHttpTest(unittest.TestCase):
 
     def test_unexpected_result_media_type(self):
         def reply(handler, _):
-            if handler.path.startswith("/api/v1/jobs/2/results"):
+            if handler.path.startswith("/api/v1/jobs/job_2/results"):
                 send(handler, 200, b"{}", content_type="application/json")
             else:
-                send(handler, 200, {"job_id": 2, "state": "SUCCEEDED"})
+                send(handler, 200, {"job_id": "job_2", "state": "SUCCEEDED"})
         coordinator = self.serve(reply)
         with goose.connect(coordinator.url) as db:
             with self.assertRaisesRegex(goose.GooseError, "Expected an Arrow IPC result"):
@@ -421,7 +421,7 @@ class RemoteArrowTest(unittest.TestCase):
             if "/results" in handler.path:
                 send(handler, 200, payload, content_type="application/vnd.apache.arrow.stream")
             else:
-                send(handler, 200, {"job_id": 3, "state": "SUCCEEDED"})
+                send(handler, 200, {"job_id": "job_3", "state": "SUCCEEDED"})
         coordinator = Coordinator(reply)
         self.addCleanup(coordinator.close)
         return goose.connect(coordinator.url)

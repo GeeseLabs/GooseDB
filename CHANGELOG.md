@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- **Breaking change**. Store `job_id` and `query_id` as opaque strings in HTTP clients, CLI scripts and SDK integrations. Job and query lists now support cursor pagination. Notebook clients can use `ETag` and `If-Match` to prevent overwriting concurrent edits.
 - Pre-join aggregation costing now bounds joined dimension column NDVs for composite `DISTINCT` keys and applies exponential backoff (enabling pre-join deduplication below large dimension joins across all sales channels without double-attenuating filtered fact scans), and accounts for dictionary-encoded small dimension lookups in local mode to avoid inflating partial group tables before tiny dimensions.
 - `SUBSTRING(col, 1, k) IN (...)` filter evaluation now extends the `StringView` prefix fast path to prefixes up to 12 bytes (up from 4 bytes), avoiding per-row substring allocation by reading inline strings directly from `StringView` words and pre-filtering out-of-line strings by their 4-byte prefix.
 - Uncorrelated fixed-width scalar subquery joins (`JoinType::Single` with no join keys or residual predicate over known-cardinality probe streams) now lazily append a `Vector::Constant` column directly onto the probe `BatchStream` without compacting probe batches, expanding flat scalar columns, or buffering through a `SpillableBatchBuffer`.

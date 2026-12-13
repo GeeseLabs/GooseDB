@@ -19,6 +19,8 @@ mod store;
 pub(crate) mod view;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -47,6 +49,55 @@ use crate::QueryExecutionResponse;
 use crate::RboTraceDto;
 use crate::RoutingMode;
 use crate::now_epoch_ms;
+
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Share one monotonic sequence across all coordinators in this process.
+pub fn new_job_id() -> String {
+    static STATE: Mutex<(u64, u16, u64)> = Mutex::new((0, 0, 0));
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let now = now_epoch_ms();
+    let mut state = STATE.lock();
+    let (last_ms, hi, lo) = &mut *state;
+    if now > *last_ms || (*last_ms, *hi, *lo) == (0, 0, 0) {
+        let time = goose_ir::GlobalContext::current().now_system_time();
+        let mut hash = blake3::Hasher::new();
+        // Include a random seed even if two hosts report identical clocks and process IDs.
+        hash.update(&RandomState::new().hash_one(time).to_le_bytes());
+        hash.update(&std::process::id().to_le_bytes());
+        hash.update(&SEQUENCE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        hash.update(goose_io::new_run_id().as_bytes());
+        let digest = hash.finalize();
+        *last_ms = now;
+        *hi = u16::from_be_bytes(digest.as_bytes()[..2].try_into().unwrap());
+        *lo = u64::from_be_bytes(digest.as_bytes()[2..10].try_into().unwrap());
+    } else {
+        *lo = lo.wrapping_add(1);
+        if *lo == 0 {
+            *hi = hi.wrapping_add(1);
+            if *hi == 0 {
+                *last_ms += 1;
+            }
+        }
+    }
+    let bits = (u128::from(*last_ms) << 80) | (u128::from(*hi) << 64) | u128::from(*lo);
+    drop(state);
+    let mut id = String::with_capacity(30);
+    id.push_str("job_");
+    for shift in (0..26).rev() {
+        id.push(CROCKFORD[((bits >> (shift * 5)) & 31) as usize] as char);
+    }
+    id
+}
+
+pub fn is_valid_job_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
 
 #[derive(Clone)]
 pub struct BearerToken {
@@ -121,7 +172,7 @@ pub struct JobRequest {
     /// Optional upstream materialized job results bound as read-only cell tables (`alias ->
     /// job_id`).
     #[serde(default)]
-    pub inputs: BTreeMap<String, u64>,
+    pub inputs: BTreeMap<String, String>,
 }
 pub(super) fn parse_remote_workspace(
     value: Value,
@@ -314,7 +365,7 @@ pub struct JobRecord {
     pub tenant_id: String,
     #[serde(default = "crate::history::default_tenant_weight")]
     pub tenant_weight: u32,
-    pub job_id: u64,
+    pub job_id: String,
     pub sql: String,
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
@@ -428,7 +479,7 @@ impl JobRecord {
 }
 
 impl JobRecord {
-    fn new(id: u64, q: &JobRequest) -> Self {
+    fn new(id: String, q: &JobRequest) -> Self {
         Self {
             job_id: id,
             stage_execution_mode: None,
@@ -606,7 +657,7 @@ pub struct JobManager {
     pub options: JobOptions,
     results: Results,
     // This lock serializes idempotency lookup/creation and all state transitions.
-    active: Mutex<HashMap<u64, Active>>,
+    active: Mutex<HashMap<String, Active>>,
     preflight_finished: parking_lot::Condvar,
 }
 struct DurableAttempt {
@@ -655,7 +706,7 @@ impl Drop for Active {
 }
 struct JobReservation {
     manager: Arc<JobManager>,
-    id: u64,
+    id: String,
     published: bool,
 }
 
@@ -672,7 +723,7 @@ impl Drop for JobReservation {
             }
             let store = &self.manager.store;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Some(mut record) = store.get(self.id)
+                if let Some(mut record) = store.get(&self.id)
                     && !record.state.terminal()
                 {
                     record.finish(
@@ -838,7 +889,7 @@ impl JobManager {
             self.options.default_max_scan_bytes,
         ));
         active.insert(
-            job.job_id,
+            job.job_id.clone(),
             Active {
                 pool_wait: None,
                 tenant: req.tenant.id().into(),
@@ -859,7 +910,7 @@ impl JobManager {
         drop(active);
         let mut reservation = JobReservation {
             manager: self.clone(),
-            id: job.job_id,
+            id: job.job_id.clone(),
             published: false,
         };
         // Bind against the request's workspace outside the shared state lock. A failed
@@ -885,12 +936,14 @@ impl JobManager {
         }
         let timer = timeout.map(|ms| {
             let manager = Arc::downgrade(self);
-            let id = job.job_id;
+            let id = job.job_id.clone();
             runtime()
                 .spawn(control.global.scope(async move {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     if let Some(manager) = manager.upgrade() {
-                        match crate::spawn_blocking(move || manager.stop(id, TIMEOUT)).await {
+                        let timed_out = id.clone();
+                        match crate::spawn_blocking(move || manager.stop(&timed_out, TIMEOUT)).await
+                        {
                             Ok(Ok(_)) => {}
                             Ok(Err(err)) => {
                                 log::warn!("Failed to stop timed-out job {id}: {err}");
@@ -912,14 +965,14 @@ impl JobManager {
         }
         Ok((job, Some((reservation, prepared))))
     }
-    fn stop(&self, id: u64, reason: &'static str) -> exn::Result<JobRecord, ControlError> {
+    fn stop(&self, id: &str, reason: &'static str) -> exn::Result<JobRecord, ControlError> {
         let mut active = self.active.lock();
         let mut job = self
             .store
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
-        let cluster = active.get(&id).and_then(|a| a.cluster.upgrade());
-        if let Some(a) = active.get_mut(&id) {
+        let cluster = active.get(id).and_then(|a| a.cluster.upgrade());
+        if let Some(a) = active.get_mut(id) {
             a.reason.get_or_insert(reason);
             a.flag.store(true, Ordering::Release);
             if matches!(job.state, JobState::Queued | JobState::Provisioning) {
@@ -950,7 +1003,7 @@ impl JobManager {
             if let Some(active) = self.active.lock().get(&job.job_id) {
                 active.observe_pool_wait(&mut job.progress);
                 job.observe_scan(&active.budget);
-            } else if let Some(finished) = self.store.get(job.job_id) {
+            } else if let Some(finished) = self.store.get(&job.job_id) {
                 // Publication can complete after the caller reads the running record.
                 // The terminal record already contains the final observation.
                 job = finished;
@@ -958,8 +1011,8 @@ impl JobManager {
         }
         job.public()
     }
-    pub async fn wait(&self, id: u64, timeout: Duration) -> Option<JobRecord> {
-        let done = self.active.lock().get(&id).map(|a| a.done.clone());
+    pub async fn wait(&self, id: &str, timeout: Duration) -> Option<JobRecord> {
+        let done = self.active.lock().get(id).map(|a| a.done.clone());
         if let Some(done) = done {
             let _ = tokio::time::timeout(timeout, done.wait()).await;
         }
@@ -969,11 +1022,11 @@ impl JobManager {
     /// earlier failed attempt releases both inline batches and scratch files.
     pub(crate) fn root_output(
         &self,
-        id: u64,
+        id: &str,
         schema: &goose_ir::Schema,
     ) -> Option<goose_exec::engine::RootOutput> {
         let mut active = self.active.lock();
-        let job = active.get_mut(&id)?;
+        let job = active.get_mut(id)?;
         let schema = Arc::new(schema.clone());
         if let Some(stream) = job.live.clone() {
             return Some(Arc::new(move |mut batch| {
@@ -1010,9 +1063,9 @@ impl JobManager {
         }))
     }
 
-    pub(crate) fn emitted_rows(&self, id: u64) -> Option<usize> {
+    pub(crate) fn emitted_rows(&self, id: &str) -> Option<usize> {
         let active = self.active.lock();
-        let job = active.get(&id)?;
+        let job = active.get(id)?;
         if let Some(live) = &job.live {
             return Some(live.rows.load(Ordering::Acquire));
         }
@@ -1021,10 +1074,10 @@ impl JobManager {
             .map(|attempt| attempt.lock().writer.rows())
     }
 
-    pub(crate) fn live_output(&self, id: u64) -> Option<Arc<live::LiveArrow>> {
-        self.active.lock().get(&id)?.live.clone()
+    pub(crate) fn live_output(&self, id: &str) -> Option<Arc<live::LiveArrow>> {
+        self.active.lock().get(id)?.live.clone()
     }
-    pub fn cancel_job(&self, id: u64) -> exn::Result<JobRecord, ControlError> {
+    pub fn cancel_job(&self, id: &str) -> exn::Result<JobRecord, ControlError> {
         self.stop(id, CANCELLED)
     }
 
@@ -1223,17 +1276,20 @@ impl JobManager {
         };
         // Deduplicate cumulative row/byte accounting when multiple aliases (e.g. `cell_1` and
         // `orders_by_day`) reference the same upstream job_id.
-        let mut counted_jobs: std::collections::HashSet<u64> =
+        let mut counted_jobs: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(req.inputs.len());
         let mut bound_sources: Vec<(String, Arc<dyn goose_io::TableSource>)> =
             Vec::with_capacity(req.inputs.len());
 
-        for (alias, &upstream_id) in &req.inputs {
+        for (alias, upstream_id) in &req.inputs {
+            if !is_valid_job_id(upstream_id) {
+                exn::bail!(ControlError::invalid_sql("Invalid upstream job ID"));
+            }
             let Some(upstream) = self.store.get(upstream_id) else {
                 exn::bail!(ControlError::new(
                     goose_ir::ErrorCode::Expired,
                     format!(
-                        "Materialized result for cell '{alias}' (job #{upstream_id}) has expired or is no longer retained; re-run the upstream cell"
+                        "Materialized result for cell '{alias}' (job {upstream_id}) has expired or is no longer retained; re-run the upstream cell"
                     ),
                 ));
             };
@@ -1241,12 +1297,12 @@ impl JobManager {
                 || upstream.owner_subject != control.principal.subject
             {
                 exn::bail!(ControlError::access_denied(format!(
-                    "Upstream job #{upstream_id} for cell '{alias}' is not accessible to this caller"
+                    "Upstream job {upstream_id} for cell '{alias}' is not accessible to this caller"
                 )));
             }
             if upstream.state != JobState::Succeeded {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job #{upstream_id}) is in state {:?}, expected SUCCEEDED",
+                    "Upstream cell '{alias}' (job {upstream_id}) is in state {:?}, expected SUCCEEDED",
                     upstream.state
                 )));
             }
@@ -1257,18 +1313,18 @@ impl JobManager {
             }
             if rows > max_rows || total_rows > max_rows {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job #{upstream_id}: {rows} rows, cumulative {total_rows} rows) exceeds cell input row limit ({max_rows} rows). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_rows = ...`) or `goose serve --max-cell-input-rows`."
+                    "Upstream cell '{alias}' (job {upstream_id}: {rows} rows, cumulative {total_rows} rows) exceeds cell input row limit ({max_rows} rows). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_rows = ...`) or `goose serve --max-cell-input-rows`."
                 )));
             }
             let data = self.results.open(&upstream).map_err(|err| match err {
                 PageError::Expired => ControlError::new(
                     goose_ir::ErrorCode::Expired,
                     format!(
-                        "Materialized result for cell '{alias}' (job #{upstream_id}) has expired; re-run the upstream cell"
+                        "Materialized result for cell '{alias}' (job {upstream_id}) has expired; re-run the upstream cell"
                     ),
                 ),
                 PageError::Io(msg) => ControlError::internal(format!(
-                    "Cannot open materialized result for cell '{alias}' (job #{upstream_id}): {msg}"
+                    "Cannot open materialized result for cell '{alias}' (job {upstream_id}): {msg}"
                 )),
             })?;
             let bytes = match upstream.result.total_bytes {
@@ -1276,7 +1332,7 @@ impl JobManager {
                 None if rows == 0 => 0,
                 None => data.actual_bytes().ok_or_else(|| {
                     ControlError::invalid_sql(format!(
-                        "Cannot determine materialized byte size for upstream cell '{alias}' (job #{upstream_id}); refusing to bypass byte limit ({max_bytes} bytes)"
+                        "Cannot determine materialized byte size for upstream cell '{alias}' (job {upstream_id}); refusing to bypass byte limit ({max_bytes} bytes)"
                     ))
                 })?,
             };
@@ -1285,7 +1341,7 @@ impl JobManager {
             }
             if bytes > max_bytes || total_bytes > max_bytes {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job #{upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds cell input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_bytes = ...`) or `goose serve --max-cell-input-bytes`."
+                    "Upstream cell '{alias}' (job {upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds cell input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_bytes = ...`) or `goose serve --max-cell-input-bytes`."
                 )));
             }
             bound_sources.push((
@@ -1427,11 +1483,11 @@ impl JobManager {
             Ok(control)
         })?;
         if let Some((guard, control)) = reservation {
-            let id = r.job_id;
+            let id = r.job_id.clone();
             let m = self.clone();
             runtime().spawn_blocking(move || {
                 let _reservation = guard;
-                if let Err(e) = m.run(&control, id, req, None, capture_final_read) {
+                if let Err(e) = m.run(&control, &id, req, None, capture_final_read) {
                     log::debug!("Job {id}: {e}");
                 }
             });
@@ -1458,17 +1514,17 @@ impl JobManager {
             );
             Ok(())
         })?;
-        self.run(control, record.job_id, req, max_rows, false)
+        self.run(control, &record.job_id, req, max_rows, false)
     }
     pub(crate) fn waiting(
         &self,
-        id: u64,
+        id: &str,
         need: usize,
         state: JobState,
     ) -> exn::Result<(), ControlError> {
         let mut active = self.active.lock();
         let a = active
-            .get_mut(&id)
+            .get_mut(id)
             .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
         if let Some(r) = a.reason {
             exn::bail!(ControlError::cancelled(r));
@@ -1489,7 +1545,7 @@ impl JobManager {
     }
     pub(crate) fn routed(
         &self,
-        id: u64,
+        id: &str,
         mode: RoutingMode,
         workers: usize,
         estimated_bytes: Option<u64>,
@@ -1497,7 +1553,7 @@ impl JobManager {
     ) -> exn::Result<(), ControlError> {
         let mut active = self.active.lock();
         let a = active
-            .get_mut(&id)
+            .get_mut(id)
             .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
         if let Some(reason) = a.reason {
             exn::bail!(ControlError::cancelled(reason));
@@ -1522,7 +1578,7 @@ impl JobManager {
     fn run(
         &self,
         control: &ControlPlane,
-        id: u64,
+        id: &str,
         req: JobRequest,
         max_rows: Option<usize>,
         capture_final_read: bool,
@@ -1535,7 +1591,7 @@ impl JobManager {
                 .store
                 .get(id)
                 .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
-            let Some(a) = active.get(&id) else {
+            let Some(a) = active.get(id) else {
                 exn::bail!(ControlError::cancelled(
                     r.error.unwrap_or_else(|| CANCELLED.into())
                 ));
@@ -1571,25 +1627,26 @@ impl JobManager {
                 budget.register_scan_plan(|| None);
             }
             let _scan = budget.enter();
-            let execute = |&(offset, statement): &(usize, &str), rows| {
+            let execute = |&(offset, statement): &(usize, &str), rows, query_id: &str| {
                 control
                     .execute_sql_with_job(
-                        id,
+                        query_id,
                         statement,
                         rows,
                         Some(flag.clone()),
                         limit,
-                        Some(&req.params),
+                        Some(id),
                     )
                     .map_err(|e| ControlError::in_script(e, &bound, offset))
             };
+            // Give each history entry its own cursor. The final query shares the job ID.
             for statement in prelude {
-                execute(statement, Some(0))?;
+                execute(statement, Some(0), &control.history.next_id())?;
             }
-            if capture_final_read && let Some(active) = self.active.lock().get_mut(&id) {
+            if capture_final_read && let Some(active) = self.active.lock().get_mut(id) {
                 active.durable_mode = Some(req.result_mode.as_deref() == Some("spill_parquet"));
             }
-            let mut q = execute(last, max_rows)?;
+            let mut q = execute(last, max_rows, id)?;
             if let Some(plan) = &q.explain_text {
                 let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
                     "plan",
@@ -1612,7 +1669,7 @@ impl JobManager {
             let attempt = self
                 .active
                 .lock()
-                .get_mut(&id)
+                .get_mut(id)
                 .and_then(|a| a.attempt.take());
             let mut bytes = q.batches.iter().map(|b| b.logical_byte_size()).sum();
             let uri = if let Some(stream) = &live {
@@ -1646,7 +1703,7 @@ impl JobManager {
         // fails.
         struct Publication<'a> {
             results: &'a Results,
-            id: u64,
+            id: &'a str,
             keep: bool,
         }
         impl Drop for Publication<'_> {
@@ -1673,7 +1730,7 @@ impl JobManager {
         };
         let mut active = self.active.lock();
         let a = active
-            .get_mut(&id)
+            .get_mut(id)
             .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
         let mut r = self
             .store
@@ -1772,7 +1829,7 @@ impl JobManager {
             self.store.update(&r)
         };
         let stream = a.live.take();
-        active.remove(&id);
+        active.remove(id);
         drop(active);
         if let Some(stream) = stream {
             stream.publish(update.is_ok() && answer.is_ok());

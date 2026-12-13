@@ -107,7 +107,7 @@ export function ColumnStatsPanel({
   filters,
   onClose,
 }: {
-  jobId: number;
+  jobId: string;
   schema: FieldDto[];
   rows: unknown[][];
   offset: number;
