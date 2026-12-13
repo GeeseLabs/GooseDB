@@ -152,6 +152,30 @@ class Job:
     """A submitted SQL statement. Poll, wait for results, or request cancellation."""
 
 
+class _BoundedSource:
+    """Enforce an explicit byte ceiling while streaming Arrow IPC into a local session."""
+
+    def __init__(self, source, max_bytes):
+        self._source = source
+        self._max_bytes = max_bytes
+        self.read_bytes = 0
+
+    def read(self, n=-1):
+        remaining = self._max_bytes - self.read_bytes
+        chunk = self._source.read(remaining + 1 if n < 0 else min(n, remaining + 1))
+        self.read_bytes += len(chunk)
+        if self.read_bytes > self._max_bytes:
+            self.close()
+            raise GooseError(
+                f"Retained result stream exceeded max_bytes={self._max_bytes}. "
+                "Aggregate or add LIMIT on the coordinator first."
+            )
+        return chunk
+
+    def close(self):
+        self._source.close()
+
+
 def _validate_job_reference(job_id, coordinator_id):
     if type(job_id) is not int or not 0 < job_id < 1 << 64:
         raise ValueError("Expected a positive job ID")
@@ -450,6 +474,43 @@ class RemoteJob(Job):
         remote = self._session.session()
         remote._coordinator = self._coordinator
         return remote._submit(sql, params, None, stream=True, inputs={alias: self.job_id}).result()
+
+    def to_local(self, target, alias, *, max_bytes=64 << 20, max_rows=None):
+        """Explicitly materialize a bounded retained result into an embedded Database or Session."""
+        if not isinstance(alias, str) or not _WORD.fullmatch(alias):
+            raise ValueError("Expected an SQL identifier as the local table alias")
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("Expected a positive integer max_bytes")
+        if max_rows is not None and (type(max_rows) is not int or max_rows < 0):
+            raise ValueError("Expected a nonnegative integer max_rows")
+        if not hasattr(target, "import_arrow_stream"):
+            raise TypeError("to_local requires an embedded Database or Session")
+        self._materialized()
+        manifest = self._record.get("result") or {}
+        rows = manifest.get("total_rows")
+        if rows is None:
+            rows = self._record.get("total_rows")
+        nbytes = manifest.get("total_bytes")
+        if max_rows is not None and rows is not None and rows > max_rows:
+            raise GooseError(
+                f"Retained result has {rows} rows, exceeding max_rows={max_rows}. "
+                "Aggregate or add LIMIT on the coordinator first."
+            )
+        if nbytes is not None and nbytes > max_bytes:
+            raise GooseError(
+                f"Retained result is {nbytes} bytes, exceeding max_bytes={max_bytes}. "
+                "Aggregate or add LIMIT on the coordinator first."
+            )
+        source = self._request("GET", "/results", arrow=True)
+        if isinstance(source, dict):
+            raise GooseError("Unexpected response while opening a retained result")
+        bounded = _BoundedSource(source, max_bytes)
+        result = Reader(bounded, self._interrupt).result()
+        try:
+            target.import_arrow_stream(alias, result)
+        finally:
+            bounded.close()
+        return {"alias": alias, "rows": rows, "bytes": nbytes if nbytes is not None else bounded.read_bytes}
 
     @property
     def state(self):

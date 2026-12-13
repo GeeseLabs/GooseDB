@@ -1027,6 +1027,10 @@ impl JobManager {
     }
 
     /// Counts in-flight submissions, including requests binding before job publication.
+    pub fn coordinator_id(&self) -> &str {
+        &self.coordinator_id
+    }
+
     pub fn active_job_count(&self) -> usize {
         self.active.lock().len()
     }

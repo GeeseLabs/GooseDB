@@ -647,6 +647,18 @@ impl Pool {
         })
     }
 
+    pub(crate) fn is_worker_releasable(&self, cluster: &ClusterState, worker_id: &str) -> bool {
+        let state = self.state.lock();
+        if state.slots_on(worker_id) > 0 {
+            return false;
+        }
+        cluster
+            .list_workers()
+            .into_iter()
+            .find(|w| w.worker_id == worker_id)
+            .is_some_and(|w| w.state == WorkerLifecycleState::Draining && w.idle_for_extra_work())
+    }
+
     /// Pending jobs and held worker slots for each tenant in the pool clock.
     pub(crate) fn tenant_slots(&self) -> Vec<(goose_ir::TenantWfqSnapshot, usize, usize)> {
         let state = self.state.lock();

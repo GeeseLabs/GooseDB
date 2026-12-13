@@ -47,16 +47,16 @@ class BindingTest(unittest.TestCase):
             LocalFlock("analytics", max_workers=-1)
 
     def test_size_arguments_are_unambiguous(self):
-        for kwargs in (dict(max_nodes=1), dict(size="M", flock="a"), dict(size="S", compute={}),
-                       dict(size="S", max_nodes=True), dict(size="S", max_nodes=0),
-                       dict(size="S", num_threads=1), dict(size="M", token="secret")):
-            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
-                pygoose.connect(**kwargs)
         for cpu, memory in [(0, "1GiB"), (True, "2GiB"), (1, "0"), (1, "infinite")]:
             with self.assertRaises(ValueError):
                 Size(cpu, memory)
+        for kwargs in (dict(size="S", max_nodes=True), dict(size="S", max_nodes=0)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                Flock(**kwargs)
         with self.assertRaises(ValueError):
             LocalFlock("demo", max_nodes=1, max_workers=0)
+        with self.assertRaises(TypeError):
+            pygoose.connect(size="S")
 
     def test_provider_resolves_before_start_and_owns_one_incarnation(self):
         provider = Mock()
@@ -127,32 +127,50 @@ class LocalFlockTest(unittest.TestCase):
             self.assertEqual(group.describe().nodes, 1)
         self.assertEqual(group.describe().nodes, 0)
 
-    def test_local_capacity_and_anonymous_ownership(self):
+    def test_local_capacity_and_read_only_connect(self):
         provider = LocalProvisioner(binary=self.binary)
         available = compute.sizes(provider=provider)
         if "XS" in available:
             self.assertEqual(provider.resolve("xs", 1), Size(4, "16GiB"))
         with self.assertRaisesRegex(ValueError, "exceeds local capacity"):
-            pygoose.connect(size="4XL", max_nodes=100000, provider=provider)
+            Flock(size="4XL", max_nodes=100000, provider=provider)
         with self.assertRaisesRegex(ValueError, "Expected a Flock size"):
-            pygoose.connect(size="bad", provider=provider)
+            Flock(size="bad", provider=provider)
         with patch.dict(os.environ, GOOSE_BIN=str(self.binary)):
-            with pygoose.connect(size=Size(1, "256MiB")) as db:
-                self.assertEqual(db.describe().max_nodes, 1)
-                self.assertEqual(db.describe().nodes, 0)
-                with self.assertRaisesRegex(pygoose.GooseError, "No compute binding"):
-                    pygoose.connect(flock=db.name)
-                child = db.session()
-                self.assertEqual(child.sql("SELECT 42").fetchone(), (42,))
-                self.assertEqual(db.describe().nodes, 1)
-                self.assertEqual(db.describe().size, Size(1, "256MiB"))
-                with db.session() as other:
-                    self.assertEqual(other.describe(), child.describe())
-                self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
-            self.assertEqual(child.describe().state, "Closed")
-            with self.assertRaises(pygoose.GooseError):
-                child.sql("SELECT 1")
-            child.close()
+            with Flock(size=Size(1, "256MiB")) as pool:
+                with pygoose.connect(flock=pool, read_only=True) as db:
+                    self.assertEqual(db.describe().max_nodes, 1)
+                    self.assertEqual(db.describe().nodes, 0)
+                    with self.assertRaisesRegex(pygoose.GooseError, "No compute binding"):
+                        pygoose.connect(flock=db.name)
+                    child = pool.connect()
+                    self.assertEqual(child.sql("SELECT 42").fetchone(), (42,))
+                    self.assertEqual(db.describe().nodes, 1)
+                    self.assertEqual(db.describe().size, Size(1, "256MiB"))
+                    with db.session() as other:
+                        self.assertEqual(other.describe(), child.describe())
+                    self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
+                    child.close()
+            self.assertEqual(pool.describe().state, "Closed")
+
+    def test_job_to_local_transfers_bounded_results_explicitly(self):
+        with LocalFlock("analytics", binary=self.binary) as pool:
+            with pygoose.connect(flock="analytics", read_only=True) as remote, pygoose.connect() as local:
+                local.sql("CREATE TEMP TABLE labels AS SELECT 1 AS k, 'alpha' AS label UNION ALL SELECT 2, 'beta'")
+                job = remote.submit("SELECT x AS k, x * 10 AS v FROM range(1, 4) t(x) ORDER BY x")
+                with self.assertRaisesRegex(pygoose.GooseError, "max_rows"):
+                    job.to_local(local, "remote_rows", max_rows=2)
+                with self.assertRaisesRegex(pygoose.GooseError, "max_bytes"):
+                    job.to_local(local, "remote_rows", max_bytes=1)
+                with self.assertRaises(TypeError):
+                    job.to_local(remote, "remote_rows")
+                info = job.to_local(local, "remote_rows", max_rows=10, max_bytes=1 << 20)
+                self.assertEqual(info["alias"], "remote_rows")
+                self.assertEqual(info["rows"], 3)
+                joined = local.sql(
+                    "SELECT l.label, r.v FROM labels l JOIN remote_rows r ON l.k = r.k ORDER BY l.k"
+                ).fetchall()
+                self.assertEqual(joined, [("alpha", 10), ("beta", 20)])
 
     def test_sized_workers_and_coordinator_get_the_same_limits(self):
         import subprocess

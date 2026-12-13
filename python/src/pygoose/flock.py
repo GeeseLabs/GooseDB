@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import http.client
 import json
@@ -136,6 +137,7 @@ def _credentials(directory):
     # The coordinator gets hashes. Only the operator sees the plan token.
     reader, admin = secrets.token_hex(32), secrets.token_hex(32)
     config = directory / "server.toml"
+    config.touch(mode=0o600)
     entries = []
     for role, token, scope in (("reader", reader, "query:read"), ("operator", admin, "cluster:admin")):
         digest = hashlib.sha256(token.encode()).hexdigest()
@@ -151,7 +153,8 @@ def _launch(stack, args, directory):
     # Let the OS choose a free port. Continue draining stderr after readiness.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
     proc = subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                            start_new_session=os.name != "nt")
     ready = queue.Queue()
 
     def drain():
@@ -182,7 +185,9 @@ class _Pool:
         max_workers = spec.max_nodes - 1
         self.stop = Event()
         self.error = None
-        self.workers = 0
+        self._workers_lock = Lock()
+        self._workers_count = 0
+        self._local_workers = None
         with ExitStack() as resources:
             directory = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="goose-flock-")))
             config, cluster, token, admin = _credentials(directory)
@@ -198,11 +203,14 @@ class _Pool:
                 args.extend(["--max-local-scan", provider.max_local_scan])
             self.proc, url = _launch(resources, args, directory)
             workers = LocalWorkers(provider.binary, url, directory, cluster, quiet=True, size=spec.size)
+            self._local_workers = workers
             resources.callback(workers.close)
             operator = resources.enter_context(RemoteSession(url, token=admin, timeout=3))
             self.reader = resources.enter_context(RemoteSession(url, token=token))
             controller = WorkerController(operator, workers, max_workers=max_workers)
-            self.coordinator_id = controller.reconcile().coordinator_id
+            initial = controller.reconcile()
+            self.coordinator_id = initial.coordinator_id
+            self._workers_count = sum(1 for w in initial.workers if w.state == "Healthy")
             owner = resources.pop_all()
             try:
                 scaling = controller if max_workers else None
@@ -212,6 +220,12 @@ class _Pool:
             except BaseException:
                 owner.close()
                 raise
+            atexit.register(self._atexit_cleanup)
+
+    @property
+    def workers(self):
+        with self._workers_lock:
+            return self._workers_count
 
     def _monitor(self, resources, controller, workers):
         with resources:
@@ -219,8 +233,10 @@ class _Pool:
                 if controller is None:
                     continue
                 try:
-                    controller.reconcile()
-                    self.workers = len(workers.children)
+                    plan = controller.reconcile()
+                    healthy = sum(1 for w in plan.workers if w.state == "Healthy")
+                    with self._workers_lock:
+                        self._workers_count = healthy
                 except (ConnectionError, TimeoutError, http.client.HTTPException):
                     # A missed poll says nothing about demand. Keep the pool and
                     # read a fresh plan unless the coordinator has exited.
@@ -234,9 +250,31 @@ class _Pool:
             raise GooseError("Local worker controller failed") from self.error
         return self.proc.poll() is None and self.monitor.is_alive()
 
+    def _atexit_cleanup(self):
+        try:
+            self.close()
+        except BaseException:
+            self._force_stop()
+
+    def _force_stop(self):
+        if self._local_workers is not None:
+            try:
+                self._local_workers.close()
+            except BaseException:
+                pass
+        try:
+            stop(self.proc)
+        except BaseException:
+            pass
+
     def close(self):
+        atexit.unregister(self._atexit_cleanup)
         self.stop.set()
-        self.monitor.join()
+        try:
+            self.monitor.join()
+        except BaseException:
+            self._force_stop()
+            raise
 
 
 def _validate_options(name, max_nodes, idle_secs):
@@ -312,6 +350,12 @@ class Flock:
                                pool.workers if pool else 0, self.spec.size, self.spec.max_nodes)
 
     status = describe
+
+    def connect(self):
+        """Open a borrowed session against this Flock."""
+        from .compute import FlockSession
+
+        return FlockSession(self)
 
     def acquire(self):
         with self._lock:

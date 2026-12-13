@@ -166,9 +166,18 @@ impl StatementSources {
     fn query(&mut self, q: &Query) {
         let depth = self.ctes.len();
         if let Some(with) = &q.with {
-            for cte in &with.cte_tables {
-                self.query(&cte.query);
-                self.ctes.push(declared_name(&cte.alias.name));
+            if with.recursive {
+                for cte in &with.cte_tables {
+                    self.ctes.push(declared_name(&cte.alias.name));
+                }
+                for cte in &with.cte_tables {
+                    self.query(&cte.query);
+                }
+            } else {
+                for cte in &with.cte_tables {
+                    self.query(&cte.query);
+                    self.ctes.push(declared_name(&cte.alias.name));
+                }
             }
         }
         self.set(&q.body);
@@ -256,7 +265,13 @@ impl StatementSources {
                 name, args, sample, ..
             } => {
                 if let Some(args) = args {
-                    self.sources.push(StatementSource::Local);
+                    let is_generator = matches!(
+                        name.0.as_slice(),
+                        [id] if matches!(declared_name(id).as_str(), "range" | "generate_series")
+                    );
+                    if !is_generator {
+                        self.sources.push(StatementSource::Local);
+                    }
                     self.args(&args.args);
                 } else {
                     self.table(name);

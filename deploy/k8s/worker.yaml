@@ -77,7 +77,7 @@ spec:
             - -ec
             - |
               # Resolve the service again on each attempt.
-              retries=6
+              retries=30
               until curl -fsS -o /dev/null --max-time 2 "${GOOSE_COORDINATOR_URL}/readyz"; do
                 [ "$retries" -gt 0 ] || exit 1
                 retries=$((retries - 1))

@@ -15,6 +15,7 @@
 """Local process adapter shared by Flocks and the standalone worker controller."""
 
 import os
+from pathlib import Path
 import secrets
 import subprocess
 
@@ -61,7 +62,7 @@ class LocalWorkers:
             return
         worker_id = "local-" + secrets.token_hex(8)
         args = [self.binary, "worker", "--id", worker_id, "--join", self.url,
-                "--direct-bind", "127.0.0.1:0"]
+                "--direct-bind", "127.0.0.1:0", "--scratch-dir", str(Path(self.directory) / "worker-scratch")]
         args.extend(node_args(self.size) if self.size is not None else ["--threads", "2"])
         if self.cluster_token_file:
             args.extend(["--cluster-token-file", self.cluster_token_file])
@@ -69,6 +70,7 @@ class LocalWorkers:
         child = subprocess.Popen(args, cwd=self.directory, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL if self.quiet else None,
                                  stderr=subprocess.DEVNULL if self.quiet else None,
+                                 start_new_session=os.name != "nt",
                                  env={"HOME": str(self.directory), "PATH": os.defpath, "RUST_LOG": "warn"})
         self.children[key] = Allocation(slot, worker_id, str(child.pid)), child
 

@@ -149,16 +149,6 @@ class FlockSession:
         self._closed = False
         self._last_job = None
 
-    @classmethod
-    def _temporary(cls, size, max_nodes, provider):
-        """Only the connection that creates a group owns its lifetime."""
-        from .flock import Flock
-
-        group = Flock(size=size, max_nodes=1 if max_nodes is None else max_nodes, provider=provider)
-        owner = cls(group)
-        owner._resources.enter_context(group)
-        return owner
-
     def _check_open(self):
         if self._closed:
             raise GooseError("Flock session is closed")

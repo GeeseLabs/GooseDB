@@ -274,6 +274,21 @@ impl ClusterState {
     ) -> exn::Result<crate::PoolGuard, ControlError> {
         crate::pool::Pool::start(self, cfg, url, p)
     }
+
+    /// Returns true only when `worker_id` is draining, has no active tasks,
+    /// and holds no active pool leases (safe to terminate between stages).
+    pub fn is_worker_releasable(&self, worker_id: &str) -> bool {
+        if let Some(pool) = self.pool.get() {
+            pool.is_worker_releasable(self, worker_id)
+        } else {
+            self.list_workers()
+                .into_iter()
+                .find(|w| w.worker_id == worker_id)
+                .is_some_and(|w| {
+                    w.state == WorkerLifecycleState::Draining && w.idle_for_extra_work()
+                })
+        }
+    }
     pub(crate) fn wake_pool(&self) {
         if let Some(p) = self.pool.get() {
             p.wake();

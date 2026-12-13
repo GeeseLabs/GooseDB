@@ -900,3 +900,39 @@ fn remote_placement_preserves_session_tables_namespace_and_previous_stream() {
             .is_none()
     );
 }
+
+#[test]
+fn remote_placement_handles_recursive_ctes_and_generator_table_functions() {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    session
+        .apply_workspace_dsl(r#"mount prod remote "sg" use prod.sales"#)
+        .unwrap();
+    // Recursive CTEs are self-contained and must not resolve their own name to the default remote
+    // catalog.
+    assert!(
+        session
+            .remote_route(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r"
+            )
+            .unwrap()
+            .is_none()
+    );
+    // Generator table functions (range / generate_series) do not touch client files and can join
+    // remote catalogs.
+    for sql in [
+        "SELECT * FROM prod.orders JOIN range(0, 10) t(x) ON true",
+        "SELECT * FROM prod.orders JOIN generate_series(1, 5) g(x) ON true",
+    ] {
+        let route = session.remote_route(sql).unwrap().unwrap();
+        assert_eq!(route.compute, "sg", "{sql}");
+    }
+    // File-reading table functions remain strictly local and cannot mix with remote catalogs.
+    assert!(
+        session
+            .remote_route(
+                "SELECT * FROM prod.orders JOIN read_parquet('./local.parquet') p ON true"
+            )
+            .is_err()
+    );
+}
