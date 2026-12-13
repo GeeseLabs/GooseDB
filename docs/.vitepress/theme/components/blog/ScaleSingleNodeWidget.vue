@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useData } from 'vitepress'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { SF1000_SINGLE_ROWS } from './data/scalePart2Data'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { SF1000_CALLOUTS, SF1000_SINGLE_ROWS, type Sf1000SingleRow } from './data/scalePart2Data'
 import { plotPointer } from './plotPointer'
 
 const props = defineProps<{ lang?: 'zh' | 'en' }>()
@@ -18,72 +18,153 @@ onMounted(() => {
 })
 onBeforeUnmount(() => ro?.disconnect())
 
-const metric = ref<'ratio' | 'rss' | 'cliff'>('ratio')
-const selIdx = ref(0)
+const metric = ref<'ratio' | 'rss'>('ratio')
+const suite = ref<'all' | 'tpch' | 'tpcds'>('all')
+const selName = ref('DS72')
 
-const sortedRows = computed(() => {
-  const copy = [...SF1000_SINGLE_ROWS]
+const sortedRatio = [...SF1000_SINGLE_ROWS].sort((a, b) => a.ratio - b.ratio)
+const sortedRss = [...SF1000_SINGLE_ROWS].sort((a, b) => Math.max(b.duckRssGib, b.gooseRssGib) - Math.max(a.duckRssGib, a.gooseRssGib))
+
+function inSuite(r: Sf1000SingleRow): boolean {
+  return suite.value === 'all' || r.suite === suite.value
+}
+
+const activeRows = computed(() => {
+  const base = metric.value === 'ratio' ? sortedRatio : sortedRss
   if (metric.value === 'rss') {
-    return copy.sort((a, b) => b.duckRssGib - a.duckRssGib)
+    const filtered = base.filter(inSuite)
+    return filtered.slice(0, 24)
   }
-  if (metric.value === 'cliff') {
-    return copy.sort((a, b) => {
-      const da = a.initRatio === null ? 99 : a.initRatio / a.ratio
-      const db = b.initRatio === null ? 99 : b.initRatio / b.ratio
-      return db - da
-    })
-  }
-  return copy.sort((a, b) => a.ratio - b.ratio)
+  return base
 })
 
-const sel = computed(() => sortedRows.value[selIdx.value] ?? sortedRows.value[0])
-
-const RMIN = 0.45
-const RMAX = 1.45
-const ratioTicks = [0.5, 0.7, 1.0, 1.3]
-
-const CMIN = 0.45
-const CMAX = 10.0
-const cliffTicks = [0.5, 1.0, 2.0, 4.0, 8.0]
-
-const rssTicks = [0, 25, 50, 75, 100]
+const RMIN = 0.045
+const RMAX = 1.3
+const ratioTicks = [0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.2]
+const rssTicks = [0, 50, 100, 150, 192]
 
 const geo = computed(() => {
   const n = narrow.value
   const W = n ? 360 : 680
-  const H = n ? 265 : 285
-  const X0 = n ? 40 : 52
+  const H = n ? 255 : 280
+  const X0 = n ? 40 : 50
   const X1 = W - 12
-  const Y1 = 28
-  const Y0 = H - 40
-  const colW = (X1 - X0) / sortedRows.value.length
-  const cx = (i: number) => X0 + (i + 0.5) * colW
+  const Y1 = 30
+  const Y0 = H - 36
+  const count = Math.max(1, activeRows.value.length)
+  const step = (X1 - X0) / count
+  const cx = (i: number) => X0 + (i + 0.5) * step
   const yRatio = (r: number) => {
     const clamped = Math.max(RMIN, Math.min(RMAX, r))
     return Y0 - (Math.log(clamped / RMIN) / Math.log(RMAX / RMIN)) * (Y0 - Y1)
   }
-  const yCliff = (r: number) => {
-    const clamped = Math.max(CMIN, Math.min(CMAX, r))
-    return Y0 - (Math.log(clamped / CMIN) / Math.log(CMAX / CMIN)) * (Y0 - Y1)
-  }
-  const yRss = (gib: number) => Y0 - (Math.max(0, Math.min(102, gib)) / 102) * (Y0 - Y1)
-  return { W, H, X0, X1, Y0, Y1, colW, cx, yRatio, yCliff, yRss }
+  const yRss = (gib: number) => Y0 - (Math.max(0, Math.min(205, gib)) / 205) * (Y0 - Y1)
+  return { W, H, X0, X1, Y0, Y1, step, cx, yRatio, yRss }
 })
+
+const dotR = computed(() => (narrow.value ? 2.2 : 3.0))
+
+const ratioMarks = computed(() => {
+  const { cx, yRatio } = geo.value
+  return sortedRatio.map((r, i) => ({
+    ...r,
+    i,
+    cx: cx(i),
+    cy: yRatio(r.ratio),
+    on: inSuite(r),
+    callout: SF1000_CALLOUTS.includes(r.q),
+  }))
+})
+
+const LABEL_POS: Record<string, [number, number, 'start' | 'middle' | 'end']> = {
+  DS72: [10, 4, 'start'],
+  DS88: [10, 4, 'start'],
+  DS64: [0, -11, 'middle'],
+  DS14: [0, 16, 'middle'],
+  Q18: [0, -11, 'middle'],
+  Q21: [0, 16, 'middle'],
+  Q08: [0, 16, 'middle'],
+  DS97: [-8, -10, 'end'],
+}
+
+const callouts = computed(() =>
+  ratioMarks.value
+    .filter((m) => m.callout && m.on)
+    .map((m) => {
+      const [dx, dy, anchor] = LABEL_POS[m.q] ?? [0, -11, 'middle']
+      return { ...m, lx: m.cx + dx, ly: m.cy + dy, anchor }
+    }),
+)
+
+const sel = computed(() => {
+  const rows = activeRows.value
+  return rows.find((r) => r.q === selName.value && inSuite(r)) ?? rows.find(inSuite) ?? rows[0]
+})
+
+const summary = computed(() => {
+  const s = SF1000_SINGLE_ROWS.filter(inSuite)
+  const g = s.reduce((a, r) => a + r.gooseS, 0)
+  const d = s.reduce((a, r) => a + r.duckS, 0)
+  const gm = Math.exp(s.reduce((a, r) => a + Math.log(r.ratio), 0) / s.length)
+  const wins = s.filter((r) => r.ratio < 1.0).length
+  const maxG = Math.max(...s.map((r) => r.gooseRssGib))
+  const maxD = Math.max(...s.map((r) => r.duckRssGib))
+  return { n: s.length, g, d, gm, wins, maxG, maxD }
+})
+
+function nearestRatioIdx(i: number): number {
+  let best = -1
+  for (let k = 0; k < sortedRatio.length; k++) {
+    if (!inSuite(sortedRatio[k])) continue
+    if (best < 0 || Math.abs(k - i) < Math.abs(best - i)) best = k
+  }
+  return best
+}
 
 function pick(evt: PointerEvent | MouseEvent) {
   const svg = evt.currentTarget as SVGSVGElement
   const rect = svg.getBoundingClientRect()
   if (!rect.width) return
   const vx = ((evt.clientX - rect.left) / rect.width) * geo.value.W
-  const { X0, X1, colW } = geo.value
+  const { X0, X1, step } = geo.value
   if ((evt as PointerEvent).pointerType !== 'touch' && evt.type === 'pointermove') {
     if (vx < X0 - 8 || vx > X1 + 8) return
   }
-  const idx = Math.max(0, Math.min(sortedRows.value.length - 1, Math.floor((vx - X0) / colW)))
-  selIdx.value = idx
+  const idx = Math.max(0, Math.min(activeRows.value.length - 1, Math.floor((vx - X0) / step)))
+  if (metric.value === 'ratio') {
+    const k = nearestRatioIdx(idx)
+    if (k >= 0) selName.value = sortedRatio[k].q
+  } else {
+    selName.value = activeRows.value[idx].q
+  }
 }
 
 const ptr = plotPointer(pick)
+
+watch([suite, metric], () => {
+  const rows = activeRows.value
+  if (rows.some((r) => r.q === selName.value && inSuite(r))) return
+  const first = rows.find(inSuite) ?? rows[0]
+  if (first) selName.value = first.q
+})
+
+function fmtS(v: number): string {
+  return v < 1 ? v.toFixed(3) : v.toFixed(2)
+}
+
+const suiteLabels = computed(() =>
+  isZh.value
+    ? [
+        ['all', '全部 121'],
+        ['tpch', 'TPC-H 22'],
+        ['tpcds', 'TPC-DS 99'],
+      ]
+    : [
+        ['all', 'All 121'],
+        ['tpch', 'TPC-H 22'],
+        ['tpcds', 'TPC-DS 99'],
+      ],
+)
 </script>
 
 <template>
@@ -91,28 +172,32 @@ const ptr = plotPointer(pick)
     <div ref="root" class="blog-widget" id="w-sf1000-single">
       <div class="blog-ctrl">
         <div class="blog-seg" role="group" :aria-label="isZh ? '指标切换' : 'Metric'">
-          <button type="button" :aria-pressed="metric === 'ratio'" @click="metric = 'ratio'; selIdx = 0">
+          <button type="button" :aria-pressed="metric === 'ratio'" @click="metric = 'ratio'">
             {{ isZh ? '墙钟比值 vs DuckDB' : 'Wall Ratio vs DuckDB' }}
           </button>
-          <button type="button" :aria-pressed="metric === 'rss'" @click="metric = 'rss'; selIdx = 0">
-            {{ isZh ? '峰值内存 (GiB)' : 'Peak RSS (GiB)' }}
+          <button type="button" :aria-pressed="metric === 'rss'" @click="metric = 'rss'">
+            {{ isZh ? '峰值内存 Top 24' : 'Top-24 Peak RSS' }}
           </button>
-          <button type="button" :aria-pressed="metric === 'cliff'" @click="metric = 'cliff'; selIdx = 0">
-            {{ isZh ? '1 TB 悬崖修复前后' : '1 TB Cliff Before/After' }}
+        </div>
+        <div class="blog-seg" role="group" :aria-label="isZh ? '题集筛选' : 'Suite'">
+          <button
+            v-for="[k, lbl] in suiteLabels"
+            :key="k"
+            type="button"
+            :aria-pressed="suite === k"
+            @click="suite = k as 'all' | 'tpch' | 'tpcds'"
+          >
+            {{ lbl }}
           </button>
         </div>
         <span class="sn-legend">
-          <template v-if="metric === 'rss'">
-            <i class="sn-sw sn-goose" aria-hidden="true" />GooseDB
-            <i class="sn-sw sn-duck" aria-hidden="true" />DuckDB 2.0.1
-          </template>
-          <template v-else-if="metric === 'cliff'">
-            <i class="sn-sw sn-duck" aria-hidden="true" />{{ isZh ? '首轮碰撞' : 'Initial 1 TB' }}
-            <i class="sn-sw sn-goose" aria-hidden="true" />{{ isZh ? '修复后' : 'Final' }}
+          <template v-if="metric === 'ratio'">
+            <i class="sn-sw sn-goose" aria-hidden="true" />{{ isZh ? `GooseDB 胜 (${summary.wins})` : `GooseDB faster (${summary.wins})` }}
+            <i class="sn-sw sn-duck" aria-hidden="true" />{{ isZh ? `落后 (${summary.n - summary.wins})` : `Slower (${summary.n - summary.wins})` }}
           </template>
           <template v-else>
-            <i class="sn-sw sn-goose" aria-hidden="true" />{{ isZh ? '<= 1.0× GooseDB 胜/平 (19)' : '<= 1.0× GooseDB faster/tie (19)' }}
-            <i class="sn-sw sn-duck" aria-hidden="true" />{{ isZh ? '> 1.0× (3)' : '> 1.0× (3)' }}
+            <i class="sn-sw sn-goose" aria-hidden="true" />GooseDB
+            <i class="sn-sw sn-duck" aria-hidden="true" />DuckDB 2.0.1
           </template>
         </span>
       </div>
@@ -128,27 +213,18 @@ const ptr = plotPointer(pick)
         @click="ptr.onClick"
         :aria-label="
           isZh
-            ? 'SF1000 1 TB 单机 AWS i8g.4xlarge 22 道 TPC-H 冷读对比：GooseDB 总耗时 346.10 秒 vs DuckDB 2.0.1 419.49 秒（0.83×，19 胜/平 3 负），峰值内存 59.39 GiB vs 96.95 GiB，全程 0 spill。'
-            : 'SF1000 1 TB single-node AWS i8g.4xlarge 22 TPC-H cold-cache comparison: GooseDB total 346.10 s vs DuckDB 2.0.1 419.49 s (0.83x, 19 wins/tie / 3 losses), peak RSS 59.39 GiB vs 96.95 GiB, zero spill.'
+            ? 'SF1000 1 TB 单机 AWS i8g.8xlarge（32 物理核，冷盘 NVMe）全部 121 道 TPC-H + TPC-DS 查询对比：GooseDB 449.82 秒 vs DuckDB 2.0.1 825.12 秒（1.834× 领先，117/121 胜），峰值内存 59.54 vs 194.32 GiB。'
+            : 'SF1000 1 TB single-node AWS i8g.8xlarge (32 physical cores, cold NVMe) 121 TPC-H + TPC-DS queries: GooseDB 449.82 s vs DuckDB 2.0.1 825.12 s (1.834x faster, 117/121 wins), peak RSS 59.54 vs 194.32 GiB.'
         "
       >
-        <!-- Hover column highlight -->
-        <rect
-          v-for="(r, i) in sortedRows"
-          :key="'hb-' + r.q"
-          :x="geo.X0 + i * geo.colW + 1"
-          :y="geo.Y1"
-          :width="Math.max(2, geo.colW - 2)"
-          :height="geo.Y0 - geo.Y1"
-          rx="3"
-          :fill="selIdx === i ? 'var(--blog-fig-neutral)' : 'transparent'"
-          :fill-opacity="selIdx === i ? 0.6 : 0"
-        />
-
-        <!-- VIEW 1: WALL RATIO -->
+        <!-- VIEW 1: WALL RATIO (ALL 121 SORTED) -->
         <template v-if="metric === 'ratio'">
-          <text class="bf-t-fg" :x="geo.X0" y="14" font-weight="600">
-            {{ isZh ? '配对冷读墙钟比值（GooseDB ÷ DuckDB，对数坐标，< 1.0× 更快）' : 'paired cold-cache wall ratio (GooseDB / DuckDB, log scale, < 1.0× faster)' }}
+          <text class="bf-t-fg" :x="geo.X0" y="15" font-weight="600">
+            {{
+              isZh
+                ? `配对冷读墙钟比值（GooseDB ÷ DuckDB，对数坐标，< 1.0× 更快 · 几何平均 ${summary.gm.toFixed(2)}×）`
+                : `paired cold-cache wall ratio (GooseDB / DuckDB, log scale, < 1.0× faster · geomean ${summary.gm.toFixed(2)}×)`
+            }}
           </text>
           <g v-for="t in ratioTicks" :key="'rt-' + t">
             <line
@@ -160,172 +236,165 @@ const ptr = plotPointer(pick)
               :y1="geo.yRatio(t)"
               :y2="geo.yRatio(t)"
             />
-            <text :x="geo.X0 - 6" :y="geo.yRatio(t) + 4" text-anchor="end">{{ t.toFixed(1) }}×</text>
+            <text :x="geo.X0 - 6" :y="geo.yRatio(t) + 3.5" text-anchor="end">
+              {{ t < 0.1 ? `${t.toFixed(2)}×` : `${t.toFixed(1)}×` }}
+            </text>
           </g>
 
-          <g v-for="(r, i) in sortedRows" :key="'rb-' + r.q">
-            <line
-              :x1="geo.cx(i)"
-              :x2="geo.cx(i)"
-              :y1="geo.yRatio(1.0)"
-              :y2="geo.yRatio(r.ratio)"
-              :stroke="r.ratio <= 1.0 ? 'var(--blog-fig-blue)' : 'var(--blog-fig-orange)'"
-              :stroke-width="narrow ? 3.5 : 6"
-              :stroke-opacity="selIdx === i ? 1 : 0.78"
-              stroke-linecap="round"
+          <!-- Vertical crosshair for selected query -->
+          <line
+            v-if="ratioMarks.find((m) => m.q === sel.q)"
+            :x1="ratioMarks.find((m) => m.q === sel.q)!.cx"
+            :x2="ratioMarks.find((m) => m.q === sel.q)!.cx"
+            :y1="geo.Y1"
+            :y2="geo.Y0"
+            stroke="var(--blog-fig-neutral)"
+            stroke-width="5"
+            stroke-opacity="0.7"
+          />
+
+          <g v-for="m in ratioMarks" :key="'rm-' + m.q">
+            <rect
+              v-if="m.suite === 'tpch'"
+              :x="m.cx - (sel.q === m.q ? dotR + 1.4 : dotR)"
+              :y="m.cy - (sel.q === m.q ? dotR + 1.4 : dotR)"
+              :width="(sel.q === m.q ? dotR + 1.4 : dotR) * 2"
+              :height="(sel.q === m.q ? dotR + 1.4 : dotR) * 2"
+              rx="1"
+              :fill="m.ratio < 1.0 ? 'var(--blog-fig-blue)' : 'var(--blog-fig-orange)'"
+              :fill-opacity="m.on ? (sel.q === m.q ? 1 : 0.9) : 0.14"
             />
             <circle
-              :cx="geo.cx(i)"
-              :cy="geo.yRatio(r.ratio)"
-              :r="selIdx === i ? (narrow ? 4 : 5.2) : (narrow ? 3 : 4)"
-              :fill="r.ratio <= 1.0 ? 'var(--blog-fig-blue)' : 'var(--blog-fig-orange)'"
+              v-else
+              :cx="m.cx"
+              :cy="m.cy"
+              :r="sel.q === m.q ? dotR + 1.6 : dotR"
+              :fill="m.ratio < 1.0 ? 'var(--blog-fig-blue)' : 'var(--blog-fig-orange)'"
+              :fill-opacity="m.on ? (sel.q === m.q ? 1 : 0.85) : 0.14"
             />
           </g>
+
+          <g v-for="c in callouts" :key="'cl-' + c.q">
+            <text
+              class="bf-t-fg bf-halo"
+              :x="c.lx"
+              :y="c.ly"
+              :text-anchor="c.anchor"
+              font-size="9.5"
+              font-weight="600"
+            >
+              {{ c.q }}
+            </text>
+          </g>
+
+          <text :x="geo.X0" :y="geo.Y0 + 18" font-size="10">
+            {{ isZh ? '← 最快（DS72 19.2×）' : '← fastest (DS72 19.2×)' }}
+          </text>
+          <text :x="(geo.X0 + geo.X1) / 2" :y="geo.Y0 + 18" text-anchor="middle" font-size="10">
+            {{ isZh ? '方块 = TPC-H（22 题全胜） · 圆点 = TPC-DS（95/99 胜）' : 'square = TPC-H (22/22 sweep) · dot = TPC-DS (95/99 wins)' }}
+          </text>
+          <text :x="geo.X1" :y="geo.Y0 + 18" text-anchor="end" font-size="10">
+            {{ isZh ? '最慢（4 题合计差 0.40s）→' : 'slowest (4 trailing, 0.40 s total) →' }}
+          </text>
         </template>
 
-        <!-- VIEW 2: PEAK RSS -->
-        <template v-else-if="metric === 'rss'">
-          <text class="bf-t-fg" :x="geo.X0" y="14" font-weight="600">
-            {{ isZh ? '逐题峰值驻留内存 RSS（GiB，上限 96 GiB，越低越省）' : 'per-query peak resident memory RSS (GiB, 96 GiB budget, lower is better)' }}
+        <!-- VIEW 2: TOP-24 PEAK RSS -->
+        <template v-else>
+          <text class="bf-t-fg" :x="geo.X0" y="15" font-weight="600">
+            {{
+              isZh
+                ? `峰值内存最高 24 题 RSS（GiB，192 GiB 查询上限，越低越省 · 峰值 ${summary.maxG.toFixed(1)} vs ${summary.maxD.toFixed(1)} GiB）`
+                : `top-24 peak resident memory RSS (GiB, 192 GiB budget, lower is better · max ${summary.maxG.toFixed(1)} vs ${summary.maxD.toFixed(1)} GiB)`
+            }}
           </text>
           <g v-for="t in rssTicks" :key="'mt-' + t">
             <line
-              :class="t === 0 ? 'bf-axis' : 'bf-grid'"
+              :class="t === 192 ? 'bf-axis' : 'bf-grid'"
+              :stroke-dasharray="t === 192 ? '4 3' : undefined"
               :x1="geo.X0"
               :x2="geo.X1"
               :y1="geo.yRss(t)"
               :y2="geo.yRss(t)"
             />
-            <text :x="geo.X0 - 6" :y="geo.yRss(t) + 4" text-anchor="end">{{ t }}G</text>
+            <text :x="geo.X0 - 6" :y="geo.yRss(t) + 3.5" text-anchor="end">{{ t }}G</text>
           </g>
 
-          <g v-for="(r, i) in sortedRows" :key="'mb-' + r.q">
+          <rect
+            v-for="(r, i) in activeRows"
+            :key="'hb-' + r.q"
+            :x="geo.X0 + i * geo.step + 1"
+            :y="geo.Y1"
+            :width="Math.max(2, geo.step - 2)"
+            :height="geo.Y0 - geo.Y1"
+            rx="2"
+            :fill="sel.q === r.q ? 'var(--blog-fig-neutral)' : 'transparent'"
+            :fill-opacity="sel.q === r.q ? 0.6 : 0"
+          />
+
+          <g v-for="(r, i) in activeRows" :key="'mb-' + r.q">
             <rect
-              :x="geo.cx(i) - (narrow ? 5.5 : 8.5)"
+              :x="geo.cx(i) - (narrow ? 4.8 : 7.5)"
               :y="geo.yRss(r.gooseRssGib)"
-              :width="narrow ? 5 : 7.5"
+              :width="narrow ? 4.4 : 6.8"
               :height="Math.max(2, geo.Y0 - geo.yRss(r.gooseRssGib))"
               rx="1.5"
               fill="var(--blog-fig-blue)"
-              :fill-opacity="selIdx === i ? 0.98 : 0.84"
+              :fill-opacity="sel.q === r.q ? 1 : 0.85"
             />
             <rect
-              :x="geo.cx(i) + 0.5"
+              :x="geo.cx(i) + 0.4"
               :y="geo.yRss(r.duckRssGib)"
-              :width="narrow ? 5 : 7.5"
+              :width="narrow ? 4.4 : 6.8"
               :height="Math.max(2, geo.Y0 - geo.yRss(r.duckRssGib))"
               rx="1.5"
               fill="var(--blog-fig-orange)"
-              :fill-opacity="selIdx === i ? 0.95 : 0.76"
+              :fill-opacity="sel.q === r.q ? 0.98 : 0.78"
             />
+            <text
+              v-if="!narrow || i % 2 === 0 || sel.q === r.q"
+              :class="sel.q === r.q ? 'bf-t-fg' : ''"
+              :x="geo.cx(i)"
+              :y="geo.Y0 + 16"
+              text-anchor="middle"
+              :font-weight="sel.q === r.q ? '700' : '500'"
+              :font-size="narrow ? 7.5 : 8.5"
+            >
+              {{ r.q.replace('Q0', 'Q') }}
+            </text>
           </g>
         </template>
-
-        <!-- VIEW 3: BEFORE / AFTER 1 TB CLIFFS -->
-        <template v-else>
-          <text class="bf-t-fg" :x="geo.X0" y="14" font-weight="600">
-            {{ isZh ? '1 TB 首轮碰撞 vs 修复后配对比值（× 代表首轮 FD 耗尽退出）' : 'initial 1 TB run vs final paired ratio (× marks initial ulimit -n=1024 FD exhaustion)' }}
-          </text>
-          <g v-for="t in cliffTicks" :key="'ct-' + t">
-            <line
-              :class="t === 1.0 ? 'bf-axis' : 'bf-grid'"
-              :stroke-width="t === 1.0 ? 1.5 : 1"
-              :stroke-dasharray="t === 1.0 ? '4 3' : undefined"
-              :x1="geo.X0"
-              :x2="geo.X1"
-              :y1="geo.yCliff(t)"
-              :y2="geo.yCliff(t)"
-            />
-            <text :x="geo.X0 - 6" :y="geo.yCliff(t) + 4" text-anchor="end">{{ t < 1 ? t.toFixed(1) : t.toFixed(0) }}×</text>
-          </g>
-
-          <g v-for="(r, i) in sortedRows" :key="'cb-' + r.q">
-            <line
-              :x1="geo.cx(i)"
-              :x2="geo.cx(i)"
-              :y1="r.initRatio === null ? geo.Y1 + 6 : geo.yCliff(r.initRatio)"
-              :y2="geo.yCliff(r.ratio)"
-              stroke="var(--blog-fig-muted)"
-              stroke-width="1.4"
-              stroke-dasharray="2 2"
-            />
-            <template v-if="r.initRatio === null">
-              <text
-                :x="geo.cx(i)"
-                :y="geo.Y1 + 10"
-                text-anchor="middle"
-                font-size="11"
-                font-weight="700"
-                fill="var(--blog-fig-orange)"
-              >
-                ×
-              </text>
-            </template>
-            <circle
-              v-else
-              :cx="geo.cx(i)"
-              :cy="geo.yCliff(r.initRatio)"
-              :r="narrow ? 2.8 : 3.6"
-              fill="var(--blog-fig-orange)"
-              fill-opacity="0.82"
-            />
-            <circle
-              :cx="geo.cx(i)"
-              :cy="geo.yCliff(r.ratio)"
-              :r="selIdx === i ? (narrow ? 4 : 5) : (narrow ? 3 : 3.8)"
-              fill="var(--blog-fig-blue)"
-            />
-          </g>
-        </template>
-
-        <!-- X-axis query labels -->
-        <g v-for="(r, i) in sortedRows" :key="'xl-' + r.q">
-          <text
-            v-if="!narrow || i % 2 === 0 || selIdx === i"
-            :class="selIdx === i ? 'bf-t-fg' : ''"
-            :x="geo.cx(i)"
-            :y="geo.Y0 + 16"
-            text-anchor="middle"
-            :font-weight="selIdx === i ? '700' : '500'"
-            :font-size="narrow ? 8.5 : 9.5"
-          >
-            {{ r.q.replace('Q0', 'Q') }}
-          </text>
-        </g>
       </svg>
 
       <div class="blog-readout" aria-live="polite">
         <template v-if="isZh">
           <b>{{ sel.q }}</b>
-          <span class="m"> · GooseDB </span><b style="color: var(--blog-fig-blue)">{{ sel.gooseS.toFixed(2) }}s</b>
-          <span class="m"> vs DuckDB </span><b style="color: var(--blog-fig-orange)">{{ sel.duckS.toFixed(2) }}s</b>
+          <span class="m"> · GooseDB </span><b style="color: var(--blog-fig-blue)">{{ fmtS(sel.gooseS) }}s</b>
+          <span class="m"> vs DuckDB </span><b style="color: var(--blog-fig-orange)">{{ fmtS(sel.duckS) }}s</b>
           <span class="m">（比值 </span><b>{{ sel.ratio.toFixed(2) }}×</b><span class="m">）</span>
           <span class="m"> · 峰值内存 </span><b>{{ sel.gooseRssGib.toFixed(2) }} GiB</b>
           <span class="m"> vs </span><b>{{ sel.duckRssGib.toFixed(2) }} GiB</b>
           <span class="m"> · CPU </span><b>{{ sel.gooseCpuS.toFixed(0) }}</b><span class="m"> vs </span><b>{{ sel.duckCpuS.toFixed(0) }} 核·秒</b>
           <span class="m"> · NVMe 读 </span><b>{{ sel.gooseReadGib.toFixed(1) }}</b><span class="m"> vs </span><b>{{ sel.duckReadGib.toFixed(1) }} GiB</b>
-          <template v-if="sel.initRatio === null">
-            <br /><span class="m">1 TB 首轮碰撞：在 <code>ulimit -n=1024</code> 下打开 770 个分片文件触发句柄耗尽，换上有界 Clock FD 池后稳定在 {{ sel.ratio.toFixed(2) }}×。</span>
+          <template v-if="sel.gooseSpillGib > 0 || sel.duckSpillGib > 0">
+            <span class="m"> · 落盘 </span><b>{{ sel.gooseSpillGib.toFixed(2) }}</b><span class="m"> vs </span><b>{{ sel.duckSpillGib.toFixed(2) }} GiB</b>
           </template>
-          <template v-else-if="sel.initRssGib !== null && sel.initRssGib > sel.gooseRssGib * 1.5">
-            <br /><span class="m">1 TB 演进：配对比值 {{ sel.initRatio.toFixed(2) }}× → {{ sel.ratio.toFixed(2) }}×，峰值内存从 {{ sel.initRssGib.toFixed(2) }} GiB 降至 {{ sel.gooseRssGib.toFixed(2) }} GiB。</span>
-          </template>
+          <br />
+          <span class="m">当前筛选（{{ summary.n }} 题）：总耗时 {{ summary.g.toFixed(2) }}s vs {{ summary.d.toFixed(2) }}s（快 {{ (summary.d / summary.g).toFixed(2) }}×，{{ summary.wins }}/{{ summary.n }} 胜）。</span>
         </template>
         <template v-else>
           <b>{{ sel.q }}</b>
-          <span class="m"> · GooseDB </span><b style="color: var(--blog-fig-blue)">{{ sel.gooseS.toFixed(2) }}s</b>
-          <span class="m"> vs DuckDB </span><b style="color: var(--blog-fig-orange)">{{ sel.duckS.toFixed(2) }}s</b>
+          <span class="m"> · GooseDB </span><b style="color: var(--blog-fig-blue)">{{ fmtS(sel.gooseS) }}s</b>
+          <span class="m"> vs DuckDB </span><b style="color: var(--blog-fig-orange)">{{ fmtS(sel.duckS) }}s</b>
           <span class="m"> (ratio </span><b>{{ sel.ratio.toFixed(2) }}×</b><span class="m">)</span>
           <span class="m"> · Peak RSS </span><b>{{ sel.gooseRssGib.toFixed(2) }} GiB</b>
           <span class="m"> vs </span><b>{{ sel.duckRssGib.toFixed(2) }} GiB</b>
           <span class="m"> · CPU </span><b>{{ sel.gooseCpuS.toFixed(0) }}</b><span class="m"> vs </span><b>{{ sel.duckCpuS.toFixed(0) }} core-s</b>
           <span class="m"> · NVMe read </span><b>{{ sel.gooseReadGib.toFixed(1) }}</b><span class="m"> vs </span><b>{{ sel.duckReadGib.toFixed(1) }} GiB</b>
-          <template v-if="sel.initRatio === null">
-            <br /><span class="m">1 TB cliff fix: initially hit <code>EMFILE</code> opening 770 Parquet shards under <code>ulimit -n=1024</code>; bounded Clock FD pool resolved it at {{ sel.ratio.toFixed(2) }}×.</span>
+          <template v-if="sel.gooseSpillGib > 0 || sel.duckSpillGib > 0">
+            <span class="m"> · Spill </span><b>{{ sel.gooseSpillGib.toFixed(2) }}</b><span class="m"> vs </span><b>{{ sel.duckSpillGib.toFixed(2) }} GiB</b>
           </template>
-          <template v-else-if="sel.initRssGib !== null && sel.initRssGib > sel.gooseRssGib * 1.5">
-            <br /><span class="m">1 TB cliff fix: paired ratio {{ sel.initRatio.toFixed(2) }}× → {{ sel.ratio.toFixed(2) }}×, peak RSS dropped from {{ sel.initRssGib.toFixed(2) }} GiB to {{ sel.gooseRssGib.toFixed(2) }} GiB.</span>
-          </template>
+          <br />
+          <span class="m">Selected slice ({{ summary.n }} queries): total {{ summary.g.toFixed(2) }} s vs {{ summary.d.toFixed(2) }} s ({{ (summary.d / summary.g).toFixed(2) }}× faster, {{ summary.wins }}/{{ summary.n }} wins).</span>
         </template>
       </div>
     </div>
