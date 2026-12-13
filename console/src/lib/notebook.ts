@@ -19,7 +19,7 @@ export interface NotebookCellState {
   executedSql: string | null;
   ranAtMs: number | null;
   /** Map of upstream cellId -> upstream job_id used when this cell last ran. */
-  usedUpstreamJobs?: Record<string, number>;
+  usedUpstreamJobs?: Record<string, string>;
 }
 
 export function defaultCellState(): NotebookCellState {
@@ -442,13 +442,13 @@ export function buildCellInputs(
   analyses: CellAnalysis[],
   states: Record<string, NotebookCellState>,
 ): {
-  inputs: Record<string, number>;
-  usedUpstreamJobs: Record<string, number>;
+  inputs: Record<string, string>;
+  usedUpstreamJobs: Record<string, string>;
   missingUpstream: string[];
 } {
   const info = analyses[index];
-  const inputs: Record<string, number> = {};
-  const usedUpstreamJobs: Record<string, number> = {};
+  const inputs: Record<string, string> = {};
+  const usedUpstreamJobs: Record<string, string> = {};
   const missingUpstream: string[] = [];
   if (!info) return { inputs, usedUpstreamJobs, missingUpstream };
 

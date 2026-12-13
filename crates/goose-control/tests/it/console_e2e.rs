@@ -143,7 +143,7 @@ async fn test_http_api_and_embedded_console_e2e() {
     assert!(!q_json["physical_plan"].as_str().unwrap().is_empty());
 
     // 7. Query history & detail endpoints
-    let qid = q_json["job_id"].as_u64().unwrap();
+    let qid = q_json["job_id"].as_str().unwrap();
     let hist = http_request("GET", &format!("{base}/api/v1/queries"), None, &[])
         .await
         .unwrap();
@@ -482,7 +482,7 @@ async fn console_request_origin_and_local_file_permissions() {
                 crate::common::job_rows(
                     &url,
                     serde_json::from_slice::<Value>(&reply.body).unwrap()["job_id"]
-                        .as_u64()
+                        .as_str()
                         .unwrap(),
                     &[]
                 )
@@ -602,7 +602,7 @@ async fn job_column_stats_computes_exact_full_result_aggregates() {
         String::from_utf8_lossy(&submit.body)
     );
     let job: Value = serde_json::from_slice(&submit.body).unwrap();
-    let job_id = job["job_id"].as_u64().unwrap();
+    let job_id = job["job_id"].as_str().unwrap();
 
     let stats_resp = http_request(
         "GET",
@@ -673,7 +673,7 @@ async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
         String::from_utf8_lossy(&submit.body)
     );
     let job: Value = serde_json::from_slice(&submit.body).unwrap();
-    let job_id = job["job_id"].as_u64().unwrap();
+    let job_id = job["job_id"].as_str().unwrap();
     assert_eq!(job["total_rows"], 300);
 
     // 1. Sort descending by `score` (column_index=1) across ALL 300 rows (page 1 only has 50 rows).
@@ -887,7 +887,7 @@ async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
     .unwrap();
     assert_eq!(spill_submit.status, 200);
     let spill_job: Value = serde_json::from_slice(&spill_submit.body).unwrap();
-    let spill_id = spill_job["job_id"].as_u64().unwrap();
+    let spill_id = spill_job["job_id"].as_str().unwrap();
     assert!(spill_job["result_uri"].is_string());
 
     let spill_view = http_post_json(
@@ -965,8 +965,9 @@ async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() 
     .unwrap();
     assert_eq!(submit.status, 200);
     let job_id = serde_json::from_slice::<Value>(&submit.body).unwrap()["job_id"]
-        .as_u64()
-        .unwrap();
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let over_rows = http_post_json(
         &format!("{base_rows}/api/v1/jobs/{job_id}/results"),
@@ -1012,8 +1013,9 @@ async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() 
     .unwrap();
     assert_eq!(submit_b.status, 200);
     let job_id_b = serde_json::from_slice::<Value>(&submit_b.body).unwrap()["job_id"]
-        .as_u64()
-        .unwrap();
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let over_bytes = http_post_json(
         &format!("{base_bytes}/api/v1/jobs/{job_id_b}/results"),

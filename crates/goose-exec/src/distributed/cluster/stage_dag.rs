@@ -790,7 +790,8 @@ impl StageDag {
                 (env.mark_live_query)();
             }
         }
-        let layouts = super::stage_layout::Layouts::new(env.config.dispatch_observer, env.job_id);
+        let layouts =
+            super::stage_layout::Layouts::new(env.config.dispatch_observer.clone(), env.job_id);
         let ids: Vec<_> = graph.stages.iter().map(|stage| stage.exchange).collect();
         let inline = graph
             .stages

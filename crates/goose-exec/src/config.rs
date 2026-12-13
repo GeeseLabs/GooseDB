@@ -84,10 +84,10 @@ pub enum DispatchEvent<'a> {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct DispatchObserver {
-    pub job: u64,
-    pub emit: fn(u64, u64, DispatchEvent<'_>),
+    pub job: std::sync::Arc<str>,
+    pub emit: fn(&str, u64, DispatchEvent<'_>),
 }
 
 #[derive(Debug, Clone)]

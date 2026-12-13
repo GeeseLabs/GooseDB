@@ -17,10 +17,43 @@ use serde_json::json;
 use super::*;
 
 #[test]
+fn job_ids_are_monotonic_crockford_ulids() {
+    let mut previous = String::new();
+    for _ in 0..200 {
+        let id = new_job_id();
+        assert!(is_valid_job_id(&id));
+        assert_eq!(id.len(), 30);
+        let ulid = id.strip_prefix("job_").unwrap();
+        assert!(ulid.bytes().all(|b| CROCKFORD.contains(&b)));
+        assert!(id.as_bytes()[4] <= b'7');
+        assert!(id > previous);
+        previous = id;
+    }
+}
+
+#[test]
+fn script_statements_have_distinct_history_cursors() {
+    let control = ControlPlane::new(Default::default());
+    let result = control
+        .jobs
+        .execute(&control, "SELECT 1; SELECT 2", None)
+        .unwrap();
+    let history = &control.history;
+    let newest = history.list(1).pop().unwrap();
+    let older = history.page(2, None, Some(&newest.query_id));
+    assert_eq!(older.len(), 1);
+    assert!(older[0].query_id < newest.query_id);
+    assert_eq!(
+        history.get(&result.query_id).unwrap().sql.trim(),
+        "SELECT 2"
+    );
+}
+
+#[test]
 fn retained_input_stage_budget_counts_aliases_and_keeps_spill_local() {
     let c = ControlPlane::new(Default::default());
     let id = c.jobs.execute(&c, "SELECT 17 AS k", None).unwrap().query_id;
-    let record = c.jobs.store.get(id).unwrap();
+    let record = c.jobs.store.get(&id).unwrap();
     let source = |budget: &mut usize| {
         c.jobs
             .results
@@ -52,7 +85,7 @@ fn retained_input_stage_budget_counts_aliases_and_keeps_spill_local() {
         .execute(&disk, "SELECT 17 AS k", None)
         .unwrap()
         .query_id;
-    let record = disk.jobs.store.get(id).unwrap();
+    let record = disk.jobs.store.get(&id).unwrap();
     assert!(record.result_uri.is_some());
     let mut unlimited = usize::MAX;
     let source = disk
@@ -67,7 +100,8 @@ fn retained_input_stage_budget_counts_aliases_and_keeps_spill_local() {
 #[test]
 fn history_and_catalog_display_redact_embedded_credentials() {
     let raw = "https://user:sample-password@example.test/objects/secret.parquet?view=sample-value";
-    let history = JobRecord::new(1, &JobRequest::sql(format!("SELECT * FROM '{raw}'"))).sql;
+    let req = JobRequest::sql(format!("SELECT * FROM '{raw}'"));
+    let history = JobRecord::new(new_job_id(), &req).sql;
     assert!(history.contains("secret.parquet"));
     assert!(!history.contains("sample-password"));
     assert!(!history.contains("sample-value"));
@@ -110,7 +144,7 @@ async fn read_only_server_mode_allows_select_and_blocks_writes_and_workspace_ove
         .unwrap();
     let done = control
         .jobs
-        .wait(record.job_id, std::time::Duration::from_secs(5))
+        .wait(&record.job_id, std::time::Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(done.state, JobState::Succeeded);
@@ -153,9 +187,9 @@ fn failed_jobs_publish_the_original_error_code() {
     assert!(new.is_some());
     control
         .jobs
-        .run(&control, record.job_id, request.clone(), None, true)
+        .run(&control, &record.job_id, request.clone(), None, true)
         .unwrap_err();
-    let record = control.jobs.store.get(record.job_id).unwrap();
+    let record = control.jobs.store.get(&record.job_id).unwrap();
     assert_eq!(record.state, JobState::Failed);
     assert_eq!(record.error_code.as_deref(), Some("type_mismatch"));
     let replay = control.jobs.submit(control.clone(), request).unwrap();
@@ -178,12 +212,12 @@ fn failed_job_locations_refer_to_the_original_parameterized_script() {
         .unwrap();
     control
         .jobs
-        .run(&control, record.job_id, request, None, false)
+        .run(&control, &record.job_id, request, None, false)
         .unwrap_err();
     let site = control
         .jobs
         .store
-        .get(record.job_id)
+        .get(&record.job_id)
         .unwrap()
         .sql_location
         .unwrap();
@@ -241,19 +275,19 @@ fn cancelling_queued_or_provisioning_work_prevents_execution() {
         j.state = state;
         c.jobs.store.update(&j).unwrap();
         assert_eq!(
-            c.jobs.cancel_job(j.job_id).unwrap().state,
+            c.jobs.cancel_job(&j.job_id).unwrap().state,
             JobState::Cancelled
         );
         assert_eq!(
             c.jobs
-                .run(&c, j.job_id, req, None, true)
+                .run(&c, &j.job_id, req, None, true)
                 .unwrap_err()
                 .message,
             CANCELLED
         );
         assert!(c.history.list(1).is_empty());
         assert_eq!(
-            c.jobs.cancel_job(j.job_id).unwrap().state,
+            c.jobs.cancel_job(&j.job_id).unwrap().state,
             JobState::Cancelled
         );
     }
@@ -288,12 +322,12 @@ fn inline_lru_and_spill_page_boundaries() {
     let execute = |sql| c.jobs.execute(&c, sql, None).unwrap().query_id;
     let first = execute("select 'aaaaaaaaaa'");
     let second = execute("select 'bbbbbbbbbb'");
-    let r = c.jobs.store.get(first).unwrap();
+    let r = c.jobs.store.get(&first).unwrap();
     assert_eq!(c.jobs.page(&r, 0, 1).unwrap()[0][0], "aaaaaaaaaa");
     execute("select 'cccccccccc'");
     assert!(
         c.jobs
-            .page(&c.jobs.store.get(second).unwrap(), 0, 1)
+            .page(&c.jobs.store.get(&second).unwrap(), 0, 1)
             .is_err()
     );
     // Results over the inline limit spill in memory, within the total result limit.
@@ -322,7 +356,7 @@ fn inline_lru_and_spill_page_boundaries() {
         .unwrap();
     let returned = crate::batches_to_json_rows(&response.schema, &response.batches, 9000).1;
     let id = response.query_id;
-    let r = c.jobs.store.get(id).unwrap();
+    let r = c.jobs.store.get(&id).unwrap();
     let mem_uri = r.result_uri.as_ref().unwrap();
     assert!(
         mem_uri.starts_with("memory://job_"),
@@ -338,7 +372,7 @@ fn inline_lru_and_spill_page_boundaries() {
     let ordered = c
         .jobs
         .store
-        .get(execute("select i from nums order by i"))
+        .get(&execute("select i from nums order by i"))
         .unwrap();
     assert_eq!(
         c.jobs.page(&ordered, 4095, 3).unwrap(),
@@ -375,7 +409,7 @@ fn inline_lru_and_spill_page_boundaries() {
             None,
         )
         .unwrap();
-    let disk_rec = c_disk.jobs.store.get(disk_resp.query_id).unwrap();
+    let disk_rec = c_disk.jobs.store.get(&disk_resp.query_id).unwrap();
     let disk_path = disk_rec.result_uri.as_ref().unwrap();
     assert!(std::path::Path::new(disk_path).is_file());
     for (offset, n) in [(0, 2), (4095, 3), (8191, 3), (8999, 10), (9000, 1)] {
@@ -387,14 +421,17 @@ fn inline_lru_and_spill_page_boundaries() {
     // The job can be evicted while an HTTP reader still owns the file.
     let reader = c_disk.jobs.results.open(&disk_rec).unwrap();
     c_disk.jobs.execute(&c_disk, "select 1", None).unwrap();
-    assert!(c_disk.jobs.store.get(disk_rec.job_id).is_none());
+    assert!(c_disk.jobs.store.get(&disk_rec.job_id).is_none());
     assert!(std::path::Path::new(disk_path).exists());
     drop(reader);
     assert!(!std::path::Path::new(disk_path).exists());
 
     // Independent attempts can coexist until one publishes. Dropping the other
     // writer must remove only its own partial file, even for the same job id.
-    let mut abandoned = c_disk.jobs.results.writer(42, &disk_resp.schema, true);
+    let mut abandoned = c_disk
+        .jobs
+        .results
+        .writer("job_42", &disk_resp.schema, true);
     abandoned.push(disk_resp.batches[0].clone()).unwrap();
     let empty =
         disk_resp.batches[0]
@@ -402,10 +439,13 @@ fn inline_lru_and_spill_page_boundaries() {
             .with_selection(goose_vector::SelectivityVector::empty(
                 disk_resp.batches[0].num_rows,
             ));
-    let mut no_rows = c_disk.jobs.results.writer(43, &disk_resp.schema, false);
+    let mut no_rows = c_disk
+        .jobs
+        .results
+        .writer("job_43", &disk_resp.schema, false);
     no_rows.push(empty.clone()).unwrap();
     assert!(no_rows.finish(&c_disk.jobs.results).unwrap().is_none());
-    c_disk.jobs.results.discard(43);
+    c_disk.jobs.results.discard("job_43");
     abandoned.push(empty).unwrap();
     assert_eq!(abandoned.rows(), disk_resp.batches[0].active_rows());
     let partials = || {
@@ -421,18 +461,18 @@ fn inline_lru_and_spill_page_boundaries() {
     let uri = c_disk
         .jobs
         .results
-        .save(42, &disk_resp, true, &AtomicBool::new(false))
+        .save("job_42", &disk_resp, true, &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     drop(abandoned);
     assert_eq!(partials(), 0);
     assert!(std::path::Path::new(&uri).is_file());
-    c_disk.jobs.results.discard(42);
+    c_disk.jobs.results.discard("job_42");
     assert!(!std::path::Path::new(&uri).exists());
     let outstanding = c_disk
         .jobs
         .results
-        .save(43, &disk_resp, true, &AtomicBool::new(false))
+        .save("job_43", &disk_resp, true, &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     drop(c_disk);
@@ -586,7 +626,7 @@ fn abandoned_reservation_finishes_job_and_releases_its_slot() {
     drop(reservation);
     assert_eq!(control.jobs.active_job_count(), 0);
     assert_eq!(
-        control.jobs.store.get(record.job_id).unwrap().state,
+        control.jobs.store.get(&record.job_id).unwrap().state,
         JobState::Failed
     );
 }
@@ -601,9 +641,9 @@ async fn live_waiter_wakes_when_queued_work_is_cancelled_or_dropped() {
         let mut req = JobRequest::sql("select 1");
         req.result_mode = Some("stream_arrow".into());
         let (record, reservation) = control.jobs.reserve(&control, &req, |_| Ok(())).unwrap();
-        let cursor = control.jobs.live_output(record.job_id).unwrap();
+        let cursor = control.jobs.live_output(&record.job_id).unwrap();
         if cancel {
-            control.jobs.cancel_job(record.job_id).unwrap();
+            control.jobs.cancel_job(&record.job_id).unwrap();
         }
         drop(reservation);
         tokio::time::timeout(Duration::from_secs(1), cursor.wait(Duration::from_secs(5)))
@@ -614,7 +654,7 @@ async fn live_waiter_wakes_when_queued_work_is_cancelled_or_dropped() {
             control
                 .jobs
                 .store
-                .get(record.job_id)
+                .get(&record.job_id)
                 .unwrap()
                 .state
                 .terminal()
@@ -670,7 +710,7 @@ fn cancelled_queued_job_keeps_its_concurrency_slot_until_cleanup() {
     let req = JobRequest::sql("select 1");
     let (record, reservation) = jobs.reserve(&control, &req, |_| Ok(())).unwrap();
     assert_eq!(
-        jobs.cancel_job(record.job_id).unwrap().state,
+        jobs.cancel_job(&record.job_id).unwrap().state,
         JobState::Cancelled
     );
     // The worker that owns the reservation has not released it yet.
@@ -678,14 +718,14 @@ fn cancelled_queued_job_keeps_its_concurrency_slot_until_cleanup() {
     let rejected = jobs.reserve(&control, &JobRequest::sql("select 2"), |_| Ok(()));
     assert!(matches!(rejected, Err(error) if error.code == goose_ir::ErrorCode::QuotaExceeded));
     assert_eq!(
-        jobs.run(&control, record.job_id, req, None, true)
+        jobs.run(&control, &record.job_id, req, None, true)
             .unwrap_err()
             .message,
         CANCELLED
     );
     drop(reservation);
     assert_eq!(jobs.active_job_count(), 0);
-    let published = jobs.store.get(record.job_id).unwrap();
+    let published = jobs.store.get(&record.job_id).unwrap();
     assert_eq!(published.state, JobState::Cancelled);
     assert!(published.started_at_ms.is_none());
     let (_, admitted) = jobs
@@ -801,7 +841,7 @@ fn source_versions_resolve_without_holding_the_shared_job_lock() {
         (true, 1)
     );
     let response = gated.join().unwrap().unwrap();
-    let record = control.jobs.store.get(response.query_id).unwrap();
+    let record = control.jobs.store.get(&response.query_id).unwrap();
     assert_eq!(record.state, JobState::Succeeded);
     assert!(record.source_versions.iter().any(|v| v.table == "gated"));
 }

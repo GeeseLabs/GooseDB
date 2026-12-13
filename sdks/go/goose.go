@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,8 +115,11 @@ type Field struct {
 	Name     string `json:"name"`
 	DataType string `json:"data_type"`
 }
+
+var jobIDText = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
+
 type Record struct {
-	JobID       uint64         `json:"job_id"`
+	JobID       string         `json:"job_id"`
 	State       string         `json:"state"`
 	Progress    map[string]any `json:"progress"`
 	Schema      []Field        `json:"schema"`
@@ -124,14 +128,14 @@ type Record struct {
 }
 type Job struct {
 	client *Client
-	id     uint64
+	id     string
 	coord  string
 	mu     sync.Mutex
 	record Record
 	stop   func() bool
 }
 
-func (j *Job) ID() uint64    { return j.id }
+func (j *Job) ID() string    { return j.id }
 func (j *Job) State() string { j.mu.Lock(); defer j.mu.Unlock(); return j.record.State }
 func terminal(state string) bool {
 	return state == "FAILED" || state == "CANCELLED" || state == "SUCCEEDED"
@@ -196,6 +200,9 @@ func (c *Client) record(ctx context.Context, method, path string, body []byte, c
 	dec := json.NewDecoder(io.LimitReader(res.Body, 8<<20))
 	dec.UseNumber()
 	err = dec.Decode(&r)
+	if err == nil && !jobIDText.MatchString(r.JobID) {
+		err = errors.New("invalid job ID")
+	}
 	if err == nil && r.State == "" {
 		err = errors.New("missing job state")
 	}
@@ -281,7 +288,7 @@ func (j *Job) cleanup(ctx context.Context) {
 	_ = j.Cancel(cc)
 }
 func (j *Job) poll(ctx context.Context, method, query string) (Record, error) {
-	r, err := j.client.record(ctx, method, "/"+strconv.FormatUint(j.id, 10)+query, nil, j.coord)
+	r, err := j.client.record(ctx, method, "/"+j.id+query, nil, j.coord)
 	if err != nil {
 		return r, err
 	}
@@ -342,7 +349,7 @@ func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 	if err := j.Wait(ctx); err != nil {
 		return nil, err
 	}
-	res, err := j.client.request(ctx, "GET", "/"+strconv.FormatUint(j.id, 10)+"/results", nil, j.coord, "application/x-ndjson")
+	res, err := j.client.request(ctx, "GET", "/"+j.id+"/results", nil, j.coord, "application/x-ndjson")
 	if err != nil {
 		if ctx.Err() != nil {
 			j.cleanup(ctx)

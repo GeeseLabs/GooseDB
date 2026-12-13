@@ -892,7 +892,7 @@ fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
             .block_on(
                 control
                     .jobs
-                    .wait(submitted.job_id, std::time::Duration::from_secs(5)),
+                    .wait(&submitted.job_id, std::time::Duration::from_secs(5)),
             )
             .unwrap();
         assert_eq!(
@@ -1101,7 +1101,7 @@ fn unified_catalog_and_prepare_sql_fast_path() {
             .unwrap(),
         ordinary.physical_plan
     );
-    let saved = control.history.get(ordinary.query_id).unwrap();
+    let saved = control.history.get(&ordinary.query_id).unwrap();
     assert_eq!(saved.logical_plan.as_ref(), Some(&ordinary.logical_plan));
     assert_eq!(
         saved.optimized_plan.as_ref(),
@@ -1183,7 +1183,7 @@ fn remote_stage_budget_uses_worker_capacity_and_clamps_explicit_job_limits() {
             .block_on(
                 control
                     .jobs
-                    .wait(submitted.job_id, std::time::Duration::from_secs(30)),
+                    .wait(&submitted.job_id, std::time::Duration::from_secs(30)),
             )
             .unwrap();
         assert_eq!(
@@ -1283,7 +1283,7 @@ fn worker_memory_limit_exceeded_triggers_2x_oom_retry() {
         .block_on(
             control
                 .jobs
-                .wait(submitted.job_id, std::time::Duration::from_secs(10)),
+                .wait(&submitted.job_id, std::time::Duration::from_secs(10)),
         )
         .unwrap();
     assert_eq!(
@@ -1570,7 +1570,7 @@ async fn query_http_surfaces_redact_locations_without_altering_execution() {
     .await
     .unwrap();
     let job = assert_response(response, 202);
-    let job_id = job["job_id"].as_u64().unwrap();
+    let job_id = job["job_id"].as_str().unwrap();
     let response = http_request(
         "GET",
         &format!("{base}/api/v1/jobs/{job_id}?wait_ms=5000"),
@@ -1630,7 +1630,7 @@ async fn coordinator_uses_fixed_clock_for_http_queries_and_spawned_jobs() {
         .unwrap();
     let done = control
         .jobs
-        .wait(job.job_id, std::time::Duration::from_secs(3))
+        .wait(&job.job_id, std::time::Duration::from_secs(3))
         .await
         .unwrap();
     assert_eq!(done.submitted_at_ms, 1_234);

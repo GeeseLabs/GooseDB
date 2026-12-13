@@ -98,7 +98,7 @@ pub struct ColumnStatsRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ViewCacheKey {
-    pub(super) job_id: u64,
+    pub(super) job_id: String,
     pub(super) filters: Vec<(usize, ResultFilterOp, Option<String>)>,
     pub(super) sort: Option<(usize, SortDirection)>,
 }
@@ -164,7 +164,7 @@ impl ViewCache {
         self.entries.push_back(entry);
     }
 
-    pub(super) fn remove_job(&mut self, job_id: u64) {
+    pub(super) fn remove_job(&mut self, job_id: &str) {
         self.entries.retain(|e| e.key.job_id != job_id);
         self.bytes = self
             .entries
@@ -172,8 +172,8 @@ impl ViewCache {
             .fold(0usize, |acc, e| acc.saturating_add(e.bytes));
     }
 
-    pub(super) fn retain_jobs(&mut self, mut keep: impl FnMut(u64) -> bool) {
-        self.entries.retain(|e| keep(e.key.job_id));
+    pub(super) fn retain_jobs(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|e| keep(&e.key.job_id));
         self.bytes = self
             .entries
             .iter()
@@ -380,7 +380,7 @@ fn compile_filter_value(
 }
 
 pub(super) fn compile_view(
-    job_id: u64,
+    job_id: &str,
     schema: &Schema,
     filters: &[ResultFilterSpec],
     sort: Option<&ResultSortSpec>,
@@ -440,7 +440,7 @@ pub(super) fn compile_view(
         .map(|s| (s.column_index, s.direction));
     Ok(CompiledView {
         cache_key: ViewCacheKey {
-            job_id,
+            job_id: job_id.into(),
             filters: key_filters,
             sort: key_sort,
         },
@@ -705,11 +705,11 @@ mod tests {
 
     use super::*;
 
-    fn sample_entry(job_id: u64, filter_id: usize, bytes: usize) -> CachedView {
+    fn sample_entry(job_id: &str, filter_id: usize, bytes: usize) -> CachedView {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         CachedView {
             key: ViewCacheKey {
-                job_id,
+                job_id: job_id.into(),
                 filters: vec![(0, ResultFilterOp::Eq, Some(filter_id.to_string()))],
                 sort: None,
             },
@@ -724,18 +724,18 @@ mod tests {
     fn view_cache_enforces_max_entries_and_lru_order() {
         let mut cache = ViewCache::new(MAX_VIEW_CACHE_ENTRIES, 1024 * 1024);
         for i in 0..MAX_VIEW_CACHE_ENTRIES {
-            cache.insert(sample_entry(1, i, 100));
+            cache.insert(sample_entry("job_1", i, 100));
         }
         assert_eq!(cache.len(), MAX_VIEW_CACHE_ENTRIES);
         assert_eq!(cache.bytes(), MAX_VIEW_CACHE_ENTRIES * 100);
 
         // Touch entry 0 so entry 1 becomes the LRU victim.
-        let key0 = sample_entry(1, 0, 100).key;
+        let key0 = sample_entry("job_1", 0, 100).key;
         assert!(cache.get(&key0).is_some());
 
         // Insert 10 more distinct views beyond MAX_VIEW_CACHE_ENTRIES.
         for i in MAX_VIEW_CACHE_ENTRIES..(MAX_VIEW_CACHE_ENTRIES + 10) {
-            cache.insert(sample_entry(1, i, 100));
+            cache.insert(sample_entry("job_1", i, 100));
             assert!(cache.len() <= MAX_VIEW_CACHE_ENTRIES);
             assert!(cache.bytes() <= MAX_VIEW_CACHE_ENTRIES * 100);
         }
@@ -744,7 +744,7 @@ mod tests {
         // stays!
         assert!(cache.get(&key0).is_some());
         for evicted in 1..=10 {
-            let k = sample_entry(1, evicted, 100).key;
+            let k = sample_entry("job_1", evicted, 100).key;
             assert!(
                 cache.get(&k).is_none(),
                 "expected LRU eviction of {evicted}"
@@ -756,21 +756,21 @@ mod tests {
     fn view_cache_enforces_max_bytes_and_skips_oversized_entries() {
         let mut cache = ViewCache::new(16, 1000);
         for i in 0..5 {
-            cache.insert(sample_entry(1, i, 400));
+            cache.insert(sample_entry("job_1", i, 400));
             assert!(cache.bytes() <= 1000);
         }
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.bytes(), 800);
 
         // Single entry exceeding max_bytes must be ignored without clearing existing entries.
-        cache.insert(sample_entry(1, 99, 1500));
+        cache.insert(sample_entry("job_1", 99, 1500));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.bytes(), 800);
 
         // Removing a job frees its cached bytes.
-        cache.insert(sample_entry(2, 0, 150));
+        cache.insert(sample_entry("job_2", 0, 150));
         assert_eq!(cache.bytes(), 950);
-        cache.remove_job(1);
+        cache.remove_job("job_1");
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.bytes(), 150);
     }
@@ -783,7 +783,7 @@ mod tests {
         let batch = RowVector::new(Arc::clone(&schema), vec![Arc::new(col)]).unwrap();
         let batch_bytes = batch.approx_memory_bytes();
         let compiled = compile_view(
-            7,
+            "job_7",
             &schema,
             &[],
             Some(&ResultSortSpec {

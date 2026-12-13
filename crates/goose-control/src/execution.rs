@@ -176,7 +176,7 @@ impl ControlPlane {
         sql: &str,
         max_rows: Option<usize>,
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
-        self.execute_sql_with_job(self.history.next_id(), sql, max_rows, None, None, None)
+        self.execute_sql_with_job(&self.history.next_id(), sql, max_rows, None, None, None)
     }
 
     /// Executes SQL with a caller-owned cancellation flag.
@@ -187,7 +187,7 @@ impl ControlPlane {
         cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         self.execute_sql_with_job(
-            self.history.next_id(),
+            &self.history.next_id(),
             sql,
             max_rows,
             Some(cancel),
@@ -198,17 +198,18 @@ impl ControlPlane {
 
     pub(crate) fn execute_sql_with_job(
         &self,
-        query_id: u64,
+        query_id: &str,
         sql: &str,
         max_rows: Option<usize>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         max_scan_bytes: Option<u64>,
-        params: Option<&BTreeMap<String, Value>>,
+        job_id: Option<&str>,
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
         self.validate_stateless_sql(sql)?;
-        let track_job = params.is_some();
+        let track_job = job_id.is_some();
+        let job_id = job_id.unwrap_or(query_id);
         let scan_budget = goose_vector::ScanByteBudget::current_entered()
             .filter(|budget| {
                 budget.progress().is_some()
@@ -241,7 +242,7 @@ impl ControlPlane {
         let previous_stages = scan_budget.stage_progress().1;
         let stage_mode = self.catalog.read_session().config().stage_execution_mode;
         // An attached cursor may already have delivered rows from this attempt.
-        let live = self.jobs.live_output(query_id);
+        let live = self.jobs.live_output(job_id);
         let can_retry = || live.as_ref().is_none_or(|s| s.may_retry());
         let can_retry_transport = || {
             if !can_retry() {
@@ -295,7 +296,7 @@ impl ControlPlane {
             let _exclusive =
                 (!read_only && !stage_create).then(|| self.catalog_update.snapshot.write());
             let (response, post_commit) = self.execute_sql_inner(
-                query_id,
+                job_id,
                 prepared,
                 max_rows,
                 t0,
@@ -323,7 +324,7 @@ impl ControlPlane {
                 {
                     goose_io::execution_log::event("job_recovery", || {
                         serde_json::json!({
-                            "job_id":query_id,"decision":"retry_transport"
+                            "job_id":job_id,"decision":"retry_transport"
                         })
                     });
                     scan_budget.restore_checkpoint(&checkpoint);
@@ -338,7 +339,7 @@ impl ControlPlane {
             let need = demand.cold;
             goose_io::execution_log::event("pool_demand", || {
                 serde_json::json!({
-                    "job_id":query_id,"needed_workers":need,"needed_workers_source":"cold_pool_estimate",
+                    "job_id":job_id,"needed_workers":need,"needed_workers_source":"cold_pool_estimate",
                     "estimated_scan_bytes":bytes,"max_workers":pool.cfg.max_workers
                 })
             });
@@ -387,7 +388,7 @@ impl ControlPlane {
                                  chosen_route: &mut RoutingMode| {
                 let (lease, reason) = match pool.try_publish_warm(
                     &self.cluster,
-                    query_id,
+                    job_id,
                     &demand,
                     req_need,
                     is_retry,
@@ -396,13 +397,13 @@ impl ControlPlane {
                     pool::WarmAdmission::Local => (None, "local_cost"),
                     pool::WarmAdmission::Unavailable => match pool.acquire_outcome(
                         &self.cluster,
-                        query_id,
+                        job_id,
                         req_need,
                         bytes,
                         cancel.as_deref(),
                         |state| {
                             if track_job {
-                                self.jobs.waiting(query_id, req_need, state)
+                                self.jobs.waiting(job_id, req_need, state)
                             } else {
                                 Ok(())
                             }
@@ -415,7 +416,7 @@ impl ControlPlane {
                         {
                             let ctx = if is_retry { " during retry" } else { "" };
                             log::warn!(
-                                "Worker provisioning timed out{ctx} for query {query_id}; falling back to local execution"
+                                "Worker provisioning timed out{ctx} for query {job_id}; falling back to local execution"
                             );
                             (None, "provision_timeout")
                         }
@@ -433,7 +434,7 @@ impl ControlPlane {
                 used.set(addrs.len());
                 goose_io::execution_log::event("pool_admission", || {
                     serde_json::json!({
-                        "job_id":query_id,"requested_workers":req_need,"leased_workers":addrs.len(),
+                        "job_id":job_id,"requested_workers":req_need,"leased_workers":addrs.len(),
                         "retry":is_retry,"oom_retry":oom_retry
                     })
                 });
@@ -471,7 +472,7 @@ impl ControlPlane {
                 ) {
                     goose_io::execution_log::event("job_recovery", || {
                         serde_json::json!({
-                            "job_id":query_id,"decision":"retry_with_pool","error_code":err.code.as_str(),"requested_workers":next
+                            "job_id":job_id,"decision":"retry_with_pool","error_code":err.code.as_str(),"requested_workers":next
                         })
                     });
                     scan_budget.restore_checkpoint(&checkpoint);
@@ -495,7 +496,7 @@ impl ControlPlane {
         if let Err(error) = &res {
             goose_io::execution_log::event("job_failed", || {
                 serde_json::json!({
-                    "job_id":query_id, "error_code":error.code.as_str(), "decision":"return_error"
+                    "job_id":job_id, "error_code":error.code.as_str(), "decision":"return_error"
                 })
             });
         }
@@ -504,7 +505,7 @@ impl ControlPlane {
         self.history.record(QueryRecord {
             tenant_id: tenant.id().into(),
             tenant_weight: tenant.weight(),
-            query_id,
+            query_id: query_id.into(),
             sql: goose_io::redact_uri_in_text(sql),
             status: if response.is_some() {
                 QueryStatus::Succeeded
@@ -538,7 +539,7 @@ impl ControlPlane {
     )]
     fn execute_sql_inner(
         &self,
-        query_id: u64,
+        query_id: &str,
         prepared: PreparedStatement,
         max_rows: Option<usize>,
         t0: Instant,
@@ -612,7 +613,7 @@ impl ControlPlane {
     )]
     fn execute_sample_load_inner(
         &self,
-        query_id: u64,
+        query_id: &str,
         spec: &goose_sql::SampleLoadSpec,
         max_rows: Option<usize>,
         t0: Instant,
@@ -736,7 +737,7 @@ impl ControlPlane {
     )]
     fn execute_planned_sql_inner(
         &self,
-        query_id: u64,
+        query_id: &str,
         prepared: PreparedSql,
         max_rows: Option<usize>,
         t0: Instant,
@@ -926,7 +927,7 @@ impl ControlPlane {
             }
             if goose_io::execution_log::enabled() {
                 exec_cfg.dispatch_observer = Some(goose_exec::config::DispatchObserver {
-                    job: query_id,
+                    job: query_id.into(),
                     emit: log_dispatch,
                 });
             }
@@ -1363,7 +1364,7 @@ pub(crate) fn summarize_batches(
     }
 }
 
-fn log_dispatch(job: u64, execution: u64, observation: goose_exec::config::DispatchEvent<'_>) {
+fn log_dispatch(job: &str, execution: u64, observation: goose_exec::config::DispatchEvent<'_>) {
     use goose_exec::config::DispatchEvent;
     match observation {
         DispatchEvent::Started => goose_io::execution_log::event("execution_started", || {

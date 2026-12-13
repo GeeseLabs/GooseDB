@@ -56,7 +56,6 @@ pub mod provisioner;
 mod routing;
 mod worker_bootstrap;
 pub mod worker_channel;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -230,7 +229,7 @@ pub struct ExplainResponse {
 #[derive(Debug, Clone)]
 pub struct QueryExecutionResponse {
     pub(crate) committed: bool,
-    pub query_id: u64,
+    pub query_id: String,
     pub routing_mode: RoutingMode,
     pub wall_ms: f64,
     pub schema: Schema,
@@ -253,10 +252,10 @@ pub struct QueryExecutionResponse {
 }
 
 impl QueryExecutionResponse {
-    fn empty(query_id: u64, routing_mode: RoutingMode, wall_ms: f64) -> Self {
+    fn empty(query_id: &str, routing_mode: RoutingMode, wall_ms: f64) -> Self {
         Self {
             committed: false,
-            query_id,
+            query_id: query_id.into(),
             routing_mode,
             wall_ms,
             schema: Schema::empty(),
@@ -724,9 +723,6 @@ impl ControlPlane {
             // No worker secret was provisioned. Keep the internal listeners inaccessible.
             let secret = goose_io::auth::generate_dev_token().map_err(ControlError::from_io)?;
             options.cluster_auth = Some(BearerToken::new(secret)?);
-        }
-        if let Some(last) = store.list(None, 1).first() {
-            self.history.resume_after(last.job_id);
         }
         let auth = options
             .cluster_auth

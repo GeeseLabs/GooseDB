@@ -43,12 +43,12 @@ test("negotiates typed NDJSON, preserves affinity and cancels a submitted job", 
       if (body.sql === "wait") assert.equal(body.stage_execution_mode, "batch");
       running = body.sql === "running" || body.sql === "wait";
     } else if (req.method === "GET") {
-      assert.equal(req.url, "/api/v1/jobs/7?wait_ms=5000");
+      assert.equal(req.url, "/api/v1/jobs/job_7?wait_ms=5000");
     } else if (req.method === "DELETE") {
       cancelled = true;
     }
     res.end(JSON.stringify({state: cancelled ? "CANCELLED" : running ? "RUNNING" : "SUCCEEDED",
-      job_id: 7, progress: {}, schema: [
+      job_id: "job_7", progress: {}, schema: [
         {name:"v",data_type:"INT64"}, {name:"v",data_type:"UINT64"}, {name:"d",data_type:"DECIMAL(9,4)"}
       ]}));
   });
@@ -108,7 +108,7 @@ test("streams typed results from an authenticated Goose coordinator", async t =>
 test("a failed wait releases the caller's abort listener", async t => {
   const server = http.createServer((req, res) => {
     if (req.method === "POST") {
-      res.end(JSON.stringify({state: "RUNNING", job_id: 9, progress: {}, schema: []}));
+      res.end(JSON.stringify({state: "RUNNING", job_id: "job_9", progress: {}, schema: []}));
       return;
     }
     // Drop the connection mid-poll so fetch rejects with a network error.

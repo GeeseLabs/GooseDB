@@ -158,7 +158,7 @@ async fn results(
     control: &ControlPlane,
     mut record: JobRecord,
 ) -> HttpOut {
-    if let Some(output) = control.jobs.live_output(record.job_id) {
+    if let Some(output) = control.jobs.live_output(&record.job_id) {
         let Some(format) =
             Format::negotiate(req.headers.get("accept")).filter(|f| *f != Format::Json)
         else {
@@ -191,7 +191,7 @@ async fn results(
     // The first record was used to authorize this request. The job may have
     // failed or released its cursor between that read and our active lookup.
     if record.result_uri.as_deref() == Some("stream://pending") && !record.state.terminal() {
-        let Some(current) = control.jobs.store.get(record.job_id) else {
+        let Some(current) = control.jobs.store.get(&record.job_id) else {
             return error(410, "Job expired");
         };
         if !current.state.terminal() {
@@ -287,8 +287,7 @@ pub(super) async fn route(
             Err(e) => HttpOut::error(&e),
         };
     }
-    // IDs are local to a coordinator. A misrouted request must not read,
-    // cancel, or bind an unrelated job with the same numeric ID.
+    // Results and cancellation remain local to the submitting coordinator.
     let wrong_coordinator = req
         .headers
         .get("x-goose-coordinator-id")
@@ -332,7 +331,7 @@ pub(super) async fn route(
                 if wait > 0 {
                     let Some(record) = control
                         .jobs
-                        .wait(j.job_id, Duration::from_millis(wait))
+                        .wait(&j.job_id, Duration::from_millis(wait))
                         .await
                     else {
                         return error(410, "Job expired");
@@ -358,27 +357,38 @@ pub(super) async fn route(
                     Ok(n) => n.min(1000),
                     Err(e) => return error(400, e),
                 };
-                let (jobs, total) = control.jobs.store.list_owner_page(
+                let cursor = req.query.get("cursor").map(String::as_str);
+                if cursor.is_some_and(|id| !crate::jobs::is_valid_job_id(id)) {
+                    return HttpOut::error(&ControlError::invalid_sql("Invalid cursor"));
+                }
+                let (mut jobs, total) = control.jobs.store.list_before(
                     state,
-                    limit,
+                    limit + 1,
                     explicit_tenant,
                     (!control.principal.scopes.contains("cluster:admin"))
                         .then_some(control.principal.subject.as_str()),
+                    cursor,
                 );
+                let more = jobs.len() > limit;
+                jobs.truncate(limit);
                 let jobs: Vec<_> = jobs
                     .into_iter()
                     .map(|j| control.jobs.live_record(j))
                     .collect();
+                let next_cursor = jobs.last().filter(|_| more).map(|j| &j.job_id);
                 HttpOut::json(
                     200,
-                    &json!({"total_count":total,"returned_count":jobs.len(),"truncated":jobs.len()<total,"jobs":jobs}),
+                    &json!({
+                        "total_count": total, "returned_count": jobs.len(), "truncated": more,
+                        "next_cursor": next_cursor, "jobs": jobs,
+                    }),
                 )
             }
             _ => error(405, "Unsupported method"),
         }
     } else {
         let mut segments = path.trim_start_matches('/').split('/');
-        let Some(id) = segments.next().and_then(|s| s.parse::<u64>().ok()) else {
+        let Some(id) = segments.next().filter(|s| crate::jobs::is_valid_job_id(s)) else {
             return error(404, "Unknown job");
         };
         if wrong_coordinator {
@@ -422,7 +432,7 @@ pub(super) async fn route(
             }
             ("DELETE", None) | ("POST", Some("cancel")) => {
                 let ctrl = control.clone();
-                match crate::spawn_blocking(move || ctrl.jobs.cancel_job(id)).await {
+                match crate::spawn_blocking(move || ctrl.jobs.cancel_job(&j.job_id)).await {
                     Ok(Ok(j)) => HttpOut::json(200, &control.jobs.live_record(j)),
                     Ok(Err(e)) => HttpOut::error(&e),
                     Err(e) => error(500, format!("Cancel task failed: {e}")),

@@ -69,6 +69,10 @@ After dispatch, `progress.routing_reason` describes the decision.
 
 ### Job Control Guarantees
 
+Treat `job_id` and `query_id` as opaque strings. The coordinator generates a `job_` prefix followed by a 26-character ULID. Pass the complete ID back unchanged, including in the `inputs` map.
+
+`GET /api/v1/jobs` and `GET /api/v1/queries` list records in descending ID order. For example, start with `?limit=20`. Pass the returned `next_cursor` as `cursor` on the next request to read strictly older IDs. Keep the same filters and stop at a null cursor. Job `total_count` includes all matching jobs before pagination. A zero job limit returns counts and a null cursor.
+
 - **Multi-statement scripts vs. live Arrow streaming**: `POST /api/v1/jobs` executes semicolon-separated pure SQL scripts sequentially and returns the final statement's result. The coordinator verifies write scopes across the entire script before executing any statement. Setting `"result_mode": "stream_arrow"` requires a single read-only SQL statement. Empty inputs, imperative session commands (`ATTACH`, `DETACH`, `USE`, `SET`), and `TEMP TABLE` DDL are rejected.
 - **Request fields & quotas**:
   - Top-level fields: `sql`, optional `params`, `idempotency_key`, `wait_ms`, `stage_execution_mode`, `result_mode`, `workspace`, and `limits` (`timeout_ms`, `memory_limit`, `max_scan_bytes`, `max_inflight_reads`).
@@ -90,6 +94,10 @@ For single-statement read-only streaming, submit `"result_mode": "stream_arrow"`
 | `application/x-ndjson` | Streaming NDJSON; `Int64`/`UInt64` beyond `±(2^53 - 1)` and `Decimal` as decimal strings, `Binary` as hex (duplicate column names append `_2`, `_3`, ... skipping collisions) |
 | `text/csv` / `text/tab-separated-values` | RFC 4180 CSV or escaped TSV |
 | `application/json` | `{ chunk_index, chunk_count, row_count, rows: [[...], ...] }` using the same lossless decimal/hex encoding |
+
+### Conditional notebook updates
+
+Notebook `GET` and `PUT` responses include the same quoted content hash in the `ETag` header and the JSON `etag` field. Send that value unchanged in `If-Match` when saving or deleting the notebook. A stale tag or a missing file returns HTTP 412 and leaves the notebook unchanged. Omitting the header or sending `*` skips the version check.
 
 ### Unauthenticated Local Notebook Writes (`Origin` Policy)
 

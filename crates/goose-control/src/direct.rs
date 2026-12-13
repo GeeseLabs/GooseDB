@@ -157,7 +157,7 @@ impl ControlPlane {
 
     pub(super) fn execute_direct_statement(
         &self,
-        query_id: u64,
+        query_id: &str,
         stmt: SqlStatement,
         max_rows: Option<usize>,
         t0: Instant,
@@ -248,7 +248,7 @@ impl ControlPlane {
     )]
     pub(super) fn finish_direct_response(
         &self,
-        query_id: u64,
+        query_id: &str,
         t0: Instant,
         max_rows: Option<usize>,
         out_schema: Schema,

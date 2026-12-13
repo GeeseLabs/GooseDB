@@ -130,7 +130,7 @@ pub(crate) fn operator_report(
         prepare_tree(root, no_sql, false);
     }
     let report = Report {
-        query_id: result.query_id.to_string(),
+        query_id: result.query_id.clone(),
         wall_ms: result.wall_ms,
         profile,
         sql: (!no_sql).then(|| sql.to_owned()),
@@ -471,7 +471,7 @@ mod tests {
         };
         put(
             "result.json",
-            json!({"query_id":42,"wall_ms":1.5,"rows":[["private result row"]],"profile":null}),
+            json!({"query_id":"job_42","wall_ms":1.5,"rows":[["private result row"]],"profile":null}),
         );
         put(
             "trace.json",

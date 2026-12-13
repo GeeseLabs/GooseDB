@@ -638,7 +638,10 @@ impl Coordinator {
                 let (batches, root, summary) = local
                     .execute(
                         plan,
-                        &super::stage_layout::Layouts::new(config.dispatch_observer, job_id),
+                        &super::stage_layout::Layouts::new(
+                            config.dispatch_observer.clone(),
+                            job_id,
+                        ),
                         effective_sink_runtime.as_ref(),
                     )
                     .map_err(Exn::new)?;
@@ -650,8 +653,8 @@ impl Coordinator {
             ExecutionMode::DistributedTcp { worker_addrs } => {
                 goose_vector::ScanByteBudget::current().set_cpu_workers(worker_addrs);
                 goose_vector::ScanByteBudget::current().set_distributed_execution_id(job_id);
-                if let Some(observer) = config.dispatch_observer {
-                    (observer.emit)(observer.job, job_id, crate::config::DispatchEvent::Started);
+                if let Some(observer) = &config.dispatch_observer {
+                    (observer.emit)(&observer.job, job_id, crate::config::DispatchEvent::Started);
                 }
                 if worker_addrs.is_empty() {
                     exn::bail!(DistributedError::internal(
@@ -932,9 +935,9 @@ impl Coordinator {
                             .take(membership.map_or(worker_addrs.len(), |members| members.capacity))
                             .collect();
                         if !workers.is_empty() {
-                            if let Some(observer) = config.dispatch_observer {
+                            if let Some(observer) = &config.dispatch_observer {
                                 (observer.emit)(
-                                    observer.job,
+                                    &observer.job,
                                     job_id,
                                     crate::config::DispatchEvent::Restart {
                                         reason: if lost_fragment {

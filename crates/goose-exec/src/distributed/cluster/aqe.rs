@@ -1264,10 +1264,10 @@ mod tests {
 
     #[test]
     fn small_dimension_leaf_dispatches_one_fragment_while_large_fact_fans_out() {
-        static DISPATCHED: Mutex<Vec<(u64, u64, usize)>> = Mutex::new(Vec::new());
-        fn record(job: u64, _exec: u64, event: DispatchEvent<'_>) {
+        static DISPATCHED: Mutex<Vec<(String, u64, usize)>> = Mutex::new(Vec::new());
+        fn record(job: &str, _exec: u64, event: DispatchEvent<'_>) {
             if let DispatchEvent::Fragment { stage, shard, .. } = event {
-                DISPATCHED.lock().unwrap().push((job, stage, shard));
+                DISPATCHED.lock().unwrap().push((job.into(), stage, shard));
             }
         }
 
@@ -1373,10 +1373,10 @@ mod tests {
             partitioning: Partitioning::Single,
         };
 
-        let job_tag = 77_001u64;
-        DISPATCHED.lock().unwrap().retain(|&(j, _, _)| j != job_tag);
+        let job_tag = "job_tag";
+        DISPATCHED.lock().unwrap().retain(|(j, _, _)| j != job_tag);
         cfg.dispatch_observer = Some(DispatchObserver {
-            job: job_tag,
+            job: job_tag.into(),
             emit: record,
         });
         cfg.execution_mode = crate::config::ExecutionMode::DistributedTcp {
@@ -1389,7 +1389,7 @@ mod tests {
         assert_eq!(total_rows, fact_rows / 2);
 
         let mut per_stage: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for &(j, stage, shard) in DISPATCHED.lock().unwrap().iter() {
+        for &(ref j, stage, shard) in DISPATCHED.lock().unwrap().iter() {
             if j == job_tag {
                 per_stage.entry(stage).or_default().push(shard);
             }
@@ -1412,13 +1412,13 @@ mod tests {
             input: Box::new(dim_scan),
             partitioning: Partitioning::Single,
         };
-        let gather_job_tag = 77_002u64;
+        let gather_job_tag = "gather_job_tag";
         DISPATCHED
             .lock()
             .unwrap()
-            .retain(|&(j, _, _)| j != gather_job_tag);
+            .retain(|(j, _, _)| j != gather_job_tag);
         cfg.dispatch_observer = Some(DispatchObserver {
-            job: gather_job_tag,
+            job: gather_job_tag.into(),
             emit: record,
         });
         let (gather_batches, _) = Coordinator::default()
@@ -1427,7 +1427,7 @@ mod tests {
         let gather_rows: usize = gather_batches.iter().map(|b| b.num_rows).sum();
         assert_eq!(gather_rows, 16);
         let mut gather_stages: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for &(j, stage, shard) in DISPATCHED.lock().unwrap().iter() {
+        for &(ref j, stage, shard) in DISPATCHED.lock().unwrap().iter() {
             if j == gather_job_tag {
                 gather_stages.entry(stage).or_default().push(shard);
             }

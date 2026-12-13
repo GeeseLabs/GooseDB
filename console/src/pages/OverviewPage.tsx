@@ -28,7 +28,7 @@ interface OverviewPageProps {
   onTimeRangeChange: (next: TimeRangeKey) => void;
   refreshControl: ReactNode;
   onOpenSql: (sql: string) => void;
-  onInspectQueryId: (queryId: number) => void;
+  onInspectQueryId: (queryId: string) => void;
   onNavigateSql: () => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }

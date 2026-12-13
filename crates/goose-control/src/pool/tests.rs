@@ -80,7 +80,9 @@ fn provisioning_plan_retains_draining_workers_until_all_leases_and_tasks_finish(
     assert_eq!(initial.desired_workers, 1);
     assert!(!initial.workers[0].releasable);
     let maintenance = cluster.lease_warm_workers();
-    let lease = pool.acquire(&cluster, 1, 1, 1, None, |_| Ok(())).unwrap();
+    let lease = pool
+        .acquire(&cluster, "job_1", 1, 1, None, |_| Ok(()))
+        .unwrap();
     cluster.drain_worker("w").unwrap();
     assert!(!plan().workers[0].releasable);
     drop(maintenance);
@@ -128,14 +130,16 @@ fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
         .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
         .unwrap();
     let p = &guard.pool;
-    let held = p.acquire(&c, 1, 1, 1, None, |_| Ok(())).unwrap();
+    let held = p.acquire(&c, "job_1", 1, 1, None, |_| Ok(())).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for (id, bytes) in [(2, 900), (3, 10)] {
             let tx = tx.clone();
             let cluster = &*c;
             scope.spawn(move || {
-                let _lease = p.acquire(cluster, id, 1, bytes, None, |_| Ok(())).unwrap();
+                let _lease = p
+                    .acquire(cluster, &id.to_string(), 1, bytes, None, |_| Ok(()))
+                    .unwrap();
                 tx.send(id).unwrap();
             });
         }
@@ -162,7 +166,7 @@ fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
         bytes: 10,
         since: t1,
     };
-    assert!(aged.priority_at(2, t1) < fresh.priority_at(3, t1));
+    assert!(aged.priority_at(t1) < fresh.priority_at(t1));
 }
 #[test]
 fn pending_requests_age_across_tenant_weights() {
@@ -186,7 +190,7 @@ fn pending_requests_age_across_tenant_weights() {
     ] {
         state.clock.activate(&tag);
         state.pending.insert(
-            id,
+            id.to_string(),
             Waiting {
                 tenant: tag,
                 need: 1,
@@ -197,13 +201,13 @@ fn pending_requests_age_across_tenant_weights() {
     }
     state.clock.charge(&a, 1000);
     let later = now + Duration::from_secs(31);
-    assert_eq!(state.head_at(now), Some(23));
+    assert_eq!(state.head_at(now), Some("23"));
     for id in [22, 23] {
-        state.pending.get_mut(&id).unwrap().since = later;
+        state.pending.get_mut(&id.to_string()).unwrap().since = later;
     }
-    assert_eq!(state.head_at(later), Some(21));
+    assert_eq!(state.head_at(later), Some("21"));
     for id in [21, 22, 23] {
-        let w = state.pending.remove(&id).unwrap();
+        let w = state.pending.remove(&id.to_string()).unwrap();
         state.clock.deactivate(&w.tenant);
     }
     drop(state);
@@ -221,7 +225,9 @@ fn panicking_admission_callback_releases_queue_and_tenant_reference() {
         .unwrap();
     let pool = &guard.pool;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = pool.acquire(&cluster, 101, 1, 20, None, |_| panic!("status failed"));
+        let _ = pool.acquire(&cluster, "job_101", 1, 20, None, |_| {
+            panic!("status failed")
+        });
     }));
     assert!(result.is_err());
     let s = pool.state.lock();
@@ -230,7 +236,7 @@ fn panicking_admission_callback_releases_queue_and_tenant_reference() {
     drop(s);
     register(&cluster, "w1", "addr");
     assert_eq!(
-        pool.acquire(&cluster, 102, 1, 20, None, |_| Ok(()))
+        pool.acquire(&cluster, "job_102", 1, 20, None, |_| Ok(()))
             .unwrap()
             .addrs,
         ["addr"]
@@ -253,13 +259,15 @@ fn warm_publication_uses_idle_splits_without_raising_provisioning_demand() {
         register(&cluster, &format!("w{i}"), &format!("addr{i}"));
     }
     let demand = WorkerDemand::new(1, 40 << 20, Some(3), 1, 1);
-    let WarmAdmission::Published(first) = pool.try_publish_warm(&cluster, 1, &demand, 1, false)
+    let WarmAdmission::Published(first) =
+        pool.try_publish_warm(&cluster, "job_1", &demand, 1, false)
     else {
         panic!("expected warm workers");
     };
     assert_eq!(first.addrs.len(), 3);
     assert_eq!(pool.state.lock().demand(&pool.cfg), 1);
-    let WarmAdmission::Published(second) = pool.try_publish_warm(&cluster, 2, &demand, 1, false)
+    let WarmAdmission::Published(second) =
+        pool.try_publish_warm(&cluster, "job_2", &demand, 1, false)
     else {
         panic!("expected remaining worker");
     };
@@ -297,7 +305,8 @@ fn warm_first_attempt_can_start_while_the_provisioner_fills_the_pool() {
     register(&cluster, "w1", "addr1");
     let demand = WorkerDemand::new(3, 160 << 20, Some(8), 8, 1);
     assert_eq!(pool.preview_width(&cluster, &demand), 1);
-    let WarmAdmission::Published(lease) = pool.try_publish_warm(&cluster, 1, &demand, 3, false)
+    let WarmAdmission::Published(lease) =
+        pool.try_publish_warm(&cluster, "job_1", &demand, 3, false)
     else {
         panic!("one warm worker should start the first attempt");
     };
@@ -305,7 +314,7 @@ fn warm_first_attempt_can_start_while_the_provisioner_fills_the_pool() {
     assert_eq!(pool.state.lock().demand(&pool.cfg), 3);
     drop(lease);
     assert!(matches!(
-        pool.try_publish_warm(&cluster, 2, &demand, 3, true),
+        pool.try_publish_warm(&cluster, "job_2", &demand, 3, true),
         WarmAdmission::Unavailable
     ));
 }
@@ -467,7 +476,7 @@ fn spare_slot_is_available_when_lower_runtime_lease_already_holds_worker() {
         drop(
             guard
                 .pool
-                .acquire(&cluster, 1, 1, 1, None, |_| Ok(()))
+                .acquire(&cluster, "job_1", 1, 1, None, |_| Ok(()))
                 .unwrap(),
         );
     }
@@ -475,13 +484,13 @@ fn spare_slot_is_available_when_lower_runtime_lease_already_holds_worker() {
         let _tag = heavy.enter();
         guard
             .pool
-            .acquire(&cluster, 2, 1, 1, None, |_| Ok(()))
+            .acquire(&cluster, "job_2", 1, 1, None, |_| Ok(()))
             .unwrap()
     };
     let _tag = light.enter();
     let lease_light = guard
         .pool
-        .acquire(&cluster, 3, 1, 1, None, |_| Ok(()))
+        .acquire(&cluster, "job_3", 1, 1, None, |_| Ok(()))
         .unwrap();
     assert_eq!(lease_heavy.addrs, ["addr1"]);
     assert_eq!(lease_light.addrs, ["addr1"]);
@@ -502,7 +511,7 @@ fn grace_allows_partial_capacity_and_timeout_cleans_up_demand() {
     assert_eq!(
         guard
             .pool
-            .acquire(&cluster, 1, 2, 10, None, |_| Ok(()))
+            .acquire(&cluster, "job_1", 2, 10, None, |_| Ok(()))
             .err()
             .unwrap()
             .message,
@@ -512,7 +521,7 @@ fn grace_allows_partial_capacity_and_timeout_cleans_up_demand() {
     register(&cluster, "only", "addr");
     let lease = guard
         .pool
-        .acquire(&cluster, 2, 2, 10, None, |_| Ok(()))
+        .acquire(&cluster, "job_2", 2, 10, None, |_| Ok(()))
         .unwrap();
     assert_eq!(lease.addrs, vec!["addr"]);
 }
@@ -618,10 +627,18 @@ fn slot_multiplexed_demand_and_prewarm_behavior() {
     let p = &guard.pool;
 
     // 4 concurrent queries needing 1 worker share 1 warm worker (desired_workers == 1).
-    let l1 = p.acquire(&cluster, 1, 1, 10, None, |_| Ok(())).unwrap();
-    let l2 = p.acquire(&cluster, 2, 1, 10, None, |_| Ok(())).unwrap();
-    let l3 = p.acquire(&cluster, 3, 1, 10, None, |_| Ok(())).unwrap();
-    let l4 = p.acquire(&cluster, 4, 1, 10, None, |_| Ok(())).unwrap();
+    let l1 = p
+        .acquire(&cluster, "job_1", 1, 10, None, |_| Ok(()))
+        .unwrap();
+    let l2 = p
+        .acquire(&cluster, "job_2", 1, 10, None, |_| Ok(()))
+        .unwrap();
+    let l3 = p
+        .acquire(&cluster, "job_3", 1, 10, None, |_| Ok(()))
+        .unwrap();
+    let l4 = p
+        .acquire(&cluster, "job_4", 1, 10, None, |_| Ok(()))
+        .unwrap();
     assert_eq!(l1.addrs, vec!["127.0.0.1:9001"]);
     assert_eq!(l4.addrs, vec!["127.0.0.1:9001"]);
     assert_eq!(cluster.autoscaler_metrics().desired_workers, 1);
@@ -633,7 +650,7 @@ fn slot_multiplexed_demand_and_prewarm_behavior() {
         let c_ref = &*cluster;
         scope.spawn(move || {
             let outcome = p
-                .acquire_outcome(c_ref, 5, 1, 10, None, |_| Ok(()))
+                .acquire_outcome(c_ref, "job_5", 1, 10, None, |_| Ok(()))
                 .unwrap();
             tx.send(matches!(outcome, AcquireOutcome::TimedOut))
                 .unwrap();

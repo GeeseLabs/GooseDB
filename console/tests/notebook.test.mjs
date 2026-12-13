@@ -80,9 +80,9 @@ test("tracks top-down DAG, blocks forward refs, and cascades stale state", () =>
 
   // Initial clean run of cells 1..3
   const states = {
-    c1: succeededState(101, cells[0].sql, {}),
-    c2: succeededState(102, cells[1].sql, { c1: 101 }),
-    c3: succeededState(103, cells[2].sql, { c2: 102 }),
+    c1: succeededState("job_101", cells[0].sql, {}),
+    c2: succeededState("job_102", cells[1].sql, { c1: "job_101" }),
+    c3: succeededState("job_103", cells[2].sql, { c2: "job_102" }),
   };
 
   let analyses = analyzeNotebook(cells, states, new Set());
@@ -93,7 +93,7 @@ test("tracks top-down DAG, blocks forward refs, and cascades stale state", () =>
 
   // Build inputs for cell 2 -> reuses job 101 via `daily_orders`
   const built = buildCellInputs(1, cells, analyses, states);
-  assert.deepEqual(built.inputs, { daily_orders: 101 });
+  assert.deepEqual(built.inputs, { daily_orders: "job_101" });
   assert.deepEqual(built.missingUpstream, []);
 
   // Edit cell 1 -> cells 1, 2, 3 all become stale transitively!

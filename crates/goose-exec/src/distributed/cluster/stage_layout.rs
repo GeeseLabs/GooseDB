@@ -101,9 +101,9 @@ impl Layouts {
                 )));
             }
             let id = state.next_exchange.fetch_add(1, Ordering::Relaxed);
-            if let Some(observer) = self.observer {
+            if let Some(observer) = &self.observer {
                 (observer.emit)(
-                    observer.job,
+                    &observer.job,
                     self.execution,
                     crate::config::DispatchEvent::LayoutRepair {
                         exchange: id,

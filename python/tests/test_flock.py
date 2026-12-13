@@ -120,7 +120,7 @@ class BindingTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 db.resume(True, coordinator_id="old")
             with self.assertRaisesRegex(pygoose.GooseError, "no original"):
-                db.resume(1, coordinator_id="old")
+                db.resume("job_1", coordinator_id="old")
         with self.assertRaisesRegex(pygoose.GooseError, "closed"):
             db.sql("SELECT 1")
 
@@ -234,7 +234,7 @@ class LocalFlockTest(unittest.TestCase):
                     self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
                     self.assertIn('"lake"', db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])
                     with self.assertRaisesRegex(pygoose.GooseError, "no longer running"):
-                        db.resume("lake", 1, coordinator_id="old")
+                        db.resume("lake", "job_1", coordinator_id="old")
                     self.assertEqual(pool.status().state, "Suspended")
                     job = db.submit(query)
                     self.assertEqual(job.result().fetchall(), [(5,)])

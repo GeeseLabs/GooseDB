@@ -83,7 +83,7 @@ pub fn edit_workspace(control: &ControlPlane, dsl: &str) {
         .unwrap();
 }
 
-pub async fn job_rows(url: &str, id: u64, headers: &[(&str, &str)]) -> serde_json::Value {
+pub async fn job_rows(url: &str, id: &str, headers: &[(&str, &str)]) -> serde_json::Value {
     let mut headers = headers.to_vec();
     headers.push(("Accept", "application/json"));
     let response =
@@ -107,8 +107,9 @@ pub async fn run_job(
     let mut response = goose_control::http_post_json(url, payload).await?;
     if response.status == 202 {
         let id = serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["job_id"]
-            .as_u64()
-            .unwrap();
+            .as_str()
+            .unwrap()
+            .to_owned();
         loop {
             response =
                 goose_control::http_request("GET", &format!("{url}/{id}?wait_ms=5000"), None, &[])
@@ -126,7 +127,7 @@ pub async fn run_job(
         let mut job: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert!(job.get("rows").is_none());
         if job["state"] == "SUCCEEDED" {
-            job["rows"] = job_rows(url, job["job_id"].as_u64().unwrap(), &[]).await;
+            job["rows"] = job_rows(url, job["job_id"].as_str().unwrap(), &[]).await;
             response.body = serde_json::to_vec(&job).unwrap();
         }
     }

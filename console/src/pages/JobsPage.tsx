@@ -8,8 +8,8 @@ import type { JobRecord, ResultChunkResponse } from "../types";
 interface JobsPageProps {
   jobs: JobRecord[];
   totalCount: number;
-  selectedJobId: number | null;
-  onSelectJob: (jobId: number) => void;
+  selectedJobId: string | null;
+  onSelectJob: (jobId: string) => void;
   authEpoch: number;
   refreshControl: ReactNode;
   onReload: () => void;
@@ -97,7 +97,7 @@ export function JobsPage({
     return () => ctrl.abort();
   }, [activeJob?.job_id, tab, authEpoch, fetchPreview]);
 
-  async function handleCancel(jobId: number) {
+  async function handleCancel(jobId: string) {
     try {
       await api.cancelJob(jobId);
       onToast(`Cancelled job #${jobId}`, "warn");
@@ -107,7 +107,7 @@ export function JobsPage({
     }
   }
 
-  async function handleExport(jobId: number, format: "csv" | "tsv" | "jsonl") {
+  async function handleExport(jobId: string, format: "csv" | "tsv" | "jsonl") {
     try {
       const blob = await api.exportJobResults(jobId, format);
       const url = URL.createObjectURL(blob);

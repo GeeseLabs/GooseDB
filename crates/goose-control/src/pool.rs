@@ -151,9 +151,9 @@ struct Waiting {
     since: Instant,
 }
 impl Waiting {
-    fn priority_at(&self, id: u64, now: Instant) -> (bool, u64, u64) {
+    fn priority_at(&self, now: Instant) -> (bool, u64) {
         let old = now.saturating_duration_since(self.since) >= Duration::from_secs(30);
-        (!old, if old { id } else { self.bytes }, id)
+        (!old, if old { 0 } else { self.bytes })
     }
 }
 struct PrewarmHint {
@@ -167,13 +167,13 @@ struct ActiveLease {
 }
 struct State {
     clock: goose_ir::WfqClock,
-    pending: BTreeMap<u64, Waiting>,
-    active_leases: BTreeMap<u64, ActiveLease>,
+    pending: BTreeMap<String, Waiting>,
+    active_leases: BTreeMap<String, ActiveLease>,
     leased_slots: BTreeMap<String, usize>,
     prewarm: Option<PrewarmHint>,
     stopped: bool,
     epoch: u64,
-    provisioning: BTreeSet<u64>,
+    provisioning: BTreeSet<String>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -190,15 +190,15 @@ impl Default for State {
     }
 }
 impl State {
-    fn head(&self) -> Option<u64> {
+    fn head(&self) -> Option<&str> {
         self.head_at(Instant::now())
     }
 
-    fn head_at(&self, now: Instant) -> Option<u64> {
+    fn head_at(&self, now: Instant) -> Option<&str> {
         self.pending
             .iter()
             .min_by_key(|(id, waiting)| {
-                let (young, bytes, id) = waiting.priority_at(**id, now);
+                let (young, bytes) = waiting.priority_at(now);
                 (
                     young,
                     if young {
@@ -208,10 +208,10 @@ impl State {
                     },
                     if young { waiting.tenant.id() } else { "" },
                     bytes,
-                    id,
+                    *id,
                 )
             })
-            .map(|(&id, _)| id)
+            .map(|(id, _)| id.as_str())
     }
 
     fn slots_on(&self, worker_id: &str) -> usize {
@@ -301,7 +301,7 @@ impl Drop for PoolGuard {
 struct Registration<'a> {
     pool: &'a Pool,
     tenant: &'a goose_ir::TenantTag,
-    job_id: u64,
+    job_id: String,
     armed: bool,
 }
 impl Drop for Registration<'_> {
@@ -322,7 +322,7 @@ pub(crate) struct Lease<'a> {
     granted: Instant,
     pool: &'a Pool,
     cluster: &'a ClusterState,
-    job_id: u64,
+    job_id: String,
     ids: Vec<String>,
     pub addrs: Vec<String>,
 }
@@ -395,7 +395,7 @@ impl Pool {
     pub(super) fn try_publish_warm<'a>(
         &'a self,
         cluster: &'a ClusterState,
-        id: u64,
+        id: &str,
         demand: &WorkerDemand,
         required: usize,
         retry: bool,
@@ -477,7 +477,7 @@ impl Pool {
         &'a self,
         state: &mut State,
         cluster: &'a ClusterState,
-        id: u64,
+        id: &str,
         tenant: goose_ir::TenantTag,
         target: usize,
         workers: impl Iterator<Item = WorkerEntry>,
@@ -490,7 +490,7 @@ impl Pool {
             .clock
             .charge(&tenant, (ids.len() as u64).saturating_mul(1000));
         state.active_leases.insert(
-            id,
+            id.into(),
             ActiveLease {
                 tenant: tenant.clone(),
                 width: ids.len(),
@@ -502,7 +502,7 @@ impl Pool {
             granted: Instant::now(),
             pool: self,
             cluster,
-            job_id: id,
+            job_id: id.into(),
             ids,
             addrs,
         }
@@ -768,7 +768,7 @@ impl Pool {
     pub fn acquire<'a>(
         &'a self,
         cluster: &'a ClusterState,
-        id: u64,
+        id: &str,
         need: usize,
         bytes: u64,
         cancel: Option<&AtomicBool>,
@@ -785,7 +785,7 @@ impl Pool {
     pub fn acquire_outcome<'a>(
         &'a self,
         cluster: &'a ClusterState,
-        id: u64,
+        id: &str,
         need: usize,
         bytes: u64,
         cancel: Option<&AtomicBool>,
@@ -795,14 +795,14 @@ impl Pool {
         let mut registration = Registration {
             pool: self,
             tenant: &tenant,
-            job_id: id,
+            job_id: id.into(),
             armed: false,
         };
         let mut state = self.state.lock();
         state.clock.activate(&tenant);
         registration.armed = true;
         state.pending.insert(
-            id,
+            id.into(),
             Waiting {
                 tenant: tenant.clone(),
                 need,
@@ -866,9 +866,9 @@ impl Pool {
             };
             if previous_status != Some(job_state) {
                 if job_state == JobState::Provisioning {
-                    state.provisioning.insert(id);
+                    state.provisioning.insert(id.into());
                 } else {
-                    state.provisioning.remove(&id);
+                    state.provisioning.remove(id);
                 }
                 if let Err(e) = status(job_state) {
                     break Err(e);
@@ -881,8 +881,8 @@ impl Pool {
         if !matches!(result, Ok(AcquireOutcome::Leased(_))) {
             state.clock.deactivate(&tenant);
         }
-        state.pending.remove(&id);
-        state.provisioning.remove(&id);
+        state.pending.remove(id);
+        state.provisioning.remove(id);
         self.notify(&mut state);
         registration.armed = false;
         result

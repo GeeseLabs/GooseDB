@@ -33,13 +33,21 @@ if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(ROOT / "python" / "src"))
 import pygoose as goose
 from pygoose._ipc import Reader
-from pygoose._remote import _HttpError, _ResultBody
+from pygoose._remote import _HttpError, _ResultBody, _job_record, _validate_job_reference
 from pygoose.compute import OnDemandCompute
 
 
 class RemoteStreamTest(unittest.TestCase):
+    def test_opaque_job_ids(self):
+        for job_id in (1, True, "", "a/b", "x y", "x" * 65):
+            with self.assertRaisesRegex(ValueError, "Expected a valid job ID"):
+                _validate_job_reference(job_id, "one")
+            with self.assertRaisesRegex(goose.GooseError, "Invalid job record"):
+                _job_record(json.dumps({"job_id": job_id, "state": "RUNNING"}))
+        _validate_job_reference("job_abc-123", "one")
+
     def test_attach_while_running(self):
-        record = {"job_id": 17, "state": "RUNNING"}
+        record = {"job_id": "job_17", "state": "RUNNING"}
         with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
             body = io.BytesIO()
             request.side_effect = [record, record, body]
@@ -49,27 +57,27 @@ class RemoteStreamTest(unittest.TestCase):
             self.assertIs(reader.call_args.args[0], body)
             submit, pending, ready = request.call_args_list
             self.assertEqual(submit.args[2]["result_mode"], "stream_arrow")
-            self.assertEqual(pending.args, ("GET", "/17/results?wait_ms=5000"))
+            self.assertEqual(pending.args, ("GET", "/job_17/results?wait_ms=5000"))
             self.assertEqual(ready, pending)
 
     def test_truncated_live_stream_reports_terminal_job_failure_without_resubmitting(self):
         with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
-            job = {"job_id": 17, "state": "RUNNING"}
+            job = {"job_id": "job_17", "state": "RUNNING"}
             failed = {**job, "state": "FAILED", "error_code": "type_mismatch", "error": "Invalid decimal"}
             request.side_effect = [job, _ResultBody(io.BytesIO(b"abc"), io.BytesIO()), failed]
             with self.assertRaisesRegex(goose.GooseError, r"\[type_mismatch\] Invalid decimal"):
                 db.sql("SELECT 17")
             self.assertEqual([call.args[0] for call in request.call_args_list], ["POST", "GET", "GET"])
-            self.assertEqual(request.call_args.args[1], "/17")
+            self.assertEqual(request.call_args.args[1], "/job_17")
 
     def test_only_retry_preflight_mode_rejection(self):
-        record = {"job_id": 17, "state": "SUCCEEDED"}
+        record = {"job_id": "job_17", "state": "SUCCEEDED"}
         for reason in ("Invalid result_mode", "stream_arrow requires a single read-only statement"):
             with self.subTest(reason=reason), goose.connect("http://localhost") as db:
                 attempts = []
                 def request(method, path, payload=None, **kwargs):
                     if method == "GET":
-                        self.assertEqual(path, "/17/results")
+                        self.assertEqual(path, "/job_17/results")
                         return io.BytesIO()
                     attempts.append(payload.copy())
                     if len(attempts) == 1:
@@ -381,7 +389,7 @@ class PlacementTest(unittest.TestCase):
                 self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
                 self.assertEqual(json.loads(db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])["compute"], "lake")
                 with self.assertRaisesRegex(goose.GooseError, "No running coordinator"):
-                    db.resume("lake", 1, coordinator_id="expired")
+                    db.resume("lake", "job_1", coordinator_id="expired")
                 with self.assertRaisesRegex(goose.GooseError, "read-only"):
                     db.submit("DROP TABLE prod.region")
                 with self.assertRaisesRegex(ValueError, "positional parameter count"):

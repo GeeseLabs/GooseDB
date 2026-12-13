@@ -898,7 +898,7 @@ fn filter_tables(schema: &Schema, batches: &[RowVector], pattern: &str) -> Vec<R
 }
 
 pub(crate) struct QueryOutput {
-    pub query_id: u64,
+    pub query_id: String,
     pub wall_ms: f64,
     pub schema: Schema,
     pub batches: Vec<RowVector>,

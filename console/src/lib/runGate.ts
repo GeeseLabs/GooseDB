@@ -53,7 +53,7 @@ export class RunGate {
  */
 export async function pollUntilTerminal(
   job: JobRecord,
-  poll: (jobId: number, signal: AbortSignal) => Promise<JobRecord>,
+  poll: (jobId: string, signal: AbortSignal) => Promise<JobRecord>,
   ticket: RunTicket,
   onUpdate: (job: JobRecord) => void,
 ): Promise<JobRecord | null> {

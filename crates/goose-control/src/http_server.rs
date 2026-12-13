@@ -388,11 +388,11 @@ async fn route_with_cors(
         response
             .with_header("Access-Control-Allow-Origin", origin)
             .with_header("Vary", "Origin")
-            .with_header("Access-Control-Expose-Headers", "X-Goose-Coordinator-Id")
+            .with_header("Access-Control-Expose-Headers", "X-Goose-Coordinator-Id, ETag")
             .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             .with_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Tenant-Weight, X-Goose-Timeout-Ms",
+                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Tenant-Weight, X-Goose-Timeout-Ms, If-Match",
             )
     } else {
         response
@@ -637,8 +637,18 @@ async fn route_authorized_request(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(50)
                 .clamp(1, 500);
-            let queries = control.history.list_for_tenant(limit, explicit_tenant);
-            HttpOut::json(200, &json!({ "queries": queries }))
+            let cursor = req.query.get("cursor").map(String::as_str);
+            if cursor.is_some_and(|id| !crate::jobs::is_valid_job_id(id)) {
+                return HttpOut::error(&ControlError::invalid_sql("Invalid cursor"));
+            }
+            let mut queries = control.history.page(limit + 1, explicit_tenant, cursor);
+            let more = queries.len() > limit;
+            queries.truncate(limit);
+            let next_cursor = queries.last().filter(|_| more).map(|q| &q.query_id);
+            HttpOut::json(
+                200,
+                &json!({ "queries": queries, "next_cursor": next_cursor }),
+            )
         }
         ("GET", "/api/v1/cluster/worker-slots") => {
             let Some(id) = req.query.get("worker_id") else {
@@ -803,8 +813,8 @@ async fn route_dynamic_path(
 ) -> HttpOut {
     if method == "GET" {
         // GET /api/v1/queries/{id}
-        if let Some(id_str) = path.strip_prefix("/api/v1/queries/")
-            && let Ok(id) = id_str.parse::<u64>()
+        if let Some(id) = path.strip_prefix("/api/v1/queries/")
+            && crate::jobs::is_valid_job_id(id)
         {
             return match control
                 .history

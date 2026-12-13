@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::ops::Bound::Excluded;
+use std::ops::Bound::Unbounded;
 
 use parking_lot::Mutex;
 
@@ -23,8 +25,8 @@ use crate::ControlError;
 pub trait JobStore: Send + Sync {
     fn create(&self, job: &JobRecord) -> exn::Result<(), ControlError>;
     fn update(&self, job: &JobRecord) -> exn::Result<(), ControlError>;
-    fn get(&self, id: u64) -> Option<JobRecord>;
-    fn contains(&self, id: u64) -> bool {
+    fn get(&self, id: &str) -> Option<JobRecord>;
+    fn contains(&self, id: &str) -> bool {
         self.get(id).is_some()
     }
     fn list(&self, state: Option<JobState>, limit: usize) -> Vec<JobRecord>;
@@ -66,6 +68,23 @@ pub trait JobStore: Send + Sync {
         records.truncate(limit);
         (records, total)
     }
+    /// The total includes matching records on both sides of the cursor.
+    fn list_before(
+        &self,
+        state: Option<JobState>,
+        limit: usize,
+        tenant: Option<&str>,
+        subject: Option<&str>,
+        cursor: Option<&str>,
+    ) -> (Vec<JobRecord>, usize) {
+        let Some(cursor) = cursor else {
+            return self.list_owner_page(state, limit, tenant, subject);
+        };
+        let (mut rows, total) = self.list_owner_page(state, usize::MAX, tenant, subject);
+        rows.retain(|r| r.job_id.as_str() < cursor);
+        rows.truncate(limit);
+        (rows, total)
+    }
     fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
         self.list(None, usize::MAX).into_iter().find(|r| {
             r.tenant_id == tenant
@@ -81,7 +100,7 @@ pub trait JobStore: Send + Sync {
     }
 }
 
-type Index = BTreeMap<u64, JobRecord>;
+type Index = BTreeMap<String, JobRecord>;
 fn list(index: &Index, state: Option<JobState>, limit: usize) -> Vec<JobRecord> {
     index
         .values()
@@ -146,23 +165,24 @@ impl JobStore for MemoryJobStore {
                 .values()
                 .find(|r| r.state.terminal())
                 .ok_or_else(|| ControlError::internal("Job capacity reached"))?
-                .job_id;
+                .job_id
+                .clone();
             rows.remove(&oldest);
         }
-        rows.insert(j.job_id, j.clone());
+        rows.insert(j.job_id.clone(), j.clone());
         Ok(())
     }
     fn update(&self, j: &JobRecord) -> exn::Result<(), ControlError> {
         let mut rows = self.rows.lock();
         check(&rows, j, false)?;
-        rows.insert(j.job_id, j.clone());
+        rows.insert(j.job_id.clone(), j.clone());
         Ok(())
     }
-    fn get(&self, id: u64) -> Option<JobRecord> {
-        self.rows.lock().get(&id).cloned()
+    fn get(&self, id: &str) -> Option<JobRecord> {
+        self.rows.lock().get(id).cloned()
     }
-    fn contains(&self, id: u64) -> bool {
-        self.rows.lock().contains_key(&id)
+    fn contains(&self, id: &str) -> bool {
+        self.rows.lock().contains_key(id)
     }
     fn list(&self, s: Option<JobState>, n: usize) -> Vec<JobRecord> {
         list(&self.rows.lock(), s, n)
@@ -185,24 +205,36 @@ impl JobStore for MemoryJobStore {
         tenant: Option<&str>,
         subject: Option<&str>,
     ) -> (Vec<JobRecord>, usize) {
+        self.list_before(state, limit, tenant, subject, None)
+    }
+    fn list_before(
+        &self,
+        state: Option<JobState>,
+        limit: usize,
+        tenant: Option<&str>,
+        subject: Option<&str>,
+        cursor: Option<&str>,
+    ) -> (Vec<JobRecord>, usize) {
         let index = self.rows.lock();
-        if tenant.is_none() && subject.is_none() {
-            return page(&index, state, limit);
-        }
-        let matches = index.values().rev().filter(|job| {
+        let matches = |job: &&JobRecord| {
             tenant.is_none_or(|id| id == job.tenant_id)
                 && subject.is_none_or(|id| id == job.owner_subject)
                 && state.is_none_or(|s| s == job.state)
-        });
-        let mut count = 0;
-        let mut rows = Vec::new();
-        for job in matches {
-            if count < limit {
-                rows.push(job.clone());
-            }
-            count += 1;
-        }
-        (rows, count)
+        };
+        let total = if state.is_none() && tenant.is_none() && subject.is_none() {
+            index.len()
+        } else {
+            index.values().filter(matches).count()
+        };
+        let rows = index
+            .range::<str, _>((Unbounded, cursor.map_or(Unbounded, Excluded)))
+            .rev()
+            .map(|(_, job)| job)
+            .filter(matches)
+            .take(limit)
+            .cloned()
+            .collect();
+        (rows, total)
     }
     fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
         keyed(&self.rows.lock(), tenant, Some(subject), key)

@@ -234,7 +234,7 @@ interface SqlStudioPageProps {
   onDuplicateTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onSqlChange: (next: string) => void;
-  onInspectQueryId: (queryId: number) => void;
+  onInspectQueryId: (queryId: string) => void;
   importedJob: JobRecord | null;
   importedDockTab: "results" | "profile" | "rbo" | "plans" | null;
   onClearImportedJob: () => void;
@@ -248,7 +248,7 @@ interface SqlStudioPageProps {
   sandbox: SandboxPosture | null;
   authEpoch: number;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
-  onNavigateJobs: (jobId?: number) => void;
+  onNavigateJobs: (jobId?: string) => void;
   onJobFinished: () => void;
 }
 
@@ -1440,7 +1440,7 @@ export function SqlStudioPage({
   }
 
   async function handleExportJob(
-    jobId: number,
+    jobId: string,
     format: "csv" | "tsv" | "jsonl" | "json",
     view?: ResultViewQuery | null,
   ) {

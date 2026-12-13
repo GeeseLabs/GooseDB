@@ -66,7 +66,7 @@ impl From<exn::Exn<goose_io::IoError>> for PageError {
 }
 
 struct Entry {
-    id: u64,
+    id: String,
     bytes: usize,
     batches: Arc<Vec<RowVector>>,
 }
@@ -77,24 +77,21 @@ struct Cache {
 }
 #[derive(Default)]
 struct MemorySpills {
-    entries: VecDeque<(u64, Bytes)>,
+    entries: VecDeque<(String, Bytes)>,
     bytes: usize,
 }
 
 impl MemorySpills {
     /// Keeps the newest spills within `limit` bytes. A single result larger than `limit` is
     /// refused without evicting the others.
-    fn insert(&mut self, id: u64, data: Bytes, limit: usize) -> exn::Result<(), ControlError> {
+    fn insert(&mut self, id: &str, data: Bytes, limit: usize) -> exn::Result<(), ControlError> {
         if data.len() > limit {
             exn::bail!(ControlError::memory_limit_exceeded(format!(
                 "Result ({} bytes) exceeds the in-memory result limit ({limit} bytes); configure a scratch directory to keep larger results",
                 data.len()
             )));
         }
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|(existing, _)| *existing == id)
+        if let Some(pos) = self.entries.iter().position(|(existing, _)| existing == id)
             && let Some((_, old)) = self.entries.remove(pos)
         {
             self.bytes = self.bytes.saturating_sub(old.len());
@@ -106,20 +103,20 @@ impl MemorySpills {
             }
         }
         self.bytes = self.bytes.saturating_add(new_bytes);
-        self.entries.push_back((id, data));
+        self.entries.push_back((id.into(), data));
         Ok(())
     }
 
-    fn get(&self, id: u64) -> Option<Bytes> {
+    fn get(&self, id: &str) -> Option<Bytes> {
         self.entries
             .iter()
             .rev()
-            .find(|(existing, _)| *existing == id)
+            .find(|(existing, _)| existing == id)
             .map(|(_, data)| data.clone())
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
-        self.entries.retain(|(id, _)| keep(*id));
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|(id, _)| keep(id));
         self.bytes = self
             .entries
             .iter()
@@ -139,11 +136,11 @@ impl Drop for DiskResult {
 }
 
 pub(super) struct Results {
-    /// When `None`, spills stay 100% in memory (`memory://job_<id>.parquet`) with zero local
+    /// When `None`, spills stay 100% in memory (`memory://<id>.parquet`) with zero local
     /// filesystem touches (`readOnlyRootFilesystem: true`).
     directory: Option<PathBuf>,
     directory_lock: Option<Arc<File>>,
-    files: Mutex<std::collections::HashMap<u64, Arc<DiskResult>>>,
+    files: Mutex<std::collections::HashMap<String, Arc<DiskResult>>>,
     memory_spills: Mutex<MemorySpills>,
     inline_limit: usize,
     total_limit: usize,
@@ -207,9 +204,9 @@ impl Results {
             )),
         }
     }
-    pub(super) fn writer(&self, id: u64, schema: &Schema, force: bool) -> ResultWriter {
+    pub(super) fn writer(&self, id: &str, schema: &Schema, force: bool) -> ResultWriter {
         ResultWriter {
-            id,
+            id: id.into(),
             schema: schema.clone(),
             directory: self.directory.clone().zip(self.directory_lock.clone()),
             inline_limit: self.inline_limit.min(self.total_limit),
@@ -223,7 +220,7 @@ impl Results {
 
     pub fn save(
         &self,
-        id: u64,
+        id: &str,
         q: &QueryExecutionResponse,
         force: bool,
         cancel: &AtomicBool,
@@ -251,13 +248,13 @@ impl Results {
     }
     /// Prunes Parquet spills whose owning jobs have been evicted from the job store.
     pub fn prune_expired_files(&self, store: &dyn super::JobStore) {
-        self.files.lock().retain(|id, _| store.contains(*id));
+        self.files.lock().retain(|id, _| store.contains(id));
         self.memory_spills.lock().retain(|id| store.contains(id));
         self.views.lock().retain_jobs(|id| store.contains(id));
     }
 
-    pub(super) fn discard(&self, id: u64) {
-        self.files.lock().remove(&id);
+    pub(super) fn discard(&self, id: &str) {
+        self.files.lock().remove(id);
         self.memory_spills.lock().retain(|key| key != id);
         self.views.lock().remove_job(id);
         let mut cache = self.cache.lock();
@@ -277,7 +274,7 @@ impl Results {
         }
         if let Some(path) = &r.result_uri {
             if path.starts_with("memory://") {
-                self.memory_spills.lock().get(r.job_id).is_some()
+                self.memory_spills.lock().get(&r.job_id).is_some()
             } else {
                 self.files
                     .lock()
@@ -305,9 +302,9 @@ impl Results {
             return Ok((data, r.total_rows));
         }
         let schema = logical_schema(&r.columns).map_err(page_err_to_control)?;
-        let compiled = super::view::compile_view(r.job_id, &schema, filters, sort)?;
+        let compiled = super::view::compile_view(&r.job_id, &schema, filters, sort)?;
         if !self.is_available(r) {
-            self.views.lock().remove_job(r.job_id);
+            self.views.lock().remove_job(&r.job_id);
             exn::bail!(ControlError::new(
                 goose_ir::ErrorCode::Expired,
                 "Results expired"
@@ -351,7 +348,7 @@ impl Results {
                 let bytes = self
                     .memory_spills
                     .lock()
-                    .get(r.job_id)
+                    .get(&r.job_id)
                     .ok_or(PageError::Expired)?;
                 Storage::Parquet(
                     Box::new(ParquetTableSource::from_bytes("result", bytes)?),
@@ -786,7 +783,7 @@ impl ColStatsAcc {
 
 /// Batches belong to the attempt until finish publishes the completed result.
 pub(super) struct ResultWriter {
-    id: u64,
+    id: String,
     schema: Schema,
     directory: Option<(PathBuf, Arc<File>)>,
     inline_limit: usize,
@@ -823,6 +820,9 @@ impl ResultWriter {
     }
 
     fn start_spill(&mut self) -> exn::Result<(), ControlError> {
+        if !super::is_valid_job_id(&self.id) {
+            exn::bail!(ControlError::invalid_sql("Invalid job ID"));
+        }
         // Parquet columns need unique names and a physical representation for untyped NULL.
         let mut schema = self.schema.clone();
         for (i, field) in schema.fields.iter_mut().enumerate() {
@@ -833,7 +833,7 @@ impl ResultWriter {
             }
         }
         let file = self.directory.as_ref().map(|(dir, lock)| DiskResult {
-            path: dir.join(format!("job_{}_{}.tmp", self.id, goose_io::new_run_id())),
+            path: dir.join(format!("{}_{}.tmp", self.id, goose_io::new_run_id())),
             _directory_lock: Arc::clone(lock),
         });
         let parquet = match &file {
@@ -900,11 +900,11 @@ impl ResultWriter {
                 .finish_to_bytes()
                 .map_err(ControlError::from_io)?;
             results.memory_spills.lock().insert(
-                self.id,
+                &self.id,
                 Bytes::from(bytes),
                 results.total_limit,
             )?;
-            return Ok(Some(format!("memory://job_{}.parquet", self.id)));
+            return Ok(Some(format!("memory://{}.parquet", self.id)));
         }
 
         let mut cache = results.cache.lock();
@@ -1162,14 +1162,24 @@ impl ResultData {
 #[test]
 fn memory_spills_keep_the_newest_within_the_limit_and_refuse_oversized_results() {
     let mut spills = MemorySpills::default();
-    spills.insert(1, Bytes::from(vec![1; 40]), 64).unwrap();
-    spills.insert(2, Bytes::from(vec![2; 24]), 64).unwrap();
-    let error = spills.insert(3, Bytes::from(vec![3; 65]), 64).unwrap_err();
+    spills
+        .insert("job_1", Bytes::from(vec![1; 40]), 64)
+        .unwrap();
+    spills
+        .insert("job_2", Bytes::from(vec![2; 24]), 64)
+        .unwrap();
+    let error = spills
+        .insert("job_3", Bytes::from(vec![3; 65]), 64)
+        .unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
     // Refusing an oversized result evicts nothing.
     assert_eq!(spills.bytes, 64);
-    assert!(spills.get(1).is_some() && spills.get(2).is_some() && spills.get(3).is_none());
-    spills.insert(4, Bytes::from(vec![4; 30]), 64).unwrap();
-    assert!(spills.get(1).is_none());
+    assert!(spills.get("job_1").is_some());
+    assert!(spills.get("job_2").is_some());
+    assert!(spills.get("job_3").is_none());
+    spills
+        .insert("job_4", Bytes::from(vec![4; 30]), 64)
+        .unwrap();
+    assert!(spills.get("job_1").is_none());
     assert_eq!(spills.bytes, 54);
 }

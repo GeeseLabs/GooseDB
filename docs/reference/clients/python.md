@@ -173,7 +173,7 @@ Both `connect` and `RemoteSession` accept a bearer token string or a zero-argume
 | `preview(limit=10, *, offset=0)` | `QueryResult` | Remote | Fetch one page of a retained result. Offsets start at zero. |
 | `sql(sql, params=None, *, alias="prior")` | `QueryResult` | Remote | Execute a read query using the retained result as a table. The coordinator enforces input size and ownership checks. |
 | `to_local(target, alias, *, max_bytes=64<<20, max_rows=None)` | `dict` | Remote | Explicitly materialize a bounded retained result into an embedded `Database` or `Session` as table `alias`; rejects oversized results before transfer and on the wire. |
-| `.job_id` | `int` | Local & Remote | Coordinator or local session job identifier. |
+| `.job_id` | `str` | Local & Remote | Coordinator or local session job identifier. |
 | `.state` | `str` | Local & Remote | Last observed lifecycle state (`"QUEUED"`, `"PROVISIONING"`, `"RUNNING"`, `"SUCCEEDED"`, `"FAILED"`, or `"CANCELLED"`). |
 | `.elapsed_ms` | `int \| None` | Remote | Total milliseconds from job submission until completion (or current wall clock while running). |
 | `.queue_ms` | `int \| None` | Remote | Time from submission to the start of job processing, before pool admission. |

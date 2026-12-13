@@ -80,7 +80,7 @@ async fn call(base: &str, method: &str, path: &str, v: Option<Value>) -> (u16, V
     .unwrap();
     (r.status, serde_json::from_slice(&r.body).unwrap())
 }
-async fn terminal(base: &str, id: u64) -> Value {
+async fn terminal(base: &str, id: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let (_, r) = call(base, "GET", &format!("/api/v1/jobs/{id}"), None).await;
@@ -133,7 +133,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
         assert_eq!(a["job_id"], b["job_id"]);
         assert_eq!(a["stage_execution_mode"], "auto");
         assert_eq!(a["coordinator_id"].as_str(), coordinator.as_deref());
-        let id = a["job_id"].as_u64().unwrap();
+        let id = a["job_id"].as_str().unwrap();
         assert!(a.get("rows").is_none());
         assert_eq!(a["result"]["total_rows"], 2);
         let (_, page) = call(
@@ -219,7 +219,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
         if let Some((_, prev)) = previous {
             assert_ne!(a["coordinator_id"], prev)
         }
-        previous = Some((id, a["coordinator_id"].clone()));
+        previous = Some((id.to_owned(), a["coordinator_id"].clone()));
         let (status, small) = call(
             &base,
             "POST",
@@ -258,7 +258,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
                 } else {
                     assert!(matches!(status, 200 | 202));
                 }
-                let id = created["job_id"].as_u64().unwrap();
+                let id = created["job_id"].as_str().unwrap();
                 if cancel {
                     tokio::time::timeout(Duration::from_secs(2), async {
                         loop {
@@ -350,7 +350,7 @@ async fn submitted_job_survives_disconnect_and_pipeline_is_preserved() {
     .await
     .unwrap();
     let (_, jobs) = call(&base, "GET", "/api/v1/jobs", None).await;
-    let active = jobs["jobs"][0]["job_id"].as_u64().unwrap();
+    let active = jobs["jobs"][0]["job_id"].as_str().unwrap();
     drop(peer);
     let (code, state) = call(&base, "GET", &format!("/api/v1/jobs/{active}"), None).await;
     assert_eq!(code, 200);
@@ -492,7 +492,7 @@ async fn result_formats_and_workspace_bound_retries() {
     .await;
     assert_eq!(job["state"], "SUCCEEDED", "{job}");
     assert_eq!(job["schema"][0]["name"], "last_value");
-    let job_id = job["job_id"].as_u64().unwrap();
+    let job_id = job["job_id"].as_str().unwrap();
     let bytes = http_request(
         "GET",
         &format!("{base}/api/v1/jobs/{job_id}/results"),
@@ -569,7 +569,7 @@ async fn result_formats_and_workspace_bound_retries() {
     let (status, job) = call(&base, "POST", "/api/v1/jobs", Some(payload.clone())).await;
     assert_eq!(status, 200, "{job}");
     assert_eq!(job["state"], "SUCCEEDED", "{job}");
-    let id = job["job_id"].as_u64().unwrap();
+    let id = job["job_id"].as_str().unwrap();
     assert!(job.get("rows").is_none() && job.get("payload_hash").is_none());
     assert_eq!(job["schema"].as_array().unwrap().len(), 6);
     assert_eq!(job["result"]["preferred_chunk_rows"], 65536);
@@ -644,7 +644,7 @@ async fn result_formats_and_workspace_bound_retries() {
     let duplicates = json!({"sql": "select 1 as a, 2 as a, 3 as a_2, 4 as a, 5 as a_2"});
     let (status, job_with_duplicates) = call(&base, "POST", "/api/v1/jobs", Some(duplicates)).await;
     assert_eq!(status, 200, "{job_with_duplicates}");
-    let duplicate_id = job_with_duplicates["job_id"].as_u64().unwrap();
+    let duplicate_id = job_with_duplicates["job_id"].as_str().unwrap();
     let duplicate_url = format!("{base}/api/v1/jobs/{duplicate_id}/results");
     let response = http_request(
         "GET",
@@ -717,7 +717,7 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
             .unwrap();
         control
             .jobs
-            .wait(record.job_id, std::time::Duration::from_secs(20))
+            .wait(&record.job_id, std::time::Duration::from_secs(20))
             .await
             .unwrap()
     };
@@ -765,7 +765,7 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
         loop {
             let sample = control
                 .jobs
-                .wait(job.job_id, std::time::Duration::from_millis(1))
+                .wait(&job.job_id, std::time::Duration::from_millis(1))
                 .await
                 .unwrap();
             if sample.progress.planned_scan_bytes.is_some() || running_total {
@@ -843,7 +843,7 @@ async fn live_cursor_delivers_rows_while_running_and_cancels_on_disconnect() {
     )
     .await;
     assert_eq!(status, 202, "{job}");
-    let id = job["job_id"].as_u64().unwrap();
+    let id = job["job_id"].as_str().unwrap();
     let path = format!("/api/v1/jobs/{id}/results?wait_ms=1000");
     let mut peer = BufReader::new(TcpStream::connect(server.addr).await.unwrap());
     peer.get_mut().write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-only\r\nAccept: application/x-ndjson\r\n\r\n").as_bytes()).await.unwrap();
@@ -906,7 +906,7 @@ async fn live_cursor_formats_empty_results_and_preflight_errors() {
             Some(json!({"sql":"SELECT 7 AS v","result_mode":"stream_arrow"})),
         )
         .await;
-        let id = job["job_id"].as_u64().unwrap();
+        let id = job["job_id"].as_str().unwrap();
         let url = format!("{base}/api/v1/jobs/{id}/results?wait_ms=2000");
         let denied = http_request("GET", &url, None, &[]).await.unwrap();
         assert_eq!(denied.status, 401);
@@ -936,7 +936,7 @@ async fn live_cursor_formats_empty_results_and_preflight_errors() {
         );
     }
     let (_,job)=call(&base,"POST","/api/v1/jobs",Some(json!({"sql":"SELECT CAST(NULL AS INTEGER) AS v WHERE false","result_mode":"stream_arrow"}))).await;
-    let id = job["job_id"].as_u64().unwrap();
+    let id = job["job_id"].as_str().unwrap();
     let empty = http_request(
         "GET",
         &format!("{base}/api/v1/jobs/{id}/results?wait_ms=2000"),
@@ -988,7 +988,7 @@ async fn live_cursor_preserves_errors_before_and_after_first_rows() {
         Some(json!({"sql":"SELECT CAST('bad' AS INT) AS n","result_mode":"stream_arrow"})),
     )
     .await;
-    let id = job["job_id"].as_u64().unwrap();
+    let id = job["job_id"].as_str().unwrap();
     let response = http_request(
         "GET",
         &format!("{base}/api/v1/jobs/{id}/results?wait_ms=2000"),
@@ -1011,7 +1011,7 @@ async fn live_cursor_preserves_errors_before_and_after_first_rows() {
         ),
     )
     .await;
-    let id = job["job_id"].as_u64().unwrap();
+    let id = job["job_id"].as_str().unwrap();
     let mut peer = TcpStream::connect(server.addr).await.unwrap();
     peer.write_all(format!("GET /api/v1/jobs/{id}/results?wait_ms=2000 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-only\r\nAccept: application/x-ndjson\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
     let mut reply = String::new();
@@ -1025,5 +1025,118 @@ async fn live_cursor_preserves_errors_before_and_after_first_rows() {
     let failed = terminal(&base, id).await;
     assert_eq!(failed["state"], "FAILED");
     assert_eq!(failed["error_code"], "type_mismatch");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn job_and_query_cursors_walk_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, _) = plane(dir.path());
+    let server = crate::common::TestHttpServer::start(control).await;
+    let base = server.url();
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let body = json!({"sql": format!("SELECT {n}"), "wait_ms": 5000});
+        let (status, job) = call(&base, "POST", "/api/v1/jobs", Some(body)).await;
+        assert_eq!(status, 200, "{job}");
+        ids.push(job["job_id"].as_str().unwrap().to_owned());
+    }
+    ids.reverse();
+    for (route, key) in [("jobs", "job_id"), ("queries", "query_id")] {
+        let path = format!("/api/v1/{route}?limit=2");
+        let mut url = path.clone();
+        for (page, expected) in ids.chunks(2).enumerate() {
+            let (status, body) = call(&base, "GET", &url, None).await;
+            assert_eq!(status, 200, "{body}");
+            let rows = body[route].as_array().unwrap();
+            assert_eq!(rows.len(), expected.len());
+            for (row, id) in rows.iter().zip(expected) {
+                assert_eq!(row[key], id.as_str());
+            }
+            let more = page < 2;
+            if route == "jobs" {
+                assert_eq!(body["total_count"], ids.len());
+                assert_eq!(body["returned_count"], rows.len());
+                assert_eq!(body["truncated"], more);
+            }
+            if more {
+                let cursor = body["next_cursor"].as_str().unwrap();
+                assert_eq!(cursor, expected.last().unwrap());
+                url = format!("{path}&cursor={cursor}");
+            } else {
+                assert_eq!(body.get("next_cursor"), Some(&Value::Null));
+            }
+        }
+        let (status, error) = call(&base, "GET", &format!("{path}&cursor=a%2Fb"), None).await;
+        assert_eq!(status, 400);
+        assert_eq!(error["error_code"], "invalid_sql");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn notebook_edits_require_the_supplied_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = JobOptions {
+        auth: Some(BearerToken::new("test-only".into()).unwrap()),
+        notebooks_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(Arc::new(MemoryJobStore::new(8)), options)
+        .unwrap();
+    let server = crate::common::TestHttpServer::start(control).await;
+    let url = format!("{}/api/v1/notebooks/a.goose.sql", server.url());
+    let auth = ("Authorization", "Bearer test-only");
+    let first = br#"{"content":"SELECT 1"}"#;
+    let second = br#"{"content":"SELECT 2"}"#;
+    let put = http_request("PUT", &url, Some(first), &[auth])
+        .await
+        .unwrap();
+    assert_eq!(put.status, 200);
+    let old = &put.headers["etag"];
+    assert!(old.starts_with("\"blake3:") && old.ends_with('"'));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&put.body).unwrap()["etag"],
+        old.as_str()
+    );
+    let get = http_request("GET", &url, None, &[auth]).await.unwrap();
+    assert_eq!(get.status, 200);
+    assert_eq!(&get.headers["etag"], old);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&get.body).unwrap()["etag"],
+        old.as_str()
+    );
+
+    let headers = [auth, ("If-Match", old.as_str())];
+    let update = http_request("PUT", &url, Some(second), &headers)
+        .await
+        .unwrap();
+    assert_eq!(update.status, 200);
+    let new = &update.headers["etag"];
+    assert_ne!(new, old);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&update.body).unwrap()["etag"],
+        new.as_str()
+    );
+    for exists in [true, false] {
+        for (method, body) in [("PUT", Some(first.as_slice())), ("DELETE", None)] {
+            let stale = http_request(method, &url, body, &headers).await.unwrap();
+            assert_eq!(stale.status, 412);
+        }
+        if exists {
+            let get = http_request("GET", &url, None, &[auth]).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&get.body).unwrap()["content"],
+                "SELECT 2"
+            );
+            let tags = format!("{old}, W/{new}");
+            let delete = http_request("DELETE", &url, None, &[auth, ("If-Match", &tags)])
+                .await
+                .unwrap();
+            assert_eq!(delete.status, 200);
+        }
+    }
+    assert!(!dir.path().join("a.goose.sql").exists());
     server.stop().await;
 }

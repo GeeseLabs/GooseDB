@@ -77,7 +77,7 @@ func TestExactRowsAndCancellation(t *testing.T) {
 			default:
 			}
 		}
-		fmt.Fprintf(w, `{"state":"%s","job_id":7,"schema":[{"name":"v","data_type":"INT64"},{"name":"v","data_type":"UINT64"},{"name":"d","data_type":"DECIMAL(9,4)"}]}`, state)
+		fmt.Fprintf(w, `{"state":"%s","job_id":"job_7","schema":[{"name":"v","data_type":"INT64"},{"name":"v","data_type":"UINT64"},{"name":"d","data_type":"DECIMAL(9,4)"}]}`, state)
 	}))
 	defer srv.Close()
 	c, err := Connect(srv.URL, WithToken("fixture"))
@@ -99,6 +99,9 @@ func TestExactRowsAndCancellation(t *testing.T) {
 	job, err := c.Submit(context.Background(), "wait", WithStageExecutionMode("interactive"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if job.ID() != "job_7" {
+		t.Fatalf("unexpected job ID %q", job.ID())
 	}
 	if err = job.Wait(context.Background()); err != nil {
 		t.Fatal(err)

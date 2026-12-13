@@ -55,6 +55,7 @@ export interface NotebookListResponse {
 }
 
 export interface NotebookFileResponse {
+  etag: string;
   name: string;
   content: string;
   updated_at_ms: number;
@@ -364,7 +365,7 @@ export interface SqlLocation {
 
 export interface JobRecord {
   sql_location?: SqlLocation | null;
-  job_id: number;
+  job_id: string;
   owner_subject?: string;
   tenant_id?: string;
   sql: string;
@@ -400,6 +401,7 @@ export interface JobRecord {
 }
 
 export interface JobsListResponse {
+  next_cursor?: string | null;
   total_count: number;
   returned_count: number;
   truncated: boolean;
@@ -408,7 +410,7 @@ export interface JobsListResponse {
 
 export interface QueryRecord {
   tenant_id: string;
-  query_id: number;
+  query_id: string;
   sql: string;
   status: string;
   routing_mode: string;

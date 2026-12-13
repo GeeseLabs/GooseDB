@@ -30,7 +30,7 @@ async function serve(t: TestContext, handler: Handler): Promise<Client> {
 }
 
 const record = (schema: {name: string; data_type: string}[], state = "SUCCEEDED") =>
-  JSON.stringify({job_id: 5, state, progress: {}, schema});
+  JSON.stringify({job_id: "job_5", state, progress: {}, schema});
 
 // A succeeded job whose NDJSON body is produced by `write`.
 function job(schema: {name: string; data_type: string}[], write: (res: http.ServerResponse, req: http.IncomingMessage) => unknown): Handler {
@@ -143,7 +143,7 @@ test("reports HTTP failures as GooseHttpError and never follows redirects", asyn
 });
 
 test("rejects malformed job records instead of polling forever", async t => {
-  for (const body of ["", "{", "null", "[]", "{}", '{"job_id":"x","state":"RUNNING"}', '{"job_id":1,"state":7}']) {
+  for (const body of ["", "{", "null", "[]", "{}", '{"job_id":"a/b","state":"RUNNING"}', '{"job_id":1,"state":"RUNNING"}', '{"job_id":1,"state":7}']) {
     const client = await serve(t, (_req, res) => { res.end(body); });
     await assert.rejects(client.submit("select"), /Invalid job record/, body);
   }
@@ -151,7 +151,7 @@ test("rejects malformed job records instead of polling forever", async t => {
   const client = await serve(t, (req, res) => {
     if (req.method === "POST") { res.end(record([], "RUNNING")); return; }
     polls++;
-    res.end('{"job_id":5}');
+    res.end('{"job_id":"job_5"}');
   });
   const handle = await client.submit("select");
   await assert.rejects(handle.wait(), /Invalid job record/);
@@ -176,7 +176,7 @@ test("an abort during submission returns at once and cancels the acknowledged jo
   assert.ok(Date.now() - started < 5000);
   assert.equal(getEventListeners(ac.signal, "abort").length, 0);
   release();
-  assert.equal(await deletion, "/api/v1/jobs/5");
+  assert.equal(await deletion, "/api/v1/jobs/job_5");
 });
 
 test("an abort mid-stream closes the result and cancels the job", async t => {
@@ -241,7 +241,7 @@ test("a failed job reports its error and an already-aborted signal submits nothi
   let submits = 0;
   const client = await serve(t, (_req, res) => {
     submits++;
-    res.end(JSON.stringify({job_id: 3, state: "FAILED", error: "division by zero", progress: {}, schema: []}));
+    res.end(JSON.stringify({job_id: "job_3", state: "FAILED", error: "division by zero", progress: {}, schema: []}));
   });
   await assert.rejects(client.query("select 1/0"), /^Error: division by zero$/);
   const ac = new AbortController();
