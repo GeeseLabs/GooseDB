@@ -259,6 +259,42 @@ macro_rules! dispatch_compiled_preds {
     };
 }
 
+/// Gather sparse hits after probing a block of independent keys. A bitmap lookup
+/// can miss cache, so do not serialize the next probe on the previous output index.
+/// Return the number of consumed rows; the existing loop handles tails and dense pages.
+fn probe_plain_blocks<T: FixedLe>(
+    bytes: &[u8],
+    base: u32,
+    rows: &mut Vec<u32>,
+    sink: &mut BufferedSink<T>,
+    pred: impl Fn(T) -> bool,
+) -> usize {
+    const LANES: usize = 16;
+    let initial = rows.len();
+    let mut consumed = 0;
+    for block in bytes.chunks_exact(LANES * T::SIZE) {
+        let mut hits = 0u16;
+        for lane in 0..LANES {
+            let value = T::read_at(block, lane);
+            hits |= u16::from(pred(value)) << lane;
+        }
+        while hits != 0 {
+            let lane = hits.trailing_zeros();
+            hits &= hits - 1;
+            rows.push(base + consumed as u32 + lane);
+            if !sink.discard {
+                sink.push(T::read_at(block, lane as usize));
+            }
+        }
+        consumed += LANES;
+        // When many keys match, the branchless write loop is cheaper.
+        if consumed == 256 && rows.len() - initial > consumed / 8 {
+            break;
+        }
+    }
+    consumed
+}
+
 /// Filters a non-null fixed-width PLAIN page directly from `values_buf` into `(out_active, sink)`.
 #[expect(
     clippy::too_many_arguments,
@@ -384,6 +420,40 @@ fn filter_plain_page_in_place(
                 pred,
             );
         }
+    }
+
+    let consumed = if act_slice.is_none() && local_end - local_start >= 256 {
+        let base = (ov_start - morsel_start) as u32;
+        match (compiled, &mut *sink) {
+            (
+                CompiledPreds::I32(CompiledI32::SingleRfBitset { min, span, bitset }),
+                TypedSink::I32(s),
+            ) => probe_plain_blocks(
+                &values_buf[local_start * 4..local_end * 4],
+                base,
+                out_active,
+                s,
+                |v| rf_bitset_i32(v, *min, *span, bitset),
+            ),
+            (
+                CompiledPreds::I64(CompiledI64::SingleRfBitset { min, span, bitset }),
+                TypedSink::I64(s),
+            ) => probe_plain_blocks(
+                &values_buf[local_start * 8..local_end * 8],
+                base,
+                out_active,
+                s,
+                |v| rf_bitset_i64(v, *min, *span, bitset),
+            ),
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let local_start = local_start + consumed;
+    let ov_start = ov_start + consumed;
+    if local_start == local_end {
+        return;
     }
 
     macro_rules! call_plain {
@@ -2014,6 +2084,83 @@ fn filter_column_morsel_from_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_bitset_probe_keeps_offsets_values_and_dense_fallback() {
+        use goose_vector::runtime_filter::ExactBitset;
+
+        for len in [255, 256, 257, 527] {
+            for word in [0, 1 << 9, u64::MAX] {
+                let bits = ExactBitset::from(vec![word]);
+                let values: Vec<i64> = (0..len + 9).map(|i| (i % 68) as i64 - 34).collect();
+                let expected: Vec<u32> = (0..len)
+                    .filter(|&i| {
+                        let off = values[9 + i] + 32;
+                        (0..64).contains(&off) && word & (1u64 << off) != 0
+                    })
+                    .map(|i| i as u32 + 23)
+                    .collect();
+                for keep in [false, true] {
+                    let ints: Vec<_> = values
+                        .iter()
+                        .flat_map(|&x| (x as i32).to_le_bytes())
+                        .collect();
+                    let longs: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    for (ty, raw, pred) in [
+                        (
+                            DataType::Int32,
+                            ints,
+                            CompiledPreds::I32(CompiledI32::SingleRfBitset {
+                                min: -32,
+                                span: 63,
+                                bitset: &bits,
+                            }),
+                        ),
+                        (
+                            DataType::Int64,
+                            longs,
+                            CompiledPreds::I64(CompiledI64::SingleRfBitset {
+                                min: -32,
+                                span: 63,
+                                bitset: &bits,
+                            }),
+                        ),
+                    ] {
+                        let mut sink = TypedSink::with_capacity_or_discard(&ty, len, keep).unwrap();
+                        let mut rows = vec![5];
+                        filter_plain_page_in_place(
+                            &pred,
+                            &raw,
+                            40,
+                            54,
+                            9,
+                            9 + len,
+                            63,
+                            None,
+                            &mut rows,
+                            &mut sink,
+                        );
+                        assert_eq!(&rows[1..], expected);
+                        assert_eq!(sink.len(), if keep { expected.len() } else { 0 });
+                        if keep {
+                            let col = sink.finish(None, &ty);
+                            for (i, &row) in expected.iter().enumerate() {
+                                let value = values[row as usize - 14];
+                                assert_eq!(
+                                    col.get_scalar(i),
+                                    if ty == DataType::Int32 {
+                                        ScalarValue::Int32(value as i32)
+                                    } else {
+                                        ScalarValue::Int64(value)
+                                    }
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sparse_and_dense_active_dictionary_stages_preserve_order_and_validate_ids() {

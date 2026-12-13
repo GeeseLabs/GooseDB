@@ -1611,13 +1611,13 @@ impl HashJoinTable {
         let span = (max_k as i128) - (min_k as i128);
         let budget = rf_memory_budget_from_pool(charge.pool());
         if !goose_vector::exact_bitset_allowed_with_budget(span, valid_cnt, budget) {
-            // Elision replaces the entire lookup. Its buckets and row links alone
-            // can cost more than an exact bitmap on a moderately sparse key.
-            // If the bucket count overflows, no lookup savings can be credited.
+            // A chained single-integer lookup retains a packed u64 per row
+            // (Storage::DomainU64) as well as the buckets and next links.
+            // Credit only valid rows and exclude key buffers and build scratch.
             let lookup_bytes = super::hash_bucket_count(valid_cnt).ok().map_or(0, |slots| {
                 slots
-                    .saturating_add(valid_cnt)
                     .saturating_mul(size_of::<u32>())
+                    .saturating_add(valid_cnt.saturating_mul(size_of::<u32>() + size_of::<u64>()))
             });
             if (span + 1 + 63) / 64 * 8 > budget.min(lookup_bytes) as i128 {
                 return Ok(None);
