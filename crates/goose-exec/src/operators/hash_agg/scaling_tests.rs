@@ -900,6 +900,34 @@ fn compact_dictionary_groups_only_selected_codes_across_batches() {
             ],
         )
         .unwrap();
+        // Map every code, including a NULL and a repeated value, then reuse
+        // the dictionary with different indices and a different frequency mix.
+        let dense_values = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8(name.into()),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8(name.into()),
+                ],
+            )
+            .unwrap(),
+        );
+        for period in [3, 5] {
+            let dense = Arc::new(Vector::Dictionary(DictionaryVector {
+                values: dense_values.clone(),
+                indices: (0..64)
+                    .map(|i| (i % period).min(2))
+                    .collect::<Vec<_>>()
+                    .into(),
+                nulls: None,
+            }));
+            for i in 0..64 {
+                *counts.entry(dense.get_scalar(i)).or_insert(0i64) += 1;
+            }
+            let batch = RowVector::new(schema.clone(), vec![dense]).unwrap();
+            agg.ingest_batch(&mut state, &batch).unwrap();
+        }
         let vec = Arc::new(Vector::Dictionary(DictionaryVector {
             values: Arc::new(values),
             indices: AlignedBuffer::from_slice(

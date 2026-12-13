@@ -135,6 +135,19 @@ true true NULL NULL
 statement error Overflow
 SELECT ANY_VALUE(n + 1) FROM (VALUES (CAST(1 AS BIGINT)), (CAST(9223372036854775807 AS BIGINT))) t(n)
 
+# A new group and the first valid values of an existing group arrive late.
+query ITTI nosort
+SELECT k, BOOL_AND(b), BOOL_OR(b), ANY_VALUE(v)
+FROM (SELECT CASE WHEN i >= 18000 THEN 2 ELSE i % 2 END AS k,
+             CASE WHEN i % 2 = 0 OR i >= 16000 THEN i % 3 = 0 END AS b,
+             CASE WHEN i % 2 = 0 OR i >= 16000 THEN 7 END AS v
+      FROM range(20000) t(i)) t
+GROUP BY k ORDER BY k
+----
+0 false true 7
+1 false true 7
+2 false true 7
+
 query TTII nosort
 SELECT STRING_AGG(v, '-'), TO_JSON(LIST(v) FILTER (WHERE v IS NOT NULL)),
        ARRAY_LENGTH(LIST(v)), APPROX_COUNT_DISTINCT(v)
@@ -663,6 +676,29 @@ query TT nosort
 SELECT ARG_MAX(v,k),MIN_BY(v,k) FROM (VALUES ('bad',NULL),(NULL,9)) t(v,k)
 ----
 NULL NULL
+
+query IT nosort
+SELECT ARG_MAX(42, i), ARG_MIN(CAST(NULL AS VARCHAR), i) FROM range(100) t(i)
+----
+42 NULL
+
+# Increasing keys replace the current winner on every valid row of each group.
+query III nosort
+SELECT i % 3 AS g, ARG_MIN(v,i), ARG_MAX(v,i)
+FROM (SELECT i, CASE WHEN i % 3 <> 2 AND i > 0 THEN i END AS v FROM range(20000) t(i)) t
+GROUP BY g ORDER BY g
+----
+0 3 19998
+1 1 19999
+2 NULL NULL
+
+# Winners come from different batches. The outermost keys have NULL payloads.
+query II nosort
+SELECT ARG_MIN(v,k), ARG_MAX(v,k)
+FROM (SELECT CASE WHEN i BETWEEN 1 AND 19998 THEN i END AS v,
+             CASE WHEN i NOT IN (1,19998) THEN i END AS k FROM range(20000) t(i)) t
+----
+2 19997
 
 query TTT nosort
 SELECT LISTAGG(v,'/' ORDER BY i),EVERY(b),BOOL_AND(b)

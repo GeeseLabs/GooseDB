@@ -123,8 +123,11 @@ pub(super) fn cases() -> Vec<Case> {
         &[&text, &literal("status")],
         DataType::Int64,
     );
+    let lengths = values(DataType::Int64, |i| ScalarValue::Int64(i % 8 + 1));
     for (func, name) in [(Left, "left"), (Right, "right")] {
         cases.string(name, func, &[&text, &integer(4)]);
+        cases.string(&format!("{name}_varying"), func, &[&code, &lengths]);
+        cases.string(&format!("{name}_nullable"), func, &[&text, &nullable]);
     }
     cases.string("substring", Substring, &[&text, &integer(2), &integer(10)]);
     cases.string(
