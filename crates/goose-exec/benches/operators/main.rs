@@ -15,6 +15,7 @@
 //! Operator microbenchmarks. The multi-driver sweeps are opt-in.
 
 mod dictionary;
+mod global;
 mod preagg;
 mod probe;
 
