@@ -1,5 +1,6 @@
 import type {
   CatalogView,
+  ClusterReloadResponse,
   ClusterResponse,
   HealthResponse,
   JobColumnStatsResponse,
@@ -131,6 +132,14 @@ export const api = {
   },
   cluster(signal?: AbortSignal): Promise<ClusterResponse> {
     return requestJson("/api/v1/cluster", { signal });
+  },
+  reloadCluster(signal?: AbortSignal): Promise<ClusterReloadResponse> {
+    return requestJson("/api/v1/cluster/reload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      signal,
+    });
   },
   tables(signal?: AbortSignal): Promise<CatalogView> {
     return requestJson("/api/v1/tables", { signal });

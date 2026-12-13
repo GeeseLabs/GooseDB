@@ -1,6 +1,6 @@
 import { Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { quoteIdent } from "../lib/format";
+import { quoteIdent, SQL_SNIPPETS } from "../lib/format";
 import type { CatalogView, PageId, Palette } from "../types";
 
 interface CommandItem {
@@ -14,6 +14,7 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   catalog: CatalogView | null;
+  canOverrideWorkspace?: boolean;
   onNavigate: (page: PageId) => void;
   onSetPalette: (palette: Palette) => void;
   onRefresh: () => void;
@@ -25,6 +26,7 @@ export function CommandPalette({
   open,
   onClose,
   catalog,
+  canOverrideWorkspace = true,
   onNavigate,
   onSetPalette,
   onRefresh,
@@ -45,18 +47,25 @@ export function CommandPalette({
 
   const items = useMemo<CommandItem[]>(() => {
     const base: CommandItem[] = [
-      { id: "p-overview", label: "Overview", category: "Page", run: () => onNavigate("overview") },
-      { id: "p-sql", label: "SQL Studio", category: "Page", run: () => onNavigate("sql") },
-      { id: "p-jobs", label: "Jobs & Batch", category: "Page", run: () => onNavigate("jobs") },
-      { id: "p-sources", label: "Data Sources", category: "Page", run: () => onNavigate("sources") },
-      { id: "p-cluster", label: "Cluster", category: "Page", run: () => onNavigate("cluster") },
-      { id: "p-cache", label: "Cache", category: "Page", run: () => onNavigate("cache") },
-      { id: "a-ws", label: "Open Workspace Mounts", category: "Action", run: onOpenWorkspace },
+      { id: "p-sql", label: "SQL", category: "Workspace", run: () => onNavigate("sql") },
+      { id: "p-jobs", label: "Jobs", category: "Workspace", run: () => onNavigate("jobs") },
+      { id: "p-cluster", label: "Cluster", category: "Workspace", run: () => onNavigate("cluster") },
+      ...(canOverrideWorkspace
+        ? [{ id: "a-ws", label: "Open Workspace Mounts", category: "Action", run: onOpenWorkspace }]
+        : []),
       { id: "a-ref", label: "Refresh All", category: "Action", run: onRefresh },
       { id: "t-paper", label: "Palette: Paper", category: "Theme", run: () => onSetPalette("paper") },
       { id: "t-slate", label: "Palette: Slate", category: "Theme", run: () => onSetPalette("slate") },
       { id: "t-dark", label: "Palette: Dark", category: "Theme", run: () => onSetPalette("dark") },
     ];
+    for (const tpl of SQL_SNIPPETS.filter((s) => s.category === "Quick Start")) {
+      base.push({
+        id: `tpl-${tpl.id}`,
+        label: `Template: ${tpl.label}`,
+        category: "Template",
+        run: () => onQueryTable(tpl.sql),
+      });
+    }
     const tableNames = new Set<string>();
     if (catalog) {
       for (const t of catalog.tables) tableNames.add(t.name);
@@ -69,11 +78,11 @@ export function CommandPalette({
         id: `tbl-${name}`,
         label: `Query table: ${name}`,
         category: "Table",
-        run: () => onQueryTable(`SELECT *\nFROM ${quoteIdent(name)}\nLIMIT 25;`),
+        run: () => onQueryTable(`SELECT *\nFROM ${quoteIdent(name)}\nLIMIT 100;`),
       });
     }
     return base;
-  }, [catalog, onNavigate, onOpenWorkspace, onQueryTable, onRefresh, onSetPalette]);
+  }, [catalog, canOverrideWorkspace, onNavigate, onOpenWorkspace, onQueryTable, onRefresh, onSetPalette]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -115,7 +124,7 @@ export function CommandPalette({
             ref={inputRef}
             id="cmdk-input"
             className="flex-1 bg-transparent text-[13.5px] outline-none"
-            placeholder="Jump to page, table, or theme..."
+            placeholder="Jump to workspace, table, template, or theme..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {

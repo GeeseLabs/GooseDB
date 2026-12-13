@@ -12,6 +12,13 @@ export function getConsoleCapabilities(sandbox?: SandboxPosture | null) {
   };
 }
 
+export function canReloadCluster(
+  sandbox?: SandboxPosture | null,
+  adminForbidden = false,
+): boolean {
+  return !adminForbidden && sandbox?.read_only !== true;
+}
+
 export function formatErrorGuidance(
   errorCode?: string | null,
   sandbox?: SandboxPosture | null,

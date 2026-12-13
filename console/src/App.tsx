@@ -1,8 +1,5 @@
 import {
   Activity,
-  BarChart3,
-  Database,
-  LayoutDashboard,
   LogOut,
   Menu,
   PanelLeftClose,
@@ -29,12 +26,11 @@ import {
 } from "./components/Charts";
 import { CommandPalette } from "./components/CommandPalette";
 import { RefreshControl } from "./components/RefreshControl";
-import { CachePage } from "./pages/CachePage";
+import { getConsoleCapabilities } from "./lib/posture";
+import { readInitialPage, resolvePageId, WORKSPACE_META, WORKSPACE_ORDER } from "./lib/routing";
 import { ClusterPage } from "./pages/ClusterPage";
 import { JobsPage } from "./pages/JobsPage";
-import { OverviewPage } from "./pages/OverviewPage";
-import { SourcesPage } from "./pages/SourcesPage";
-import { SqlStudioPage, type SqlWorksheetTab } from "./pages/SqlStudioPage";
+import { SqlStudioPage, type SqlDockTab, type SqlWorksheetTab } from "./pages/SqlStudioPage";
 import type {
   CatalogView,
   ClusterResponse,
@@ -46,17 +42,6 @@ import type {
 
 const PALETTE_KEY = "goose_console_palette";
 const TABS_KEY = "goose_console_sql_tabs";
-
-const PAGE_TITLES: Record<PageId, { title: string; crumb: string }> = {
-  overview: { title: "Overview", crumb: "coordinator posture, workers & recent queries" },
-  sql: { title: "SQL Studio", crumb: "white-box workbench & open-data SQL" },
-  jobs: { title: "Jobs & Batch", crumb: "execution queue, lineage & results" },
-  sources: { title: "Data Sources", crumb: "catalog tables, mounts & compaction" },
-  cluster: { title: "Cluster", crumb: "worker pool & on-demand slot arbitration" },
-  cache: { title: "Cache", crumb: "two-tier object cache2 diagnostics" },
-};
-
-const PAGE_ORDER: PageId[] = ["overview", "sql", "jobs", "sources", "cluster", "cache"];
 const VALID_RANGES: TimeRangeKey[] = ["1m", "5m", "15m", "1h"];
 
 interface ToastItem {
@@ -75,16 +60,6 @@ function readInitialPalette(): Palette {
     // Ignore.
   }
   return "paper";
-}
-
-function readInitialPage(): PageId {
-  try {
-    const p = new URLSearchParams(window.location.search).get("page") as PageId | null;
-    if (p && PAGE_ORDER.includes(p)) return p;
-  } catch {
-    // Ignore.
-  }
-  return "sql";
 }
 
 function readInitialRange(): TimeRangeKey {
@@ -114,13 +89,12 @@ function readInitialTabs(): SqlWorksheetTab[] {
 }
 
 export function App() {
-  const [page, setPage] = useState<PageId>(readInitialPage);
+  const [page, setPage] = useState<PageId>(() => readInitialPage());
   const [timeRange, setTimeRange] = useState<TimeRangeKey>(readInitialRange);
   const [palette, setPalette] = useState<Palette>(readInitialPalette);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // Explicit refresh controls (0 = Off, otherwise interval in ms)
   const [pollIntervalMs, setPollIntervalMs] = useState<number>(5000);
   const [refreshing, setRefreshing] = useState(false);
   const [lastUpdatedMs, setLastUpdatedMs] = useState<number | null>(null);
@@ -140,19 +114,20 @@ export function App() {
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
+  const [jobsNextCursor, setJobsNextCursor] = useState<string | null>(null);
+  const [loadingMoreJobs, setLoadingMoreJobs] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [workerHistory, setWorkerHistory] = useState<WorkerSamplePoint[]>([]);
 
-  // SQL Studio multi-tab worksheet state
+  // SQL multi-tab worksheet state
   const [sqlTabs, setSqlTabs] = useState<SqlWorksheetTab[]>(readInitialTabs);
   const [activeTabId, setActiveTabId] = useState<string>(() => readInitialTabs()[0].id);
   const [importedJob, setImportedJob] = useState<JobRecord | null>(null);
-  const [importedDockTab, setImportedDockTab] = useState<"results" | "profile" | "rbo" | "plans" | null>(null);
+  const [importedDockTab, setImportedDockTab] = useState<SqlDockTab | null>(null);
   const [workspaceText, setWorkspaceText] = useState("");
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const tabSeqRef = useRef(sqlTabs.length + 1);
 
-  // Toasts
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeqRef = useRef(0);
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -167,7 +142,6 @@ export function App() {
     }, 3400);
   }, []);
 
-  // Persist SQL tabs to localStorage (with sessionStorage fallback on read)
   useEffect(() => {
     try {
       window.localStorage.setItem(TABS_KEY, JSON.stringify(sqlTabs));
@@ -176,19 +150,32 @@ export function App() {
     }
   }, [sqlTabs]);
 
-  // Sync page + timeRange cleanly to URL query string
+  // Listen for hash route changes (including legacy #overview, #sources, #cache redirects)
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash) {
+        setPage(resolvePageId(window.location.hash));
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  // Sync canonical page + timeRange to URL query string and normalize legacy hashes
   useEffect(() => {
     try {
       const url = new URL(window.location.href);
       url.searchParams.set("page", page);
       url.searchParams.set("range", timeRange);
+      if (url.hash && resolvePageId(url.hash) !== url.hash.replace(/^#/, "").toLowerCase()) {
+        url.hash = `#${page}`;
+      }
       window.history.replaceState(null, "", url.toString());
     } catch {
       // Ignore.
     }
   }, [page, timeRange]);
 
-  // Apply palette to <html data-palette="...">
   useEffect(() => {
     document.documentElement.setAttribute("data-palette", palette);
     try {
@@ -198,14 +185,10 @@ export function App() {
     }
   }, [palette]);
 
-  // Register global 401 handler
   useEffect(() => {
-    registerUnauthorizedHandler(() => {
-      setAuthOpen(true);
-    });
+    registerUnauthorizedHandler(() => setAuthOpen(true));
   }, []);
 
-  // 1-second ticker for "Updated Xs ago" readout
   useEffect(() => {
     const id = window.setInterval(() => setClockTick((t) => t + 1), 1000);
     return () => window.clearInterval(id);
@@ -232,7 +215,7 @@ export function App() {
       safe(() => api.healthz(ctrl.signal)),
       safe(() => api.readyz(ctrl.signal)),
       safe(() => api.tables(ctrl.signal)),
-      safe(() => api.jobs(1000, ctrl.signal)),
+      safe(() => api.jobs(200, ctrl.signal)),
       safe(() => api.cluster(ctrl.signal)),
     ]);
 
@@ -244,6 +227,7 @@ export function App() {
     if (jobRes.ok) {
       setJobs(jobRes.data.jobs);
       setJobsTotal(jobRes.data.total_count);
+      setJobsNextCursor(jobRes.data.next_cursor ?? null);
     }
     if (cluRes.ok) {
       setCluster(cluRes.data);
@@ -271,12 +255,10 @@ export function App() {
     setRefreshing(false);
   }, []);
 
-  // Initial load & refresh whenever authEpoch advances
   useEffect(() => {
     void refreshAll();
   }, [authEpoch, refreshAll]);
 
-  // Configurable auto-refresh timer (resets cleanly on manual refresh)
   useEffect(() => {
     if (pollIntervalMs <= 0) return;
     const id = window.setInterval(() => {
@@ -286,7 +268,7 @@ export function App() {
     return () => window.clearInterval(id);
   }, [pollIntervalMs, authOpen, pollResetTick, refreshAll]);
 
-  // Global keyboard shortcuts (Cmd/Ctrl+K, Cmd/Ctrl+1..6)
+  // Global keyboard shortcuts (Cmd/Ctrl+K, Cmd/Ctrl+1..3)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -296,15 +278,34 @@ export function App() {
       }
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
         const idx = Number(e.key) - 1;
-        if (idx >= 0 && idx < PAGE_ORDER.length) {
+        if (idx >= 0 && idx < WORKSPACE_ORDER.length) {
           e.preventDefault();
-          setPage(PAGE_ORDER[idx]);
+          setPage(WORKSPACE_ORDER[idx]);
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  async function handleLoadMoreJobs() {
+    if (!jobsNextCursor || loadingMoreJobs) return;
+    setLoadingMoreJobs(true);
+    try {
+      const res = await api.jobs(200, undefined, jobsNextCursor);
+      setJobs((prev) => {
+        const seen = new Set(prev.map((j) => j.job_id));
+        const extra = res.jobs.filter((j) => !seen.has(j.job_id));
+        return [...prev, ...extra];
+      });
+      setJobsTotal(res.total_count);
+      setJobsNextCursor(res.next_cursor ?? null);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to load older jobs", "err");
+    } finally {
+      setLoadingMoreJobs(false);
+    }
+  }
 
   function handleSignOut() {
     clearBearerToken();
@@ -316,6 +317,7 @@ export function App() {
     setCatalog(null);
     setJobs([]);
     setJobsTotal(0);
+    setJobsNextCursor(null);
     setWorkerHistory([]);
     setLastUpdatedMs(null);
     setAuthEpoch((e) => e + 1);
@@ -324,9 +326,7 @@ export function App() {
   }
 
   function updateActiveSql(nextSql: string) {
-    setSqlTabs((prev) =>
-      prev.map((t) => (t.id === activeTabId ? { ...t, sql: nextSql } : t)),
-    );
+    setSqlTabs((prev) => prev.map((t) => (t.id === activeTabId ? { ...t, sql: nextSql } : t)));
   }
 
   function handleAddTab(initialSql = "", titleOverride?: string) {
@@ -366,7 +366,7 @@ export function App() {
     setPage("sql");
   }
 
-  function handleOpenJobInStudio(job: JobRecord, dock: "results" | "profile" | "rbo" | "plans" = "profile") {
+  function handleOpenJobInStudio(job: JobRecord, dock: SqlDockTab = "profile") {
     updateActiveSql(job.sql);
     setImportedJob(job);
     setImportedDockTab(job.profile ? dock : "results");
@@ -378,26 +378,31 @@ export function App() {
     if (matchingJob) handleOpenJobInStudio(matchingJob, "profile");
   }
 
-  const tableCount = catalog
-    ? catalog.tables.length +
-      Object.values(catalog.catalogs || {}).reduce((acc, list) => acc + list.length, 0)
-    : 0;
   const workerCount = cluster?.workers.length ?? 0;
+  const { canOverrideWorkspace } = getConsoleCapabilities(cluster?.sandbox);
 
   const navItems: {
     id: PageId;
     label: string;
-    group: "Workspace" | "Infrastructure";
-    icon: typeof LayoutDashboard;
+    icon: typeof Terminal;
     badge?: number;
     shortcut: string;
   }[] = [
-    { id: "overview", label: "Overview", group: "Workspace", icon: LayoutDashboard, shortcut: "⌘1" },
-    { id: "sql", label: "SQL Studio", group: "Workspace", icon: Terminal, shortcut: "⌘2" },
-    { id: "jobs", label: "Jobs & Batch", group: "Workspace", icon: Activity, badge: jobsTotal, shortcut: "⌘3" },
-    { id: "sources", label: "Data Sources", group: "Infrastructure", icon: Database, badge: tableCount, shortcut: "⌘4" },
-    { id: "cluster", label: "Cluster", group: "Infrastructure", icon: Server, badge: workerCount, shortcut: "⌘5" },
-    { id: "cache", label: "Cache", group: "Infrastructure", icon: BarChart3, shortcut: "⌘6" },
+    { id: "sql", label: WORKSPACE_META.sql.label, icon: Terminal, shortcut: WORKSPACE_META.sql.shortcut },
+    {
+      id: "jobs",
+      label: WORKSPACE_META.jobs.label,
+      icon: Activity,
+      badge: jobsTotal,
+      shortcut: WORKSPACE_META.jobs.shortcut,
+    },
+    {
+      id: "cluster",
+      label: WORKSPACE_META.cluster.label,
+      icon: Server,
+      badge: workerCount,
+      shortcut: WORKSPACE_META.cluster.shortcut,
+    },
   ];
 
   const healthy = healthz?.status === "ok" && !readyz?.draining;
@@ -412,7 +417,6 @@ export function App() {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden">
-      {/* Mobile Drawer Backdrop */}
       {mobileNavOpen && (
         <div
           className="fixed inset-0 z-30 lg:hidden"
@@ -421,31 +425,30 @@ export function App() {
         />
       )}
 
-      {/* Left Sidebar Rail */}
+      {/* Minimalist 3-Workspace Navigation Rail */}
       <aside
         id="sidebar"
         className={`fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col transition-all lg:static ${
           mobileNavOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
         }`}
         style={{
-          width: sidebarCollapsed ? 60 : 232,
+          width: sidebarCollapsed ? 58 : 204,
           background: "var(--rail-bg)",
           borderRight: "var(--bw) solid var(--border)",
         }}
       >
-        {/* Brand Header */}
         <div
           className="flex h-[44px] items-center justify-between px-3"
           style={{ borderBottom: "1px solid var(--border-soft)" }}
         >
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="nb-mark" title="GooseDB">G</div>
+            <div className="nb-mark" title="GooseDB">
+              G
+            </div>
             {!sidebarCollapsed && (
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[14.5px] font-black tracking-tight">goose</span>
-                  <span className="pill !py-0 !text-[9.5px]">{cluster?.mode ?? "serve"}</span>
-                </div>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="text-[14.5px] font-black tracking-tight">goose</span>
+                <span className="pill !py-0 !text-[9.5px]">{cluster?.mode ?? "serve"}</span>
               </div>
             )}
           </div>
@@ -460,7 +463,6 @@ export function App() {
           )}
         </div>
 
-        {/* Quick Jump Button */}
         <div className="px-2.5 pt-3 pb-1">
           <button
             className={`flex h-[32px] w-full items-center gap-2 rounded px-2.5 text-[12px] ${sidebarCollapsed ? "rail-tip" : ""}`}
@@ -485,59 +487,42 @@ export function App() {
           </button>
         </div>
 
-        {/* Nav Groups */}
-        <nav className={`flex flex-1 flex-col gap-4 px-2.5 py-3 ${sidebarCollapsed ? "overflow-visible" : "overflow-y-auto"}`}>
-          {(["Workspace", "Infrastructure"] as const).map((grp) => (
-            <div key={grp} className="flex flex-col gap-1">
-              {!sidebarCollapsed && (
-                <div
-                  className="mono px-2.5 pb-0.5 text-[10px] font-bold uppercase tracking-wider"
-                  style={{ color: "var(--ink-muted)" }}
-                >
-                  {grp}
-                </div>
-              )}
-              {navItems
-                .filter((it) => it.group === grp)
-                .map((it) => {
-                  const Icon = it.icon;
-                  const active = page === it.id;
-                  return (
-                    <button
-                      key={it.id}
-                      className={`nav-btn ${active ? "active" : ""} ${sidebarCollapsed ? "rail-tip" : ""}`}
-                      style={sidebarCollapsed ? { justifyContent: "center", padding: 0 } : undefined}
-                      title={it.label}
-                      aria-label={it.label}
-                      data-tip={it.label}
-                      onClick={() => {
-                        setPage(it.id);
-                        setMobileNavOpen(false);
-                      }}
-                    >
-                      <Icon size={15} className="shrink-0" />
-                      {!sidebarCollapsed && (
-                        <>
-                          <span className="min-w-0 flex-1 truncate">{it.label}</span>
-                          {it.badge !== undefined && it.badge > 0 ? (
-                            <span className={`pill !py-0 !text-[10px] ${active ? "accent" : ""}`}>
-                              {it.badge}
-                            </span>
-                          ) : (
-                            <span className="mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
-                              {it.shortcut}
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </button>
-                  );
-                })}
-            </div>
-          ))}
+        <nav className={`flex flex-1 flex-col gap-1 px-2.5 py-3 ${sidebarCollapsed ? "overflow-visible" : "overflow-y-auto"}`}>
+          {navItems.map((it) => {
+            const Icon = it.icon;
+            const active = page === it.id;
+            return (
+              <button
+                key={it.id}
+                data-nav-page={it.id}
+                className={`nav-btn ${active ? "active" : ""} ${sidebarCollapsed ? "rail-tip" : ""}`}
+                style={sidebarCollapsed ? { justifyContent: "center", padding: 0 } : undefined}
+                title={it.label}
+                aria-label={it.label}
+                data-tip={it.label}
+                onClick={() => {
+                  setPage(it.id);
+                  setMobileNavOpen(false);
+                }}
+              >
+                <Icon size={15} className="shrink-0" />
+                {!sidebarCollapsed && (
+                  <>
+                    <span className="min-w-0 flex-1 truncate">{it.label}</span>
+                    {it.badge !== undefined && it.badge > 0 ? (
+                      <span className={`pill !py-0 !text-[10px] ${active ? "accent" : ""}`}>{it.badge}</span>
+                    ) : (
+                      <span className="mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
+                        {it.shortcut}
+                      </span>
+                    )}
+                  </>
+                )}
+              </button>
+            );
+          })}
         </nav>
 
-        {/* Sidebar Footer */}
         <div
           className="flex items-center justify-between gap-2 px-3 py-2.5 text-[11.5px]"
           style={{ borderTop: "1px solid var(--border-soft)", color: "var(--ink-3)" }}
@@ -551,7 +536,7 @@ export function App() {
             />
             {!sidebarCollapsed && (
               <span className="truncate font-medium">
-                {readyz?.draining ? "Draining" : healthy ? "Coordinator Ready" : "Connecting..."}
+                {readyz?.draining ? "Draining" : healthy ? "Ready" : "Connecting..."}
               </span>
             )}
           </div>
@@ -571,7 +556,6 @@ export function App() {
 
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Topbar */}
         <header
           className="flex h-[44px] shrink-0 items-center justify-between gap-3 px-4"
           style={{ background: "var(--surface)", borderBottom: "var(--bw) solid var(--border)" }}
@@ -584,13 +568,11 @@ export function App() {
             >
               <Menu size={16} />
             </button>
-            <h1 className="m-0 text-[15px] font-extrabold tracking-tight">
-              {PAGE_TITLES[page].title}
-            </h1>
+            <h1 className="m-0 text-[15px] font-extrabold tracking-tight">{WORKSPACE_META[page].title}</h1>
             {cluster?.sandbox?.read_only && (
               <span
                 className="pill warn shrink-0"
-                title="The server disables writes, worker drain, notebook saves, and workspace overrides."
+                title="The server disables writes, worker drain, notebook saves, cluster reload, and workspace overrides."
               >
                 Read-Only
               </span>
@@ -630,7 +612,6 @@ export function App() {
           </div>
         </header>
 
-        {/* Active Page Body */}
         <main className="min-h-0 flex-1 overflow-hidden">
           {(() => {
             const refreshControl = (
@@ -648,22 +629,6 @@ export function App() {
             );
             return (
               <>
-                {page === "overview" && (
-                  <OverviewPage
-                    cluster={cluster}
-                    jobs={jobs}
-                    healthz={healthz}
-                    readyz={readyz}
-                    adminForbidden={adminForbidden}
-                    timeRange={timeRange}
-                    onTimeRangeChange={setTimeRange}
-                    refreshControl={refreshControl}
-                    onOpenSql={handleOpenSql}
-                    onInspectQueryId={handleInspectQueryId}
-                    onNavigateSql={() => setPage("sql")}
-                    onToast={pushToast}
-                  />
-                )}
                 {page === "sql" && (
                   <SqlStudioPage
                     tabs={sqlTabs}
@@ -701,6 +666,10 @@ export function App() {
                   <JobsPage
                     jobs={jobs}
                     totalCount={jobsTotal}
+                    nextCursor={jobsNextCursor}
+                    loadingMore={loadingMoreJobs}
+                    onLoadMore={() => void handleLoadMoreJobs()}
+                    sandbox={cluster?.sandbox ?? null}
                     selectedJobId={selectedJobId}
                     onSelectJob={setSelectedJobId}
                     authEpoch={authEpoch}
@@ -708,18 +677,6 @@ export function App() {
                     onReload={() => void refreshAll(true)}
                     onOpenJobInStudio={(j) => handleOpenJobInStudio(j, "profile")}
                     onToast={pushToast}
-                  />
-                )}
-                {page === "sources" && (
-                  <SourcesPage
-                    catalog={catalog}
-                    authEpoch={authEpoch}
-                    refreshControl={refreshControl}
-                    onOpenWorkspace={() => {
-                      setWorkspaceOpen(true);
-                      setPage("sql");
-                    }}
-                    onQuerySql={handleOpenSql}
                   />
                 )}
                 {page === "cluster" && (
@@ -734,14 +691,8 @@ export function App() {
                     adminForbidden={adminForbidden}
                     authEpoch={authEpoch}
                     onReload={() => void refreshAll(true)}
+                    onNavigateSql={() => setPage("sql")}
                     onToast={pushToast}
-                  />
-                )}
-                {page === "cache" && (
-                  <CachePage
-                    cache={cluster?.cache ?? null}
-                    adminForbidden={adminForbidden}
-                    refreshControl={refreshControl}
                   />
                 )}
               </>
@@ -750,7 +701,6 @@ export function App() {
         </main>
       </div>
 
-      {/* Native Auth Dialog */}
       <AuthDialog
         open={authOpen}
         onUnlocked={() => {
@@ -761,11 +711,11 @@ export function App() {
         }}
       />
 
-      {/* Quick Jump Command Palette */}
       <CommandPalette
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}
         catalog={catalog}
+        canOverrideWorkspace={canOverrideWorkspace}
         onNavigate={setPage}
         onSetPalette={setPalette}
         onRefresh={() => void refreshAll(true)}
@@ -776,7 +726,6 @@ export function App() {
         onQueryTable={handleOpenSql}
       />
 
-      {/* Toast Stack */}
       <div id="toast-stack" className="fixed right-4 bottom-4 z-50 flex flex-col gap-2">
         {toasts.map((t) => (
           <div

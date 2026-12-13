@@ -191,7 +191,7 @@ async fn test_http_api_and_embedded_console_e2e() {
 }
 
 #[tokio::test]
-async fn console_html_includes_six_pages_without_external_assets() {
+async fn console_html_includes_three_workspaces_without_external_assets() {
     let dir = std::env::temp_dir().join(format!("goose_console_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -265,14 +265,15 @@ async fn console_html_includes_six_pages_without_external_assets() {
         );
     }
 
-    // Six pages, operator hooks, API routes, and security contracts
+    // Three workspaces, operator hooks, API routes, and security contracts
     for needle in [
-        "page-overview",
         "page-sql",
         "page-jobs",
-        "page-sources",
         "page-cluster",
-        "page-cache",
+        "sql-sidebar",
+        "cluster-posture-strip",
+        "cluster-cache-card",
+        "btn-cluster-reload",
         "White-Box",
         "svg-node-bubbles",
         "panel-jobs",
@@ -289,6 +290,7 @@ async fn console_html_includes_six_pages_without_external_assets() {
         "sessionStorage.removeItem",
         "showModal()",
         "/api/v1/cluster",
+        "/api/v1/cluster/reload",
         "/api/v1/jobs",
         "/api/v1/tables",
         "btn-cancel-sql",
@@ -316,6 +318,12 @@ async fn console_html_includes_six_pages_without_external_assets() {
         assert!(
             html.contains(needle),
             "console.html missing required hook/token: {needle}"
+        );
+    }
+    for removed_page in ["page-overview", "page-sources", "page-cache"] {
+        assert!(
+            !html.contains(removed_page),
+            "console.html must not contain removed page: {removed_page}"
         );
     }
     assert!(
