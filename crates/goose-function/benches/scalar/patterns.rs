@@ -12,29 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single-thread pattern kernel benchmark. Run with
-//! `cargo run --release -p goose-function --example patterns`.
-
-use common::ROWS;
-use common::column;
-use common::literal;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_vector::Vector;
 
-mod common;
+use super::Case;
+use super::Cases;
+use super::ROWS;
+use super::column;
+use super::literal;
 
-fn measure(name: &str, func: ScalarFunc, args: &[&Vector]) {
-    let output = match func {
-        ScalarFunc::Like | ScalarFunc::RegexpMatches => DataType::Boolean,
-        _ => DataType::Utf8,
-    };
-    common::measure(name, func, args, output);
-}
-
-fn main() {
+pub(super) fn cases() -> Vec<Case> {
     use ScalarFunc::*;
+
+    let mut cases = Cases::default();
+    let mut add = |name: &str, func, args: &[&Vector]| {
+        let output = match func {
+            Like | RegexpMatches => DataType::Boolean,
+            _ => DataType::Utf8,
+        };
+        cases.add(name, func, args, output);
+    };
 
     let text = column(|row| {
         let kind = ["event", "request", "error", "雪"][row % 4];
@@ -49,9 +48,9 @@ fn main() {
         ("like_single", "event_____ tenant=%"),
         ("like_infix", "%tenant=_ status%"),
     ] {
-        measure(name, Like, &[&text, &literal(pattern)]);
+        add(name, Like, &[&text, &literal(pattern)]);
     }
-    measure(
+    add(
         "like_escape",
         Like,
         &[&text, &literal("event!_%"), &literal("!")],
@@ -61,11 +60,11 @@ fn main() {
         ("regex_literal", "error"),
         ("regex_general", "^(event|request)_[0-9]{4} "),
     ] {
-        measure(name, RegexpMatches, &[&text, &literal(pattern)]);
+        add(name, RegexpMatches, &[&text, &literal(pattern)]);
     }
     let patterns = column(|row| ["^event", "request", "_[0-9]+ ", "雪$"][(row / 3) % 4].into());
-    measure("regex_column", RegexpMatches, &[&text, &patterns]);
-    measure(
+    add("regex_column", RegexpMatches, &[&text, &patterns]);
+    add(
         "regex_extract",
         RegexpExtract,
         &[
@@ -74,9 +73,27 @@ fn main() {
             &Vector::new_constant(ScalarValue::Int64(1), ROWS),
         ],
     );
-    measure(
+    add(
         "regex_replace",
         RegexpReplace,
         &[&text, &literal("[0-9]+"), &literal("#"), &literal("g")],
     );
+    for (name, pattern, replacement) in [
+        ("regex_replace_groups", "([a-z]+)=([0-9]+)", "$2:$1"),
+        ("regex_replace_literal", "tenant", "account"),
+        ("regex_replace_absent", "elapsed=[0-9]+", "-"),
+        ("regex_replace_runs", "[a-z_]+", "#"),
+    ] {
+        add(
+            name,
+            RegexpReplace,
+            &[
+                &text,
+                &literal(pattern),
+                &literal(replacement),
+                &literal("g"),
+            ],
+        );
+    }
+    cases.0
 }

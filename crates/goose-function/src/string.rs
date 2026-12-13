@@ -222,8 +222,10 @@ fn edge_slice(text: &str, count: i64, left: bool) -> &str {
     let n = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
     let boundary = if left == (count >= 0) {
         text.len() - skip_chars(text, n).len()
-    } else if n == 0 {
-        text.len()
+    } else if n >= text.len() {
+        0
+    } else if text.as_bytes()[text.len() - n..].is_ascii() {
+        text.len() - n
     } else {
         text.char_indices().rev().nth(n - 1).map_or(0, |(at, _)| at)
     };
@@ -378,6 +380,41 @@ fn split_part<'a>(s: &'a str, delim: &str, index: i64) -> &'a str {
     }
 }
 
+// Limit the direct scan to 64 bytes of text and at most two
+// eight-byte comparisons per candidate position.
+const SHORT_TEXT_BYTES: usize = 64;
+const SHORT_NEEDLE_BYTES: usize = 16;
+
+// A short scan avoids the setup cost of a general substring search. For
+// N..=2*N bytes the first and last N bytes cover the whole needle, even
+// when they overlap. A nonempty UTF-8 match always starts on a boundary.
+fn find_literal(text: &str, needle: &str) -> Option<usize> {
+    fn scan<const N: usize>(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+        let first = needle.first_chunk::<N>()?;
+        let last = needle.last_chunk::<N>()?;
+        let tail = bytes.get(needle.len() - N..)?;
+        bytes
+            .array_windows::<N>()
+            .zip(tail.array_windows::<N>())
+            .position(|(a, b)| a == first && b == last)
+    }
+
+    // Keep long inputs on the standard library's linear search.
+    if text.len() > SHORT_TEXT_BYTES {
+        return text.find(needle);
+    }
+    let bytes = text.as_bytes();
+    let key = needle.as_bytes();
+    match key.len() {
+        0 => Some(0),
+        1 => bytes.iter().position(|&b| b == key[0]),
+        2..=4 => scan::<2>(bytes, key),
+        5..=8 => scan::<4>(bytes, key),
+        9..=SHORT_NEEDLE_BYTES => scan::<8>(bytes, key),
+        _ => text.find(needle),
+    }
+}
+
 fn replace_into<'a>(
     s: &'a str,
     from: &str,
@@ -388,10 +425,20 @@ fn replace_into<'a>(
         return Ok(s);
     }
     let mut end = 0;
-    for (at, matched) in s.match_indices(from) {
-        push_bounded(out, &s[end..at])?;
+    let mut replace = |start: usize, at: usize| -> exn::Result<usize, FunctionError> {
+        push_bounded(out, &s[start..at])?;
         push_bounded(out, to)?;
-        end = at + matched.len();
+        Ok(at + from.len())
+    };
+    if s.len() <= SHORT_TEXT_BYTES && (2..=SHORT_NEEDLE_BYTES).contains(&from.len()) {
+        while let Some(pos) = find_literal(&s[end..], from) {
+            end = replace(end, end + pos)?;
+        }
+    } else {
+        // Reuse one searcher for long values and single-byte delimiters.
+        for (at, _) in s.match_indices(from) {
+            end = replace(end, at)?;
+        }
     }
     if end == 0 && s.len() <= MAX_STRING_BYTES {
         return Ok(s);
@@ -566,11 +613,7 @@ fn eval_transform(
 }
 
 fn valid_rows(nulls: &Option<Bitmap>, active: Option<&SelectivityVector>) -> Option<Bitmap> {
-    match (nulls, active.and_then(SelectivityVector::bitmap)) {
-        (Some(valid), Some(selected)) => Some(valid.bitwise_and(selected)),
-        (None, selected) => selected.cloned(),
-        (valid, None) => valid.clone(),
-    }
+    goose_vector::bitmap::combine_nulls(nulls.as_ref(), active.and_then(SelectivityVector::bitmap))
 }
 
 // Storage predicates consume the flat hit bitmap directly. A NULL or
@@ -872,8 +915,7 @@ pub fn eval_generic_string_func(
                 (),
                 |s, search| {
                     goose_vector::Int64(
-                        s.find(search)
-                            .map_or(0, |at| s[..at].chars().count() as i64 + 1),
+                        find_literal(s, search).map_or(0, |at| s[..at].chars().count() as i64 + 1),
                     )
                 },
             )
@@ -1009,6 +1051,89 @@ fn pad_to<'a>(
 #[cfg(test)]
 mod typed_text_tests {
     use super::*;
+
+    #[test]
+    fn literal_search_and_replace_match_utf8_reference() {
+        let mut scratch = String::new();
+        for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 256] {
+            let repeated = "a".repeat(n);
+            let text = format!("🦆{repeated}b界{repeated}b");
+            let suffix = format!("{repeated}b");
+            for s in [text.as_str(), &repeated, "é🦆界🦆界", "abababa", ""] {
+                for needle in [
+                    "", "a", "aa", "aaab", "aba", "🦆界", "界", "é", &suffix, &repeated,
+                ] {
+                    assert_eq!(find_literal(s, needle), s.find(needle), "{s:?} {needle:?}");
+                    scratch.clear();
+                    let expected = if needle.is_empty() {
+                        s.to_owned()
+                    } else {
+                        s.replace(needle, "ß!")
+                    };
+                    assert_eq!(
+                        replace_into(s, needle, "ß!", &mut scratch).unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_case_conversion_preserves_expansions_and_context() {
+        let mut values: Vec<_> = (0..=14).map(|n| "Ab".repeat(7)[..n].to_owned()).collect();
+        values.extend(
+            [
+                "ABCßxyz",
+                "abcİxyz",
+                "hiΣ",
+                "aΣb",
+                "aΣ\u{301}!",
+                "ΣΩ",
+                "界aßbΣc",
+                "🌍text",
+                "xﬃ",
+            ]
+            .map(str::to_owned),
+        );
+        let mut input = StringViewBuilder::with_capacity(values.len() + 1);
+        for s in &values {
+            input.append_str(s);
+        }
+        input.append_null();
+        let input = Vector::Flat(input.finish());
+        for upper in [true, false] {
+            let result = eval_upper_lower(&input, upper, None).unwrap();
+            for (i, s) in values.iter().enumerate() {
+                let expected = if upper {
+                    s.to_uppercase()
+                } else {
+                    s.to_lowercase()
+                };
+                assert_eq!(result.get_scalar(i), ScalarValue::Utf8(expected));
+            }
+            assert!(result.is_null(values.len()));
+        }
+    }
+
+    #[test]
+    fn edges_count_characters_even_next_to_ascii_suffixes() {
+        for s in ["", "abc", "éAB", "a界", "界🍏AB", "a🍏e\u{301}"] {
+            let chars: Vec<_> = s.chars().collect();
+            for n in [i64::MIN, -6, -3, -1, 0, 1, 2, 3, 6, i64::MAX] {
+                let count = (n.unsigned_abs().min(chars.len() as u64)) as usize;
+                let keep = if n < 0 { chars.len() - count } else { count };
+                assert_eq!(
+                    edge_slice(s, n, true),
+                    chars[..keep].iter().collect::<String>()
+                );
+                assert_eq!(
+                    edge_slice(s, n, false),
+                    chars[chars.len() - keep..].iter().collect::<String>()
+                );
+            }
+        }
+    }
 
     #[test]
     fn substring_counts_unicode_scalars_and_clamps_both_endpoints() {

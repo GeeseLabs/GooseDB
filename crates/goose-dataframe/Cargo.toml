@@ -48,14 +48,11 @@ parking_lot = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 # The embedded library is loaded after the Python process has started.
-tikv-jemallocator = { version = "0.7", features = [
-  "disable_initial_exec_tls",
-  "stats",
-] }
+tikv-jemallocator = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
-rustix = { version = "1", features = ["thread"] }
-tikv-jemalloc-sys = "0.7"
+rustix = { workspace = true }
+tikv-jemalloc-sys = { workspace = true }
 
 [dev-dependencies]
 goose-io = { workspace = true, features = [
@@ -63,4 +60,4 @@ goose-io = { workspace = true, features = [
   "test-utils",
 ] }
 insta.workspace = true
-tempfile = "3"
+tempfile = { workspace = true }

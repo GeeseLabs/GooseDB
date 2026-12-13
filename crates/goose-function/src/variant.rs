@@ -20,16 +20,17 @@ use goose_ir::variant::PathSegment;
 use goose_ir::variant::VariantBuilder;
 use goose_ir::variant::VariantPath;
 use goose_ir::variant::VariantRef;
+use goose_ir::variant::json::parse_json_paths_with_scratch;
 use goose_ir::variant::parse_json;
-use goose_ir::variant::parse_json_into;
+use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
-use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Utf8Type;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
+use goose_vector::bitmap::combine_nulls;
 
 use crate::error::FunctionError;
 
@@ -290,6 +291,7 @@ pub fn eval_parse_json(
         )));
     };
     let mut out = VariantVectorBuilder::with_capacity(len);
+    let mut scratch = String::new();
     let mut vb = VariantBuilder::new();
     for (i, view) in views.as_slice().iter().enumerate() {
         if active.is_some_and(|s| !s.is_selected(i)) || nulls.as_ref().is_some_and(|n| !n.is_set(i))
@@ -299,7 +301,7 @@ pub fn eval_parse_json(
         }
         let s = view.as_str(buffers);
         vb.clear();
-        match parse_json_into(s, &mut vb) {
+        match parse_json_paths_with_scratch(s, &mut vb, None, &mut scratch) {
             Ok(()) => out
                 .try_append_builder(&mut vb)
                 .map_err(FunctionError::from_vector)?,
@@ -408,9 +410,11 @@ pub(crate) fn eval_subscript(
         };
         let n = array.len() as i128;
         let position = |arg: &Vector| {
-            arg.get_scalar(row)
-                .as_integer()
-                .map(|x| if x < 0 { n + x + 1 } else { x })
+            let index = match arg {
+                Vector::Constant(c) => c.value.as_integer(),
+                _ => arg.get_scalar(row).as_integer(),
+            };
+            index.map(|x| if x < 0 { n + x + 1 } else { x })
         };
         let Some(lo) = position(args[1]) else {
             out.append_null();
@@ -510,7 +514,8 @@ pub fn eval_json_extract_scalar(
             };
             builder.clear();
             bytes.clear();
-            parse_json_into(text, &mut builder).map_err(FunctionError::from_ir)?;
+            parse_json_paths_with_scratch(text, &mut builder, None, &mut scratch)
+                .map_err(FunctionError::from_ir)?;
             builder
                 .finish_append_to(&mut bytes)
                 .map_err(FunctionError::from_ir)?;
@@ -899,28 +904,22 @@ pub fn eval_array_length(
             nulls,
         }) => {
             let arena_s = arena.as_slice();
-            let mut vals = MutableBuffer::<i64>::with_capacity(len);
-            let mut out_nulls = MutableBitmap::with_capacity(len);
-            let mut has_nulls = false;
-            for (i, slice) in slices.as_slice().iter().enumerate() {
-                if active.is_some_and(|s| !s.is_selected(i))
-                    || nulls.as_ref().is_some_and(|n| !n.is_set(i))
+            let mut out_nulls = None;
+            let values = AlignedBuffer::from_fn(len, |i| {
+                if active.is_none_or(|s| s.is_selected(i))
+                    && nulls.as_ref().is_none_or(|n| n.is_set(i))
+                    && let VariantRef::Array(a) = slices[i].as_variant(arena_s)
                 {
-                    has_nulls = true;
-                    vals.push(0);
-                    out_nulls.push(false);
-                } else if let VariantRef::Array(a) = slice.as_variant(arena_s) {
-                    vals.push(a.len() as i64);
-                    out_nulls.push(true);
-                } else {
-                    has_nulls = true;
-                    vals.push(0);
-                    out_nulls.push(false);
+                    return a.len() as i64;
                 }
-            }
+                out_nulls
+                    .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+                    .unset(i);
+                0
+            });
             Ok(Vector::Flat(FlatVector::Int64 {
-                values: vals.freeze(),
-                nulls: has_nulls.then(|| out_nulls.freeze()),
+                values,
+                nulls: out_nulls.map(MutableBitmap::freeze),
             }))
         }
         VariantSource::Flat(_) => unreachable!(),
@@ -1011,24 +1010,17 @@ pub fn eval_is_null_value(
             nulls,
         }) => {
             let arena_s = arena.as_slice();
+            let nulls = combine_nulls(nulls.as_ref(), active.and_then(SelectivityVector::bitmap));
             let mut vals = MutableBitmap::with_capacity(len);
-            let mut out_nulls = MutableBitmap::with_capacity(len);
-            let mut has_nulls = false;
             for (i, slice) in slices.as_slice().iter().enumerate() {
-                if active.is_some_and(|s| !s.is_selected(i))
-                    || nulls.as_ref().is_some_and(|n| !n.is_set(i))
-                {
-                    has_nulls = true;
-                    vals.push(false);
-                    out_nulls.push(false);
-                } else {
-                    vals.push(slice.as_variant(arena_s).is_json_null());
-                    out_nulls.push(true);
-                }
+                vals.push(
+                    nulls.as_ref().is_none_or(|valid| valid.is_set(i))
+                        && slice.as_variant(arena_s).is_json_null(),
+                );
             }
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: vals.freeze(),
-                nulls: has_nulls.then(|| out_nulls.freeze()),
+                nulls,
                 len,
             }))
         }
@@ -1039,6 +1031,56 @@ pub fn eval_is_null_value(
 #[cfg(test)]
 mod scalar_json_tests {
     use super::*;
+
+    #[test]
+    fn json_escape_buffer_does_not_leak_across_rows_or_errors() {
+        let rows = [
+            r#"{"k":"long\nvalue"}"#,
+            r#"{"k":"bad\q"}"#,
+            r#"{"k":"\u96ea"}"#,
+            r#"{"k":"x"}"#,
+        ];
+        let input = Vector::from_scalars(&DataType::Utf8, &rows.map(ScalarValue::from)).unwrap();
+        let values = eval_parse_json(&input, None, false).unwrap();
+        assert!(values.is_null(1));
+        for (row, expected) in [(0, "long\nvalue"), (2, "雪"), (3, "x")] {
+            assert_eq!(
+                values.variant_at(row).unwrap().get_field("k"),
+                Some(VariantRef::String(expected))
+            );
+        }
+        assert!(eval_parse_json(&input, None, true).is_err());
+    }
+
+    #[test]
+    fn variant_masks_keep_sql_null_and_json_null_distinct_across_bitmap_words() {
+        let rows: Vec<_> = (0..131)
+            .map(|i| match i {
+                64 => ScalarValue::Null(DataType::Variant),
+                65 => ScalarValue::Variant(parse_json("null").unwrap()),
+                66 => ScalarValue::Variant(parse_json("false").unwrap()),
+                _ => ScalarValue::Variant(parse_json("[1,2]").unwrap()),
+            })
+            .collect();
+        let input = Vector::from_scalars(&DataType::Variant, &rows).unwrap();
+        let mut mask = MutableBitmap::new_all_set(rows.len());
+        mask.unset(127);
+        let active = SelectivityVector::from_bitmap(mask.freeze());
+        let lengths = eval_array_length(&input, Some(&active)).unwrap();
+        let nulls = eval_is_null_value(&input, Some(&active)).unwrap();
+        for i in 0..rows.len() {
+            if matches!(i, 64..=66 | 127) {
+                assert!(lengths.is_null(i));
+            } else {
+                assert_eq!(lengths.get_scalar(i), ScalarValue::Int64(2));
+            }
+            if matches!(i, 64 | 127) {
+                assert!(nulls.is_null(i));
+            } else {
+                assert_eq!(nulls.get_scalar(i), ScalarValue::Boolean(i == 65));
+            }
+        }
+    }
 
     #[test]
     fn masked_scalar_extraction_preserves_lanes_and_skips_invalid_input() {

@@ -71,5 +71,8 @@ pub use metrics::ScanTiming;
 pub use metrics::StageExecutionSummary;
 pub use metrics::WorkerStageSample;
 pub use operators::hash_agg::HashAggMode;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub use operators::hash_agg::bench_support;
 pub use planner::PhysicalPlan;
 pub use planner::PhysicalPlanner;

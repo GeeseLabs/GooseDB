@@ -31,7 +31,38 @@ const IO_ONLY: [&str; 11] = [
     "zstd",
 ];
 
+// Cargo metadata already resolves inherited versions. Inspect the manifest to
+// check where they were declared, including platform-specific dependencies.
+fn check_inheritance(source: &str) -> Result<(), String> {
+    let manifest = source
+        .parse::<toml::Table>()
+        .map_err(|err| err.to_string())?;
+    let targets = manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
+    for table in std::iter::once(&manifest).chain(targets) {
+        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            let Some(deps) = table.get(kind).and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for (name, spec) in deps {
+                if spec.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+                    return Err(format!(
+                        "declare {name} in [workspace.dependencies] and inherit it in [{kind}] with workspace = true"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn dependencies(package: &Package) -> Result<(), String> {
+    let path = &package.manifest_path;
+    let source = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
+    check_inheritance(&source).map_err(|err| format!("{path}: {err}"))?;
     // Only normal (non-dev, non-build) dependencies define runtime crate boundaries.
     // Cargo reports the package name even for renamed, optional, and target-specific dependencies.
     let normal: BTreeSet<_> = package
@@ -44,14 +75,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
     let expected: Option<&[&str]> = match package.name.as_str() {
         "goose-ir" => Some(&["hashcrew", "stacksafe"]),
         "goose-vector" => Some(&["goose-ir", "exn", "macroweave"]),
-        "goose-function" => Some(&[
-            "goose-ir",
-            "goose-vector",
-            "exn",
-            "macroweave",
-            "regex",
-            "stacksafe",
-        ]),
+        "goose-function" => Some(&["goose-ir", "goose-vector", "exn", "regex", "stacksafe"]),
         "goose-optimizer" => Some(&["goose-function", "goose-ir", "goose-vector", "stacksafe"]),
         "goose-sql" => Some(&[
             "goose-function",
@@ -902,6 +926,23 @@ mod tests {
     use super::*;
 
     const LIB: &str = "crates/goose-exec/src/lib.rs";
+
+    #[test]
+    fn members_inherit_all_dependency_kinds() {
+        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            for prefix in ["", "target.'cfg(unix)'."] {
+                let section = format!("[{prefix}{kind}]");
+                check_inheritance(&format!(
+                    "{section}\na.workspace = true\nb = {{ workspace = true, features = ['extra'] }}"
+                ))
+                .unwrap();
+                for spec in ["'1'", "{ version = '1' }", "{ path = '../local' }"] {
+                    let err = check_inheritance(&format!("{section}\na = {spec}")).unwrap_err();
+                    assert!(err.contains(kind) && err.contains("declare a "));
+                }
+            }
+        }
+    }
 
     #[test]
     fn rejects_host_dependencies_outside_the_explicit_boundaries() {

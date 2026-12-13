@@ -11,11 +11,21 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `goose serve --max-local-scan` requires workers above the configured scan estimate. The CLI and Python report worker demand and provisioning time. External controllers can inspect demand and drain readiness at `GET /api/v1/autoscaler/plan`. Polling the plan and metrics allows idle shutdown.
 - Compose publishes the console and API on `127.0.0.1:8080` by default. Override the address and port with `GOOSE_HTTP_PORT`. The containers share a local image, use a private cluster token file and can write scratch data as an unprivileged user. Kubernetes workers wait for the coordinator Service before registering.
 
+- Global `ANY_VALUE` took 0.52 ms, down from 0.95 ms, on 250,000 Parquet rows. Computing `BOOL_AND` and `BOOL_OR` together took 0.61 ms, down from 1.57 ms. When both aggregates had to inspect every row, the query took 0.64 ms, down from 4.28 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `85f6c600`.
+
+- Global `REGEXP_REPLACE` runs faster when the replacement references capture groups. Replacing matched prefixes on 250,000 Parquet rows took 16.83 ms, down from 22.89 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `f2642054`.
+
+- `TO_JSON` took 77.21 ms, down from 85.66 ms, on the same 250,000 rows. In the [scalar benchmarks](crates/goose-function/benches/scalar/functions.rs) with 4,096 rows per batch, parsing wide objects with sorted keys took 229 ns per row, down from 282 ns. Parsing nested objects with unordered and duplicate keys took 207 ns per row, down from 238 ns.
+
+- Short text searches, mixed Unicode case conversion and fixed-interval date arithmetic run faster. On 250,000 Parquet rows, median query time fell from 4.51 to 2.53 ms for `STRPOS`, from 29.72 to 22.72 ms for `UPPER` on mixed text and from 3.50 to 2.83 ms for `DATE_ADD`. The [function query suite](scripts/bench/function_suite.py) used one driver and five paired runs on macOS arm64 against `81f2d9ce`.
+
+- Text, JSON and date functions can reuse results for repeated dictionary entries. On 250,000 Parquet rows, grouping by `UPPER(region_code)` took 0.80 ms, down from 4.95 ms. Splitting merchant keys and summing field lengths took 4.66 ms, down from 9.38 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `19955e30`.
+
 - Queries that apply math or text functions to every row finish sooner. On 250,000 rows, the [function query suite](scripts/bench/function_suite.py) measured a drop in median elapsed time from 13.5 to 3.2 ms for rounding, logarithms and square roots. Reversing strings and taking prefixes took 16.5 ms, down from 48.3 ms. Measurements use one driver and five paired runs on macOS arm64 against `30b7e291`.
 
 - String aggregation and window offsets with defaults avoid intermediate copies. On the same 250,000 rows, median query time fell from 14.9 to 6.9 ms for `STRING_AGG` and from 18.0 to 10.8 ms for `LAG` with a text default.
 
-- `LIKE` and `REGEXP_MATCHES` use less CPU on repeated patterns. In the [single-thread benchmark](crates/goose-function/examples/patterns.rs) with 4,096 rows per batch, median CPU time fell from 315 to 5.2 ns per row for `LIKE 'event_____ tenant=%'` and from 8,957 to 37 ns per row for a column cycling through four regex patterns. Measurements cover five paired runs on macOS arm64 against `66252d1f`.
+- `LIKE` and `REGEXP_MATCHES` use less CPU on repeated patterns. In the [single-thread CPU benchmark](https://github.com/GeeseLabs/GooseDB/blob/30b7e291de55f478a8dde65d47beaf0b9516d9d4/crates/goose-function/examples/patterns.rs) with 4,096 rows per batch, median CPU time fell from 315 to 5.2 ns per row for `LIKE 'event_____ tenant=%'` and from 8,957 to 37 ns per row for a column cycling through four regex patterns. Measurements cover five paired runs on macOS arm64 against `66252d1f`.
 
 - `USING`, `NATURAL JOIN`, `BETWEEN` and `NULLIF` distinguish 64-bit integers that round to the same floating-point value. `NULLIF` also compares integers against high-scale decimals without overflowing. Grouped queries preserve the scale of decimal literals cast to text.
 

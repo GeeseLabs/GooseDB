@@ -212,6 +212,27 @@ fn date_add_clamps_month_ends_and_reports_overflow() {
 }
 
 #[test]
+fn date_add_with_constant_interval_skips_inactive_and_null_rows() {
+    let count = Vector::new_constant(ScalarValue::Int64(1), 3);
+    let days = Vector::from_scalars(
+        &DataType::Date32,
+        &[
+            ScalarValue::Date32(i32::MAX),
+            ScalarValue::Null(DataType::Date32),
+            ScalarValue::Date32(-1),
+        ],
+    )
+    .unwrap();
+    let unit = text("day", 3);
+    let args = [&unit, &count, &days];
+    let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[false, true, true]));
+    let out = eval_date_add(&args, Some(&active), &DataType::Date32, 3).unwrap();
+    assert!(out.is_null(0) && out.is_null(1));
+    assert_eq!(out.get_scalar(2), ScalarValue::Date32(0));
+    assert!(eval_date_add(&args, None, &DataType::Date32, 3).is_err());
+}
+
+#[test]
 fn trunc_and_diff_use_floor_boundaries_before_the_epoch() {
     let ts = DataType::TimestampMicros;
     let trunc_cases = [

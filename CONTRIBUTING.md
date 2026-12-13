@@ -55,14 +55,33 @@ cargo x bench --save-baseline target/bench-before.json
 cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 10
 ```
 
-Use the function examples to isolate CPU time spent evaluating prebuilt batches of 4,096 rows on one thread. Run the same examples with the same toolchain on both revisions. If a revision lacks the examples, copy the example sources and their shared `common/` directory into it before building.
+Run the [Divan microbenchmarks](crates/goose-function/benches/scalar/main.rs) to measure the function registry on one thread. Each iteration evaluates one prebuilt batch of 4,096 rows and drops its output. Divan reports elapsed time per batch and throughput in rows per second (one item per row). Input construction, validation and hashing are outside the timed loop.
 
 ```sh
-cargo run --release -p goose-function --example functions
-cargo run --release -p goose-function --example patterns
+cargo bench -p goose-function --bench scalar
+cargo bench -p goose-function --bench scalar -- patterns
+cargo bench -p goose-function --bench scalar -- 'dictionary::upper_16$'
+cargo bench -p goose-function --bench scalar -- --test
+GOOSE_BENCH_CHECKSUM=1 cargo bench -q -p goose-function --bench scalar > hashes.txt
 ```
 
-Check the output hashes before comparing timings. Each line reports the median of seven samples in nanoseconds per row. For performance changes, alternate the order of the two binaries across five paired runs and report the median for each revision.
+Filter by group (`functions`, `patterns` or `dictionary`) or by case name. Use `--test` for a smoke run. Checksum mode prints one hash per case and skips timing. The dictionary group varies the number of entries from 16 to 4,096. The 4,096-entry case exercises the fallback when every row has a distinct code. Use `length` as a control and check `plain_scan` in the SQL suite for the cost of summing lengths after a Parquet scan.
+
+Use the same toolchain, benchmark sources and Divan settings on both revisions. When benchmarking an older revision, also bring over the benchmark target and its development dependency. Compare the two hash files with `diff` before comparing timings. Alternate run order across five pairs and report the median for each revision. Rebuild the baseline with Divan when replacing old measurements of thread CPU time per row.
+
+The [operator benchmarks](crates/goose-exec/benches/operators/main.rs) use `bench-internals` to access hash aggregation state. The feature is off by default. Divan is a development dependency of both benchmark crates.
+
+```sh
+cargo bench -p goose-exec --features bench-internals --bench operators
+GOOSE_BENCH_SMOKE=1 cargo bench -p goose-exec --features bench-internals --bench operators -- --test --include-ignored
+cargo bench -p goose-exec --features bench-internals --bench operators -- --ignored ds04
+```
+
+The default operator run measures global aggregates, dictionary grouping and 20 million probe keys. The `global` group replays 64 batches of 4,096 nullable boolean values per sample. Every non-null value is true, so `ANY_VALUE` and `BOOL_OR` can finish early while `BOOL_AND` must inspect all valid values. In `packed_rows`, block size 0 selects the scalar reference and 32 and 64 select block probes. The smoke command checks every configuration with smaller inputs. Leave `GOOSE_BENCH_SMOKE` unset for measurements.
+
+The 16-driver experiments require `--ignored` and can use several GiB per case. Select `ds04` for repeated customer keys, `ds59` for seven sparse sums or `width` for the key and accumulator width sweep. The width strategies 0, 1 and 2 select partitioning, preaggregation and preaggregation with an 8 MiB compaction threshold. Each large case defaults to one sample and one iteration. Increase `--sample-count` for repeated measurements. Inputs are prepared before timing and every run checks the output group count against the generated keys.
+
+Set `GOOSE_BENCH_STATS=1` and redirect stderr to a file for diagnostic runs. Aggregation cases report peak reserved bytes where metered. Multi-driver cases also report the last iteration's ingest and finalize times, output group count and radix statistics. Leave diagnostics off when comparing timings.
 
 For complete queries, reuse the generated fact table to measure scalar expressions, grouped and filtered aggregates, and window offsets. Keep the same manifest and data directory for both binaries.
 
@@ -188,11 +207,15 @@ difference.
 
 ## Crate Dependency Boundaries
 
-Enforced mechanically across all 13 workspace crates by `xtask/src/policy.rs`. `IO_ONLY` is `apache-avro`, `arrow-ipc`, `cache2`, `crc32fast`, `flate2`, `lz4_flex`, `opendal`, `opendal-http-transport-reqwest`, `roaring`, `snap`, and `zstd`.
+Declare dependency versions, paths and sources once in `[workspace.dependencies]` in the root `Cargo.toml`. Every member, including `xtask`, inherits them with `workspace = true`. Keep target conditions and member-specific features in the member manifest. `cargo x policy` checks inheritance for normal, build and development dependencies, including target-specific sections.
+
+Use `[dev-dependencies]` for libraries needed only by tests, examples or Cargo benchmarks. A library or binary that runs outside the test harness needs its imports in `[dependencies]`, including the benchmark executables in `goose-bench` and the reusable fixtures in `goose-test-utils`. The fuzz targets have their own workspace root and lockfile in `fuzz/`.
+
+The policy also checks normal dependencies against the crate boundaries below. `IO_ONLY` is `apache-avro`, `arrow-ipc`, `cache2`, `crc32fast`, `flate2`, `lz4_flex`, `opendal`, `opendal-http-transport-reqwest`, `roaring`, `snap`, and `zstd`.
 
 - `goose-ir`: `hashcrew`, `stacksafe` only.
 - `goose-vector`: `goose-ir`, `exn`, `macroweave` only.
-- `goose-function`: `goose-ir`, `goose-vector`, `exn`, `macroweave`, `regex`, `stacksafe` only.
+- `goose-function`: `goose-ir`, `goose-vector`, `exn`, `regex`, `stacksafe` only.
 - `goose-optimizer`: `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` only.
 - `goose-sql`: `goose-function`, `goose-ir`, `exn`, `nom`, `nom-rule`, `stacksafe` only.
 - `goose-exec`: `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.

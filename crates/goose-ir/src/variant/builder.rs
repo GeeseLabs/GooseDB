@@ -14,6 +14,8 @@
 
 //! Single-pass binary builder for trailer-rooted [`VariantValue`] buffers.
 
+use std::cmp::Ordering;
+
 use super::entry::Entry;
 use super::value::VariantRef;
 use super::value::VariantValue;
@@ -206,6 +208,7 @@ impl VariantBuilder {
         self.add_bytes(v, Entry::binary)
     }
 
+    #[inline]
     fn add_bytes(&mut self, bytes: &[u8], entry: fn(usize) -> Entry) -> Result<(), crate::IrError> {
         let len = checked_payload_len(0, bytes.len())?;
         let added = checked_payload_len(bytes.len(), 4)? as usize;
@@ -309,18 +312,31 @@ impl VariantBuilder {
             &buf[off + 4..off + 4 + klen]
         };
 
-        // Stable sort preserves insertion order among equal keys so last-wins deduplication is
-        // exact.
-        pairs.sort_by(|a, b| key_bytes(a[0]).cmp(key_bytes(b[0])));
+        let mut unique_len = len;
+        // Two keys need only one comparison to order them and detect duplicates.
+        if let [first, second] = pairs {
+            match key_bytes(first[0]).cmp(key_bytes(second[0])) {
+                Ordering::Less => {}
+                Ordering::Greater => std::mem::swap(first, second),
+                Ordering::Equal => {
+                    *first = *second;
+                    unique_len = 1;
+                }
+            }
+        } else if !pairs.is_sorted_by(|a, b| key_bytes(a[0]) < key_bytes(b[0])) {
+            // Stable sort preserves insertion order among equal keys so last-wins deduplication is
+            // exact.
+            pairs.sort_by(|a, b| key_bytes(a[0]).cmp(key_bytes(b[0])));
 
-        let mut unique_len = 0usize;
-        for i in 0..len {
-            let cur_key = key_bytes(pairs[i][0]);
-            if unique_len > 0 && key_bytes(pairs[unique_len - 1][0]) == cur_key {
-                pairs[unique_len - 1] = pairs[i];
-            } else {
-                pairs[unique_len] = pairs[i];
-                unique_len += 1;
+            unique_len = 0;
+            for i in 0..len {
+                let cur_key = key_bytes(pairs[i][0]);
+                if unique_len > 0 && key_bytes(pairs[unique_len - 1][0]) == cur_key {
+                    pairs[unique_len - 1] = pairs[i];
+                } else {
+                    pairs[unique_len] = pairs[i];
+                    unique_len += 1;
+                }
             }
         }
         let pairs = &mut pairs[..unique_len];

@@ -24,6 +24,7 @@ use goose_vector::Utf8FlatVector;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
 
+use super::find_literal;
 use super::match_text;
 use super::valid_rows;
 use crate::error::FunctionError;
@@ -134,7 +135,7 @@ fn wildcard_match<'a>(
                 if steps.clone().next().is_none() {
                     return text.ends_with(s);
                 }
-                let Some(pos) = first_hit.take().or_else(|| text.find(s)) else {
+                let Some(pos) = first_hit.take().or_else(|| find_literal(text, s)) else {
                     return false;
                 };
                 // Retain overlapping occurrences at the next character boundary.

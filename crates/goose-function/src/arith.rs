@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Vectorized arithmetic kernels built on [`ConcreteVector`] + `vectorize_*` + `macroweave`.
+//! Vectorized arithmetic kernels built on [`ConcreteVector`] and the `vectorize_*` helpers.
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
