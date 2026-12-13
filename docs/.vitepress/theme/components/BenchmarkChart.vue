@@ -355,17 +355,17 @@ const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
         </div>
       </div>
 
-      <!-- Panel B: All 121 queries ratio distribution (collapsed by default in compact mode) -->
-      <component :is="compact ? 'details' : 'div'" :class="compact ? 'bench-fold' : 'bench-panel'">
+      <!-- Panel B: All 121 queries ratio distribution (open by default, collapsible in compact mode) -->
+      <component :is="compact ? 'details' : 'div'" :open="compact ? true : undefined" :class="compact ? 'bench-fold' : 'bench-panel'">
         <summary v-if="compact" class="bench-fold-summary">
-          <span>{{ lang === 'zh' ? '展开 121 条逐题分布与执行回放' : 'Per-query breakdown (121) & trace replay' }}</span>
+          <span>{{ lang === 'zh' ? '121 条逐题耗时比分布' : 'Per-query time ratio (121 queries)' }}</span>
           <span class="bench-fold-meta font-tech-label">
             {{ summary.all.goose_wins }}/{{ summary.all.count }} · {{ summary.all.geomean_ratio.toFixed(2) }}×
           </span>
         </summary>
         <div :class="compact ? 'bench-fold-body' : undefined">
         <div class="panel-hd panel-hd-wrap">
-          <div>
+          <div v-if="!compact">
             <h3>
               {{
                 lang === 'zh'

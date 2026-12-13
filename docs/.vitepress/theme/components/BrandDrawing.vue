@@ -42,6 +42,10 @@ const flock = [
         <stop offset="68%" stop-color="var(--accent)" stop-opacity="0.03" />
         <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
       </radialGradient>
+      <mask id="bd-flock-cutout">
+        <rect x="0" y="0" width="560" height="360" fill="white" />
+        <circle v-for="[x, y] in flock" :key="`m-${x}-${y}`" :cx="x" :cy="y" r="32" fill="black" />
+      </mask>
     </defs>
 
     <circle cx="114" cy="180" r="106" fill="url(#bd-halo)" />
@@ -52,7 +56,7 @@ const flock = [
       <path d="M114 48v264 M0 180h552 M278 27l258 175 M278 333L536 158" stroke-dasharray="3 5" />
       <path d="M106 72h16 M106 288h16 M6 172v16 M222 172v16" />
     </g>
-    <g stroke="var(--accent)" stroke-width="1.65" stroke-linecap="round">
+    <g stroke="var(--accent)" stroke-width="1.65" stroke-linecap="round" mask="url(#bd-flock-cutout)">
       <path d="M196 180h278 M248 180l143-77 M248 180l143 77" />
       <path d="M368 88l136 92-136 92" />
       <path d="M300 42l68 46 M300 318l68-46" stroke-dasharray="4 5" opacity=".82" />
@@ -61,8 +65,7 @@ const flock = [
     </g>
     <use href="#bd-goose-solid" x="31" y="97" width="166" height="166" />
     <g v-for="[x, y] in flock" :key="`${x}-${y}`" :transform="'translate(' + x + ' ' + y + ')'">
-      <circle r="33" fill="var(--bg)" stroke="var(--border)" stroke-width="1" />
-      <use href="#bd-goose-solid" x="-28" y="-28" width="56" height="56" />
+      <use href="#bd-goose-solid" x="-29" y="-29" width="58" height="58" />
     </g>
     <use href="#bd-goose-elastic" x="273" y="15" width="54" height="54" />
     <use href="#bd-goose-elastic" x="273" y="291" width="54" height="54" />

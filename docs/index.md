@@ -1,8 +1,8 @@
 ---
 layout: page
 sidebar: false
-title: GooseDB — Embedded to Elastic Cloud SQL Engine
-description: Open-source Rust analytical SQL engine for Parquet and Iceberg — embedded in-process and natively distributed across stateless cloud workers.
+title: GooseDB — One Engine to Run them all
+description: GooseDB — One Engine to Run them all. Open-source Rust SQL engine for embedded analytics and elastic cloud clusters.
 ---
 
 <script setup>
