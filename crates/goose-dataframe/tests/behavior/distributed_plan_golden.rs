@@ -555,6 +555,8 @@ fn plan_sql(catalog: &SyntheticCatalog, sql: &str, workers: usize) -> PhysicalPl
         panic!("expected query statement for SQL: {sql}");
     };
     let config = ExecutionConfig {
+        num_drivers: 8,
+        hash_partitions: 32,
         execution_mode: if workers > 1 {
             ExecutionMode::DistributedTcp {
                 worker_addrs: (0..workers)
