@@ -495,9 +495,10 @@ async fn mounted_catalog_is_visible_to_http() {
     )
     .await
     .unwrap();
+    assert_eq!(refused.status, 403);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap()["state"],
-        "FAILED"
+        serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap()["error_code"],
+        "access_denied"
     );
     let retired = http_post_json(&get("/api/v1/tables/ledger.entries/compact"), &json!({}))
         .await
