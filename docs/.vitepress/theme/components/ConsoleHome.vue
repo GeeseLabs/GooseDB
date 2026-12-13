@@ -262,7 +262,11 @@ async function copyExample() {
             Goose<span>DB</span>
           </h1>
           <p class="home-lead">
-            One Engine to Run them all
+            {{
+              isZh
+                ? '一套引擎，通吃单进程与云端集群。'
+                : 'One engine to run them all — from a single process to a cloud flock.'
+            }}
           </p>
           <div class="home-actions">
             <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn-goosedb-primary">
