@@ -39,7 +39,6 @@ use super::filter::fill_exact_bitset_chunks;
 use super::hash_bucket_count;
 use super::hash_u64;
 use crate::error::ExecError;
-use crate::memory_pool::MemoryReservation;
 use crate::pool::MorselThreadPool;
 
 /// Default upper cap on direct-mapped integer bucket table bytes when query memory is unbounded.
@@ -330,48 +329,13 @@ pub(super) fn existence_bitset_bytes(span: u64, valid: usize, budget: usize) -> 
     (span / 64 < (cap / 8) as u64).then(|| (span / 64 + 1) as usize * 8)
 }
 
-impl Lookup {
-    /// Only for membership tests. The bitmap cannot return a matching row ID.
-    pub(crate) fn try_existence_bitset(
-        key: &FlatVector,
-        drivers: usize,
-        charge: &mut MemoryReservation,
-    ) -> Option<Self> {
-        let rows = key.len();
-        let dt = key.data_type();
-        width(&dt)?;
-        if rows > EMPTY_BUCKET as usize {
-            return None;
-        }
-        let workers = MorselThreadPool::effective_workers(rows, 8, drivers);
-        let valid = key.nulls();
-        let Some(bounds) = compute_domain_bounds(std::slice::from_ref(key), valid, rows, workers)
-        else {
-            return Some(Self::empty_existence(rows));
-        };
-        let (lo, hi) = bounds[0];
-        let budget = super::direct_memory_budget_from_pool(charge.pool());
-        let bytes = existence_bitset_bytes(
-            lo.abs_diff(hi),
-            valid.map_or(rows, Bitmap::count_ones),
-            budget,
-        )?;
-        charge.try_grow(bytes).ok()?;
-        let chunk = rows.div_ceil(workers);
-        let chunks = (0..rows)
-            .step_by(chunk)
-            .map(|start| {
-                IntKeyChunk::new(
-                    IntKeySource::Flat(key),
-                    None,
-                    start..(start + chunk).min(rows),
-                )
-            })
-            .collect::<Vec<_>>();
-        let words = fill_exact_bitset_chunks(&chunks, (lo, hi), false, false, workers > 1, None)?;
-        Some(Self::from_int_bitset(lo, hi, dt, Arc::new(words), rows))
-    }
+pub(crate) enum LookupUse<'a> {
+    Rows(&'a [bool]),
+    /// Only contains() is used. No caller needs a matching row ID.
+    Exists,
+}
 
+impl Lookup {
     #[cfg(test)]
     pub(crate) fn build(
         keys: Vec<FlatVector>,
@@ -397,8 +361,30 @@ impl Lookup {
         drivers: usize,
         max_direct_bytes: usize,
         null_equals_null: &[bool],
+        reserve: impl FnMut(usize) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<Self, ExecError> {
+        Self::build_for(
+            keys,
+            rows,
+            drivers,
+            max_direct_bytes,
+            LookupUse::Rows(null_equals_null),
+            reserve,
+        )
+    }
+
+    pub(crate) fn build_for(
+        keys: Vec<FlatVector>,
+        rows: usize,
+        drivers: usize,
+        max_direct_bytes: usize,
+        usage: LookupUse<'_>,
         mut reserve: impl FnMut(usize) -> exn::Result<(), ExecError>,
     ) -> exn::Result<Self, ExecError> {
+        let null_equals_null = match usage {
+            LookupUse::Rows(flags) => flags,
+            LookupUse::Exists => &[],
+        };
         if rows > EMPTY_BUCKET as usize {
             return Err(exn::Exn::new(ExecError::overflow(
                 "Join build exceeds vector row limit",
@@ -461,6 +447,36 @@ impl Lookup {
                     unique_single_int: OnceLock::new(),
                 });
             };
+            // Reuse the bounds that drive direct and hashed lookup selection.
+            // Sparse domains must not pay for a second pass over the keys.
+            if matches!(usage, LookupUse::Exists)
+                && let Some(bytes) =
+                    existence_bitset_bytes(min.abs_diff(max), valid_cnt, max_direct_bytes)
+                && reserve(key_bytes.saturating_add(bytes)).is_ok()
+            {
+                let chunk = rows.div_ceil(workers);
+                let chunks = (0..rows)
+                    .step_by(chunk)
+                    .map(|start| {
+                        IntKeyChunk::new(
+                            IntKeySource::Flat(&keys[0]),
+                            None,
+                            start..start.saturating_add(chunk).min(rows),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(words) =
+                    fill_exact_bitset_chunks(&chunks, (min, max), false, false, workers > 1, None)
+                {
+                    return Ok(Self::from_int_bitset(
+                        min,
+                        max,
+                        keys[0].data_type(),
+                        Arc::new(words),
+                        rows,
+                    ));
+                }
+            }
             let direct = (|| {
                 let span = i128::from(max) - i128::from(min);
                 let num_slots = (span as u128).checked_add(1)?;
