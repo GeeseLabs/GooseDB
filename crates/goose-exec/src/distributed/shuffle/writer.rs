@@ -431,8 +431,10 @@ impl DriverShuffleWriter<'_> {
             if s.has_shuffle_store || !s.remote.is_empty() {
                 self.append(0, b)?;
             }
-        } else if s.exchange.exchange_id & crate::distributed::cluster::SHARED_EXCHANGE != 0 {
-            // A shared CTE preserves its producer partition across every reference.
+        } else if s.exchange.exchange_id & crate::distributed::cluster::SHARED_EXCHANGE != 0
+            && matches!(s.exchange.partitioning, Partitioning::RoundRobin(_))
+        {
+            // A shared CTE without explicit repartitioning preserves its producer partition.
             self.push_bucket(s.producer_worker_id % s.num_buckets, b.into_compact())?;
         } else {
             crate::operators::exchange::scatter_batch(

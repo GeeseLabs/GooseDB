@@ -116,7 +116,10 @@ impl LocalStages<'_> {
                 profile.peak_memory_bytes,
             );
             if let Some((eid, part)) = &outgoing {
-                if eid & SHARED_EXCHANGE != 0 && n == self.workers {
+                if eid & SHARED_EXCHANGE != 0
+                    && matches!(part, Partitioning::RoundRobin(_))
+                    && n == self.workers
+                {
                     self.inboxes
                         .lock()
                         .entry((wid, *eid))
