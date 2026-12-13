@@ -375,4 +375,602 @@ mod tests {
             multi
         );
     }
+
+    struct MapStats {
+        tables: HashMap<String, u64>,
+        ndv: HashMap<(String, String), u64>,
+    }
+
+    type TableStatSpec<'a> = (&'a str, u64, &'a [(&'a str, u64)]);
+
+    impl MapStats {
+        fn new(specs: &[TableStatSpec<'_>]) -> Self {
+            let mut tables = HashMap::new();
+            let mut ndv = HashMap::new();
+            for &(name, rows, cols) in specs {
+                tables.insert(name.to_owned(), rows);
+                for &(c, d) in cols {
+                    ndv.insert((name.to_owned(), c.to_owned()), d);
+                }
+            }
+            Self { tables, ndv }
+        }
+    }
+
+    impl StatisticsProvider for MapStats {
+        fn table_stats(&self, table_name: &str) -> Option<goose_ir::TableStatistics> {
+            self.tables
+                .get(table_name)
+                .map(|&rows| goose_ir::TableStatistics {
+                    num_rows: Some(Estimate::Point {
+                        value: rows,
+                        source: Provenance::Unspecified,
+                    }),
+                    total_byte_size: None,
+                })
+        }
+
+        fn column_distinct_count(&self, table: &str, column: &str) -> Option<u64> {
+            self.ndv
+                .get(&(table.to_owned(), column.to_owned()))
+                .copied()
+        }
+    }
+
+    fn scan_plan(name: &str, cols: &[(&str, DataType)]) -> LogicalPlan {
+        LogicalPlan::TableScan(TableScanSpec::new(
+            name,
+            Schema::new(
+                cols.iter()
+                    .map(|(c, dt)| Field::new(*c, dt.clone(), true))
+                    .collect(),
+            ),
+        ))
+    }
+
+    fn inner_join(left: LogicalPlan, right: LogicalPlan, lk: &str, rk: &str) -> LogicalPlan {
+        let schema = left.schema().merge(&right.schema());
+        LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type: JoinType::Inner,
+            on: vec![(col(lk), col(rk))],
+            filter: None,
+            schema,
+        }
+    }
+
+    fn collect_scan_names(plan: &LogicalPlan, out: &mut Vec<String>) {
+        match plan {
+            LogicalPlan::TableScan(s) => out.push(s.table_name.clone()),
+            other => {
+                for child in other.children() {
+                    collect_scan_names(child, out);
+                }
+            }
+        }
+    }
+
+    fn collect_tree_leaves(tree: &JoinTree, out: &mut Vec<usize>) {
+        match tree {
+            JoinTree::Leaf(i) => out.push(*i),
+            JoinTree::Join(l, r) => {
+                collect_tree_leaves(l, out);
+                collect_tree_leaves(r, out);
+            }
+        }
+    }
+
+    #[test]
+    fn estimated_delivery_matches_broadcast_and_repartition_cost_contract() {
+        for workers in [2usize, 4, 16, 64] {
+            let threshold = 4_096u64;
+            let network = JoinReorder {
+                workers,
+                broadcast_threshold: threshold,
+            };
+
+            // Small right input below broadcast threshold: preserves left hash alignment.
+            let left_hash: HashKeys = 0b0001;
+            let lk: HashKeys = 0b0010;
+            let rk: HashKeys = 0b0100;
+            let left_bytes = 1_000_000u64;
+            let right_bytes = 512u64;
+            let repart_cost = goose_ir::stats::repartition_exchange_cost(
+                left_bytes + right_bytes,
+                threshold,
+                workers,
+            );
+            let expected_bcast = goose_ir::stats::broadcast_exchange_cost(
+                right_bytes,
+                left_bytes,
+                Some(repart_cost),
+                threshold,
+                workers,
+            );
+            let (delivered, cost) =
+                estimated_delivery(left_hash, 0, lk, rk, left_bytes, right_bytes, network);
+            if let Some(b) = expected_bcast.filter(|&b| b <= repart_cost) {
+                assert_eq!(
+                    delivered, left_hash,
+                    "workers={workers} small right broadcast must preserve left layout"
+                );
+                assert_eq!(
+                    cost, b,
+                    "workers={workers} broadcast cost must match shared stats contract"
+                );
+            } else {
+                assert_eq!(delivered, lk | rk);
+                assert_eq!(cost, left_bytes + right_bytes);
+            }
+
+            // Both inputs over broadcast threshold: repartition pays only unaligned sides.
+            let big_l = 500_000u64;
+            let big_r = 400_000u64;
+            assert_eq!(
+                estimated_delivery(0, 0, lk, rk, big_l, big_r, network),
+                (lk | rk, big_l + big_r)
+            );
+            assert_eq!(
+                estimated_delivery(lk, 0, lk, rk, big_l, big_r, network),
+                (lk | rk, big_r)
+            );
+            assert_eq!(
+                estimated_delivery(lk, rk, lk, rk, big_l, big_r, network),
+                (lk | rk, 0)
+            );
+
+            // Small left input below threshold with aligned right preserves right hash layout.
+            let right_hash: HashKeys = 0b1000;
+            let small_l = 256u64;
+            let big_probe = 2_000_000u64;
+            let repart_lr =
+                goose_ir::stats::repartition_exchange_cost(small_l + big_probe, threshold, workers);
+            let left_bcast = goose_ir::stats::broadcast_exchange_cost(
+                small_l,
+                big_probe,
+                Some(repart_lr),
+                threshold,
+                workers,
+            );
+            let (del_l, cost_l) =
+                estimated_delivery(0, right_hash, lk, rk, small_l, big_probe, network);
+            if let Some(b) = left_bcast.filter(|&b| b <= repart_lr) {
+                assert_eq!(del_l, right_hash);
+                assert_eq!(cost_l, b);
+            }
+        }
+    }
+
+    #[test]
+    fn layout_rejects_type_coerced_keys_and_disjoint_key_graphs() {
+        let network = JoinReorder {
+            workers: 4,
+            broadcast_threshold: 0,
+        };
+        // Disjoint key slots across 3 tables: no column slot reused -> returns None.
+        let disjoint_leaves = vec![
+            scan_plan("a", &[("k1", DataType::Int64)]),
+            scan_plan("b", &[("k1", DataType::Int64), ("k2", DataType::Int64)]),
+            scan_plan("c", &[("k2", DataType::Int64)]),
+        ];
+        let disjoint_edges = vec![
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: col("k1"),
+                right_expr: col("k1"),
+            },
+            EquiEdge {
+                left_leaf: 1,
+                right_leaf: 2,
+                left_expr: col("k2"),
+                right_expr: col("k2"),
+            },
+        ];
+        let ests: Vec<_> = [100., 100., 100.]
+            .into_iter()
+            .map(|n| CardinalityEstimate {
+                est_rows: n,
+                base_rows: n,
+            })
+            .collect();
+        let (_, rows) = subset_estimates(&ests, &disjoint_edges);
+        assert!(Layout::new(&disjoint_leaves, &disjoint_edges, &rows, network).is_none());
+
+        // Type-coerced equi-edge (Int64 vs Float64 / Int32): cannot assume source hash survives
+        // cast.
+        let coerced_leaves = vec![
+            scan_plan("f", &[("k", DataType::Int64)]),
+            scan_plan("d1", &[("k1", DataType::Float64)]),
+            scan_plan("d2", &[("k2", DataType::Int64)]),
+        ];
+        let coerced_edges = vec![
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: col("k"),
+                right_expr: col("k1"),
+            },
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 2,
+                left_expr: col("k"),
+                right_expr: col("k2"),
+            },
+        ];
+        let (_, coerced_rows) = subset_estimates(&ests, &coerced_edges);
+        assert!(Layout::new(&coerced_leaves, &coerced_edges, &coerced_rows, network).is_none());
+    }
+
+    #[test]
+    fn composite_crossing_edges_and_multi_witness_frontier_are_monotone_and_deterministic() {
+        // Two leaves connected by two parallel equi-edges (composite key) plus a third leaf
+        // sharing one of the keys. Multi-witness search must be deterministic and never worse
+        // than single-witness search.
+        let leaves = vec![
+            scan_plan("f", &[("k1", DataType::Int64), ("k2", DataType::Int64)]),
+            scan_plan("d1", &[("a1", DataType::Int64), ("a2", DataType::Int64)]),
+            scan_plan("d2", &[("b1", DataType::Int64)]),
+            scan_plan("d3", &[("c2", DataType::Int64)]),
+        ];
+        let edges = vec![
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: col("k1"),
+                right_expr: col("a1"),
+            },
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: col("k2"),
+                right_expr: col("a2"),
+            },
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 2,
+                left_expr: col("k1"),
+                right_expr: col("b1"),
+            },
+            EquiEdge {
+                left_leaf: 0,
+                right_leaf: 3,
+                left_expr: col("k2"),
+                right_expr: col("c2"),
+            },
+        ];
+        let ests: Vec<_> = [1_000., 500., 800., 600.]
+            .into_iter()
+            .map(|n| CardinalityEstimate {
+                est_rows: n,
+                base_rows: n,
+            })
+            .collect();
+        let (neighbors, rows) = subset_estimates(&ests, &edges);
+        for threshold in [0u64, 4_096, 65_536] {
+            let network = JoinReorder {
+                workers: 4,
+                broadcast_threshold: threshold,
+            };
+            let layout = Layout::new(&leaves, &edges, &rows, network).unwrap();
+            let (t1, c1) = search::<1>(&neighbors, &rows, Some(&layout)).unwrap();
+            let (t4, c4) = search::<4>(&neighbors, &rows, Some(&layout)).unwrap();
+            let (t4_again, c4_again) = search::<4>(&neighbors, &rows, Some(&layout)).unwrap();
+            assert!(c4 <= c1 + 1e-6, "threshold={threshold}: c4={c4} > c1={c1}");
+            assert_eq!(c4, c4_again);
+            assert_eq!(t4.to_string(), t4_again.to_string());
+            let mut l1 = Vec::new();
+            let mut l4 = Vec::new();
+            collect_tree_leaves(&t1, &mut l1);
+            collect_tree_leaves(&t4, &mut l4);
+            l1.sort_unstable();
+            l4.sort_unstable();
+            assert_eq!(l1, vec![0, 1, 2, 3]);
+            assert_eq!(l4, vec![0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn eight_table_star_graph_partitioned_search_and_join_reorder_consistency() {
+        // 8-table star: central fact table + 7 dimension tables (mix of small broadcastable dims
+        // and large non-broadcastable dims sharing fact keys k_a and k_b).
+        let leaves = vec![
+            scan_plan(
+                "fact",
+                &[
+                    ("fk_a", DataType::Int64),
+                    ("fk_b", DataType::Int64),
+                    ("fk_c", DataType::Int64),
+                    ("metric", DataType::Int64),
+                ],
+            ),
+            scan_plan("d1", &[("d1_k", DataType::Int64)]),
+            scan_plan("d2", &[("d2_k", DataType::Int64)]),
+            scan_plan("d3", &[("d3_k", DataType::Int64)]),
+            scan_plan("d4", &[("d4_k", DataType::Int64)]),
+            scan_plan("d5", &[("d5_k", DataType::Int64)]),
+            scan_plan("d6", &[("d6_k", DataType::Int64)]),
+            scan_plan("d7", &[("d7_k", DataType::Int64)]),
+        ];
+        let edge_specs = [
+            (1, "fk_a", "d1_k"),
+            (2, "fk_a", "d2_k"),
+            (3, "fk_b", "d3_k"),
+            (4, "fk_b", "d4_k"),
+            (5, "fk_c", "d5_k"),
+            (6, "fk_c", "d6_k"),
+            (7, "fk_a", "d7_k"),
+        ];
+        let edges: Vec<_> = edge_specs
+            .iter()
+            .map(|&(i, lk, rk)| EquiEdge {
+                left_leaf: 0,
+                right_leaf: i,
+                left_expr: col(lk),
+                right_expr: col(rk),
+            })
+            .collect();
+        let ests: Vec<_> = [50_000., 50., 20_000., 100., 15_000., 200., 8_000., 12_000.]
+            .into_iter()
+            .map(|n| CardinalityEstimate {
+                est_rows: n,
+                base_rows: n,
+            })
+            .collect();
+        let (neighbors, rows) = subset_estimates(&ests, &edges);
+        let network = JoinReorder {
+            workers: 16,
+            broadcast_threshold: 16_384,
+        };
+        let layout = Layout::new(&leaves, &edges, &rows, network).unwrap();
+        let (tree1, cost1) = search::<1>(&neighbors, &rows, Some(&layout)).unwrap();
+        let (tree4, cost4) = search::<4>(&neighbors, &rows, Some(&layout)).unwrap();
+        assert!(cost4 <= cost1 + 1e-6);
+        let mut leaves1 = Vec::new();
+        let mut leaves4 = Vec::new();
+        collect_tree_leaves(&tree1, &mut leaves1);
+        collect_tree_leaves(&tree4, &mut leaves4);
+        leaves1.sort_unstable();
+        leaves4.sort_unstable();
+        assert_eq!(leaves1, (0..8).collect::<Vec<_>>());
+        assert_eq!(leaves4, (0..8).collect::<Vec<_>>());
+
+        // End-to-end JoinReorder rule on the same 8-table star logical plan.
+        let mut plan = leaves[0].clone();
+        for &(i, lk, rk) in &edge_specs {
+            plan = inner_join(plan, leaves[i].clone(), lk, rk);
+        }
+        let orig_schema = plan.schema();
+        let stats = MapStats::new(&[
+            (
+                "fact",
+                50_000,
+                &[("fk_a", 5_000), ("fk_b", 4_000), ("fk_c", 2_000)],
+            ),
+            ("d1", 50, &[("d1_k", 50)]),
+            ("d2", 20_000, &[("d2_k", 20_000)]),
+            ("d3", 100, &[("d3_k", 100)]),
+            ("d4", 15_000, &[("d4_k", 15_000)]),
+            ("d5", 200, &[("d5_k", 200)]),
+            ("d6", 8_000, &[("d6_k", 8_000)]),
+            ("d7", 12_000, &[("d7_k", 12_000)]),
+        ]);
+        let (reordered_a, _) = network.search(plan.clone(), Some(&stats), None).unwrap();
+        let (reordered_b, _) = network.search(plan, Some(&stats), None).unwrap();
+        assert_eq!(reordered_a.schema(), orig_schema);
+        assert_eq!(reordered_a, reordered_b);
+        let mut seen = Vec::new();
+        collect_scan_names(&reordered_a, &mut seen);
+        seen.sort();
+        assert_eq!(seen, vec!["d1", "d2", "d3", "d4", "d5", "d6", "d7", "fact"]);
+    }
+
+    #[test]
+    fn ten_and_twelve_table_snowflake_graphs_preserve_all_leaves_and_schema() {
+        for total_tables in [10usize, 12] {
+            // Snowflake topology:
+            //   fact (0) -> dim_a (1) -> sub_a1 (6), sub_a2 (7)
+            //            -> dim_b (2) -> sub_b1 (8), sub_b2 (9)
+            //            -> dim_c (3) [-> sub_c1 (10)]
+            //            -> dim_d (4) [-> sub_d1 (11)]
+            //            -> dim_e (5)
+            let mut leaves = vec![scan_plan(
+                "fact",
+                &[
+                    ("fk1", DataType::Int64),
+                    ("fk2", DataType::Int64),
+                    ("fk3", DataType::Int64),
+                    ("fk4", DataType::Int64),
+                    ("fk5", DataType::Int64),
+                ],
+            )];
+            let mut tables_map = HashMap::new();
+            let mut ndv_map = HashMap::new();
+            tables_map.insert("fact".to_owned(), 1_000_000u64);
+            for (c, d) in [
+                ("fk1", 100_000u64),
+                ("fk2", 50_000),
+                ("fk3", 10_000),
+                ("fk4", 1_000),
+                ("fk5", 500),
+            ] {
+                ndv_map.insert(("fact".to_owned(), c.to_owned()), d);
+            }
+            // First-tier dims 1..=5
+            for i in 1..=5usize {
+                let name = format!("dim{i}");
+                let pk = format!("d{i}_pk");
+                let fk = format!("d{i}_sub");
+                leaves.push(scan_plan(
+                    &name,
+                    &[(&pk, DataType::Int64), (&fk, DataType::Int64)],
+                ));
+                let rows = 100_000u64 / (i as u64 * i as u64);
+                tables_map.insert(name.clone(), rows);
+                ndv_map.insert((name.clone(), pk), rows);
+                ndv_map.insert((name, fk), rows / 10 + 1);
+            }
+            // Second-tier snowflake dims 6..total_tables
+            let mut plan = leaves[0].clone();
+            for (i, leaf) in leaves.iter().enumerate().skip(1) {
+                plan = inner_join(plan, leaf.clone(), &format!("fk{i}"), &format!("d{i}_pk"));
+            }
+            let parent_map = [1usize, 1, 2, 2, 3, 4];
+            for idx in 6..total_tables {
+                let parent = parent_map[idx - 6];
+                let name = format!("sub{idx}");
+                let pk = format!("s{idx}_pk");
+                let sub = scan_plan(&name, &[(&pk, DataType::Int64)]);
+                let rows = 200u64 * (idx as u64);
+                tables_map.insert(name.clone(), rows);
+                ndv_map.insert((name, pk.clone()), rows);
+                plan = inner_join(plan, sub, &format!("d{parent}_sub"), &pk);
+            }
+
+            let stats = MapStats {
+                tables: tables_map,
+                ndv: ndv_map,
+            };
+
+            let orig_schema = plan.schema();
+            let rule = JoinReorder {
+                workers: 16,
+                broadcast_threshold: 65_536,
+            };
+            let (reordered, _) = rule.search(plan.clone(), Some(&stats), None).unwrap();
+            assert_eq!(reordered.schema(), orig_schema);
+            let mut orig_scans = Vec::new();
+            let mut new_scans = Vec::new();
+            collect_scan_names(&plan, &mut orig_scans);
+            collect_scan_names(&reordered, &mut new_scans);
+            orig_scans.sort();
+            new_scans.sort();
+            assert_eq!(new_scans.len(), total_tables);
+            assert_eq!(new_scans, orig_scans);
+        }
+
+        // Also verify partitioned::search::<4> directly on a 9-table star/snowflake graph (512
+        // subsets).
+        let leaves9: Vec<_> = (0..9usize)
+            .map(|i| {
+                if i == 0 {
+                    scan_plan("f", &[("k0", DataType::Int64), ("k1", DataType::Int64)])
+                } else {
+                    scan_plan(&format!("t{i}"), &[(&format!("c{i}"), DataType::Int64)])
+                }
+            })
+            .collect();
+        let edges9: Vec<_> = (1..9usize)
+            .map(|i| EquiEdge {
+                left_leaf: 0,
+                right_leaf: i,
+                left_expr: col(if i % 2 == 0 { "k0" } else { "k1" }),
+                right_expr: col(format!("c{i}")),
+            })
+            .collect();
+        let ests9: Vec<_> = [
+            100_000., 50., 80., 1_000., 2_000., 5_000., 10_000., 20_000., 40_000.,
+        ]
+        .into_iter()
+        .map(|n| CardinalityEstimate {
+            est_rows: n,
+            base_rows: n,
+        })
+        .collect();
+        let (neighbors9, rows9) = subset_estimates(&ests9, &edges9);
+        let network = JoinReorder {
+            workers: 16,
+            broadcast_threshold: 8_192,
+        };
+        let layout9 = Layout::new(&leaves9, &edges9, &rows9, network).unwrap();
+        let (_, cost1) = search::<1>(&neighbors9, &rows9, Some(&layout9)).unwrap();
+        let (tree4, cost4) = search::<4>(&neighbors9, &rows9, Some(&layout9)).unwrap();
+        assert!(cost4 <= cost1 + 1e-6);
+        let mut seen9 = Vec::new();
+        collect_tree_leaves(&tree4, &mut seen9);
+        seen9.sort_unstable();
+        assert_eq!(seen9, (0..9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mixed_left_semi_anti_joins_preserve_boundaries_and_schema_in_join_reorder() {
+        let f = scan_plan(
+            "fact",
+            &[
+                ("k1", DataType::Int64),
+                ("k2", DataType::Int64),
+                ("k3", DataType::Int64),
+            ],
+        );
+        let d1 = scan_plan("d1", &[("d1_k", DataType::Int64)]);
+        let d2 = scan_plan("d2", &[("d2_k", DataType::Int64)]);
+        let d3 = scan_plan("d3", &[("d3_k", DataType::Int64)]);
+        let opt = scan_plan("opt_dim", &[("opt_k", DataType::Int64)]);
+        let semi = scan_plan("semi_dim", &[("semi_k", DataType::Int64)]);
+        let anti = scan_plan("anti_dim", &[("anti_k", DataType::Int64)]);
+        let top = scan_plan("top_dim", &[("top_k", DataType::Int64)]);
+
+        let inner_core = inner_join(
+            inner_join(inner_join(f, d1, "k1", "d1_k"), d2, "k2", "d2_k"),
+            d3,
+            "k1",
+            "d3_k",
+        );
+        let with_left_schema = inner_core.schema().merge(&opt.schema());
+        let with_left = LogicalPlan::Join {
+            left: Box::new(inner_core),
+            right: Box::new(opt),
+            join_type: JoinType::Left,
+            on: vec![(col("k3"), col("opt_k"))],
+            filter: None,
+            schema: with_left_schema.clone(),
+        };
+        let with_semi = LogicalPlan::Join {
+            left: Box::new(with_left),
+            right: Box::new(semi),
+            join_type: JoinType::LeftSemi,
+            on: vec![(col("k1"), col("semi_k"))],
+            filter: None,
+            schema: with_left_schema.clone(),
+        };
+        let with_anti = LogicalPlan::Join {
+            left: Box::new(with_semi),
+            right: Box::new(anti),
+            join_type: JoinType::LeftAnti,
+            on: vec![(col("k2"), col("anti_k"))],
+            filter: None,
+            schema: with_left_schema,
+        };
+        let full_plan = inner_join(with_anti, top, "k3", "top_k");
+        let expected_schema = full_plan.schema();
+
+        let stats = MapStats::new(&[
+            (
+                "fact",
+                50_000,
+                &[("k1", 5_000), ("k2", 4_000), ("k3", 2_000)],
+            ),
+            ("d1", 500, &[("d1_k", 500)]),
+            ("d2", 20_000, &[("d2_k", 20_000)]),
+            ("d3", 10_000, &[("d3_k", 10_000)]),
+            ("opt_dim", 1_000, &[("opt_k", 1_000)]),
+            ("semi_dim", 300, &[("semi_k", 300)]),
+            ("anti_dim", 200, &[("anti_k", 200)]),
+            ("top_dim", 800, &[("top_k", 800)]),
+        ]);
+        let rule = JoinReorder {
+            workers: 4,
+            broadcast_threshold: 8_192,
+        };
+        let (reordered, _) = rule.search(full_plan.clone(), Some(&stats), None).unwrap();
+        assert_eq!(reordered.schema(), expected_schema);
+        let mut orig_scans = Vec::new();
+        let mut new_scans = Vec::new();
+        collect_scan_names(&full_plan, &mut orig_scans);
+        collect_scan_names(&reordered, &mut new_scans);
+        orig_scans.sort();
+        new_scans.sort();
+        assert_eq!(new_scans, orig_scans);
+    }
 }
