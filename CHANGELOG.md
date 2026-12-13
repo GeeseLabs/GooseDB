@@ -37,6 +37,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - When estimating the cost of grouping rows before a join, GooseDB counts keys that may have no match. This avoids unnecessary grouping when one side has many distinct keys and the other side has few.
 
+- When a serial `UNION` feeds an aggregate, GooseDB can retain existing groups in memory if the next join fits alongside them. Queries with little headroom still spill before opening the next branch.
+
 - Local queries with a memory limit and scratch storage can skip a second hash aggregation when the joined rows have a verified unique integer group key. Repeated keys and spilled input keep the regular grouping path.
 
 - Global `REGEXP_REPLACE` runs faster when the replacement references capture groups. Replacing matched prefixes on 250,000 Parquet rows took 16.83 ms, down from 22.89 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `f2642054`.

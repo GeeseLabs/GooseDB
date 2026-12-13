@@ -2832,3 +2832,62 @@ fn centered_int_stddev_partial_spills_under_tight_pool_and_matches_exact() {
         }
     }
 }
+
+#[test]
+fn sequential_union_keeps_groups_across_an_affordable_join() {
+    use goose_vector::SpillRuntime;
+
+    let mut catalog = HashMap::new();
+    let mut scan = |name: &str, key: &str, keys: std::ops::Range<i64>| {
+        let schema = Schema::new(vec![Field::new(key, DataType::Int64, false)]);
+        let batch = make_batch(&schema, vec![keys.map(ScalarValue::Int64).collect()]);
+        catalog.extend(memory_catalog(name, &schema, vec![batch]));
+        PhysicalPlan::Scan {
+            spec: TableScanSpec::new(name, schema),
+        }
+    };
+    let first = scan("first", "k", 0..512);
+    let schema = first.schema();
+    let next = PhysicalPlan::HashJoin {
+        left: Box::new(scan("second", "k", 256..1024)),
+        right: Box::new(scan("keep", "id", 0..768)),
+        join_type: JoinType::LeftSemi,
+        build_side: Default::default(),
+        on: vec![(col("k"), col("id"))],
+        filter: None,
+        null_equals_null: vec![],
+        output_projection: None,
+        schema: schema.clone(),
+    };
+    let plan = PhysicalPlan::Distinct {
+        input: Box::new(PhysicalPlan::Union {
+            inputs: vec![first, next],
+            schema,
+        }),
+        partial: false,
+    };
+    // One driver forces serial branches independently of host parallelism.
+    let config = ExecutionConfig::default().with_num_drivers(1);
+    for (budget_mib, expect_spill) in [(512, false), (16, true)] {
+        let dir = crate::common::TestDir::new("serial_union_join");
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+        let pool = MemoryPool::new(budget_mib << 20);
+        let ctx = ExecutionContext::local(&config, &catalog)
+            .with_memory_pool(pool.clone())
+            .with_spill_runtime(runtime.clone());
+        let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
+        let mut rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            (0..768)
+                .map(|i| vec![ScalarValue::Int64(i)])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(runtime.bytes_spilled() > 0, expect_spill);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}

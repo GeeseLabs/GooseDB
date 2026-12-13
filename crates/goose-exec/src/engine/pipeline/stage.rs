@@ -384,10 +384,16 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                             PipelineSinkKind::HashAggStreamingPartial(..) => true,
                             PipelineSinkKind::HashAgg(_, Some(_)) => {
                                 inputs.get(idx + 1).is_some_and(|next| {
-                                    !union_branch_is_streaming(next)
-                                        || ctx.memory_pool.as_ref().is_some_and(|pool| {
+                                    if union_branch_is_streaming(next) {
+                                        ctx.memory_pool.as_ref().is_some_and(|pool| {
                                             pool.reserved_bytes() > pool.limit_bytes() / 2
                                         })
+                                    } else {
+                                        tight_memory_budget
+                                            || !super::union::join_fits_with_aggregate(
+                                                next, drivers, ctx,
+                                            )
+                                    }
                                 })
                             }
                             _ => false,

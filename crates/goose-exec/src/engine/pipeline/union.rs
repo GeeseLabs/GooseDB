@@ -205,6 +205,22 @@ fn pool_allows_concurrent(est_bytes: u64, ctx: &ExecutionContext<'_>) -> bool {
     reserved.saturating_add(est_bytes) <= half_limit
 }
 
+/// Serial branches do not overlap, but the preceding aggregate is still
+/// resident. Give the next join the same headroom test as parallel admission.
+/// Aggregate state remains registered with the spill arbiter if estimates miss.
+pub(super) fn join_fits_with_aggregate(
+    mut plan: &PhysicalPlan,
+    drivers: usize,
+    ctx: &ExecutionContext<'_>,
+) -> bool {
+    while let PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } = plan {
+        plan = input;
+    }
+    matches!(plan, PhysicalPlan::HashJoin { .. })
+        && estimate_branch(plan, drivers, ctx)
+            .is_some_and(|(_, bytes)| pool_allows_concurrent(bytes, ctx))
+}
+
 fn claim_next_branch(
     sched: &Mutex<SchedulerState>,
     extra_budget: u64,
