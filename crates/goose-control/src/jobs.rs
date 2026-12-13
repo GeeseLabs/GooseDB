@@ -155,12 +155,8 @@ pub struct JobRequest {
     pub tenant: goose_ir::TenantTag,
     pub sql: String,
     #[serde(default)]
-    pub memory_limit: Option<u64>,
-    #[serde(default)]
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
-    pub timeout_ms: Option<u64>,
-    pub max_scan_bytes: Option<u64>,
     #[serde(default, deserialize_with = "job_workspace")]
     pub workspace: Option<goose_io::workspace::WorkspaceSpec>,
     pub wait_ms: Option<u64>,
@@ -363,7 +359,7 @@ pub struct JobRecord {
     pub owner_subject: String,
     #[serde(default = "crate::history::default_tenant_id")]
     pub tenant_id: String,
-    #[serde(default = "crate::history::default_tenant_weight")]
+    #[serde(default = "crate::history::default_tenant_weight", skip_serializing)]
     pub tenant_weight: u32,
     pub job_id: String,
     pub sql: String,
@@ -1002,9 +998,9 @@ impl JobManager {
                     &req.sql,
                     &req.params,
                     fingerprint,
-                    req.timeout_ms,
-                    req.memory_limit,
-                    req.max_scan_bytes,
+                    req.limits.timeout_ms,
+                    req.limits.memory_limit,
+                    req.limits.max_scan_bytes,
                     &req.result_mode,
                     &req.inputs,
                 ),
@@ -1060,14 +1056,17 @@ impl JobManager {
             job.result_uri = Some("stream://pending".into());
         }
         job.coordinator_id = self.coordinator_id.clone();
-        let timeout = ceiling(req.timeout_ms, self.options.default_timeout_ms);
+        let timeout = ceiling(req.limits.timeout_ms, self.options.default_timeout_ms);
         let deadline = goose_vector::QueryDeadline::after_ms(ceiling(
             timeout,
             control.principal.quota.max_timeout_ms,
         ));
         let flag = Arc::<AtomicBool>::default();
         let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
-            ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes),
+            ceiling(
+                req.limits.max_scan_bytes,
+                self.options.default_max_scan_bytes,
+            ),
             Some(flag.clone()),
         );
         budget
@@ -1076,7 +1075,7 @@ impl JobManager {
         // Preflight shares cancellation and read admission. Its byte ceiling is independent of
         // execution.
         let preflight = budget.with_stage_limit(ceiling(
-            req.max_scan_bytes,
+            req.limits.max_scan_bytes,
             self.options.default_max_scan_bytes,
         ));
         let publication = Arc::new(Mutex::new(()));
@@ -1673,18 +1672,9 @@ impl JobManager {
             control.authorize_workspace(spec)?;
         }
         let quota = &control.principal.quota;
-        req.timeout_ms = ceiling(
-            ceiling(req.timeout_ms, req.limits.timeout_ms),
-            quota.max_timeout_ms,
-        );
-        req.max_scan_bytes = ceiling(
-            ceiling(req.max_scan_bytes, req.limits.max_scan_bytes),
-            quota.max_scan_bytes,
-        );
-        req.memory_limit = ceiling(
-            ceiling(req.memory_limit, req.limits.memory_limit),
-            quota.max_memory_bytes,
-        );
+        req.limits.timeout_ms = ceiling(req.limits.timeout_ms, quota.max_timeout_ms);
+        req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, quota.max_scan_bytes);
+        req.limits.memory_limit = ceiling(req.limits.memory_limit, quota.max_memory_bytes);
         let capture_final_read = !stream && checks.last().is_some_and(|(_, read_only)| *read_only);
         let control = control.session_overlay_with_tenant(req.tenant.clone());
         let (r, reservation) = self.reserve(&control, &req, |job| {
@@ -1702,7 +1692,7 @@ impl JobManager {
                     .session
                     .set_stage_execution_mode(mode);
             }
-            if let Some(memory) = req.memory_limit {
+            if let Some(memory) = req.limits.memory_limit {
                 control
                     .catalog
                     .write_state()
@@ -1876,7 +1866,10 @@ impl JobManager {
             let (last, prelude) = statements
                 .split_last()
                 .ok_or_else(|| ControlError::invalid_sql("SQL is empty"))?;
-            let limit = ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes);
+            let limit = ceiling(
+                req.limits.max_scan_bytes,
+                self.options.default_max_scan_bytes,
+            );
             if !prelude.is_empty() {
                 budget.register_scan_plan(|| None);
             }

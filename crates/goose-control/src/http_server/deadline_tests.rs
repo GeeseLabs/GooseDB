@@ -256,20 +256,19 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
             },
         )
         .unwrap();
-    let request = |path: &str, id: &str, weight: &str, body: serde_json::Value| ParsedHttpRequest {
+    let request = |path: &str, id: &str, body: serde_json::Value| ParsedHttpRequest {
         method: "POST".into(),
         path: path.into(),
         query: Default::default(),
         headers: HashMap::from([
             ("authorization".into(), "Bearer fixture".into()),
             ("x-goose-tenant".into(), id.into()),
-            ("x-goose-tenant-weight".into(), weight.into()),
         ]),
         body: serde_json::to_vec(&body).unwrap(),
         keep_alive: false,
         http_11: true,
     };
-    let mut tables = request("/api/v1/tables", "acme", "300", json!(null));
+    let mut tables = request("/api/v1/tables", "acme", json!(null));
     tables.method = "GET".into();
     tables
         .headers
@@ -282,37 +281,44 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
     );
     let sql = json!({"sql":"SELECT 1"});
     assert_eq!(
-        test_request(request("/api/v1/jobs", "acme", "300", sql.clone()), &plain)
+        test_request(request("/api/v1/jobs", "acme", sql.clone()), &plain)
             .await
             .status,
         200
     );
-    for (id, w) in [("acme", "0"), ("bad name", "300"), ("acme", "1.0")] {
-        assert_eq!(
-            test_request(request("/api/v1/jobs", id, w, sql.clone()), &secured)
-                .await
-                .status,
-            400
-        );
-    }
-    let resp = test_request(request("/api/v1/jobs", "acme", "300", sql), &secured).await;
+    assert_eq!(
+        test_request(request("/api/v1/jobs", "bad name", sql.clone()), &secured)
+            .await
+            .status,
+        400
+    );
+    let mut weighted = request("/api/v1/jobs", "acme", sql);
+    weighted
+        .headers
+        .insert("x-goose-tenant-weight".into(), "300".into());
+    let resp = test_request(weighted, &secured).await;
     assert_eq!(resp.status, 200);
     let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(body["tenant_id"], "acme");
-    assert_eq!(body["tenant_weight"], 300);
+    assert!(body.get("tenant_weight").is_none());
     let rec = &secured.history.list(1)[0];
-    assert_eq!((&*rec.tenant_id, rec.tenant_weight), ("acme", 300));
+    assert_eq!(rec.tenant_id, "acme");
+    assert_eq!(rec.tenant_weight, goose_ir::tenant::DEFAULT_TENANT_WEIGHT);
     let metrics = secured.prometheus_metrics();
     assert!(metrics.contains(r#"goose_tenant_queries_total{tenant="acme"} 1"#));
     assert!(metrics.contains(r#"goose_tenant_active_queries{tenant="acme"} 0"#));
     for id in ["acme", "second"] {
         let body = json!({"sql":"SELECT 19","tenant":{"id":"forged","weight":9900},"tenant_id":"forged","idempotency_key":"same"});
-        let resp = test_request(request("/api/v1/jobs", id, "300", body), &secured).await;
+        let resp = test_request(request("/api/v1/jobs", id, body), &secured).await;
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
     }
     for id in ["acme", "second"] {
         let record = secured.jobs.store.find_for_tenant(id, "same").unwrap();
-        assert_eq!((record.tenant_id.as_str(), record.tenant_weight), (id, 300));
+        assert_eq!(record.tenant_id.as_str(), id);
+        assert_eq!(
+            record.tenant_weight,
+            goose_ir::tenant::DEFAULT_TENANT_WEIGHT
+        );
     }
     let job = secured
         .jobs
@@ -325,11 +331,11 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
         ("GET", format!("/api/v1/jobs/{job}/results")),
         ("DELETE", format!("/api/v1/jobs/{job}")),
     ] {
-        let mut get = request(&path, "second", "300", json!({}));
+        let mut get = request(&path, "second", json!({}));
         get.method = method.into();
         assert_eq!(test_request(get, &secured).await.status, 404);
     }
-    let mut get = request("/api/v1/jobs", "second", "300", json!({}));
+    let mut get = request("/api/v1/jobs", "second", json!({}));
     get.method = "GET".into();
     let response = test_request(get, &secured).await;
     assert_eq!(response.status, 200);

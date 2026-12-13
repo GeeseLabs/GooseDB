@@ -250,7 +250,6 @@ fn progress_never_waits_for_a_statement_that_holds_the_catalog() {
         num_threads: 1,
         read_only: 0,
         tenant_id: ptr::null(),
-        tenant_weight: 0,
     };
     let read = |handle: *const GooseSession| {
         let mut out = GooseProgress {
@@ -523,7 +522,6 @@ fn every_entrypoint_rejects_hostile_handles_strings_and_sizes() {
         num_threads: 0,
         read_only: 0,
         tenant_id,
-        tenant_weight: 0,
     };
     // SAFETY: Every pointer is NULL, a C string literal, or a live local, and each
     // handle is closed exactly once after its last use.
@@ -788,4 +786,115 @@ fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success
         assert!(goose_session_last_error_json(session).is_null());
         goose_session_close(session);
     }
+}
+
+#[test]
+fn options_and_progress_support_prefix_compatible_abi_evolution() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ExtendedSessionOptions {
+        base: GooseSessionOptions,
+        future_flag: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ExtendedProgress {
+        base: GooseProgress,
+        future_counter: u64,
+    }
+
+    // 1. Older v1.0 caller prefix read by a simulated v1.1 struct zero-extends trailing fields.
+    let v1_opts = GooseSessionOptions {
+        struct_size: std::mem::size_of::<GooseSessionOptions>(),
+        memory_limit_bytes: 64 << 20,
+        num_threads: 2,
+        read_only: 1,
+        tenant_id: ptr::null(),
+    };
+    // SAFETY: v1_opts is initialized for its declared struct_size bytes.
+    let extended = unsafe {
+        options::<ExtendedSessionOptions>(
+            (&raw const v1_opts).cast::<ExtendedSessionOptions>(),
+            V1_SESSION_OPTIONS_SIZE,
+        )
+    }
+    .unwrap()
+    .unwrap();
+    assert_eq!(extended.base.memory_limit_bytes, 64 << 20);
+    assert_eq!(extended.base.num_threads, 2);
+    assert_eq!(extended.base.read_only, 1);
+    assert_eq!(extended.future_flag, 0);
+
+    // 2. Newer caller with larger struct_size succeeds when trailing bytes are zero and fails
+    // explicitly when a newer non-zero option would otherwise be silently ignored.
+    let mut newer_zero = ExtendedSessionOptions {
+        base: GooseSessionOptions {
+            struct_size: std::mem::size_of::<ExtendedSessionOptions>(),
+            memory_limit_bytes: 0,
+            num_threads: 0,
+            read_only: 0,
+            tenant_id: ptr::null(),
+        },
+        future_flag: 0,
+    };
+    // SAFETY: newer_zero is initialized for ExtendedSessionOptions bytes.
+    let mut err = ptr::null();
+    let session = unsafe {
+        goose_session_open(
+            ptr::null_mut(),
+            (&raw const newer_zero).cast::<GooseSessionOptions>(),
+            &mut err,
+        )
+    };
+    assert!(!session.is_null() && err.is_null());
+
+    newer_zero.future_flag = 1;
+    // SAFETY: newer_zero is initialized for ExtendedSessionOptions bytes.
+    let rejected = unsafe {
+        goose_session_open(
+            ptr::null_mut(),
+            (&raw const newer_zero).cast::<GooseSessionOptions>(),
+            &mut err,
+        )
+    };
+    assert!(rejected.is_null());
+    assert!(!err.is_null());
+    // SAFETY: err is a thread-local NUL-terminated error message.
+    assert!(
+        unsafe { CStr::from_ptr(err) }
+            .to_str()
+            .unwrap()
+            .contains("unsupported trailing fields")
+    );
+
+    // 3. Larger caller progress struct receives v1 prefix, exact written struct_size, and zeroed
+    //    tail.
+    let mut ext_progress = ExtendedProgress {
+        base: GooseProgress {
+            struct_size: std::mem::size_of::<ExtendedProgress>() as u32,
+            phase: u32::MAX,
+            current_stage: 0,
+            total_stages: 0,
+            splits_done: 0,
+            splits_total: 0,
+            rows_scanned: 0,
+            bytes_scanned: 0,
+            spilled_bytes: 0,
+            remaining_table_bytes: 0,
+        },
+        future_counter: 0xDEAD_BEEF,
+    };
+    // SAFETY: ext_progress is writable for ExtendedProgress bytes.
+    let rc =
+        unsafe { goose_session_progress(session, (&raw mut ext_progress).cast::<GooseProgress>()) };
+    assert_eq!(rc, 0);
+    assert_eq!(
+        ext_progress.base.struct_size as usize,
+        std::mem::size_of::<GooseProgress>()
+    );
+    assert_eq!(ext_progress.base.phase, 0);
+    assert_eq!(ext_progress.future_counter, 0);
+
+    // SAFETY: session is live and closed once here.
+    unsafe { goose_session_close(session) };
 }

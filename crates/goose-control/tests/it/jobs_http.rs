@@ -240,7 +240,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
                 &base,
                 "POST",
                 "/api/v1/jobs",
-                Some(json!({"sql":"select n from paced","max_scan_bytes":1})),
+                Some(json!({"sql":"select n from paced","limits":{"max_scan_bytes":1}})),
             )
             .await;
             assert_eq!(bad["state"], "FAILED", "{bad}");
@@ -254,7 +254,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
                     "POST",
                     "/api/v1/jobs",
                     Some(json!({
-                        "sql":"select n from paced", "timeout_ms":timeout_ms, "wait_ms":0
+                        "sql":"select n from paced", "limits":{"timeout_ms":timeout_ms}, "wait_ms":0
                     })),
                 )
                 .await;
@@ -352,7 +352,7 @@ async fn submitted_job_survives_disconnect_and_pipeline_is_preserved() {
     let address = http_server.addr;
     let base = format!("http://{address}");
     let mut peer = TcpStream::connect(address).await.unwrap();
-    let body = r#"{"sql":"SELECT n FROM paced","timeout_ms":10000,"wait_ms":0}"#;
+    let body = r#"{"sql":"SELECT n FROM paced","limits":{"timeout_ms":10000},"wait_ms":0}"#;
     peer.write_all(
         format!("POST /api/v1/jobs HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-only\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
     ).await.unwrap();
@@ -739,7 +739,10 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
                 control.clone(),
                 goose_control::JobRequest {
                     sql,
-                    max_scan_bytes,
+                    limits: goose_control::JobLimits {
+                        max_scan_bytes,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             )
@@ -930,7 +933,7 @@ async fn live_result_errors_distinguish_deadline_and_delete() {
         let payload = json!({
             "sql": "SELECT n FROM paced",
             "result_mode": "stream_arrow",
-            "timeout_ms": timeout,
+            "limits": { "timeout_ms": timeout },
         });
         let (status, job) = call(&base, "POST", "/api/v1/jobs", Some(payload)).await;
         let id = job["job_id"].as_str().unwrap();

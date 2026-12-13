@@ -313,7 +313,8 @@ pub(super) async fn route(
                 if wrong_coordinator && !q.inputs.is_empty() {
                     return error(409, "Job inputs belong to another coordinator");
                 }
-                q.timeout_ms = crate::http_server::request_timeout_ms(req, q.timeout_ms);
+                q.limits.timeout_ms =
+                    crate::http_server::request_timeout_ms(req, q.limits.timeout_ms);
                 let wait = q
                     .wait_ms
                     .unwrap_or(if q.result_mode.as_deref() == Some("stream_arrow") {

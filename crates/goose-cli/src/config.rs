@@ -27,7 +27,6 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
-use serde::de;
 
 use crate::cli::ProvisionerKind;
 use crate::cli::ShuffleCompressionArg;
@@ -35,8 +34,9 @@ use crate::cli::ShuffleModeArg;
 use crate::cli::WorkerTransportArg;
 use crate::error::CliError;
 
-/// Human-readable byte capacity supporting both raw byte integers and SI/IEC suffixes
-/// (`B`, `K`/`KB`, `Ki`/`KiB`, `M`/`MB`, `Mi`/`MiB`, `G`/`GB`, `Gi`/`GiB`, `T`/`TB`, `Ti`/`TiB`).
+/// Human-readable byte capacity backed by `bsize::BSize64`, supporting raw byte integers
+/// and SI (`K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`) or IEC (`Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`,
+/// `Ti`/`TiB`) suffixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ByteSize(pub u64);
 
@@ -56,6 +56,12 @@ impl ByteSize {
     }
 }
 
+impl From<bsize::BSize64> for ByteSize {
+    fn from(value: bsize::BSize64) -> Self {
+        Self(value.bytes())
+    }
+}
+
 impl FromStr for ByteSize {
     type Err = CliError;
 
@@ -69,43 +75,10 @@ impl FromStr for ByteSize {
                 "Invalid byte size '{raw}': negative values are not allowed"
             )));
         }
-
-        let digit_end = trimmed
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(trimmed.len());
-        if digit_end == 0 {
-            return Err(CliError::invalid_arg(format!(
-                "Invalid byte size '{raw}': expected leading digits"
-            )));
-        }
-        let num_str = &trimmed[..digit_end];
-        let unit_str = trimmed[digit_end..].trim();
-
-        let value = num_str.parse::<u64>().map_err(|_| {
-            CliError::invalid_arg(format!("Invalid byte size '{raw}': integer overflow"))
-        })?;
-
-        let multiplier: u64 = match unit_str.to_ascii_lowercase().as_str() {
-            "" | "b" => 1,
-            "k" | "kb" => 1_000,
-            "ki" | "kib" => 1u64 << 10,
-            "m" | "mb" => 1_000_000,
-            "mi" | "mib" => 1u64 << 20,
-            "g" | "gb" => 1_000_000_000,
-            "gi" | "gib" => 1u64 << 30,
-            "t" | "tb" => 1_000_000_000_000,
-            "ti" | "tib" => 1u64 << 40,
-            _ => {
-                return Err(CliError::invalid_arg(format!(
-                    "Invalid byte size unit '{unit_str}' in '{raw}'; expected B, K/KB/KiB, M/MB/MiB, G/GB/GiB, or T/TB/TiB"
-                )));
-            }
-        };
-
-        let bytes = value.checked_mul(multiplier).ok_or_else(|| {
-            CliError::invalid_arg(format!("Byte size '{raw}' overflows u64 capacity"))
-        })?;
-        Ok(Self(bytes))
+        trimmed
+            .parse::<bsize::BSize64>()
+            .map(Self::from)
+            .map_err(|err| CliError::invalid_arg(format!("Invalid byte size '{raw}': {err}")))
     }
 }
 
@@ -146,43 +119,7 @@ impl<'de> Deserialize<'de> for ByteSize {
     where
         D: Deserializer<'de>,
     {
-        struct ByteSizeVisitor;
-
-        impl<'de> de::Visitor<'de> for ByteSizeVisitor {
-            type Value = ByteSize;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a non-negative byte integer or human-readable size string (e.g. \"256MiB\", \"4GiB\")")
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(ByteSize(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if value < 0 {
-                    return Err(E::custom(format!(
-                        "negative byte size '{value}' is not allowed"
-                    )));
-                }
-                Ok(ByteSize(value as u64))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                ByteSize::from_str(value).map_err(|e| E::custom(e.message))
-            }
-        }
-
-        deserializer.deserialize_any(ByteSizeVisitor)
+        bsize::BSize64::deserialize(deserializer).map(Self::from)
     }
 }
 

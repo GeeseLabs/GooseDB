@@ -650,21 +650,17 @@ class DatabaseTest(unittest.TestCase):
                         self.assertEqual(session.sql("SELECT 42").fetchall(), [(42,)])
 
     def test_trusted_tenant_options(self):
-        with goose.connect(tenant_id="ops/acme", tenant_weight=300) as s:
-            self.assertEqual((s.tenant_id, s.tenant_weight), ("ops/acme", 300))
+        with goose.connect(tenant_id="ops/acme") as s:
+            self.assertEqual(s.tenant_id, "ops/acme")
             self.assertIn("tenant_id='ops/acme'", repr(s))
-            self.assertIn("tenant_weight=300", repr(s))
             self.assertEqual(s.sql("SELECT 42").fetchall(), [(42,)])
             with self.assertRaisesRegex(goose.GooseError, "in a workspace"):
-                s.sql("SET goose.tenant_weight = 10")
+                s.sql("SET goose.tenant_id = 'other'")
         with goose.Database() as s:
-            self.assertEqual((s.tenant_id, s.tenant_weight), ("default", 100))
+            self.assertEqual(s.tenant_id, "default")
         for tenant in [b"bytes", "", "a\x00b", "a b", "界", "x" * 129]:
             with self.assertRaises(ValueError):
                 goose.Database(tenant_id=tenant)
-        for weight in [True, False, -1, 0, 10_001]:
-            with self.assertRaises(ValueError):
-                goose.connect(tenant_weight=weight)
 
     def test_options_errors_and_close(self):
         with tempfile.TemporaryDirectory() as tmp:

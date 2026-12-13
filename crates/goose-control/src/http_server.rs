@@ -425,7 +425,7 @@ async fn route_with_cors(
             .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             .with_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Tenant-Weight, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, If-Match",
+                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, If-Match",
             )
     } else {
         response
@@ -492,17 +492,16 @@ async fn route_authorized_request(
     let explicit_tenant = req.headers.get("x-goose-tenant").map(String::as_str);
     if req.path.starts_with("/api/v1/") {
         let id = explicit_tenant;
-        let weight = req.headers.get("x-goose-tenant-weight").map(String::as_str);
         if auth.requires_auth()
             && !principal.scopes.contains("cluster:admin")
-            && (id.is_some_and(|id| id != principal.tenant) || weight.is_some())
+            && id.is_some_and(|id| id != principal.tenant)
         {
             return HttpOut::error(&ControlError::access_denied(
                 "Tenant override requires cluster:admin",
             ));
         }
-        if id.is_some() || weight.is_some() || auth.requires_auth() {
-            tenant = match crate::parse_tenant(id.or(Some(&principal.tenant)), weight) {
+        if id.is_some() || auth.requires_auth() {
+            tenant = match crate::parse_tenant(id.or(Some(&principal.tenant)), None) {
                 Ok(t) => t,
                 Err(e) => return HttpOut::error(&e),
             };

@@ -89,7 +89,7 @@ class SessionOptions(C.Structure):
     _fields_ = [
         ("struct_size", C.c_size_t), ("memory_limit_bytes", C.c_uint64),
         ("num_threads", C.c_size_t), ("read_only", C.c_int),
-        ("tenant_id", C.c_char_p), ("tenant_weight", C.c_uint32),
+        ("tenant_id", C.c_char_p),
     ]
 
 

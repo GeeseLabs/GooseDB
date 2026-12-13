@@ -44,6 +44,7 @@ pub struct GooseSession {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct GooseDbOptions {
     pub struct_size: usize,
     pub memory_limit_bytes: u64,
@@ -53,15 +54,16 @@ pub struct GooseDbOptions {
     pub allow_local_paths: c_int,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct GooseSessionOptions {
     pub struct_size: usize,
     pub memory_limit_bytes: u64,
     pub num_threads: usize,
     pub read_only: c_int,
     pub tenant_id: *const c_char,
-    pub tenant_weight: u32,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct GooseProgress {
     pub struct_size: u32,
     pub phase: u32,
@@ -74,6 +76,12 @@ pub struct GooseProgress {
     pub spilled_bytes: u64,
     pub remaining_table_bytes: u64,
 }
+
+/// Minimum accepted v1.0 prefix sizes. Future 1.x versions may append fields to the C structs
+/// without changing these baselines, keeping older compiled callers binary-compatible.
+const V1_DB_OPTIONS_SIZE: usize = std::mem::size_of::<GooseDbOptions>();
+const V1_SESSION_OPTIONS_SIZE: usize = std::mem::size_of::<GooseSessionOptions>();
+const V1_PROGRESS_SIZE: usize = std::mem::size_of::<GooseProgress>();
 
 thread_local! {
     static ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -120,21 +128,86 @@ unsafe fn optional_text(pointer: *const c_char) -> exn::Result<Option<String>, D
         .map_err(|_| DataFrameError::invalid_sql("Expected a UTF-8 string"))?;
     Ok(Some(text.to_owned()))
 }
+/// Reads a prefix-compatible C options struct whose first field is `struct_size: usize`.
+///
+/// Accepts caller structs with `min_size <= struct_size <= sizeof(T)` by zero-initializing any
+/// trailing fields absent from an older caller. When `struct_size > sizeof(T)`, accepts only if
+/// all trailing bytes past `sizeof(T)` are zero so newer non-zero options are never silently
+/// ignored by an older library.
+///
 /// # Safety
-/// A non-null options pointer must provide an initialized size_t followed by
-/// at least that many initialized bytes of the corresponding C options layout.
-unsafe fn options<'a, T>(pointer: *const T) -> exn::Result<Option<&'a T>, DataFrameError> {
+/// A non-null options pointer must provide an initialized `size_t` followed by at least that many
+/// readable initialized bytes of the corresponding C options layout.
+unsafe fn options<T: Copy>(
+    pointer: *const T,
+    min_size: usize,
+) -> exn::Result<Option<T>, DataFrameError> {
     if pointer.is_null() {
         return Ok(None);
     }
     // SAFETY: Both C option layouts begin with an initialized size_t.
-    if unsafe { pointer.cast::<usize>().read() } < std::mem::size_of::<T>() {
+    let caller_size = unsafe { pointer.cast::<usize>().read() };
+    if caller_size < min_size {
         exn::bail!(DataFrameError::invalid_sql(
             "Options struct_size is too small"
         ));
     }
-    // SAFETY: The validated size covers T, and the caller supplies the matching layout.
-    Ok(Some(unsafe { &*pointer }))
+    let current_size = std::mem::size_of::<T>();
+    if caller_size > current_size {
+        // SAFETY: Caller declared caller_size readable bytes at pointer.
+        let extra = unsafe {
+            std::slice::from_raw_parts(
+                pointer.cast::<u8>().add(current_size),
+                caller_size - current_size,
+            )
+        };
+        if extra.iter().any(|&b| b != 0) {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Options struct_size contains unsupported trailing fields"
+            ));
+        }
+    }
+    let mut out = std::mem::MaybeUninit::<T>::zeroed();
+    let copy_len = caller_size.min(current_size);
+    // SAFETY: pointer is valid for copy_len bytes and out is zero-initialized for sizeof(T) bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            pointer.cast::<u8>(),
+            out.as_mut_ptr().cast::<u8>(),
+            copy_len,
+        );
+        Ok(Some(out.assume_init()))
+    }
+}
+
+/// Writes a prefix-compatible C output struct whose first field is `struct_size: u32`.
+///
+/// # Safety
+/// `out` must be non-null and writable for the caller-declared `struct_size` bytes.
+unsafe fn write_progress_prefix<T: Copy>(out: *mut T, value: T, min_size: usize) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: Output progress struct begins with an initialized u32 struct_size.
+    let caller_size = unsafe { out.cast::<u32>().read() } as usize;
+    if caller_size < min_size {
+        return false;
+    }
+    let current_size = std::mem::size_of::<T>();
+    let copy_len = caller_size.min(current_size);
+    // SAFETY: Caller guaranteed caller_size writable bytes at out.
+    unsafe {
+        ptr::copy_nonoverlapping((&raw const value).cast::<u8>(), out.cast::<u8>(), copy_len);
+        out.cast::<u32>().write(copy_len as u32);
+        if caller_size > current_size {
+            ptr::write_bytes(
+                out.cast::<u8>().add(current_size),
+                0,
+                caller_size - current_size,
+            );
+        }
+    }
+    true
 }
 /// # Safety
 /// out_error must be NULL or a writable pointer slot valid throughout the call.
@@ -210,7 +283,7 @@ pub unsafe extern "C" fn goose_db_open(
     unsafe {
         open_handle(out_error, || {
             let mut config = DatabaseOptions::default();
-            if let Some(opts) = options(opts)? {
+            if let Some(opts) = options(opts, V1_DB_OPTIONS_SIZE)? {
                 config.memory_limit_bytes = memory_limit(opts.memory_limit_bytes)?;
                 config.num_threads = (opts.num_threads != 0).then_some(opts.num_threads);
                 config.scratch_dir = optional_text(opts.scratch_dir)?.map(Into::into);
@@ -254,12 +327,11 @@ pub unsafe extern "C" fn goose_session_open(
                 None => Database::open(":memory:", Default::default())?,
             };
             let mut config = SessionOptions::default();
-            if let Some(opts) = options(opts)? {
+            if let Some(opts) = options(opts, V1_SESSION_OPTIONS_SIZE)? {
                 config.memory_limit_bytes = memory_limit(opts.memory_limit_bytes)?;
                 config.num_threads = (opts.num_threads != 0).then_some(opts.num_threads);
                 config.read_only = opts.read_only != 0;
                 config.tenant_id = optional_text(opts.tenant_id)?;
-                config.tenant_weight = (opts.tenant_weight != 0).then_some(opts.tenant_weight);
             }
             Ok(GooseSession {
                 session: db.session(config)?,
@@ -417,15 +489,10 @@ pub unsafe extern "C" fn goose_session_progress(
                 let Some(s) = session.as_ref() else {
                     return -1;
                 };
-                if out.is_null()
-                    || (out.cast::<u32>().read() as usize) < std::mem::size_of::<GooseProgress>()
-                {
-                    return -1;
-                }
                 // Atomic loads only: a statement running on another thread holds the
                 // session context and may hold the database catalog.
                 let p = s.session.progress_counters();
-                out.write(GooseProgress {
+                let snapshot = GooseProgress {
                     struct_size: std::mem::size_of::<GooseProgress>() as u32,
                     phase: u32::from(p.phase),
                     current_stage: p.current_stage,
@@ -439,7 +506,10 @@ pub unsafe extern "C" fn goose_session_progress(
                         .session
                         .remaining_table_bytes()
                         .map_or(u64::MAX, |v| v as u64),
-                });
+                };
+                if !write_progress_prefix(out, snapshot, V1_PROGRESS_SIZE) {
+                    return -1;
+                }
             }
             0
         },
