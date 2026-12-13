@@ -444,6 +444,79 @@ pub(crate) fn key_ndv(p: &PhysicalPlan, name: &str, catalog: &Catalog) -> Option
         _ => None,
     }
 }
+
+/// Estimates distinct values of `name` after scan and filter predicates on its owning
+/// subtree, clamping each scan/filter's NDV by its estimated surviving row count. Kept
+/// separate from [`key_ndv`] so join-coverage ratios in [`selectivity`] still see the
+/// unfiltered base domain.
+pub(super) fn filtered_key_ndv(
+    p: &PhysicalPlan,
+    name: &str,
+    catalog: &Catalog,
+    stats: Option<&dyn StatisticsProvider>,
+) -> Option<u64> {
+    let row_cap = |rows: f64| (rows.is_finite() && rows > 0.0).then(|| rows.ceil() as u64);
+    match p {
+        PhysicalPlan::Scan { spec } => {
+            let table = catalog.get(&spec.table_name)?;
+            let base = table
+                .estimated_distinct_count(name)
+                .into_iter()
+                .chain(spec.filters.iter().filter_map(|e| literal_domain(e, name)))
+                .min();
+            let scan_cap =
+                scan(spec, &spec.filters, catalog, stats, None).and_then(|e| row_cap(e.est_rows));
+            match (base, scan_cap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        PhysicalPlan::Project {
+            input,
+            schema,
+            exprs,
+        } => filtered_key_ndv(input, bare(&exprs[schema.index_of(name)?])?, catalog, stats),
+        PhysicalPlan::Filter { input, predicate } => {
+            let inner = filtered_key_ndv(input, name, catalog, stats);
+            let lit = literal_domain(predicate, name);
+            let rows_cap = match filter_input(p) {
+                (PhysicalPlan::Scan { spec }, factor) => {
+                    scan(spec, &spec.filters, catalog, stats, None)
+                        .and_then(|e| row_cap(e.est_rows * factor))
+                }
+                _ => estimated_filter_rows(p, catalog).and_then(row_cap),
+            };
+            inner.into_iter().chain(lit).chain(rows_cap).min()
+        }
+        PhysicalPlan::Exchange { input, .. } => filtered_key_ndv(input, name, catalog, stats),
+        PhysicalPlan::HashAgg {
+            input,
+            group_exprs,
+            schema,
+            ..
+        } => {
+            let expr = group_exprs.get(schema.index_of(name)?)?;
+            filtered_key_ndv(input, bare(expr)?, catalog, stats)
+        }
+        PhysicalPlan::HashJoin { left, right, .. } | PhysicalPlan::AsofJoin { left, right, .. } => {
+            let source = match (left.schema().index_of(name), right.schema().index_of(name)) {
+                (Some(_), None) => left,
+                (None, Some(_)) => right,
+                _ => return None,
+            };
+            filtered_key_ndv(source, name, catalog, stats).or_else(|| fact_rows(source, catalog))
+        }
+        PhysicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
+            let idx = schema.index_of(name)?;
+            inputs.iter().try_fold(0u64, |acc, input| {
+                let input_schema = input.schema();
+                let field = input_schema.fields.get(idx)?;
+                Some(acc.saturating_add(filtered_key_ndv(input, &field.name, catalog, stats)?))
+            })
+        }
+        _ => None,
+    }
+}
 pub(crate) fn bare(e: &Expr) -> Option<&str> {
     match e {
         Expr::Alias { expr, .. } => bare(expr),

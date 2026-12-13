@@ -20,6 +20,7 @@ use goose_ir::transform_expr_up;
 
 use super::cardinality::bare;
 use super::cardinality::fact_rows as rows;
+use super::cardinality::filtered_key_ndv;
 use super::cardinality::key_ndv;
 use super::cardinality::selectivity;
 use super::*;
@@ -587,7 +588,7 @@ fn join(
 
     let fact_rows = (l.max(r) as f64 * selectivity(fact, catalog, stats)).max(1.0);
     let estimate = {
-        let mut est = 1.0;
+        let mut key_ndvs = Vec::with_capacity(keys.len());
         for k in &keys {
             let mut columns = HashSet::new();
             k.referenced_columns(&mut columns);
@@ -597,37 +598,100 @@ fn join(
                 .and_then(|(l, r)| bare(if swapped { l } else { r }))
                 .and_then(|n| key_ndv(dim, n, catalog).or_else(|| rows(dim, catalog)));
             let expression_domain = columns.iter().try_fold(1u64, |n, c| {
-                Some(n.saturating_mul(key_ndv(fact, c, catalog)?))
+                Some(n.saturating_mul(filtered_key_ndv(fact, c, catalog, stats)?))
             });
             // Grouping runs before the join. Keys without a dimension match
             // still allocate a group. Use the opposite domain only as a
             // fallback when the input has no cardinality estimate.
             let ndv = expression_domain.or(ndv);
-            est *= ndv.map_or(fact_rows, |n| n.max(1) as f64);
+            key_ndvs.push(ndv.map_or(fact_rows, |n| n.max(1) as f64));
         }
-        est
+        if args.is_empty() && key_ndvs.len() >= 2 {
+            // Composite DISTINCT keys (e.g. `(customer_sk, d_date)` over transactional
+            // sales) are strongly correlated; apply the same exponential backoff used
+            // for composite join keys (`d0 * d1^0.5 * d2^0.25 ...`) so the product does
+            // not explode far above the actual distinct pairs.
+            key_ndvs.sort_by(|a, b| b.total_cmp(a));
+            let mut est = 1.0;
+            let mut power = 1.0;
+            for d in key_ndvs {
+                est *= d.powf(power);
+                power *= 0.5;
+            }
+            est
+        } else {
+            key_ndvs.into_iter().product()
+        }
     };
     // After filtering rows, not every distinct group from the full source
     // survives. A key with n/d occurrences survives with probability 1-(1-f)^(n/d).
     let base_rows = l.max(r) as f64;
-    let estimate = if exact && fact_rows < base_rows && estimate < base_rows {
-        -estimate * ((-fact_rows / base_rows).ln_1p() * (base_rows / estimate)).exp_m1()
+    let estimate = if exact && fact_rows < base_rows {
+        if estimate < base_rows {
+            -estimate * ((-fact_rows / base_rows).ln_1p() * (base_rows / estimate)).exp_m1()
+        } else if args.is_empty() {
+            -estimate * (-fact_rows / estimate).exp_m1()
+        } else {
+            estimate
+        }
     } else {
         estimate
     };
-    let key_width = |exprs: &[Expr], schema: &Schema| -> exn::Result<usize, ExecError> {
-        exprs
-            .iter()
-            .map(|e| e.data_type(schema).map(|t| t.nominal_byte_width()))
-            .sum::<Result<usize, _>>()
-            .map_err(|e| exn::Exn::new(ExecError::from(e)))
-    };
-    let final_width = key_width(&groups, &fs.merge(&ds))? + cond_count;
-    let partial_width = key_width(&keys, &fs)?;
+    // A tiny single-key integer dimension table fits in L1/L2 cache and has its Utf8
+    // group keys dictionary-encoded to 4-byte u32 codes during local grouping. Splitting
+    // into Partial+Final before such a tiny dimension when the partial group table already
+    // exceeds L3 cache saves almost nothing on the probe while risking severe group
+    // inflation when the join key is finer-grained than the dimension's grouping attributes.
+    const SMALL_DICT_DIM_MAX_ROWS: u64 = 4_096;
+    const SMALL_DICT_MIN_PROBE_RATIO: f64 = 32.0;
+    const SMALL_DICT_MAX_PARTIAL_GROUPS: f64 = 262_144.0;
+    let mut dim_base = dim.as_ref();
+    while let PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } = dim_base {
+        dim_base = input.as_ref();
+    }
+    let small_dict_dim = placement == AggregatePlacement::Local
+        && !args.is_empty()
+        && !under_expand
+        && on.len() == 1
+        && rows(dim, catalog).is_some_and(|n| {
+            n <= SMALL_DICT_DIM_MAX_ROWS && fact_rows >= (n as f64) * SMALL_DICT_MIN_PROBE_RATIO
+        })
+        && matches!(dim_base, PhysicalPlan::Scan { .. })
+        && on.iter().all(|(l, r)| {
+            let (fe, de) = if swapped { (r, l) } else { (l, r) };
+            fe.data_type(&fs).is_ok_and(|t| t.is_integer())
+                && de.data_type(&ds).is_ok_and(|t| t.is_integer())
+        });
+    let key_width =
+        |exprs: &[Expr], schema: &Schema, dict_dim: bool| -> exn::Result<usize, ExecError> {
+            exprs
+                .iter()
+                .map(|e| {
+                    let dt = e.data_type(schema)?;
+                    if dict_dim
+                        && dt == DataType::Utf8
+                        && bare(e).is_some_and(|n| ds.index_of(n).is_some())
+                    {
+                        Ok(4)
+                    } else {
+                        Ok(dt.nominal_byte_width())
+                    }
+                })
+                .sum::<Result<usize, goose_ir::IrError>>()
+                .map_err(|e| exn::Exn::new(ExecError::from(e)))
+        };
+    let final_width = key_width(&groups, &fs.merge(&ds), small_dict_dim)? + cond_count;
+    let partial_width = key_width(&keys, &fs, false)?;
     let join_width = ds
         .fields
         .iter()
-        .map(|f| f.data_type.nominal_byte_width())
+        .map(|f| {
+            if small_dict_dim && f.data_type == DataType::Utf8 {
+                4
+            } else {
+                f.data_type.nominal_byte_width()
+            }
+        })
         .sum();
     let expand_state_width = under_expand.then(|| {
         partial_specs
@@ -637,14 +701,15 @@ fn join(
             .sum::<usize>()
             .max(8)
     });
-    let cheaper = cheaper_partial(
-        fact_rows,
-        estimate,
-        partial_width,
-        final_width,
-        join_width,
-        expand_state_width,
-    );
+    let cheaper = !(small_dict_dim && estimate > SMALL_DICT_MAX_PARTIAL_GROUPS)
+        && cheaper_partial(
+            fact_rows,
+            estimate,
+            partial_width,
+            final_width,
+            join_width,
+            expand_state_width,
+        );
     // A wide outer join may have no cheap grouping of its own, while a join
     // further down can aggregate on a narrow foreign key. Carry those states
     // through the outer join and let the original final aggregation merge them.
