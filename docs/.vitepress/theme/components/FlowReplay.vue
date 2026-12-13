@@ -339,14 +339,8 @@ function jumpToPhase(phase: QueryPhase) {
   syncPlayheadImmediate(target)
 }
 
-function defaultStartTime(parsed: ParsedFlowTrace, preset?: PresetKey): number {
-  if (preset && PRESETS[preset]) {
-    const t = PRESETS[preset].defaultT
-    if (t >= parsed.minT && t <= parsed.maxT) return t
-  }
-  if (parsed.timestamps.length === 0) return 0
-  const idx = Math.floor(parsed.timestamps.length * 0.45)
-  return parsed.timestamps[Math.min(parsed.timestamps.length - 1, Math.max(0, idx))]
+function defaultStartTime(parsed: ParsedFlowTrace): number {
+  return parsed.minT
 }
 
 function applyParsedTrace(parsed: ParsedFlowTrace, source: PresetKey | 'custom', explicitT?: number) {
@@ -363,7 +357,7 @@ function applyParsedTrace(parsed: ParsedFlowTrace, source: PresetKey | 'custom',
   if (typeof explicitT === 'number' && Number.isFinite(explicitT)) {
     syncPlayheadImmediate(Math.max(parsed.minT, Math.min(parsed.maxT, explicitT)))
   } else {
-    syncPlayheadImmediate(defaultStartTime(parsed, source === 'custom' ? undefined : source))
+    syncPlayheadImmediate(defaultStartTime(parsed))
   }
 }
 
