@@ -718,7 +718,7 @@ fn reduce_bools(values: &Bitmap, nulls: Option<&Bitmap>, and: bool) -> Option<bo
 
 /// Borrow the ordering keys for a batch and materialize only the winning pair.
 /// Both directions keep the first row on ties, as in ExtendedAgg::add_input.
-fn extreme_row(payload: &Vector, order: &Vector, min: bool) -> Option<usize> {
+fn extreme_row(payload: &Value, order: &Vector, min: bool) -> Option<usize> {
     use goose_ir::types::OrderedF32;
     use goose_ir::types::OrderedF64;
 
@@ -743,8 +743,13 @@ fn extreme_row(payload: &Vector, order: &Vector, min: bool) -> Option<usize> {
     while let Vector::Dictionary(dict) = base {
         base = &dict.values;
     }
-    let nullable = payload.may_have_nulls();
-    let mut rows = (0..order.len()).filter(|&i| !nullable || !payload.is_null(i));
+    let nullable = match payload {
+        Value::Literal(v) if v.is_null() => return None,
+        Value::Column(v) if v.may_have_nulls() => Some(v),
+        Value::Column(_) | Value::Literal(_) => None,
+        Value::Compact { .. } => unreachable!("unfiltered input"),
+    };
+    let mut rows = (0..order.len()).filter(|&i| nullable.is_none_or(|v| !v.is_null(i)));
     let Vector::Flat(keys) = base else {
         // All valid rows reference the same constant.
         return rows.find(|&i| !order.is_null(i));
@@ -818,6 +823,20 @@ pub(super) fn update(
                 let TypedAccCol::Fallback(slots) = col else {
                     unreachable!()
                 };
+                // New groups already have an empty slot. For small group sets,
+                // checking all states once can avoid visiting every input row.
+                if gids.is_some()
+                    && slots.len() < n
+                    && matches!(
+                        spec.func,
+                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
+                    )
+                    && slots
+                        .iter()
+                        .all(|slot| matches!(slot, AggSlot::Extended(state) if state.is_decided()))
+                {
+                    continue;
+                }
                 if gids.is_none()
                     && order_keys.is_empty()
                     && let [AggSlot::Extended(state)] = slots.as_mut_slice()
@@ -837,13 +856,11 @@ pub(super) fn update(
                         AggFunc::ArgMin | AggFunc::ArgMax
                             if rows.is_empty()
                                 && selected.is_none()
-                                && let (Value::Column(payload), Some(Value::Column(order))) =
-                                    (value, extra)
-                                && order.len() == n
-                                && payload.len() == n =>
+                                && let Some(Value::Column(order)) = extra
+                                && order.len() == n =>
                         {
                             if let Some(row) =
-                                extreme_row(payload, order, spec.func == AggFunc::ArgMin)
+                                extreme_row(value, order, spec.func == AggFunc::ArgMin)
                             {
                                 state.add_input(value, extra.as_ref(), row, &spec.input_type);
                             }
@@ -1057,7 +1074,9 @@ mod tests {
                         }
                     })
                     .collect();
-                let payload = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+                let payload = Value::Column(Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+                ));
                 for min in [true, false] {
                     for order in [&flat, &dictionary] {
                         let expected = (0..5)

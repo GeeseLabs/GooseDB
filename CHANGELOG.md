@@ -4,6 +4,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Global `ARG_MAX` over 250,000 Parquet rows took 1.45 ms, down from 3.13 ms, when selecting a merchant by price. With ascending event IDs as keys it took 2.67 ms, down from 14.94 ms. Grouping `BOOL_AND` and `BOOL_OR` by region took 1.17 ms, down from 2.78 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `dd3b2362`.
+
+- Grouping 8,388,608 rows by ten repeated dictionary values took 8.59 ms, down from 17.04 ms, in the [Divan operator benchmark](crates/goose-exec/benches/operators/dictionary.rs). Taking prefixes and suffixes with per-row lengths also runs faster on short strings.
+
 - Global `ANY_VALUE` took 0.52 ms, down from 0.95 ms, on 250,000 Parquet rows. Computing `BOOL_AND` and `BOOL_OR` together took 0.61 ms, down from 1.57 ms. When both aggregates had to inspect every row, the query took 0.64 ms, down from 4.28 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `85f6c600`.
 
 - When estimating the cost of grouping rows before a join, GooseDB counts keys that may have no match. This avoids unnecessary grouping when one side has many distinct keys and the other side has few.
