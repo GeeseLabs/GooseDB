@@ -1781,4 +1781,757 @@ mod tests {
         assert!(specs[0][1].committed.is_empty());
         assert!(specs[0][1].producer_addrs.is_empty());
     }
+
+    fn ex_src(exchange_id: u64) -> PhysicalPlan {
+        PhysicalPlan::ExchangeSource {
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+            exchange_id,
+            schema: test_schema(),
+        }
+    }
+
+    fn hash_join_plan(
+        left: PhysicalPlan,
+        right: PhysicalPlan,
+        join_type: JoinType,
+        filter: Option<Expr>,
+    ) -> PhysicalPlan {
+        PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type,
+            on: vec![(col("k"), col("k"))],
+            null_equals_null: vec![false],
+            filter,
+            schema: test_schema().merge(&test_schema()),
+            output_projection: None,
+        }
+    }
+
+    fn hash_exchange_with_buckets(
+        num_buckets: u16,
+        per_bucket_bytes: Vec<u64>,
+        per_bucket_rows: Vec<u64>,
+        replayable: bool,
+        committed: Vec<crate::distributed::protocol::ChunkRun>,
+        workers: usize,
+    ) -> CompletedExchange {
+        let total_bytes: u64 = per_bucket_bytes.iter().copied().sum();
+        let total_rows: u64 = per_bucket_rows.iter().copied().sum();
+        let bucket_owners = (0..num_buckets).map(|b| b % workers as u16).collect();
+        CompletedExchange {
+            retain_next: false,
+            replayable,
+            committed,
+            is_single: false,
+            is_broadcast: false,
+            is_hash: true,
+            num_buckets,
+            total_rows,
+            total_bytes,
+            per_bucket_rows,
+            per_bucket_bytes,
+            bucket_owners,
+            broadcast_buckets: Vec::new(),
+        }
+    }
+
+    fn with_test_tcp_env<R>(
+        addrs: &[String],
+        cfg: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        exchanges: HashMap<u64, CompletedExchange>,
+        object_store: bool,
+        memory_limit_bytes: Option<u64>,
+        f: impl FnOnce(&TcpExecEnv<'_>) -> R,
+    ) -> (R, crate::metrics::AqeCounters) {
+        let roster = super::super::stage_recovery::StageRoster::new(addrs, None);
+        let stages = super::super::exchange_stream::StageExchanges::with_workers(
+            catalog,
+            memory_limit_bytes.map(|b| b as usize),
+            addrs.len(),
+        );
+        {
+            let mut guard = stages.completed_exchanges.lock();
+            for (eid, ce) in exchanges {
+                guard.insert(eid, ce);
+            }
+        }
+        let output_started = std::sync::atomic::AtomicBool::new(false);
+        let noop = || {};
+        let shuffle_spec =
+            object_store.then(|| crate::distributed::protocol::ObjectStoreShuffleSpec {
+                shuffle_uri: "file:///tmp/unit-test-shuffle".into(),
+                credentials: Vec::new(),
+            });
+        let env = TcpExecEnv {
+            direct_output: None,
+            output: None,
+            output_started: &output_started,
+            mark_live_query: &noop,
+            roster: &roster,
+            job_id: 42,
+            worker_addrs: addrs,
+            stages: &stages,
+            config: cfg,
+            credit_job: None,
+            shuffle_spec: shuffle_spec.as_ref(),
+            shuffle_store: None,
+            memory_limit_bytes,
+        };
+        let out = f(&env);
+        let aqe = *stages.aqe.lock();
+        (out, aqe)
+    }
+
+    #[test]
+    fn find_skew_split_join_accepts_safe_wrappers_and_rejects_unsafe_join_types_or_barriers() {
+        for jt in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+        ] {
+            let join = hash_join_plan(ex_src(1), ex_src(2), jt, None);
+            assert!(find_skew_split_join(&join).is_some(), "{jt:?}");
+            let wrapped = PhysicalPlan::Project {
+                input: Box::new(PhysicalPlan::Filter {
+                    input: Box::new(PhysicalPlan::HashAgg {
+                        input: Box::new(join),
+                        group_exprs: vec![col("k")],
+                        aggr_exprs: vec![],
+                        schema: test_schema(),
+                        mode: HashAggMode::Partial,
+                        default_groups: vec![],
+                        default_key_positions: vec![],
+                    }),
+                    predicate: col("k").gt(lit(0i64)),
+                }),
+                exprs: vec![col("k"), col("v")],
+                schema: test_schema(),
+            };
+            assert!(find_skew_split_join(&wrapped).is_some(), "wrapped {jt:?}");
+        }
+
+        for jt in [
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::Cross,
+            JoinType::RightSemi,
+        ] {
+            let join = hash_join_plan(ex_src(1), ex_src(2), jt, None);
+            assert!(find_skew_split_join(&join).is_none(), "{jt:?}");
+        }
+
+        // Final/Single HashAgg and Distinct block skew split discovery.
+        let inner = hash_join_plan(ex_src(1), ex_src(2), JoinType::Inner, None);
+        for mode in [HashAggMode::Final, HashAggMode::Single, HashAggMode::Rollup] {
+            let blocked = PhysicalPlan::HashAgg {
+                input: Box::new(inner.clone()),
+                group_exprs: vec![col("k")],
+                aggr_exprs: vec![],
+                schema: test_schema(),
+                mode: mode.clone(),
+                default_groups: vec![],
+                default_key_positions: vec![],
+            };
+            assert!(find_skew_split_join(&blocked).is_none(), "{mode:?}");
+        }
+        let distinct = PhysicalPlan::Distinct {
+            input: Box::new(inner),
+            partial: false,
+        };
+        assert!(find_skew_split_join(&distinct).is_none());
+    }
+
+    #[test]
+    fn build_swap_guards_mismatched_buckets_join_types_zero_probe_and_nested_joins() {
+        let cfg = ExecutionConfig {
+            aqe_enabled: true,
+            aqe_swap_build_ratio: 3,
+            aqe_swap_build_min_bytes: 1_000,
+            ..ExecutionConfig::default()
+        };
+        let mut diff_buckets = stub_exchange(false, false, 30, 5_000);
+        diff_buckets.num_buckets = 16;
+        let completed = HashMap::from([
+            (1, stub_exchange(false, false, 10, 1_000)),
+            (2, stub_exchange(false, false, 30, 5_000)),
+            (3, diff_buckets),
+            (4, stub_exchange(false, true, 10, 1_000)),
+            (5, stub_exchange(false, false, 0, 0)),
+            (6, stub_exchange(false, false, 10, u64::MAX / 2)),
+        ]);
+
+        // Mismatched bucket counts and Single exchanges are rejected.
+        assert!(!build_swap_wanted(
+            &hash_join_plan(ex_src(1), ex_src(3), JoinType::Inner, None),
+            &completed,
+            &cfg
+        ));
+        assert!(!build_swap_wanted(
+            &hash_join_plan(ex_src(4), ex_src(2), JoinType::Inner, None),
+            &completed,
+            &cfg
+        ));
+        // Empty probe (0 bytes) with build >= min_bytes swaps cleanly.
+        assert!(build_swap_wanted(
+            &hash_join_plan(ex_src(5), ex_src(2), JoinType::Inner, None),
+            &completed,
+            &cfg
+        ));
+        // Overflow in probe_bytes * ratio saturates safely without panicking or false-swapping.
+        assert!(!build_swap_wanted(
+            &hash_join_plan(ex_src(6), ex_src(2), JoinType::Inner, None),
+            &completed,
+            &cfg
+        ));
+
+        // Join types unsupported by swap_build_side (Right/Full/LeftAnti/filtered LeftSemi) must
+        // not increment swap count even when byte ratio matches.
+        for (jt, filter) in [
+            (JoinType::Right, None),
+            (JoinType::Full, None),
+            (JoinType::LeftAnti, None),
+            (JoinType::LeftSemi, Some(col("k").gt(lit(0i64)))),
+        ] {
+            let mut plan = hash_join_plan(ex_src(1), ex_src(2), jt, filter);
+            assert_eq!(swap_build_sides(&mut plan, &completed, &cfg), 0, "{jt:?}");
+        }
+
+        // Nested stage: outer join reads a non-exchange left child so it cannot swap, while the
+        // inner join underneath does swap and increments build_swaps by 1.
+        let inner = hash_join_plan(ex_src(1), ex_src(2), JoinType::Inner, None);
+        let nested = hash_join_plan(inner, ex_src(2), JoinType::Inner, None);
+        let addrs: Vec<String> = (0..4).map(|i| format!("w{i}:7000")).collect();
+        let catalog = HashMap::new();
+        let (swapped, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            completed.clone(),
+            false,
+            None,
+            |env| swap_committed_build_sides(&nested, env),
+        );
+        assert!(swapped.is_some());
+        assert_eq!(aqe.build_swaps, 1);
+
+        // Ratio == 0 or aqe_enabled == false disables swap_committed_build_sides completely.
+        let mut disabled = cfg.clone();
+        disabled.aqe_swap_build_ratio = 0;
+        let (none_ratio, aqe_ratio) = with_test_tcp_env(
+            &addrs,
+            &disabled,
+            &catalog,
+            completed.clone(),
+            false,
+            None,
+            |env| swap_committed_build_sides(&nested, env),
+        );
+        assert!(none_ratio.is_none());
+        assert_eq!(aqe_ratio.build_swaps, 0);
+
+        let mut aqe_off = cfg;
+        aqe_off.aqe_enabled = false;
+        let (none_off, aqe_zero) =
+            with_test_tcp_env(&addrs, &aqe_off, &catalog, completed, false, None, |env| {
+                swap_committed_build_sides(&nested, env)
+            });
+        assert!(none_off.is_none());
+        assert_eq!(aqe_zero.build_swaps, 0);
+    }
+
+    #[test]
+    fn try_plan_skew_split_enforces_factor_runs_budget_and_transport_invariants() {
+        let addrs: Vec<String> = (0..4).map(|i| format!("w{i}:7000")).collect();
+        let catalog = HashMap::new();
+        let cfg = ExecutionConfig {
+            aqe_enabled: true,
+            aqe_skew_factor: 4,
+            aqe_skew_bucket_min_bytes: 64 * 1024,
+            aqe_target_stage_bytes_per_worker: 128 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let join = hash_join_plan(ex_src(1), ex_src(2), JoinType::Inner, None);
+
+        // 8 buckets: median = 10 KiB -> factor_limit = 40 KiB; hot bucket 0 at exact limit (40 KiB)
+        // must NOT split (strict `>`), while 256 KiB splits.
+        let make_runs =
+            |bucket: u16, count: usize| -> Vec<crate::distributed::protocol::ChunkRun> {
+                (0..count)
+                    .map(|f| crate::distributed::protocol::ChunkRun {
+                        attempt: 1,
+                        fragment: f as u32,
+                        bucket,
+                        count: 100,
+                    })
+                    .collect()
+            };
+
+        // 1. Exact threshold boundary (bytes == factor * median) declines.
+        let at_limit_probe = hash_exchange_with_buckets(
+            8,
+            vec![
+                40 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+            ],
+            vec![100; 8],
+            true,
+            make_runs(0, 4),
+            4,
+        );
+        let small_build =
+            hash_exchange_with_buckets(8, vec![4 * 1024; 8], vec![50; 8], true, Vec::new(), 4);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, at_limit_probe), (2, small_build.clone())]),
+            true,
+            None,
+            |env| try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock()),
+        );
+        assert!(plan.is_none());
+        assert_eq!(aqe.skew_splits, 0);
+
+        // 2. Direct TCP with only 1 committed producer run on the hot bucket cannot split (k < 2).
+        let hot_probe_one_run = hash_exchange_with_buckets(
+            8,
+            vec![
+                300 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+            ],
+            vec![1_000, 100, 100, 100, 100, 100, 100, 100],
+            true,
+            make_runs(0, 1),
+            4,
+        );
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, hot_probe_one_run), (2, small_build.clone())]),
+            false,
+            None,
+            |env| try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock()),
+        );
+        assert!(plan.is_none());
+        assert_eq!(aqe.skew_splits, 0);
+
+        // 3. Direct TCP with 4 producer runs splits hot bucket 0 across k = ceil(300/128) = 3
+        //    workers via committed runs (skew_slices empty) and replicates build bucket 0 to 3.
+        let hot_probe_direct = hash_exchange_with_buckets(
+            8,
+            vec![
+                300 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+            ],
+            vec![1_000, 100, 100, 100, 100, 100, 100, 100],
+            true,
+            make_runs(0, 4),
+            4,
+        );
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, hot_probe_direct.clone()), (2, small_build.clone())]),
+            false,
+            None,
+            |env| try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock()),
+        );
+        let plan = plan.expect("direct TCP skew split");
+        assert_eq!(aqe.skew_splits, 1);
+        assert_eq!(aqe.skew_hot_buckets, 1);
+        assert_eq!(plan.active_workers, 4);
+        let mut build_hot_copies = 0usize;
+        let mut probe_hot_runs = 0usize;
+        for specs in &plan.per_worker_specs {
+            assert!(specs[0].skew_slices.is_empty());
+            probe_hot_runs += specs[0].committed.len();
+            if specs[1].assigned_buckets.contains(&0) {
+                build_hot_copies += 1;
+            }
+        }
+        assert_eq!(build_hot_copies, 3);
+        assert_eq!(probe_hot_runs, 4);
+
+        // 4. ObjectStore splits hot bucket 0 with SkewChunkSlice { offset: 0..k, stride: k } even
+        //    with empty committed runs, and covers every non-hot bucket 1..8 exactly once.
+        let hot_probe_obj = hash_exchange_with_buckets(
+            8,
+            vec![
+                300 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+            ],
+            vec![1_000, 100, 100, 100, 100, 100, 100, 100],
+            true,
+            Vec::new(),
+            4,
+        );
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, hot_probe_obj), (2, small_build.clone())]),
+            true,
+            None,
+            |env| try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock()),
+        );
+        let plan = plan.expect("object-store skew split");
+        assert_eq!(aqe.skew_splits, 1);
+        assert_eq!(aqe.skew_hot_buckets, 1);
+        let mut slice_offsets = Vec::new();
+        let mut non_hot_probe = Vec::new();
+        for specs in &plan.per_worker_specs {
+            for s in &specs[0].skew_slices {
+                assert_eq!(s.bucket_id, 0);
+                assert_eq!(s.chunk_stride, 3);
+                slice_offsets.push(s.chunk_offset);
+            }
+            non_hot_probe.extend_from_slice(&specs[0].assigned_buckets);
+        }
+        slice_offsets.sort_unstable();
+        assert_eq!(slice_offsets, vec![0, 1, 2]);
+        non_hot_probe.sort_unstable();
+        assert_eq!(non_hot_probe, vec![1, 2, 3, 4, 5, 6, 7]);
+
+        // 5. Replication budget exhaustion: two hot buckets (0 and 1), build bucket = 60 KiB each,
+        //    replica_budget = 128 KiB, k = 3 -> extra per bucket = 120 KiB -> first bucket fits
+        //    (120 KiB <= 128 KiB), second exceeds remaining 8 KiB -> skew_hot_buckets == 1.
+        let two_hot_probe = hash_exchange_with_buckets(
+            8,
+            vec![
+                300 * 1024,
+                280 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+            ],
+            vec![1_000; 8],
+            true,
+            Vec::new(),
+            4,
+        );
+        let heavy_build = hash_exchange_with_buckets(
+            8,
+            vec![
+                60 * 1024,
+                60 * 1024,
+                4 * 1024,
+                4 * 1024,
+                4 * 1024,
+                4 * 1024,
+                4 * 1024,
+                4 * 1024,
+            ],
+            vec![500; 8],
+            true,
+            Vec::new(),
+            4,
+        );
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, two_hot_probe), (2, heavy_build)]),
+            true,
+            None,
+            |env| try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock()),
+        );
+        assert!(plan.is_some());
+        assert_eq!(aqe.skew_splits, 1);
+        assert_eq!(aqe.skew_hot_buckets, 1);
+
+        // 6. Non-replayable exchange declines skew split.
+        let mut non_replay = hot_probe_direct;
+        non_replay.replayable = false;
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, non_replay), (2, small_build)]),
+            false,
+            None,
+            |env| try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock()),
+        );
+        assert!(plan.is_none());
+        assert_eq!(aqe.skew_splits, 0);
+    }
+
+    #[test]
+    fn try_plan_bucket_coalescing_respects_bytes_rows_memory_limit_and_broadcast_mix() {
+        let addrs: Vec<String> = (0..4).map(|i| format!("w{i}:7000")).collect();
+        let catalog = HashMap::new();
+        let cfg = ExecutionConfig {
+            aqe_enabled: true,
+            morsel_size: 4_096,
+            aqe_target_stage_bytes_per_worker: 1024 * 1024, // 1 MiB
+            ..ExecutionConfig::default()
+        };
+
+        // 1. Small hash exchange + broadcast exchange -> coalesces 4 -> 1 worker, releases 3, and
+        //    gives the active worker both all 8 hash buckets and the broadcast spec.
+        let small_hash =
+            hash_exchange_with_buckets(8, vec![8 * 1024; 8], vec![64; 8], true, Vec::new(), 4);
+        let bcast = stub_exchange(true, false, 16, 1_024);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, small_hash.clone()), (2, bcast)]),
+            false,
+            None,
+            |env| try_plan_bucket_coalescing(&[1, 2], env).unwrap(),
+        );
+        let plan = plan.expect("coalesced plan");
+        assert_eq!(plan.active_workers, 1);
+        assert_eq!(aqe.bucket_coalesces, 1);
+        assert_eq!(aqe.coalesced_workers_released, 3);
+        assert_eq!(plan.per_worker_specs[0].len(), 2);
+        assert_eq!(
+            plan.per_worker_specs[0][0].assigned_buckets,
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert!(plan.per_worker_specs[0][1].is_broadcast);
+
+        // 2. Narrow-row dominance: tiny byte total (8 KiB) but 16_384 rows (4 * morsel_size) ->
+        //    w_eff = 4 -> Direct TCP returns None with zero coalescing.
+        let many_narrow_rows =
+            hash_exchange_with_buckets(8, vec![1_024; 8], vec![2_048; 8], true, Vec::new(), 4);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, many_narrow_rows.clone())]),
+            false,
+            None,
+            |env| try_plan_bucket_coalescing(&[1], env).unwrap(),
+        );
+        assert!(plan.is_none());
+        assert_eq!(aqe.bucket_coalesces, 0);
+        assert_eq!(aqe.coalesced_workers_released, 0);
+
+        // ObjectStore still plans contiguous blocks at full width without recording a coalesce.
+        let (obj_plan, obj_aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, many_narrow_rows)]),
+            true,
+            None,
+            |env| try_plan_bucket_coalescing(&[1], env).unwrap(),
+        );
+        let obj_plan = obj_plan.expect("object-store contiguous plan");
+        assert_eq!(obj_plan.active_workers, 4);
+        assert_eq!(obj_aqe.bucket_coalesces, 0);
+        assert_eq!(obj_aqe.coalesced_workers_released, 0);
+
+        // 3. Tight memory_limit_bytes shrinks byte_target = min(1 MiB, mem / 4) = 32 KiB: 64 KiB
+        //    total across 8 buckets needs 2 workers instead of 1 (releases 2, not 3).
+        let (tight_plan, tight_aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, small_hash.clone())]),
+            false,
+            Some(128 * 1024),
+            |env| try_plan_bucket_coalescing(&[1], env).unwrap(),
+        );
+        let tight_plan = tight_plan.expect("memory-capped coalescing");
+        assert_eq!(tight_plan.active_workers, 2);
+        assert_eq!(tight_aqe.bucket_coalesces, 1);
+        assert_eq!(tight_aqe.coalesced_workers_released, 2);
+
+        // 4. Mismatched bucket counts across two hash exchanges or Single exchange returns None.
+        let hash_16 =
+            hash_exchange_with_buckets(16, vec![1_024; 16], vec![8; 16], true, Vec::new(), 4);
+        let single = stub_exchange(false, true, 8, 1_024);
+        let (mismatch, _) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, small_hash.clone()), (2, hash_16), (3, single)]),
+            false,
+            None,
+            |env| {
+                (
+                    try_plan_bucket_coalescing(&[1, 2], env).unwrap(),
+                    try_plan_bucket_coalescing(&[1, 3], env).unwrap(),
+                )
+            },
+        );
+        assert!(mismatch.0.is_none());
+        assert!(mismatch.1.is_none());
+    }
+
+    #[test]
+    fn assign_buckets_to_workers_checks_exact_115_percent_contiguous_boundary() {
+        // 4 buckets across 2 workers:
+        // Contiguous blocks [0, 1] vs [2, 3]: loads = [115, 85], max = 115.
+        // LPT puts 60+40=100 and 55+45=100, max = 100 -> 115 * 100 == 100 * 115 -> contiguous wins.
+        let at_115 = vec![60u128, 55, 45, 40];
+        let (buckets, owners) = assign_buckets_to_workers(&at_115, 2, true);
+        assert_eq!(buckets, vec![vec![0, 1], vec![2, 3]]);
+        assert_eq!(owners, vec![0, 0, 1, 1]);
+
+        // Bump bucket 0 by 1 (61+55=116 vs LPT max 101 -> 116*100 = 11600 <= 101*115 = 11615 still
+        // fits), bump by 2 (62+55=117 vs LPT 62+40=102, 55+45=100 -> 11700 <= 11730),
+        // use [62, 56, 44, 38]: LPT = [62+38=100, 56+44=100] (max 100), contig = [118, 82] (max 118
+        // > 115) -> LPT!
+        let over_115 = vec![62u128, 56, 44, 38];
+        let (lpt_buckets, lpt_owners) = assign_buckets_to_workers(&over_115, 2, true);
+        assert_eq!(lpt_buckets, vec![vec![0, 3], vec![1, 2]]);
+        assert_eq!(lpt_owners, vec![0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn assign_stage_inputs_enforces_skew_precedence_and_all_opt_out_guards() {
+        let addrs: Vec<String> = (0..4).map(|i| format!("w{i}:7000")).collect();
+        let catalog = HashMap::new();
+        let cfg = ExecutionConfig {
+            aqe_enabled: true,
+            aqe_skew_factor: 4,
+            aqe_skew_bucket_min_bytes: 32 * 1024,
+            aqe_target_stage_bytes_per_worker: 256 * 1024,
+            ..ExecutionConfig::default()
+        };
+
+        // Total work (140 KiB) < byte_target (256 KiB), so bucket coalescing would collapse 4 -> 1,
+        // while bucket 0 (120 KiB) > 4 * median (2 KiB) triggers skew split first!
+        let skewed_probe = hash_exchange_with_buckets(
+            8,
+            vec![
+                120 * 1024,
+                2 * 1024,
+                2 * 1024,
+                2 * 1024,
+                2 * 1024,
+                2 * 1024,
+                2 * 1024,
+                2 * 1024,
+            ],
+            vec![200; 8],
+            true,
+            Vec::new(),
+            4,
+        );
+        let tiny_build =
+            hash_exchange_with_buckets(8, vec![1_024; 8], vec![20; 8], true, Vec::new(), 4);
+        let exchanges = HashMap::from([(1, skewed_probe), (2, tiny_build)]);
+
+        // Inner join: skew_split takes precedence over bucket_coalescing.
+        let inner = hash_join_plan(ex_src(1), ex_src(2), JoinType::Inner, None);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            exchanges.clone(),
+            true,
+            None,
+            |env| assign_stage_inputs(&inner, false, false, false, env).unwrap(),
+        );
+        assert_eq!(plan.active_workers, 4);
+        assert_eq!(aqe.skew_splits, 1);
+        assert_eq!(aqe.bucket_coalesces, 0);
+
+        // Right join: skew_split declines, so assign_stage_inputs falls through to
+        // bucket_coalescing.
+        let right = hash_join_plan(ex_src(1), ex_src(2), JoinType::Right, None);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            exchanges.clone(),
+            true,
+            None,
+            |env| assign_stage_inputs(&right, false, false, false, env).unwrap(),
+        );
+        assert_eq!(plan.active_workers, 1);
+        assert_eq!(aqe.skew_splits, 0);
+        assert_eq!(aqe.bucket_coalesces, 1);
+        assert_eq!(aqe.coalesced_workers_released, 3);
+
+        // keep_worker_ring = true disables both skew_split and bucket_coalescing.
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            exchanges.clone(),
+            true,
+            None,
+            |env| assign_stage_inputs(&inner, true, false, false, env).unwrap(),
+        );
+        assert_eq!(plan.active_workers, 4);
+        assert_eq!(aqe, crate::metrics::AqeCounters::default());
+
+        // force_single_sink = true forces 1 worker without recording AQE counters.
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            exchanges.clone(),
+            true,
+            None,
+            |env| assign_stage_inputs(&inner, false, true, false, env).unwrap(),
+        );
+        assert_eq!(plan.active_workers, 1);
+        assert_eq!(aqe, crate::metrics::AqeCounters::default());
+
+        // SHARED_EXCHANGE disables skew_split and bucket_coalescing.
+        let shared_inner = hash_join_plan(
+            ex_src(SHARED_EXCHANGE | 1),
+            ex_src(2),
+            JoinType::Inner,
+            None,
+        );
+        let mut shared_ex = exchanges.clone();
+        let ce1 = shared_ex.remove(&1).unwrap();
+        shared_ex.insert(SHARED_EXCHANGE | 1, ce1);
+        let (plan, aqe) = with_test_tcp_env(&addrs, &cfg, &catalog, shared_ex, true, None, |env| {
+            assign_stage_inputs(&shared_inner, false, false, false, env).unwrap()
+        });
+        assert_eq!(plan.active_workers, 4);
+        assert_eq!(aqe, crate::metrics::AqeCounters::default());
+
+        // aqe_enabled = false disables all AQE planning.
+        let mut aqe_off = cfg;
+        aqe_off.aqe_enabled = false;
+        let (plan, aqe) =
+            with_test_tcp_env(&addrs, &aqe_off, &catalog, exchanges, true, None, |env| {
+                assign_stage_inputs(&inner, false, false, false, env).unwrap()
+            });
+        assert_eq!(plan.active_workers, 4);
+        assert_eq!(aqe, crate::metrics::AqeCounters::default());
+    }
 }
