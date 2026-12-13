@@ -353,6 +353,7 @@ impl IcebergTableSource {
                     full_schema: Arc::new(schema),
                     delete_positions: None,
                     cached_reader: footer.local.as_ref().map(|(_, r)| r.clone()),
+                    cached_metadata: Some(Arc::clone(&footer.metadata)),
                     pread_file: footer.local.as_ref().map(|(file, _)| file.clone()),
                     runtime_filters: Arc::default(),
                     scan_filters: Arc::default(),
@@ -534,6 +535,7 @@ impl IcebergTableSource {
                                         .local
                                         .as_ref()
                                         .map(|(_, r)| Arc::clone(r)),
+                                    cached_metadata: Some(Arc::clone(&footer.metadata)),
                                     pread_file: footer.local.as_ref().map(|(p, _)| p.clone()),
                                     runtime_filters: Arc::clone(&rf_arc),
                                     scan_filters: Arc::clone(&sf_arc),

@@ -28,6 +28,7 @@ use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
@@ -42,7 +43,7 @@ use crate::object_store::PARQUET_TRAILER_BYTES;
 use crate::object_store::decode_parquet_footer_metadata;
 use crate::object_store::fetch_parquet_footer_bytes;
 use crate::object_store::load_parquet_metadata_and_tail_with_len;
-use crate::object_store::meta_pipeline::metadata_decode_threads;
+use crate::object_store::meta_pipeline::local_metadata_threads;
 use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::pread::PreadFile;
 use crate::stats::ColumnStats;
@@ -129,17 +130,26 @@ pub(super) fn load_remote_files_with_known_sizes(
     )
 }
 
+const LOCAL_FOOTER_PREFETCH_BYTES: usize = 128 * 1024;
+const MAX_LOCAL_FOOTER_BYTES: usize = 64 * 1024 * 1024;
+const LOCAL_PARALLEL_OPEN_MIN_FILES: usize = 4;
+
 pub(super) fn load_local_files_parallel(
     keys: &[String],
     table_schema: Option<&Schema>,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
-    if keys.len() < 16 {
+    let workers = if keys.len() < LOCAL_PARALLEL_OPEN_MIN_FILES {
+        1
+    } else {
+        local_metadata_threads(keys.len())
+    };
+    if workers <= 1 {
+        let mut scratch = Vec::new();
         return keys
             .iter()
-            .map(|key| load_single_parquet_file(key, None, None, table_schema, false))
+            .map(|key| load_local_parquet_file(key, table_schema, &mut scratch))
             .collect();
     }
-    let workers = metadata_decode_threads(keys.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
     let first_error: parking_lot::Mutex<Option<exn::Exn<IoError>>> = parking_lot::Mutex::new(None);
@@ -149,44 +159,46 @@ pub(super) fn load_local_files_parallel(
     let host = goose_ir::GlobalContext::current();
     let tenant = goose_ir::TenantTag::current();
     let deadline = crate::object_store::io_deadline();
+    let work = || {
+        let mut scratch = Vec::new();
+        loop {
+            if failed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx >= keys.len() {
+                break;
+            }
+            match load_local_parquet_file(&keys[idx], table_schema, &mut scratch) {
+                Ok(cf) => {
+                    let _ = slots[idx].set(cf);
+                }
+                Err(err) => {
+                    let mut guard = first_error.lock();
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                    drop(guard);
+                    failed.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+            }
+        }
+    };
 
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let next = &next;
-            let failed = &failed;
-            let first_error = &first_error;
-            let slots = &slots;
+        for _ in 1..workers {
+            let work = &work;
             let host = host.clone();
             let tenant = tenant.clone();
             scope.spawn(move || {
                 let _host = host.enter();
                 let _tenant = tenant.enter();
                 let _deadline = deadline.replace();
-                loop {
-                    if failed.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= keys.len() {
-                        break;
-                    }
-                    match load_single_parquet_file(&keys[idx], None, None, table_schema, false) {
-                        Ok(cf) => {
-                            let _ = slots[idx].set(cf);
-                        }
-                        Err(err) => {
-                            let mut guard = first_error.lock();
-                            if guard.is_none() {
-                                *guard = Some(err);
-                            }
-                            drop(guard);
-                            failed.store(true, std::sync::atomic::Ordering::Release);
-                            break;
-                        }
-                    }
-                }
+                work();
             });
         }
+        work();
     });
 
     if let Some(err) = first_error.into_inner() {
@@ -247,6 +259,101 @@ impl<'a> ByteDomain<'a> {
     }
 }
 
+/// Reads local Parquet metadata into a reusable scratch buffer using a single tail `pread`
+/// when the footer fits within `LOCAL_FOOTER_PREFETCH_BYTES`, or one exact prefix read for
+/// larger footers, avoiding per-file chunk pool allocations and extra `ParquetMetaData` clones.
+pub(super) fn read_local_parquet_metadata(
+    pread: &PreadFile,
+    path: &Path,
+) -> exn::Result<Arc<ParquetMetaData>, IoError> {
+    let mut scratch = Vec::new();
+    read_local_parquet_metadata_with_scratch(pread, path, &mut scratch)
+}
+
+fn read_local_parquet_metadata_with_scratch(
+    pread: &PreadFile,
+    path: &Path,
+    scratch: &mut Vec<u8>,
+) -> exn::Result<Arc<ParquetMetaData>, IoError> {
+    read_local_parquet_metadata_with_prefetch(pread, path, scratch, LOCAL_FOOTER_PREFETCH_BYTES)
+}
+
+pub(super) fn read_local_parquet_metadata_with_prefetch(
+    pread: &PreadFile,
+    path: &Path,
+    scratch: &mut Vec<u8>,
+    prefetch_bytes: usize,
+) -> exn::Result<Arc<ParquetMetaData>, IoError> {
+    let file_size = parquet::file::reader::Length::len(pread);
+    let map_err = |e: parquet::errors::ParquetError| {
+        IoError::data_corruption(format!(
+            "Failed to read parquet metadata {}: {e}",
+            path.display()
+        ))
+    };
+    let prefetch_bytes = prefetch_bytes.max(8);
+    if file_size >= 8 {
+        let tail_len =
+            usize::try_from(file_size.min(prefetch_bytes as u64)).unwrap_or(prefetch_bytes);
+        let tail_start = file_size - tail_len as u64;
+        scratch.resize(tail_len, 0);
+        pread.read_exact_at(tail_start, &mut scratch[..tail_len])?;
+        if &scratch[tail_len - 4..tail_len] == b"PAR1" {
+            let footer_len = u32::from_le_bytes(
+                scratch[tail_len - 8..tail_len - 4]
+                    .try_into()
+                    .expect("4-byte parquet footer length"),
+            ) as usize;
+            if footer_len <= MAX_LOCAL_FOOTER_BYTES
+                && let Some(total) = (footer_len as u64).checked_add(8)
+                && total <= file_size
+            {
+                if total <= tail_len as u64 {
+                    let start = tail_len - total as usize;
+                    let meta =
+                        ParquetMetaDataReader::decode_metadata(&scratch[start..tail_len - 8])
+                            .map_err(map_err)?;
+                    return Ok(Arc::new(meta));
+                }
+                let already = tail_len - 8;
+                let prefix_len = footer_len - already;
+                let footer_start = file_size - total;
+                scratch.resize(footer_len, 0);
+                scratch.copy_within(0..already, prefix_len);
+                pread.read_exact_at(footer_start, &mut scratch[..prefix_len])?;
+                let meta = ParquetMetaDataReader::decode_metadata(&scratch[..footer_len])
+                    .map_err(map_err)?;
+                return Ok(Arc::new(meta));
+            }
+        }
+    }
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(pread)
+        .map_err(map_err)?;
+    Ok(Arc::new(meta))
+}
+
+fn load_local_parquet_file(
+    key: &str,
+    table_schema: Option<&Schema>,
+    scratch: &mut Vec<u8>,
+) -> exn::Result<CachedParquetFile, IoError> {
+    let path = crate::local_path_from_location(key)?;
+    let pread = PreadFile::open(&path)?;
+    let file_size = parquet::file::reader::Length::len(&pread);
+    let meta = read_local_parquet_metadata_with_scratch(&pread, &path, scratch)?;
+    build_cached_parquet_file(
+        path,
+        key.to_owned(),
+        Some(pread),
+        None,
+        meta,
+        None,
+        table_schema,
+        file_size,
+    )
+}
+
 /// Loads one file's footer. With a store, a `known_size` recorded by planning addresses the
 /// tail directly, so the read needs no size probe.
 pub(super) fn load_single_parquet_file(
@@ -271,26 +378,8 @@ pub(super) fn load_single_parquet_file(
         );
     }
 
-    let path = crate::local_path_from_location(key)?;
-    let pread = PreadFile::open(&path)?;
-    let file_size = parquet::file::reader::Length::len(&pread);
-    let reader = Arc::new(SerializedFileReader::new(pread.clone()).map_err(|e| {
-        IoError::data_corruption(format!(
-            "Failed to read parquet metadata {}: {e}",
-            path.display()
-        ))
-    })?);
-    let meta = Arc::new(reader.metadata().clone());
-    build_cached_parquet_file(
-        path,
-        key.to_owned(),
-        Some(pread),
-        Some(reader),
-        meta,
-        None,
-        table_schema,
-        file_size,
-    )
+    let mut scratch = Vec::new();
+    load_local_parquet_file(key, table_schema, &mut scratch)
 }
 
 #[expect(
@@ -337,7 +426,8 @@ pub(super) fn build_cached_parquet_file(
         col_map: Vec::new(),
         root_leaf_ranges,
         unsupported,
-        rg_stats: Vec::new(),
+        stats_types: Arc::from([]),
+        col_rg_stats: Arc::from([]),
         total_rows,
         file_size,
     };
@@ -408,35 +498,18 @@ pub(super) fn align_file_schema(file: &mut CachedParquetFile, table_schema: Opti
             }
         })
         .collect();
-    file.rg_stats = file
-        .metadata
-        .row_groups()
-        .iter()
-        .map(|rg| {
-            file.col_map
-                .iter()
-                .zip(&table_schema.fields)
-                .map(|(&root, field)| {
-                    let root = root?;
-                    if file.file_schema.field(root).data_type != field.data_type
-                        || file.unsupported[root].is_some()
-                    {
-                        return None;
-                    }
-                    let leaves = &file.root_leaf_ranges[root];
-                    if leaves.len() != 1 {
-                        return None;
-                    }
-                    extract_rg_col_stats_with_order(
-                        rg,
-                        leaves.start,
-                        &field.data_type,
-                        Some(file.metadata.file_metadata().column_order(leaves.start)),
-                    )
-                })
-                .collect()
-        })
-        .collect();
+    file.stats_types = Arc::from(
+        table_schema
+            .fields
+            .iter()
+            .map(|f| f.data_type.clone())
+            .collect::<Vec<_>>(),
+    );
+    file.col_rg_stats = Arc::from(
+        (0..table_schema.fields.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect::<Vec<_>>(),
+    );
 }
 
 pub(crate) fn is_column_order_compatible(order: ColumnOrder, descr: &ColumnDescriptor) -> bool {

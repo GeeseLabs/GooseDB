@@ -34,9 +34,7 @@ use parquet::errors::ParquetError;
 use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::ChunkReader;
-use parquet::file::reader::FileReader;
 use parquet::file::reader::Length;
-use parquet::file::reader::SerializedFileReader;
 
 use crate::error::IoError;
 use crate::pread::ColumnChunkSlice;
@@ -1275,18 +1273,19 @@ pub(crate) fn decode_parquet_footer_metadata(
         tail,
     } = raw;
     let footer_slice = ColumnChunkSlice::from_bytes(raw_footer.clone(), footer_start, file_len);
-    let reader = SerializedFileReader::new(footer_slice).map_err(|e| {
-        wrap_listed_len_footer_error(
-            key,
-            listed_len,
-            exn::Exn::new(IoError::data_corruption(format!(
-                "Failed to parse Parquet metadata {}: {e}",
-                crate::redact_uri(key)
-            ))),
-        )
-    })?;
-    let meta = Arc::new(reader.metadata().clone());
-    Ok((file_len, meta, raw_footer, tail))
+    let meta = parquet::file::metadata::ParquetMetaDataReader::new()
+        .parse_and_finish(&footer_slice)
+        .map_err(|e| {
+            wrap_listed_len_footer_error(
+                key,
+                listed_len,
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "Failed to parse Parquet metadata {}: {e}",
+                    crate::redact_uri(key)
+                ))),
+            )
+        })?;
+    Ok((file_len, Arc::new(meta), raw_footer, tail))
 }
 
 async fn fetch_parquet_footer_bytes_inner(

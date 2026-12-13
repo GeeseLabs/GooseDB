@@ -38,9 +38,12 @@ use parking_lot::Mutex;
 use parquet::column::reader::ColumnReader;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::properties::ReaderProperties;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::FileReader;
+use parquet::file::reader::RowGroupReader;
 use parquet::file::reader::SerializedFileReader;
+use parquet::file::serialized_reader::SerializedRowGroupReader;
 
 use super::ParquetAlignment;
 use super::PlannedParquetMorsel;
@@ -293,13 +296,19 @@ fn open_planned_parquet_cursor(
             Some(p) => p.clone(),
             None => PreadFile::open(Path::new(&*morsel.file_key))?,
         };
-        let reader = match &morsel.cached_reader {
-            Some(r) => Arc::clone(r),
-            None => Arc::new(SerializedFileReader::new(pread.clone()).map_err(|e| {
-                IoError::internal(format!("Failed to read {}: {e}", morsel.file_key))
-            })?),
+        let (meta, reader) = if let Some(meta) = &morsel.cached_metadata {
+            (Arc::clone(meta), morsel.cached_reader.clone())
+        } else if let Some(reader) = &morsel.cached_reader {
+            (
+                Arc::new(reader.metadata().clone()),
+                Some(Arc::clone(reader)),
+            )
+        } else {
+            (
+                super::metadata::read_local_parquet_metadata(&pread, Path::new(&*morsel.file_key))?,
+                None,
+            )
         };
-        let meta = Arc::new(reader.metadata().clone());
         (meta, Some((pread, reader)))
     };
 
@@ -474,7 +483,7 @@ fn init_filter_phase(
 enum CursorBackend {
     Local {
         pread: PreadFile,
-        file_reader: Arc<SerializedFileReader<PreadFile>>,
+        file_reader: Option<Arc<SerializedFileReader<PreadFile>>>,
         prefetched: Option<HashMap<usize, ColumnChunkSlice>>,
         ring: Option<Arc<Mutex<crate::uring::PooledUring>>>,
     },
@@ -707,11 +716,29 @@ impl ParquetMorselCursor {
             return open_slice_column_reader(rg, col_idx, chunk);
         }
         match &self.backend {
-            CursorBackend::Local { file_reader, .. } => file_reader
-                .get_row_group(self.morsel.row_group_idx)
-                .map_err(crate::object_store::parquet_error_to_io)?
-                .get_column_reader(col_idx)
-                .map_err(|e| crate::object_store::parquet_error_to_io(e).into()),
+            CursorBackend::Local {
+                pread, file_reader, ..
+            } => {
+                if let Some(file_reader) = file_reader {
+                    file_reader
+                        .get_row_group(self.morsel.row_group_idx)
+                        .map_err(crate::object_store::parquet_error_to_io)?
+                        .get_column_reader(col_idx)
+                        .map_err(|e| crate::object_store::parquet_error_to_io(e).into())
+                } else {
+                    let rg_reader = SerializedRowGroupReader::new(
+                        Arc::new(pread.clone()),
+                        rg,
+                        self.meta
+                            .page_index_for_row_group(self.morsel.row_group_idx),
+                        Arc::new(ReaderProperties::builder().build()),
+                    )
+                    .map_err(crate::object_store::parquet_error_to_io)?;
+                    rg_reader
+                        .get_column_reader(col_idx)
+                        .map_err(|e| crate::object_store::parquet_error_to_io(e).into())
+                }
+            }
             CursorBackend::Object { .. } => Err(exn::Exn::new(IoError::internal(format!(
                 "Missing resident object-store chunk for Parquet reader column {col_idx}"
             )))),

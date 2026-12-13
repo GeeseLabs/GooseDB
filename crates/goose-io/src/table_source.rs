@@ -248,6 +248,7 @@ pub struct ParquetMorsel {
     pub full_schema: Arc<Schema>,
     pub delete_positions: Option<Arc<RoaringTreemap>>,
     pub cached_reader: Option<Arc<SerializedFileReader<PreadFile>>>,
+    pub cached_metadata: Option<Arc<ParquetMetaData>>,
     pub pread_file: Option<PreadFile>,
     pub runtime_filters: Arc<Vec<RuntimeFilter>>,
     pub scan_filters: Arc<Vec<Expr>>,
@@ -265,6 +266,7 @@ impl fmt::Debug for ParquetMorsel {
             .field("rg_file_row_offset", &self.rg_file_row_offset)
             .field("projection", &self.projection)
             .field("has_cached_reader", &self.cached_reader.is_some())
+            .field("has_cached_metadata", &self.cached_metadata.is_some())
             .field("has_object_store", &self.object_store.is_some())
             .field(
                 "has_prefetch_ticket",
@@ -324,9 +326,15 @@ impl ParquetMorsel {
         u64::try_from((bytes * rows as u128).div_ceil(total)).ok()
     }
 
+    pub(crate) fn local_metadata(&self) -> Option<&ParquetMetaData> {
+        use parquet::file::reader::FileReader;
+        self.cached_metadata
+            .as_deref()
+            .or_else(|| self.cached_reader.as_ref().map(|r| r.metadata()))
+    }
+
     pub(crate) fn integer_bounds(&self, output: usize) -> Option<(i64, i64)> {
         use parquet::basic::SortOrder;
-        use parquet::file::reader::FileReader;
         use parquet::file::statistics::Statistics;
         if !self.runtime_filters.is_empty() || !self.scan_filters.is_empty() {
             return None;
@@ -339,7 +347,7 @@ impl ParquetMorsel {
         let meta = match &self.object_store {
             Some(ctx) if ctx.store.supports_local_replay() => ctx.file_metadata.as_ref(),
             Some(_) => return None,
-            None => self.cached_reader.as_ref()?.metadata(),
+            None => self.local_metadata()?,
         };
         let rg = meta.row_groups().get(self.row_group_idx)?;
         let column = rg
@@ -434,12 +442,11 @@ impl CustomMorsel for ParquetMorsel {
     }
 
     fn estimated_storage_bytes(&self) -> Option<u64> {
-        use parquet::file::reader::FileReader;
         let meta = self
             .object_store
             .as_ref()
             .map(|o| o.file_metadata.as_ref())
-            .or_else(|| self.cached_reader.as_ref().map(|r| r.metadata()))?;
+            .or_else(|| self.local_metadata())?;
         Self::range_bytes(meta, self.row_group_idx, self.num_rows)
     }
 

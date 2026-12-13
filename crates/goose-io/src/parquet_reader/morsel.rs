@@ -35,10 +35,12 @@ use parquet::data_type::FixedLenByteArray;
 use parquet::data_type::Int96;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::properties::ReaderProperties;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::FileReader;
-use parquet::file::reader::SerializedFileReader;
+use parquet::file::reader::RowGroupReader;
 use parquet::file::reader::SerializedPageReader;
+use parquet::file::serialized_reader::SerializedRowGroupReader;
 use parquet::schema::types::ColumnDescPtr;
 use parquet::schema::types::ColumnDescriptor;
 
@@ -1343,7 +1345,7 @@ pub(crate) fn plan_local_morsel_prefetch<'a>(
         return None;
     }
     let pread = morsel.pread_file.as_ref()?;
-    let meta = morsel.cached_reader.as_ref()?.metadata();
+    let meta = morsel.local_metadata()?;
     if crate::parquet_variant::has_nested_parquet_fields(meta) {
         return None;
     }
@@ -1491,24 +1493,25 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
             .and_then(|ctx| ctx.prefetch_ticket.as_deref()),
     );
     let mut owned_pread: Option<PreadFile> = None;
-    let owned_reader: Option<Arc<SerializedFileReader<PreadFile>>> =
-        if morsel.object_store.is_none() && morsel.cached_reader.is_none() {
+    let owned_meta: Option<Arc<ParquetMetaData>> =
+        if morsel.object_store.is_none() && morsel.local_metadata().is_none() {
             let pread = match &morsel.pread_file {
                 Some(p) => p.clone(),
                 None => PreadFile::open(Path::new(&*morsel.file_key))?,
             };
-            let reader = Arc::new(SerializedFileReader::new(pread.clone()).map_err(|e| {
-                IoError::internal(format!("Failed to read {}: {e}", morsel.file_key))
-            })?);
+            let meta =
+                super::metadata::read_local_parquet_metadata(&pread, Path::new(&*morsel.file_key))?;
             owned_pread = Some(pread);
-            Some(reader)
+            Some(meta)
         } else {
             None
         };
-    let local_reader = morsel.cached_reader.as_deref().or(owned_reader.as_deref());
     let meta = match morsel.object_store.as_deref() {
         Some(os_ctx) => os_ctx.file_metadata.as_ref(),
-        None => local_reader.expect("local morsel reader").metadata(),
+        None => morsel
+            .local_metadata()
+            .or(owned_meta.as_deref())
+            .expect("local morsel metadata"),
     };
     validate_morsel_projection(morsel, &proj_indices, meta)?;
     let layout = if crate::parquet_variant::has_nested_parquet_fields(meta) {
@@ -1585,16 +1588,31 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
         );
     }
 
-    let file_reader = local_reader.expect("local morsel reader");
+    let pread_ref: &PreadFile = match (&morsel.pread_file, &owned_pread) {
+        (Some(p), _) => p,
+        (None, Some(p)) => p,
+        (None, None) => {
+            owned_pread = Some(PreadFile::open(Path::new(&*morsel.file_key))?);
+            owned_pread.as_ref().unwrap()
+        }
+    };
+    let open_rg_reader = || -> exn::Result<Box<dyn RowGroupReader + '_>, IoError> {
+        if let Some(file_reader) = morsel.cached_reader.as_deref() {
+            file_reader
+                .get_row_group(morsel.row_group_idx)
+                .map_err(|e| crate::object_store::parquet_error_to_io(e).into())
+        } else {
+            let rg_reader = SerializedRowGroupReader::new(
+                Arc::new(pread_ref.clone()),
+                rg_meta,
+                meta.page_index_for_row_group(morsel.row_group_idx),
+                Arc::new(ReaderProperties::builder().build()),
+            )
+            .map_err(crate::object_store::parquet_error_to_io)?;
+            Ok(Box::new(rg_reader))
+        }
+    };
     if use_native {
-        let pread_ref: &PreadFile = match (&morsel.pread_file, &owned_pread) {
-            (Some(p), _) => p,
-            (None, Some(p)) => p,
-            (None, None) => {
-                owned_pread = Some(PreadFile::open(Path::new(&*morsel.file_key))?);
-                owned_pread.as_ref().unwrap()
-            }
-        };
         let initial_fetched = if pages.is_none() {
             if let Some(ring) = local_uring.as_deref_mut() {
                 let mut reqs =
@@ -1619,14 +1637,10 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
         } else {
             HashMap::new()
         };
-        let mut fallback_rg: Option<Box<dyn parquet::file::reader::RowGroupReader>> = None;
+        let mut fallback_rg: Option<Box<dyn RowGroupReader + '_>> = None;
         let mut open = |col_idx| {
             if fallback_rg.is_none() {
-                fallback_rg = Some(
-                    file_reader
-                        .get_row_group(morsel.row_group_idx)
-                        .map_err(crate::object_store::parquet_error_to_io)?,
-                );
+                fallback_rg = Some(open_rg_reader()?);
             }
             fallback_rg
                 .as_ref()
@@ -1654,9 +1668,7 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
         }
     }
 
-    let rg_reader = file_reader
-        .get_row_group(morsel.row_group_idx)
-        .map_err(crate::object_store::parquet_error_to_io)?;
+    let rg_reader = open_rg_reader()?;
 
     read_parquet_morsel_fallback(
         rg_reader.metadata(),

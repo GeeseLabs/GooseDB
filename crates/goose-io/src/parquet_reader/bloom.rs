@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -45,59 +47,60 @@ const MAX_BLOOM_PROBES: usize = 64;
 /// values appear in every row group while preserving pruning on selective columns.
 pub(super) const ADAPTIVE_BAILOUT_PROBES: usize = 16;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct ColumnBloomState {
-    probes: usize,
-    pruned: usize,
+    probes: AtomicUsize,
+    pruned: AtomicUsize,
 }
 
-/// Per-file adaptive state tracking whether on-disk Bloom filter reads are pruning
+/// Shared adaptive state tracking whether on-disk Bloom filter reads are pruning
 /// row groups for each predicate column.
 #[derive(Debug, Default)]
 pub(super) struct BloomProbeState {
-    columns: Vec<(usize, ColumnBloomState)>,
+    columns: Vec<ColumnBloomState>,
 }
 
 impl BloomProbeState {
-    #[inline]
-    fn is_disabled(&self, root: usize) -> bool {
-        self.columns
-            .iter()
-            .any(|&(col, st)| col == root && st.probes >= ADAPTIVE_BAILOUT_PROBES && st.pruned == 0)
+    pub(super) fn for_columns(num_columns: usize) -> Self {
+        Self {
+            columns: (0..num_columns)
+                .map(|_| ColumnBloomState::default())
+                .collect(),
+        }
     }
 
     #[inline]
-    fn record_probe(&mut self, root: usize, excluded: bool) {
-        if let Some((_, st)) = self.columns.iter_mut().find(|(col, _)| *col == root) {
-            st.probes += 1;
+    fn is_disabled(&self, root: usize) -> bool {
+        self.columns.get(root).is_some_and(|st| {
+            st.probes.load(Ordering::Acquire) >= ADAPTIVE_BAILOUT_PROBES
+                && st.pruned.load(Ordering::Acquire) == 0
+        })
+    }
+
+    #[inline]
+    fn record_probe(&self, root: usize, excluded: bool) {
+        if let Some(st) = self.columns.get(root) {
+            // Publish `pruned` before `probes` so concurrent readers never observe
+            // `probes >= ADAPTIVE_BAILOUT_PROBES` with a stale `pruned == 0`.
             if excluded {
-                st.pruned += 1;
+                st.pruned.fetch_add(1, Ordering::Release);
             }
-        } else {
-            self.columns.push((
-                root,
-                ColumnBloomState {
-                    probes: 1,
-                    pruned: usize::from(excluded),
-                },
-            ));
+            st.probes.fetch_add(1, Ordering::Release);
         }
     }
 
     #[cfg(test)]
     pub(super) fn probes(&self, root: usize) -> usize {
         self.columns
-            .iter()
-            .find_map(|&(col, st)| (col == root).then_some(st.probes))
-            .unwrap_or(0)
+            .get(root)
+            .map_or(0, |st| st.probes.load(Ordering::Acquire))
     }
 
     #[cfg(test)]
     pub(super) fn pruned(&self, root: usize) -> usize {
         self.columns
-            .iter()
-            .find_map(|&(col, st)| (col == root).then_some(st.pruned))
-            .unwrap_or(0)
+            .get(root)
+            .map_or(0, |st| st.pruned.load(Ordering::Acquire))
     }
 }
 
@@ -111,7 +114,7 @@ pub(super) fn excludes(
     predicates: &[(usize, Vec<EarlyPredicate>)],
     store: Option<&Arc<dyn ObjectStore>>,
     coalesce: CoalesceOptions,
-    state: &mut BloomProbeState,
+    state: &BloomProbeState,
 ) -> exn::Result<bool, IoError> {
     let row_group = file.metadata.row_group(group);
     for (root, tests) in predicates {

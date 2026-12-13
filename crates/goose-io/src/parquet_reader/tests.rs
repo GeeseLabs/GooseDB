@@ -886,10 +886,10 @@ fn on_disk_bloom_bails_out_on_unproductive_column_and_keeps_productive_column() 
             ScalarValue::Utf8("SHIP".into()),
         ])],
     )];
-    let mut state = bloom::BloomProbeState::default();
+    let state = bloom::BloomProbeState::for_columns(cf.file_schema.len());
     let mut excluded = 0usize;
     for rg in 0..GROUPS {
-        if bloom::excludes(cf, rg, &low_card, None, Default::default(), &mut state).unwrap() {
+        if bloom::excludes(cf, rg, &low_card, None, Default::default(), &state).unwrap() {
             excluded += 1;
         }
     }
@@ -905,10 +905,10 @@ fn on_disk_bloom_bails_out_on_unproductive_column_and_keeps_productive_column() 
             lit: ScalarValue::Int32(42),
         }],
     )];
-    let mut state = bloom::BloomProbeState::default();
+    let state = bloom::BloomProbeState::for_columns(cf.file_schema.len());
     let mut excluded = 0usize;
     for rg in 0..GROUPS {
-        if bloom::excludes(cf, rg, &high_card, None, Default::default(), &mut state).unwrap() {
+        if bloom::excludes(cf, rg, &high_card, None, Default::default(), &state).unwrap() {
             excluded += 1;
         }
     }
@@ -918,10 +918,10 @@ fn on_disk_bloom_bails_out_on_unproductive_column_and_keeps_productive_column() 
 
     // 3. Combined predicate disables only the unproductive column while pruning all absent RGs.
     let combined = vec![low_card[0].clone(), high_card[0].clone()];
-    let mut state = bloom::BloomProbeState::default();
+    let state = bloom::BloomProbeState::for_columns(cf.file_schema.len());
     let mut excluded = 0usize;
     for rg in 0..GROUPS {
-        if bloom::excludes(cf, rg, &combined, None, Default::default(), &mut state).unwrap() {
+        if bloom::excludes(cf, rg, &combined, None, Default::default(), &state).unwrap() {
             excluded += 1;
         }
     }
@@ -2957,5 +2957,290 @@ fn local_lookahead_preserves_logical_progress_and_tail_budgets() {
     assert_eq!(splits.len(), 4);
     for split in splits {
         assert_eq!(split.local_prefetch_bytes(), split.planned_scan_bytes());
+    }
+}
+
+#[test]
+fn parallel_local_open_plan_lazy_stats_and_cursor_metadata_parity() {
+    use std::sync::Arc;
+
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use goose_ir::GlobalContext;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+
+    use crate::TableSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for file_idx in 0..20i64 {
+        let path = dir.path().join(format!("part_{file_idx:02}.parquet"));
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(64))
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let base = file_idx * 192;
+        let k = Int64Array::from_iter_values(base..base + 192);
+        let s = StringArray::from_iter_values((base..base + 192).map(|v| format!("row_{v}")));
+        let v = Int64Array::from_iter_values((base..base + 192).map(|x| x * 3));
+        let batch = RecordBatch::try_from_iter([
+            ("k", Arc::new(k) as arrow_array::ArrayRef),
+            ("s", Arc::new(s) as arrow_array::ArrayRef),
+            ("v", Arc::new(v) as arrow_array::ArrayRef),
+        ])
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            batch.schema(),
+            Some(props),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        paths.push(path);
+    }
+
+    let filters = [col("k").gte(lit(500i64)), col("k").lt(lit(1500i64))];
+    let run_with = |threads: usize| {
+        let host = GlobalContext::isolated().parallelism(threads).build();
+        let _guard = host.enter();
+        let table = crate::ParquetTableSource::open("par_local", paths.clone()).unwrap();
+        // Opening must not eagerly decode any column's row-group stats or allocate
+        // SerializedFileReader.
+        for cf in table.files() {
+            assert!(cf.reader.is_none());
+            assert!(cf.col_rg_stats.iter().all(|slot| slot.get().is_none()));
+        }
+        let (filtered_morsels, filtered_stats) = table
+            .plan_morsels_for_drivers(Some(&[0, 2]), &filters, &[], 32, threads)
+            .unwrap();
+        // Only the filtered column (0) should have initialized stats; untouched columns (1, 2) stay
+        // lazy.
+        assert!(
+            table
+                .files()
+                .iter()
+                .any(|cf| cf.col_rg_stats[0].get().is_some())
+        );
+        for cf in table.files() {
+            assert!(cf.col_rg_stats[1].get().is_none());
+            assert!(cf.col_rg_stats[2].get().is_none());
+        }
+        let sig = |morsels: &[goose_vector::IoMorsel]| {
+            morsels
+                .iter()
+                .map(|m| {
+                    let pm = m
+                        .downcast_custom::<crate::table_source::ParquetMorsel>()
+                        .expect("ParquetMorsel");
+                    assert!(pm.cached_metadata.is_some());
+                    (
+                        pm.file_key.to_string(),
+                        pm.row_group_idx,
+                        pm.start_row_in_rg,
+                        pm.num_rows,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let filtered_sig = sig(&filtered_morsels);
+        let mut rows = 0usize;
+        for m in &filtered_morsels {
+            let mut cursor = table
+                .open_morsel_cursor(m, 64, usize::MAX)
+                .expect("open cooperative cursor")
+                .unwrap();
+            loop {
+                match cursor.poll_next_batch().unwrap() {
+                    goose_vector::MorselPoll::Batch(batch) => rows += batch.num_rows,
+                    goose_vector::MorselPoll::PendingIo { .. } => std::thread::yield_now(),
+                    goose_vector::MorselPoll::Done => break,
+                }
+            }
+        }
+        let (all_morsels, all_stats) = table
+            .plan_morsels_for_drivers(Some(&[0]), &[], &[], 32, threads)
+            .unwrap();
+        (
+            filtered_stats,
+            filtered_sig,
+            rows,
+            all_stats,
+            sig(&all_morsels),
+        )
+    };
+
+    let stat_tuple = |s: crate::ScanPlanStats| {
+        (
+            s.total_files,
+            s.pruned_files,
+            s.total_row_groups,
+            s.pruned_row_groups,
+            s.bytes_scanned,
+        )
+    };
+    let (s_fstats, s_fsig, s_rows, s_astats, s_asig) = run_with(1);
+    let (p_fstats, p_fsig, p_rows, p_astats, p_asig) = run_with(8);
+    assert_eq!(stat_tuple(s_fstats), stat_tuple(p_fstats));
+    assert_eq!(s_fsig, p_fsig);
+    assert_eq!(s_rows, 1000);
+    assert_eq!(p_rows, 1000);
+    assert_eq!(stat_tuple(s_astats), stat_tuple(p_astats));
+    assert_eq!(s_asig, p_asig);
+}
+
+#[test]
+fn page_index_skip_without_column_index_and_pruning_with_column_index() {
+    use std::sync::Arc;
+
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+
+    use crate::TableSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, stats: EnabledStatistics| {
+        let path = dir.path().join(name);
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(32)
+            .set_write_batch_size(32)
+            .set_statistics_enabled(stats)
+            .build();
+        let batch = RecordBatch::try_from_iter([(
+            "k",
+            Arc::new(Int64Array::from_iter_values(0..512i64)) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            batch.schema(),
+            Some(props),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        path
+    };
+
+    let filter = [col("k").eq(lit(100i64))];
+    let unindexed = crate::ParquetTableSource::open(
+        "chunk_only",
+        vec![write("chunk.parquet", EnabledStatistics::Chunk)],
+    )
+    .unwrap();
+    assert!(
+        unindexed.files()[0]
+            .metadata
+            .row_group(0)
+            .column(0)
+            .column_index_range()
+            .is_none()
+    );
+    let (u_morsels, _) = unindexed.plan_morsels(Some(&[0]), &filter, 512).unwrap();
+    assert_eq!(u_morsels.len(), 1);
+    assert!(
+        unindexed.files()[0].index_cache.is_empty(),
+        "must not touch page index cache when column_index_range is absent"
+    );
+
+    let indexed = crate::ParquetTableSource::open(
+        "with_page_index",
+        vec![write("page.parquet", EnabledStatistics::Page)],
+    )
+    .unwrap();
+    assert!(
+        indexed.files()[0]
+            .metadata
+            .row_group(0)
+            .column(0)
+            .column_index_range()
+            .is_some()
+    );
+    let (i_morsels, _) = indexed.plan_morsels(Some(&[0]), &filter, 512).unwrap();
+    assert_eq!(i_morsels.len(), 1);
+    assert!(
+        !indexed.files()[0].index_cache.is_empty(),
+        "must still plan page index when column_index_range is present"
+    );
+    let mut rows = 0usize;
+    for m in &i_morsels {
+        let mut cursor = indexed
+            .open_morsel_cursor(m, 64, usize::MAX)
+            .expect("open indexed cursor")
+            .unwrap();
+        loop {
+            match cursor.poll_next_batch().unwrap() {
+                goose_vector::MorselPoll::Batch(batch) => rows += batch.num_rows,
+                goose_vector::MorselPoll::PendingIo { .. } => std::thread::yield_now(),
+                goose_vector::MorselPoll::Done => break,
+            }
+        }
+    }
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn local_metadata_reader_matches_reference_across_single_and_prefix_tail_reads() {
+    use std::sync::Arc;
+
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multi_rg.parquet");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(16))
+        .build();
+    let batch = RecordBatch::try_from_iter([
+        (
+            "a",
+            Arc::new(Int64Array::from_iter_values(0..128i64)) as arrow_array::ArrayRef,
+        ),
+        (
+            "b",
+            Arc::new(Int64Array::from_iter_values(1000..1128i64)) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        batch.schema(),
+        Some(props),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let pread = crate::pread::PreadFile::open(&path).unwrap();
+    let reference = SerializedFileReader::new(pread.clone()).unwrap();
+    let mut scratch = Vec::new();
+    // Covers exact 8-byte trailer, overlapping prefix copy, and single-read tail paths.
+    for prefetch in [8usize, 16, 64, 512, 128 * 1024] {
+        let meta = super::metadata::read_local_parquet_metadata_with_prefetch(
+            &pread,
+            &path,
+            &mut scratch,
+            prefetch,
+        )
+        .unwrap();
+        assert_eq!(meta.num_row_groups(), reference.metadata().num_row_groups());
+        assert_eq!(
+            meta.file_metadata().num_rows(),
+            reference.metadata().file_metadata().num_rows()
+        );
     }
 }

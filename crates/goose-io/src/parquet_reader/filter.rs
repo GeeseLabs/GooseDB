@@ -62,19 +62,24 @@ impl<'a> SparseRowGroups<'a> {
         )
     }
 
-    pub(super) fn excludes(&self, columns: &[Option<ColumnStats>]) -> bool {
+    pub(super) fn excludes_by<'b>(
+        &self,
+        col_stats: impl Fn(usize) -> Option<&'b ColumnStats>,
+    ) -> bool {
         self.0.iter().any(|&(index, keys)| {
-            columns
-                .get(index)
-                .and_then(Option::as_ref)
-                .is_some_and(|stats| {
-                    stats
-                        .min
-                        .as_ref()
-                        .zip(stats.max.as_ref())
-                        .is_some_and(|(lo, hi)| sparse_keys_exclude(keys, lo, hi))
-                })
+            col_stats(index).is_some_and(|stats| {
+                stats
+                    .min
+                    .as_ref()
+                    .zip(stats.max.as_ref())
+                    .is_some_and(|(lo, hi)| sparse_keys_exclude(keys, lo, hi))
+            })
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn excludes(&self, columns: &[Option<ColumnStats>]) -> bool {
+        self.excludes_by(|index| columns.get(index).and_then(Option::as_ref))
     }
 }
 

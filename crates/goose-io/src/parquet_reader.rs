@@ -88,7 +88,7 @@ use crate::prefetch::ObjectStoreScanOptions;
 use crate::runtime_filter::RuntimeFilter;
 use crate::runtime_filter::RuntimeFilterKind;
 use crate::stats::ColumnStats;
-use crate::stats::can_prune_with_filters;
+use crate::stats::can_prune_with_stats;
 use crate::table_source::IoMorsel;
 use crate::table_source::ParquetMorsel;
 use crate::table_source::ScanPlanStats;
@@ -105,7 +105,8 @@ pub struct CachedParquetFile {
     tail_bytes: Option<bytes::Bytes>,
     index_cache: Arc<PageIndexCache>,
     arrow_cache: Option<Arc<crate::parquet_variant::ArrowScanCache>>,
-    pub rg_stats: Vec<Vec<Option<ColumnStats>>>,
+    pub(crate) stats_types: Arc<[DataType]>,
+    pub(crate) col_rg_stats: Arc<[OnceLock<Vec<Option<ColumnStats>>>]>,
     pub(crate) file_schema: Schema,
     pub(crate) col_map: Vec<Option<usize>>,
     root_leaf_ranges: Vec<Range<usize>>,
@@ -191,6 +192,39 @@ fn unify_file_schemas(files: &mut [CachedParquetFile]) -> exn::Result<Schema, Io
 }
 
 impl CachedParquetFile {
+    pub(crate) fn column_rg_stats(&self, col: usize) -> Option<&[Option<ColumnStats>]> {
+        let slot = self.col_rg_stats.get(col)?;
+        let stats = slot.get_or_init(|| {
+            let num_rgs = self.metadata.num_row_groups();
+            let Some(root) = self.col_map.get(col).copied().flatten() else {
+                return vec![None; num_rgs];
+            };
+            let expected_type = &self.stats_types[col];
+            if self.file_schema.field(root).data_type != *expected_type
+                || self.unsupported[root].is_some()
+            {
+                return vec![None; num_rgs];
+            }
+            let leaves = &self.root_leaf_ranges[root];
+            if leaves.len() != 1 {
+                return vec![None; num_rgs];
+            }
+            let leaf = leaves.start;
+            let order = Some(self.metadata.file_metadata().column_order(leaf));
+            self.metadata
+                .row_groups()
+                .iter()
+                .map(|rg| metadata::extract_rg_col_stats_with_order(rg, leaf, expected_type, order))
+                .collect()
+        });
+        Some(stats.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn rg_col_stats(&self, rg_idx: usize, col: usize) -> Option<&ColumnStats> {
+        self.column_rg_stats(col)?.get(rg_idx)?.as_ref()
+    }
+
     fn resident_object(&self) -> Option<&bytes::Bytes> {
         self.tail_bytes
             .as_ref()
@@ -1199,7 +1233,8 @@ impl ParquetTableSource {
         let mut proven_null = false;
         let mut has_null = false;
         for file in &self.files {
-            for (rg, stats) in file.metadata.row_groups().iter().zip(&file.rg_stats) {
+            let col_stats = file.column_rg_stats(col)?;
+            for (rg, st) in file.metadata.row_groups().iter().zip(col_stats) {
                 let rows = u64::try_from(rg.num_rows()).ok()?;
                 if rows == 0 {
                     continue;
@@ -1210,7 +1245,7 @@ impl ParquetTableSource {
                     proven_null = true;
                     continue;
                 };
-                let st = stats.get(col)?.as_ref()?;
+                let st = st.as_ref()?;
                 has_null |= st.null_count != Some(0);
                 proven_null |= st.null_count.is_some_and(|n| n > 0);
                 if st.null_count == Some(rows) {
@@ -1477,8 +1512,9 @@ impl ParquetTableSource {
             if leaves.len() != 1 {
                 return None;
             }
-            for (group, stats) in file.metadata.row_groups().iter().zip(&file.rg_stats) {
-                let column = stats.get(col)?.as_ref()?;
+            let col_stats = file.column_rg_stats(col)?;
+            for (group, column) in file.metadata.row_groups().iter().zip(col_stats) {
+                let column = column.as_ref()?;
                 let rows = u64::try_from(group.num_rows())
                     .ok()?
                     .checked_sub(column.null_count?)?;
@@ -1544,8 +1580,7 @@ fn tail_morsel(split: &IoMorsel) -> Option<(&ParquetMorsel, Option<&PlannedParqu
         return None;
     }
     if planned.and_then(|p| p.pages.as_ref()).is_none() {
-        use parquet::file::reader::FileReader;
-        let meta = m.cached_reader.as_ref()?.metadata();
+        let meta = m.local_metadata()?;
         let group = meta.row_groups().get(m.row_group_idx)?;
         let supported = |col| {
             group.column(col).offset_index_range().is_some()
@@ -1862,9 +1897,11 @@ impl TableSource for ParquetTableSource {
                 splits = splits.saturating_add(1);
                 continue;
             };
-            for (group, stats) in file.metadata.row_groups().iter().zip(&file.rg_stats) {
+            for (rg_idx, group) in file.metadata.row_groups().iter().enumerate() {
                 if filters.is_empty()
-                    || !can_prune_with_filters(filters, &self.physical_schema, stats)
+                    || !can_prune_with_stats(filters, &self.physical_schema, |col| {
+                        file.rg_col_stats(rg_idx, col)
+                    })
                 {
                     splits =
                         splits.saturating_add(row_group_rows(group)?.div_ceil(morsel_size.max(1)));
@@ -1898,8 +1935,12 @@ impl TableSource for ParquetTableSource {
                 .iter()
                 .filter_map(|&col| file.col_map.get(col).copied().flatten())
                 .collect();
-            for (group, stats) in file.metadata.row_groups().iter().zip(&file.rg_stats) {
-                if filters.is_empty() || !can_prune_with_filters(filters, physical, stats) {
+            for (rg_idx, group) in file.metadata.row_groups().iter().enumerate() {
+                if filters.is_empty()
+                    || !can_prune_with_stats(filters, physical, |col| {
+                        file.rg_col_stats(rg_idx, col)
+                    })
+                {
                     bytes = bytes.saturating_add(file.projected_bytes(group, &roots));
                 }
             }
@@ -1983,21 +2024,25 @@ impl TableSource for ParquetTableSource {
             .bounds
             .get_or_init(|| {
                 let mut stats = crate::stats::planning_stats(self.files.iter().flat_map(|file| {
-                    file.metadata.row_groups().iter().zip(&file.rg_stats).map(
-                        move |(group, stats)| {
+                    let missing = file.col_map.get(index).is_some_and(Option::is_none);
+                    let col_stats = (!missing).then(|| file.column_rg_stats(index)).flatten();
+                    file.metadata
+                        .row_groups()
+                        .iter()
+                        .enumerate()
+                        .map(move |(rg_idx, group)| {
                             let rows = u64::try_from(group.num_rows()).ok()?;
-                            let column = if file.col_map.get(index)?.is_none() {
+                            let column = if missing {
                                 ColumnStats {
                                     min: None,
                                     max: None,
                                     null_count: Some(rows),
                                 }
                             } else {
-                                stats.get(index)?.clone()?
+                                col_stats?.get(rg_idx)?.clone()?
                             };
                             Some((rows, column))
-                        },
-                    )
+                        })
                 }))?;
                 stats.distinct_count = self.distinct_estimate(name);
                 Some(stats)

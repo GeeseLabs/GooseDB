@@ -14,6 +14,9 @@
 
 use std::time::Duration;
 
+use parquet::file::reader::FileReader;
+use parquet::file::reader::SerializedFileReader;
+
 use super::sim::AsyncTokenBucket;
 use super::*;
 
