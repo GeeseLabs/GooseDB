@@ -119,7 +119,9 @@ impl TcpExecEnv<'_> {
         self.config
             .remote_stage_memory_limit_bytes
             .map(|n| n as u64)
-            .or(self.memory_limit_bytes)
+            .into_iter()
+            .chain(self.memory_limit_bytes)
+            .min()
     }
     fn direct_exchange_budget(&self) -> u64 {
         // Bound a direct in-memory transfer even when all workers have ample inbox space.

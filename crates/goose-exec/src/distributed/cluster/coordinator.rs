@@ -1080,7 +1080,11 @@ impl Coordinator {
         unique_producers.sort_unstable();
         unique_producers.dedup();
         let num_producers = unique_producers.len();
-        let num_consumers = env.worker_addrs.len();
+        let workers = env.roster.workers(env.job_id, env.credit_job)?;
+        if workers.len() < 2 {
+            return Ok(());
+        }
+        let num_consumers = workers.len();
         let Some(groups) = object_store_coalesce_groups(
             num_producers,
             num_consumers,
@@ -1090,6 +1094,7 @@ impl Coordinator {
         ) else {
             return Ok(());
         };
+        let groups = groups.min(workers.len());
         let mut group_runs: Vec<Vec<crate::distributed::protocol::ChunkRun>> =
             vec![Vec::new(); groups];
         for (idx, &(attempt, fragment)) in unique_producers.iter().enumerate() {
@@ -1112,12 +1117,12 @@ impl Coordinator {
         }
         let num_buckets = out.num_buckets;
         let bucket_owners = &out.bucket_owners;
-        let memory_limit_bytes = env.config.remote_stage_memory_limit_bytes.map(|n| n as u64);
+        let memory_limit_bytes = env.effective_worker_memory_limit_bytes();
         let deadline = env.config.query_deadline;
         let per_group = run_workers(
             &env.stages.failure,
             env.job_id,
-            env.worker_addrs,
+            &workers,
             groups,
             |g, addr| {
                 let msg = WireMessage::CoalesceShuffleSegments {

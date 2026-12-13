@@ -1350,7 +1350,8 @@ fn read_shuffle_counters(
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
 /// X3MB adds scan credit leases and refunds.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MB");
+/// X3MC adds per-exchange object-store routing and two-tier shuffle segment coalescing RPCs.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MC");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
