@@ -634,13 +634,20 @@ fn parallel_partitioned(
         return Err(err);
     }
 
-    // Reserve flat output column buffers + batch descriptors before Pass 3.
+    // Reserve flat output column buffers + batch descriptors before Pass 3. If flat output
+    // exceeds the remaining budget (e.g. narrow dictionary output on sequential fits while flat
+    // Decimal128 does not), fall back cleanly to the sequential dictionary path.
     let val_width = if func == WindowFunc::Avg { 8 } else { 16 };
     let out_bytes = total_rows
         .saturating_mul(val_width)
         .saturating_add(total_rows.div_ceil(8))
         .saturating_add(batches.len().saturating_mul(256 + schema.len() * 16));
-    reservation.try_grow(out_bytes)?;
+    if let Err(err) = reservation.try_grow(out_bytes) {
+        if err.code == ErrorCode::MemoryLimitExceeded {
+            return Ok(None);
+        }
+        return Err(err);
+    }
 
     let out_schema = Arc::new(schema.clone());
     let dec_meta = match ty {
@@ -1139,7 +1146,7 @@ mod tests {
             Field::new("v", DataType::Decimal(15, 2), false),
         ]));
         // 4 batches x 16,384 rows = 65,536 rows: parallel decode needs 4 * 16384 * 16 = 1 MiB,
-        // while sequential needs only 256 KiB + descriptors.
+        // while sequential needs 768 KiB (largest * 48) + descriptors.
         let mut batches = Vec::new();
         for b in 0..4usize {
             let n = 16_384usize;
@@ -1236,7 +1243,7 @@ mod tests {
         .unwrap();
         // Succeeds on parallel path under 10 MiB budget (exact scatter) AND falls back cleanly
         // under 4 MiB budget (below scatter, enough for sequential).
-        for limit in [10 * 1024 * 1024, 4 * 1024 * 1024] {
+        for (limit, expect_parallel) in [(10 * 1024 * 1024, true), (4 * 1024 * 1024, false)] {
             let pool = crate::memory_pool::MemoryPool::new(limit);
             let mut r = MemoryReservation::new(Some(pool.clone()), "skew");
             let out = decimal_window(&batches, &in_schema, &expr, &out_schema, 4, &mut r, &|| {
@@ -1244,6 +1251,16 @@ mod tests {
             })
             .unwrap()
             .unwrap();
+            if expect_parallel {
+                // Parallel exact scatter reserves >= 262,144 * 33 = 8,650,752 B.
+                assert!(
+                    pool.peak_bytes() >= 262_144 * 33,
+                    "expected parallel scatter path, peak={}",
+                    pool.peak_bytes()
+                );
+            } else {
+                assert!(pool.peak_bytes() <= limit);
+            }
             assert_eq!(out.len(), expected.len());
             assert_eq!(
                 out[0].column(2).get_scalar(0),
@@ -1256,5 +1273,71 @@ mod tests {
             drop(r);
             assert_eq!(pool.reserved_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn parallel_output_reservation_oom_falls_back_to_sequential_dictionary() {
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("v", DataType::Decimal(15, 2), false),
+        ]));
+        // 8,192 batches x 8 rows = 65,536 rows on a single hot key with Decimal SUM:
+        // parallel scatter fits (~2.16 MiB), flat Decimal128 output + descriptors (~3.55 MiB)
+        // exceeds 3 MiB, while sequential dictionary output (~3.02 MiB) fits cleanly.
+        let mut batches = Vec::with_capacity(8_192);
+        for b in 0..8_192usize {
+            let k0 = vec![7_i64; 8];
+            let vals: Vec<i128> = (0..8).map(|i| ((b + i) % 100) as i128 * 100).collect();
+            batches.push(make_batch(&in_schema, k0, None, None, vals, None));
+        }
+        let mut fields = in_schema.fields.clone();
+        fields.push(Field::new("w", DataType::Decimal(38, 2), true));
+        let out_schema = Schema::new(fields);
+        let expr = WindowExpr {
+            func: WindowFunc::Sum,
+            args: vec![goose_ir::col_ref(in_schema.field(1))],
+            partition_by: vec![goose_ir::col_ref(in_schema.field(0))],
+            order_by: vec![],
+            frame: None,
+            filter: None,
+            data_type: DataType::Decimal(38, 2),
+            output_name: "w".to_string(),
+        };
+        let mut r_ref = MemoryReservation::new(None, "ref");
+        let expected = decimal_window(
+            &batches,
+            &in_schema,
+            &expr,
+            &out_schema,
+            1,
+            &mut r_ref,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        let pool = crate::memory_pool::MemoryPool::new(3 * 1024 * 1024);
+        let mut r_tight = MemoryReservation::new(Some(pool.clone()), "tight-out");
+        let out = decimal_window(
+            &batches,
+            &in_schema,
+            &expr,
+            &out_schema,
+            4,
+            &mut r_tight,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.len(), expected.len());
+        assert_eq!(
+            out[0].column(2).get_scalar(0),
+            expected[0].column(2).get_scalar(0)
+        );
+        assert_eq!(
+            out[8_191].column(2).get_scalar(7),
+            expected[8_191].column(2).get_scalar(7)
+        );
+        drop(r_tight);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }
