@@ -361,15 +361,41 @@ impl PhysicalPlanner<'_> {
                 p_right = Required::partition(Partitioning::Broadcast, num_workers, false)
                     .enforce(p_right);
             } else if let Some(alignment) = alignment {
+                let no_residual = filter.is_none() && float_hash.is_none();
+                let smaller_scan_build = join_type == JoinType::Inner
+                    && no_residual
+                    && on
+                        .iter()
+                        .all(|(l, r)| matches!((l, r), (Expr::Column { .. }, Expr::Column { .. })))
+                    && sizes
+                        .scan_build_bytes(&p_left, l_est)
+                        .zip(sizes.scan_build_bytes(&p_right, r_est))
+                        .is_some_and(|(left, right)| left * 2.0 < right);
+                let compact_groups =
+                    join_type == JoinType::Inner && no_residual && filtered_group_keys(left, &on);
                 (p_left, p_right) = alignment.apply(p_left, p_right);
                 if let Some((keys, exact)) = float_hash {
                     // The inputs are hashed on the Float64 keys, which the join must expose.
                     on = keys;
                     filter = combine_conjunction([exact].into_iter().chain(filter).collect());
                 }
-                // Hash alignment gives each build row one owner that sees every probe
-                // row with its key, as a right semi join requires.
-                if should_flip_semi_join(join_type, &filter, l_est, r_est)
+                // Co-partitioned hash alignment gives each build row one owner that sees
+                // every matching probe row, so Inner, Left (-> Right), and LeftSemi
+                // (-> RightSemi) can place the smaller input on the build side without
+                // broadcasting.
+                let flip_co_partitioned = matches!(
+                    join_type,
+                    JoinType::Inner | JoinType::Left | JoinType::LeftSemi
+                ) && (smaller_scan_build
+                    || should_flip_local_join(
+                        join_type,
+                        filter.is_none(),
+                        compact_groups,
+                        l_est,
+                        r_est,
+                    )
+                    || should_flip_semi_join(join_type, &filter, l_est, r_est));
+                if flip_co_partitioned
                     && let Some(flipped) = flip_join(
                         &p_left,
                         &p_right,
@@ -379,7 +405,7 @@ impl PhysicalPlanner<'_> {
                         &filter,
                         schema,
                         None,
-                        Some(num_workers),
+                        None,
                     )
                 {
                     return Ok(flipped);

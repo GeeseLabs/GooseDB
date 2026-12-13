@@ -4417,3 +4417,162 @@ fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
         .is_some()
     );
 }
+
+#[test]
+fn distributed_hash_repartition_flips_smaller_left_onto_build_with_parity() {
+    let small_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]);
+    let large_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Utf8, true),
+    ]);
+
+    let small_rows = 32usize;
+    let large_rows = 512usize;
+    let small_ks: Vec<_> = (0..small_rows)
+        .map(|i| {
+            if i % 11 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64((i % 24) as i64)
+            }
+        })
+        .collect();
+    let small_vs: Vec<_> = (0..small_rows)
+        .map(|i| ScalarValue::Int64(i as i64 * 10))
+        .collect();
+    let large_ks: Vec<_> = (0..large_rows)
+        .map(|i| {
+            if i % 19 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64((i % 20) as i64)
+            }
+        })
+        .collect();
+    let large_vs: Vec<_> = (0..large_rows)
+        .map(|i| ScalarValue::Utf8(format!("payload-{i:04}-{}", "x".repeat(48))))
+        .collect();
+
+    let mut catalog = HashMap::new();
+    catalog.insert(
+        "small".to_owned(),
+        memory_table("small", &small_schema, vec![small_ks, small_vs]),
+    );
+    catalog.insert(
+        "large".to_owned(),
+        memory_table("large", &large_schema, vec![large_ks, large_vs]),
+    );
+
+    let small_scan = L::TableScan(TableScanSpec::new("small", small_schema.clone()));
+    let large_scan = L::TableScan(TableScanSpec::new("large", large_schema.clone()));
+
+    let cfg_local = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::Local);
+    let mut cfg_dist = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    // Force hash repartition so the build-side flip runs on co-partitioned hash exchanges.
+    cfg_dist.broadcast_threshold_bytes = 0;
+
+    let contains_scan = |plan: &PhysicalPlan, target: &str| {
+        let mut found = false;
+        plan.visit(&mut |p| {
+            if let PhysicalPlan::Scan { spec } = p
+                && spec.table_name == target
+            {
+                found = true;
+            }
+        });
+        found
+    };
+    let contains_broadcast = |plan: &PhysicalPlan| {
+        let mut found = false;
+        plan.visit(&mut |p| {
+            if matches!(
+                p,
+                PhysicalPlan::Exchange {
+                    partitioning: Partitioning::Broadcast,
+                    ..
+                }
+            ) {
+                found = true;
+            }
+        });
+        found
+    };
+
+    for (logical_kind, expected_dist_kind) in [
+        (JoinType::Inner, JoinType::Inner),
+        (JoinType::Left, JoinType::Right),
+    ] {
+        let join = logical_join(
+            small_scan.clone(),
+            large_scan.clone(),
+            logical_kind,
+            vec![(
+                col_ref(small_schema.field(0)),
+                col_ref(large_schema.field(0)),
+            )],
+            None,
+        );
+        let plan_1w = PhysicalPlanner::new(&cfg_local, &catalog)
+            .plan_for_workers(&join, 1)
+            .unwrap();
+        let plan_4w = PhysicalPlanner::new(&cfg_dist, &catalog)
+            .plan_for_workers(&join, 4)
+            .unwrap();
+
+        assert!(
+            !contains_broadcast(&plan_4w),
+            "{logical_kind:?}: expected co-partitioned hash exchange, not broadcast:\n{}",
+            plan_4w.display_tree()
+        );
+        crate::distributed::verify_plan_layouts(&plan_4w, 4, &catalog)
+            .expect("flipped distributed hash join must satisfy strict layouts");
+
+        let PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            ..
+        } = find_hash_join(&plan_4w)
+        else {
+            unreachable!()
+        };
+        assert_eq!(*join_type, expected_dist_kind);
+        assert!(
+            contains_scan(right, "small") && contains_scan(left, "large"),
+            "{logical_kind:?}: expected smaller `small` on build (right) and `large` on probe (left):\n{}",
+            plan_4w.display_tree()
+        );
+
+        let expected_rows = sorted_rows(&plan_1w, &cfg_local, &catalog);
+        let actual_rows = sorted_rows(&plan_4w, &cfg_dist, &catalog);
+        assert!(!expected_rows.is_empty());
+        assert_eq!(plan_4w.schema(), plan_1w.schema());
+        assert_eq!(actual_rows, expected_rows);
+    }
+
+    // Sanity check: when left is already larger than right, do not flip.
+    let natural = logical_join(
+        large_scan,
+        small_scan,
+        JoinType::Inner,
+        vec![(
+            col_ref(large_schema.field(0)),
+            col_ref(small_schema.field(0)),
+        )],
+        None,
+    );
+    let plan_nat = PhysicalPlanner::new(&cfg_dist, &catalog)
+        .plan_for_workers(&natural, 4)
+        .unwrap();
+    let PhysicalPlan::HashJoin { left, right, .. } = find_hash_join(&plan_nat) else {
+        unreachable!()
+    };
+    assert!(contains_scan(left, "large") && contains_scan(right, "small"));
+}
