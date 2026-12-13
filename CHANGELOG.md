@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Uncorrelated scalar subquery joins (`JoinType::Single` with no join keys or residual predicate) now lazily append a `Vector::Constant` column directly onto the probe `BatchStream` without compacting probe batches, expanding flat scalar columns, or buffering through a `SpillableBatchBuffer`.
 - Whole-partition unordered decimal window aggregates (`AVG`, `SUM`, `MIN`, `MAX` with 0–2 integer partition keys) and their fused post-filters now run in parallel across drivers using radix-partitioned scatter, per-partition aggregation, and flat output emission, falling back to the sequential path when scatter memory is bounded.
 
 - Shared/managed Flocks separate pool operations from client sessions: operators configure physical resource limits (`--threads`, `--memory-limit`, optional recommended `--profile`) and elasticity (`--min-workers`, `--max-workers`, `--idle-secs`) via `goose serve` + `WorkerController` (or locally via `goose flock profiles/up/ls/status/down` and `pygoose.Flock`), while clients never specify sizing and simply join via `--flock <name>`, `mount ... remote "<name>"`, or `pygoose.connect(flock=...)` and leave at any time.

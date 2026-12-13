@@ -19,6 +19,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::hash::TableSet;
 use goose_vector::RowVector;
@@ -100,6 +101,39 @@ impl BatchCursor {
     }
 }
 
+#[derive(Clone, Default)]
+struct BatchTransform {
+    schema: Option<Arc<Schema>>,
+    appended_constants: Vec<ScalarValue>,
+    _reservations: Vec<Arc<MemoryReservation>>,
+}
+
+impl BatchTransform {
+    fn then(&self, after: &Self) -> Self {
+        let mut appended_constants = self.appended_constants.clone();
+        appended_constants.extend(after.appended_constants.iter().cloned());
+        let mut reservations = self._reservations.clone();
+        reservations.extend(after._reservations.iter().cloned());
+        Self {
+            schema: after.schema.clone().or_else(|| self.schema.clone()),
+            appended_constants,
+            _reservations: reservations,
+        }
+    }
+
+    fn apply(&self, batch: &mut RowVector) {
+        for value in &self.appended_constants {
+            batch.columns.push(Arc::new(Vector::new_constant(
+                value.clone(),
+                batch.num_rows,
+            )));
+        }
+        if let Some(schema) = &self.schema {
+            batch.schema = Arc::clone(schema);
+        }
+    }
+}
+
 /// Immutable CTE output. Each reference owns only its cursors and schema.
 /// Resident slots retain their original pool reservations and disk extents are shared.
 pub(crate) struct ReplayableBatches {
@@ -119,12 +153,16 @@ impl ReplayableBatches {
                 self.parts
                     .iter()
                     .cloned()
-                    .map(|c| (Segment::Indexed(c), None))
+                    .map(|c| (Segment::Indexed(c), BatchTransform::default()))
                     .collect(),
             ),
             batches: self.batches,
             rows: self.rows,
-            schema: Some(schema),
+            transform: BatchTransform {
+                schema: Some(schema),
+                appended_constants: Vec::new(),
+                _reservations: Vec::new(),
+            },
         }
     }
 }
@@ -133,10 +171,10 @@ impl ReplayableBatches {
 /// when streams are concatenated. The lock covers claiming an index, never reading it.
 #[derive(Default)]
 pub(crate) struct BatchStream {
-    segments: RwLock<VecDeque<(Segment, Option<Arc<Schema>>)>>,
+    segments: RwLock<VecDeque<(Segment, BatchTransform)>>,
     batches: usize,
     rows: usize,
-    schema: Option<Arc<Schema>>,
+    transform: BatchTransform,
 }
 
 impl BatchStream {
@@ -145,12 +183,15 @@ impl BatchStream {
         let mut batches = 0usize;
         let mut rows = 0usize;
         for stream in streams {
+            let stream_transform = stream.transform;
             segments.extend(
                 stream
                     .segments
                     .into_inner()
                     .into_iter()
-                    .map(|(segment, schema)| (segment, stream.schema.clone().or(schema))),
+                    .map(|(segment, seg_transform)| {
+                        (segment, seg_transform.then(&stream_transform))
+                    }),
             );
             batches = batches.saturating_add(stream.batches);
             rows = rows.saturating_add(stream.rows);
@@ -159,7 +200,7 @@ impl BatchStream {
             segments: RwLock::new(segments),
             batches,
             rows,
-            schema: None,
+            transform: BatchTransform::default(),
         }
     }
 
@@ -175,10 +216,13 @@ impl BatchStream {
             })
             .collect();
         Self {
-            segments: RwLock::new(VecDeque::from([(Segment::Memory(memory), None)])),
+            segments: RwLock::new(VecDeque::from([(
+                Segment::Memory(memory),
+                BatchTransform::default(),
+            )])),
             batches: count,
             rows,
-            schema: None,
+            transform: BatchTransform::default(),
         }
     }
 
@@ -202,14 +246,14 @@ impl BatchStream {
     ) -> exn::Result<ReplayableBatches, ExecError> {
         check()?;
         let replay_pool = buffer.pool.clone();
-        let has_pull = self
-            .segments
-            .read()
-            .iter()
-            .any(|(s, _)| matches!(s, Segment::Pull(_) | Segment::SharedPull(_)));
+        let needs_materialize = !self.transform.appended_constants.is_empty()
+            || self.segments.read().iter().any(|(s, t)| {
+                matches!(s, Segment::Pull(_) | Segment::SharedPull(_))
+                    || !t.appended_constants.is_empty()
+            });
         // Blocking operators already expose charged resident slots and immutable spill
-        // files. Only a one-shot pull source needs copying into a spillable buffer.
-        let stream = if has_pull {
+        // files. Pull sources and lazy column appends materialize into a spillable buffer.
+        let stream = if needs_materialize {
             self.into_buffer(buffer, check)?
         } else {
             self
@@ -261,18 +305,17 @@ impl BatchStream {
             rows: std::mem::take(rows),
             segments: RwLock::new(VecDeque::from([(
                 Segment::Memory(std::mem::take(slots)),
-                None,
+                BatchTransform::default(),
             )])),
-            schema: None,
+            transform: BatchTransform::default(),
         };
-        for (segment, schema) in self.segments.into_inner() {
+        for (segment, seg_transform) in self.segments.into_inner() {
             let Segment::Memory(batches) = segment else {
                 unreachable!()
             };
+            let combined = seg_transform.then(&self.transform);
             for mut slot in batches {
-                if let Some(schema) = self.schema.as_ref().or(schema.as_ref()) {
-                    slot.batch.schema = schema.clone();
-                }
+                combined.apply(&mut slot.batch);
                 rows += slot.batch.active_rows();
                 slots.push_back(slot);
                 if slots.len() == width {
@@ -288,11 +331,14 @@ impl BatchStream {
 
     pub(crate) fn from_pull(next: PullBatch) -> Self {
         Self {
-            segments: RwLock::new(VecDeque::from([(Segment::Pull(Mutex::new(next)), None)])),
+            segments: RwLock::new(VecDeque::from([(
+                Segment::Pull(Mutex::new(next)),
+                BatchTransform::default(),
+            )])),
             // A pull stream is consumed by one driver and has unknown result cardinality.
             batches: 1,
             rows: 0,
-            schema: None,
+            transform: BatchTransform::default(),
         }
     }
 
@@ -300,10 +346,13 @@ impl BatchStream {
     /// concurrently by multiple drivers with known batch/row counts.
     pub(crate) fn from_shared_pull(next: SharedPullBatch, batches: usize, rows: usize) -> Self {
         Self {
-            segments: RwLock::new(VecDeque::from([(Segment::SharedPull(next), None)])),
+            segments: RwLock::new(VecDeque::from([(
+                Segment::SharedPull(next),
+                BatchTransform::default(),
+            )])),
             batches,
             rows,
-            schema: None,
+            transform: BatchTransform::default(),
         }
     }
 
@@ -313,6 +362,13 @@ impl BatchStream {
 
     pub(crate) fn num_rows(&self) -> usize {
         self.rows
+    }
+
+    pub(crate) fn has_pull_segments(&self) -> bool {
+        self.segments
+            .read()
+            .iter()
+            .any(|(segment, _)| matches!(segment, Segment::Pull(_) | Segment::SharedPull(_)))
     }
 
     pub(crate) fn has_disk_segments(&self) -> bool {
@@ -328,7 +384,23 @@ impl BatchStream {
     }
 
     pub(crate) fn with_schema(mut self, schema: Arc<Schema>) -> Self {
-        self.schema = Some(schema);
+        self.transform.schema = Some(schema);
+        self
+    }
+
+    /// Lazily appends a constant scalar column to every yielded batch without
+    /// compacting, copying, or buffering the stream.
+    pub(crate) fn with_appended_constant(
+        mut self,
+        schema: Arc<Schema>,
+        value: ScalarValue,
+        reservation: Option<MemoryReservation>,
+    ) -> Self {
+        self.transform.appended_constants.push(value);
+        self.transform.schema = Some(schema);
+        if let Some(res) = reservation {
+            self.transform._reservations.push(Arc::new(res));
+        }
         self
     }
 
@@ -360,9 +432,7 @@ impl BatchStream {
         else {
             return Ok(None);
         };
-        if let Some(schema) = &self.schema {
-            batch.schema = Arc::clone(schema);
-        }
+        self.transform.apply(&mut batch);
         let reservation = match reservation {
             Some(reservation) => reservation,
             None => charge_batch(&batch, pool, label, None)?,
@@ -385,9 +455,7 @@ impl BatchStream {
         else {
             return Ok(None);
         };
-        if let Some(schema) = &self.schema {
-            batch.schema = Arc::clone(schema);
-        }
+        self.transform.apply(&mut batch);
         Ok(Some((batch, reservation)))
     }
 
@@ -396,7 +464,7 @@ impl BatchStream {
     pub(crate) fn memory_batches(&self) -> Option<Vec<RowVector>> {
         let segments = self.segments.read();
         let mut result = Vec::new();
-        for (segment, schema) in segments.iter() {
+        for (segment, seg_transform) in segments.iter() {
             let (slots, start) = match segment {
                 Segment::Memory(slots) => (slots, 0),
                 Segment::Indexed(BatchCursor {
@@ -406,11 +474,10 @@ impl BatchStream {
                 }) => (slots.as_ref(), *next),
                 _ => return None,
             };
+            let combined = seg_transform.then(&self.transform);
             for slot in slots.range(start..) {
                 let mut batch = slot.batch.clone();
-                if let Some(schema) = self.schema.as_ref().or(schema.as_ref()) {
-                    batch.schema = schema.clone();
-                }
+                combined.apply(&mut batch);
                 result.push(batch);
             }
         }
@@ -424,12 +491,10 @@ impl BatchStream {
         pool: Option<&Arc<MemoryPool>>,
         mut visit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        for (segment, segment_schema) in self.segments.read().iter() {
-            let schema = self.schema.as_ref().or(segment_schema.as_ref());
+        for (segment, seg_transform) in self.segments.read().iter() {
+            let combined = seg_transform.then(&self.transform);
             let mut visit = |mut batch: RowVector| {
-                if let Some(schema) = schema {
-                    batch.schema = Arc::clone(schema);
-                }
+                combined.apply(&mut batch);
                 visit(batch)
             };
             match segment {
@@ -459,8 +524,8 @@ impl BatchStream {
         check_cancelled: CheckCancelled<'_>,
     ) -> exn::Result<Option<BufferedBatch>, ExecError> {
         enum PopAction {
-            Indexed(BatchCursor, Option<Arc<Schema>>),
-            SharedPull(SharedPullBatch, Option<Arc<Schema>>),
+            Indexed(BatchCursor, BatchTransform),
+            SharedPull(SharedPullBatch, BatchTransform),
         }
 
         loop {
@@ -468,36 +533,34 @@ impl BatchStream {
                 let mut segments = self.segments.write();
                 match segments.front_mut() {
                     None => return Ok(None),
-                    Some((Segment::Memory(batches), schema)) => {
+                    Some((Segment::Memory(batches), seg_transform)) => {
                         if let Some(mut buffered) = batches.pop_front() {
-                            if let Some(schema) = schema {
-                                buffered.batch.schema = Arc::clone(schema);
-                            }
+                            seg_transform.apply(&mut buffered.batch);
                             return Ok(Some(buffered));
                         }
                     }
-                    Some((Segment::Pull(next), schema)) => {
+                    Some((Segment::Pull(next), seg_transform)) => {
                         if let Some(mut batch) = next.get_mut()(check_cancelled)? {
-                            if let Some(schema) = schema {
-                                batch.schema = Arc::clone(schema);
-                            }
+                            seg_transform.apply(&mut batch);
                             return Ok(Some(BufferedBatch {
                                 batch,
                                 reservation: None,
                             }));
                         }
                     }
-                    Some((Segment::SharedPull(next), schema)) => {
-                        break PopAction::SharedPull(Arc::clone(next), schema.clone());
+                    Some((Segment::SharedPull(next), seg_transform)) => {
+                        break PopAction::SharedPull(Arc::clone(next), seg_transform.clone());
                     }
-                    Some((Segment::Indexed(cursor), schema)) if cursor.next < cursor.end() => {
+                    Some((Segment::Indexed(cursor), seg_transform))
+                        if cursor.next < cursor.end() =>
+                    {
                         let claimed = cursor.clone();
                         cursor.next += 1;
-                        let schema = schema.clone();
+                        let seg_transform = seg_transform.clone();
                         if cursor.next == cursor.end() {
                             segments.pop_front();
                         }
-                        break PopAction::Indexed(claimed, schema);
+                        break PopAction::Indexed(claimed, seg_transform);
                     }
                     Some((Segment::Indexed(_), _)) => {}
                 }
@@ -505,11 +568,9 @@ impl BatchStream {
             };
 
             match action {
-                PopAction::SharedPull(next, schema) => {
+                PopAction::SharedPull(next, seg_transform) => {
                     if let Some(mut batch) = next(check_cancelled)? {
-                        if let Some(schema) = schema {
-                            batch.schema = schema;
-                        }
+                        seg_transform.apply(&mut batch);
                         return Ok(Some(BufferedBatch {
                             batch,
                             reservation: None,
@@ -523,7 +584,7 @@ impl BatchStream {
                         segments.pop_front();
                     }
                 }
-                PopAction::Indexed(cursor, schema) => {
+                PopAction::Indexed(cursor, seg_transform) => {
                     // The shared cursor already points past this frame. Keep the claimed index
                     // until decoding succeeds, so reclaiming memory cannot duplicate or skip rows.
                     let read = || cursor.read(cursor.next, pool.clone(), label);
@@ -536,9 +597,7 @@ impl BatchStream {
                         }
                         _ => read()?,
                     };
-                    if let Some(schema) = schema {
-                        slot.batch.schema = schema;
-                    }
+                    seg_transform.apply(&mut slot.batch);
                     return Ok(Some(slot));
                 }
             }
@@ -948,7 +1007,7 @@ impl SpillableBatchBuffer {
     pub(crate) fn finish(self) -> exn::Result<BatchStream, ExecError> {
         let mut segments = VecDeque::new();
         if !self.in_memory.is_empty() {
-            segments.push_back((Segment::Memory(self.in_memory), None));
+            segments.push_back((Segment::Memory(self.in_memory), BatchTransform::default()));
         }
         if let Some(writer) = self.writer {
             let reader = writer.finish().map_err(ExecError::from_io)?;
@@ -960,14 +1019,14 @@ impl SpillableBatchBuffer {
                     replay_pool: None,
                     next: 0,
                 }),
-                None,
+                BatchTransform::default(),
             ));
         }
         Ok(BatchStream {
             segments: RwLock::new(segments),
             batches: self.batches,
             rows: self.rows,
-            schema: None,
+            transform: BatchTransform::default(),
         })
     }
 }
@@ -1660,5 +1719,97 @@ mod tests {
         drop(stream);
         assert_eq!(pool.reserved_bytes(), 0);
         assert!(pool.peak_bytes() <= LIMIT);
+    }
+
+    #[test]
+    fn appended_constant_works_across_all_stream_consumers_and_releases_charge() {
+        let base_schema = batch(0, 2).schema;
+        let schema1 = Arc::new(base_schema.merge(&Schema::new(vec![Field::new(
+            "c1",
+            DataType::Float64,
+            true,
+        )])));
+        let schema2 =
+            Arc::new(schema1.merge(&Schema::new(vec![Field::new("c2", DataType::Utf8, true)])));
+
+        let pool = MemoryPool::unbounded();
+        let mut r1 = MemoryReservation::new(Some(pool.clone()), "c1");
+        r1.try_grow(1024).unwrap();
+        let mut r2 = MemoryReservation::new(Some(pool.clone()), "c2");
+        r2.try_grow(2048).unwrap();
+
+        let make_stream = |r1: Option<MemoryReservation>, r2: Option<MemoryReservation>| {
+            BatchStream::from_references(vec![batch(0, 3), batch(10, 2)])
+                .with_appended_constant(schema1.clone(), ScalarValue::Float64(42.5), r1)
+                .with_appended_constant(schema2.clone(), ScalarValue::Utf8("ok".to_string()), r2)
+        };
+
+        // memory_batches + visit_batches + reservation lifetime
+        let stream = make_stream(Some(r1), Some(r2));
+        assert_eq!(pool.reserved_bytes(), 3072);
+        let mem = stream.memory_batches().unwrap();
+        assert_eq!(mem.len(), 2);
+        assert_eq!(mem[0].schema, schema2);
+        assert!(matches!(mem[0].column(1).as_ref(), Vector::Constant(_)));
+        assert_eq!(mem[0].column(1).get_scalar(2), ScalarValue::Float64(42.5));
+        assert_eq!(
+            mem[1].column(2).get_scalar(1),
+            ScalarValue::Utf8("ok".to_string())
+        );
+        let mut visited = 0usize;
+        stream
+            .visit_batches(None, |b| {
+                assert_eq!(b.schema, schema2);
+                assert_eq!(b.column(1).get_scalar(0), ScalarValue::Float64(42.5));
+                visited += b.num_rows;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, 5);
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // concat preserves per-segment constants
+        let s_a = BatchStream::from_references(vec![batch(0, 2)]).with_appended_constant(
+            schema1.clone(),
+            ScalarValue::Float64(1.0),
+            None,
+        );
+        let s_b = BatchStream::from_references(vec![batch(10, 2)]).with_appended_constant(
+            schema1.clone(),
+            ScalarValue::Float64(2.0),
+            None,
+        );
+        let combined = BatchStream::concat([s_a, s_b]).into_batches().unwrap();
+        assert_eq!(combined.len(), 2);
+        assert_eq!(
+            combined[0].column(1).get_scalar(0),
+            ScalarValue::Float64(1.0)
+        );
+        assert_eq!(
+            combined[1].column(1).get_scalar(0),
+            ScalarValue::Float64(2.0)
+        );
+
+        // into_ordered_ranges + into_replayable
+        let ranges = make_stream(None, None).into_ordered_ranges(2);
+        assert_eq!(ranges.len(), 2);
+        let r0 = ranges[0].next_batch().unwrap().unwrap();
+        assert_eq!(r0.schema, schema2);
+        assert_eq!(
+            r0.column(2).get_scalar(0),
+            ScalarValue::Utf8("ok".to_string())
+        );
+
+        let buf = SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "replay");
+        let replayable = make_stream(None, None)
+            .into_replayable(buf, &|| Ok(()))
+            .unwrap();
+        let replayed = replayable.reader(schema2.clone()).into_batches().unwrap();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(
+            replayed[0].column(1).get_scalar(0),
+            ScalarValue::Float64(42.5)
+        );
     }
 }
