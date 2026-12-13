@@ -1780,7 +1780,10 @@ fn failed_hash_index_build_returns_the_collector_charge() {
         OperatorMetrics::new_arc(),
         1,
         Some(pool.clone()),
-        Some(&mut collector),
+        Some(super::InputCharge {
+            reservation: &mut collector,
+            retained: true,
+        }),
         &[],
     );
     let error = result
@@ -1793,6 +1796,208 @@ fn failed_hash_index_build_returns_the_collector_charge() {
         batches[0].column(0).get_scalar(511),
         ScalarValue::Int64(511)
     );
+    drop(collector);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn retained_multi_batch_concat_reserves_co_resident_buffers_before_allocating() {
+    use crate::memory_pool::estimate_batches_bytes;
+
+    // Mirror Q09's `orders` build shape: multiple batches, key column pruned from output,
+    // payload column kept. When the caller retains `batches` for Grace-spill fallback,
+    // concatenating kept + pruned-key columns allocates a full second copy while `batches`
+    // stays pinned in memory. Even with `JoinType::Cross` (no lookup table), the pool must
+    // reject the build BEFORE concatenation if `input_bytes + concat_bytes > limit`.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let batches: Vec<RowVector> = (0..4)
+        .map(|b| {
+            let base = (b * 4096) as i64;
+            let ks: Vec<ScalarValue> = (0..4096).map(|i| ScalarValue::Int64(base + i)).collect();
+            let vs: Vec<ScalarValue> = (0..4096)
+                .map(|i| ScalarValue::Int32((base + i) as i32))
+                .collect();
+            RowVector::new(
+                schema.clone(),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+                    Arc::new(Vector::from_scalars(&DataType::Int32, &vs).unwrap()),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let input_bytes = estimate_batches_bytes(&batches);
+    // 1.75x `input_bytes`: holds the raw build batches plus the largest single column
+    // in flight (`k` = 2/3 of row width -> ~1.67x) when `batches` is moved (`retained = false`),
+    // but cannot hold both pinned `batches` and all concatenated copies (`~2.0x`) simultaneously.
+    let limit = input_bytes + input_bytes * 3 / 4;
+    let pool = MemoryPool::new(limit);
+    let mut collector = MemoryReservation::new(Some(pool.clone()), "TestCollector");
+    collector.try_grow(input_bytes).unwrap();
+
+    // Case 1: Cross join (no lookup index at all) still needs `input + concat_kept` when
+    // keeping all columns under `retained = true`.
+    let err = HashJoinTable::build_with_input_charge(
+        batches.clone(),
+        schema.clone(),
+        &[],
+        JoinType::Cross,
+        None,
+        OperatorMetrics::new_arc(),
+        2,
+        Some(pool.clone()),
+        Some(super::InputCharge {
+            reservation: &mut collector,
+            retained: true,
+        }),
+        &[],
+    )
+    .err()
+    .expect("retained multi-batch concat must fail before exceeding the pool limit");
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(collector.bytes(), input_bytes);
+    assert_eq!(pool.reserved_bytes(), input_bytes);
+    assert!(pool.peak_bytes() <= limit);
+
+    // Case 2: Inner join with pruned key (`right_output_indices = Some(&[1])`) must also
+    // include the pruned key column's concatenated buffer in `concat_peak`, rejecting before
+    // allocating `v` + `k` on top of pinned `batches`.
+    let err = HashJoinTable::build_with_input_charge(
+        batches.clone(),
+        schema.clone(),
+        &[col("k")],
+        JoinType::Inner,
+        Some(&[1]),
+        OperatorMetrics::new_arc(),
+        2,
+        Some(pool.clone()),
+        Some(super::InputCharge {
+            reservation: &mut collector,
+            retained: true,
+        }),
+        &[],
+    )
+    .err()
+    .expect("retained multi-batch build with pruned key must fail cleanly into Grace spill");
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(collector.bytes(), input_bytes);
+    assert_eq!(pool.reserved_bytes(), input_bytes);
+    assert!(pool.peak_bytes() <= limit);
+
+    // Case 3: When the caller moves `batches` (`retained = false`, e.g. Grace partition load),
+    // columns drain one at a time, so the Cross join with `1.5x` budget succeeds cleanly.
+    drop(collector);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let mut load_res = MemoryReservation::new(Some(pool.clone()), "GraceLoad");
+    load_res.try_grow(input_bytes).unwrap();
+    let table = HashJoinTable::build_with_input_charge(
+        batches,
+        schema,
+        &[],
+        JoinType::Cross,
+        None,
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        Some(super::InputCharge {
+            reservation: &mut load_res,
+            retained: false,
+        }),
+        &[],
+    )
+    .expect("moved multi-batch build frees columns one at a time and fits in 1.5x budget");
+    drop(table);
+    drop(load_res);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn retained_multi_batch_lookup_accounts_for_pinned_input_bytes() {
+    use crate::memory_pool::estimate_batches_bytes;
+
+    // Verify that even when `input_bytes + concat_bytes` fits, `Lookup::build_reserved`
+    // still accounts for `pinned_input_bytes` still held by the caller until `Ok` returns.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let batches: Vec<RowVector> = (0..4)
+        .map(|b| {
+            let base = (b * 4096) as i64;
+            // Sparse keys so Lookup uses hashed storage rather than a tiny direct array.
+            let ks: Vec<ScalarValue> = (0..4096)
+                .map(|i| ScalarValue::Int64((base + i) * 100_003))
+                .collect();
+            let vs: Vec<ScalarValue> = (0..4096)
+                .map(|i| ScalarValue::Int32((base + i) as i32))
+                .collect();
+            RowVector::new(
+                schema.clone(),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+                    Arc::new(Vector::from_scalars(&DataType::Int32, &vs).unwrap()),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let input_bytes = estimate_batches_bytes(&batches);
+
+    // Measure the final in-memory table size (payload + lookup) under an unbounded pool.
+    let unbounded = MemoryPool::unbounded();
+    let probe_ht = HashJoinTable::build_with_input_charge(
+        batches.clone(),
+        schema.clone(),
+        &[col("k")],
+        JoinType::Inner,
+        Some(&[1]),
+        OperatorMetrics::new_arc(),
+        1,
+        Some(unbounded.clone()),
+        None,
+        &[],
+    )
+    .unwrap();
+    let table_bytes = probe_ht._reservation.bytes();
+    drop(probe_ht);
+
+    // Choose a limit that fits `input_bytes + concat_bytes` AND fits `table_bytes` alone,
+    // but CANNOT fit `pinned_input_bytes + table_bytes` simultaneously.
+    let limit = (input_bytes * 2 + 64 * 1024).max(table_bytes + 64 * 1024);
+    assert!(
+        limit < input_bytes + table_bytes,
+        "test requires pinned_input + table ({}) > limit ({limit})",
+        input_bytes + table_bytes
+    );
+    let pool = MemoryPool::new(limit);
+    let mut collector = MemoryReservation::new(Some(pool.clone()), "TestCollector");
+    collector.try_grow(input_bytes).unwrap();
+
+    let err = HashJoinTable::build_with_input_charge(
+        batches.clone(),
+        schema,
+        &[col("k")],
+        JoinType::Inner,
+        Some(&[1]),
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        Some(super::InputCharge {
+            reservation: &mut collector,
+            retained: true,
+        }),
+        &[],
+    )
+    .err()
+    .expect("lookup build must include pinned_input_bytes while caller retains batches");
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(collector.bytes(), input_bytes);
+    assert_eq!(pool.reserved_bytes(), input_bytes);
+    assert!(pool.peak_bytes() <= limit);
     drop(collector);
     assert_eq!(pool.reserved_bytes(), 0);
 }

@@ -28,6 +28,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 pub(crate) use assemble::take_with_null_sentinel;
+pub(crate) use build::InputCharge;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;

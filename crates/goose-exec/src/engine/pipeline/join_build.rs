@@ -385,7 +385,12 @@ pub(super) fn build_one_join(
             Arc::clone(&join_metrics),
             ctx.config.num_drivers,
             build_pool,
-            input_charge.as_mut(),
+            input_charge
+                .as_mut()
+                .map(|reservation| crate::operators::hash_join::InputCharge {
+                    reservation,
+                    retained: retain_for_grace,
+                }),
             null_equals_null,
         )
     };

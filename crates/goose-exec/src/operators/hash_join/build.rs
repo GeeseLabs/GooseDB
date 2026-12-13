@@ -525,6 +525,97 @@ fn compact_batches_fast(batches: Vec<RowVector>, drivers: usize) -> Vec<RowVecto
         .collect()
 }
 
+fn should_use_column_parallel(
+    col_vecs: &[Vec<Arc<Vector>>],
+    out_schema: &Schema,
+    orig_cols: &[usize],
+    num_batches: usize,
+    total_rows: usize,
+    drivers: usize,
+) -> bool {
+    let workers = MorselThreadPool::effective_workers(total_rows, 8, drivers).min(orig_cols.len());
+    let all_within_parallel = (0..orig_cols.len())
+        .all(|slot| supports_within_column_parallel(&out_schema.field(slot).data_type));
+    workers > 1
+        && (!all_within_parallel || num_batches < workers)
+        && orig_cols.iter().all(|&col| {
+            col_vecs[col]
+                .iter()
+                .all(|v| matches!(v.as_ref(), Vector::Flat(_)))
+        })
+}
+
+fn estimate_column_concat_bytes(
+    dt: &DataType,
+    col_vecs: &[Arc<Vector>],
+    total_rows: usize,
+) -> usize {
+    if total_rows == 0 || col_vecs.is_empty() {
+        return 0;
+    }
+    let nulls = if col_vecs.iter().any(|v| v.may_have_nulls()) {
+        total_rows.div_ceil(8)
+    } else {
+        0
+    };
+    match dt {
+        DataType::Null => 0,
+        DataType::Boolean => total_rows.div_ceil(8).saturating_add(nulls),
+        // `concat_utf8_parallel` / `Vector::concat` reuse existing `Arc<StringBuffer>` slabs,
+        // so newly allocated memory is the descriptor array (`StringView` = 16 B) plus nulls.
+        DataType::Utf8 | DataType::Binary => total_rows
+            .saturating_mul(std::mem::size_of::<StringView>())
+            .saturating_add(nulls),
+        dt if !dt.is_variable_width() => total_rows
+            .saturating_mul(dt.nominal_byte_width())
+            .saturating_add(nulls),
+        _ => {
+            let mut seen = goose_ir::hash::TableSet::default();
+            let mut bytes = 0usize;
+            for v in col_vecs {
+                v.visit_allocations(&mut |id, len| {
+                    if seen.insert(id) {
+                        bytes = bytes.saturating_add(len);
+                    }
+                });
+            }
+            bytes.max(total_rows.saturating_mul(dt.nominal_byte_width()))
+        }
+    }
+}
+
+fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>>) -> usize {
+    let mut seen = goose_ir::hash::TableSet::default();
+    let mut total = 0usize;
+    for vec in vecs {
+        if let Vector::Flat(FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }) =
+            vec.as_ref()
+        {
+            for buf in buffers.iter() {
+                buf.visit_allocation(&mut |id, bytes| {
+                    if seen.insert(id) {
+                        total = total.saturating_add(bytes);
+                    }
+                });
+            }
+        }
+    }
+    total
+}
+
+fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>>) -> usize {
+    let mut seen = goose_ir::hash::TableSet::default();
+    let mut total = 0usize;
+    for vec in vecs {
+        vec.visit_allocations(&mut |id, bytes| {
+            if seen.insert(id) {
+                total = total.saturating_add(bytes);
+            }
+        });
+    }
+    total
+}
+
 fn concat_projected_columns_owned(
     col_vecs: &mut [Vec<Arc<Vector>>],
     out_schema: Arc<Schema>,
@@ -539,15 +630,14 @@ fn concat_projected_columns_owned(
     // tables with mixed Flat/Dictionary inputs without multiplying dictionary workspaces). This
     // also frees each column's input buffers immediately after concatenation so peak memory adds
     // only one column in flight instead of duplicating the entire build table.
-    let all_within_parallel = (0..orig_cols.len())
-        .all(|slot| supports_within_column_parallel(&out_schema.field(slot).data_type));
-    let use_column_parallel = workers > 1
-        && (!all_within_parallel || num_batches < workers)
-        && orig_cols.iter().all(|&col| {
-            col_vecs[col]
-                .iter()
-                .all(|v| matches!(v.as_ref(), Vector::Flat(_)))
-        });
+    let use_column_parallel = should_use_column_parallel(
+        col_vecs,
+        &out_schema,
+        orig_cols,
+        num_batches,
+        total_rows,
+        drivers,
+    );
     let cols = if use_column_parallel {
         let slots: Vec<Mutex<Vec<Arc<Vector>>>> = orig_cols
             .iter()
@@ -942,21 +1032,39 @@ fn try_build_existence_int_bitset(
     }))
 }
 
+/// Caller's build-input memory reservation passed into `HashJoinTable::build_with_input_charge`.
+///
+/// Set `retained = true` when the caller keeps its own handle to `batches` (e.g., for Grace-spill
+/// fallback if the in-memory build exceeds the pool limit) so transient copies and the lookup
+/// table account for the pinned input buffers.
+pub(crate) struct InputCharge<'a> {
+    pub(crate) reservation: &'a mut MemoryReservation,
+    pub(crate) retained: bool,
+}
+
 /// Borrows a collector's charge while attempting to build an index. Keeping the
 /// loan reserved until success makes rollback atomic even under parallel builds.
 struct BuildCharge<'a> {
     reservation: Option<MemoryReservation>,
     lender: Option<&'a mut MemoryReservation>,
     loan_bytes: usize,
+    input_retained: bool,
 }
 
 impl<'a> BuildCharge<'a> {
     fn new(
         pool: Option<Arc<MemoryPool>>,
-        mut lender: Option<&'a mut MemoryReservation>,
+        input_charge: Option<InputCharge<'a>>,
         input_bytes: usize,
     ) -> exn::Result<Self, ExecError> {
         let mut reservation = MemoryReservation::new(pool, "HashJoinBuild");
+        let (mut lender, input_retained) = match input_charge {
+            Some(InputCharge {
+                reservation,
+                retained,
+            }) => (Some(reservation), retained),
+            None => (None, false),
+        };
         let loan_bytes = if let Some(lender) = lender.as_deref_mut() {
             let loan = lender.bytes().min(input_bytes);
             reservation.take_charge(lender, input_bytes)?;
@@ -969,11 +1077,12 @@ impl<'a> BuildCharge<'a> {
             reservation: Some(reservation),
             lender,
             loan_bytes,
+            input_retained,
         })
     }
 
-    fn bytes(&self) -> usize {
-        self.reservation.as_ref().expect("build charge").bytes()
+    fn retains_input(&self) -> bool {
+        self.input_retained
     }
 
     fn resize(&mut self, bytes: usize) -> exn::Result<(), ExecError> {
@@ -1091,7 +1200,7 @@ impl HashJoinTable {
         metrics: Arc<OperatorMetrics>,
         drivers: usize,
         memory_pool: Option<Arc<MemoryPool>>,
-        input_charge: Option<&mut MemoryReservation>,
+        input_charge: Option<InputCharge<'_>>,
         null_equals_null: &[bool],
     ) -> exn::Result<Self, ExecError> {
         let drivers = drivers.max(1).min(MorselThreadPool::global().num_workers());
@@ -1154,6 +1263,27 @@ impl HashJoinTable {
                 "Hash join build has too many rows for its row IDs",
             )));
         }
+        let needs_compact = batches.iter().any(|b| b.selection.is_some());
+        let compacted_extra_bytes = if needs_compact && reservation.retains_input() {
+            let est: usize = batches
+                .iter()
+                .filter(|b| b.selection.is_some())
+                .map(|b| {
+                    let active = b.active_rows();
+                    if b.num_rows == 0 || active == 0 {
+                        0
+                    } else {
+                        b.approx_memory_bytes()
+                            .saturating_mul(active)
+                            .div_ceil(b.num_rows)
+                    }
+                })
+                .sum();
+            reservation.resize(input_bytes.saturating_add(est))?;
+            est
+        } else {
+            0
+        };
         let compacted = {
             let _phase = goose_ir::timeline::phase("compact input");
             compact_batches_fast(batches, drivers)
@@ -1197,6 +1327,7 @@ impl HashJoinTable {
         // column-by-column. Bare-column keys either reuse `build_batch` or drain directly
         // from `col_vecs` without keeping the full `compacted` table alive.
         let mut pre_eval_keys: Vec<Option<Arc<Vector>>> = vec![None; key_ordinals.len()];
+        let mut pre_eval_bytes = 0usize;
         if needs_keys && key_ordinals.iter().any(Option::is_none) {
             let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
             let pool = MorselThreadPool::global();
@@ -1218,6 +1349,12 @@ impl HashJoinTable {
                     let refs: Vec<&Vector> = parts.iter().map(|v| v.as_ref()).collect();
                     Arc::new(concat_column_fast(&dt, &refs, n, drivers)?)
                 };
+                pre_eval_bytes = pre_eval_bytes.saturating_add(deduplicated_vector_bytes([&vec]));
+                reservation.resize(
+                    input_bytes
+                        .saturating_add(compacted_extra_bytes)
+                        .saturating_add(pre_eval_bytes),
+                )?;
                 pre_eval_keys[ki] = Some(vec);
             }
         }
@@ -1268,6 +1405,55 @@ impl HashJoinTable {
                 &kept_orig,
                 &extra_key_cols,
             );
+            // Reserve transient concatenation buffers before allocating so bounded pools fail
+            // cleanly into Grace spill instead of overshooting physical RAM.
+            let mut concat_bytes = 0usize;
+            let mut max_col_bytes = 0usize;
+            for &orig in kept_orig.iter().chain(extra_key_cols.iter()) {
+                let col_bytes = estimate_column_concat_bytes(
+                    &build_schema.field(orig).data_type,
+                    &col_vecs[orig],
+                    n,
+                );
+                concat_bytes = concat_bytes.saturating_add(col_bytes);
+                max_col_bytes = max_col_bytes.max(col_bytes);
+            }
+            let use_col_parallel = !kept_orig.is_empty()
+                && should_use_column_parallel(
+                    &col_vecs,
+                    &kept_schema,
+                    &kept_orig,
+                    num_batches,
+                    n,
+                    drivers,
+                );
+            let concat_peak = if reservation.retains_input() {
+                // Caller retains `batches` (`input_bytes`), so every concatenated output and
+                // pruned-key column co-exists with the raw input until `build_with_input_charge`
+                // returns `Ok` and the caller drops `build_batches`.
+                let active_copy = if compacted_extra_bytes == 0 {
+                    concat_bytes
+                } else if use_col_parallel {
+                    compacted_extra_bytes.saturating_add(concat_bytes)
+                } else {
+                    compacted_extra_bytes
+                        .max(concat_bytes)
+                        .saturating_add(max_col_bytes)
+                };
+                input_bytes
+                    .saturating_add(active_copy)
+                    .saturating_add(pre_eval_bytes)
+            } else if use_col_parallel {
+                input_bytes
+                    .saturating_add(concat_bytes)
+                    .saturating_add(pre_eval_bytes)
+            } else {
+                input_bytes
+                    .max(concat_bytes)
+                    .saturating_add(max_col_bytes)
+                    .saturating_add(pre_eval_bytes)
+            };
+            reservation.resize(concat_peak)?;
             let build_batch = {
                 let _phase = goose_ir::timeline::phase("copy build columns");
                 if kept_orig.is_empty() {
@@ -1315,7 +1501,28 @@ impl HashJoinTable {
         let payload_bytes = build_batch
             .approx_memory_bytes()
             .saturating_add(matched_bytes);
-        reservation.resize(payload_bytes.max(reservation.bytes()))?;
+        let extra_key_bytes =
+            deduplicated_vector_bytes(extra_key_map.values().chain(pre_eval_keys.iter().flatten()));
+        // When the caller retains `batches` for Grace-spill fallback, input buffers not shared
+        // with `build_batch` / `extra_key_map` remain pinned in RAM through
+        // `Lookup::build_reserved`.
+        let pinned_input_bytes = if !reservation.retains_input() {
+            0
+        } else if num_batches == 1 && !needs_compact {
+            let reused =
+                deduplicated_vector_bytes(build_batch.columns.iter().chain(extra_key_map.values()));
+            input_bytes.saturating_sub(reused)
+        } else {
+            let shared_strings = shared_string_buffer_bytes(
+                build_batch.columns.iter().chain(extra_key_map.values()),
+            );
+            input_bytes.saturating_sub(shared_strings)
+        };
+        reservation.resize(
+            pinned_input_bytes
+                .saturating_add(payload_bytes)
+                .saturating_add(extra_key_bytes),
+        )?;
 
         let matched_build = if super::emits_build_after_probe(join_type) {
             super::alloc_unmatched_flags(n, drivers)
@@ -1376,7 +1583,13 @@ impl HashJoinTable {
                 drivers,
                 max_direct_bytes,
                 null_equals_null,
-                |bytes| reservation.resize(payload_bytes.saturating_add(bytes)),
+                |bytes| {
+                    reservation.resize(
+                        pinned_input_bytes
+                            .saturating_add(payload_bytes)
+                            .saturating_add(bytes),
+                    )
+                },
             )?
         };
         let index = (!lookup.is_all_null_single_int()).then_some(lookup);

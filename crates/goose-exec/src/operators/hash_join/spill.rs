@@ -1039,7 +1039,10 @@ fn execute_single_partition(
                     Arc::clone(&params.metrics),
                     params.drivers,
                     params.memory_pool.clone(),
-                    Some(&mut load_res),
+                    Some(super::InputCharge {
+                        reservation: &mut load_res,
+                        retained: false,
+                    }),
                     &params.null_equals_null,
                 ) {
                     Ok(table) => Some(table),
