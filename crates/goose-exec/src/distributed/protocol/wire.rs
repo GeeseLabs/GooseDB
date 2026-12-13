@@ -611,6 +611,9 @@ pub enum WireMessage {
         stage_scans: Vec<EncodedStageScan>,
         outgoing: Option<OutgoingExchange>,
         incoming_shuffle: Option<ObjectStoreShuffleSpec>,
+        /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
+        /// the listed exchange IDs so a stage can mix offloaded and direct-TCP inputs.
+        incoming_object_store_exchanges: Vec<u64>,
         incoming_exchanges: Vec<IncomingExchangeSpec>,
         split_policy: Option<StageSplitPolicy>,
         memory_limit_bytes: Option<u64>,
@@ -698,6 +701,9 @@ pub enum WireMessage {
         stage_scans: Vec<EncodedStageScan>,
         sink_credentials: Vec<goose_vector::WireGrantEntry>,
         incoming_shuffle: Option<ObjectStoreShuffleSpec>,
+        /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
+        /// the listed exchange IDs so a sink stage can mix offloaded and direct-TCP inputs.
+        incoming_object_store_exchanges: Vec<u64>,
         incoming_exchanges: Vec<IncomingExchangeSpec>,
         split_policy: Option<StageSplitPolicy>,
         memory_limit_bytes: Option<u64>,
@@ -758,6 +764,24 @@ pub enum WireMessage {
     /// credit window is saturated, freeing RPC worker threads while producers yield and retry.
     PushShuffleBackpressure {
         retry_micros: u32,
+    },
+    /// Tier-1 object-store shuffle coalescing task merging a group of committed producer
+    /// segments into one coalesced segment without decoding row payloads.
+    CoalesceShuffleSegments {
+        job_id: u64,
+        exchange_id: u64,
+        output_attempt: u64,
+        output_fragment: u32,
+        num_buckets: u16,
+        bucket_owners: Vec<u16>,
+        input_runs: Vec<ChunkRun>,
+        object_store: ObjectStoreShuffleSpec,
+        memory_limit_bytes: Option<u64>,
+        deadline: goose_vector::QueryDeadline,
+    },
+    /// Committed chunk runs produced by one Tier-1 object-store shuffle coalescing task.
+    CoalescedShuffleResult {
+        runs: Vec<ChunkRun>,
     },
 }
 
@@ -1435,7 +1459,8 @@ impl WireMessage {
 
     pub(in crate::distributed) fn stage_identity(&self) -> Option<(u64, u64)> {
         match self {
-            Self::RunCompactionTask { job_id, .. } => Some((*job_id, 0)),
+            Self::RunCompactionTask { job_id, .. }
+            | Self::CoalesceShuffleSegments { job_id, .. } => Some((*job_id, 0)),
             Self::RunStage {
                 job_id, stage_id, ..
             }
@@ -1535,6 +1560,8 @@ impl WireMessage {
     pub(crate) const RESULT_BATCH_TAG: u8 = 76;
     const RESULT_CREDIT_TAG: u8 = 77;
     const STOP_RESULT_STREAM_TAG: u8 = 78;
+    const COALESCE_SHUFFLE_SEGMENTS_TAG: u8 = 86;
+    const COALESCED_SHUFFLE_RESULT_TAG: u8 = 87;
 
     pub(crate) fn decode_owned(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
@@ -1781,6 +1808,7 @@ impl WireMessage {
                 stage_scans,
                 outgoing,
                 incoming_shuffle,
+                incoming_object_store_exchanges,
                 incoming_exchanges,
                 split_policy,
                 memory_limit_bytes,
@@ -1797,6 +1825,7 @@ impl WireMessage {
                 write_stage_scans(&mut w, stage_scans);
                 write_outgoing_exchange(&mut w, outgoing);
                 write_object_store_shuffle(&mut w, incoming_shuffle);
+                w.write_slice(incoming_object_store_exchanges, |w, &eid| w.u64(eid));
                 write_incoming_exchanges(&mut w, incoming_exchanges);
                 w.bool(*stream_results);
                 write_stage_tail(
@@ -1970,6 +1999,7 @@ impl WireMessage {
                 stage_scans,
                 sink_credentials,
                 incoming_shuffle,
+                incoming_object_store_exchanges,
                 incoming_exchanges,
                 split_policy,
                 memory_limit_bytes,
@@ -1987,6 +2017,7 @@ impl WireMessage {
                 write_stage_scans(&mut w, stage_scans);
                 write_storage_credentials(&mut w, sink_credentials);
                 write_object_store_shuffle(&mut w, incoming_shuffle);
+                w.write_slice(incoming_object_store_exchanges, |w, &eid| w.u64(eid));
                 write_incoming_exchanges(&mut w, incoming_exchanges);
                 write_stage_tail(
                     &mut w,
@@ -2079,6 +2110,35 @@ impl WireMessage {
             WireMessage::PushShuffleBackpressure { retry_micros } => {
                 w.u8(Self::PUSH_SHUFFLE_BACKPRESSURE_TAG);
                 w.u32(*retry_micros);
+            }
+            WireMessage::CoalesceShuffleSegments {
+                job_id,
+                exchange_id,
+                output_attempt,
+                output_fragment,
+                num_buckets,
+                bucket_owners,
+                input_runs,
+                object_store,
+                memory_limit_bytes,
+                deadline,
+            } => {
+                w.u8(Self::COALESCE_SHUFFLE_SEGMENTS_TAG);
+                w.u64(*job_id);
+                w.u64(*exchange_id);
+                w.u64(*output_attempt);
+                w.u32(*output_fragment);
+                w.u16(*num_buckets);
+                w.write_slice(bucket_owners, |w, &o| w.u16(o));
+                w.write_slice(input_runs, write_run);
+                w.str(&object_store.shuffle_uri);
+                write_storage_credentials(&mut w, &object_store.credentials);
+                w.opt_u64(*memory_limit_bytes);
+                w.opt_u64(deadline.remaining_ms());
+            }
+            WireMessage::CoalescedShuffleResult { runs } => {
+                w.u8(Self::COALESCED_SHUFFLE_RESULT_TAG);
+                w.write_slice(runs, write_run);
             }
         }
         if self.carries_layout() {
@@ -2201,6 +2261,7 @@ impl WireMessage {
                 let stage_scans = read_stage_scans(&mut r)?;
                 let outgoing = read_outgoing_exchange(&mut r)?;
                 let incoming_shuffle = read_object_store_shuffle(&mut r)?;
+                let incoming_object_store_exchanges = r.read_vec(BufReader::u64)?;
                 let incoming_exchanges = read_incoming_exchanges(&mut r)?;
                 let stream_results = match r.u8()? {
                     0 => false,
@@ -2225,6 +2286,7 @@ impl WireMessage {
                     stage_scans,
                     outgoing,
                     incoming_shuffle,
+                    incoming_object_store_exchanges,
                     incoming_exchanges,
                     split_policy: tail.split_policy,
                     memory_limit_bytes: tail.memory_limit_bytes,
@@ -2441,6 +2503,7 @@ impl WireMessage {
                 let stage_scans = read_stage_scans(&mut r)?;
                 let sink_credentials = read_storage_credentials(&mut r)?;
                 let incoming_shuffle = read_object_store_shuffle(&mut r)?;
+                let incoming_object_store_exchanges = r.read_vec(BufReader::u64)?;
                 let incoming_exchanges = read_incoming_exchanges(&mut r)?;
                 let tail = read_stage_tail(&mut r)?;
                 Ok(WireMessage::RunSinkStage {
@@ -2453,6 +2516,7 @@ impl WireMessage {
                     stage_scans,
                     sink_credentials,
                     incoming_shuffle,
+                    incoming_object_store_exchanges,
                     incoming_exchanges,
                     split_policy: tail.split_policy,
                     memory_limit_bytes: tail.memory_limit_bytes,
@@ -2518,6 +2582,37 @@ impl WireMessage {
             }),
             Self::PUSH_SHUFFLE_BACKPRESSURE_TAG => Ok(WireMessage::PushShuffleBackpressure {
                 retry_micros: r.u32()?,
+            }),
+            Self::COALESCE_SHUFFLE_SEGMENTS_TAG => {
+                let job_id = r.u64()?;
+                let exchange_id = r.u64()?;
+                let output_attempt = r.u64()?;
+                let output_fragment = r.u32()?;
+                let num_buckets = r.u16()?;
+                let bucket_owners = r.read_vec(BufReader::u16)?;
+                let input_runs = r.read_vec(read_run)?;
+                let shuffle_uri = r.str()?;
+                let credentials = read_storage_credentials(&mut r)?;
+                let memory_limit_bytes = r.opt_u64()?;
+                let deadline = goose_vector::QueryDeadline::after_ms(r.opt_u64()?);
+                Ok(WireMessage::CoalesceShuffleSegments {
+                    job_id,
+                    exchange_id,
+                    output_attempt,
+                    output_fragment,
+                    num_buckets,
+                    bucket_owners,
+                    input_runs,
+                    object_store: ObjectStoreShuffleSpec {
+                        shuffle_uri,
+                        credentials,
+                    },
+                    memory_limit_bytes,
+                    deadline,
+                })
+            }
+            Self::COALESCED_SHUFFLE_RESULT_TAG => Ok(WireMessage::CoalescedShuffleResult {
+                runs: r.read_vec(read_run)?,
             }),
             t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
                 "Unknown WireMessage tag {t}"

@@ -115,6 +115,12 @@ struct TcpExecEnv<'a> {
 }
 
 impl TcpExecEnv<'_> {
+    fn effective_worker_memory_limit_bytes(&self) -> Option<u64> {
+        self.config
+            .remote_stage_memory_limit_bytes
+            .map(|n| n as u64)
+            .or(self.memory_limit_bytes)
+    }
     fn direct_exchange_budget(&self) -> u64 {
         // Bound a direct in-memory transfer even when all workers have ample inbox space.
         const MAX_DIRECT_EXCHANGE_BYTES: u64 = 256 << 20;

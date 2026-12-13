@@ -842,6 +842,182 @@ impl Segment {
     }
 }
 
+/// Parameters describing one Tier-1 raw-frame coalescing task over committed object-store segments.
+pub(super) struct CoalesceRequest<'a> {
+    pub(super) store: &'a Arc<dyn ShuffleStore>,
+    pub(super) job: u64,
+    pub(super) input_runs: &'a [ChunkRun],
+    pub(super) output_attempt: u64,
+    pub(super) output_fragment: u32,
+    pub(super) num_buckets: u16,
+    pub(super) bucket_owners: &'a [u16],
+    pub(super) pool: &'a Arc<MemoryPool>,
+    pub(super) cancelled: &'a std::sync::atomic::AtomicBool,
+}
+
+/// Re-packs a subset of committed producer segments into one coalesced object-store segment
+/// without decoding or re-compressing row payloads.
+///
+/// Each input segment is read sequentially in offset-sorted `WINDOW`-sized batches and fed
+/// directly into [`Publisher::open_with_owners`], grouping frames contiguously per consumer
+/// owner so downstream consumers open `O(sqrt(N))` coalesced segments instead of `N` raw ones.
+pub(super) fn coalesce_segments(
+    req: CoalesceRequest<'_>,
+) -> Result<Vec<ChunkRun>, DistributedError> {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    let CoalesceRequest {
+        store,
+        job,
+        input_runs,
+        output_attempt,
+        output_fragment,
+        num_buckets,
+        bucket_owners,
+        pool,
+        cancelled,
+    } = req;
+    if input_runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let buckets = usize::from(num_buckets.max(1));
+    let mut by_segment: BTreeMap<(u64, u32), Vec<ChunkRun>> = BTreeMap::new();
+    for &run in input_runs {
+        if run.count > 0 {
+            by_segment
+                .entry((run.attempt, run.fragment))
+                .or_default()
+                .push(run);
+        }
+    }
+    if by_segment.is_empty() {
+        return Ok(Vec::new());
+    }
+    let directories = pool.child(directory_budget(pool.limit_bytes()));
+    let prefix_bytes = index_prefix_budget(&directories);
+    let ordered_segments: Vec<((u64, u32), Vec<ChunkRun>)> = by_segment.into_iter().collect();
+    let prefix_reqs: Vec<_> = ordered_segments
+        .iter()
+        .map(|(_, runs)| {
+            (
+                segment_id(job, runs[0]),
+                prefix_bytes,
+                store.request_observer(),
+            )
+        })
+        .collect();
+    let prefixes = store
+        .segment_index_prefixes(&prefix_reqs, ordered_segments.len().clamp(1, 16))
+        .map_err(|e| DistributedError::from_io_value(&e))?;
+
+    let fallback_owners;
+    let owners: &[u16] = if bucket_owners.len() == buckets {
+        bucket_owners
+    } else {
+        fallback_owners = vec![0u16; buckets];
+        &fallback_owners
+    };
+    let mut publisher = Publisher::open_with_owners(
+        store,
+        job,
+        output_attempt,
+        output_fragment as usize,
+        owners,
+        pool,
+    )?;
+    let mut next_seq = vec![0u64; buckets];
+    let read_window = if pool.is_bounded() {
+        WINDOW.min((pool.limit_bytes() / 8).max(64 << 10)) as u64
+    } else {
+        WINDOW as u64
+    };
+
+    for ((_, runs), prefetched) in ordered_segments.into_iter().zip(prefixes) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(DistributedError::cancelled("Shuffle coalescing cancelled"));
+        }
+        let seg = Segment::open_with_prefix_for_buckets(
+            store,
+            job,
+            runs[0],
+            &directories,
+            prefetched,
+            None,
+        )
+        .map_err(|e| DistributedError::from_exec_value(&e))?;
+        let mut extents: Vec<(u16, Range<u64>)> = Vec::new();
+        for run in &runs {
+            for seq in 0..run.count {
+                let ext = seg
+                    .extent(*run, seq)
+                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                extents.push((run.bucket, ext));
+            }
+        }
+        extents.sort_unstable_by_key(|(_, r)| r.start);
+        let max_gap = seg.coalesce_gap_bytes();
+        let amp_pct = seg.coalesce_max_amplification_pct();
+        let mut idx = 0usize;
+        while idx < extents.len() {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(DistributedError::cancelled("Shuffle coalescing cancelled"));
+            }
+            let first = extents[idx].1.clone();
+            let start = first.start;
+            let mut end = first.end;
+            let mut fetched = end - start;
+            let mut batch_buckets = vec![extents[idx].0];
+            let mut batch_ranges = vec![first];
+            idx += 1;
+            while idx < extents.len() && batch_ranges.len() < 1024 {
+                let (bucket, ref range) = extents[idx];
+                let useful = fetched + (range.end - range.start);
+                let max_span = useful.saturating_mul(amp_pct) / 100;
+                if range.start < end
+                    || range.start - end > max_gap
+                    || range.end - start > read_window.min(max_span)
+                {
+                    break;
+                }
+                fetched = useful;
+                end = range.end;
+                batch_buckets.push(bucket);
+                batch_ranges.push(range.clone());
+                idx += 1;
+            }
+            let payloads = seg
+                .read(&batch_ranges, pool)
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            for (bucket, payload) in batch_buckets.into_iter().zip(payloads) {
+                let b = usize::from(bucket);
+                if b >= buckets {
+                    return Err(DistributedError::data_corruption(
+                        "Coalesced shuffle bucket out of range",
+                    ));
+                }
+                let seq = next_seq[b];
+                next_seq[b] = seq.saturating_add(1);
+                publisher.append(bucket, seq, payload.to_vec())?;
+            }
+        }
+    }
+
+    publisher.finish()?.publish(vec![1])?;
+    let mut out_runs = Vec::new();
+    for (b, &count) in next_seq.iter().enumerate() {
+        if count > 0 {
+            out_runs.push(ChunkRun {
+                attempt: output_attempt,
+                fragment: output_fragment,
+                bucket: b as u16,
+                count,
+            });
+        }
+    }
+    Ok(out_runs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,6 +1925,231 @@ mod tests {
         drop(segment);
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(58).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_tier_coalescing_16x16_cuts_object_store_gets_over_65_percent_with_exact_parity() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        struct TotalGetCountingStore {
+            inner: Arc<dyn ShuffleStore>,
+            index_gets: AtomicUsize,
+            data_gets: AtomicUsize,
+        }
+
+        impl ShuffleStore for TotalGetCountingStore {
+            fn segment_block_bytes(&self) -> usize {
+                self.inner.segment_block_bytes()
+            }
+            fn segment_stage_bytes(&self) -> usize {
+                self.inner.segment_stage_bytes()
+            }
+            fn segment_writer(
+                &self,
+                id: ShuffleSegmentId,
+            ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, goose_io::IoError> {
+                self.inner.segment_writer(id)
+            }
+            fn publish(
+                &self,
+                id: ShuffleSegmentId,
+                index: Vec<u8>,
+                completion: Vec<u8>,
+            ) -> exn::Result<(), goose_io::IoError> {
+                self.inner.publish(id, index, completion)
+            }
+            fn completion(
+                &self,
+                id: ShuffleSegmentId,
+                max_bytes: usize,
+            ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+                self.inner.completion(id, max_bytes)
+            }
+            fn segment_index_len(
+                &self,
+                id: ShuffleSegmentId,
+            ) -> exn::Result<u64, goose_io::IoError> {
+                self.inner.segment_index_len(id)
+            }
+            fn segment_index_prefix(
+                &self,
+                id: ShuffleSegmentId,
+                max_bytes: usize,
+            ) -> exn::Result<(u64, Vec<u8>), goose_io::IoError> {
+                self.index_gets.fetch_add(1, Ordering::Relaxed);
+                self.inner.segment_index_prefix(id, max_bytes)
+            }
+            fn segment_index_prefixes(
+                &self,
+                requests: &[(
+                    ShuffleSegmentId,
+                    usize,
+                    Option<goose_vector::source::ShuffleRequestObserver>,
+                )],
+                max_concurrency: usize,
+            ) -> exn::Result<Vec<(u64, Vec<u8>)>, goose_io::IoError> {
+                self.index_gets.fetch_add(requests.len(), Ordering::Relaxed);
+                self.inner.segment_index_prefixes(requests, max_concurrency)
+            }
+            fn segment_range(
+                &self,
+                id: ShuffleSegmentId,
+                index: bool,
+                offset: u64,
+                len: usize,
+            ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+                if index {
+                    self.index_gets.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.data_gets.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.segment_range(id, index, offset, len)
+            }
+            fn cleanup_job(&self, job: u64) -> exn::Result<(), goose_io::IoError> {
+                self.inner.cleanup_job(job)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "goose-packed-coalesce-16x16-{}",
+            goose_io::new_run_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw_store: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let counting = Arc::new(TotalGetCountingStore {
+            inner: raw_store,
+            index_gets: AtomicUsize::new(0),
+            data_gets: AtomicUsize::new(0),
+        });
+        let store: Arc<dyn ShuffleStore> = counting.clone();
+        let pool = MemoryPool::unbounded();
+        let job = 77u64;
+        let producers = 16usize;
+        let consumers = 16usize;
+        let num_buckets = 64u16;
+        let bucket_owners: Vec<u16> = (0..num_buckets)
+            .map(|b| ((usize::from(b) * consumers) / usize::from(num_buckets)) as u16)
+            .collect();
+
+        let mut raw_runs = Vec::new();
+        let mut expected_by_consumer: Vec<Vec<(u16, Vec<u8>)>> = vec![Vec::new(); consumers];
+        for p in 0..producers {
+            let attempt = 100 + p as u64;
+            let mut writer =
+                Publisher::open_with_owners(&store, job, attempt, p, &bucket_owners, &pool)
+                    .unwrap();
+            for b in 0..num_buckets {
+                let payload = vec![((p * 7 + usize::from(b)) % 251) as u8; 128];
+                writer.append(b, 0, payload.clone()).unwrap();
+                raw_runs.push(ChunkRun {
+                    attempt,
+                    fragment: p as u32,
+                    bucket: b,
+                    count: 1,
+                });
+                expected_by_consumer[usize::from(bucket_owners[usize::from(b)])].push((b, payload));
+            }
+            writer.finish().unwrap().publish(vec![1]).unwrap();
+        }
+        for v in &mut expected_by_consumer {
+            v.sort();
+        }
+
+        // Helper simulating all 16 consumers opening every segment and reading their owned buckets.
+        let read_all_consumers = |runs: &[ChunkRun]| -> Vec<Vec<(u16, Vec<u8>)>> {
+            let mut actual = vec![Vec::new(); consumers];
+            for (c, consumer_out) in actual.iter_mut().enumerate() {
+                let my_buckets: Vec<u16> = (0..num_buckets)
+                    .filter(|&b| usize::from(bucket_owners[usize::from(b)]) == c)
+                    .collect();
+                let mut by_seg: std::collections::BTreeMap<(u64, u32), Vec<ChunkRun>> =
+                    Default::default();
+                for &r in runs {
+                    if my_buckets.contains(&r.bucket) {
+                        by_seg.entry((r.attempt, r.fragment)).or_default().push(r);
+                    }
+                }
+                for (_, seg_runs) in by_seg {
+                    let seg = Segment::open(&store, job, seg_runs[0], &pool).unwrap();
+                    let mut exts: Vec<(u16, Range<u64>)> = Vec::new();
+                    for r in &seg_runs {
+                        for seq in 0..r.count {
+                            exts.push((r.bucket, seg.extent(*r, seq).unwrap()));
+                        }
+                    }
+                    exts.sort_unstable_by_key(|(_, r)| r.start);
+                    let ranges: Vec<_> = exts.iter().map(|(_, r)| r.clone()).collect();
+                    let payloads = seg.read(&ranges, &pool).unwrap();
+                    for ((b, _), p) in exts.into_iter().zip(payloads) {
+                        consumer_out.push((b, p.to_vec()));
+                    }
+                }
+                consumer_out.sort();
+            }
+            actual
+        };
+
+        // 1. Direct 16 -> 16 reads: 256 index GETs + 256 data GETs = 512 GETs.
+        counting.index_gets.store(0, Ordering::Relaxed);
+        counting.data_gets.store(0, Ordering::Relaxed);
+        let direct_actual = read_all_consumers(&raw_runs);
+        let direct_gets = counting.index_gets.load(Ordering::Relaxed)
+            + counting.data_gets.load(Ordering::Relaxed);
+        assert_eq!(direct_actual, expected_by_consumer);
+        assert_eq!(direct_gets, 512);
+
+        // 2. Two-tier coalesced 16 -> 4 -> 16: Tier-1 (32 GETs) + Tier-2 (128 GETs) = 160 GETs
+        //    (-68.8%).
+        counting.index_gets.store(0, Ordering::Relaxed);
+        counting.data_gets.store(0, Ordering::Relaxed);
+        let cancelled = AtomicBool::new(false);
+        let groups = 4usize;
+        let mut coalesced_runs = Vec::new();
+        for g in 0..groups {
+            let p_start = g * (producers / groups);
+            let p_end = (g + 1) * (producers / groups);
+            let group_runs: Vec<ChunkRun> = raw_runs
+                .iter()
+                .copied()
+                .filter(|r| (p_start as u32..p_end as u32).contains(&r.fragment))
+                .collect();
+            let out = coalesce_segments(CoalesceRequest {
+                store: &store,
+                job,
+                input_runs: &group_runs,
+                output_attempt: 900,
+                output_fragment: g as u32,
+                num_buckets,
+                bucket_owners: &bucket_owners,
+                pool: &pool,
+                cancelled: &cancelled,
+            })
+            .unwrap();
+            coalesced_runs.extend(out);
+        }
+        let tier1_gets = counting.index_gets.load(Ordering::Relaxed)
+            + counting.data_gets.load(Ordering::Relaxed);
+        let coalesced_actual = read_all_consumers(&coalesced_runs);
+        let total_coalesced_gets = counting.index_gets.load(Ordering::Relaxed)
+            + counting.data_gets.load(Ordering::Relaxed);
+        assert_eq!(coalesced_actual, expected_by_consumer);
+        assert_eq!(tier1_gets, 32);
+        assert_eq!(total_coalesced_gets, 160);
+        assert!(
+            total_coalesced_gets * 100 <= direct_gets * 35,
+            "expected >=65% GET reduction: direct={direct_gets}, coalesced={total_coalesced_gets}"
+        );
+
+        store.cleanup_job(job).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

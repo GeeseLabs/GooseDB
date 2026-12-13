@@ -314,6 +314,9 @@ impl<'a> StageRoster<'a> {
         specs: &mut [IncomingExchangeSpec],
     ) -> Result<(), DistributedError> {
         for spec in specs {
+            if env.stages.is_object_store_exchange(spec.exchange_id) {
+                continue;
+            }
             let mut attempts = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
             for run in &spec.committed {
                 attempts.entry(run.attempt).or_default().insert(run.bucket);
