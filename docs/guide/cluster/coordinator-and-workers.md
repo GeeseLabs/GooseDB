@@ -98,7 +98,7 @@ curl -fsS "$GOOSE_ENDPOINT/api/v1/autoscaler/metrics"
 
 The job's `needed_workers` describes that query. The pool's `desired_workers` gives the target total. During prewarming, the first can be zero while the second is positive. The [job timings](/reference/api/protocols-and-console) include `provisioning_ms` within `pool_wait_ms`.
 
-The `manual` provisioner exposes demand and `webhook` sends it to an external service. The controller should reconcile existing instances against the target total and tolerate repeated `drain_worker_ids`. Idle expiry marks excess workers for drain. Check the process manager or container runtime to confirm they exited.
+The `manual` provisioner exposes demand on `GET /api/v1/autoscaler/plan` and `webhook` pushes the same `ProvisioningPlan` payload (including `coordinator_id`, `desired_workers`, and per-worker `generation` / `releasable`) to an external service. Controllers should reconcile against `desired_workers` and terminate only workers marked `releasable: true`. Idle expiry marks excess workers for drain. Check the process manager or container runtime to confirm they exited.
 
 To run a local controller or write an adapter, see [Connect a compute provider](/guide/cluster/provisioning).
 

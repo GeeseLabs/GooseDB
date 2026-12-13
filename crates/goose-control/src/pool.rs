@@ -35,7 +35,6 @@ use crate::ControlError;
 use crate::JobState;
 use crate::WorkerEntry;
 use crate::WorkerLifecycleState;
-use crate::provisioner::DesiredPoolState;
 use crate::provisioner::PoolWorker;
 use crate::provisioner::ProvisioningPlan;
 use crate::provisioner::WorkerProvisioner;
@@ -510,7 +509,8 @@ impl Pool {
     }
 }
 pub(crate) struct PoolMetrics {
-    pub desired: DesiredPoolState,
+    pub plan: ProvisioningPlan,
+    pub drain_worker_ids: Vec<String>,
     pub provisioner: &'static str,
     pub provisioning: usize,
     pub queued: usize,
@@ -577,6 +577,8 @@ impl Pool {
         &self,
         state: &State,
         workers: &[WorkerEntry],
+        coordinator_id: String,
+        coordinator_http_url: Option<String>,
         shuffle_uri: Option<String>,
     ) -> PoolMetrics {
         let demand = state.demand(&self.cfg);
@@ -594,30 +596,45 @@ impl Pool {
                 )
             })
             .count();
+        let mut plan_workers: Vec<_> = workers
+            .iter()
+            .filter(|w| w.state != WorkerLifecycleState::Offline)
+            .map(|w| PoolWorker {
+                releasable: w.state == WorkerLifecycleState::Draining
+                    && w.idle_for_extra_work()
+                    && state.slots_on(&w.worker_id) == 0,
+                worker_id: w.worker_id.clone(),
+                generation: w.generation,
+                state: w.state,
+            })
+            .collect();
+        plan_workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
         PoolMetrics {
-            desired: DesiredPoolState {
+            plan: ProvisioningPlan {
+                coordinator_id,
                 desired_workers: demand.max(live).min(self.cfg.max_workers),
                 min_workers: self.cfg.min_workers,
                 max_workers: self.cfg.max_workers,
-                drain_worker_ids: draining.iter().map(|w| w.worker_id.clone()).collect(),
-                coordinator_http_url: self.url.clone(),
+                workers: plan_workers,
+                coordinator_http_url,
                 shuffle_uri,
             },
+            drain_worker_ids: draining.iter().map(|w| w.worker_id.clone()).collect(),
             provisioner: self.name,
             provisioning: state.provisioning.len(),
             queued: state.pending.len() - state.provisioning.len(),
         }
     }
-    pub fn metrics_for(&self, workers: &[WorkerEntry]) -> PoolMetrics {
+    pub fn metrics_for(&self, cluster: &ClusterState, workers: &[WorkerEntry]) -> PoolMetrics {
         let state = self.state.lock();
-        self.metrics_locked(&state, workers, None)
+        self.metrics_locked(&state, workers, cluster.coordinator_id(), None, None)
     }
 
-    pub(crate) fn provisioning_plan<'a>(
+    pub(crate) fn provisioning_plan(
         &self,
         cluster: &ClusterState,
-        coordinator_id: &'a str,
-    ) -> Option<ProvisioningPlan<'a>> {
+        coordinator_id: &str,
+    ) -> Option<ProvisioningPlan> {
         // Take the same lock order as admission. A last heartbeat with zero
         // active tasks can fall between two stages of a leased query.
         let state = self.state.lock();
@@ -625,38 +642,10 @@ impl Pool {
             return None;
         }
         let workers = cluster.list_workers();
-        let desired = self.metrics_locked(&state, &workers, None).desired;
-        let workers = workers
-            .into_iter()
-            .filter(|w| w.state != WorkerLifecycleState::Offline)
-            .map(|w| PoolWorker {
-                releasable: w.state == WorkerLifecycleState::Draining
-                    && w.idle_for_extra_work()
-                    && state.slots_on(&w.worker_id) == 0,
-                worker_id: w.worker_id,
-                generation: w.generation,
-                state: w.state,
-            })
-            .collect();
-        Some(ProvisioningPlan {
-            coordinator_id,
-            desired_workers: desired.desired_workers,
-            min_workers: desired.min_workers,
-            max_workers: desired.max_workers,
-            workers,
-        })
-    }
-
-    pub(crate) fn is_worker_releasable(&self, cluster: &ClusterState, worker_id: &str) -> bool {
-        let state = self.state.lock();
-        if state.slots_on(worker_id) > 0 {
-            return false;
-        }
-        cluster
-            .list_workers()
-            .into_iter()
-            .find(|w| w.worker_id == worker_id)
-            .is_some_and(|w| w.state == WorkerLifecycleState::Draining && w.idle_for_extra_work())
+        Some(
+            self.metrics_locked(&state, &workers, coordinator_id.to_owned(), None, None)
+                .plan,
+        )
     }
 
     /// Pending jobs and held worker slots for each tenant in the pool clock.
@@ -733,9 +722,11 @@ impl Pool {
                             self.metrics_locked(
                                 &state,
                                 &cluster.list_workers(),
+                                cluster.coordinator_id(),
+                                (!self.url.is_empty()).then(|| self.url.clone()),
                                 cluster.shuffle_uri(),
                             )
-                            .desired,
+                            .plan,
                         ),
                         state.epoch,
                         true,

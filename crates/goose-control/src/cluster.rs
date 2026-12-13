@@ -161,6 +161,7 @@ pub struct ClusterState {
     pub(crate) pool: std::sync::OnceLock<Arc<crate::pool::Pool>>,
     rpc_auth: RwLock<Option<goose_exec::distributed::transport::RpcAuthToken>>,
     workers: RwLock<BTreeMap<String, WorkerEntry>>,
+    coordinator_id: RwLock<String>,
     shuffle_uri: RwLock<Option<String>>,
     scale_out_threshold_bytes: AtomicU64,
     stale_timeout_ms: AtomicU64,
@@ -226,6 +227,7 @@ impl ClusterState {
             pool: Default::default(),
             rpc_auth: RwLock::new(None),
             workers: RwLock::new(BTreeMap::new()),
+            coordinator_id: RwLock::new(String::new()),
             shuffle_uri: RwLock::new(None),
             scale_out_threshold_bytes: AtomicU64::new(scale_out_threshold_bytes),
             stale_timeout_ms: AtomicU64::new(DEFAULT_STALE_TIMEOUT_MS),
@@ -266,6 +268,14 @@ impl ClusterState {
         self.shuffle_uri.read().clone()
     }
 
+    pub fn set_coordinator_id(&self, id: String) {
+        *self.coordinator_id.write() = id;
+    }
+
+    pub fn coordinator_id(&self) -> String {
+        self.coordinator_id.read().clone()
+    }
+
     pub fn start_pool(
         self: &Arc<Self>,
         cfg: crate::PoolConfig,
@@ -273,21 +283,6 @@ impl ClusterState {
         p: Box<dyn crate::WorkerProvisioner>,
     ) -> exn::Result<crate::PoolGuard, ControlError> {
         crate::pool::Pool::start(self, cfg, url, p)
-    }
-
-    /// Returns true only when `worker_id` is draining, has no active tasks,
-    /// and holds no active pool leases (safe to terminate between stages).
-    pub fn is_worker_releasable(&self, worker_id: &str) -> bool {
-        if let Some(pool) = self.pool.get() {
-            pool.is_worker_releasable(self, worker_id)
-        } else {
-            self.list_workers()
-                .into_iter()
-                .find(|w| w.worker_id == worker_id)
-                .is_some_and(|w| {
-                    w.state == WorkerLifecycleState::Draining && w.idle_for_extra_work()
-                })
-        }
     }
     pub(crate) fn wake_pool(&self) {
         if let Some(p) = self.pool.get() {
@@ -754,7 +749,7 @@ impl ClusterState {
             .fold(0, usize::saturating_add);
 
         let active_queries = self.active_queries.load(Ordering::Relaxed);
-        let pool = self.pool.get().map(|p| p.metrics_for(workers));
+        let pool = self.pool.get().map(|p| p.metrics_for(self, workers));
         let queued_queries = pool.as_ref().map_or(0, |p| p.queued);
         let now = now_epoch_ms();
         let last = self.last_activity_ms.load(Ordering::Relaxed);
@@ -775,14 +770,14 @@ impl ClusterState {
         AutoscalerMetrics {
             provisioning_jobs: pool.as_ref().map_or(0, |p| p.provisioning),
             queued_jobs: pool.as_ref().map_or(queued_queries, |p| p.queued),
-            min_workers: pool.as_ref().map_or(0, |p| p.desired.min_workers),
+            min_workers: pool.as_ref().map_or(0, |p| p.plan.min_workers),
             max_workers: pool
                 .as_ref()
-                .map_or(DEFAULT_MAX_WORKERS, |p| p.desired.max_workers),
+                .map_or(DEFAULT_MAX_WORKERS, |p| p.plan.max_workers),
             provisioner: pool.as_ref().map_or("manual", |p| p.provisioner).into(),
             drain_worker_ids: pool
                 .as_ref()
-                .map(|p| p.desired.drain_worker_ids.clone())
+                .map(|p| p.drain_worker_ids.clone())
                 .unwrap_or_default(),
             queued_queries,
             active_queries,
@@ -790,10 +785,10 @@ impl ClusterState {
             draining_workers,
             desired_workers: pool
                 .as_ref()
-                .map_or(desired_workers, |p| p.desired.desired_workers),
+                .map_or(desired_workers, |p| p.plan.desired_workers),
             idle_seconds,
             scale_to_zero_ready: scale_to_zero_ready
-                && pool.as_ref().is_none_or(|p| p.desired.desired_workers == 0),
+                && pool.as_ref().is_none_or(|p| p.plan.desired_workers == 0),
             scale_out_threshold_bytes: self.scale_out_threshold_bytes(),
             total_cluster_cores,
         }

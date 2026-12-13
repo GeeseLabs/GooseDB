@@ -119,8 +119,9 @@ pub use http_client::http_request_with_timeout;
 pub use http_server::HttpControlServer;
 pub use pool::PoolConfig;
 pub use pool::PoolGuard;
-pub use provisioner::DesiredPoolState;
 pub use provisioner::ManualProvisioner;
+pub use provisioner::PoolWorker;
+pub use provisioner::ProvisioningPlan;
 pub use provisioner::WebhookProvisioner;
 pub use provisioner::WorkerProvisioner;
 use serde::Deserialize;
@@ -710,6 +711,8 @@ impl ControlPlane {
         self.coordinator.set_rpc_auth(auth.clone());
         self.cluster.set_rpc_auth(auth);
         self.jobs = Arc::new(JobManager::new(store, options)?);
+        self.cluster
+            .set_coordinator_id(self.jobs.coordinator_id().to_owned());
         Ok(self)
     }
 

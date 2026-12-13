@@ -82,7 +82,8 @@ def main():
                     raise RuntimeError("No desired pool state received from coordinator")
                 hook.handle_request()
             state = events.pop()
-            print("Desired workers", state["desired_workers"], "drain", state["drain_worker_ids"], flush=True)
+            releasable = [w["worker_id"] for w in state.get("workers", []) if w.get("releasable")]
+            print("Desired workers", state["desired_workers"], "releasable", releasable, flush=True)
             return state
 
         first = receive()
