@@ -89,6 +89,7 @@ fn into_owned_pipeline_source<'plan>(source: PipelineSource<'_>) -> Option<Pipel
             source,
             morsels,
             output_schema,
+            infallible_filters,
             metrics,
             name,
         } => Some(PipelineSource::Table {
@@ -98,6 +99,7 @@ fn into_owned_pipeline_source<'plan>(source: PipelineSource<'_>) -> Option<Pipel
             source,
             morsels,
             output_schema,
+            infallible_filters,
             metrics,
             name,
         }),

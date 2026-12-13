@@ -45,6 +45,12 @@ fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
         LogicalPlan::Distinct { .. }
         | LogicalPlan::SetOperation { all: false, .. }
         | LogicalPlan::Union { all: false, .. } => true,
+        LogicalPlan::Aggregate {
+            group_exprs,
+            aggr_exprs,
+            default_groups,
+            ..
+        } if !group_exprs.is_empty() && aggr_exprs.is_empty() && default_groups.is_empty() => true,
         LogicalPlan::Project { .. }
         | LogicalPlan::Filter { .. }
         | LogicalPlan::WithCtes { .. }
@@ -504,6 +510,155 @@ fn dedup_unprojected_join_side(
     })
 }
 
+/// In a duplicate-insensitive grouping (`GROUP BY ...` with no aggregate expressions),
+/// an inner equijoin whose columns are referenced strictly from one side (`dim`) is
+/// set-equivalent to `LeftSemi(dim, fact)`. Converting it to `LeftSemi` eliminates join
+/// multiplicity fanout and lets the physical planner flip small `dim` onto the build side
+/// as `RightSemi` (preserving runtime filter pushdown and enabling early probe termination).
+fn semi_unprojected_join_side(
+    p: &LogicalPlan,
+    stats: Option<&dyn StatisticsProvider>,
+    cte_cards: &HashMap<u64, CardinalityEstimate>,
+    cte_defs: &HashMap<u64, &LogicalPlan>,
+) -> Option<LogicalPlan> {
+    let LogicalPlan::Aggregate {
+        input,
+        group_exprs,
+        aggr_exprs,
+        default_groups,
+        schema,
+    } = p
+    else {
+        return None;
+    };
+    if group_exprs.is_empty() || !aggr_exprs.is_empty() || !default_groups.is_empty() {
+        return None;
+    }
+
+    // Handle both `Aggregate -> Join(Inner)` and `Aggregate -> Project -> Join(Inner)`
+    // (the latter appears right after `JoinReorder` before `FinalProjectionPruning`).
+    let (project_opt, join_plan) = match input.as_ref() {
+        LogicalPlan::Project {
+            input: inner,
+            exprs,
+            schema: proj_schema,
+        } => (Some((exprs, proj_schema)), inner.as_ref()),
+        other => (None, other),
+    };
+    let LogicalPlan::Join {
+        left,
+        right,
+        join_type: JoinType::Inner,
+        on,
+        filter: None,
+        schema: join_schema,
+    } = join_plan
+    else {
+        return None;
+    };
+    if on.is_empty() {
+        return None;
+    }
+    let ls = left.schema();
+    let rs = right.schema();
+    let left_keys: HashSet<ColumnKey> = ls.fields.iter().map(|f| f.key()).collect();
+    let right_keys: HashSet<ColumnKey> = rs.fields.iter().map(|f| f.key()).collect();
+    if left_keys.len() != ls.len()
+        || right_keys.len() != rs.len()
+        || !left_keys.is_disjoint(&right_keys)
+    {
+        return None;
+    }
+
+    let mut refs = HashSet::new();
+    let kept_project_slots = if let Some((proj_exprs, proj_schema)) = project_opt {
+        let mut agg_refs = HashSet::new();
+        for g in group_exprs {
+            g.referenced_keys_in(proj_schema, &mut agg_refs);
+        }
+        if agg_refs.is_empty() {
+            return None;
+        }
+        let mut kept = Vec::new();
+        for (idx, field) in proj_schema.fields.iter().enumerate() {
+            if agg_refs.contains(&field.key()) {
+                proj_exprs[idx].referenced_keys_in(join_schema, &mut refs);
+                kept.push(idx);
+            } else if !matches!(unalias(&proj_exprs[idx]), Expr::Column { .. }) {
+                // Do not drop an unused projection expression that may fail at runtime.
+                return None;
+            }
+        }
+        Some(kept)
+    } else {
+        for g in group_exprs {
+            g.referenced_keys_in(join_schema, &mut refs);
+        }
+        None
+    };
+    if refs.is_empty() {
+        return None;
+    }
+    let fact_is_left = if refs.iter().all(|k| right_keys.contains(k)) {
+        true
+    } else if refs.iter().all(|k| left_keys.contains(k)) {
+        false
+    } else {
+        return None;
+    };
+    let (dim, fact) = if fact_is_left {
+        (right.as_ref(), left.as_ref())
+    } else {
+        (left.as_ref(), right.as_ref())
+    };
+    // Avoid pulling a small selective `fact` out of a multi-table join component before
+    // `JoinReorder` can consider joining it early with `dim`.
+    if matches!(dim, LogicalPlan::Join { .. }) {
+        let cte_plan = |id| cte_defs.get(&id).copied();
+        let fact_est = estimate_cardinality_with_ctes(fact, stats, cte_cards, cte_plan).est_rows;
+        let dim_est = estimate_cardinality_with_ctes(dim, stats, cte_cards, cte_plan).est_rows;
+        if fact_est < dim_est {
+            return None;
+        }
+    }
+
+    let (new_left, new_right, semi_on) = if fact_is_left {
+        (
+            right.clone(),
+            left.clone(),
+            on.iter().map(|(l, r)| (r.clone(), l.clone())).collect(),
+        )
+    } else {
+        (left.clone(), right.clone(), on.clone())
+    };
+    let dim_schema = new_left.schema();
+    let semi_join = LogicalPlan::Join {
+        left: new_left,
+        right: new_right,
+        join_type: JoinType::LeftSemi,
+        on: semi_on,
+        filter: None,
+        schema: dim_schema,
+    };
+    let agg_input =
+        if let (Some((proj_exprs, proj_schema)), Some(kept)) = (project_opt, kept_project_slots) {
+            LogicalPlan::Project {
+                input: Box::new(semi_join),
+                exprs: kept.iter().map(|&i| proj_exprs[i].clone()).collect(),
+                schema: Schema::new(kept.iter().map(|&i| proj_schema.field(i).clone()).collect()),
+            }
+        } else {
+            semi_join
+        };
+    Some(LogicalPlan::Aggregate {
+        input: Box::new(agg_input),
+        group_exprs: group_exprs.clone(),
+        aggr_exprs: aggr_exprs.clone(),
+        default_groups: default_groups.clone(),
+        schema: schema.clone(),
+    })
+}
+
 impl OptimizerRule for ExistentialSelfJoin {
     fn name(&self) -> &'static str {
         "ExistentialSelfJoin"
@@ -544,6 +699,9 @@ impl OptimizerRule for ExistentialSelfJoin {
             cte_defs: &HashMap<u64, &'a LogicalPlan>,
         ) -> Result<Option<LogicalPlan>, goose_ir::IrError> {
             if let Some(q) = direct(p) {
+                return Ok(Some(q));
+            }
+            if let Some(q) = semi_unprojected_join_side(p, stats, cte_cards, cte_defs) {
                 return Ok(Some(q));
             }
             if mode {
@@ -688,5 +846,155 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn rewrites_grouped_unprojected_inner_join_to_left_semi() {
+        let item = LogicalPlan::TableScan(TableScanSpec::new(
+            "item",
+            Schema::new(vec![
+                Field::new("i_item_sk", DataType::Int32, false),
+                Field::new("i_item_id", DataType::Utf8, false),
+            ]),
+        ));
+        let inv = LogicalPlan::TableScan(TableScanSpec::new(
+            "inventory",
+            Schema::new(vec![Field::new("inv_item_sk", DataType::Int32, false)]),
+        ));
+        let sales = LogicalPlan::TableScan(TableScanSpec::new(
+            "store_sales",
+            Schema::new(vec![Field::new("ss_item_sk", DataType::Int32, false)]),
+        ));
+        let dim = LogicalPlan::Join {
+            schema: item.schema().merge(&inv.schema()),
+            left: Box::new(item.clone()),
+            right: Box::new(inv),
+            join_type: JoinType::Inner,
+            on: vec![(col("i_item_sk"), col("inv_item_sk"))],
+            filter: None,
+        };
+        let agg_schema = Schema::new(vec![Field::new("i_item_id", DataType::Utf8, false)]);
+
+        // Direct `Aggregate -> Join(Inner)` with unprojected `store_sales` on right.
+        let direct_plan = LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::Join {
+                schema: dim.schema().merge(&sales.schema()),
+                left: Box::new(dim.clone()),
+                right: Box::new(sales.clone()),
+                join_type: JoinType::Inner,
+                on: vec![(col("i_item_sk"), col("ss_item_sk"))],
+                filter: None,
+            }),
+            group_exprs: vec![col("i_item_id")],
+            aggr_exprs: vec![],
+            default_groups: vec![],
+            schema: agg_schema.clone(),
+        };
+        let stats = MockStats::rows([
+            ("item", 500),
+            ("inventory", 1_000),
+            ("store_sales", 50_000_000),
+        ]);
+        let (out, changed) = ExistentialSelfJoin
+            .optimize_with_stats(direct_plan.clone(), Some(&stats))
+            .unwrap();
+        assert!(changed);
+        let LogicalPlan::Aggregate { ref input, .. } = out else {
+            panic!("expected Aggregate");
+        };
+        let LogicalPlan::Join {
+            join_type,
+            left,
+            right,
+            on,
+            ..
+        } = input.as_ref()
+        else {
+            panic!("expected Join");
+        };
+        assert_eq!(*join_type, JoinType::LeftSemi);
+        assert!(matches!(left.as_ref(), LogicalPlan::Join { .. }));
+        assert!(matches!(right.as_ref(), LogicalPlan::TableScan(_)));
+        assert_eq!(on, &vec![(col("i_item_sk"), col("ss_item_sk"))]);
+
+        // Post-`JoinReorder` shape: `Aggregate -> Project -> Join(Inner, left=sales, right=dim)`
+        // where `Project` still carries unused `ss_item_sk` before `FinalProjectionPruning`.
+        let proj_schema = Schema::new(vec![
+            Field::new("i_item_id", DataType::Utf8, false),
+            Field::new("ss_item_sk", DataType::Int32, false),
+        ]);
+        let flipped_plan = LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(LogicalPlan::Join {
+                    schema: sales.schema().merge(&dim.schema()),
+                    left: Box::new(sales.clone()),
+                    right: Box::new(dim.clone()),
+                    join_type: JoinType::Inner,
+                    on: vec![(col("ss_item_sk"), col("i_item_sk"))],
+                    filter: None,
+                }),
+                exprs: vec![col("i_item_id"), col("ss_item_sk")],
+                schema: proj_schema,
+            }),
+            group_exprs: vec![col("i_item_id")],
+            aggr_exprs: vec![],
+            default_groups: vec![],
+            schema: agg_schema.clone(),
+        };
+        let (out, changed) = ExistentialSelfJoin
+            .optimize_with_stats(flipped_plan, Some(&stats))
+            .unwrap();
+        assert!(changed);
+        assert_eq!(
+            count_nodes(&out, |p| matches!(
+                p,
+                LogicalPlan::Join {
+                    join_type: JoinType::LeftSemi,
+                    ..
+                }
+            )),
+            1
+        );
+
+        // Do not pull a tiny selective `fact` out of a multi-table `dim` join component.
+        let small_fact = MockStats::rows([
+            ("item", 500_000),
+            ("inventory", 500_000),
+            ("store_sales", 10),
+        ]);
+        let (_, changed) = ExistentialSelfJoin
+            .optimize_with_stats(direct_plan, Some(&small_fact))
+            .unwrap();
+        assert!(!changed);
+
+        // Non-empty aggregate expressions are duplicate-sensitive and must not rewrite.
+        let with_agg = LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::Join {
+                schema: item.schema().merge(&sales.schema()),
+                left: Box::new(item),
+                right: Box::new(sales),
+                join_type: JoinType::Inner,
+                on: vec![(col("i_item_sk"), col("ss_item_sk"))],
+                filter: None,
+            }),
+            group_exprs: vec![col("i_item_id")],
+            aggr_exprs: vec![Expr::Aggregate {
+                func: goose_ir::AggFunc::Count,
+                args: vec![col("i_item_id")],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            }],
+            default_groups: vec![],
+            schema: Schema::new(vec![
+                Field::new("i_item_id", DataType::Utf8, false),
+                Field::new("cnt", DataType::Int64, false),
+            ]),
+        };
+        let (_, changed) = ExistentialSelfJoin
+            .optimize_with_stats(with_agg, Some(&stats))
+            .unwrap();
+        assert!(!changed);
     }
 }

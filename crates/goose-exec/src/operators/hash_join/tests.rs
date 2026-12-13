@@ -3783,3 +3783,374 @@ fn right_semi_join_matches_left_semi_join_with_swapped_inputs() {
     }
     let _ = std::fs::remove_dir_all(&spill_dir);
 }
+
+#[test]
+fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects_hazards() {
+    use std::any::Any;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use goose_ir::BinaryOp;
+    use goose_ir::TableScanSpec;
+    use goose_ir::lit;
+    use goose_vector::IoError;
+    use goose_vector::IoMorsel;
+    use goose_vector::MemoryTableSource;
+    use goose_vector::ScanPlanStats;
+    use goose_vector::TableSource;
+
+    use crate::planner::PhysicalPlan;
+
+    struct CountingTableSource {
+        inner: MemoryTableSource,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl TableSource for CountingTableSource {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            self.inner.plan_morsels(projection, filters, morsel_size)
+        }
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, IoError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_morsel(morsel, batch_size)
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    let probe_schema = Arc::new(Schema::new(vec![Field::new("pk", DataType::Int64, false)]));
+    let build_schema = Arc::new(Schema::new(vec![
+        Field::new("bk", DataType::Int64, true),
+        Field::new("bv", DataType::Int64, false),
+    ]));
+    // 32 morsels: morsel 0 contains keys {1, 2} matching every matchable build row;
+    // morsels 1..31 contain key 99; morsel 31 also contains 0 to trigger division-by-zero
+    // when a fallible filter is present.
+    let mut probe_batches = Vec::with_capacity(32);
+    for m in 0..32usize {
+        let vals: Vec<ScalarValue> = if m == 0 {
+            vec![1i64.into(), 2i64.into()]
+        } else if m == 31 {
+            vec![99i64.into(), 0i64.into()]
+        } else {
+            vec![99i64.into(), 99i64.into()]
+        };
+        probe_batches.push(
+            RowVector::new(
+                Arc::clone(&probe_schema),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+                )],
+            )
+            .unwrap(),
+        );
+    }
+
+    let make_catalog = |build_rows: Vec<(Option<i64>, i64)>| {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "probe".to_string(),
+            Arc::new(CountingTableSource {
+                inner: MemoryTableSource::new(
+                    "probe",
+                    probe_schema.as_ref().clone(),
+                    probe_batches.clone(),
+                ),
+                reads: Arc::clone(&reads),
+            }),
+        );
+        let bks: Vec<ScalarValue> = build_rows
+            .iter()
+            .map(|(k, _)| k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
+            .collect();
+        let bvs: Vec<ScalarValue> = build_rows.iter().map(|(_, v)| (*v).into()).collect();
+        let build_batch = if build_rows.is_empty() {
+            RowVector::empty(Arc::clone(&build_schema))
+        } else {
+            RowVector::new(
+                Arc::clone(&build_schema),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &bks).unwrap()),
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &bvs).unwrap()),
+                ],
+            )
+            .unwrap()
+        };
+        catalog.insert(
+            "build".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "build",
+                build_schema.as_ref().clone(),
+                vec![build_batch],
+            )),
+        );
+        (catalog, reads)
+    };
+
+    let right_semi_plan = |probe_input: PhysicalPlan| PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(probe_input),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("build", build_schema.as_ref().clone()),
+        }),
+        join_type: JoinType::RightSemi,
+        on: vec![(col("pk"), col("bk"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: build_schema.as_ref().clone(),
+        output_projection: Some((vec![], vec![0, 1])),
+    };
+
+    // 1 & 2. Matchable build rows with NULLs stop early on single driver (morsel 0 alone).
+    let (catalog, reads) = make_catalog(vec![
+        (Some(1), 10),
+        (Some(2), 20),
+        (None, 30),
+        (Some(1), 40),
+    ]);
+    let plan = right_semi_plan(PhysicalPlan::Scan {
+        spec: TableScanSpec::new("probe", probe_schema.as_ref().clone()),
+    });
+    let cfg1 = crate::ExecutionConfig::default().with_num_drivers(1);
+    let (batches, _) = crate::Coordinator::execute(&plan, &cfg1, &catalog).unwrap();
+    let mut got: Vec<(i64, i64)> = batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows).map(|r| {
+                match (b.columns[0].get_scalar(r), b.columns[1].get_scalar(r)) {
+                    (ScalarValue::Int64(k), ScalarValue::Int64(v)) => (k, v),
+                    other => panic!("unexpected row {other:?}"),
+                }
+            })
+        })
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![(1, 10), (1, 40), (2, 20)]);
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        1,
+        "RightSemi should stop after the first morsel marks all matchable build rows"
+    );
+
+    // Multi-driver execution also returns exact results and skips the majority of morsels.
+    reads.store(0, Ordering::Relaxed);
+    let cfg4 = crate::ExecutionConfig::default().with_num_drivers(4);
+    let (batches, _) = crate::Coordinator::execute(&plan, &cfg4, &catalog).unwrap();
+    let mut got4: Vec<(i64, i64)> = batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows).map(|r| {
+                match (b.columns[0].get_scalar(r), b.columns[1].get_scalar(r)) {
+                    (ScalarValue::Int64(k), ScalarValue::Int64(v)) => (k, v),
+                    other => panic!("unexpected row {other:?}"),
+                }
+            })
+        })
+        .collect();
+    got4.sort_unstable();
+    assert_eq!(got4, vec![(1, 10), (1, 40), (2, 20)]);
+    assert!(
+        reads.load(Ordering::Relaxed) < 32,
+        "expected early probe termination across drivers, scanned {}",
+        reads.load(Ordering::Relaxed)
+    );
+
+    // 3. Empty build side terminates immediately without scanning any probe morsel.
+    let (empty_catalog, empty_reads) = make_catalog(vec![]);
+    let (batches, _) = crate::Coordinator::execute(&plan, &cfg1, &empty_catalog).unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 0);
+    assert_eq!(empty_reads.load(Ordering::Relaxed), 0);
+
+    // 4. A fallible filter before RightSemi disables early stop so morsel 31's error surfaces.
+    let (err_catalog, err_reads) = make_catalog(vec![(Some(1), 10), (Some(2), 20)]);
+    let fallible_probe = PhysicalPlan::Filter {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("probe", probe_schema.as_ref().clone()),
+        }),
+        predicate: goose_ir::binary(lit(100i64), BinaryOp::IntDiv, col("pk")).gt(lit(0i64)),
+    };
+    let err_plan = right_semi_plan(fallible_probe);
+    let res = crate::Coordinator::execute(&err_plan, &cfg1, &err_catalog);
+    assert!(
+        res.is_err(),
+        "fallible probe step must not be skipped by RightSemi early termination"
+    );
+    assert_eq!(err_reads.load(Ordering::Relaxed), 32);
+
+    // 5. A preceding Full join (emits_build_after_probe) disables RightSemi early stop
+    // so the earlier join sees every probe morsel.
+    let (full_catalog, full_reads) = make_catalog(vec![(Some(1), 10), (Some(2), 20)]);
+    let mid_schema = Schema::new(vec![
+        Field::new("mk", DataType::Int64, false),
+        Field::new("mv", DataType::Int64, false),
+    ]);
+    let mut full_catalog = full_catalog;
+    full_catalog.insert(
+        "mid".to_string(),
+        Arc::new(MemoryTableSource::new(
+            "mid",
+            mid_schema.clone(),
+            vec![
+                RowVector::new(
+                    Arc::new(mid_schema.clone()),
+                    vec![
+                        Arc::new(
+                            Vector::from_scalars(&DataType::Int64, &[99i64.into(), 777i64.into()])
+                                .unwrap(),
+                        ),
+                        Arc::new(
+                            Vector::from_scalars(&DataType::Int64, &[1i64.into(), 2i64.into()])
+                                .unwrap(),
+                        ),
+                    ],
+                )
+                .unwrap(),
+            ],
+        )),
+    );
+    let full_schema = probe_schema.merge(&mid_schema);
+    let chained = right_semi_plan(PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("probe", probe_schema.as_ref().clone()),
+        }),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("mid", mid_schema),
+        }),
+        join_type: JoinType::Full,
+        on: vec![(col("pk"), col("mk"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: full_schema,
+        output_projection: None,
+    });
+    let (batches, _) = crate::Coordinator::execute(&chained, &cfg1, &full_catalog).unwrap();
+    let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+    assert_eq!(total_rows, 2);
+    assert_eq!(
+        full_reads.load(Ordering::Relaxed),
+        32,
+        "preceding Full join must disable RightSemi early probe termination"
+    );
+
+    // 6. Null-safe equality (`IS NOT DISTINCT FROM`) counts NULL build rows as matchable,
+    // so early stop waits until a NULL probe row arrives (morsel 5) and stops before morsel 31.
+    let nullable_probe_schema =
+        Arc::new(Schema::new(vec![Field::new("pk", DataType::Int64, true)]));
+    let mut nullable_batches = Vec::with_capacity(32);
+    for m in 0..32usize {
+        let vals: Vec<ScalarValue> = if m == 0 {
+            vec![1i64.into(), 2i64.into()]
+        } else if m == 5 {
+            vec![ScalarValue::Null(DataType::Int64), 99i64.into()]
+        } else {
+            vec![99i64.into(), 99i64.into()]
+        };
+        nullable_batches.push(
+            RowVector::new(
+                Arc::clone(&nullable_probe_schema),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+                )],
+            )
+            .unwrap(),
+        );
+    }
+    let ns_reads = Arc::new(AtomicUsize::new(0));
+    let mut ns_catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    ns_catalog.insert(
+        "probe".to_string(),
+        Arc::new(CountingTableSource {
+            inner: MemoryTableSource::new(
+                "probe",
+                nullable_probe_schema.as_ref().clone(),
+                nullable_batches,
+            ),
+            reads: Arc::clone(&ns_reads),
+        }),
+    );
+    ns_catalog.insert(
+        "build".to_string(),
+        Arc::new(MemoryTableSource::new(
+            "build",
+            build_schema.as_ref().clone(),
+            vec![
+                RowVector::new(
+                    Arc::clone(&build_schema),
+                    vec![
+                        Arc::new(
+                            Vector::from_scalars(
+                                &DataType::Int64,
+                                &[1i64.into(), 2i64.into(), ScalarValue::Null(DataType::Int64)],
+                            )
+                            .unwrap(),
+                        ),
+                        Arc::new(
+                            Vector::from_scalars(
+                                &DataType::Int64,
+                                &[10i64.into(), 20i64.into(), 30i64.into()],
+                            )
+                            .unwrap(),
+                        ),
+                    ],
+                )
+                .unwrap(),
+            ],
+        )),
+    );
+    let ns_plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("probe", nullable_probe_schema.as_ref().clone()),
+        }),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("build", build_schema.as_ref().clone()),
+        }),
+        join_type: JoinType::RightSemi,
+        on: vec![(col("pk"), col("bk"))],
+        null_equals_null: vec![true],
+        filter: None,
+        schema: build_schema.as_ref().clone(),
+        output_projection: Some((vec![], vec![0, 1])),
+    };
+    let (batches, _) = crate::Coordinator::execute(&ns_plan, &cfg1, &ns_catalog).unwrap();
+    let mut got_ns: Vec<(Option<i64>, i64)> = batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows).map(|r| {
+                match (b.columns[0].get_scalar(r), b.columns[1].get_scalar(r)) {
+                    (ScalarValue::Null(_), ScalarValue::Int64(v)) => (None, v),
+                    (ScalarValue::Int64(k), ScalarValue::Int64(v)) => (Some(k), v),
+                    other => panic!("unexpected row {other:?}"),
+                }
+            })
+        })
+        .collect();
+    got_ns.sort_unstable();
+    assert_eq!(got_ns, vec![(None, 30), (Some(1), 10), (Some(2), 20)]);
+    assert_eq!(
+        ns_reads.load(Ordering::Relaxed),
+        6,
+        "null-safe RightSemi must scan through morsel 5 to match NULL build row then stop early"
+    );
+}

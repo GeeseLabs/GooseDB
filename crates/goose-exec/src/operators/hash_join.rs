@@ -24,6 +24,8 @@ mod tests;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 pub(crate) use assemble::take_with_null_sentinel;
 use goose_ir::DataType;
@@ -178,6 +180,7 @@ pub struct HashJoinTable {
     pub(super) rf_pool: Option<Arc<MemoryPool>>,
     pub(super) build_key_col: Option<usize>,
     pub matched_build: Vec<AtomicBool>,
+    pub(super) unmatched_build: Option<AtomicUsize>,
     pub(super) drivers: usize,
     pub(super) rf_memory_budget: usize,
     pub join_type: JoinType,
@@ -195,6 +198,14 @@ impl HashJoinTable {
         self._reservation
             .bytes()
             .saturating_add(self.rf_reservation.lock().bytes())
+    }
+
+    /// Returns `true` when this is a `RightSemi` join whose matchable build rows
+    /// have all been matched, so no further probe rows can change its output.
+    pub(crate) fn is_right_semi_exhausted(&self) -> bool {
+        self.unmatched_build
+            .as_ref()
+            .is_some_and(|rem| rem.load(Ordering::Acquire) == 0)
     }
 
     /// A spillable build has its own child pool for both payload and filter state.

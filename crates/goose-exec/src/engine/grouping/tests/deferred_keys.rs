@@ -70,6 +70,7 @@ fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {
         output_schema: Arc::clone(&join_out_schema),
         output_projection: Some((vec![1], vec![1])),
         batch_size: 1024,
+        early_stop: false,
         name: "HashJoinExec (Inner)".into(),
         right_profile: ExecutionProfileNode {
             kind: Kind::Values,
@@ -155,6 +156,7 @@ fn defer_build_keys_verifies_uniqueness_when_structurally_eligible() {
             output_schema: Arc::clone(&join_out_schema),
             output_projection: Some((vec![0], vec![1])),
             batch_size: 1024,
+            early_stop: false,
             name: "HashJoinExec (Inner)".into(),
             right_profile: ExecutionProfileNode {
                 kind: Kind::Values,

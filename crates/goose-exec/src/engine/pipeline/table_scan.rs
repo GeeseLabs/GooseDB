@@ -162,7 +162,10 @@ pub(super) fn run_table_source<'a>(
     let budget = &ctx.config.scan_byte_budget;
     let batch_size = ctx.config.batch_size;
     let grain = batch_size.max(1);
-    let allow_tail = !ordered && !has_limit && num_drivers > 1;
+    let allow_tail = !ordered
+        && !has_limit
+        && !crate::engine::steps::pipeline_has_early_stop(steps)
+        && num_drivers > 1;
     let effective_drivers = match &morsels {
         ScanMorsels::Fixed(fixed) => {
             budget.plan_splits(fixed.len());
@@ -215,12 +218,15 @@ pub(super) fn run_table_source<'a>(
             |s| s.nominal_row_bytes(),
         )
         .max(1);
-    // A LIMIT or completed UNION branch may retire every driver while fixed ranges
-    // are still unclaimed. Settle those ranges only after the scan succeeds.
+    // A LIMIT, early-stopping RightSemi, or completed UNION branch may retire every
+    // driver while fixed ranges are still unclaimed. Settle those ranges only after
+    // the scan succeeds.
     let early_stop_bytes = match &morsels {
         ScanMorsels::Fixed(fixed)
             if budget.tracks_progress()
-                && (has_limit || matches!(sink_kind, PipelineSinkKind::Branch { .. })) =>
+                && (has_limit
+                    || crate::engine::steps::pipeline_has_early_stop(steps)
+                    || matches!(sink_kind, PipelineSinkKind::Branch { .. })) =>
         {
             fixed.iter().try_fold(0_u64, |total, split| {
                 total.checked_add(split.planned_scan_bytes()?)

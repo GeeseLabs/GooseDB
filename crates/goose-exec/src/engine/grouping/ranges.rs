@@ -130,6 +130,7 @@ pub(super) fn try_execute(
         source: table,
         morsels: ScanMorsels::Fixed(morsels),
         output_schema,
+        infallible_filters,
         metrics,
         name: scan_name,
     } = source
@@ -231,6 +232,7 @@ pub(super) fn try_execute(
             source: table.clone(),
             morsels: ScanMorsels::Fixed(domain.splits.clone()),
             output_schema: output_schema.clone(),
+            infallible_filters: *infallible_filters,
             metrics: scan_metrics.clone(),
             name: scan_name.clone(),
         };

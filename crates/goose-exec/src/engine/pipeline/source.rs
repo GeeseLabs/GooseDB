@@ -498,6 +498,10 @@ pub(super) fn build_scan_source(
         Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
         None => Arc::new(spec.schema.clone()),
     };
+    let infallible_filters = spec
+        .filters
+        .iter()
+        .all(|e| goose_function::expr_is_infallible(e, Some(&spec.schema)));
     Ok(PipelineSource::Table {
         scan_table: spec.table_name.clone(),
         scan_pass,
@@ -505,6 +509,7 @@ pub(super) fn build_scan_source(
         source: Arc::clone(ts),
         morsels,
         output_schema: scan_output_schema,
+        infallible_filters,
         metrics,
         name,
     })

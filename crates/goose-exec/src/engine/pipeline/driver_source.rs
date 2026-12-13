@@ -100,6 +100,7 @@ pub(super) fn prepare_driver_source<'plan>(
             source,
             morsels,
             output_schema,
+            infallible_filters: _,
             metrics,
             name,
         } => {
