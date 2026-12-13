@@ -197,7 +197,10 @@ fn scalar_cross_join_respects_the_aggregate_evaluation_domain() {
 fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_final() {
     let dir = TestDir::new("grouped_probe_filter");
     let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(2));
-    let fact_schema = Schema::new(vec![Field::new("fk", DataType::Int32, true)]);
+    let fact_schema = Schema::new(vec![
+        Field::new("fk", DataType::Int32, true),
+        Field::new("seq", DataType::Int32, false),
+    ]);
     let fact_keys = (0..32_770)
         .map(|i| match i % 5 {
             4 => ScalarValue::Null(DataType::Int32),
@@ -208,18 +211,25 @@ fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_fin
     write_parquet_file(
         &fact,
         &fact_schema,
-        &[row_batch(&fact_schema, &[fact_keys])],
+        &[row_batch(
+            &fact_schema,
+            &[fact_keys, (0..32_770).map(ScalarValue::Int32).collect()],
+        )],
         4096,
     )
     .unwrap();
-    ctx.register_parquet("fact", vec![fact]).unwrap();
+    ctx.register_parquet("fact", vec![fact.clone()]).unwrap();
 
     let dim_schema = Schema::new(vec![
         Field::new("dk", DataType::Int32, false),
         Field::new("label", DataType::Utf8, false),
     ]);
     for (table, size) in [("unique_dim", 4096), ("duplicate_dim", 4097)] {
-        let keys = (0..size).map(|i| ScalarValue::Int32(i % 4096)).collect();
+        // Widen the key range with an unmatched value. Min/max statistics
+        // must not be mistaken for proof that the last row is distinct.
+        let keys = (0..size)
+            .map(|i| ScalarValue::Int32(if i == 4095 { 8192 } else { i % 4096 }))
+            .collect();
         let labels = (0..size)
             .map(|i| ScalarValue::Utf8(format!("label-{}", i % 4096)))
             .collect();
@@ -231,7 +241,7 @@ fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_fin
             4096,
         )
         .unwrap();
-        ctx.register_parquet(table, vec![dim]).unwrap();
+        ctx.register_parquet(table, vec![dim.clone()]).unwrap();
         let sql = format!(
             "SELECT dk, label, COUNT(fk) FROM fact JOIN {table} ON fk = dk GROUP BY dk, label ORDER BY dk"
         );
@@ -250,6 +260,40 @@ fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_fin
         let tree = profile.format_tree();
         assert!(tree.contains("build scan filtered=true"), "{tree}");
         assert_eq!(tree.contains("unique-passthrough"), unique, "{tree}");
+
+        // A selective fact predicate puts the partial on the build side. Prove
+        // uniqueness across the actual joined rows, including the last duplicate.
+        for spill in [false, true] {
+            let config = ExecutionConfig::default()
+                .with_num_drivers(2)
+                .with_memory_limit_bytes(Some(64 << 20));
+            let mut local = SessionContext::with_config(config);
+            if spill {
+                local = local.with_spill_dir(dir.path());
+            }
+            local.register_parquet("fact", vec![fact.clone()]).unwrap();
+            local.register_parquet(table, vec![dim.clone()]).unwrap();
+            let sql = format!(
+                "SELECT dk, label, COUNT(fk) FROM {table} JOIN fact ON dk = fk WHERE seq < 2000 GROUP BY dk, label ORDER BY dk"
+            );
+            let (rows, profile) = local
+                .fixture_query(&sql)
+                .unwrap()
+                .collect_with_profile()
+                .unwrap();
+            let counts: Vec<_> = rows
+                .iter()
+                .flat_map(|b| b.active_indices().map(|i| b.get_row(i)[2].clone()))
+                .collect();
+            let first = if unique { 400 } else { 800 };
+            assert_eq!(counts, [first, 400, 400, 400].map(ScalarValue::Int64));
+            let tree = profile.format_tree();
+            assert_eq!(
+                tree.contains("unique-passthrough"),
+                unique && spill,
+                "spill={spill} {tree}"
+            );
+        }
     }
 }
 
