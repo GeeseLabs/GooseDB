@@ -131,6 +131,21 @@ struct PackedKey {
     nulls: u8,
 }
 
+#[derive(Clone, Copy)]
+enum GroupSlot {
+    Acc(DecimalGroup),
+    Done(FinalValue),
+}
+
+fn group_table_bytes(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4);
+    let slot_stride = std::mem::size_of::<(PackedKey, GroupSlot)>() + 1;
+    buckets.saturating_mul(slot_stride).saturating_add(16)
+}
+
 #[inline(always)]
 fn mix_u64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -246,8 +261,8 @@ pub(super) fn decimal_window(
 
     let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
     if workers > 1 && batches.len() >= 2 && total_rows >= PARALLEL_MIN_ROWS {
-        if keys.is_empty() {
-            return parallel_ungrouped(
+        let parallel_res = if keys.is_empty() {
+            parallel_ungrouped(
                 batches,
                 value_slot,
                 expr.func,
@@ -259,21 +274,22 @@ pub(super) fn decimal_window(
                 reservation,
                 check,
             )
-            .map(Some);
-        }
-        match parallel_partitioned(
-            batches,
-            &keys,
-            value_slot,
-            expr.func,
-            &ty,
-            scale,
-            schema,
-            workers,
-            total_rows,
-            reservation,
-            check,
-        ) {
+        } else {
+            parallel_partitioned(
+                batches,
+                &keys,
+                value_slot,
+                expr.func,
+                &ty,
+                scale,
+                schema,
+                workers,
+                total_rows,
+                reservation,
+                check,
+            )
+        };
+        match parallel_res {
             Ok(Some(out)) => return Ok(Some(out)),
             Ok(None) => {}
             Err(err) => return Err(err),
@@ -309,14 +325,17 @@ fn parallel_ungrouped(
     total_rows: usize,
     reservation: &mut MemoryReservation,
     check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
-) -> exn::Result<Vec<RowVector>, ExecError> {
+) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
     let eff = MorselThreadPool::effective_workers(total_rows, 16, workers).min(batches.len());
     let largest = batches.iter().map(|b| b.num_rows).max().unwrap_or_default();
     let mut temporary =
         MemoryReservation::new(reservation.pool().cloned(), "WindowExec group state");
-    temporary.try_grow(eff.saturating_mul(largest).saturating_mul(16))?;
-    let descriptors = batches.len().saturating_mul(256 + schema.len() * 16);
-    reservation.try_grow(descriptors)?;
+    if let Err(err) = temporary.try_grow(eff.saturating_mul(largest).saturating_mul(16)) {
+        if err.code == ErrorCode::MemoryLimitExceeded {
+            return Ok(None);
+        }
+        return Err(err);
+    }
 
     let num_chunks = eff.saturating_mul(4).min(batches.len()).max(1);
     let chunk_size = batches.len().div_ceil(num_chunks);
@@ -361,6 +380,8 @@ fn parallel_ungrouped(
     drop(temporary);
 
     let scalar = total.finish(func, ty, scale)?;
+    let descriptors = batches.len().saturating_mul(256 + schema.len() * 16);
+    reservation.try_grow(descriptors)?;
     let out_schema = Arc::new(schema.clone());
     let mut result = Vec::with_capacity(batches.len());
     for batch in batches {
@@ -379,7 +400,7 @@ fn parallel_ungrouped(
             });
         }
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 #[expect(
@@ -419,20 +440,46 @@ fn parallel_partitioned(
     }
 
     let pool = MorselThreadPool::global();
-    // Pass 1: Parallel radix-partitioned scatter of (key, value, flags) across `eff` workers.
+    // Pass 1: Exact per-worker partition count followed by exact-capacity scatter so skewed hot
+    // keys never over-allocate beyond `total_rows * 33` bytes.
     let batch_chunks = batches.len().div_ceil(eff).max(1);
     let active_workers = batches.len().div_ceil(batch_chunks);
     let scattered: Vec<exn::Result<Vec<ScatterShard>, ExecError>> =
         pool.map(active_workers, active_workers, |wi| {
             let start = wi * batch_chunks;
             let end = (start + batch_chunks).min(batches.len());
-            let worker_rows: usize = batches[start..end].iter().map(|b| b.num_rows).sum();
-            let est_per_part = (worker_rows / num_parts).saturating_add(16);
-            let mut shards: Vec<ScatterShard> = (0..num_parts)
-                .map(|_| ScatterShard {
-                    keys: Vec::with_capacity(est_per_part),
-                    values: Vec::with_capacity(est_per_part),
-                    flags: Vec::with_capacity(est_per_part),
+            let mut counts = vec![0usize; num_parts];
+            for batch in &batches[start..end] {
+                check()?;
+                if batch.num_rows == 0 {
+                    continue;
+                }
+                let k0_flat = batch.column(keys[0]).to_flat();
+                let k0_view = IntKeyView::from_flat(&k0_flat)?;
+                if keys.len() == 1 {
+                    for row in 0..batch.num_rows {
+                        let (k0, k0_null) = k0_view.get(row);
+                        let key_nulls = u8::from(k0_null) * FLAG_K0_NULL;
+                        counts[partition_index(k0, 0, key_nulls, part_mask)] += 1;
+                    }
+                } else {
+                    let k1_flat = batch.column(keys[1]).to_flat();
+                    let k1_view = IntKeyView::from_flat(&k1_flat)?;
+                    for row in 0..batch.num_rows {
+                        let (k0, k0_null) = k0_view.get(row);
+                        let (k1, k1_null) = k1_view.get(row);
+                        let key_nulls =
+                            (u8::from(k0_null) * FLAG_K0_NULL) | (u8::from(k1_null) * FLAG_K1_NULL);
+                        counts[partition_index(k0, k1, key_nulls, part_mask)] += 1;
+                    }
+                }
+            }
+            let mut shards: Vec<ScatterShard> = counts
+                .iter()
+                .map(|&c| ScatterShard {
+                    keys: Vec::with_capacity(c),
+                    values: Vec::with_capacity(c),
+                    flags: Vec::with_capacity(c),
                 })
                 .collect();
             for batch in &batches[start..end] {
@@ -492,24 +539,25 @@ fn parallel_partitioned(
         }
     }
 
-    // Pass 2: Parallel per-partition aggregation + finalization into compact L2-hot maps.
-    let map_charge = Mutex::new(MemoryReservation::new(
-        reservation.pool().cloned(),
-        "WindowExec parallel groups",
-    ));
+    // Pass 2: Parallel per-partition aggregation and in-place finalization. Each partition owns
+    // its own reservation, charges rehash peaks before growing, and reuses the single table in
+    // place so two hash tables are never live simultaneously.
+    let mem_pool = reservation.pool().cloned();
     let aborted = AtomicBool::new(false);
-    let part_maps_res: Vec<exn::Result<TableMap<PackedKey, FinalValue>, ExecError>> =
+    type PartitionMap = (TableMap<PackedKey, GroupSlot>, MemoryReservation);
+    let part_maps_res: Vec<exn::Result<PartitionMap, ExecError>> =
         pool.map(num_parts, eff.min(num_parts), |p| {
             let shards = std::mem::take(&mut *per_part_inputs[p].lock());
+            let mut part_charge =
+                MemoryReservation::new(mem_pool.clone(), "WindowExec parallel groups");
             if aborted.load(Ordering::Relaxed) {
-                return Ok(TableMap::default());
+                return Ok((TableMap::default(), part_charge));
             }
             check()?;
-            let mut groups: TableMap<PackedKey, DecimalGroup> = TableMap::default();
-            let mut reserved_cap = 0usize;
+            let mut groups: TableMap<PackedKey, GroupSlot> = TableMap::default();
             for shard in shards {
                 if aborted.load(Ordering::Relaxed) {
-                    return Ok(TableMap::default());
+                    return Ok((TableMap::default(), part_charge));
                 }
                 check()?;
                 for ((&(k0, k1), &val), &flags) in
@@ -521,55 +569,70 @@ fn parallel_partitioned(
                         nulls: flags & KEY_NULL_MASK,
                     };
                     let val_valid = (flags & FLAG_VAL_VALID) != 0;
-                    if let Some(state) = groups.get_mut(&key) {
+                    if let Some(GroupSlot::Acc(state)) = groups.get_mut(&key) {
                         if val_valid {
                             state.update(func, val);
                         }
                     } else {
-                        if groups.len() == reserved_cap {
-                            let next = reserved_cap.max(16) * 2;
-                            let grow = (next - reserved_cap).saturating_mul(224);
-                            if let Err(err) = map_charge.lock().try_grow(grow) {
+                        if groups.len() == groups.capacity() {
+                            let cur_bytes = group_table_bytes(groups.capacity());
+                            let next_bytes =
+                                group_table_bytes(groups.capacity().saturating_mul(2).max(4));
+                            let peak_bytes = cur_bytes.saturating_add(next_bytes);
+                            if let Err(err) = part_charge.try_resize(peak_bytes) {
                                 aborted.store(true, Ordering::Relaxed);
                                 return Err(err);
                             }
-                            reserved_cap = next;
                         }
                         let mut state = DecimalGroup::default();
                         if val_valid {
                             state.update(func, val);
                         }
-                        groups.insert(key, state);
+                        groups.insert(key, GroupSlot::Acc(state));
+                        part_charge.try_resize(group_table_bytes(groups.capacity()))?;
                     }
                 }
             }
-            let mut finalized: TableMap<PackedKey, FinalValue> =
-                TableMap::with_capacity_and_hasher(groups.len(), Default::default());
-            for (k, st) in groups {
-                let fv = st.finish_raw(func, ty, scale)?;
-                finalized.insert(k, fv);
+            for slot in groups.values_mut() {
+                let GroupSlot::Acc(st) = *slot else {
+                    unreachable!("Pass 2 only inserts Acc slots");
+                };
+                *slot = GroupSlot::Done(st.finish_raw(func, ty, scale)?);
             }
-            Ok(finalized)
+            Ok((groups, part_charge))
         });
 
     drop(per_part_inputs);
     drop(temporary);
 
     let mut part_maps = Vec::with_capacity(num_parts);
-    let mut total_groups = 0usize;
+    let mut part_charges = Vec::with_capacity(num_parts);
     for m in part_maps_res {
         match m {
-            Ok(map) => {
-                total_groups = total_groups.saturating_add(map.len());
+            Ok((map, charge)) => {
                 part_maps.push(map);
+                part_charges.push(charge);
             }
             Err(err) if err.code == ErrorCode::MemoryLimitExceeded => return Ok(None),
             Err(err) => return Err(err),
         }
     }
-    let _ = map_charge
-        .lock()
-        .try_resize(total_groups.saturating_mul(96));
+
+    // Account for concurrent key to_flat() decoding in Pass 3 (e.g. dictionary-encoded keys)
+    // before mutating the caller's persistent output reservation.
+    let mut emit_decode = MemoryReservation::new(
+        reservation.pool().cloned(),
+        "WindowExec parallel emit decode",
+    );
+    let emit_decode_bytes = eff
+        .saturating_mul(largest)
+        .saturating_mul(keys.len().saturating_mul(16));
+    if let Err(err) = emit_decode.try_grow(emit_decode_bytes) {
+        if err.code == ErrorCode::MemoryLimitExceeded {
+            return Ok(None);
+        }
+        return Err(err);
+    }
 
     // Reserve flat output column buffers + batch descriptors before Pass 3.
     let val_width = if func == WindowFunc::Avg { 8 } else { 16 };
@@ -624,16 +687,16 @@ fn parallel_partitioned(
                             .get(&key)
                             .expect("every input key was inserted in pass 2")
                         {
-                            FinalValue::Float(v) => {
+                            GroupSlot::Done(FinalValue::Float(v)) => {
                                 vals.push(v);
                                 valid.push(true);
                             }
-                            FinalValue::Null => {
+                            GroupSlot::Done(FinalValue::Null) => {
                                 vals.push(0.0);
                                 valid.push(false);
                                 has_null = true;
                             }
-                            FinalValue::Decimal(_) => unreachable!("Avg returns Float"),
+                            _ => unreachable!("Avg returns finalized Float or Null"),
                         }
                     }
                     Vector::Flat(FlatVector::Float64 {
@@ -660,16 +723,16 @@ fn parallel_partitioned(
                             .get(&key)
                             .expect("every input key was inserted in pass 2")
                         {
-                            FinalValue::Decimal(c) => {
+                            GroupSlot::Done(FinalValue::Decimal(c)) => {
                                 vals.push(c);
                                 valid.push(true);
                             }
-                            FinalValue::Null => {
+                            GroupSlot::Done(FinalValue::Null) => {
                                 vals.push(0);
                                 valid.push(false);
                                 has_null = true;
                             }
-                            FinalValue::Float(_) => unreachable!("Min/Max/Sum returns Decimal"),
+                            _ => unreachable!("Min/Max/Sum returns finalized Decimal or Null"),
                         }
                     }
                     Vector::Flat(FlatVector::Decimal128 {
@@ -692,8 +755,9 @@ fn parallel_partitioned(
             Ok(chunk_out)
         });
 
+    drop(emit_decode);
     drop(part_maps);
-    drop(map_charge);
+    drop(part_charges);
 
     let mut result = Vec::with_capacity(batches.len());
     for chunk in out_chunks_res {
@@ -1066,5 +1130,131 @@ mod tests {
         }
         drop(r_tight);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn parallel_ungrouped_falls_back_on_tight_budget_without_leaking_descriptors() {
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("v", DataType::Decimal(15, 2), false),
+        ]));
+        // 4 batches x 16,384 rows = 65,536 rows: parallel decode needs 4 * 16384 * 16 = 1 MiB,
+        // while sequential needs only 256 KiB + descriptors.
+        let mut batches = Vec::new();
+        for b in 0..4usize {
+            let n = 16_384usize;
+            let k0 = vec![b as i64; n];
+            let vals: Vec<i128> = (0..n).map(|i| ((b * n + i) % 1000) as i128 * 100).collect();
+            batches.push(make_batch(&in_schema, k0, None, None, vals, None));
+        }
+        let mut fields = in_schema.fields.clone();
+        fields.push(Field::new("w", DataType::Float64, true));
+        let out_schema = Schema::new(fields);
+        let expr = WindowExpr {
+            func: WindowFunc::Avg,
+            args: vec![goose_ir::col_ref(in_schema.field(1))],
+            partition_by: vec![],
+            order_by: vec![],
+            frame: None,
+            filter: None,
+            data_type: DataType::Float64,
+            output_name: "w".to_string(),
+        };
+        let pool = crate::memory_pool::MemoryPool::new(900 * 1024);
+        let mut r_tight = MemoryReservation::new(Some(pool.clone()), "tight-ungrouped");
+        let tight = decimal_window(
+            &batches,
+            &in_schema,
+            &expr,
+            &out_schema,
+            4,
+            &mut r_tight,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        let mut r_ref = MemoryReservation::new(None, "ref");
+        let expected = decimal_window(
+            &batches,
+            &in_schema,
+            &expr,
+            &out_schema,
+            1,
+            &mut r_ref,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tight.len(), expected.len());
+        assert_eq!(
+            tight[0].column(2).get_scalar(0),
+            expected[0].column(2).get_scalar(0)
+        );
+        drop(r_tight);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn parallel_skewed_single_hot_key_stays_within_exact_budget() {
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("v", DataType::Decimal(15, 2), false),
+        ]));
+        // 256 batches x 1,024 rows = 262,144 rows on a single hot key.
+        // Exact scatter + decode is ~8.84 MiB (vs >16 MiB with naive pre-allocation).
+        let mut batches = Vec::new();
+        for b in 0..256usize {
+            let n = 1024usize;
+            let k0 = vec![42_i64; n];
+            let vals: Vec<i128> = (0..n).map(|i| ((b + i) % 500) as i128 * 100).collect();
+            batches.push(make_batch(&in_schema, k0, None, None, vals, None));
+        }
+        let mut fields = in_schema.fields.clone();
+        fields.push(Field::new("w", DataType::Float64, true));
+        let out_schema = Schema::new(fields);
+        let expr = WindowExpr {
+            func: WindowFunc::Avg,
+            args: vec![goose_ir::col_ref(in_schema.field(1))],
+            partition_by: vec![goose_ir::col_ref(in_schema.field(0))],
+            order_by: vec![],
+            frame: None,
+            filter: None,
+            data_type: DataType::Float64,
+            output_name: "w".to_string(),
+        };
+        let mut r_ref = MemoryReservation::new(None, "ref");
+        let expected = decimal_window(
+            &batches,
+            &in_schema,
+            &expr,
+            &out_schema,
+            1,
+            &mut r_ref,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        // Succeeds on parallel path under 10 MiB budget (exact scatter) AND falls back cleanly
+        // under 4 MiB budget (below scatter, enough for sequential).
+        for limit in [10 * 1024 * 1024, 4 * 1024 * 1024] {
+            let pool = crate::memory_pool::MemoryPool::new(limit);
+            let mut r = MemoryReservation::new(Some(pool.clone()), "skew");
+            let out = decimal_window(&batches, &in_schema, &expr, &out_schema, 4, &mut r, &|| {
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(out.len(), expected.len());
+            assert_eq!(
+                out[0].column(2).get_scalar(0),
+                expected[0].column(2).get_scalar(0)
+            );
+            assert_eq!(
+                out[255].column(2).get_scalar(1023),
+                expected[255].column(2).get_scalar(1023)
+            );
+            drop(r);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
     }
 }
