@@ -733,6 +733,31 @@ fn exact_elision_can_replace_a_larger_hash_lookup() {
 }
 
 #[test]
+fn exact_elision_counts_packed_integer_storage_but_stays_within_lookup_cost() {
+    // 8192 rows use 64 KiB of buckets, 32 KiB of links and 64 KiB of packed keys.
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let make = |last: i64| {
+        let mut keys: Vec<_> = (0..8191).map(|i| ScalarValue::Int64(i * 160)).collect();
+        keys.push(ScalarValue::Int64(last));
+        HashJoinTable::try_build_exact_rf_only(
+            &[scalar_batch(Arc::clone(&schema), &[&keys])],
+            &col("k"),
+            JoinType::Inner,
+            "pk",
+            &DataType::Int64,
+            0.1,
+            &OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+    };
+    let bits = 160 * 1024 * 8;
+    let filter = make(bits - 1).unwrap();
+    assert_eq!(filter.allocated_bytes(), 160 * 1024);
+    assert!(make(bits).is_none());
+    assert!(make(0).is_none(), "duplicate keys must retain the join");
+}
+
+#[test]
 fn exact_join_elision_respects_the_query_filter_budget() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
     // 600,000 populated 64-bit words span more than the default 4 MiB bitset.

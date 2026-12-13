@@ -23,7 +23,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Global `ANY_VALUE` took 0.52 ms, down from 0.95 ms, on 250,000 Parquet rows. Computing `BOOL_AND` and `BOOL_OR` together took 0.61 ms, down from 1.57 ms. When both aggregates had to inspect every row, the query took 0.64 ms, down from 4.28 ms. The [function query suite](scripts/bench/function_suite.py) measured median times over five paired runs with one driver on macOS arm64 against `85f6c600`.
 
+- Parquet scans can probe integer join filters in groups of 16 and copy only the matching rows. Dense matches switch back to the regular selection loop after the first 256 rows.
+
 - Local Parquet scans account for aligned reads and gaps between column chunks when reserving space to prefetch a full row group. This lets the next group finish reading in the background more often. Query progress still counts only the requested data.
+
+- Integer membership filters can replace a hash join when the bitmap fits within both the filter budget and the space used by the hash buckets, row links and packed keys.
 
 - Parallel hash joins initialize large integer membership bitmaps in contiguous ranges before setting individual bits. This reduces page fault overhead when filtering 30 million rows against 2.67 million distinct keys spread over 200 million values.
 
