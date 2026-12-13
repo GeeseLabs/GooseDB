@@ -508,6 +508,9 @@ pub struct AqeCounters {
     pub small_leaf_collapses: u64,
     /// Hash joins over committed inputs whose build and probe inputs were swapped.
     pub build_swaps: u64,
+    /// Pipeline or direct-push edges materialized in `Auto` stage mode for memory isolation or
+    /// AQE.
+    pub auto_materialization_barriers: u64,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -223,7 +223,7 @@ fn mib(bytes: u64) -> f64 {
 
 fn decisions(c: &AqeCounters) -> String {
     format!(
-        "promote={} decline={} skew={}({}b) coalesce={}(-{}w) leaf1={} swap={}",
+        "promote={} decline={} skew={}({}b) coalesce={}(-{}w) leaf1={} swap={} auto_bar={}",
         c.broadcast_promotions,
         c.broadcast_declines,
         c.skew_splits,
@@ -232,6 +232,7 @@ fn decisions(c: &AqeCounters) -> String {
         c.coalesced_workers_released,
         c.small_leaf_collapses,
         c.build_swaps,
+        c.auto_materialization_barriers,
     )
 }
 
@@ -244,6 +245,7 @@ fn add(total: &mut AqeCounters, c: &AqeCounters) {
     total.coalesced_workers_released += c.coalesced_workers_released;
     total.small_leaf_collapses += c.small_leaf_collapses;
     total.build_swaps += c.build_swaps;
+    total.auto_materialization_barriers += c.auto_materialization_barriers;
 }
 
 /// Runs each query in every arm, interleaving arms within a repetition so host drift

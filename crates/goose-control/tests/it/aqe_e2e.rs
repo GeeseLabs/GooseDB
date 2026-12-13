@@ -1354,9 +1354,9 @@ fn aqe_stage_execution_modes_and_transports_match_single_worker_oracle() {
                 if *name == "bcast_promote" {
                     assert_eq!(prof.aqe.broadcast_promotions, 1, "{tag}");
                 }
-                // Materialized boundaries (Batch or ObjectStore) deterministically fire
-                // swap/skew/coalesce.
-                let materialized = stage_mode == StageExecutionMode::Batch
+                // Materialized boundaries (Batch, Auto with adaptive gating, or ObjectStore)
+                // deterministically fire swap/skew/coalesce.
+                let materialized = stage_mode != StageExecutionMode::Interactive
                     || shuffle_mode == ShuffleMode::ObjectStore;
                 if materialized && *name == "swap_build" {
                     assert!(
@@ -1371,6 +1371,15 @@ fn aqe_stage_execution_modes_and_transports_match_single_worker_oracle() {
                         "{tag}: expected skew_splits + bucket_coalesces, got {:?}",
                         prof.aqe
                     );
+                    if stage_mode == StageExecutionMode::Auto
+                        && shuffle_mode == ShuffleMode::DirectTcp
+                    {
+                        assert!(
+                            prof.aqe.auto_materialization_barriers >= 1,
+                            "{tag}: expected Auto materialization barrier to unlock AQE, got {:?}",
+                            prof.aqe
+                        );
+                    }
                 }
             }
         }
@@ -1740,4 +1749,157 @@ fn aqe_handles_empty_build_empty_probe_and_all_null_keys_with_parity() {
     }
 
     stop_cluster(workers);
+}
+
+#[test]
+fn auto_stage_mode_isolates_tight_memory_unlocks_aqe_and_preserves_light_pipelines() {
+    ensure_wire_chunk_compression();
+    let dir = TestDir::new("auto_stage_gate");
+    let (fact_path, _) = write_spill_join_agg_inputs(dir.path());
+    let (skew_p, skew_b, _) = write_skew_inputs(dir.path());
+    let tables = vec![
+        ("fact", fact_path),
+        ("skew_probe", skew_p),
+        ("skew_build", skew_b),
+    ];
+
+    let grouped_sql =
+        "SELECT k, g_str, COUNT(*) AS cnt, SUM(v_i64) AS total FROM fact GROUP BY k, g_str";
+    let scalar_sql = "SELECT COUNT(*) AS cnt, SUM(v_i64) AS total FROM fact";
+    let skew_join_agg_sql = "SELECT b.grp, COUNT(*) AS cnt, SUM(p.p_val + b.bid) AS total \
+                             FROM skew_probe p JOIN skew_build b ON p.k = b.k GROUP BY b.grp";
+
+    let grouped_oracle = run_oracle(&tables, grouped_sql);
+    let scalar_oracle = run_oracle(&tables, scalar_sql);
+    let skew_join_agg_oracle = run_oracle(&tables, skew_join_agg_sql);
+
+    let coord_spill = dir.path().join("coord_spill");
+    let worker_spills: Vec<PathBuf> = (0..4)
+        .map(|i| dir.path().join(format!("worker_spill_{i}")))
+        .collect();
+    let worker_cfg = ExecutionConfig {
+        num_drivers: 2,
+        batch_size: 2_048,
+        morsel_size: 4_096,
+        ..ExecutionConfig::default()
+    };
+    let workers: Vec<WorkerNode> = worker_spills
+        .iter()
+        .map(|spill| {
+            start_worker(
+                worker_cfg.clone(),
+                io_storage_provider_with_spill_dir(Some(spill.clone())),
+            )
+        })
+        .collect();
+    let addrs: Vec<String> = workers.iter().map(WorkerNode::addr).collect();
+
+    // 1. Tight memory (2 MiB) on 2-stage grouped aggregate: S1 + S2 > M / 2 must cut an Auto
+    //    materialization barrier to isolate producer and consumer hash tables.
+    let (job, observer) = next_observer("auto_tight_grouped");
+    let tight_cfg = ExecutionConfig {
+        dispatch_observer: Some(observer),
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: addrs.clone(),
+        },
+        stage_execution_mode: StageExecutionMode::Auto,
+        shuffle_mode: ShuffleMode::DirectTcp,
+        memory_limit_bytes: Some(2 * 1024 * 1024),
+        remote_stage_memory_limit_bytes: Some(2 * 1024 * 1024),
+        aqe_enabled: true,
+        pipeline_overlap_enabled: true,
+        ..worker_cfg.clone()
+    };
+    let mut tight_ctx = SessionContext::with_config(tight_cfg).with_spill_dir(coord_spill.clone());
+    register_tables(&mut tight_ctx, &tables);
+    let out_dir = dir.path().join("tight_grouped_out");
+    let (rows, prof) = write_spilled_rows(&tight_ctx, grouped_sql, &out_dir);
+    let trace = take_trace(&job);
+    trace.assert_healthy("auto_tight_grouped");
+    assert_eq!(sorted_canonical_rows(&rows), grouped_oracle);
+    assert!(
+        prof.aqe.auto_materialization_barriers >= 1,
+        "expected tight-memory Auto grouped agg to insert a materialization barrier, got {:?}",
+        prof.aqe
+    );
+
+    // 2. Scalar aggregate under the exact same 2 MiB tight limit stays pipelined (0 barriers).
+    let scalar_tight_cfg = ExecutionConfig {
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: addrs.clone(),
+        },
+        stage_execution_mode: StageExecutionMode::Auto,
+        shuffle_mode: ShuffleMode::DirectTcp,
+        memory_limit_bytes: Some(2 * 1024 * 1024),
+        remote_stage_memory_limit_bytes: Some(2 * 1024 * 1024),
+        aqe_enabled: true,
+        pipeline_overlap_enabled: true,
+        ..worker_cfg.clone()
+    };
+    let (rows, prof, trace) = run_observed(scalar_tight_cfg, &tables, scalar_sql, "auto_scalar");
+    trace.assert_healthy("auto_scalar");
+    assert_eq!(sorted_canonical_rows(&rows), scalar_oracle);
+    assert_eq!(
+        prof.aqe.auto_materialization_barriers, 0,
+        "scalar aggregate must stay pipelined in Auto mode, got {:?}",
+        prof.aqe
+    );
+
+    // 3. Same grouped aggregate under ample memory (128 MiB) stays pipelined (0 barriers).
+    let ample_cfg = ExecutionConfig {
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: addrs.clone(),
+        },
+        stage_execution_mode: StageExecutionMode::Auto,
+        shuffle_mode: ShuffleMode::DirectTcp,
+        memory_limit_bytes: Some(128 * 1024 * 1024),
+        remote_stage_memory_limit_bytes: Some(128 * 1024 * 1024),
+        aqe_enabled: true,
+        pipeline_overlap_enabled: true,
+        ..worker_cfg.clone()
+    };
+    let (rows, prof, trace) = run_observed(ample_cfg, &tables, grouped_sql, "auto_ample_grouped");
+    trace.assert_healthy("auto_ample_grouped");
+    assert_eq!(sorted_canonical_rows(&rows), grouped_oracle);
+    assert_eq!(
+        prof.aqe.auto_materialization_barriers, 0,
+        "ample-memory grouped aggregate with known stats must stay pipelined, got {:?}",
+        prof.aqe
+    );
+
+    // 4. Skewed HashJoin + HashAgg(Partial) -> HashAgg(Final) in Auto mode: Auto must cut a
+    //    materialization barrier on the low-confidence join-agg output and unlock BOTH runtime skew
+    //    splitting and downstream bucket coalescing without requiring Batch mode.
+    let skew_cfg = ExecutionConfig {
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: addrs,
+        },
+        stage_execution_mode: StageExecutionMode::Auto,
+        shuffle_mode: ShuffleMode::DirectTcp,
+        broadcast_threshold_bytes: 0,
+        aqe_enabled: true,
+        aqe_broadcast_join_threshold_bytes: 0,
+        aqe_skew_bucket_min_bytes: 32 * 1024,
+        aqe_skew_factor: 2,
+        aqe_target_stage_bytes_per_worker: 128 * 1024,
+        pipeline_overlap_enabled: true,
+        ..worker_cfg
+    };
+    let (rows, prof, trace) =
+        run_observed(skew_cfg, &tables, skew_join_agg_sql, "auto_skew_join_agg");
+    trace.assert_healthy("auto_skew_join_agg");
+    assert_eq!(sorted_canonical_rows(&rows), skew_join_agg_oracle);
+    assert!(
+        prof.aqe.auto_materialization_barriers >= 1
+            && prof.aqe.skew_splits >= 1
+            && prof.aqe.bucket_coalesces >= 1,
+        "skewed join-agg in Auto mode must materialize barrier and unlock skew_splits + bucket_coalesces, got {:?}",
+        prof.aqe
+    );
+
+    stop_cluster(workers);
+    assert_dir_empty_or_missing(&coord_spill);
+    for spill in &worker_spills {
+        assert_dir_empty_or_missing(spill);
+    }
 }
