@@ -587,6 +587,14 @@ export function App() {
             <h1 className="m-0 text-[15px] font-extrabold tracking-tight">
               {PAGE_TITLES[page].title}
             </h1>
+            {cluster?.sandbox?.read_only && (
+              <span
+                className="pill warn shrink-0"
+                title="The server disables writes, worker drain, notebook saves, and workspace overrides."
+              >
+                Read-Only
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">

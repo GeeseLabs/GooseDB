@@ -6,6 +6,7 @@ import {
 } from "../components/Charts";
 import { AdminRequiredCard, TimeWindowBar } from "../components/PageChrome";
 import { fmtBytes, fmtMs, fmtNum, fmtPct, statePillTone } from "../lib/format";
+import { getConsoleCapabilities } from "../lib/posture";
 import { getRuntimeOrigin } from "../lib/sql";
 import type {
   CacheStats,
@@ -108,6 +109,7 @@ export function OverviewPage({
   const cache = cluster?.cache;
   const auto = cluster?.autoscaler;
   const sb = cluster?.sandbox;
+  const { canMutate, jobStoreTierLabel } = getConsoleCapabilities(sb);
   const workers = cluster?.workers ?? [];
   const totalSlots = workers.reduce((a, w) => a + w.slot_capacity, 0);
   const totalTasks = workers.reduce((a, w) => a + w.active_tasks, 0);
@@ -409,7 +411,9 @@ export function OverviewPage({
                     <span className="pill">{sb.local_path_confinement ? "Paths Confined" : "Local Paths Open"}</span>
                     <span className="pill">{sb.auth_required ? "Bearer Auth" : "Loopback Mode"}</span>
                     <span className="pill">Mem {fmtBytes(sb.memory_limit_bytes)}</span>
-                    <span className="pill">{sb.scratch_enabled ? "Scratch On" : "Read-Only Disk"}</span>
+                    {!canMutate && <span className="pill warn">Read-Only</span>}
+                    <span className="pill">Job Store: {jobStoreTierLabel}</span>
+                    <span className="pill">{sb.scratch_enabled ? "Scratch On" : "Scratch Off"}</span>
                     <span className="pill">{sb.object_cache_enabled ? "Cache2 On" : "Cache2 Off"}</span>
                     {sb.default_timeout_ms != null && (
                       <span className="pill">Timeout {fmtMs(sb.default_timeout_ms)}</span>

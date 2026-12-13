@@ -40,11 +40,13 @@ import {
   writeNotebookRunRecord,
 } from "../lib/notebook";
 import { HighlightedPlan, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
+import { QueryError } from "../components/QueryError";
 import { ResultGrid } from "../components/ResultGrid";
 import { SqlEditor, type SqlEditorHandle } from "../components/SqlEditor";
 import { TableSummaryPanel } from "../components/TableSummaryPanel";
 import { WorkspaceEditor } from "../components/WorkspaceEditor";
 import { makeEditorIssue, type EditorIssue } from "../lib/editorIssue";
+import { getConsoleCapabilities } from "../lib/posture";
 import { pollUntilTerminal, RunGate } from "../lib/runGate";
 import { invalidateTableSummaryCache, type TableSummaryTarget } from "../lib/tableSummary";
 import {
@@ -69,7 +71,7 @@ import type {
   CatalogView,
   FieldDto,
   JobRecord,
-  NotebookMetaDto,
+  NotebookListResponse,
   ResultViewQuery,
   SandboxPosture,
   SourceVersionDriftDto,
@@ -116,6 +118,7 @@ interface TabExecutionState {
   dockTab: "results" | "profile" | "rbo" | "plans";
   activeJob: JobRecord | null;
   runError: string | null;
+  runErrorCode: string | null;
   issue: EditorIssue | null;
   failedStatement: FailedStatementInfo | null;
   lastSucceeded: SucceededStatementResult | null;
@@ -133,6 +136,7 @@ function defaultTabState(): TabExecutionState {
     dockTab: "results",
     activeJob: null,
     runError: null,
+    runErrorCode: null,
     issue: null,
     failedStatement: null,
     lastSucceeded: null,
@@ -268,7 +272,7 @@ export function SqlStudioPage({
   importedJob,
   importedDockTab,
   onClearImportedJob,
-  workspace,
+  workspace: workspaceText,
   onWorkspaceChange,
   workspaceOpen,
   onWorkspaceOpenChange,
@@ -280,6 +284,8 @@ export function SqlStudioPage({
   onNavigateJobs,
   onJobFinished,
 }: SqlStudioPageProps) {
+  const { canOverrideWorkspace, canEditNotebooks } = getConsoleCapabilities(sandbox);
+  const workspace = canOverrideWorkspace ? workspaceText : "";
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
   const sql = activeTab?.sql ?? "";
 
@@ -308,7 +314,8 @@ export function SqlStudioPage({
     text: "Ephemeral tab workspace",
     tone: "",
   });
-  const [wsPlan, setWsPlan] = useState<WorkspacePlan | null>(null);
+  const [workspacePlan, setWsPlan] = useState<WorkspacePlan | null>(null);
+  const wsPlan = canOverrideWorkspace ? workspacePlan : null;
   const [wsFormatted, setWsFormatted] = useState<string | null>(null);
   const [wsPlanOpen, setWsPlanOpen] = useState(false);
 
@@ -328,8 +335,9 @@ export function SqlStudioPage({
   const [focusCellId, setFocusCellId] = useState<string | null>(null);
   const cellAbortsRef = useRef<Record<string, AbortController>>({});
   const cellSeqRef = useRef(1);
-  const [serverNotebooks, setServerNotebooks] = useState<NotebookMetaDto[]>([]);
-  const [notebooksEnabled, setNotebooksEnabled] = useState<boolean>(Boolean(sandbox?.notebooks_enabled));
+  const [notebookList, setNotebookList] = useState<NotebookListResponse | null>(null);
+  const notebooksEnabled = sandbox?.notebooks_enabled ?? notebookList?.enabled;
+  const serverNotebooks = notebookList?.notebooks ?? [];
   const [versionDriftsByTab, setVersionDriftsByTab] = useState<Record<string, SourceVersionDriftDto[]>>({});
 
   // Per-tab execution states keyed by tab ID
@@ -418,19 +426,14 @@ export function SqlStudioPage({
 
   const refreshServerNotebooks = useCallback(async () => {
     try {
-      const res = await api.listNotebooks();
-      setNotebooksEnabled(Boolean(res.enabled));
-      setServerNotebooks(res.notebooks ?? []);
+      setNotebookList(await api.listNotebooks());
     } catch {
       // Ignore transient errors when server notebooks are unavailable.
     }
   }, []);
 
   useEffect(() => {
-    if (sandbox?.notebooks_enabled !== undefined) {
-      setNotebooksEnabled(Boolean(sandbox.notebooks_enabled));
-    }
-    void refreshServerNotebooks();
+    if (sandbox?.notebooks_enabled !== false) void refreshServerNotebooks();
   }, [authEpoch, sandbox?.notebooks_enabled, refreshServerNotebooks]);
 
   // 100ms elapsed ticker while running
@@ -464,6 +467,7 @@ export function SqlStudioPage({
       ...prev,
       activeJob: importedJob,
       runError: importedJob.error ?? null,
+      runErrorCode: importedJob.error_code ?? null,
       issue: null,
       executedSql: importedJob.sql ?? null,
       ranAtMs: importedJob.finished_at_ms ?? importedJob.started_at_ms ?? Date.now(),
@@ -786,6 +790,7 @@ export function SqlStudioPage({
         activeJob: null,
         dockTab: "results",
         runError: null,
+        runErrorCode: null,
         issue: null,
         failedStatement: null,
         lastSucceeded: runSequence.length > 1 ? null : p.lastSucceeded,
@@ -847,6 +852,7 @@ export function SqlStudioPage({
               updateTabState(targetTabId, (p) => ({
                 ...p,
                 runError: errMsg,
+                runErrorCode: job.error_code ?? null,
                 issue,
                 failedStatement: { index: step.index, total: step.total, line, message: issue.summary },
                 lastSucceeded: lastOk ?? (p.lastSucceeded && p.lastSucceeded.statementIndex !== step.index ? p.lastSucceeded : null),
@@ -885,6 +891,7 @@ export function SqlStudioPage({
             updateTabState(targetTabId, (p) => ({
               ...p,
               runError: msg,
+              runErrorCode: err instanceof ApiError ? err.code ?? null : null,
               issue,
               failedStatement: { index: step.index, total: step.total, line, message: issue.summary },
               lastSucceeded: lastOk ?? (p.lastSucceeded && p.lastSucceeded.statementIndex !== step.index ? p.lastSucceeded : null),
@@ -983,7 +990,7 @@ export function SqlStudioPage({
             running: false,
             job: activeJob,
             runError,
-            runErrorCode: activeJob?.error_code ?? null,
+            runErrorCode: currentTabState.runErrorCode,
             issue: currentTabState.issue,
             executedSql: currentTabState.executedSql,
             ranAtMs: currentTabState.ranAtMs,
@@ -1257,6 +1264,7 @@ export function SqlStudioPage({
   }
 
   async function handleSaveNotebook() {
+    if (!canEditNotebooks || !notebooksEnabled) return;
     const filename = normalizeNotebookFilename(notebookName);
     updateNotebookMeta(activeTabId, { filename, title: notebookTitle, forceNotebook: true });
     const content = serializeNotebookSql({
@@ -1264,11 +1272,6 @@ export function SqlStudioPage({
       workspace,
       cells: allNotebookCells,
     });
-    if (!notebooksEnabled) {
-      downloadNotebookFile(filename, content);
-      onToast(`Downloaded ${filename}`, "ok");
-      return;
-    }
     try {
       await api.saveNotebook(filename, content);
       await refreshServerNotebooks();
@@ -1296,9 +1299,8 @@ export function SqlStudioPage({
       const first = parsed.cells[0];
       const rest = parsed.cells.slice(1);
       onSqlChange(first?.sql ?? "");
-      if (parsed.workspace !== undefined) {
-        onWorkspaceChange(parsed.workspace);
-      }
+      const notebookWorkspace = canOverrideWorkspace ? parsed.workspace : undefined;
+      if (notebookWorkspace !== undefined) onWorkspaceChange(notebookWorkspace);
       if (parsed.title) {
         onRenameTab(activeTabId, parsed.title);
       }
@@ -1324,7 +1326,7 @@ export function SqlStudioPage({
       if (prior && prior.sourceVersions.length > 0) {
         try {
           const check = await api.checkNotebookVersions({
-            workspace: parsed.workspace.trim() || undefined,
+            workspace: notebookWorkspace?.trim() || undefined,
             versions: prior.sourceVersions,
           });
           if (check.changed && check.changed.length > 0) {
@@ -1335,7 +1337,7 @@ export function SqlStudioPage({
         }
       }
     },
-    [activeTabId, onRenameTab, onSqlChange, onWorkspaceChange, updateNotebookMeta],
+    [activeTabId, canOverrideWorkspace, onRenameTab, onSqlChange, onWorkspaceChange, updateNotebookMeta],
   );
 
   async function handleOpenServerNotebook(name: string) {
@@ -1349,6 +1351,7 @@ export function SqlStudioPage({
   }
 
   async function handleDeleteServerNotebook(name: string) {
+    if (!canEditNotebooks || !notebooksEnabled) return;
     try {
       await api.deleteNotebook(name);
       await refreshServerNotebooks();
@@ -1574,7 +1577,8 @@ export function SqlStudioPage({
   );
   const sqlLineCount = Math.max(1, sql.split("\n").length);
   const issueLines = currentTabState.issue?.document === sql ? 2 : 0;
-  const extraChromePx = (workspaceOpen ? (wsPlanOpen ? 260 : 164) : 0) + (detectedParams.length > 0 ? 38 : 0);
+  const workspaceHeight = canOverrideWorkspace ? (wsPlanOpen ? 260 : 164) : 38;
+  const extraChromePx = (workspaceOpen ? workspaceHeight : 0) + (detectedParams.length > 0 ? 38 : 0);
   const autoEditorBodyPx = hasVisibleResult
     ? Math.min(240, Math.max(66, (sqlLineCount + issueLines) * 22 + 30))
     : Math.min(310, Math.max(154, Math.max(6, sqlLineCount + issueLines) * 22 + 24));
@@ -2500,7 +2504,7 @@ export function SqlStudioPage({
             style={{ background: "var(--bg)", borderBottom: "1px solid var(--border-soft)" }}
           >
             <summary className="hidden">Workspace</summary>
-            <div className="flex flex-col gap-2 px-3.5 py-2.5">
+            {canOverrideWorkspace ? <div className="flex flex-col gap-2 px-3.5 py-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-[11.5px] font-semibold" style={{ color: "var(--ink-2)" }}>
@@ -2615,7 +2619,11 @@ export function SqlStudioPage({
                   )}
                 </div>
               )}
-            </div>
+            </div> : (
+              <div className="px-3.5 py-2.5 text-[12px]" role="status">
+                Workspace overrides are disabled in read-only mode.
+              </div>
+            )}
           </details>
 
           {/* Auto-Detected $param Parameter Bar */}
@@ -2692,17 +2700,7 @@ export function SqlStudioPage({
                   catalog={catalog}
                 />
               </div>
-              {runError &&
-                (!currentTabState.issue ||
-                  (currentTabState.issue.document === sql && currentTabState.issue.from === null)) && (
-                  <details className="query-error">
-                    <summary>
-                      <span className="query-error-msg">{runError.split("\n")[0]}</span>
-                      <span className="query-error-toggle">Details</span>
-                    </summary>
-                    <pre>{runError}</pre>
-                  </details>
-                )}
+              <QueryError state={currentTabState} sql={sql} sandbox={sandbox} />
             </>
           )}
         </div>

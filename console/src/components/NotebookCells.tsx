@@ -25,6 +25,7 @@ import {
   type NotebookCellKind,
   type NotebookCellState,
 } from "../lib/notebook";
+import { getConsoleCapabilities } from "../lib/posture";
 import type {
   CatalogView,
   NotebookMetaDto,
@@ -32,6 +33,7 @@ import type {
   SandboxPosture,
   SourceVersionDriftDto,
 } from "../types";
+import { QueryError } from "./QueryError";
 import { ResultGrid } from "./ResultGrid";
 import { SqlEditor, type SqlEditorHandle } from "./SqlEditor";
 
@@ -355,26 +357,7 @@ function NotebookCellItem({
         />
       </div>
 
-      {state.runError && (!state.issue || (state.issue.document === cell.sql && state.issue.from === null)) && (
-        <details className="query-error" open={state.runErrorCode === "EXPIRED"}>
-          <summary>
-            <span className="query-error-msg">{state.runError.split("\n")[0]}</span>
-            <span className="query-error-toggle">Details</span>
-          </summary>
-          <pre>{state.runError}</pre>
-          {state.runErrorCode === "EXPIRED" && (
-            <div className="px-3 pb-2">
-              <button
-                className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                onClick={onRunWithUpstream}
-              >
-                <RefreshCw size={11} />
-                Re-run upstream & retry
-              </button>
-            </div>
-          )}
-        </details>
-      )}
+      <QueryError state={state} sql={cell.sql} sandbox={sandbox} onRetry={onRunWithUpstream} />
 
       {state.running && (
         <div className="notebook-cell-status">
@@ -472,7 +455,7 @@ export function NotebookCellsView({
   notebookName: string;
   notebookTitle: string;
   serverNotebooks: NotebookMetaDto[];
-  notebooksEnabled: boolean;
+  notebooksEnabled: boolean | undefined;
   versionDrifts: SourceVersionDriftDto[];
   onChangeNotebookTitle: (title: string) => void;
   onChangeNotebookName: (name: string) => void;
@@ -496,6 +479,11 @@ export function NotebookCellsView({
   onExportCsv: (jobId: string, view?: ResultViewQuery | null) => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }) {
+  const { canMutate, canEditNotebooks } = getConsoleCapabilities(sandbox);
+  const readOnlyReason = canMutate ? undefined : "Server is running in read-only mode";
+  const persistenceNotice = notebooksEnabled === false
+    ? "Notebook persistence is disabled on the server. Export a local .goose.sql file."
+    : "Server notebook storage unavailable. Export a local .goose.sql file.";
   const [libraryOpen, setLibraryOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const anyRunning = cells.some((c) => cellStates[c.id]?.running);
@@ -512,6 +500,8 @@ export function NotebookCellsView({
             className="notebook-meta-input"
             aria-label="Notebook title"
             placeholder="Notebook title"
+            disabled={!canMutate}
+            title={readOnlyReason}
             value={notebookTitle}
             onChange={(e) => onChangeNotebookTitle(e.target.value)}
           />
@@ -520,19 +510,13 @@ export function NotebookCellsView({
             className="notebook-meta-input font-mono !w-44"
             aria-label="Notebook filename"
             placeholder="analysis.goose.sql"
+            disabled={!canMutate}
+            title={readOnlyReason}
             value={notebookName}
             onChange={(e) => onChangeNotebookName(e.target.value)}
           />
-          <span
-            className="text-[11px]"
-            style={{ color: "var(--ink-3)" }}
-            title={
-              notebooksEnabled
-                ? "Saves plain-text .goose.sql files directly into the Workspace notebooks/ folder."
-                : "Server has no notebooks directory configured; Save downloads a local .goose.sql file."
-            }
-          >
-            {notebooksEnabled ? "Workspace notebooks/" : "Local .goose.sql export"}
+          <span className="text-[11px]" style={{ color: "var(--ink-3)" }}>
+            {notebooksEnabled ? readOnlyReason ?? "Workspace notebooks/" : persistenceNotice}
           </span>
         </div>
 
@@ -557,8 +541,9 @@ export function NotebookCellsView({
           </button>
           <button
             className="soft-btn soft-btn-outlined !h-7 !px-2.5 !text-[11.5px]"
+            disabled={!canEditNotebooks || !notebooksEnabled}
             onClick={onSaveNotebook}
-            title={notebooksEnabled ? "Save to Workspace notebooks/" : "Download .goose.sql"}
+            title={readOnlyReason ?? (notebooksEnabled ? "Save to Workspace notebooks/" : persistenceNotice)}
           >
             <Save size={11} />
             Save
@@ -619,7 +604,8 @@ export function NotebookCellsView({
           </div>
           {serverNotebooks.length === 0 ? (
             <div className="px-3 py-3 text-[12px]" style={{ color: "var(--ink-3)" }}>
-              No saved `.goose.sql` notebooks in Workspace yet. Click Save to store the current notebook.
+              No saved .goose.sql notebooks in Workspace yet.
+              {canEditNotebooks && " Click Save to store the current notebook."}
             </div>
           ) : (
             <ul className="divide-y" style={{ borderColor: "var(--border-faint)" }}>
@@ -644,7 +630,8 @@ export function NotebookCellsView({
                   </button>
                   <button
                     className="icon-btn !h-6 !w-6"
-                    title={`Delete ${nb.name}`}
+                    disabled={!canEditNotebooks}
+                    title={readOnlyReason ?? `Delete ${nb.name}`}
                     onClick={() => onDeleteServerNotebook(nb.name)}
                   >
                     <Trash2 size={12} />
