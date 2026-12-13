@@ -48,7 +48,7 @@ impl WideDecimal {
     }
 
     #[inline]
-    pub(in super::super) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         let (low, carry) = self.low.overflowing_add(other.low);
         self.low = low;
         self.high = self
