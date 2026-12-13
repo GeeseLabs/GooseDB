@@ -691,12 +691,10 @@ impl<'a> PhysicalPlanner<'a> {
                     r_est.est_bytes,
                 );
                 let hash_bytes = Some(alignment.shuffle_bytes(lbytes, r_est.est_bytes));
+                let broadcast_threshold =
+                    self.config.effective_broadcast_threshold_bytes(num_workers);
                 let repart_cost = hash_bytes.map(|h| {
-                    goose_ir::stats::repartition_exchange_cost(
-                        h,
-                        self.config.broadcast_threshold_bytes,
-                        num_workers,
-                    )
+                    goose_ir::stats::repartition_exchange_cost(h, broadcast_threshold, num_workers)
                 });
                 let right_cost = (properties::delivered_distribution(&acc)
                     != properties::Distribution::Broadcast)
@@ -705,7 +703,7 @@ impl<'a> PhysicalPlanner<'a> {
                             r_est.broadcast_bytes,
                             lbytes,
                             repart_cost,
-                            self.config.broadcast_threshold_bytes,
+                            broadcast_threshold,
                             num_workers,
                         )
                     })

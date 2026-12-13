@@ -129,14 +129,10 @@ impl FanoutEstimate {
                 ..
             } => {
                 let (l, r) = (sizes.size(left), sizes.size(right));
+                let threshold = config.effective_broadcast_threshold_bytes(2);
                 let eligible = |build, probe| {
-                    goose_ir::stats::broadcast_exchange_cost(
-                        build,
-                        probe,
-                        None,
-                        config.broadcast_threshold_bytes,
-                        2,
-                    )
+                    goose_ir::stats::broadcast_exchange_cost(build, probe, None, threshold, 2)
+                        .map(|_| build)
                 };
                 let right = (!matches!(join_type, JoinType::Right | JoinType::Full))
                     .then(|| eligible(r.broadcast_bytes, l.est_bytes))
@@ -213,7 +209,7 @@ impl FanoutEstimate {
                     let hash = partition(u128::from(repartition));
                     if let Some(wire) = broadcast
                         .map(|b| u128::from(b) * (n - 1))
-                        .filter(|&b| b <= hash)
+                        .filter(|&b| b + b / 2 <= hash)
                     {
                         return cost(wire, 0);
                     }
@@ -261,6 +257,26 @@ impl Cost {
     }
     pub(super) fn exchange(bytes: u64) -> Self {
         Self::movement(bytes, 0)
+    }
+    /// Cost of broadcasting `build_bytes` to all `workers`: `exchange_cost`
+    /// captures wire fan-out plus build amplification, while `work_bytes` and
+    /// `state_bytes` expose the N-copy cluster hash-table footprint in EXPLAIN.
+    pub(super) fn broadcast(exchange_cost: u64, build_bytes: u64, workers: usize) -> Self {
+        let cluster_build = build_bytes.saturating_mul(workers.max(1) as u64);
+        Self {
+            exchange_bytes: exchange_cost,
+            work_bytes: cluster_build,
+            state_bytes: cluster_build,
+        }
+    }
+    /// Cost of hash-repartitioning a join whose build side occupies a single
+    /// partitioned `build_bytes` footprint across the cluster.
+    pub(super) fn repartition(exchange_cost: u64, build_bytes: u64) -> Self {
+        Self {
+            exchange_bytes: exchange_cost,
+            work_bytes: build_bytes,
+            state_bytes: build_bytes,
+        }
     }
     fn state(state_bytes: u64) -> Self {
         Self {
@@ -1036,5 +1052,148 @@ mod tests {
         // selectivity (0.33) rather than multiplying the two half-bounds.
         let mut no_stats = PlanSizer::new(&catalog);
         assert!((no_stats.size(&filtered).est_rows - rows::DEFAULT_BASE_ROWS * 0.33).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tight_memory_and_wide_cluster_reject_amplifying_broadcast_and_surface_cost_in_explain() {
+        const MIB: u64 = 1024 * 1024;
+        struct DistStub {
+            name: &'static str,
+            schema: Schema,
+            rows: u64,
+            bytes: u64,
+        }
+        impl TableSource for DistStub {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn schema(&self) -> &Schema {
+                &self.schema
+            }
+            fn supports_distributed_scan(&self) -> bool {
+                true
+            }
+            fn estimated_size_bytes(&self) -> Option<u64> {
+                Some(self.bytes)
+            }
+            fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+                Some(goose_ir::stats::Estimate::Exact {
+                    value: self.rows,
+                    source: goose_ir::stats::Provenance::Catalog,
+                })
+            }
+            fn plan_morsels(
+                &self,
+                _projection: Option<&[usize]>,
+                _filters: &[Expr],
+                _morsel_size: usize,
+            ) -> exn::Result<
+                (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
+                goose_vector::IoError,
+            > {
+                Ok((Vec::new(), goose_vector::ScanPlanStats::default()))
+            }
+            fn read_morsel(
+                &self,
+                _morsel: &goose_vector::IoMorsel,
+                _batch_size: usize,
+            ) -> exn::Result<Vec<goose_vector::RowVector>, goose_vector::IoError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let fact_scan = LogicalPlan::TableScan(TableScanSpec::new("fact", schema.clone()));
+        let dim_scan = LogicalPlan::TableScan(TableScanSpec::new("dim", schema.clone()));
+        let out_schema = schema.merge(&schema);
+        let join = LogicalPlan::Join {
+            left: Box::new(fact_scan),
+            right: Box::new(dim_scan),
+            join_type: JoinType::Inner,
+            on: vec![(goose_ir::col("k"), goose_ir::col("k"))],
+            filter: None,
+            schema: out_schema,
+        };
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "fact".into(),
+            Arc::new(DistStub {
+                name: "fact",
+                schema: schema.clone(),
+                rows: 10_000_000,
+                bytes: 300 * MIB,
+            }),
+        );
+        catalog.insert(
+            "dim".into(),
+            Arc::new(DistStub {
+                name: "dim",
+                schema,
+                rows: 500_000,
+                bytes: 16 * MIB,
+            }),
+        );
+
+        // 16 MiB dim joining 300 MiB fact:
+        // - Unbounded 4 workers: broadcasts and surfaces non-zero N-copy work/state in EXPLAIN.
+        // - Unbounded 16 workers: N-copy amplification makes Repartition cheaper than Broadcast.
+        // - Unbounded 64 workers: dynamic threshold (~11.3 MiB) rejects 16 MiB broadcast.
+        // - Tight 64 MiB memory pool on 4 workers: dynamic threshold (8 MiB) rejects 16 MiB
+        //   broadcast even at 4 workers.
+        let mk_cfg = |workers, memory_limit_bytes| ExecutionConfig {
+            execution_mode: crate::ExecutionMode::DistributedInProcess {
+                num_workers: workers,
+            },
+            broadcast_threshold_bytes: 32 * MIB,
+            memory_limit_bytes,
+            ..ExecutionConfig::default()
+        };
+
+        let cfg_4w = mk_cfg(4, None);
+        let plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+            .plan_for_workers(&join, 4)
+            .unwrap();
+        assert!(
+            plan_4w.display_tree().contains("Broadcast"),
+            "4w unbounded should broadcast 16 MiB dim:\n{}",
+            plan_4w.display_tree()
+        );
+        let explain_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+            .explain_for_workers(&join, 4)
+            .unwrap();
+        assert!(
+            explain_4w.contains("BroadcastRight=(exchange=")
+                && explain_4w.contains("work=")
+                && !explain_4w.contains("work=0B state=0B"),
+            "EXPLAIN must surface non-zero broadcast build work/state:\n{explain_4w}"
+        );
+
+        for workers in [16usize, 64usize] {
+            let cfg_w = mk_cfg(workers, None);
+            let plan = PhysicalPlanner::new(&cfg_w, &catalog)
+                .plan_for_workers(&join, workers)
+                .unwrap();
+            assert!(
+                !plan.display_tree().contains("Broadcast"),
+                "{workers}w must switch 16 MiB dim to hash repartition:\n{}",
+                plan.display_tree()
+            );
+        }
+
+        let tight = mk_cfg(4, Some((64 * MIB) as usize));
+        let plan_tight = PhysicalPlanner::new(&tight, &catalog)
+            .plan_for_workers(&join, 4)
+            .unwrap();
+        assert!(
+            !plan_tight.display_tree().contains("Broadcast"),
+            "tight 64 MiB memory pool on 4w must reject 16 MiB broadcast:\n{}",
+            plan_tight.display_tree()
+        );
     }
 }
