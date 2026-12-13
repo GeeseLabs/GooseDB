@@ -185,6 +185,31 @@ pub(super) fn cases() -> Vec<Case> {
         .unwrap();
     cases.add("parse_json", ParseJson, &[&json], DataType::Variant);
     cases.string("to_json", ToJson, &[&parsed]);
+    let wide = column(|i| {
+        format!(
+            r#"{{"a":1,"b":true,"c":"雪","d":4,"e":[],"f":"t","g":7,"h":null,"id":{i},"kind":"event"}}"#
+        )
+    });
+    let nested = column(|i| {
+        format!(r#"{{"tags":["α","line\nbreak"],"id":{i},"event":{{"z":true,"a":1,"z":false}}}}"#)
+    });
+    for (label, input, path) in [("wide", &wide, "$.kind"), ("nested", &nested, "$.event.z")] {
+        let value = goose_function::FuncRegistry::get()
+            .eval_scalar(ParseJson, &[input], None, &DataType::Variant, ROWS)
+            .unwrap();
+        cases.variant(&format!("parse_json_{label}"), ParseJson, &[input]);
+        cases.string(&format!("to_json_{label}"), ToJson, &[&value]);
+        cases.string(
+            &format!("json_scalar_{label}"),
+            JsonExtractScalar,
+            &[&value, &literal(path)],
+        );
+        cases.string(
+            &format!("json_missing_{label}"),
+            JsonExtractScalar,
+            &[&value, &literal("$.missing")],
+        );
+    }
     cases.string(
         "json_scalar",
         JsonExtractScalar,
