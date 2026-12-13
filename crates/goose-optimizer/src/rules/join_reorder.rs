@@ -108,6 +108,7 @@ impl JoinReorder {
             },
             &HashMap::new(),
             &HashMap::new(),
+            &[],
         )
         .ok()?;
         if !shaped.transformed {
@@ -139,8 +140,227 @@ impl JoinReorder {
             },
             &HashMap::new(),
             &HashMap::new(),
+            &[],
         )?;
         Ok((result.data, result.transformed))
+    }
+}
+
+fn join_distribution_keys(join_type: JoinType, on: &[(Expr, Expr)]) -> &[(Expr, Expr)] {
+    if join_type == JoinType::LeftMarkIn {
+        on.split_last().map_or(&[], |(_, domain)| domain)
+    } else {
+        on
+    }
+}
+
+fn same_typed_bare_slots(
+    pairs: &[(Expr, Expr)],
+    ls: &Schema,
+    rs: &Schema,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    if pairs.is_empty() || pairs.len() > 4 {
+        return None;
+    }
+    let mut left_slots = Vec::with_capacity(pairs.len());
+    let mut right_slots = Vec::with_capacity(pairs.len());
+    for (l, r) in pairs {
+        let a = goose_ir::properties::column_slot(l, ls)?;
+        let b = goose_ir::properties::column_slot(r, rs)?;
+        if ls.field(a).data_type != rs.field(b).data_type {
+            return None;
+        }
+        left_slots.push(a);
+        right_slots.push(b);
+    }
+    Some((left_slots, right_slots))
+}
+
+fn estimated_plan_bytes(
+    plan: &LogicalPlan,
+    cx: Context,
+    cte_plans: &HashMap<u64, &LogicalPlan>,
+    cte_ests: &HashMap<u64, RowEstimate>,
+) -> u64 {
+    let est = estimate_with_evidence(plan, cx.stats, cte_ests, |id| cte_plans.get(&id).copied());
+    (est.cardinality().est_rows * plan.schema_ref().nominal_row_bytes() as f64).ceil() as u64
+}
+
+fn likely_broadcasts(build_bytes: u64, probe_bytes: u64, pool: JoinReorder) -> bool {
+    if pool.workers <= 1 || pool.broadcast_threshold == 0 {
+        return false;
+    }
+    let repart = goose_ir::stats::repartition_exchange_cost(
+        build_bytes.saturating_add(probe_bytes),
+        pool.broadcast_threshold,
+        pool.workers,
+    );
+    goose_ir::stats::broadcast_exchange_cost(
+        build_bytes,
+        probe_bytes,
+        Some(repart),
+        pool.broadcast_threshold,
+        pool.workers,
+    )
+    .is_some_and(|b| b <= repart)
+}
+
+fn remap_desired_through_project(
+    desired: &[ColumnKey],
+    exprs: &[Expr],
+    schema: &Schema,
+    input_schema: &Schema,
+) -> Vec<ColumnKey> {
+    if desired.is_empty() {
+        return Vec::new();
+    }
+    let Some(mapping) = trivial_project_map(exprs, schema, input_schema) else {
+        return Vec::new();
+    };
+    desired
+        .iter()
+        .map(|key| mapping.get(key).and_then(bare_column_key))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+fn filter_desired_for_schema(desired: &[ColumnKey], schema: &Schema) -> Vec<ColumnKey> {
+    if desired.is_empty() {
+        return Vec::new();
+    }
+    if desired.iter().all(|key| schema.index_of_key(key).is_some()) {
+        desired.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Derive the expected output hash-partitioning slots of a leaf subplan when
+/// planning for a multi-worker pool, propagating probe partitioning through
+/// `Left`, `LeftSemi`, `LeftAnti`, `LeftMark`, `LeftMarkIn`, `Single`,
+/// `Right`, `RightSemi`, and distribution-preserving unary operators.
+fn estimated_leaf_layout(
+    plan: &LogicalPlan,
+    cx: Context,
+    cte_plans: &HashMap<u64, &LogicalPlan>,
+    cte_ests: &HashMap<u64, RowEstimate>,
+) -> Option<Vec<usize>> {
+    if cx.pool.workers <= 1 {
+        return None;
+    }
+    match plan {
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::SubqueryAlias { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::TopN { input, .. }
+        | LogicalPlan::Distinct { input } => estimated_leaf_layout(input, cx, cte_plans, cte_ests),
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => {
+            let in_schema = input.schema_ref();
+            let in_slots = estimated_leaf_layout(input, cx, cte_plans, cte_ests)?;
+            let mut out_slots = Vec::with_capacity(in_slots.len());
+            for in_slot in in_slots {
+                let out_pos = exprs.iter().enumerate().position(|(out_idx, expr)| {
+                    goose_ir::properties::column_slot(unalias(expr), &in_schema) == Some(in_slot)
+                        && schema.field(out_idx).data_type == in_schema.field(in_slot).data_type
+                })?;
+                out_slots.push(out_pos);
+            }
+            Some(out_slots)
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type,
+            on,
+            ..
+        } => {
+            if matches!(join_type, JoinType::Full | JoinType::Cross) {
+                return None;
+            }
+            let ls = left.schema_ref();
+            let rs = right.schema_ref();
+            let l_bytes = estimated_plan_bytes(left, cx, cte_plans, cte_ests);
+            let r_bytes = estimated_plan_bytes(right, cx, cte_plans, cte_ests);
+            let pairs = join_distribution_keys(*join_type, on);
+            match join_type {
+                JoinType::Left
+                | JoinType::LeftSemi
+                | JoinType::LeftAnti
+                | JoinType::LeftMark
+                | JoinType::LeftMarkIn
+                | JoinType::Single => {
+                    if likely_broadcasts(r_bytes, l_bytes, cx.pool) {
+                        return estimated_leaf_layout(left, cx, cte_plans, cte_ests);
+                    }
+                    let (l_slots, _) = same_typed_bare_slots(pairs, &ls, &rs)?;
+                    if let Some(existing) = estimated_leaf_layout(left, cx, cte_plans, cte_ests)
+                        && existing.iter().all(|s| l_slots.contains(s))
+                    {
+                        return Some(existing);
+                    }
+                    Some(l_slots)
+                }
+                JoinType::Right | JoinType::RightSemi => {
+                    let offset = if *join_type == JoinType::RightSemi {
+                        0
+                    } else {
+                        ls.len()
+                    };
+                    if *join_type == JoinType::Right && likely_broadcasts(l_bytes, r_bytes, cx.pool)
+                    {
+                        return estimated_leaf_layout(right, cx, cte_plans, cte_ests)
+                            .map(|slots| slots.into_iter().map(|s| s + offset).collect());
+                    }
+                    let (_, r_slots) = same_typed_bare_slots(pairs, &ls, &rs)?;
+                    let chosen = if let Some(existing) =
+                        estimated_leaf_layout(right, cx, cte_plans, cte_ests)
+                        && existing.iter().all(|s| r_slots.contains(s))
+                    {
+                        existing
+                    } else {
+                        r_slots
+                    };
+                    Some(chosen.into_iter().map(|s| s + offset).collect())
+                }
+                JoinType::Inner => {
+                    if likely_broadcasts(r_bytes, l_bytes, cx.pool) {
+                        return estimated_leaf_layout(left, cx, cte_plans, cte_ests);
+                    }
+                    if likely_broadcasts(l_bytes, r_bytes, cx.pool) {
+                        return estimated_leaf_layout(right, cx, cte_plans, cte_ests)
+                            .map(|slots| slots.into_iter().map(|s| s + ls.len()).collect());
+                    }
+                    let (l_slots, r_slots) = same_typed_bare_slots(pairs, &ls, &rs)?;
+                    let l_in = estimated_leaf_layout(left, cx, cte_plans, cte_ests)
+                        .filter(|s| s.iter().all(|k| l_slots.contains(k)));
+                    let r_in = estimated_leaf_layout(right, cx, cte_plans, cte_ests)
+                        .filter(|s| s.iter().all(|k| r_slots.contains(k)));
+                    if l_bytes >= r_bytes {
+                        if let Some(s) = l_in {
+                            return Some(s);
+                        }
+                        if let Some(s) = r_in {
+                            return Some(s.into_iter().map(|k| k + ls.len()).collect());
+                        }
+                    } else {
+                        if let Some(s) = r_in {
+                            return Some(s.into_iter().map(|k| k + ls.len()).collect());
+                        }
+                        if let Some(s) = l_in {
+                            return Some(s);
+                        }
+                    }
+                    Some(l_slots)
+                }
+                JoinType::Full | JoinType::Cross => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -149,6 +369,7 @@ fn reorder(
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
+    desired: &[ColumnKey],
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
     let stats = cx.stats;
     match &mut plan {
@@ -157,7 +378,7 @@ fn reorder(
             let mut scoped_plans = cte_plans.clone();
             let mut scoped_ests = cte_ests.clone();
             for cte in ctes {
-                let r = reorder(cte.plan.take(), cx, &scoped_plans, &scoped_ests)?;
+                let r = reorder(cte.plan.take(), cx, &scoped_plans, &scoped_ests, &[])?;
                 changed |= r.transformed;
                 let est = estimate_with_evidence(&r.data, stats, &scoped_ests, |id| {
                     scoped_plans.get(&id).copied()
@@ -166,7 +387,7 @@ fn reorder(
                 cte.plan = r.data;
                 scoped_plans.insert(cte.id, &cte.plan);
             }
-            let result = reorder(body.take(), cx, &scoped_plans, &scoped_ests)?;
+            let result = reorder(body.take(), cx, &scoped_plans, &scoped_ests, desired)?;
             changed |= result.transformed;
             **body = result.data;
             Ok(Transformed {
@@ -177,8 +398,88 @@ fn reorder(
         LogicalPlan::Join {
             join_type: JoinType::Inner | JoinType::Cross,
             ..
-        } => reorder_component(plan, cx, cte_plans, cte_ests),
-        _ => map_plan_children(plan, |child| reorder(child, cx, cte_plans, cte_ests)),
+        } => reorder_component(plan, cx, cte_plans, cte_ests, desired),
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type,
+            on,
+            ..
+        } if cx.pool.workers > 1 => {
+            let ls = left.schema_ref();
+            let rs = right.schema_ref();
+            let l_bytes = estimated_plan_bytes(left, cx, cte_plans, cte_ests);
+            let r_bytes = estimated_plan_bytes(right, cx, cte_plans, cte_ests);
+            let pairs = join_distribution_keys(*join_type, on);
+            let bare_keys = same_typed_bare_slots(pairs, &ls, &rs).map(|(l_slots, r_slots)| {
+                let lk: Vec<_> = l_slots.into_iter().map(|i| ls.field(i).key()).collect();
+                let rk: Vec<_> = r_slots.into_iter().map(|i| rs.field(i).key()).collect();
+                (lk, rk)
+            });
+            let (l_desired, r_desired) = match join_type {
+                JoinType::Left
+                | JoinType::LeftSemi
+                | JoinType::LeftAnti
+                | JoinType::LeftMark
+                | JoinType::LeftMarkIn
+                | JoinType::Single => {
+                    if likely_broadcasts(r_bytes, l_bytes, cx.pool) {
+                        (filter_desired_for_schema(desired, &ls), Vec::new())
+                    } else {
+                        bare_keys.unwrap_or_default()
+                    }
+                }
+                JoinType::Right | JoinType::RightSemi => {
+                    if *join_type == JoinType::Right && likely_broadcasts(l_bytes, r_bytes, cx.pool)
+                    {
+                        (Vec::new(), filter_desired_for_schema(desired, &rs))
+                    } else {
+                        bare_keys.unwrap_or_default()
+                    }
+                }
+                JoinType::Full => bare_keys.unwrap_or_default(),
+                JoinType::Inner | JoinType::Cross => unreachable!(),
+            };
+            drop(ls);
+            drop(rs);
+            let lr = reorder(left.take(), cx, cte_plans, cte_ests, &l_desired)?;
+            let rr = reorder(right.take(), cx, cte_plans, cte_ests, &r_desired)?;
+            **left = lr.data;
+            **right = rr.data;
+            Ok(Transformed {
+                data: plan,
+                transformed: lr.transformed || rr.transformed,
+            })
+        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::SubqueryAlias { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::TopN { input, .. }
+        | LogicalPlan::Distinct { input }
+            if cx.pool.workers > 1 && !desired.is_empty() =>
+        {
+            let r = reorder(input.take(), cx, cte_plans, cte_ests, desired)?;
+            **input = r.data;
+            Ok(Transformed {
+                data: plan,
+                transformed: r.transformed,
+            })
+        }
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } if cx.pool.workers > 1 && !desired.is_empty() => {
+            let mapped = remap_desired_through_project(desired, exprs, schema, &input.schema_ref());
+            let r = reorder(input.take(), cx, cte_plans, cte_ests, &mapped)?;
+            **input = r.data;
+            Ok(Transformed {
+                data: plan,
+                transformed: r.transformed,
+            })
+        }
+        _ => map_plan_children(plan, |child| reorder(child, cx, cte_plans, cte_ests, &[])),
     }
 }
 
@@ -410,6 +711,7 @@ fn reorder_component(
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
+    desired: &[ColumnKey],
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
     use std::fmt::Write;
     let stats = cx.stats;
@@ -436,7 +738,7 @@ fn reorder_component(
         report(&|out| out.push_str("join path=abandoned reason=admission constraints\n"));
         return Ok(Transformed::no(orig_plan));
     }
-    let (mut edges, allow_equivalents) = {
+    let (mut edges, allow_equivalents, owners) = {
         // A different split can expose a fallible residual or key to previously
         // unmatched rows. Preserve that evaluation domain.
         if raw_filter_refs.iter().any(|e| !e.is_infallible())
@@ -445,7 +747,9 @@ fn reorder_component(
                 .any(|(l, r)| !l.is_infallible() || !r.is_infallible())
         {
             report(&|out| out.push_str("join path=abandoned reason=fallible join expression\n"));
-            return map_plan_children(orig_plan, |child| reorder(child, cx, cte_plans, cte_ests));
+            return map_plan_children(orig_plan, |child| {
+                reorder(child, cx, cte_plans, cte_ests, &[])
+            });
         }
         // Require pairwise-disjoint leaf ColumnKeys (ColumnIds when bound) so references never
         // collide.
@@ -457,7 +761,7 @@ fn reorder_component(
                         out.push_str("join path=abandoned reason=ambiguous column ownership\n")
                     });
                     return map_plan_children(orig_plan, |child| {
-                        reorder(child, cx, cte_plans, cte_ests)
+                        reorder(child, cx, cte_plans, cte_ests, &[])
                     });
                 }
             }
@@ -468,19 +772,19 @@ fn reorder_component(
             let Some(lo) = single_owner_leaf(&l_expr, &owners) else {
                 report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
                 return map_plan_children(orig_plan, |child| {
-                    reorder(child, cx, cte_plans, cte_ests)
+                    reorder(child, cx, cte_plans, cte_ests, &[])
                 });
             };
             let Some(ro) = single_owner_leaf(&r_expr, &owners) else {
                 report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
                 return map_plan_children(orig_plan, |child| {
-                    reorder(child, cx, cte_plans, cte_ests)
+                    reorder(child, cx, cte_plans, cte_ests, &[])
                 });
             };
             if lo == ro {
                 report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
                 return map_plan_children(orig_plan, |child| {
-                    reorder(child, cx, cte_plans, cte_ests)
+                    reorder(child, cx, cte_plans, cte_ests, &[])
                 });
             }
             edges.push(EquiEdge {
@@ -492,14 +796,16 @@ fn reorder_component(
         }
         if edges.is_empty() || !is_connected(leaf_refs.len(), &edges) {
             report(&|out| out.push_str("join path=abandoned reason=disconnected equijoin graph\n"));
-            return map_plan_children(orig_plan, |child| reorder(child, cx, cte_plans, cte_ests));
+            return map_plan_children(orig_plan, |child| {
+                reorder(child, cx, cte_plans, cte_ests, &[])
+            });
         }
         debug_assert!(raw_filter_refs.iter().all(|f| {
             let mut refs = HashSet::new();
             f.referenced_column_keys(&mut refs);
             refs.iter().all(|key| owners.contains_key(key))
         }));
-        (edges, raw_filter_refs.is_empty())
+        (edges, raw_filter_refs.is_empty(), owners)
     };
     let mut raw_filters = raw_filter_refs
         .into_iter()
@@ -507,7 +813,7 @@ fn reorder_component(
         .collect();
     let leaves = leaf_refs
         .into_iter()
-        .map(|leaf| reorder(leaf.clone(), cx, cte_plans, cte_ests).map(|r| r.data))
+        .map(|leaf| reorder(leaf.clone(), cx, cte_plans, cte_ests, &[]).map(|r| r.data))
         .collect::<Result<Vec<_>, _>>()?;
     let sources: Vec<_> = leaves
         .iter()
@@ -704,12 +1010,39 @@ fn reorder_component(
                     });
                 }
             }
-            let layouts = (cx.pool.workers > 1 && (3..=7).contains(&leaves.len()))
+            let layouts = (cx.pool.workers > 1 && (3..=12).contains(&leaves.len()))
                 .then(|| {
+                    let leaf_hints: Vec<_> = leaves
+                        .iter()
+                        .map(|leaf| estimated_leaf_layout(leaf, cx, cte_plans, cte_ests))
+                        .collect();
+                    let root_target: Option<Vec<(usize, usize)>> = (!desired.is_empty())
+                        .then(|| {
+                            desired
+                                .iter()
+                                .map(|key| {
+                                    let resolved = root_remap
+                                        .get(key)
+                                        .and_then(bare_column_key)
+                                        .unwrap_or_else(|| key.clone());
+                                    let &leaf = owners.get(&resolved)?;
+                                    let slot = leaves[leaf].schema_ref().index_of_key(&resolved)?;
+                                    Some((leaf, slot))
+                                })
+                                .collect()
+                        })
+                        .flatten();
                     graphs
                         .iter()
                         .map(|(basis, _, _)| {
-                            partitioned::Layout::new(&leaves, basis, &rows, cx.pool)
+                            partitioned::Layout::new_with_hints(
+                                &leaves,
+                                basis,
+                                &rows,
+                                cx.pool,
+                                &leaf_hints,
+                                root_target.as_deref(),
+                            )
                         })
                         .collect::<Option<Vec<_>>>()
                 })
@@ -719,7 +1052,10 @@ fn reorder_component(
                 // Price every equivalent basis in the same units. An unproved layout
                 // falls back to row costs for the entire equivalence class.
                 let candidate = match &layouts {
-                    Some(layouts) => partitioned::search::<4>(&neighbors, &rows, Some(&layouts[i])),
+                    Some(layouts) if leaves.len() <= 8 => {
+                        partitioned::search::<4>(&neighbors, &rows, Some(&layouts[i]))
+                    }
+                    Some(layouts) => partitioned::search::<2>(&neighbors, &rows, Some(&layouts[i])),
                     None => partitioned::search::<1>(&neighbors, &rows, None),
                 };
                 report(&|out| {
@@ -740,14 +1076,18 @@ fn reorder_component(
     };
     let Some(tree) = tree else {
         report(&|out| out.push_str("join path=abandoned reason=no legal tree\n"));
-        return map_plan_children(orig_plan, |child| reorder(child, cx, cte_plans, cte_ests));
+        return map_plan_children(orig_plan, |child| {
+            reorder(child, cx, cte_plans, cte_ests, &[])
+        });
     };
     let chosen = cx.trace.map(|_| tree.to_string());
     let mut available = leaves.into_iter().map(Some).collect::<Vec<_>>();
     let (plan, _) = tree.build(&mut available, &edges, &mut raw_filters);
     if !raw_filters.is_empty() {
         report(&|out| out.push_str("join path=abandoned reason=unplaced residual\n"));
-        return map_plan_children(orig_plan, |child| reorder(child, cx, cte_plans, cte_ests));
+        return map_plan_children(orig_plan, |child| {
+            reorder(child, cx, cte_plans, cte_ests, &[])
+        });
     }
     if let Some(chosen) = chosen {
         report(&|out| {
