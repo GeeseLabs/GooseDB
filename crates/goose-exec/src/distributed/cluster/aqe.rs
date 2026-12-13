@@ -31,40 +31,284 @@ use crate::distributed::transport::send_rpc_typed;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 
-fn find_skew_split_join(
+struct SkewSplitCandidate {
+    probe_eid: u64,
+    build_eids: Vec<u64>,
+    bcast_eids: Vec<u64>,
+}
+
+fn push_unique(dst: &mut Vec<u64>, eid: u64) {
+    if !dst.contains(&eid) {
+        dst.push(eid);
+    }
+}
+
+fn is_left_distributive_join(join_type: goose_ir::JoinType, allow_cross: bool) -> bool {
+    matches!(
+        join_type,
+        goose_ir::JoinType::Inner
+            | goose_ir::JoinType::Left
+            | goose_ir::JoinType::LeftSemi
+            | goose_ir::JoinType::LeftAnti
+            | goose_ir::JoinType::LeftMarkIn
+    ) || (allow_cross && join_type == goose_ir::JoinType::Cross)
+}
+
+fn is_right_distributive_broadcast_join(join_type: goose_ir::JoinType) -> bool {
+    matches!(
+        join_type,
+        goose_ir::JoinType::Inner
+            | goose_ir::JoinType::Right
+            | goose_ir::JoinType::RightSemi
+            | goose_ir::JoinType::Cross
+    )
+}
+
+/// Returns every broadcast exchange backing `plan` when the entire subtree depends solely on
+/// replicated broadcast exchanges (so every worker evaluates the exact same full relation).
+fn try_collect_broadcast_subtree(
     plan: &PhysicalPlan,
-) -> Option<(&PhysicalPlan, &PhysicalPlan, goose_ir::JoinType)> {
+    completed: &HashMap<u64, CompletedExchange>,
+) -> Option<Vec<u64>> {
+    #[stacksafe::stacksafe]
+    fn collect(
+        plan: &PhysicalPlan,
+        completed: &HashMap<u64, CompletedExchange>,
+        out: &mut Vec<u64>,
+    ) -> bool {
+        match plan {
+            PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+                let Some(ce) = completed.get(exchange_id) else {
+                    return false;
+                };
+                if !ce.is_broadcast {
+                    return false;
+                }
+                push_unique(out, *exchange_id);
+                true
+            }
+            PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Unnest { input, .. }
+            | PhysicalPlan::Expand { input, .. }
+            | PhysicalPlan::Sort { input, .. }
+            | PhysicalPlan::TopN { input, .. }
+            | PhysicalPlan::Limit { input, .. }
+            | PhysicalPlan::HashAgg { input, .. }
+            | PhysicalPlan::Distinct { input, .. }
+            | PhysicalPlan::Window { input, .. } => collect(input, completed, out),
+            PhysicalPlan::HashJoin { left, right, .. }
+            | PhysicalPlan::AsofJoin { left, right, .. } => {
+                collect(left, completed, out) && collect(right, completed, out)
+            }
+            PhysicalPlan::Union { inputs, .. } | PhysicalPlan::SetOperation { inputs, .. } => {
+                !inputs.is_empty() && inputs.iter().all(|c| collect(c, completed, out))
+            }
+            _ => false,
+        }
+    }
+
+    let mut out = Vec::new();
+    collect(plan, completed, &mut out).then_some(out)
+}
+
+/// Collects a co-partitioned build subtree whose hash buckets will be replicated identically to
+/// every worker participating in a hot probe bucket.
+#[stacksafe::stacksafe]
+fn collect_replicated_build_subtree(
+    plan: &PhysicalPlan,
+    completed: &HashMap<u64, CompletedExchange>,
+    build_eids: &mut Vec<u64>,
+    bcast_eids: &mut Vec<u64>,
+) -> bool {
     match plan {
+        PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+            let Some(ce) = completed.get(exchange_id) else {
+                return false;
+            };
+            if ce.is_broadcast {
+                push_unique(bcast_eids, *exchange_id);
+                true
+            } else if ce.is_hash {
+                push_unique(build_eids, *exchange_id);
+                true
+            } else {
+                false
+            }
+        }
         PhysicalPlan::Filter { input, .. }
         | PhysicalPlan::Project { input, .. }
         | PhysicalPlan::Unnest { input, .. }
-        | PhysicalPlan::Expand { input, .. }
-        | PhysicalPlan::Sort { input, .. }
-        | PhysicalPlan::TopN { input, .. }
-        | PhysicalPlan::Limit { input, .. }
-        | PhysicalPlan::Sink { input, .. } => find_skew_split_join(input),
+        | PhysicalPlan::Expand { input, .. } => {
+            collect_replicated_build_subtree(input, completed, build_eids, bcast_eids)
+        }
         PhysicalPlan::HashAgg {
             input,
             mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
             ..
-        } => find_skew_split_join(input),
+        }
+        | PhysicalPlan::Distinct {
+            input,
+            partial: true,
+        }
+        | PhysicalPlan::Window {
+            input,
+            partial: true,
+            ..
+        } => collect_replicated_build_subtree(input, completed, build_eids, bcast_eids),
         PhysicalPlan::HashJoin {
             left,
             right,
             join_type,
+            on,
             ..
-        } if matches!(
-            join_type,
-            goose_ir::JoinType::Inner
-                | goose_ir::JoinType::Left
-                | goose_ir::JoinType::LeftSemi
-                | goose_ir::JoinType::LeftAnti
-        ) =>
-        {
-            Some((left.as_ref(), right.as_ref(), *join_type))
+        } => {
+            if let Some(r_bcasts) = try_collect_broadcast_subtree(right, completed) {
+                if !is_left_distributive_join(*join_type, true) {
+                    return false;
+                }
+                for eid in r_bcasts {
+                    push_unique(bcast_eids, eid);
+                }
+                return collect_replicated_build_subtree(left, completed, build_eids, bcast_eids);
+            }
+            if let Some(l_bcasts) = try_collect_broadcast_subtree(left, completed) {
+                if !is_right_distributive_broadcast_join(*join_type) {
+                    return false;
+                }
+                for eid in l_bcasts {
+                    push_unique(bcast_eids, eid);
+                }
+                return collect_replicated_build_subtree(right, completed, build_eids, bcast_eids);
+            }
+            !on.is_empty()
+                && is_left_distributive_join(*join_type, false)
+                && collect_replicated_build_subtree(left, completed, build_eids, bcast_eids)
+                && collect_replicated_build_subtree(right, completed, build_eids, bcast_eids)
         }
-        _ => None,
+        _ => false,
     }
+}
+
+/// Locates a skew-splittable probe exchange along a partition-independent spine through one or
+/// more joins, collecting all co-partitioned hash build exchanges and replicated broadcast
+/// exchanges needed to keep every worker's slice semantically exact.
+///
+/// Operators requiring complete partition ownership (`HashAgg` in `Final`/`Single`/`Rollup`/
+/// `RollupPrunedPartial`, global `Distinct`, global `Window`, non-zero `Limit` skip, and
+/// `Right`/`Full`/`RightSemi` hash joins) strictly block skew splitting.
+fn find_skew_split_candidate(
+    plan: &PhysicalPlan,
+    completed: &HashMap<u64, CompletedExchange>,
+) -> Option<SkewSplitCandidate> {
+    #[stacksafe::stacksafe]
+    fn walk(
+        plan: &PhysicalPlan,
+        completed: &HashMap<u64, CompletedExchange>,
+        saw_join: bool,
+        build_eids: &mut Vec<u64>,
+        bcast_eids: &mut Vec<u64>,
+    ) -> Option<u64> {
+        match plan {
+            PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Unnest { input, .. }
+            | PhysicalPlan::Expand { input, .. }
+            | PhysicalPlan::Sort { input, .. }
+            | PhysicalPlan::TopN { input, .. }
+            | PhysicalPlan::Sink { input, .. } => {
+                walk(input, completed, saw_join, build_eids, bcast_eids)
+            }
+            PhysicalPlan::Limit { input, skip: 0, .. } => {
+                walk(input, completed, saw_join, build_eids, bcast_eids)
+            }
+            PhysicalPlan::HashAgg {
+                input,
+                mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
+                ..
+            }
+            | PhysicalPlan::Distinct {
+                input,
+                partial: true,
+            }
+            | PhysicalPlan::Window {
+                input,
+                partial: true,
+                ..
+            } => walk(input, completed, saw_join, build_eids, bcast_eids),
+            PhysicalPlan::HashJoin {
+                left,
+                right,
+                join_type,
+                on,
+                ..
+            } => {
+                if let Some(r_bcasts) = try_collect_broadcast_subtree(right, completed) {
+                    if !is_left_distributive_join(*join_type, true) {
+                        return None;
+                    }
+                    for eid in r_bcasts {
+                        push_unique(bcast_eids, eid);
+                    }
+                    return walk(left, completed, true, build_eids, bcast_eids);
+                }
+                if let Some(l_bcasts) = try_collect_broadcast_subtree(left, completed) {
+                    if !is_right_distributive_broadcast_join(*join_type) {
+                        return None;
+                    }
+                    for eid in l_bcasts {
+                        push_unique(bcast_eids, eid);
+                    }
+                    return walk(right, completed, true, build_eids, bcast_eids);
+                }
+                if on.is_empty() || !is_left_distributive_join(*join_type, false) {
+                    return None;
+                }
+                let mut r_builds = Vec::new();
+                let mut r_bcasts = Vec::new();
+                if !collect_replicated_build_subtree(right, completed, &mut r_builds, &mut r_bcasts)
+                    || r_builds.is_empty()
+                {
+                    return None;
+                }
+                for eid in r_builds {
+                    push_unique(build_eids, eid);
+                }
+                for eid in r_bcasts {
+                    push_unique(bcast_eids, eid);
+                }
+                walk(left, completed, true, build_eids, bcast_eids)
+            }
+            PhysicalPlan::ExchangeSource { exchange_id, .. } if saw_join => {
+                let ce = completed.get(exchange_id)?;
+                ce.is_hash.then_some(*exchange_id)
+            }
+            _ => None,
+        }
+    }
+
+    let mut build_eids = Vec::new();
+    let mut bcast_eids = Vec::new();
+    let probe_eid = walk(plan, completed, false, &mut build_eids, &mut bcast_eids)?;
+    if build_eids.contains(&probe_eid) || bcast_eids.contains(&probe_eid) {
+        return None;
+    }
+    let mut probe_refs = 0usize;
+    plan.visit(&mut |node| {
+        if let PhysicalPlan::ExchangeSource { exchange_id, .. } = node
+            && *exchange_id == probe_eid
+        {
+            probe_refs += 1;
+        }
+    });
+    if probe_refs != 1 {
+        return None;
+    }
+    Some(SkewSplitCandidate {
+        probe_eid,
+        build_eids,
+        bcast_eids,
+    })
 }
 
 /// The exchange that supplies every row of a join input, through row-preserving or
@@ -230,28 +474,48 @@ fn try_plan_skew_split(
     env: &TcpExecEnv<'_>,
     completed: &HashMap<u64, CompletedExchange>,
 ) -> Option<StageInputPlan> {
-    if source_eids.len() != 2 {
+    if source_eids.is_empty() {
         return None;
     }
-    let (left, right, _) = find_skew_split_join(stage_plan)?;
-    let probe_eid = only_source(left)?;
-    let build_eid = only_source(right)?;
-    if probe_eid == build_eid {
-        return None;
+    let candidate = find_skew_split_candidate(stage_plan, completed)?;
+    let probe_eid = candidate.probe_eid;
+    for &eid in source_eids {
+        if eid != probe_eid
+            && !candidate.build_eids.contains(&eid)
+            && !candidate.bcast_eids.contains(&eid)
+        {
+            return None;
+        }
     }
     let ce_probe = completed.get(&probe_eid)?;
-    let ce_build = completed.get(&build_eid)?;
-    if !ce_probe.is_hash || !ce_build.is_hash || ce_probe.num_buckets != ce_build.num_buckets {
-        return None;
-    }
-    if !ce_probe.replayable || !ce_build.replayable {
+    if !ce_probe.is_hash || !ce_probe.replayable {
         return None;
     }
     let direct = env.shuffle_spec.is_none();
     let m = usize::from(ce_probe.num_buckets);
     let n = env.worker_addrs.len();
-    if m == 0 || n <= 1 {
+    if m == 0 || n <= 1 || ce_probe.per_bucket_bytes.len() != m {
         return None;
+    }
+    let mut build_exchanges = Vec::with_capacity(candidate.build_eids.len());
+    for &eid in &candidate.build_eids {
+        let ce = completed.get(&eid)?;
+        if !ce.is_hash
+            || !ce.replayable
+            || ce.num_buckets != ce_probe.num_buckets
+            || ce.per_bucket_bytes.len() != m
+        {
+            return None;
+        }
+        build_exchanges.push((eid, ce));
+    }
+    let mut bcast_exchanges = Vec::with_capacity(candidate.bcast_eids.len());
+    for &eid in &candidate.bcast_eids {
+        let ce = completed.get(&eid)?;
+        if !ce.is_broadcast {
+            return None;
+        }
+        bcast_exchanges.push((eid, ce));
     }
 
     let mut nonzero: Vec<u64> = ce_probe
@@ -286,12 +550,14 @@ fn try_plan_skew_split(
     let mut probe_assigned = vec![Vec::<u16>::new(); n];
     let mut probe_slices = vec![Vec::<SkewChunkSlice>::new(); n];
     let mut probe_runs = vec![Vec::new(); n];
-    let mut build_assigned = vec![Vec::<u16>::new(); n];
+    let mut build_assigned = vec![vec![Vec::<u16>::new(); n]; build_exchanges.len()];
     let mut replicated = 0u64;
 
     for b in hot_buckets {
         let bytes = ce_probe.per_bucket_bytes[usize::from(b)];
-        let build_bytes = ce_build.per_bucket_bytes[usize::from(b)];
+        let build_bytes: u64 = build_exchanges.iter().fold(0u64, |acc, (_, ce)| {
+            acc.saturating_add(ce.per_bucket_bytes[usize::from(b)])
+        });
         let mut k = bytes.div_ceil(target).clamp(2, n as u64) as usize;
         let mut runs = Vec::new();
         if direct {
@@ -318,7 +584,9 @@ fn try_plan_skew_split(
                     chunk_stride: k as u16,
                 });
             }
-            build_assigned[w].push(b);
+            for assigned in &mut build_assigned {
+                assigned[w].push(b);
+            }
             worker_load[w] = worker_load[w]
                 .saturating_add(share)
                 .saturating_add(build_bytes);
@@ -336,27 +604,36 @@ fn try_plan_skew_split(
     counters.skew_hot_buckets += hot;
     drop(counters);
 
+    let bucket_load = |b: usize| -> u64 {
+        build_exchanges
+            .iter()
+            .fold(ce_probe.per_bucket_bytes[b], |acc, (_, ce)| {
+                acc.saturating_add(ce.per_bucket_bytes[b])
+            })
+    };
     let mut non_hot: Vec<usize> = (0..m).filter(|&b| !is_hot[b]).collect();
-    non_hot.sort_by_key(|&b| {
-        (
-            Reverse(ce_probe.per_bucket_bytes[b].saturating_add(ce_build.per_bucket_bytes[b])),
-            b,
-        )
-    });
+    non_hot.sort_by_key(|&b| (Reverse(bucket_load(b)), b));
     for b in non_hot {
         let w = (0..n)
             .min_by_key(|&idx| (worker_load[idx], idx))
             .unwrap_or(0);
-        let load = ce_probe.per_bucket_bytes[b].saturating_add(ce_build.per_bucket_bytes[b]);
+        let load = bucket_load(b);
         worker_load[w] = worker_load[w].saturating_add(load);
         probe_assigned[w].push(b as u16);
-        build_assigned[w].push(b as u16);
+        for assigned in &mut build_assigned {
+            assigned[w].push(b as u16);
+        }
     }
 
+    let bcast_specs: Vec<IncomingExchangeSpec> = bcast_exchanges
+        .iter()
+        .map(|&(eid, ce)| {
+            IncomingExchangeSpec::assigned(eid, 1, true, ce.broadcast_buckets.clone())
+        })
+        .collect();
     let mut per_worker_specs = Vec::with_capacity(n);
     for w in 0..n {
         probe_assigned[w].sort_unstable();
-        build_assigned[w].sort_unstable();
         let mut probe = IncomingExchangeSpec::assigned(
             probe_eid,
             ce_probe.num_buckets,
@@ -365,13 +642,19 @@ fn try_plan_skew_split(
         );
         probe.skew_slices = std::mem::take(&mut probe_slices[w]);
         probe.committed = std::mem::take(&mut probe_runs[w]);
-        let build = IncomingExchangeSpec::assigned(
-            build_eid,
-            ce_build.num_buckets,
-            false,
-            std::mem::take(&mut build_assigned[w]),
-        );
-        per_worker_specs.push(vec![probe, build]);
+        let mut worker_specs = Vec::with_capacity(1 + build_exchanges.len() + bcast_specs.len());
+        worker_specs.push(probe);
+        for (bi, &(build_eid, ce_build)) in build_exchanges.iter().enumerate() {
+            build_assigned[bi][w].sort_unstable();
+            worker_specs.push(IncomingExchangeSpec::assigned(
+                build_eid,
+                ce_build.num_buckets,
+                false,
+                std::mem::take(&mut build_assigned[bi][w]),
+            ));
+        }
+        worker_specs.extend(bcast_specs.iter().cloned());
+        per_worker_specs.push(worker_specs);
     }
     Some(StageInputPlan {
         reserved_stage: None,
@@ -1887,34 +2170,63 @@ mod tests {
     }
 
     #[test]
-    fn find_skew_split_join_accepts_safe_wrappers_and_rejects_unsafe_join_types_or_barriers() {
+    fn find_skew_split_candidate_accepts_safe_nested_wrappers_and_rejects_barriers() {
+        let completed = HashMap::from([
+            (1, stub_exchange(false, false, 1_000, 100_000)),
+            (2, stub_exchange(false, false, 100, 4_000)),
+            (3, stub_exchange(true, false, 50, 2_000)),
+            (4, stub_exchange(false, false, 80, 3_000)),
+            (5, stub_exchange(false, true, 10, 500)),
+        ]);
+
         for jt in [
             JoinType::Inner,
             JoinType::Left,
             JoinType::LeftSemi,
             JoinType::LeftAnti,
+            JoinType::LeftMarkIn,
         ] {
             let join = hash_join_plan(ex_src(1), ex_src(2), jt, None);
-            assert!(find_skew_split_join(&join).is_some(), "{jt:?}");
+            let cand = find_skew_split_candidate(&join, &completed).expect("bare join");
+            assert_eq!(cand.probe_eid, 1, "{jt:?}");
+            assert_eq!(cand.build_eids, vec![2], "{jt:?}");
+            assert!(cand.bcast_eids.is_empty(), "{jt:?}");
+
             let wrapped = PhysicalPlan::Project {
                 input: Box::new(PhysicalPlan::Filter {
-                    input: Box::new(PhysicalPlan::HashAgg {
-                        input: Box::new(join),
-                        group_exprs: vec![col("k")],
-                        aggr_exprs: vec![],
-                        schema: test_schema(),
-                        mode: HashAggMode::Partial,
-                        default_groups: vec![],
-                        default_key_positions: vec![],
+                    input: Box::new(PhysicalPlan::Distinct {
+                        partial: true,
+                        input: Box::new(PhysicalPlan::Window {
+                            input: Box::new(PhysicalPlan::HashAgg {
+                                input: Box::new(PhysicalPlan::Limit {
+                                    input: Box::new(join),
+                                    skip: 0,
+                                    fetch: Some(100),
+                                }),
+                                group_exprs: vec![col("k")],
+                                aggr_exprs: vec![],
+                                schema: test_schema(),
+                                mode: HashAggMode::Partial,
+                                default_groups: vec![],
+                                default_key_positions: vec![],
+                            }),
+                            window_exprs: vec![],
+                            partition_limit: Some(10),
+                            partial: true,
+                            schema: test_schema(),
+                        }),
                     }),
                     predicate: col("k").gt(lit(0i64)),
                 }),
                 exprs: vec![col("k"), col("v")],
                 schema: test_schema(),
             };
-            assert!(find_skew_split_join(&wrapped).is_some(), "wrapped {jt:?}");
+            let cand = find_skew_split_candidate(&wrapped, &completed).expect("wrapped join");
+            assert_eq!(cand.probe_eid, 1, "wrapped {jt:?}");
+            assert_eq!(cand.build_eids, vec![2], "wrapped {jt:?}");
         }
 
+        // Unsafe hash-hash join types are strictly rejected.
         for jt in [
             JoinType::Right,
             JoinType::Full,
@@ -1922,12 +2234,99 @@ mod tests {
             JoinType::RightSemi,
         ] {
             let join = hash_join_plan(ex_src(1), ex_src(2), jt, None);
-            assert!(find_skew_split_join(&join).is_none(), "{jt:?}");
+            assert!(
+                find_skew_split_candidate(&join, &completed).is_none(),
+                "{jt:?}"
+            );
         }
 
-        // Final/Single HashAgg and Distinct block skew split discovery.
+        // Outer broadcast joins with left-distributive types descend into the inner hash join,
+        // while unsafe outer Right/Full/RightSemi broadcast joins are rejected.
         let inner = hash_join_plan(ex_src(1), ex_src(2), JoinType::Inner, None);
-        for mode in [HashAggMode::Final, HashAggMode::Single, HashAggMode::Rollup] {
+        for jt in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::Cross,
+        ] {
+            let outer = hash_join_plan(inner.clone(), ex_src(3), jt, None);
+            let cand = find_skew_split_candidate(&outer, &completed)
+                .unwrap_or_else(|| panic!("outer broadcast {jt:?}"));
+            assert_eq!(cand.probe_eid, 1);
+            assert_eq!(cand.build_eids, vec![2]);
+            assert_eq!(cand.bcast_eids, vec![3]);
+        }
+        for jt in [JoinType::Right, JoinType::Full, JoinType::RightSemi] {
+            let outer = hash_join_plan(inner.clone(), ex_src(3), jt, None);
+            assert!(
+                find_skew_split_candidate(&outer, &completed).is_none(),
+                "unsafe outer right-broadcast {jt:?}"
+            );
+        }
+
+        // Symmetric left-broadcast outer join descends into right only for right-distributive
+        // join types (`Inner`, `Right`, `RightSemi`, `Cross`).
+        for jt in [
+            JoinType::Inner,
+            JoinType::Right,
+            JoinType::RightSemi,
+            JoinType::Cross,
+        ] {
+            let outer = hash_join_plan(ex_src(3), inner.clone(), jt, None);
+            let cand = find_skew_split_candidate(&outer, &completed)
+                .unwrap_or_else(|| panic!("outer left-broadcast {jt:?}"));
+            assert_eq!(cand.probe_eid, 1);
+            assert_eq!(cand.build_eids, vec![2]);
+            assert_eq!(cand.bcast_eids, vec![3]);
+        }
+        for jt in [
+            JoinType::Left,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+        ] {
+            let outer = hash_join_plan(ex_src(3), inner.clone(), jt, None);
+            assert!(
+                find_skew_split_candidate(&outer, &completed).is_none(),
+                "unsafe outer left-broadcast {jt:?}"
+            );
+        }
+
+        // Broadcast join inside probe or build subtree AND chained co-partitioned hash joins.
+        let probe_with_bcast = hash_join_plan(ex_src(1), ex_src(3), JoinType::Left, None);
+        let build_with_bcast = hash_join_plan(ex_src(2), ex_src(3), JoinType::Inner, None);
+        let nested_both = hash_join_plan(probe_with_bcast, build_with_bcast, JoinType::Inner, None);
+        let cand = find_skew_split_candidate(&nested_both, &completed).expect("nested bcast");
+        assert_eq!(cand.probe_eid, 1);
+        assert_eq!(cand.build_eids, vec![2]);
+        assert_eq!(cand.bcast_eids, vec![3]);
+
+        let chained = hash_join_plan(inner.clone(), ex_src(4), JoinType::Left, None);
+        let cand = find_skew_split_candidate(&chained, &completed).expect("chained hash joins");
+        assert_eq!(cand.probe_eid, 1);
+        assert_eq!(cand.build_eids, vec![4, 2]);
+        assert!(cand.bcast_eids.is_empty());
+
+        // Self-join and Single-partitioned build are rejected.
+        let self_join = hash_join_plan(ex_src(1), ex_src(1), JoinType::Inner, None);
+        assert!(find_skew_split_candidate(&self_join, &completed).is_none());
+        let single_build = hash_join_plan(ex_src(1), ex_src(5), JoinType::Inner, None);
+        assert!(find_skew_split_candidate(&single_build, &completed).is_none());
+
+        // Partition-dependent barriers strictly block skew split discovery.
+        let prune_spec = Box::new(crate::operators::hash_agg::RollupPruneSpec {
+            final_schema: test_schema(),
+            complete_levels: 1,
+            window_exprs: vec![],
+            partition_limit: 10,
+        });
+        for mode in [
+            HashAggMode::Final,
+            HashAggMode::Single,
+            HashAggMode::Rollup,
+            HashAggMode::RollupPrunedPartial(prune_spec),
+        ] {
             let blocked = PhysicalPlan::HashAgg {
                 input: Box::new(inner.clone()),
                 group_exprs: vec![col("k")],
@@ -1937,13 +2336,220 @@ mod tests {
                 default_groups: vec![],
                 default_key_positions: vec![],
             };
-            assert!(find_skew_split_join(&blocked).is_none(), "{mode:?}");
+            assert!(
+                find_skew_split_candidate(&blocked, &completed).is_none(),
+                "{mode:?}"
+            );
         }
-        let distinct = PhysicalPlan::Distinct {
-            input: Box::new(inner),
+        let distinct_global = PhysicalPlan::Distinct {
+            input: Box::new(inner.clone()),
             partial: false,
         };
-        assert!(find_skew_split_join(&distinct).is_none());
+        assert!(find_skew_split_candidate(&distinct_global, &completed).is_none());
+        let window_global = PhysicalPlan::Window {
+            input: Box::new(inner.clone()),
+            window_exprs: vec![],
+            partition_limit: None,
+            partial: false,
+            schema: test_schema(),
+        };
+        assert!(find_skew_split_candidate(&window_global, &completed).is_none());
+        let limit_skip = PhysicalPlan::Limit {
+            input: Box::new(inner),
+            skip: 1,
+            fetch: Some(10),
+        };
+        assert!(find_skew_split_candidate(&limit_skip, &completed).is_none());
+    }
+
+    #[test]
+    fn try_plan_skew_split_handles_nested_broadcast_and_chained_hash_stages() {
+        let addrs: Vec<String> = (0..4).map(|i| format!("w{i}:7000")).collect();
+        let catalog = HashMap::new();
+        let cfg = ExecutionConfig {
+            aqe_enabled: true,
+            aqe_skew_factor: 4,
+            aqe_skew_bucket_min_bytes: 32 * 1024,
+            aqe_target_stage_bytes_per_worker: 128 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let make_runs =
+            |bucket: u16, count: usize| -> Vec<crate::distributed::protocol::ChunkRun> {
+                (0..count)
+                    .map(|f| crate::distributed::protocol::ChunkRun {
+                        attempt: 1,
+                        fragment: f as u32,
+                        bucket,
+                        count: 100,
+                    })
+                    .collect()
+            };
+
+        let skewed_probe = hash_exchange_with_buckets(
+            8,
+            vec![
+                300 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+                10 * 1024,
+            ],
+            vec![1_000, 100, 100, 100, 100, 100, 100, 100],
+            true,
+            make_runs(0, 4),
+            4,
+        );
+        let build_a =
+            hash_exchange_with_buckets(8, vec![8 * 1024; 8], vec![50; 8], true, Vec::new(), 4);
+        let build_b =
+            hash_exchange_with_buckets(8, vec![12 * 1024; 8], vec![50; 8], true, Vec::new(), 4);
+        // Non-replayable Direct TCP pushed broadcast exchange must still attach cleanly.
+        let bcast_dim = stub_exchange(true, false, 64, 4 * 1024);
+
+        // 1. Nested stage: Partial HashAgg -> Outer Broadcast Join -> Chained Hash-Hash Joins
+        //    ((probe ⋈ build_a) ⋈ build_b) ⋈ bcast_dim.
+        let join1 = hash_join_plan(ex_src(1), ex_src(2), JoinType::Inner, None);
+        let join2 = hash_join_plan(join1, ex_src(3), JoinType::Left, None);
+        let outer_bcast = hash_join_plan(join2, ex_src(4), JoinType::Inner, None);
+        let stage_plan = PhysicalPlan::HashAgg {
+            input: Box::new(outer_bcast),
+            group_exprs: vec![col("k")],
+            aggr_exprs: vec![],
+            schema: test_schema(),
+            mode: HashAggMode::Partial,
+            default_groups: vec![],
+            default_key_positions: vec![],
+        };
+
+        let exchanges = HashMap::from([
+            (1, skewed_probe.clone()),
+            (2, build_a.clone()),
+            (3, build_b.clone()),
+            (4, bcast_dim.clone()),
+        ]);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            exchanges.clone(),
+            false,
+            None,
+            |env| {
+                try_plan_skew_split(
+                    &stage_plan,
+                    &[1, 2, 3, 4],
+                    env,
+                    &env.stages.completed_exchanges.lock(),
+                )
+            },
+        );
+        let plan = plan.expect("nested broadcast + chained hash skew split");
+        assert_eq!(aqe.skew_splits, 1);
+        assert_eq!(aqe.skew_hot_buckets, 1);
+        assert_eq!(plan.active_workers, 4);
+        let mut build_a_hot = 0usize;
+        let mut build_b_hot = 0usize;
+        let mut probe_runs = 0usize;
+        for specs in &plan.per_worker_specs {
+            assert_eq!(specs.len(), 4);
+            assert_eq!(specs[0].exchange_id, 1);
+            assert_eq!(specs[1].exchange_id, 3);
+            assert_eq!(specs[2].exchange_id, 2);
+            assert_eq!(specs[3].exchange_id, 4);
+            assert!(specs[3].is_broadcast);
+            probe_runs += specs[0].committed.len();
+            if specs[1].assigned_buckets.contains(&0) {
+                build_b_hot += 1;
+            }
+            if specs[2].assigned_buckets.contains(&0) {
+                build_a_hot += 1;
+            }
+            // Non-hot buckets must stay strictly co-assigned across probe and both builds.
+            let non_hot_b: Vec<u16> = specs[1]
+                .assigned_buckets
+                .iter()
+                .copied()
+                .filter(|&b| b != 0)
+                .collect();
+            let non_hot_a: Vec<u16> = specs[2]
+                .assigned_buckets
+                .iter()
+                .copied()
+                .filter(|&b| b != 0)
+                .collect();
+            assert_eq!(specs[0].assigned_buckets, non_hot_b);
+            assert_eq!(specs[0].assigned_buckets, non_hot_a);
+        }
+        assert_eq!(build_a_hot, 3);
+        assert_eq!(build_b_hot, 3);
+        assert_eq!(probe_runs, 4);
+
+        // 2. Combined build replication budget guard: each build bucket is 35 KiB (sum = 70 KiB); k
+        //    = 3 needs extra = 140 KiB > replica_budget (128 KiB), so skew split declines even
+        //    though each individual build alone (70 KiB) would have fit.
+        let mid_build_a =
+            hash_exchange_with_buckets(8, vec![35 * 1024; 8], vec![50; 8], true, Vec::new(), 4);
+        let mid_build_b =
+            hash_exchange_with_buckets(8, vec![35 * 1024; 8], vec![50; 8], true, Vec::new(), 4);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([
+                (1, skewed_probe.clone()),
+                (2, mid_build_a),
+                (3, mid_build_b),
+                (4, bcast_dim.clone()),
+            ]),
+            true,
+            None,
+            |env| {
+                try_plan_skew_split(
+                    &stage_plan,
+                    &[1, 2, 3, 4],
+                    env,
+                    &env.stages.completed_exchanges.lock(),
+                )
+            },
+        );
+        assert!(plan.is_none());
+        assert_eq!(aqe.skew_splits, 0);
+
+        // 3. Broadcast-only join over a skewed hash exchange splits with zero extra build bytes.
+        let bcast_only = hash_join_plan(ex_src(1), ex_src(4), JoinType::Inner, None);
+        let (plan, aqe) = with_test_tcp_env(
+            &addrs,
+            &cfg,
+            &catalog,
+            HashMap::from([(1, skewed_probe), (4, bcast_dim)]),
+            true,
+            None,
+            |env| {
+                try_plan_skew_split(
+                    &bcast_only,
+                    &[1, 4],
+                    env,
+                    &env.stages.completed_exchanges.lock(),
+                )
+            },
+        );
+        let plan = plan.expect("broadcast-only join over skewed hash");
+        assert_eq!(aqe.skew_splits, 1);
+        assert_eq!(aqe.skew_hot_buckets, 1);
+        let slice_count: usize = plan
+            .per_worker_specs
+            .iter()
+            .map(|s| s[0].skew_slices.len())
+            .sum();
+        assert_eq!(slice_count, 3);
+        assert!(
+            plan.per_worker_specs
+                .iter()
+                .all(|s| s.len() == 2 && s[1].is_broadcast)
+        );
     }
 
     #[test]
