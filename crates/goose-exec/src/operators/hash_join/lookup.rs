@@ -102,7 +102,7 @@ impl KeyScratch {
     }
 }
 
-fn fill_chunks<T: Copy + Default + Send>(
+pub(super) fn fill_chunks<T: Copy + Default + Send>(
     rows: usize,
     workers: usize,
     fill: impl Fn(usize, &mut [T]) + Sync,
