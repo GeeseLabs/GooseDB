@@ -211,7 +211,7 @@ Declare dependency versions, paths and sources once in `[workspace.dependencies]
 
 Use `[dev-dependencies]` for libraries needed only by tests, examples or Cargo benchmarks. A library or binary that runs outside the test harness needs its imports in `[dependencies]`, including the benchmark executables in `goose-bench` and the reusable fixtures in `goose-test-utils`. The fuzz targets have their own workspace root and lockfile in `fuzz/`.
 
-Enforced mechanically across all 13 workspace crates by `xtask/src/policy.rs`. `IO_ONLY` is `apache-avro`, `arrow-ipc`, `cache2`, `crc32fast`, `flate2`, `lz4_flex`, `opendal`, `opendal-http-transport-reqwest`, `roaring`, `snap`, and `zstd`.
+The policy also checks normal dependencies against the crate boundaries below. `IO_ONLY` is `apache-avro`, `arrow-ipc`, `cache2`, `crc32fast`, `flate2`, `lz4_flex`, `opendal`, `opendal-http-transport-reqwest`, `roaring`, `snap`, and `zstd`.
 
 - `goose-ir`: `hashcrew`, `stacksafe` only.
 - `goose-vector`: `goose-ir`, `exn`, `macroweave` only.
