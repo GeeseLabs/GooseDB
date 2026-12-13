@@ -116,7 +116,7 @@ python3 scripts/local_provisioner.py --max-workers 2
 ```sh
 target/debug/goose sql --endpoint http://127.0.0.1:8080 \
   "SELECT SUM(x) FROM range(0, 34000000) t(x)"
-curl -fsS http://127.0.0.1:8080/api/v1/autoscaler/plan
+curl -fsS http://127.0.0.1:8080/api/v1/cluster/autoscaler
 ```
 
 在终端二观察进程数和健康 Worker 数。进程先启动，注册完成后才可用。空闲满五秒且租约全部释放后，进程数应回到零。再次提交查询即可重新扩容。用完先停止控制器，再停止 Coordinator。
@@ -144,8 +144,8 @@ python3 scripts/verify-k8s-provisioning.py --context orbstack
 
 | 算力服务支持的操作 | 接入方式 |
 | --- | --- |
-| 设置副本总数 | 用 [资源池指标](/reference/api/protocols-and-console) 中的 `desired_workers` 作为目标总数。接入前确认平台能够在终止实例前完成排空。 |
-| 启动或停止指定实例 | 读取 `GET /api/v1/autoscaler/plan`。每个实例运行一个 Worker，通过下表中的三个操作管理实例。 |
+| 设置副本总数 | 用 [容量计划](/reference/api/protocols-and-console) 中的 `desired_workers` 作为目标总数。接入前确认平台能够在终止实例前完成排空。 |
+| 启动或停止指定实例 | 读取 `GET /api/v1/cluster/autoscaler`。每个实例运行一个 Worker，通过下表中的三个操作管理实例。 |
 | 接收 webhook | 用通知唤醒控制器，每次重新拉取计划。保留周期轮询，因为任务结束或实例启动失败时，目标总数可能不变。 |
 
 每个池只运行一个有写权限的控制器。计划接口需要 `cluster:admin`。将请求路由到同一 Coordinator。收到 HTTP 409 或无法读取计划、实例清单时，停止本轮变更。保留已有实例，恢复连接后重新读取。Coordinator 重启后会有新标识，接管旧实例需要明确的归属策略。

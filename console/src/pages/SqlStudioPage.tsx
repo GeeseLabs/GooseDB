@@ -70,7 +70,6 @@ import type {
   FieldDto,
   JobRecord,
   NotebookMetaDto,
-  QueryRecord,
   ResultViewQuery,
   SandboxPosture,
   SourceVersionDriftDto,
@@ -243,7 +242,6 @@ interface SqlStudioPageProps {
   workspaceOpen: boolean;
   onWorkspaceOpenChange: (open: boolean) => void;
   catalog: CatalogView | null;
-  queries: QueryRecord[];
   jobs: JobRecord[];
   sandbox: SandboxPosture | null;
   authEpoch: number;
@@ -275,7 +273,6 @@ export function SqlStudioPage({
   workspaceOpen,
   onWorkspaceOpenChange,
   catalog,
-  queries,
   jobs,
   sandbox,
   authEpoch,
@@ -667,23 +664,9 @@ export function SqlStudioPage({
     const matchTone = (status: string) => {
       if (historyFilter === "ALL") return true;
       const s = status.toUpperCase();
-      if (historyFilter === "OK") return s === "OK" || s === "SUCCEEDED";
-      return s === "ERROR" || s === "FAILED" || s === "CANCELLED";
+      if (historyFilter === "OK") return s === "SUCCEEDED";
+      return s === "FAILED" || s === "CANCELLED";
     };
-    if (queries.length > 0) {
-      return queries
-        .slice(0, 100)
-        .filter((r) => matchTone(r.status) && (!q || r.sql.toLowerCase().includes(q) || String(r.query_id).includes(q)))
-        .map((r) => ({
-          id: `q-${r.query_id}`,
-          queryId: r.query_id,
-          label: `#${r.query_id}`,
-          sql: r.sql,
-          status: r.status,
-          wall: fmtMs(r.wall_ms),
-          rows: r.rows_out,
-        }));
-    }
     return jobs
       .slice(0, 100)
       .filter((j) => matchTone(j.state) && (!q || j.sql.toLowerCase().includes(q) || String(j.job_id).includes(q)))
@@ -696,7 +679,7 @@ export function SqlStudioPage({
         wall: fmtMs(j.wall_ms),
         rows: j.total_rows,
       }));
-  }, [queries, jobs, explorerFilter, historyFilter]);
+  }, [jobs, explorerFilter, historyFilter]);
 
   const filteredSavedQueries = useMemo(() => {
     const q = explorerFilter.trim().toLowerCase();

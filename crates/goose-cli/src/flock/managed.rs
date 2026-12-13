@@ -486,7 +486,7 @@ async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
     let plan = remote
         .call_on(
             Method::GET,
-            "/api/v1/autoscaler/plan",
+            "/api/v1/cluster/autoscaler",
             None,
             Some(&record.coordinator_id),
         )

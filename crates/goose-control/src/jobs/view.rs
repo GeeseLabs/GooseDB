@@ -90,12 +90,6 @@ pub struct ResultQueryRequest {
     pub filters: Vec<ResultFilterSpec>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct ColumnStatsRequest {
-    #[serde(default)]
-    pub filters: Vec<ResultFilterSpec>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ViewCacheKey {
     pub(super) job_id: String,

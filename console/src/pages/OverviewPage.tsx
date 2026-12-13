@@ -9,18 +9,16 @@ import { fmtBytes, fmtMs, fmtNum, fmtPct, statePillTone } from "../lib/format";
 import { getRuntimeOrigin } from "../lib/sql";
 import type {
   CacheStats,
-  CacheStatsResponse,
   ClusterResponse,
   HealthResponse,
-  QueryRecord,
+  JobRecord,
 } from "../types";
 
 const QUICKSTART_DISMISSED_KEY = "goose_console_quickstart_dismissed";
 
 interface OverviewPageProps {
   cluster: ClusterResponse | null;
-  cache: CacheStatsResponse | null;
-  queries: QueryRecord[];
+  jobs: JobRecord[];
   healthz: HealthResponse | null;
   readyz: HealthResponse | null;
   adminForbidden: boolean;
@@ -35,8 +33,7 @@ interface OverviewPageProps {
 
 export function OverviewPage({
   cluster,
-  cache,
-  queries,
+  jobs,
   healthz,
   readyz,
   adminForbidden,
@@ -84,10 +81,10 @@ export function OverviewPage({
 
   const displayedQueries = useMemo(() => {
     const base = scopeQueriesToRange
-      ? queries.filter((q) => q.started_at_ms >= cutoffMs)
-      : queries;
+      ? jobs.filter((q) => (q.started_at_ms ?? q.submitted_at_ms ?? 0) >= cutoffMs)
+      : jobs;
     return base.slice(0, 20);
-  }, [queries, scopeQueriesToRange, cutoffMs]);
+  }, [jobs, scopeQueriesToRange, cutoffMs]);
 
   if (adminForbidden) {
     return (
@@ -108,6 +105,7 @@ export function OverviewPage({
     );
   }
 
+  const cache = cluster?.cache;
   const auto = cluster?.autoscaler;
   const sb = cluster?.sandbox;
   const workers = cluster?.workers ?? [];
@@ -133,13 +131,13 @@ export function OverviewPage({
           ariaLabel="Overview time range"
           timeRange={timeRange}
           onTimeRangeChange={onTimeRangeChange}
-          meta={`${fmtNum(queries.length)} recent queries · ${fmtNum(workers.length)} workers`}
+          meta={`${fmtNum(jobs.length)} recent queries · ${fmtNum(workers.length)} workers`}
           refreshControl={refreshControl}
           withDataAttr
         />
 
         {/* First-Run Quickstart Strip (auto-hides once queries run or dismissed) */}
-        {queries.length === 0 && !quickstartDismissed && (
+        {jobs.length === 0 && !quickstartDismissed && (
           <div className="nb-card" style={{ background: "var(--surface-subtle)" }}>
             <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
               <div className="min-w-0">
@@ -296,7 +294,7 @@ export function OverviewPage({
                     className={!scopeQueriesToRange ? "active" : ""}
                     onClick={() => setScopeQueriesToRange(false)}
                   >
-                    All ({queries.length})
+                    All ({jobs.length})
                   </button>
                   <button
                     className={scopeQueriesToRange ? "active" : ""}
@@ -333,22 +331,22 @@ export function OverviewPage({
                   ) : (
                     displayedQueries.map((q) => (
                       <tr
-                        key={q.query_id}
+                        key={q.job_id}
                         className="cursor-pointer"
-                        onClick={() => onInspectQueryId(q.query_id)}
+                        onClick={() => onInspectQueryId(q.job_id)}
                       >
-                        <td className="mono font-bold" style={{ color: "var(--ink)" }}>#{q.query_id}</td>
+                        <td className="mono font-bold" style={{ color: "var(--ink)" }}>#{q.job_id}</td>
                         <td>
-                          <span className={`pill ${statePillTone(q.status)}`}>{q.status}</span>
+                          <span className={`pill ${statePillTone(q.state)}`}>{q.state}</span>
                         </td>
                         <td className="mono max-w-[340px] truncate" style={{ color: "var(--ink)" }}>
                           {q.sql}
                         </td>
                         <td>
-                          <span className="pill">{q.routing_mode}</span>
+                          <span className="pill">{q.routing_mode ?? "—"}</span>
                         </td>
                         <td className="mono num">{fmtMs(q.wall_ms)}</td>
-                        <td className="mono num">{fmtNum(q.rows_out)}</td>
+                        <td className="mono num">{fmtNum(q.total_rows)}</td>
                         <td className="mono num">{fmtBytes(q.bytes_scanned)}</td>
                         <td className="text-right">
                           <button

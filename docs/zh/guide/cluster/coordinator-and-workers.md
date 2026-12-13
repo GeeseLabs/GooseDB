@@ -71,7 +71,7 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 | 传输机制 | 启动参数 / 环境变量 | 注册、心跳与排空流程 |
 | --- | --- | --- |
-| **Direct TCP P2P（`--transport direct`，默认）** | `--join <COORDINATOR_URL>`（或 `GOOSE_COORDINATOR_URL`）；可选 `--direct-bind <HOST:PORT>`（启用集群认证或 `GOOSE_INSECURE_NO_AUTH=true` 时默认 `0.0.0.0:0`，否则为 `127.0.0.1:0`）；可选 `--advertise <HOST:PORT>` / `GOOSE_ADVERTISE_HOST` / `POD_IP`；以及 `--cluster-token-file <PATH>` | 从 `GET /api/v1/internal/worker/bootstrap` 获取元数据，经 `POST /api/v1/internal/worker/register` 注册，使用集群令牌认证 RPC，每 `3s` 发送心跳（`30s` 超时驱逐），并通过 `POST /api/v1/internal/worker/{id}/drain`（或管理员接口 `/api/v1/admin/workers/{id}/drain`）优雅排空。 |
+| **Direct TCP P2P（`--transport direct`，默认）** | `--join <COORDINATOR_URL>`（或 `GOOSE_COORDINATOR_URL`）；可选 `--direct-bind <HOST:PORT>`（启用集群认证或 `GOOSE_INSECURE_NO_AUTH=true` 时默认 `0.0.0.0:0`，否则为 `127.0.0.1:0`）；可选 `--advertise <HOST:PORT>` / `GOOSE_ADVERTISE_HOST` / `POD_IP`；以及 `--cluster-token-file <PATH>` | 从 `GET /api/v1/internal/worker/bootstrap` 获取元数据，经 `POST /api/v1/internal/worker/register` 注册，使用集群令牌认证 RPC，每 `3s` 发送心跳（`30s` 超时驱逐），并通过 `POST /api/v1/internal/worker/{id}/drain`（或管理员接口 `PATCH /api/v1/workers/{id}`）优雅排空。 |
 | **出站 WebSocket 隧道（`--transport tunnel`）** | `--join <COORDINATOR_URL>`、`--transport tunnel`（或 `GOOSE_WORKER_TRANSPORT=tunnel`、`[server].worker_transport = "tunnel"`）与 `--cluster-token-file <PATH>`；**不绑定任何入站 TCP 端口** | Worker 主动通过 `GET /api/v1/internal/worker/channel` 与 Coordinator 建立认证 WebSocket 长连接，复用同一条双向通道承载阶段 RPC、流式结果回传、心跳、排空以及扫描预算扣减（`ChargeScanBytes`）；连接断开即刻标记离线，适合 NAT、七层代理与 Serverless 容器环境。 |
 
 `--cluster-token-file`（`GOOSE_CLUSTER_TOKEN_FILE`、`[auth].cluster_token_file`）将内部 Worker HTTP/TCP RPC 与客户端鉴权隔离。通配监听（`0.0.0.0` / `::`）未显式设置广播地址时，Worker 通过朝向 Coordinator 的 UDP 路由查询自动选定出站本地 IP。Coordinator 在每个阶段载荷中内嵌预裁剪的扫描描述符与表级临时存储授权，实时汇总进度并在取消时排空活跃阶段。
@@ -144,12 +144,12 @@ python3 scripts/verify-provisioning.py
 export GOOSE_ENDPOINT=http://127.0.0.1:8080
 job_id=$(goose sql --detach "SELECT 42")
 goose job wait "$job_id"
-curl -fsS "$GOOSE_ENDPOINT/api/v1/autoscaler/metrics"
+curl -fsS "$GOOSE_ENDPOINT/api/v1/cluster"
 ```
 
-作业的 `needed_workers` 描述本次需求。池的 `desired_workers` 描述希望维持的总容量。预热时前者可以为零，后者可以大于零。申请资源的时间 `provisioning_ms` 已包含在 `pool_wait_ms` 中。详见[作业字段](/reference/api/protocols-and-console)。
+作业的 `needed_workers` 描述本次需求。集群响应中的 `autoscaler.desired_workers` 描述希望维持的总容量。预热时前者可以为零，后者可以大于零。申请资源的时间 `provisioning_ms` 已包含在 `pool_wait_ms` 中。详见[作业字段](/reference/api/protocols-and-console)。
 
-`manual` 模式在 `GET /api/v1/autoscaler/plan` 暴露容量计划，`webhook` 模式向外部服务推送同一份 `ProvisioningPlan`（包含 `coordinator_id`、`desired_workers` 以及每个 Worker 的 `generation` 与 `releasable`）。控制器应对照 `desired_workers` 扩容，并仅回收标记为 `releasable: true` 的排空实例。空闲超时只会把多余的 Worker 标记为排空。确认进程已退出，请检查进程管理器或容器状态。
+`manual` 模式在 `GET /api/v1/cluster/autoscaler` 暴露容量计划，`webhook` 模式向外部服务推送同一份 `ProvisioningPlan`（包含 `coordinator_id`、`desired_workers` 以及每个 Worker 的 `generation` 与 `releasable`）。控制器应对照 `desired_workers` 扩容，并仅回收标记为 `releasable: true` 的排空实例。空闲超时只会把多余的 Worker 标记为排空。确认进程已退出，请检查进程管理器或容器状态。
 
 要在本机持续运行一个控制器，或为算力服务编写适配器，请看[接入弹性算力服务](/zh/guide/cluster/provisioning)。
 
@@ -159,7 +159,7 @@ curl -fsS "$GOOSE_ENDPOINT/api/v1/autoscaler/metrics"
 
 | 伸缩器模式 | 关联参数 | 行为说明 |
 | --- | --- | --- |
-| `manual`（默认） | 无 | 在 `GET /api/v1/autoscaler/metrics` 暴露 `desired_workers`，供 KEDA 或外部伸缩器拉取 |
+| `manual`（默认） | 无 | 在 `GET /api/v1/cluster/autoscaler` 暴露 `desired_workers`，供 KEDA 或外部伸缩器拉取 |
 | `webhook` | `--provisioner-webhook <URL>`，可选 `--provisioner-webhook-token` | 在期望池规模变化时主动推送 JSON（受出站 SSRF 校验保护） |
 
 | 启动参数 | 默认值 | 说明 |

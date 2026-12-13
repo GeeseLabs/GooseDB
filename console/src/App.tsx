@@ -36,14 +36,12 @@ import { OverviewPage } from "./pages/OverviewPage";
 import { SourcesPage } from "./pages/SourcesPage";
 import { SqlStudioPage, type SqlWorksheetTab } from "./pages/SqlStudioPage";
 import type {
-  CacheStatsResponse,
   CatalogView,
   ClusterResponse,
   HealthResponse,
   JobRecord,
   PageId,
   Palette,
-  QueryRecord,
 } from "./types";
 
 const PALETTE_KEY = "goose_console_palette";
@@ -140,11 +138,9 @@ export function App() {
   const [readyz, setReadyz] = useState<HealthResponse | null>(null);
   const [cluster, setCluster] = useState<ClusterResponse | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
-  const [queries, setQueries] = useState<QueryRecord[]>([]);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
-  const [cache, setCache] = useState<CacheStatsResponse | null>(null);
   const [workerHistory, setWorkerHistory] = useState<WorkerSamplePoint[]>([]);
 
   // SQL Studio multi-tab worksheet state
@@ -232,14 +228,12 @@ export function App() {
       }
     };
 
-    const [hRes, rRes, tblRes, jobRes, cluRes, qryRes, cacRes] = await Promise.all([
+    const [hRes, rRes, tblRes, jobRes, cluRes] = await Promise.all([
       safe(() => api.healthz(ctrl.signal)),
       safe(() => api.readyz(ctrl.signal)),
       safe(() => api.tables(ctrl.signal)),
       safe(() => api.jobs(1000, ctrl.signal)),
       safe(() => api.cluster(ctrl.signal)),
-      safe(() => api.queries(100, ctrl.signal)),
-      safe(() => api.cacheStats(ctrl.signal)),
     ]);
 
     if (ctrl.signal.aborted || epoch !== authEpochRef.current) return;
@@ -272,13 +266,7 @@ export function App() {
         });
       }
     }
-    if (qryRes.ok) setQueries(qryRes.data.queries);
-    if (cacRes.ok) setCache(cacRes.data);
-
-    const anyForbidden =
-      (!cluRes.ok && cluRes.status === 403) ||
-      (!cacRes.ok && cacRes.status === 403);
-    setAdminForbidden(anyForbidden);
+    setAdminForbidden(!cluRes.ok && cluRes.status === 403);
     setLastUpdatedMs(Date.now());
     setRefreshing(false);
   }, []);
@@ -326,10 +314,8 @@ export function App() {
     setWorkspaceOpen(false);
     setCluster(null);
     setCatalog(null);
-    setQueries([]);
     setJobs([]);
     setJobsTotal(0);
-    setCache(null);
     setWorkerHistory([]);
     setLastUpdatedMs(null);
     setAuthEpoch((e) => e + 1);
@@ -389,33 +375,7 @@ export function App() {
 
   function handleInspectQueryId(queryId: string) {
     const matchingJob = jobs.find((j) => j.job_id === queryId);
-    if (matchingJob) {
-      handleOpenJobInStudio(matchingJob, "profile");
-      return;
-    }
-    const matchingQuery = queries.find((q) => q.query_id === queryId);
-    if (matchingQuery) {
-      const synthetic: JobRecord = {
-        job_id: matchingQuery.query_id,
-        sql: matchingQuery.sql,
-        state: matchingQuery.status.toUpperCase(),
-        routing_mode: matchingQuery.routing_mode,
-        wall_ms: matchingQuery.wall_ms,
-        total_rows: matchingQuery.rows_out,
-        bytes_scanned: matchingQuery.bytes_scanned,
-        pruned_row_groups: matchingQuery.pruned_row_groups,
-        pruned_files: matchingQuery.pruned_files,
-        schema: [],
-        coordinator_id: "",
-        logical_plan: matchingQuery.logical_plan,
-        optimized_plan: matchingQuery.optimized_plan,
-        physical_plan: matchingQuery.physical_plan,
-        rbo_trace: matchingQuery.rbo_trace,
-        profile: matchingQuery.profile,
-        error: matchingQuery.error,
-      };
-      handleOpenJobInStudio(synthetic, "profile");
-    }
+    if (matchingJob) handleOpenJobInStudio(matchingJob, "profile");
   }
 
   const tableCount = catalog
@@ -683,8 +643,7 @@ export function App() {
                 {page === "overview" && (
                   <OverviewPage
                     cluster={cluster}
-                    cache={cache}
-                    queries={queries}
+                    jobs={jobs}
                     healthz={healthz}
                     readyz={readyz}
                     adminForbidden={adminForbidden}
@@ -719,7 +678,6 @@ export function App() {
                     workspaceOpen={workspaceOpen}
                     onWorkspaceOpenChange={setWorkspaceOpen}
                     catalog={catalog}
-                    queries={queries}
                     jobs={jobs}
                     sandbox={cluster?.sandbox ?? null}
                     authEpoch={authEpoch}
@@ -773,7 +731,7 @@ export function App() {
                 )}
                 {page === "cache" && (
                   <CachePage
-                    cache={cache}
+                    cache={cluster?.cache ?? null}
                     adminForbidden={adminForbidden}
                     refreshControl={refreshControl}
                   />

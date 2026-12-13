@@ -289,6 +289,15 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
                 let r = terminal(&base, id).await;
                 assert_eq!(r["state"], if cancel { "CANCELLED" } else { "FAILED" });
                 assert_eq!(
+                    r["error_code"],
+                    if cancel { "cancelled" } else { "timeout" }
+                );
+                assert_eq!(
+                    r["error_detail"]["category"],
+                    if cancel { "transient" } else { "resource" }
+                );
+                assert_eq!(r["error_detail"]["retryable"], false);
+                assert_eq!(
                     r["error"],
                     if cancel {
                         "Job cancelled"
@@ -542,7 +551,7 @@ async fn result_formats_and_workspace_bound_retries() {
     let (status, validated) = call(
         &base,
         "POST",
-        "/api/v1/jobs/validate-workspace",
+        "/api/v1/workspaces/validate",
         Some(json!("")),
     )
     .await;
@@ -552,7 +561,7 @@ async fn result_formats_and_workspace_bound_retries() {
         call(
             &base,
             "POST",
-            "/api/v1/jobs/validate-workspace",
+            "/api/v1/workspaces/validate",
             Some(json!("unrecognized syntax"))
         )
         .await
@@ -569,7 +578,7 @@ async fn result_formats_and_workspace_bound_retries() {
         let envelope = json!({"settings":{(key):value}});
         for workspace in [dsl, envelope] {
             for (path, body) in [
-                ("/api/v1/jobs/validate-workspace", workspace.clone()),
+                ("/api/v1/workspaces/validate", workspace.clone()),
                 (
                     "/api/v1/jobs",
                     json!({"sql":"SELECT 1","workspace":workspace}),
@@ -681,7 +690,7 @@ async fn result_formats_and_workspace_bound_retries() {
             .unwrap()
             .all(|p| p.unwrap().file_name() == "results")
     );
-    let (_, history) = call(&base, "GET", "/api/v1/queries", None).await;
+    let (_, history) = call(&base, "GET", "/api/v1/jobs", None).await;
     assert!(!history.to_string().contains("fixture-only"));
     std::fs::remove_file(job["result_uri"].as_str().unwrap()).unwrap();
     assert_eq!(
@@ -906,6 +915,45 @@ async fn live_cursor_delivers_rows_while_running_and_cancels_on_disconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_result_errors_distinguish_deadline_and_delete() {
+    let dir = crate::common::test_dir::TestDir::new("live-stop");
+    let (control, _) = plane(dir.path());
+    let server = crate::common::TestHttpServer::start(control).await;
+    let base = server.url();
+    for (timeout, state, code, expected) in [
+        (0, "FAILED", "timeout", 504),
+        (60_000, "CANCELLED", "cancelled", 409),
+    ] {
+        let payload = json!({
+            "sql": "SELECT n FROM paced",
+            "result_mode": "stream_arrow",
+            "timeout_ms": timeout,
+        });
+        let (status, job) = call(&base, "POST", "/api/v1/jobs", Some(payload)).await;
+        let id = job["job_id"].as_str().unwrap();
+        if timeout == 0 {
+            assert_eq!(status, 200);
+            assert_eq!(job["error_code"], code);
+        } else {
+            assert_eq!(status, 202);
+            assert_eq!(
+                call(&base, "DELETE", &format!("/api/v1/jobs/{id}"), None)
+                    .await
+                    .0,
+                200
+            );
+        }
+        let record = terminal(&base, id).await;
+        assert_eq!(record["state"], state);
+        assert_eq!(record["error_code"], code);
+        let (status, error) = call(&base, "GET", &format!("/api/v1/jobs/{id}/results"), None).await;
+        assert_eq!(status, expected, "{error}");
+        assert_eq!(error["error_code"], code);
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_cursor_formats_empty_results_and_preflight_errors() {
     let dir = crate::common::test_dir::TestDir::new("live-formats");
     let (control, _) = plane(dir.path());
@@ -938,12 +986,6 @@ async fn live_cursor_formats_empty_results_and_preflight_errors() {
         assert_eq!(out.status, 200);
         assert_eq!(out.body, expected.as_bytes());
         assert_eq!(terminal(&base, id).await["total_rows"], 1);
-        assert_eq!(
-            call(&base, "GET", &format!("/api/v1/queries/{id}"), None)
-                .await
-                .1["rows_out"],
-            1
-        );
         assert_eq!(
             http_request("GET", &url, None, &[("Authorization", "Bearer test-only")])
                 .await
@@ -1059,35 +1101,33 @@ async fn job_and_query_cursors_walk_newest_first() {
         ids.push(job["job_id"].as_str().unwrap().to_owned());
     }
     ids.reverse();
-    for (route, key) in [("jobs", "job_id"), ("queries", "query_id")] {
-        let path = format!("/api/v1/{route}?limit=2");
-        let mut url = path.clone();
-        for (page, expected) in ids.chunks(2).enumerate() {
-            let (status, body) = call(&base, "GET", &url, None).await;
-            assert_eq!(status, 200, "{body}");
-            let rows = body[route].as_array().unwrap();
-            assert_eq!(rows.len(), expected.len());
-            for (row, id) in rows.iter().zip(expected) {
-                assert_eq!(row[key], id.as_str());
-            }
-            let more = page < 2;
-            if route == "jobs" {
-                assert_eq!(body["total_count"], ids.len());
-                assert_eq!(body["returned_count"], rows.len());
-                assert_eq!(body["truncated"], more);
-            }
-            if more {
-                let cursor = body["next_cursor"].as_str().unwrap();
-                assert_eq!(cursor, expected.last().unwrap());
-                url = format!("{path}&cursor={cursor}");
-            } else {
-                assert_eq!(body.get("next_cursor"), Some(&Value::Null));
-            }
+    let path = "/api/v1/jobs?limit=2";
+    let mut url = path.to_owned();
+    for (page, expected) in ids.chunks(2).enumerate() {
+        let (status, body) = call(&base, "GET", &url, None).await;
+        assert_eq!(status, 200, "{body}");
+        let rows = body["jobs"].as_array().unwrap();
+        assert_eq!(rows.len(), expected.len());
+        for (row, id) in rows.iter().zip(expected) {
+            assert_eq!(row["job_id"], id.as_str());
         }
-        let (status, error) = call(&base, "GET", &format!("{path}&cursor=a%2Fb"), None).await;
-        assert_eq!(status, 400);
-        assert_eq!(error["error_code"], "invalid_sql");
+        let more = page < 2;
+        assert_eq!(body["total_count"], ids.len());
+        assert_eq!(body["returned_count"], rows.len());
+        assert_eq!(body["truncated"], more);
+        if more {
+            let cursor = body["next_cursor"].as_str().unwrap();
+            assert_eq!(cursor, expected.last().unwrap());
+            url = format!("{path}&cursor={cursor}");
+        } else {
+            assert_eq!(body.get("next_cursor"), Some(&Value::Null));
+        }
     }
+    let (status, error) = call(&base, "GET", &format!("{path}&cursor=a%2Fb"), None).await;
+    assert_eq!(status, 400);
+    assert_eq!(error["error_code"], "invalid_sql");
+    let (status, _) = call(&base, "GET", "/api/v1/queries?limit=2", None).await;
+    assert_eq!(status, 404);
     server.stop().await;
 }
 

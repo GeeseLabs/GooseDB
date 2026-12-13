@@ -36,6 +36,7 @@ fn capacity_bounds_and_retry_guardrails() {
         ErrorCode::InvalidSql,
         ErrorCode::DataCorruption,
         ErrorCode::Cancelled,
+        ErrorCode::Timeout,
         ErrorCode::Internal,
     ] {
         assert_eq!(c.retry(true, 1, code), None);

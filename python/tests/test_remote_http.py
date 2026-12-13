@@ -226,7 +226,7 @@ class RemoteHttpTest(unittest.TestCase):
             plan = db.provisioning_plan(coordinator_id="sg-1")
             self.assertEqual(plan.workers[0].generation, "18446744073709551615")
             verb, path, headers, payload = api.requests[0]
-            self.assertEqual((verb, path, payload), ("GET", "/prefix/api/v1/autoscaler/plan", None))
+            self.assertEqual((verb, path, payload), ("GET", "/prefix/api/v1/cluster/autoscaler", None))
             self.assertEqual(headers["Authorization"], "Bearer test")
             self.assertEqual(headers["X-Goose-Coordinator-Id"], "sg-1")
             body["coordinator_id"] = "sg-2"

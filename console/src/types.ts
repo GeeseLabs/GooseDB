@@ -117,6 +117,7 @@ export interface ClusterResponse {
   scale_out_threshold_bytes: number;
   workers: WorkerEntry[];
   autoscaler: AutoscalerMetrics;
+  cache: CacheStatsResponse;
   sandbox: SandboxPosture;
 }
 
@@ -160,6 +161,7 @@ export interface FileDiagnosticDto {
 }
 
 export interface TableMaintenanceReport {
+  table: TableRecord;
   table_name: string;
   format: string;
   format_version?: number | null;
@@ -406,26 +408,6 @@ export interface JobsListResponse {
   returned_count: number;
   truncated: boolean;
   jobs: JobRecord[];
-}
-
-export interface QueryRecord {
-  tenant_id: string;
-  query_id: string;
-  sql: string;
-  status: string;
-  routing_mode: string;
-  started_at_ms: number;
-  wall_ms: number;
-  rows_out: number;
-  bytes_scanned: number;
-  pruned_row_groups: number;
-  pruned_files: number;
-  logical_plan?: string | null;
-  optimized_plan?: string | null;
-  physical_plan?: string | null;
-  rbo_trace?: RboTraceDto[];
-  profile?: ProfileNodeDto | null;
-  error?: string | null;
 }
 
 export type ResultSortDirection = "asc" | "desc";

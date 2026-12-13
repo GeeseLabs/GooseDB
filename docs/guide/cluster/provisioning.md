@@ -115,7 +115,7 @@ python3 scripts/local_provisioner.py --max-workers 2
 ```sh
 target/debug/goose sql --endpoint http://127.0.0.1:8080 \
   "SELECT SUM(x) FROM range(0, 34000000) t(x)"
-curl -fsS http://127.0.0.1:8080/api/v1/autoscaler/plan
+curl -fsS http://127.0.0.1:8080/api/v1/cluster/autoscaler
 ```
 
 Watch the process count and healthy count in terminal two. Processes start before workers register. After five idle seconds and release of the leases, the process count should return to zero. Submit the query again to scale out. Stop the controller first and then the coordinator.
@@ -143,11 +143,11 @@ The controller waits for the coordinator to confirm that a worker has drained, t
 
 | Backend operation | Integration |
 | --- | --- |
-| Set a replica count | Use `desired_workers` from the [pool metrics](/reference/api/protocols-and-console) as the absolute target. Verify that the platform can drain workers before terminating them. |
-| Start and stop individual instances | Read `GET /api/v1/autoscaler/plan`. Run one worker per instance and implement the three operations below. |
+| Set a replica count | Use `desired_workers` from the [provisioning plan](/reference/api/protocols-and-console) as the absolute target. Verify that the platform can drain workers before terminating them. |
+| Start and stop individual instances | Read `GET /api/v1/cluster/autoscaler`. Run one worker per instance and implement the three operations below. |
 | Receive webhooks | Treat a notification as a wake-up and fetch a fresh plan. Keep polling because leases can end or launches can fail without changing the target. |
 
-Use one writer per pool. The plan requires `cluster:admin`. Pin requests to the same coordinator. On HTTP 409 or a failed read of either the plan or inventory, skip mutations, retain existing resources and read again after recovery. A coordinator restart changes its ID. Decide explicitly how to recover resources owned by the previous instance.
+Use one writer per pool. The plan requires `cluster:admin`. Polling it leaves the idle timer unchanged. Pin requests to the same coordinator. On HTTP 409 or a failed read of either the plan or inventory, skip mutations, retain existing resources and read again after recovery. A coordinator restart changes its ID. Decide explicitly how to recover resources owned by the previous instance.
 
 ## Implement an instance adapter
 

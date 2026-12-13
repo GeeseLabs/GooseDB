@@ -8,7 +8,7 @@ source: /architecture/compute-control-plane
 
 Flock 是共享的托管计算池，把运维侧与客户端会话彻底分离：任意 CLI、Python 或 Goosefile 客户端都可以随时加入一个具名 Flock 并在用完后离开，不拥有计算池生命周期。作业引用在原 Coordinator 仍保留结果时有效。
 
-运维侧只配置物理资源上限（`threads`、`memory_limit` 或推荐 `profile`）以及是否弹性扩缩（`min_workers`、`max_workers`、`idle_secs`），客户端不感知规格。跨越本地进程、Compose、Kubernetes、云主机/Spot 与 Serverless 容器等不同计算基础设施，Coordinator 保持基础设施无关，仅暴露 `GET /api/v1/autoscaler/plan`（含每个 Worker 的 `releasable` 安全释放信号），由各基础设施的薄控制器负责扩缩和回收。
+运维侧只配置物理资源上限（`threads`、`memory_limit` 或推荐 `profile`）以及是否弹性扩缩（`min_workers`、`max_workers`、`idle_secs`），客户端不感知规格。跨越本地进程、Compose、Kubernetes、云主机/Spot 与 Serverless 容器等不同计算基础设施，Coordinator 保持基础设施无关，仅暴露 `GET /api/v1/cluster/autoscaler`（含每个 Worker 的 `releasable` 安全释放信号），由各基础设施的薄控制器负责扩缩和回收。
 
 <ArchDiagram id="compute-control-plane" />
 

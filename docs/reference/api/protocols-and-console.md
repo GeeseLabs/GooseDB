@@ -8,7 +8,7 @@ Transport limits cap each coordinator listener at `256` concurrent connections, 
 
 When client authentication is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer`, or `403` on missing scope). Internal worker routes accept only `--cluster-token-file`. Overriding `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) or `X-Goose-Tenant-Weight` (`1..=10000`, default `100`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback or `--insecure-no-auth` coordinators honor tenant headers directly.
 
-For access to a specific job or a submission with `inputs`, send the original `X-Goose-Coordinator-Id` header. A mismatched coordinator returns HTTP 409 before looking up those IDs. A submission can bind previously materialized results with `"inputs":{"prior":42}`. Job ownership, availability, row limits and byte limits apply.
+For access to a specific job or a submission with `inputs`, send the original `X-Goose-Coordinator-Id` header. A mismatched coordinator returns HTTP 409 before looking up those IDs. A submission can bind previously materialized results with `"inputs":{"prior":"job_01ARZ3NDEKTSV4RRFFQ69G5FAV"}`. Job ownership, availability, row limits and byte limits apply.
 
 A job's `progress.pool_wait_ms` includes time waiting for capacity across attempts. Its `provisioning_ms` counts only the intervals in `PROVISIONING`. The CLI and Python use these job endpoints without requiring access to cluster metrics.
 
@@ -29,26 +29,31 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `GET /readyz` | Ops | Unauthenticated | Readiness probe (`200` ready, `503` draining) |
 | `GET /metrics` | Ops | `cluster:admin` | Prometheus text exposition (`0.0.4`) |
 | `POST /api/v1/jobs` | Control | `query:read` / `query:write` | Submit semicolon-separated pure SQL statements (or a single read-only statement when `result_mode` is `"stream_arrow"`) with optional `workspace`, `limits`, and `wait_ms` (`0..=5000`, default `1000`); returns `200`/`202` job metadata JSON (never inline rows) |
-| `GET /api/v1/jobs` | Control | `query:read` / `query:write` / `cluster:admin` | List caller jobs (`?state=...&limit=50`), or all jobs with `cluster:admin` |
+| `GET /api/v1/jobs` | Control | `query:read` / `query:write` / `cluster:admin` | List job history and profiles (`?state=...&limit=50`). Administrators can list jobs across callers |
 | `GET /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Long-poll job state, progress, schema, and chunk manifest (`?wait_ms=0..5000`; `404` across callers) |
 | `GET /api/v1/jobs/{id}/results` | Data | `query:read` / `query:write` / `cluster:admin` | Read a live cursor or page a completed result using zero-based `offset` or `chunk` and optional `limit`; select format via `Accept` |
+| `POST /api/v1/jobs/{id}/results` | Data | Same as GET | Filter, sort and page a materialized result |
+| `POST /api/v1/jobs/{id}/column-stats` | Data | Same as results | Send `{}` for all rows or supply `filters`. An optional `sort` does not affect statistics |
 | `DELETE /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Idempotently cancel a job |
+| `POST /api/v1/workspaces/validate` | Control | `query:read` / `query:write` | Check workspace text or an object without applying it. Text also returns a plan and formatted source |
 | `GET /api/v1/tables` | Introspection | `query:read` | Baseline catalog and mount listing |
-| `GET /api/v1/tables/{name}/maintenance` | Introspection | `query:read` / `cluster:admin` | File counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
+| `GET /api/v1/tables/{name}` | Introspection | `query:read` / `cluster:admin` | Catalog details in `table` plus file counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
 | `GET /api/v1/notebooks`, `GET /api/v1/notebooks/{name}` | Console | `query:read` | List or read saved SQL Studio notebooks |
 | `PUT /api/v1/notebooks/{name}`, `DELETE /api/v1/notebooks/{name}` | Console | `query:write` (or same-origin local browser) | Save or delete a SQL Studio notebook; see local `Origin` policy below |
-| `GET /api/v1/queries`, `GET /api/v1/queries/{id}` | Introspection | `cluster:admin` | Recent query history and profiles |
-| `GET /api/v1/cluster` | Introspection | `cluster:admin` | Worker pool snapshot and sandbox posture |
-| `POST /api/v1/admin/workers/{id}/drain` | Admin | `cluster:admin` | Drain the observed worker registration by sending its decimal-string `generation` from the cluster snapshot; an empty body drains the current registration |
-| `GET /api/v1/cluster/worker-slots` | Introspection | `cluster:admin` | On-demand worker slot occupancy, WFQ CPU drivers, and arbitration events |
-| `GET /api/v1/cache`, `GET /api/v1/cache/stats` | Introspection | `cluster:admin` | Coordinator and worker L1/L2 object `cache2` diagnostics |
-| `GET /api/v1/autoscaler/metrics` | Introspection | `cluster:admin` | `desired_workers`, active/queued queries, `scale_to_zero_ready`, `drain_worker_ids` |
-| `GET /api/v1/autoscaler/plan` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](/guide/cluster/provisioning) |
+| `POST /api/v1/notebooks/check-versions` | Console | `query:read` | Check notebook source versions against the current catalog |
+| `GET /api/v1/cluster` | Introspection | `cluster:admin` | Worker registrations, sandbox posture, object cache diagnostics (`cache`) and pool metrics (`autoscaler`) |
+| `GET /api/v1/workers/{id}?after={seq}` | Introspection | `cluster:admin` | Slot occupancy, WFQ drivers and events after an optional sequence number |
+| `PATCH /api/v1/workers/{id}` | Admin | `cluster:admin` | Send `{"state":"draining"}` to stop new assignments. Include the observed `generation` to target a specific registration |
+| `GET /api/v1/cluster/autoscaler` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](/guide/cluster/provisioning) |
 | `/api/v1/internal/worker/*` | Internal | Cluster token (`--cluster-token-file`) | Worker bootstrap, registration, WebSocket control channel (`/channel`), heartbeat, internal drain |
+
+Send JSON request bodies with `Content-Type: application/json`. Browser writes require a matching or explicitly allowed origin. Worker updates accept a generation as an unsigned integer or the decimal string from the cluster snapshot. A stale generation returns HTTP 404. Unsupported states return HTTP 400 with `invalid_sql`.
+
+The cluster response groups coordinator and worker cache statistics under `cache`. The `autoscaler` object reports worker demand, active and queued queries, readiness to scale to zero and workers to drain.
 
 ### Worker provisioning plan
 
-`GET /api/v1/autoscaler/plan` returns the coordinator ID, the absolute worker target, pool bounds and live registrations. The coordinator ID also appears in `X-Goose-Coordinator-Id`. Echo it on subsequent reads. A different coordinator or an inactive pool returns HTTP 409. Discard the previous plan on any error.
+`GET /api/v1/cluster/autoscaler` returns the coordinator ID, the absolute worker target, pool bounds and live registrations. The coordinator ID also appears in `X-Goose-Coordinator-Id`. Echo it on subsequent reads. A different coordinator or an inactive pool returns HTTP 409. Discard the previous plan on any error. The plan carries `Cache-Control: no-store`. Polling it leaves the coordinator idle timer unchanged.
 
 ```json
 {
@@ -65,13 +70,13 @@ After dispatch, `progress.routing_reason` describes the decision.
 
 - `Joining` and `Healthy` count toward the target. Only healthy workers can receive query work. Count resources still starting in the provider inventory as well, deduplicating by worker ID.
 - `Draining` blocks new work. `releasable` is true only after active tasks, pool slots and maintenance leases are clear. The generation is an opaque decimal string. Act only on an owned resource with the same worker identity. Omitted or offline workers have no release authorization.
-- The `GET /api/v1/autoscaler/plan` snapshot excludes credentials and bootstrap settings; configure worker networking and internal authentication with the provider. `webhook` pushes the same `ProvisioningPlan` schema with optional `coordinator_http_url` and `shuffle_uri` bootstrap fields.
+- The `GET /api/v1/cluster/autoscaler` snapshot excludes credentials and bootstrap settings; configure worker networking and internal authentication with the provider. `webhook` pushes the same `ProvisioningPlan` schema with optional `coordinator_http_url` and `shuffle_uri` bootstrap fields.
 
 ### Job Control Guarantees
 
-Treat `job_id` and `query_id` as opaque strings. The coordinator generates a `job_` prefix followed by a 26-character ULID. Pass the complete ID back unchanged, including in the `inputs` map.
+Treat `job_id` as an opaque string. The coordinator generates a `job_` prefix followed by a 26-character ULID. Pass the complete ID back unchanged, including in the `inputs` map.
 
-`GET /api/v1/jobs` and `GET /api/v1/queries` list records in descending ID order. For example, start with `?limit=20`. Pass the returned `next_cursor` as `cursor` on the next request to read strictly older IDs. Keep the same filters and stop at a null cursor. Job `total_count` includes all matching jobs before pagination. A zero job limit returns counts and a null cursor.
+`GET /api/v1/jobs` lists records in descending ID order. For example, start with `?limit=20`. Pass the returned `next_cursor` as `cursor` on the next request to read strictly older IDs. Keep the same filters and stop at a null cursor. Job `total_count` includes all matching jobs before pagination. A zero job limit returns counts and a null cursor.
 
 - **Multi-statement scripts vs. live Arrow streaming**: `POST /api/v1/jobs` executes semicolon-separated pure SQL scripts sequentially and returns the final statement's result. The coordinator verifies write scopes across the entire script before executing any statement. Setting `"result_mode": "stream_arrow"` requires a single read-only SQL statement. Empty inputs, imperative session commands (`ATTACH`, `DETACH`, `USE`, `SET`), and `TEMP TABLE` DDL are rejected.
 - **Request fields & quotas**:
@@ -81,6 +86,17 @@ Treat `job_id` and `query_id` as opaque strings. The coordinator generates a `jo
 - **Idempotency & response envelope**:
   - `idempotency_key` binds to the caller's tenant, subject, SQL, parameters, workspace digest, limits, and result mode, returning `409 cas_conflict` on mismatched reuse.
   - Responses set `X-Goose-Coordinator-Id` and include `owner_subject`, `tenant_id`, output `schema`, live `progress` counters (`phase`, stages, splits, `rows_scanned`, `bytes_scanned`, `estimated_scan_bytes`, `spilled_bytes`, `active_workers`), and terminal `result` metadata (`total_rows`, `total_bytes`, `chunk_count`, `preferred_chunk_rows: 65536`, `expires_at_ms`).
+
+### Deadlines and cancellation
+
+The execution budget covers preflight, queuing, execution and publication. The shortest applicable timeout wins, including `X-Goose-Timeout-Ms`. A zero budget expires immediately. A long poll that reaches `wait_ms` returns the current job without stopping execution.
+
+| Cause | Terminal state | `error_code` | Direct HTTP error |
+| --- | --- | --- | --- |
+| Execution deadline exhausted | `FAILED` | `timeout` | 504 |
+| User cancellation or unattached live stream | `CANCELLED` | `cancelled` | 409 |
+
+A terminal job record arrives with HTTP 200. Inspect its state and error code. Direct errors, including failures before a live result stream opens, use the status in the table. A timeout belongs to the resource category and is non-retryable.
 
 ### Data-Plane Negotiation (`/results`)
 
@@ -122,8 +138,8 @@ Automation scripts or `curl` callers without a browser `Origin` header should st
 | View | Capabilities |
 | --- | --- |
 | **Overview** | Coordinator liveness/readiness, sandbox posture, worker/slot/cache KPIs, `1m`–`1h` recent query list with profile click-through, and client connection snippets. |
-| **SQL Studio** *(default)* |<ul><li>Multi-tab CodeMirror SQL editor with multi-cell notebook mode, live catalog autocomplete, mount tree browser, and curated SQL templates.</li><li>Goosefile Workspace drawer supporting offline `Check`, `Plan`, and `Format` (`POST /api/v1/jobs/validate-workspace`).</li><li>Sequential multi-statement execution with partial-result preservation, inline syntax diagnostics, live progress polling, and active job cancellation.</li><li>Viewport-windowed `/results` grid with column distribution sparklines, CSV/JSONL/TSV/JSON exports, and on-demand execution profile / optimizer trace drawers for slow (`>= 2 s`), spilled, or distributed queries.</li></ul> |
+| **SQL Studio** *(default)* |<ul><li>Multi-tab CodeMirror SQL editor with multi-cell notebook mode, live catalog autocomplete, mount tree browser, and curated SQL templates.</li><li>Goosefile Workspace drawer supporting `Check`, `Plan`, and `Format` (`POST /api/v1/workspaces/validate`).</li><li>Sequential multi-statement execution with partial-result preservation, inline syntax diagnostics, live progress polling, and active job cancellation.</li><li>Viewport-windowed `/results` grid with column distribution sparklines, CSV/JSONL/TSV/JSON exports, and on-demand execution profile / optimizer trace drawers for slow (`>= 2 s`), spilled, or distributed queries.</li></ul> |
 | **Jobs & Batch** | State-filtered job queue (`QUEUED` through `CANCELLED`), live progress counters, cancellation, paged result viewer, and profile links. |
 | **Data Sources** | Searchable catalog and mount explorer, 25-row table previews, `.goose` and Iceberg file-fragmentation diagnostics, and one-click `OPTIMIZE`. |
-| **Cluster** | Worker health probes, live per-worker task and L1 cache charts, graceful worker drain (`cluster:admin`), and WFQ slot-arbitration timelines (`GET /api/v1/cluster/worker-slots`). |
-| **Cache** | Coordinator and worker two-tier L1 RAM / L2 disk `cache2` hit ratios and capacity diagnostics (`GET /api/v1/cache/stats`). |
+| **Cluster** | Worker health probes, live per-worker task and L1 cache charts, graceful worker drain (`cluster:admin`), and WFQ slot-arbitration timelines (`GET /api/v1/workers/{id}`). |
+| **Cache** | Coordinator and worker two-tier L1 RAM / L2 disk `cache2` hit ratios and capacity diagnostics (`cache` in `GET /api/v1/cluster`). |

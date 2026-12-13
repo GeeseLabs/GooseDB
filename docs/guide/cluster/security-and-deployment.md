@@ -56,9 +56,11 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 
 | Scope | Permitted Operations |
 | --- | --- |
-| `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `CALL tpch` / `sample_query`), `GET /api/v1/tables`, and the caller's own jobs |
+| `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `CALL tpch` / `sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
 | `query:write` | Supported write SQL (`CREATE`, `DROP`, `INSERT`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders), notebook writes, and per-job `workspace` overrides |
-| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/cluster/worker-slots`, `/api/v1/tables/{name}/maintenance`, `/api/v1/queries*`, `/api/v1/cache`, `/api/v1/cache/stats`, `/api/v1/autoscaler/metrics`, worker drain, cross-caller jobs, and `X-Goose-Tenant*` headers |
+| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/cluster/autoscaler`, `/api/v1/workers/{id}` (slots and drain), `/api/v1/tables/{name}`, cross-caller jobs, and `X-Goose-Tenant*` headers |
+
+`POST /api/v1/workspaces/validate` accepts either compute scope. A read-only server requires read access.
 
 Scopes are independent (`cluster:admin` does not grant `query:read` or `query:write`; missing scopes return `403`). Unsupported DML or DDL verbs (such as `ALTER`, `DELETE`, `UPDATE`, or `MERGE`) are also classified under `query:write` during pre-execution authorization before the SQL binder rejects them.
 
@@ -83,6 +85,6 @@ kubectl apply -f deploy/k8s/coordinator.yaml
 kubectl apply -f deploy/k8s/worker.yaml
 ```
 
-`coordinator.yaml` mounts both `token` and `cluster-token`; `worker.yaml` mounts only `cluster-token`. Default `--provisioner manual` pairs with KEDA (`GET /api/v1/autoscaler/metrics` + `deploy/k8s/keda-scaledobject.yaml`) or `--provisioner webhook`.
+`coordinator.yaml` mounts both `token` and `cluster-token`; `worker.yaml` mounts only `cluster-token`. Default `--provisioner manual` pairs with KEDA (`GET /api/v1/cluster/autoscaler` + `deploy/k8s/keda-scaledobject.yaml`) or `--provisioner webhook`.
 
 On `4Gi` pods, omitting `--memory-limit` gives concurrent worker stages a shared `2048MiB` pool. Mount a disk-backed `emptyDir` (`8Gi`) on `--scratch-dir /scratch` rather than `Memory`-medium `tmpfs` so external spills stay outside the RAM envelope.

@@ -7,7 +7,7 @@ description: How a process-local Flock starts a coordinator, scales workers and 
 
 A [Flock](/reference/glossary) is a shared, managed compute pool. Pool operations are separated from client sessions: any CLI, Python, or Goosefile client can join a named Flock and leave at any time without owning pool lifecycle. Job references remain valid while the original coordinator retains the result.
 
-Operators configure only physical per-node limits (`threads`, `memory_limit`, or a recommended `profile`) and elasticity (`min_workers`, `max_workers`, `idle_secs`). Clients never specify sizing. Across compute infrastructures (local processes, Compose, Kubernetes, Cloud VMs/Spot, or serverless containers), the coordinator stays infra-agnostic and exposes `GET /api/v1/autoscaler/plan` (including per-worker `releasable` readiness) so thin external controllers can scale and safely release workers.
+Operators configure only physical per-node limits (`threads`, `memory_limit`, or a recommended `profile`) and elasticity (`min_workers`, `max_workers`, `idle_secs`). Clients never specify sizing. Across compute infrastructures (local processes, Compose, Kubernetes, Cloud VMs/Spot, or serverless containers), the coordinator stays infra-agnostic and exposes `GET /api/v1/cluster/autoscaler` (including per-worker `releasable` readiness) so thin external controllers can scale and safely release workers.
 
 <ArchDiagram id="compute-control-plane" />
 

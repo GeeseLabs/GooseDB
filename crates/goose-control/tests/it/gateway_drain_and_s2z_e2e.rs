@@ -447,14 +447,9 @@ async fn mounted_catalog_is_visible_to_http() {
         );
     }
     for (name, format) in [("ledger.entries", "goose"), ("lake.events", "iceberg")] {
-        let report = http_request(
-            "GET",
-            &get(&format!("/api/v1/tables/{name}/maintenance")),
-            None,
-            &[],
-        )
-        .await
-        .unwrap();
+        let report = http_request("GET", &get(&format!("/api/v1/tables/{name}")), None, &[])
+            .await
+            .unwrap();
         assert_eq!(
             report.status,
             200,
@@ -463,6 +458,7 @@ async fn mounted_catalog_is_visible_to_http() {
         );
         let report: serde_json::Value = serde_json::from_slice(&report.body).unwrap();
         assert_eq!(report["format"], format);
+        assert!(report["table"]["schema_fields"].is_array());
         let report = crate::common::run_job(
             &get("/api/v1/jobs"),
             &json!({"sql":format!("OPTIMIZE TABLE {name} (DRY_RUN true)")}),

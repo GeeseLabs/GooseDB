@@ -565,7 +565,7 @@ pub(crate) fn check_source_versions(
             exn::bail!(ControlError::cancelled("Source version check abandoned"));
         }
         if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
-            exn::bail!(ControlError::cancelled("Source version check timed out"));
+            exn::bail!(ControlError::timeout("Source version check timed out"));
         }
         let mut current_ver = None;
         if let Some(record) = probe.catalog.get_table(&prev.table) {

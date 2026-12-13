@@ -68,9 +68,11 @@ quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes 
 
 | 权限作用域 | 允许执行的操作 |
 | --- | --- |
-| `query:read` | 只读 SQL（`SELECT`、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`CALL tpch` / `sample_query`）、`GET /api/v1/tables` 以及查询/取消调用方自己的作业 |
+| `query:read` | 只读 SQL（`SELECT`、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`CALL tpch` / `sample_query`）、`GET /api/v1/tables`、表详情以及查询/取消调用方自己的作业 |
 | `query:write` | 引擎支持的写与维护 SQL（`CREATE`、`DROP`、`INSERT`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL`，如 `CALL dbgen` / `load_sample`）以及单次作业的 `workspace` 覆盖 |
-| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/cluster/worker-slots`、`/api/v1/tables/{name}/maintenance`、`/api/v1/queries*`、`/api/v1/cache*`、`/api/v1/autoscaler/metrics`、Worker 排空、跨调用方作业管理以及 `X-Goose-Tenant*` 请求头 |
+| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/cluster/autoscaler`、`/api/v1/workers/{id}`（查看槽位或排空）、`/api/v1/tables/{name}`、跨调用方作业管理以及 `X-Goose-Tenant*` 请求头 |
+
+`POST /api/v1/workspaces/validate` 需要 `query:read` 或 `query:write` 权限。只读模式下需要读取权限。
 
 > [!NOTE]
 > 引擎当前未实现的其余 SQL 写关键字（如 `ALTER`、`UPDATE`、`DELETE`、`MERGE`）在 HTTP 鉴权层同样归入 `query:write` 作用域拦截，拥有 `query:write` 的请求通过鉴权后会由 SQL Binder 明确拒绝。
@@ -99,6 +101,6 @@ kubectl apply -f deploy/k8s/coordinator.yaml
 kubectl apply -f deploy/k8s/worker.yaml
 ```
 
-`coordinator.yaml` 同时挂载 `token` 与 `cluster-token`，而 `worker.yaml` 仅挂载 `cluster-token`。默认 `--provisioner manual` 可直接配合 KEDA（拉取 `GET /api/v1/autoscaler/metrics` 并应用 `deploy/k8s/keda-scaledobject.yaml`）实现按需扩缩容。
+`coordinator.yaml` 同时挂载 `token` 与 `cluster-token`，而 `worker.yaml` 仅挂载 `cluster-token`。默认 `--provisioner manual` 可直接配合 KEDA（拉取 `GET /api/v1/cluster/autoscaler` 并应用 `deploy/k8s/keda-scaledobject.yaml`）实现按需扩缩容。
 
 在 `4Gi` 内存限额的 Pod 中，省略 `--memory-limit` 时并发阶段共享 `2048MiB` 的内存池。请为 `--scratch-dir /scratch` 挂载基于本地磁盘的 `emptyDir`（如 `8Gi`）而非 `Memory` 介质的 `tmpfs`，避免溢写文件挤占容器内存限额。
