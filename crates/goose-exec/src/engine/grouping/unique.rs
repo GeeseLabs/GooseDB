@@ -59,6 +59,65 @@ pub(super) enum Candidate {
     },
 }
 
+/// Cost the optional proof only after identifying a usable group key. For a
+/// bounded local final, require spillable collection and a probe pipeline that
+/// cannot multiply scan rows. Estimates never establish uniqueness.
+pub(super) fn can_collect(
+    source: &PipelineSource<'_>,
+    steps: &[StreamStep],
+    schema: &Schema,
+    final_unique_eligible: bool,
+    ctx: &ExecutionContext<'_>,
+) -> bool {
+    let Some(pool) = ctx.memory_pool.as_ref().filter(|p| p.is_bounded()) else {
+        return true;
+    };
+    if !final_unique_eligible || ctx.spill_runtime.is_none() {
+        return false;
+    }
+    let PipelineSource::Table {
+        morsels: goose_vector::ScanMorsels::Fixed(ms),
+        ..
+    } = source
+    else {
+        return false;
+    };
+    let rows = ms
+        .iter()
+        .map(|m| m.estimated_rows().max(1))
+        .fold(0usize, usize::saturating_add);
+    // Cost all scan rows, including the key copy and optional bitmap,
+    // against current headroom. Keep half free for readers and fallback.
+    let width = schema.nominal_row_bytes();
+    if rows.saturating_mul(width.saturating_add(2 * size_of::<i64>())) > pool.available_bytes() / 2
+    {
+        return false;
+    }
+    // The candidate key is an inner probe key of a grouped build. If the
+    // proof succeeds, its distinct matches cannot outnumber that build.
+    // Use the largest build so aliases need no second lineage walk. Repeated
+    // probe keys may exceed this estimate: the collector can spill and the
+    // proof then declines. Never use these counts to skip a key check.
+    let mut largest = 0;
+    for step in steps {
+        match step {
+            StreamStep::Filter { .. }
+            | StreamStep::Project { .. }
+            | StreamStep::RuntimeFilter { .. } => {}
+            StreamStep::HashJoinProbe { table, .. }
+                if table.join_type == JoinType::Inner
+                    && table.unique_integer_key_col().is_some() =>
+            {
+                largest = largest.max(table.build_batch.num_rows);
+            }
+            _ => return false,
+        }
+    }
+    largest > 0
+        && crate::spill_buffer::SpillableBatchBuffer::collection_budget(pool)
+            .is_some_and(|limit| rows.min(largest).saturating_mul(width) <= limit)
+}
+
 impl Candidate {
     pub(super) fn new(
         plan: &PhysicalPlan,
@@ -67,8 +126,7 @@ impl Candidate {
         schema: &Schema,
         ctx: &ExecutionContext<'_>,
     ) -> Option<Self> {
-        // A speculative collect must never deprive a budgeted or partitioned aggregation of memory.
-        if ctx.worker_shard.is_some() || ctx.memory_pool.as_ref().is_some_and(|p| p.is_bounded()) {
+        if ctx.worker_shard.is_some() {
             return None;
         }
         let groups: Vec<_> = agg
@@ -83,6 +141,21 @@ impl Candidate {
             return None;
         }
         let (probe_source, column) = grouped_build_key(plan)?;
+        // With a hard budget, avoid collecting a dimension that already
+        // looks repetitive. An optimistic estimate only enables a full check.
+        if ctx
+            .memory_pool
+            .as_ref()
+            .is_some_and(|pool| pool.is_bounded())
+        {
+            use crate::planner::cardinality::key_ndv;
+            use crate::planner::cardinality::plan_base_rows;
+            if key_ndv(probe_source, &column, ctx.catalog)?
+                < plan_base_rows(probe_source, ctx.catalog)?
+            {
+                return None;
+            }
+        }
         let key = groups.into_iter().find(|&i| {
             matches!(schema.field(i).data_type, DataType::Int32 | DataType::Int64)
                 && crate::planner::filter_lineage::origin(plan, i).is_some_and(|(source, name)| {
@@ -126,7 +199,12 @@ impl Candidate {
         let n = stream.num_rows();
         let mut reservation =
             MemoryReservation::new(ctx.memory_pool.clone(), "Singleton group proof");
-        reservation.try_grow(n.saturating_mul(size_of::<i64>()))?;
+        if reservation
+            .try_grow(n.saturating_mul(size_of::<i64>()))
+            .is_err()
+        {
+            return Ok(false);
+        }
         let mut values = Vec::with_capacity(n);
         let mut nulls = 0usize;
         stream.visit_batches(ctx.memory_pool.as_ref(), |batch| {
@@ -174,9 +252,12 @@ impl Candidate {
         let words = min.abs_diff(max) / 64 + 1;
         // Use at most one word per observed key. Sparse key domains fall back
         // to sorting the existing fixed-width array without extra storage.
-        if words <= values.len() as u64 {
+        if words <= values.len() as u64
+            && reservation
+                .try_grow((words as usize).saturating_mul(size_of::<u64>()))
+                .is_ok()
+        {
             let words = words as usize;
-            reservation.try_grow(words * size_of::<u64>())?;
             let mut seen = vec![0u64; words];
             for chunk in values.chunks(4096) {
                 ctx.check_cancelled()?;
@@ -812,6 +893,32 @@ mod tests {
             batch(&[Some(3), Some(5)]),
             batch(&[Some(4), Some(3)])
         ]));
+    }
+
+    #[test]
+    fn optional_key_proof_falls_back_under_memory_pressure() {
+        let config = crate::ExecutionConfig::default();
+        let catalog = std::collections::HashMap::new();
+        let mut ctx = ExecutionContext::local(&config, &catalog);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let candidate = Candidate::Check {
+            key: 0,
+            project: None,
+        };
+        // Two i64 keys need 16 bytes. An additional word would permit the bitmap.
+        for (limit, values, expected) in
+            [(15, [1, 2], false), (16, [2, 1], true), (16, [2, 2], false)]
+        {
+            let pool = crate::memory_pool::MemoryPool::new(limit);
+            ctx.memory_pool = Some(pool.clone());
+            let col =
+                Vector::from_scalars(&DataType::Int64, &values.map(ScalarValue::Int64)).unwrap();
+            let batch = RowVector::new(schema.clone(), vec![Arc::new(col)]).unwrap();
+            let stream = BatchStream::from_references(vec![batch]);
+            assert_eq!(candidate.proven(&stream, &ctx).unwrap(), expected);
+            assert_eq!(pool.reserved_bytes(), 0);
+            assert_eq!(stream.num_rows(), 2);
+        }
     }
 
     #[test]

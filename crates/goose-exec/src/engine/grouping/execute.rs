@@ -398,6 +398,15 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             &eff_input_schema,
             ctx,
         )
+        .filter(|_| {
+            super::unique::can_collect(
+                &source,
+                &steps,
+                &eff_input_schema,
+                final_unique_eligible,
+                ctx,
+            )
+        })
     } else {
         None
     };

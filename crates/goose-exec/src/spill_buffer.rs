@@ -739,16 +739,21 @@ pub(crate) struct SpillableBatchBuffer {
 }
 
 impl SpillableBatchBuffer {
+    /// Total soft limit across the drivers of one spillable collection.
+    pub(crate) fn collection_budget(pool: &MemoryPool) -> Option<usize> {
+        pool.is_bounded().then(|| (pool.limit_bytes() / 4).max(1))
+    }
+
     pub(crate) fn new(
         pool: Option<Arc<MemoryPool>>,
         runtime: Option<Arc<dyn SpillRuntime>>,
         metrics: Arc<OperatorMetrics>,
         label: &'static str,
     ) -> Self {
-        let soft_limit = runtime.as_ref().and(pool.as_ref()).and_then(|pool| {
-            let limit = pool.limit_bytes();
-            (limit != usize::MAX).then_some((limit / 4).max(1))
-        });
+        let soft_limit = runtime
+            .as_ref()
+            .and(pool.as_deref())
+            .and_then(Self::collection_budget);
         Self {
             pool,
             runtime,
