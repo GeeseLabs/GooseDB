@@ -10,14 +10,16 @@ export interface HealthResponse {
 export interface SandboxPosture {
   local_path_confinement: boolean;
   auth_required: boolean;
+  read_only: boolean;
   memory_limit_bytes: number | null;
   default_max_scan_bytes: number | null;
   default_timeout_ms: number | null;
   scratch_enabled: boolean;
+  job_store_tier: string;
   object_cache_enabled: boolean;
-  max_cell_input_rows?: number;
-  max_cell_input_bytes?: number;
-  notebooks_enabled?: boolean;
+  max_cell_input_rows: number;
+  max_cell_input_bytes: number;
+  notebooks_enabled: boolean;
 }
 
 export interface SourceVersionDto {

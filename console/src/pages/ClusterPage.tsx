@@ -9,6 +9,7 @@ import {
 import { AdminRequiredCard, TimeWindowBar } from "../components/PageChrome";
 import { WorkerSlotsDrawer } from "../components/WorkerSlotsDrawer";
 import { fmtBytes, fmtNum, fmtPct, statePillTone } from "../lib/format";
+import { getConsoleCapabilities } from "../lib/posture";
 import type {
   ClusterResponse,
   HealthResponse,
@@ -57,11 +58,13 @@ export function ClusterPage({
     );
   }
 
+  const { canDrainWorkers } = getConsoleCapabilities(cluster?.sandbox);
   const workers = cluster?.workers ?? [];
   const totalCap = workers.reduce((acc, w) => acc + w.slot_capacity, 0);
   const totalTasks = workers.reduce((acc, w) => acc + w.active_tasks, 0);
 
   async function handleDrain(worker: WorkerEntry) {
+    if (!canDrainWorkers) return;
     try {
       await api.drainWorker(worker);
       onToast(`Drain requested for ${worker.worker_id}`, "warn");
@@ -253,7 +256,8 @@ export function ClusterPage({
                           </button>
                           <button
                             className="nb-btn nb-btn-sm nb-btn-danger ml-1.5"
-                            disabled={w.state.toUpperCase() === "DRAINING"}
+                            disabled={!canDrainWorkers || w.state.toUpperCase() === "DRAINING"}
+                            title={canDrainWorkers ? undefined : "Disabled in read-only mode"}
                             onClick={() => void handleDrain(w)}
                           >
                             Drain
