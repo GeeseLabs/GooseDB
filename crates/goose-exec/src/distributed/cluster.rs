@@ -51,6 +51,7 @@ use goose_vector::STAGE_SOURCE_KIND_IO;
 use goose_vector::STAGE_SOURCE_KIND_MEMORY;
 use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
+pub use stage_layout::verify_plan_layouts;
 pub use worker::FragmentObserver;
 pub use worker::WorkerNode;
 pub use worker::WorkerTunnelDispatcher;

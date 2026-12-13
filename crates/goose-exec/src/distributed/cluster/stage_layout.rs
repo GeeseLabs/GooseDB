@@ -431,6 +431,21 @@ impl Layouts {
     }
 }
 
+/// Compile `plan` into its stage DAG and verify that every stage fragment and
+/// the root fragment satisfy their distributed layout preconditions for
+/// `workers` without requiring any runtime layout repair.
+pub fn verify_plan_layouts(
+    plan: &P,
+    workers: usize,
+    catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+) -> Result<(), DistributedError> {
+    let mut cloned = plan.clone();
+    let state = StageExchanges::with_workers(catalog, None, workers);
+    let mut layouts = Layouts::new(None, 0);
+    layouts.reject = true;
+    super::stage_dag::StageDag::resolve(&mut cloned, workers, &state, &layouts, &|_, _, _| Ok(()))
+}
+
 #[cfg(test)]
 mod tests {
     use goose_ir::DataType;
