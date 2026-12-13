@@ -213,6 +213,7 @@ pub enum VariantRef<'a> {
 
 impl<'a> VariantRef<'a> {
     /// Validates the trailer root entry and immediate bounds in O(1) zero-copy.
+    #[inline]
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, IrError> {
         if bytes.len() < 8 {
             return Err(IrError::invalid_sql(format!(
@@ -313,7 +314,22 @@ impl<'a> VariantRef<'a> {
             .map_err(|_| IrError::invalid_sql("Variant string contains invalid UTF-8"))
     }
 
+    #[inline]
     pub(crate) fn decode_entry(data: &'a [u8], entry: Entry) -> Result<Self, IrError> {
+        match entry.tag() {
+            Entry::TAG_ARRAY => Ok(Self::Array(ArrayRef::from_slice_checked(
+                data,
+                entry.offset(),
+            )?)),
+            Entry::TAG_OBJECT => Ok(Self::Object(ObjectRef::from_slice_checked(
+                data,
+                entry.offset(),
+            )?)),
+            _ => Self::decode_scalar(data, entry),
+        }
+    }
+
+    fn decode_scalar(data: &'a [u8], entry: Entry) -> Result<Self, IrError> {
         let off = entry.offset();
         let need = |n: usize| -> Result<&'a [u8], IrError> {
             let end = off
@@ -375,8 +391,6 @@ impl<'a> VariantRef<'a> {
                     .ok_or_else(|| IrError::invalid_sql("Variant binary out of bounds"))?;
                 Ok(Self::Binary(slice))
             }
-            Entry::TAG_ARRAY => Ok(Self::Array(ArrayRef::from_slice_checked(data, off)?)),
-            Entry::TAG_OBJECT => Ok(Self::Object(ObjectRef::from_slice_checked(data, off)?)),
             tag => Err(IrError::invalid_sql(format!(
                 "Unknown variant tag 0x{tag:02x}"
             ))),
@@ -398,6 +412,7 @@ impl<'a> VariantRef<'a> {
         }
     }
 
+    #[inline]
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::JsonNull => "null",

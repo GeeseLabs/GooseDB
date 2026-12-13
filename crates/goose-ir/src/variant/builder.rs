@@ -208,6 +208,7 @@ impl VariantBuilder {
         self.add_bytes(v, Entry::binary)
     }
 
+    #[inline]
     fn add_bytes(&mut self, bytes: &[u8], entry: fn(usize) -> Entry) -> Result<(), crate::IrError> {
         let len = checked_payload_len(0, bytes.len())?;
         let added = checked_payload_len(bytes.len(), 4)? as usize;

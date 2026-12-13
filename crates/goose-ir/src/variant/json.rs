@@ -84,7 +84,8 @@ impl FieldProjection {
     ) -> Result<(), IrError> {
         ranges.clear();
         ranges.resize(self.descendants.len(), (0, 0));
-        let mut parser = JsonParser::new(input);
+        let mut scratch = String::new();
+        let mut parser = JsonParser::new(input, &mut scratch);
         let mut unused = VariantBuilder::new();
         parser.skip_ws();
         if parser.peek() == Some(b'{') {
@@ -117,7 +118,17 @@ pub fn parse_json_paths_into(
     builder: &mut VariantBuilder,
     fields: Option<&FieldProjection>,
 ) -> Result<(), IrError> {
-    let mut parser = JsonParser::new(input);
+    parse_json_paths_with_scratch(input, builder, fields, &mut String::new())
+}
+
+/// Reuse the escape buffer across JSON rows. Decoded values are copied into the builder.
+pub fn parse_json_paths_with_scratch(
+    input: &str,
+    builder: &mut VariantBuilder,
+    fields: Option<&FieldProjection>,
+    scratch: &mut String,
+) -> Result<(), IrError> {
+    let mut parser = JsonParser::new(input, scratch);
     parser.skip_ws();
     if fields.is_some_and(|f| !f.whole) && parser.peek() == Some(b'{') {
         parser.parse_object::<true>(builder, fields, &[], None)?;
@@ -130,7 +141,8 @@ pub fn parse_json_paths_into(
 /// Validate the entire input and borrow the selected member's original JSON
 /// bytes. A later duplicate replaces an earlier value, including a missing path.
 pub fn json_leaf<'a>(input: &'a str, path: &[String]) -> Result<Option<&'a str>, IrError> {
-    let mut parser = JsonParser::new(input);
+    let mut scratch = String::new();
+    let mut parser = JsonParser::new(input, &mut scratch);
     let mut unused = VariantBuilder::new();
     parser.skip_ws();
     if path.is_empty() {
@@ -146,21 +158,21 @@ pub fn json_leaf<'a>(input: &'a str, path: &[String]) -> Result<Option<&'a str>,
     Ok(parser.found)
 }
 
-struct JsonParser<'a> {
+struct JsonParser<'a, 's> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    scratch: String,
+    scratch: &'s mut String,
     found: Option<&'a str>,
 }
 
-impl<'a> JsonParser<'a> {
-    fn new(src: &'a str) -> Self {
+impl<'a, 's> JsonParser<'a, 's> {
+    fn new(src: &'a str, scratch: &'s mut String) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
-            scratch: String::new(),
+            scratch,
             found: None,
         }
     }
@@ -436,7 +448,7 @@ impl<'a> JsonParser<'a> {
             let b = self.bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
-                return Ok(&self.scratch);
+                return Ok(self.scratch);
             }
             if b == b'\\' {
                 self.pos += 1;

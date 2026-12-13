@@ -613,11 +613,7 @@ fn eval_transform(
 }
 
 fn valid_rows(nulls: &Option<Bitmap>, active: Option<&SelectivityVector>) -> Option<Bitmap> {
-    match (nulls, active.and_then(SelectivityVector::bitmap)) {
-        (Some(valid), Some(selected)) => Some(valid.bitwise_and(selected)),
-        (None, selected) => selected.cloned(),
-        (valid, None) => valid.clone(),
-    }
+    goose_vector::bitmap::combine_nulls(nulls.as_ref(), active.and_then(SelectivityVector::bitmap))
 }
 
 // Storage predicates consume the flat hit bitmap directly. A NULL or
