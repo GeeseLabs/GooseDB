@@ -134,7 +134,9 @@ fn credit_listener_accepts_charges_and_rejects_frames_over_16_kib() {
             WireMessage::ChargeScanBytes { bytes: 1024, .. }
         ));
         received.fetch_add(1, Ordering::Relaxed);
-        WireMessage::Ack
+        WireMessage::ScanCreditGranted {
+            granted_bytes: 2048,
+        }
     })
     .unwrap();
     let mut socket = TcpStream::connect(addr).unwrap();
@@ -142,6 +144,8 @@ fn credit_listener_accepts_charges_and_rejects_frames_over_16_kib() {
         job_id: 1,
         worker: "reader".into(),
         bytes: 1024,
+        desired_bytes: 4096,
+        refund_bytes: 0,
     };
     let valid = write_frame(&mut socket, &report).and_then(|()| read_frame(&mut socket));
 
@@ -160,7 +164,12 @@ fn credit_listener_accepts_charges_and_rejects_frames_over_16_kib() {
     shutdown.store(true, Ordering::Release);
     server.thread().unpark();
     server.join().unwrap();
-    assert!(matches!(valid, Ok(WireMessage::Ack)));
+    assert!(matches!(
+        valid,
+        Ok(WireMessage::ScanCreditGranted {
+            granted_bytes: 2048
+        })
+    ));
     assert!(
         capped,
         "oversized frame length should close the connection without reading its body"

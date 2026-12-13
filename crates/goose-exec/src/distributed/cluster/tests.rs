@@ -578,12 +578,14 @@ fn idle_connections_do_not_block_worker_or_credit_server_shutdown() {
             worker: worker.addr(),
             job_id: 1,
             bytes: 1,
+            desired_bytes: 2,
+            refund_bytes: 0,
         },
     )
     .unwrap();
     assert!(matches!(
         crate::distributed::transport::read_frame(&mut b),
-        Ok(WireMessage::Ack)
+        Ok(WireMessage::ScanCreditGranted { granted_bytes: 2 })
     ));
     let start = Instant::now();
     worker.stop();
@@ -945,6 +947,7 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
         Some(*b"X3P1"),
         Some(*b"X3C1"),
         Some(*b"X3T1"),
+        Some(*b"X3MA"),
     ] {
         let mut bytes = open.clone();
         if let Some(marker) = marker {

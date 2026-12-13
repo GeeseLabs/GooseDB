@@ -460,7 +460,10 @@ mod codec {
                 job_id: 1,
                 worker: "w-0".into(),
                 bytes: u64::MAX,
+                desired_bytes: 42,
+                refund_bytes: 7,
             },
+            WireMessage::ScanCreditGranted { granted_bytes: 42 },
         ]
     }
 
