@@ -77,7 +77,7 @@ GOOSE_BENCH_SMOKE=1 cargo bench -p goose-exec --features bench-internals --bench
 cargo bench -p goose-exec --features bench-internals --bench operators -- --ignored ds04
 ```
 
-The default operator run measures dictionary grouping and 20 million probe keys. In `packed_rows`, block size 0 selects the scalar reference and 32 and 64 select block probes. The smoke command checks every configuration with smaller inputs. Leave `GOOSE_BENCH_SMOKE` unset for measurements.
+The default operator run measures global aggregates, dictionary grouping and 20 million probe keys. The `global` group replays 64 batches of 4,096 nullable boolean values per sample. Every non-null value is true, so `ANY_VALUE` and `BOOL_OR` can finish early while `BOOL_AND` must inspect all valid values. In `packed_rows`, block size 0 selects the scalar reference and 32 and 64 select block probes. The smoke command checks every configuration with smaller inputs. Leave `GOOSE_BENCH_SMOKE` unset for measurements.
 
 The 16-driver experiments require `--ignored` and can use several GiB per case. Select `ds04` for repeated customer keys, `ds59` for seven sparse sums or `width` for the key and accumulator width sweep. The width strategies 0, 1 and 2 select partitioning, preaggregation and preaggregation with an 8 MiB compaction threshold. Each large case defaults to one sample and one iteration. Increase `--sample-count` for repeated measurements. Inputs are prepared before timing and every run checks the output group count against the generated keys.
 
