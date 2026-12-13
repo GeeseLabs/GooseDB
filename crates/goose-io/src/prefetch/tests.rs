@@ -518,3 +518,109 @@ fn planned_bytes_expands_to_full_scan_when_deferred_columns_promote() {
     assert_eq!(t1.hub.inner.planned_bytes.load(Ordering::Acquire), 20_200);
     t1.release();
 }
+
+#[test]
+fn object_store_scan_options_scale_by_node_cores_and_respect_memory_caps() {
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+
+    // Bare-metal / EC2 specs (no cgroup limit): high-to-low scaling across 1c..128c.
+    let cases = [
+        (1, 2 * GIB, 32, 32, 128 * MIB),
+        (2, 4 * GIB, 32, 32, 128 * MIB),
+        (4, 8 * GIB, 64, 64, 256 * MIB),
+        (8, 16 * GIB, 128, 128, 512 * MIB),
+        (16, 32 * GIB, 256, 256, GIB),
+        (32, 64 * GIB, 512, 512, 2 * GIB),
+        (32, 192 * GIB, 512, 512, 2 * GIB),
+        (64, 128 * GIB, 1024, 1024, 4 * GIB),
+        (128, 512 * GIB, 1024, 1024, 4 * GIB),
+    ];
+    for (cores, ram, exp_conc, exp_morsels, exp_bytes) in cases {
+        let opts = ObjectStoreScanOptions::for_node(cores, Some(ram), None);
+        assert_eq!(opts.io_concurrency, exp_conc, "cores={cores} conc");
+        assert_eq!(opts.prefetch_morsels, exp_morsels, "cores={cores} morsels");
+        assert_eq!(opts.max_prefetch_bytes, exp_bytes, "cores={cores} bytes");
+    }
+
+    // Memory-tight bare-metal host (16c / 8 GiB) clamps to RAM / 16 (512 MiB).
+    let tight_host = ObjectStoreScanOptions::for_node(16, Some(8 * GIB), None);
+    assert_eq!(tight_host.io_concurrency, 256);
+    assert_eq!(tight_host.max_prefetch_bytes, 512 * MIB);
+
+    // ContainerMemory limit (already cgroup / 2) clamps to container_limit / 8 (= cgroup / 16).
+    let tight_container = ObjectStoreScanOptions::for_node(32, Some(2 * GIB), Some(GIB));
+    assert_eq!(tight_container.io_concurrency, 512);
+    assert_eq!(tight_container.max_prefetch_bytes, 128 * MIB);
+
+    // Large container (64 GiB cgroup -> 32 GiB ContainerMemory) gets the full 32c budget (2 GiB).
+    let large_container = ObjectStoreScanOptions::for_node(32, Some(64 * GIB), Some(32 * GIB));
+    assert_eq!(large_container.max_prefetch_bytes, 2 * GIB);
+}
+
+#[test]
+fn object_store_scan_options_default_follows_global_context_and_env_overrides() {
+    use goose_ir::GlobalContext;
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+
+    let host_32c = GlobalContext::isolated()
+        .parallelism(32)
+        .cgroup_memory_limit_bytes(Some(64 * GIB))
+        .build();
+    {
+        let _guard = host_32c.enter();
+        let opts = ObjectStoreScanOptions::default();
+        assert_eq!(opts.io_concurrency, 512);
+        assert_eq!(opts.prefetch_morsels, 512);
+        assert_eq!(opts.max_prefetch_bytes, 2 * GIB);
+        // Host IO scheduler and IoGlobalContext align with the same core spec.
+        assert_eq!(
+            crate::IoGlobalContext::current()
+                .io_semaphore
+                .available_permits(),
+            512
+        );
+    }
+
+    let host_4c_tight = GlobalContext::isolated()
+        .parallelism(4)
+        .cgroup_memory_limit_bytes(Some(2 * GIB))
+        .build();
+    {
+        let _guard = host_4c_tight.enter();
+        let opts = ObjectStoreScanOptions::default();
+        assert_eq!(opts.io_concurrency, 64);
+        assert_eq!(opts.prefetch_morsels, 64);
+        assert_eq!(opts.max_prefetch_bytes, 128 * MIB);
+        assert_eq!(
+            crate::IoGlobalContext::current()
+                .io_semaphore
+                .available_permits(),
+            64
+        );
+    }
+
+    // Explicit env overrides allow dialing depth/concurrency down or up within container safety.
+    let tuned = GlobalContext::isolated()
+        .parallelism(32)
+        .cgroup_memory_limit_bytes(Some(2 * GIB))
+        .env("GOOSE_OBJECT_IO_CONCURRENCY", "256")
+        .env("GOOSE_OBJECT_PREFETCH_MORSELS", "192")
+        .env("GOOSE_OBJECT_MAX_PREFETCH_BYTES", (4 * GIB).to_string())
+        .build();
+    {
+        let _guard = tuned.enter();
+        let opts = ObjectStoreScanOptions::default();
+        assert_eq!(opts.io_concurrency, 256);
+        assert_eq!(opts.prefetch_morsels, 192);
+        // ContainerMemory limit for a 2 GiB cgroup is 1 GiB; env override cannot exceed it.
+        assert_eq!(opts.max_prefetch_bytes, GIB);
+        assert_eq!(
+            crate::IoGlobalContext::current()
+                .io_semaphore
+                .available_permits(),
+            256
+        );
+    }
+}

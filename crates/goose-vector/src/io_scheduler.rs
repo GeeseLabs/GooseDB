@@ -460,6 +460,7 @@ impl WeightedIoPermit<'_> {
 /// Independent physical resource queues sharing the same tenant arbitration.
 pub struct HostIoScheduler {
     object_capacity: usize,
+    network_capacity: usize,
     pub catalog: WeightedIoLimiter,
     pub objects: Arc<WeightedIoLimiter>,
     pub network: WeightedIoLimiter,
@@ -473,9 +474,47 @@ pub struct DeviceQueues {
 
 impl HostIoScheduler {
     pub const DEFAULT_CAPACITY: usize = 128;
+    pub const OBJECT_CAPACITY_PER_CORE: usize = 16;
+    pub const MIN_OBJECT_CAPACITY: usize = 32;
+    pub const MAX_OBJECT_CAPACITY: usize = 1024;
+    pub const DISK_CAPACITY_PER_CORE: usize = 4;
+    pub const MIN_DISK_CAPACITY: usize = 16;
+    pub const MAX_DISK_CAPACITY: usize = 128;
+    pub const NETWORK_CAPACITY_PER_CORE: usize = 8;
+    pub const MIN_NETWORK_CAPACITY: usize = 32;
+    pub const MAX_NETWORK_CAPACITY: usize = 512;
+
+    /// High-latency object stores need wide concurrency that scales with node cores to saturate
+    /// cloud NIC and S3 bandwidth (starting high on large nodes so tuning can dial downward).
+    pub fn default_object_capacity(cores: usize) -> usize {
+        cores
+            .max(1)
+            .saturating_mul(Self::OBJECT_CAPACITY_PER_CORE)
+            .clamp(Self::MIN_OBJECT_CAPACITY, Self::MAX_OBJECT_CAPACITY)
+    }
+
+    /// Local disks have low latency, so their queue capacity stays tightly bounded.
+    pub fn default_disk_capacity(cores: usize) -> usize {
+        cores
+            .max(1)
+            .saturating_mul(Self::DISK_CAPACITY_PER_CORE)
+            .clamp(Self::MIN_DISK_CAPACITY, Self::MAX_DISK_CAPACITY)
+    }
+
+    pub fn default_network_capacity(cores: usize) -> usize {
+        cores
+            .max(1)
+            .saturating_mul(Self::NETWORK_CAPACITY_PER_CORE)
+            .clamp(Self::MIN_NETWORK_CAPACITY, Self::MAX_NETWORK_CAPACITY)
+    }
+
     pub fn new(objects: usize, disk: usize, network: usize) -> Self {
+        let objects = objects.max(1);
+        let disk = disk.max(1);
+        let network = network.max(1);
         Self {
-            object_capacity: objects.max(1),
+            object_capacity: objects,
+            network_capacity: network,
             catalog: WeightedIoLimiter::new(network),
             objects: Arc::new(WeightedIoLimiter::new(objects)),
             network: WeightedIoLimiter::new(network),
@@ -483,11 +522,46 @@ impl HostIoScheduler {
             devices: Arc::new(DeviceQueues::new(disk)),
         }
     }
+
+    pub fn for_cores(cores: usize) -> Self {
+        Self::new(
+            Self::default_object_capacity(cores),
+            Self::default_disk_capacity(cores),
+            Self::default_network_capacity(cores),
+        )
+    }
+
+    pub fn for_host(host: &GlobalContext) -> Self {
+        let cores = host.available_parallelism();
+        let objects = host
+            .env_var("GOOSE_OBJECT_IO_CONCURRENCY")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .map_or_else(
+                || Self::default_object_capacity(cores),
+                |v| v.clamp(1, 1_048_576),
+            );
+        Self::new(
+            objects,
+            Self::default_disk_capacity(cores),
+            Self::default_network_capacity(cores),
+        )
+    }
+
     pub fn object_capacity(&self) -> usize {
         self.object_capacity
     }
+
+    pub fn disk_capacity(&self) -> usize {
+        self.devices.disk_capacity
+    }
+
+    pub fn network_capacity(&self) -> usize {
+        self.network_capacity
+    }
+
     pub fn current() -> Arc<Self> {
-        GlobalContext::current().extension_or_init(|_| Self::default())
+        GlobalContext::current().extension_or_init(Self::for_host)
     }
 }
 impl DeviceQueues {
@@ -519,10 +593,57 @@ impl DeviceQueues {
 }
 impl Default for HostIoScheduler {
     fn default() -> Self {
-        Self::new(
-            Self::DEFAULT_CAPACITY,
-            Self::DEFAULT_CAPACITY,
-            Self::DEFAULT_CAPACITY,
-        )
+        Self::for_host(&GlobalContext::current())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_io_scheduler_scales_object_capacity_by_cores_and_keeps_disk_low() {
+        let cases = [
+            (1, 32, 16, 32),
+            (2, 32, 16, 32),
+            (4, 64, 16, 32),
+            (8, 128, 32, 64),
+            (16, 256, 64, 128),
+            (32, 512, 128, 256),
+            (64, 1024, 128, 512),
+            (128, 1024, 128, 512),
+        ];
+        for (cores, exp_obj, exp_disk, exp_net) in cases {
+            let s = HostIoScheduler::for_cores(cores);
+            assert_eq!(s.object_capacity(), exp_obj, "cores={cores} object");
+            assert_eq!(s.disk_capacity(), exp_disk, "cores={cores} disk");
+            assert_eq!(s.network_capacity(), exp_net, "cores={cores} network");
+            assert!(s.disk_capacity() <= HostIoScheduler::MAX_DISK_CAPACITY);
+        }
+    }
+
+    #[test]
+    fn host_io_scheduler_follows_host_context_and_env_override() {
+        let small = GlobalContext::isolated().parallelism(4).build();
+        assert_eq!(HostIoScheduler::for_host(&small).object_capacity(), 64);
+        assert_eq!(HostIoScheduler::for_host(&small).disk_capacity(), 16);
+
+        let large = GlobalContext::isolated().parallelism(32).build();
+        assert_eq!(HostIoScheduler::for_host(&large).object_capacity(), 512);
+        assert_eq!(HostIoScheduler::for_host(&large).disk_capacity(), 128);
+
+        let tuned = GlobalContext::isolated()
+            .parallelism(32)
+            .env("GOOSE_OBJECT_IO_CONCURRENCY", "384")
+            .build();
+        assert_eq!(HostIoScheduler::for_host(&tuned).object_capacity(), 384);
+        assert_eq!(HostIoScheduler::for_host(&tuned).disk_capacity(), 128);
+
+        // Invalid or zero env values fall back to the core-scaled default.
+        let invalid = GlobalContext::isolated()
+            .parallelism(16)
+            .env("GOOSE_OBJECT_IO_CONCURRENCY", "0")
+            .build();
+        assert_eq!(HostIoScheduler::for_host(&invalid).object_capacity(), 256);
     }
 }

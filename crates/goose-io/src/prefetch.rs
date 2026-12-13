@@ -40,10 +40,10 @@ use crate::table_source::AdaptiveFilterFeedback;
 
 const MAX_SEMAPHORE_PERMITS: usize = 1_048_576;
 
-/// Default maximum in-flight / buffered prefetched bytes per scan (`256 MiB`).
+/// Reference baseline per-scan byte cap (`256 MiB`, 4-core default).
 pub const DEFAULT_MAX_PREFETCH_BYTES: usize = 256 * 1024 * 1024;
 
-/// Default shared process-wide async I/O concurrency cap across all concurrent scans.
+/// Reference baseline shared async I/O concurrency (`128`, 8-core default).
 pub const DEFAULT_GLOBAL_IO_CONCURRENCY: usize =
     goose_vector::io_scheduler::HostIoScheduler::DEFAULT_CAPACITY;
 
@@ -78,18 +78,82 @@ pub struct ObjectStoreScanOptions {
     pub mode: ObjectStoreScanMode,
 }
 
-impl Default for ObjectStoreScanOptions {
-    fn default() -> Self {
+impl ObjectStoreScanOptions {
+    pub const PREFETCH_MORSELS_PER_CORE: usize = 16;
+    pub const MIN_PREFETCH_MORSELS: usize = 32;
+    pub const MAX_PREFETCH_MORSELS: usize = 1024;
+    pub const PREFETCH_BYTES_PER_CORE: u64 = 64 * 1024 * 1024;
+    pub const MIN_MAX_PREFETCH_BYTES: u64 = 128 * 1024 * 1024;
+    pub const MAX_MAX_PREFETCH_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+    /// Computes object-store scan defaults from node CPU cores and memory specs.
+    ///
+    /// High-latency remote object storage scales prefetch depth, concurrency, and buffer budget
+    /// with core count (starting generously on large nodes so cloud S3 bandwidth is saturated and
+    /// can be tuned downward), while clamping the byte budget to a safe fraction of container or
+    /// host RAM (`container_limit / 8`, equivalent to `cgroup_limit / 16`, or `host_ram / 16`).
+    pub fn for_node(
+        cores: usize,
+        memory_capacity_bytes: Option<usize>,
+        container_memory_limit: Option<usize>,
+    ) -> Self {
+        let cores = cores.max(1);
+        let io_concurrency =
+            goose_vector::io_scheduler::HostIoScheduler::default_object_capacity(cores);
+        let prefetch_morsels = cores
+            .saturating_mul(Self::PREFETCH_MORSELS_PER_CORE)
+            .clamp(Self::MIN_PREFETCH_MORSELS, Self::MAX_PREFETCH_MORSELS);
+        let core_bytes = usize::try_from(
+            (cores as u64)
+                .saturating_mul(Self::PREFETCH_BYTES_PER_CORE)
+                .clamp(Self::MIN_MAX_PREFETCH_BYTES, Self::MAX_MAX_PREFETCH_BYTES),
+        )
+        .unwrap_or(usize::MAX);
+        let memory_cap = container_memory_limit
+            .map(|limit| (limit / 8).max(1))
+            .or_else(|| memory_capacity_bytes.map(|total| (total / 16).max(1)));
+        let max_prefetch_bytes = memory_cap.map_or(core_bytes, |cap| core_bytes.min(cap));
         Self {
-            io_concurrency: DEFAULT_GLOBAL_IO_CONCURRENCY,
-            prefetch_morsels: 128,
-            max_prefetch_bytes: goose_vector::ContainerMemory::current()
-                .map_or(DEFAULT_MAX_PREFETCH_BYTES, |budget| {
-                    DEFAULT_MAX_PREFETCH_BYTES.min((budget.limit() / 16).max(1))
-                }),
+            io_concurrency,
+            prefetch_morsels,
+            max_prefetch_bytes,
             coalesce: CoalesceOptions::default(),
             mode: ObjectStoreScanMode::AsyncPrefetchCoalesced,
         }
+    }
+
+    /// Computes object-store scan defaults for `host`, applying optional `GOOSE_OBJECT_*`
+    /// tuning overrides from `host`'s environment while keeping container memory caps enforced.
+    pub fn for_host(host: &goose_ir::GlobalContext, container_memory_limit: Option<usize>) -> Self {
+        let mut opts = Self::for_node(
+            host.available_parallelism(),
+            host.memory_capacity_bytes(),
+            container_memory_limit,
+        );
+        let parse_pos = |key: &str| {
+            host.env_var(key)
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+        };
+        if let Some(conc) = parse_pos("GOOSE_OBJECT_IO_CONCURRENCY") {
+            opts.io_concurrency = conc.clamp(1, MAX_SEMAPHORE_PERMITS);
+        }
+        if let Some(morsels) = parse_pos("GOOSE_OBJECT_PREFETCH_MORSELS") {
+            opts.prefetch_morsels = morsels.clamp(1, MAX_SEMAPHORE_PERMITS);
+        }
+        if let Some(bytes) = parse_pos("GOOSE_OBJECT_MAX_PREFETCH_BYTES") {
+            let capped = container_memory_limit.map_or(bytes, |limit| bytes.min(limit.max(1)));
+            opts.max_prefetch_bytes = capped.max(1);
+        }
+        opts
+    }
+}
+
+impl Default for ObjectStoreScanOptions {
+    fn default() -> Self {
+        let host = goose_ir::GlobalContext::current();
+        let container_limit = goose_vector::ContainerMemory::current().map(|b| b.limit());
+        Self::for_host(&host, container_limit)
     }
 }
 

@@ -126,7 +126,7 @@ impl Default for IoGlobalContext {
 impl IoGlobalContext {
     fn for_host(host: &GlobalContext) -> Self {
         Self::from_scheduler(
-            &host.extension_or_init(|_| goose_vector::io_scheduler::HostIoScheduler::default()),
+            &host.extension_or_init(goose_vector::io_scheduler::HostIoScheduler::for_host),
         )
     }
     fn from_scheduler(scheduler: &goose_vector::io_scheduler::HostIoScheduler) -> Self {
@@ -303,7 +303,7 @@ impl IoGlobalContext {
                     return process.runtime();
                 }
                 let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(global.available_parallelism().clamp(2, 8))
+                    .worker_threads(global.available_parallelism().clamp(2, 16))
                     .thread_name("goose-io")
                     .on_thread_start(|| IS_IO_RUNTIME_THREAD.set(true))
                     .on_thread_stop(|| IS_IO_RUNTIME_THREAD.set(false))
