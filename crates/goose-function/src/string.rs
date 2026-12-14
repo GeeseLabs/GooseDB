@@ -33,6 +33,7 @@ use goose_vector::Utf8Type;
 use goose_vector::Vector;
 use goose_vector::concrete::BooleanBuilder;
 
+pub use self::like::CompiledLikeMatcher;
 pub use self::like::LiteralLikeMatcher;
 pub(crate) use self::like::LiteralPattern;
 use self::like::eval_like_pattern;

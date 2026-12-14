@@ -1,0 +1,711 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::borrow::Cow;
+
+use goose_ir::Field;
+use goose_ir::UnaryOp;
+
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct BoundSlot {
+    slot: usize,
+    id: ColumnId,
+    qualifier: Option<String>,
+    name: String,
+    data_type: DataType,
+}
+
+fn can_widen_same_family_losslessly(from: &DataType, to: &DataType) -> bool {
+    if from == to {
+        return true;
+    }
+    match (from.integer_bits(), to.integer_bits()) {
+        (Some(fb), Some(tb)) => {
+            if (from.is_signed_integer() && to.is_signed_integer())
+                || (from.is_unsigned_integer() && to.is_unsigned_integer())
+            {
+                tb >= fb
+            } else if from.is_unsigned_integer() && to.is_signed_integer() {
+                tb > fb
+            } else {
+                false
+            }
+        }
+        _ => matches!((from, to), (DataType::Float32, DataType::Float64)),
+    }
+}
+
+fn check_declared_type(declared: &DataType, actual: &DataType) -> exn::Result<(), ExecError> {
+    if *declared != DataType::Null && declared != actual {
+        exn::bail!(ExecError::type_mismatch(format!(
+            "Declared output type {declared} does not match evaluated type {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// Substitutes already-checked non-literal children with synthetic typed columns so
+/// `goose_function::type_check_expr` validates a parent node once without re-typing
+/// (and potentially mutating) already-checked subtrees.
+struct PlaceholderScope {
+    fields: Vec<Field>,
+    children: Vec<Expr>,
+}
+
+impl PlaceholderScope {
+    fn new() -> Self {
+        Self {
+            fields: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn bind_placeholder(&mut self, child: Expr) -> Expr {
+        let idx = self.children.len();
+        let name = format!("__goose_p{idx}");
+        let ty = child.get_type();
+        self.fields.push(Field::new(name.clone(), ty.clone(), true));
+        self.children.push(child);
+        Expr::Column {
+            id: ColumnId::UNBOUND,
+            qualifier: None,
+            name,
+            data_type: ty,
+        }
+    }
+
+    fn bind_checked_literal(&mut self, child: Expr) -> Expr {
+        if matches!(child, Expr::Literal(_))
+            || matches!(
+                &child,
+                Expr::UnaryExpr {
+                    op: UnaryOp::Neg,
+                    expr,
+                    ..
+                } if matches!(expr.as_ref(), Expr::Literal(_))
+            )
+        {
+            return child;
+        }
+        self.bind_placeholder(child)
+    }
+
+    fn bind(&mut self, raw: &Expr, child: Expr) -> Expr {
+        if matches!(raw, Expr::Literal(_))
+            || (matches!(
+                raw,
+                Expr::UnaryExpr {
+                    op: UnaryOp::Neg,
+                    expr,
+                    ..
+                } if matches!(expr.as_ref(), Expr::Literal(_))
+            ) && matches!(
+                &child,
+                Expr::UnaryExpr {
+                    op: UnaryOp::Neg,
+                    expr,
+                    ..
+                } if matches!(expr.as_ref(), Expr::Literal(_))
+            ))
+        {
+            return child;
+        }
+        self.bind_placeholder(child)
+    }
+
+    fn check_parent(&self, node: Expr) -> exn::Result<Expr, ExecError> {
+        let schema = Schema::new(self.fields.clone());
+        let checked =
+            goose_function::type_check_expr(node, &schema).map_err(ExecError::from_function)?;
+        Ok(self.splice(checked))
+    }
+
+    fn splice(&self, expr: Expr) -> Expr {
+        goose_ir::tree::transform_expr_up_infallible(expr, &mut |node| {
+            if let Expr::Column {
+                qualifier: None,
+                ref name,
+                ..
+            } = node
+                && let Some(rest) = name.strip_prefix("__goose_p")
+                && let Ok(idx) = rest.parse::<usize>()
+                && let Some(original) = self.children.get(idx)
+            {
+                return goose_ir::tree::Transformed::yes(original.clone());
+            }
+            goose_ir::tree::Transformed::no(node)
+        })
+        .data
+    }
+}
+
+/// Validates that an expression tree is purely scalar, type-checks every node once against
+/// `schema`, preserves supported lossless same-family numeric widening via explicit casts so
+/// every evaluation path agrees on one authoritative output type, and rejects invalid literals
+/// or mismatched declared types.
+#[stacksafe::stacksafe]
+pub(super) fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<Expr, ExecError> {
+    match expr {
+        Expr::Column {
+            id,
+            qualifier,
+            name,
+            data_type,
+        } => {
+            let checked = goose_function::type_check_expr(
+                Expr::Column {
+                    id: *id,
+                    qualifier: qualifier.clone(),
+                    name: name.clone(),
+                    data_type: DataType::Null,
+                },
+                schema,
+            )
+            .map_err(ExecError::from_function)?;
+            check_declared_type(data_type, &checked.get_type())?;
+            Ok(checked)
+        }
+        Expr::Literal(value) => {
+            match value {
+                ScalarValue::Decimal128(coeff, p, s) => {
+                    goose_ir::decimal::checked_coefficient(*coeff, *p, *s)
+                        .map_err(|e| exn::Exn::new(ExecError::from(e)))?;
+                }
+                ScalarValue::Null(DataType::Decimal(p, s)) => {
+                    goose_ir::decimal::decimal_type((*p).into(), (*s).into())
+                        .map_err(|e| exn::Exn::new(ExecError::from(e)))?;
+                }
+                _ => {}
+            }
+            Ok(Expr::Literal(value.clone()))
+        }
+        Expr::Alias { expr, name } => Ok(Expr::Alias {
+            expr: Box::new(prepare_scalar_expr(expr, schema)?),
+            name: name.clone(),
+        }),
+        Expr::Try(inner) => {
+            // `prepare_scalar_expr` already rejects every non-scalar construct and UNNEST;
+            // keep the checked inner tree intact without re-running `type_check_expr`.
+            // Anchor the inner type with a no-op cast when `Expr::data_type(schema)` would
+            // otherwise re-derive a wider type on empty-selection or error-recovery paths
+            // (for example, `Int64 * UInt64` bound as `Decimal(20, 0)`).
+            let inner = prepare_scalar_expr(inner, schema)?;
+            let inner_ty = inner.get_type();
+            let anchored = if inner_ty != DataType::Null
+                && inner.data_type(schema).ok().as_ref() != Some(&inner_ty)
+            {
+                Expr::Cast {
+                    expr: Box::new(inner),
+                    data_type: inner_ty,
+                }
+            } else {
+                inner
+            };
+            Ok(Expr::Try(Box::new(anchored)))
+        }
+        Expr::Cast { expr, data_type } => {
+            let mut scope = PlaceholderScope::new();
+            let inner = scope.bind(expr, prepare_scalar_expr(expr, schema)?);
+            scope.check_parent(Expr::Cast {
+                expr: Box::new(inner),
+                data_type: data_type.clone(),
+            })
+        }
+        Expr::TryCast { expr, data_type } => {
+            let mut scope = PlaceholderScope::new();
+            let inner = scope.bind(expr, prepare_scalar_expr(expr, schema)?);
+            scope.check_parent(Expr::TryCast {
+                expr: Box::new(inner),
+                data_type: data_type.clone(),
+            })
+        }
+        Expr::UnaryExpr {
+            op,
+            expr,
+            data_type,
+        } => {
+            let mut scope = PlaceholderScope::new();
+            let inner = scope.bind(expr, prepare_scalar_expr(expr, schema)?);
+            let checked = scope.check_parent(Expr::UnaryExpr {
+                op: *op,
+                expr: Box::new(inner),
+                data_type: DataType::Null,
+            })?;
+            if *data_type != goose_ir::unary(*op, (**expr).clone()).get_type() {
+                check_declared_type(data_type, &checked.get_type())?;
+            }
+            Ok(checked)
+        }
+        Expr::BinaryExpr {
+            left,
+            op,
+            right,
+            data_type,
+        } => {
+            let l = prepare_scalar_expr(left, schema)?;
+            let r = prepare_scalar_expr(right, schema)?;
+            let lt = l.get_type();
+            let rt = r.get_type();
+            let mut scope = PlaceholderScope::new();
+            let lp = scope.bind_checked_literal(l.clone());
+            let rp = scope.bind_checked_literal(r.clone());
+            let mut native = scope.check_parent(Expr::BinaryExpr {
+                left: Box::new(lp),
+                op: *op,
+                right: Box::new(rp),
+                data_type: DataType::Null,
+            })?;
+            let native_ty = native.get_type();
+            if op.is_arithmetic()
+                && !matches!(
+                    native,
+                    Expr::ScalarFunction {
+                        func: ScalarFunc::DateAdd,
+                        ..
+                    }
+                )
+                && native_ty != DataType::Null
+                && !native_ty.is_numeric()
+                && !(native_ty == DataType::Date32
+                    && matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                    && (lt == DataType::Null || rt == DataType::Null))
+            {
+                exn::bail!(ExecError::type_mismatch(format!(
+                    "Arithmetic operator {op} requires numeric operands, got {lt} and {rt}"
+                )));
+            }
+            if op.is_bitwise() && native_ty != DataType::Null && !native_ty.is_integer() {
+                exn::bail!(ExecError::type_mismatch(format!(
+                    "Bitwise operator {op} requires integer operands, got {lt} and {rt}"
+                )));
+            }
+            let provisional = goose_ir::binary((**left).clone(), *op, (**right).clone()).get_type();
+            if *data_type == DataType::Null || *data_type == native_ty || *data_type == provisional
+            {
+                return Ok(native);
+            }
+            // Allow explicit lossless widening within the same numeric family (integer -> wider
+            // integer, float -> wider float), or genuine non-provisional fixed-point decimal
+            // precision annotations matching the native scale (such as already-bound
+            // `Int64 * UInt64 -> Decimal(20, 0)`), on ops whose kernel honors the declared output
+            // type without altering division-by-zero semantics. Matches with `provisional` above
+            // always defer to `native` so every public-builder expression produces identical types
+            // and results whether bound before compilation or compiled directly.
+            let supports_widening = matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod
+            );
+            if supports_widening
+                && let (DataType::Decimal(dp, ds), DataType::Decimal(_, ns)) =
+                    (data_type, &native_ty)
+                && ds == ns
+                && goose_ir::decimal::decimal_type((*dp).into(), (*ds).into()).is_ok()
+                && let Expr::BinaryExpr {
+                    data_type: ref mut out_dt,
+                    ..
+                } = native
+            {
+                *out_dt = DataType::Decimal(*dp, *ds);
+                return Ok(native);
+            }
+            if supports_widening
+                && can_widen_same_family_losslessly(&native_ty, data_type)
+                && can_widen_same_family_losslessly(&lt, data_type)
+                && can_widen_same_family_losslessly(&rt, data_type)
+            {
+                let mut w_scope = PlaceholderScope::new();
+                let wl = w_scope.bind_placeholder(goose_function::coerce_to(l, data_type));
+                let wr = w_scope.bind_placeholder(goose_function::coerce_to(r, data_type));
+                let widened = w_scope.check_parent(Expr::BinaryExpr {
+                    left: Box::new(wl),
+                    op: *op,
+                    right: Box::new(wr),
+                    data_type: DataType::Null,
+                })?;
+                check_declared_type(data_type, &widened.get_type())?;
+                return Ok(widened);
+            }
+            check_declared_type(data_type, &native_ty)?;
+            Ok(native)
+        }
+        Expr::IsNull(inner) => {
+            let mut scope = PlaceholderScope::new();
+            let inner = scope.bind(inner, prepare_scalar_expr(inner, schema)?);
+            scope.check_parent(Expr::IsNull(Box::new(inner)))
+        }
+        Expr::IsNotNull(inner) => {
+            let mut scope = PlaceholderScope::new();
+            let inner = scope.bind(inner, prepare_scalar_expr(inner, schema)?);
+            scope.check_parent(Expr::IsNotNull(Box::new(inner)))
+        }
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            let mut scope = PlaceholderScope::new();
+            let expr = scope.bind_checked_literal(prepare_scalar_expr(expr, schema)?);
+            let low = scope.bind_checked_literal(prepare_scalar_expr(low, schema)?);
+            let high = scope.bind_checked_literal(prepare_scalar_expr(high, schema)?);
+            scope.check_parent(Expr::Between {
+                expr: Box::new(expr),
+                negated: *negated,
+                low: Box::new(low),
+                high: Box::new(high),
+            })
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let mut scope = PlaceholderScope::new();
+            let expr = scope.bind(expr, prepare_scalar_expr(expr, schema)?);
+            let mut items = Vec::with_capacity(list.len());
+            for item in list {
+                items.push(scope.bind(item, prepare_scalar_expr(item, schema)?));
+            }
+            scope.check_parent(Expr::InList {
+                expr: Box::new(expr),
+                list: items,
+                negated: *negated,
+            })
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+            data_type,
+        } => {
+            let mut scope = PlaceholderScope::new();
+            let operand = operand
+                .as_deref()
+                .map(|e| {
+                    Ok::<_, exn::Exn<ExecError>>(Box::new(
+                        scope.bind(e, prepare_scalar_expr(e, schema)?),
+                    ))
+                })
+                .transpose()?;
+            let mut branches = Vec::with_capacity(when_then.len());
+            for (when, then) in when_then {
+                branches.push((
+                    scope.bind(when, prepare_scalar_expr(when, schema)?),
+                    scope.bind(then, prepare_scalar_expr(then, schema)?),
+                ));
+            }
+            let else_expr = else_expr
+                .as_deref()
+                .map(|e| {
+                    Ok::<_, exn::Exn<ExecError>>(Box::new(
+                        scope.bind(e, prepare_scalar_expr(e, schema)?),
+                    ))
+                })
+                .transpose()?;
+            let checked = scope.check_parent(Expr::Case {
+                operand,
+                when_then: branches,
+                else_expr,
+                data_type: DataType::Null,
+            })?;
+            check_declared_type(data_type, &checked.get_type())?;
+            Ok(checked)
+        }
+        Expr::ScalarFunction {
+            func,
+            args,
+            data_type,
+        } => {
+            if *func == ScalarFunc::Unnest {
+                exn::bail!(ExecError::invalid_sql(
+                    "Row-expanding function UNNEST is not supported in ExprCompiler"
+                ));
+            }
+            let preserve_raw_literal = goose_function::FuncRegistry::get()
+                .scalar(*func)
+                .is_some_and(goose_function::ScalarFuncEntry::needs_argument_spans);
+            let mut scope = PlaceholderScope::new();
+            let mut checked_args = Vec::with_capacity(args.len());
+            for arg in args {
+                let prepared = prepare_scalar_expr(arg, schema)?;
+                checked_args.push(if preserve_raw_literal {
+                    scope.bind(arg, prepared)
+                } else {
+                    scope.bind_checked_literal(prepared)
+                });
+            }
+            let checked = scope.check_parent(Expr::ScalarFunction {
+                func: *func,
+                args: checked_args,
+                data_type: DataType::Null,
+            })?;
+            if *data_type != goose_ir::scalar_fn(*func, args.clone()).get_type() {
+                check_declared_type(data_type, &checked.get_type())?;
+            }
+            Ok(checked)
+        }
+        other => exn::bail!(ExecError::invalid_sql(format!(
+            "Unsupported expression in ExprCompiler: {other}"
+        ))),
+    }
+}
+
+pub(super) fn collect_bound_slots(
+    expr: &Expr,
+    schema: &Schema,
+    slots: &mut Vec<BoundSlot>,
+) -> exn::Result<(), ExecError> {
+    let mut missing = None;
+    expr.any_expr(&mut |node| {
+        if let Expr::Column {
+            id,
+            qualifier,
+            name,
+            ..
+        } = node
+        {
+            match schema.resolve_column(*id, qualifier.as_deref(), name) {
+                Some(slot) => {
+                    slots.push(BoundSlot {
+                        slot,
+                        id: *id,
+                        qualifier: qualifier.clone(),
+                        name: name.clone(),
+                        data_type: schema.field(slot).data_type.clone(),
+                    });
+                }
+                None => {
+                    missing = Some(format!("Unresolved column {node}"));
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    if let Some(msg) = missing {
+        exn::bail!(ExecError::invalid_sql(msg));
+    }
+    Ok(())
+}
+
+fn check_native_decimal_precision(
+    col: &Vector,
+    p: u8,
+    s: i8,
+    slot: usize,
+) -> exn::Result<(), ExecError> {
+    let limit = 10_u128.pow(u32::from(p));
+    match col {
+        Vector::Flat(FlatVector::Decimal128 { values, nulls, .. }) => {
+            for (i, &v) in values.as_slice().iter().enumerate() {
+                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
+                    continue;
+                }
+                if v.unsigned_abs() >= limit {
+                    exn::bail!(ExecError::overflow(format!(
+                        "Decimal value at input slot {slot} overflows DECIMAL({p},{s})"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Vector::Constant(c) => match c.value {
+            ScalarValue::Decimal128(v, ..) => {
+                if v.unsigned_abs() >= limit {
+                    exn::bail!(ExecError::overflow(format!(
+                        "Decimal value at input slot {slot} overflows DECIMAL({p},{s})"
+                    )));
+                }
+                Ok(())
+            }
+            ScalarValue::Null(DataType::Decimal(..)) => Ok(()),
+            _ => Ok(()),
+        },
+        Vector::Dictionary(dict) => {
+            check_native_decimal_precision(dict.values.as_ref(), p, s, slot)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Matches native physical columns and `expr_eval`'s physical narrow-decimal widening
+/// (`Flat(Int64)`, `Constant(Int64)`, or `Dictionary` backed directly by `Flat(Int64)`), enforcing
+/// decimal coefficient precision bounds on both native and narrow storage so out-of-range inputs
+/// cannot invalidate infallibility proofs.
+fn validate_physical_column(
+    col: &Vector,
+    expected: &DataType,
+    slot: usize,
+) -> exn::Result<(), ExecError> {
+    if col.data_type() == *expected {
+        if let DataType::Decimal(p, s) = *expected {
+            check_native_decimal_precision(col, p, s, slot)?;
+        }
+        return Ok(());
+    }
+    if let DataType::Decimal(p @ 1..=18, s) = *expected {
+        let limit = 10_u64.pow(u32::from(p));
+        let check_slice = |values: &[i64], nulls: Option<&goose_vector::Bitmap>| {
+            for (i, &v) in values.iter().enumerate() {
+                if nulls.is_some_and(|n| !n.is_set(i)) {
+                    continue;
+                }
+                if v.unsigned_abs() >= limit {
+                    exn::bail!(ExecError::overflow(format!(
+                        "Narrow decimal value at input slot {slot} overflows DECIMAL({p},{s})"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        match col {
+            Vector::Flat(FlatVector::Int64 { values, nulls }) => {
+                return check_slice(values.as_slice(), nulls.as_ref());
+            }
+            Vector::Constant(c) => match c.value {
+                ScalarValue::Int64(v) => {
+                    if v.unsigned_abs() >= limit {
+                        exn::bail!(ExecError::overflow(format!(
+                            "Narrow decimal value at input slot {slot} overflows DECIMAL({p},{s})"
+                        )));
+                    }
+                    return Ok(());
+                }
+                ScalarValue::Null(DataType::Int64) => return Ok(()),
+                _ => {}
+            },
+            Vector::Dictionary(dict) => {
+                if let Vector::Flat(FlatVector::Int64 { values, nulls }) = dict.values.as_ref() {
+                    return check_slice(values.as_slice(), nulls.as_ref());
+                }
+            }
+            _ => {}
+        }
+    }
+    exn::bail!(ExecError::type_mismatch(format!(
+        "Expected physical vector compatible with {expected} at input slot {slot}, got {}",
+        col.data_type()
+    )));
+}
+
+pub(super) fn resolve_active<'a>(
+    batch: &'a RowVector,
+    active: Option<&'a SelectivityVector>,
+) -> exn::Result<Option<Cow<'a, SelectivityVector>>, ExecError> {
+    if let Some(sel) = batch.selection.as_ref()
+        && sel.len() != batch.num_rows
+    {
+        exn::bail!(ExecError::invalid_sql(format!(
+            "Batch selection length {} does not match row count {}",
+            sel.len(),
+            batch.num_rows
+        )));
+    }
+    if let Some(mask) = active
+        && mask.len() != batch.num_rows
+    {
+        exn::bail!(ExecError::invalid_sql(format!(
+            "Active selection length {} does not match row count {}",
+            mask.len(),
+            batch.num_rows
+        )));
+    }
+    Ok(match (batch.selection.as_ref(), active) {
+        (Some(bs), Some(mask)) if std::ptr::eq(bs, mask) => Some(Cow::Borrowed(bs)),
+        (Some(bs), Some(mask)) => Some(Cow::Owned(bs.intersect(mask))),
+        (Some(bs), None) => Some(Cow::Borrowed(bs)),
+        (None, Some(mask)) => Some(Cow::Borrowed(mask)),
+        (None, None) => None,
+    })
+}
+
+pub(super) fn validate_inputs(
+    exprs: &[Expr],
+    schema: &Schema,
+    hints: Option<&CompileHints>,
+) -> exn::Result<(), ExecError> {
+    for field in &schema.fields {
+        if let DataType::Decimal(p, s) = field.data_type {
+            goose_ir::decimal::decimal_type(p.into(), s.into())
+                .map_err(|e| exn::Exn::new(ExecError::from(e)))?;
+        }
+    }
+    if let Some(hints) = hints {
+        if !hints.non_null_slots.is_empty() && hints.non_null_slots.len() != schema.fields.len() {
+            exn::bail!(ExecError::invalid_sql(
+                "Non-null flags must match input width"
+            ));
+        }
+        if !hints.infallible_outputs.is_empty() && hints.infallible_outputs.len() != exprs.len() {
+            exn::bail!(ExecError::invalid_sql(
+                "Infallibility flags must match output count"
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl CompiledProgram {
+    pub(super) fn validate_batch(&self, batch: &RowVector) -> exn::Result<(), ExecError> {
+        let schema = &batch.schema;
+        if schema.fields.len() != self.input_schema.len()
+            || batch.columns.len() != self.input_schema.len()
+        {
+            exn::bail!(ExecError::type_mismatch(format!(
+                "Expected {} input columns, got {} schema fields and {} column vectors",
+                self.input_schema.len(),
+                schema.fields.len(),
+                batch.columns.len()
+            )));
+        }
+        let mut same_bindings = true;
+        for (i, ((field, col), original)) in schema
+            .fields
+            .iter()
+            .zip(&batch.columns)
+            .zip(&self.input_schema.fields)
+            .enumerate()
+        {
+            let ty = &original.data_type;
+            same_bindings &= field.id == original.id
+                && field.name == original.name
+                && field.qualifier == original.qualifier;
+            if field.data_type != *ty {
+                exn::bail!(ExecError::type_mismatch(format!(
+                    "Expected {ty} at input slot {i}, got {}",
+                    field.data_type
+                )));
+            }
+            validate_physical_column(col.as_ref(), ty, i)?;
+        }
+        // Only a changed binding layout can alter a checked resolution. An
+        // unrelated rename is still legal if each referenced slot resolves.
+        if same_bindings {
+            return Ok(());
+        }
+        for b in &self.bound_slots {
+            if schema.resolve_column(b.id, b.qualifier.as_deref(), &b.name) != Some(b.slot)
+                || schema.field(b.slot).data_type != b.data_type
+            {
+                exn::bail!(ExecError::type_mismatch(format!(
+                    "Column {} no longer matches input slot {}",
+                    b.name, b.slot
+                )));
+            }
+        }
+        Ok(())
+    }
+}
