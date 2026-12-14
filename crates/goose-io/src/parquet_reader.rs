@@ -2178,10 +2178,15 @@ impl TableSource for ParquetTableSource {
         filters: &[Expr],
     ) -> Option<u64> {
         let physical = &self.physical_schema;
-        let columns = projection.map_or_else(
-            || (0..physical.len()).collect(),
-            |cols| requested_columns(physical, cols, filters, &[]),
-        );
+        let columns = match projection {
+            None => (0..physical.len()).collect(),
+            // Direct scans receive the input projection. Hive scans can receive
+            // only output columns, with physical filter inputs still implicit.
+            Some(cols) if self.schema().len() > physical.len() => {
+                requested_columns(physical, cols, filters, &[])
+            }
+            Some(cols) => cols.to_vec(),
+        };
         let mut bytes = 0u64;
         let file_count = self.files.len().max(self.lazy_files.len());
         let tests = self.partition_tests(filters, &[]);

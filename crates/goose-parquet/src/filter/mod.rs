@@ -106,9 +106,10 @@ fn scalar_compatible_with_col(sv: &ScalarValue, dt: &DataType) -> bool {
         (ScalarValue::Int32(_) | ScalarValue::Int64(_), DataType::Int32 | DataType::Int64) => true,
         (ScalarValue::Date32(_), DataType::Date32) => true,
         (ScalarValue::TimestampMicros(_), DataType::TimestampMicros) => true,
-        (ScalarValue::Float32(v), DataType::Float32) => !v.is_nan(),
-        (ScalarValue::Float64(v), DataType::Float64) => !v.is_nan(),
-        (ScalarValue::Float32(v), DataType::Float64) => !v.is_nan(),
+        // The decoder compares ordered floats, including NaN. Metadata pruning
+        // separately checks whether the stored bounds can exclude a value.
+        (ScalarValue::Float32(_), DataType::Float32 | DataType::Float64)
+        | (ScalarValue::Float64(_), DataType::Float64) => true,
         (ScalarValue::Int32(_) | ScalarValue::Int64(_), DataType::Float64) => true,
         (ScalarValue::Decimal128(_, _, s), DataType::Decimal(_, scale)) => s == scale,
         (ScalarValue::Utf8(_), DataType::Utf8) => true,
