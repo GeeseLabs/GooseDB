@@ -325,18 +325,21 @@ pub(super) fn remote_single_file_staging_prefix(
     ))
 }
 
-/// Deletes a remote sink keeps in flight at once.
-const REMOTE_DELETE_CONCURRENCY: usize = 64;
+/// Deletes a remote sink keeps in flight at once, derived from
+/// `HostIoScheduler::object_capacity()`.
+fn remote_delete_concurrency() -> usize {
+    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 2).clamp(16, 128)
+}
 
-/// Deletes `keys` concurrently, `REMOTE_DELETE_CONCURRENCY` at a time, treating a missing
-/// object as deleted. Best-effort `cleanup` uses the cleanup deadline for each batch and
+/// Deletes `keys` concurrently, in waves bounded by [`remote_delete_concurrency`], treating a
+/// missing object as deleted. Best-effort `cleanup` uses the cleanup deadline for each batch and
 /// continues past failures. Otherwise the first failure is returned once its batch settles.
 pub(super) fn delete_remote_objects(
     store: &OpenDalObjectStore,
     keys: &[String],
     cleanup: bool,
 ) -> exn::Result<(), IoError> {
-    for batch in keys.chunks(REMOTE_DELETE_CONCURRENCY) {
+    for batch in keys.chunks(remote_delete_concurrency()) {
         let st = store.clone();
         let batch = batch.to_vec();
         let deletes = async move {

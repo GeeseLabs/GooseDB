@@ -561,7 +561,9 @@ const MAX_BLOOM_READ_BATCH_BYTES: usize = 8 << 20;
 
 /// Batches of Bloom filter reads requested concurrently, which bounds the filter bytes held at
 /// once while a scan with many stripes is planned.
-const BLOOM_READ_BATCHES_IN_FLIGHT: usize = 4;
+fn bloom_read_batches_in_flight() -> usize {
+    (goose_ir::GlobalContext::current().available_parallelism() / 2).clamp(2, 16)
+}
 
 /// First row of `page` in `gm`'s stripe when every page holds `page_rows` rows except the last.
 fn page_start_row(gm: &GooseMorsel, page_rows: usize, page: usize) -> usize {
@@ -666,13 +668,14 @@ impl GooseTableSource {
         }
         let mut buffers = Vec::with_capacity(reads.len());
         let mut rest = &reads[..];
+        let max_wave_bytes = MAX_BLOOM_READ_BATCH_BYTES * bloom_read_batches_in_flight();
         while !rest.is_empty() {
             let mut wave_bytes = 0usize;
             let count = rest
                 .iter()
                 .take_while(|(_, _, len)| {
                     wave_bytes = wave_bytes.saturating_add(*len);
-                    wave_bytes <= MAX_BLOOM_READ_BATCH_BYTES * BLOOM_READ_BATCHES_IN_FLIGHT
+                    wave_bytes <= max_wave_bytes
                 })
                 .count()
                 .max(1);

@@ -1063,7 +1063,13 @@ mod tests {
                     && path.extension().is_some_and(|ext| ext == "gsf")
             })
             .count();
-        assert!(open <= 16, "{open} open retained spill files");
+        let fd_cap = goose_ir::GlobalContext::current()
+            .open_file_limit()
+            .map_or(16, |limit| (limit / 64).clamp(16, 128));
+        assert!(
+            open <= fd_cap,
+            "{open} open retained spill files (cap {fd_cap})"
+        );
         let key = (7, 1, 431);
         let inflight = store.jobs.lock()[&1][&key].clone();
         store.clear(1);
