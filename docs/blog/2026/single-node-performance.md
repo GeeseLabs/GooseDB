@@ -42,7 +42,7 @@ This is part 1 of a two-part series, and it starts where every long journey does
 | Queries at or below DuckDB's peak RSS | 117 / 121 | | |
 | Result parity | 367 / 367 runs | | |
 
-The ratios run from 0.07× (TPC-DS Q88, 0.26 s vs 3.47 s) to 0.97× (TPC-H Q16, 0.41 s vs 0.43 s). The full per-query table, with run history and sparklines, is on the [benchmarks page](/benchmarks/).
+The ratios run from 0.07× (TPC-DS Q88, 0.26 s vs 3.47 s) to 0.97× (TPC-H Q16, 0.41 s vs 0.43 s). The full per-query table, with run history and sparklines, is on the [benchmarks page](../../benchmarks/index.md).
 
 <PerfRatioWidget>
 
@@ -55,7 +55,7 @@ When we first moved this suite onto AWS `i8g.4xlarge` (`2928c9eb`), GooseDB took
 
 ## How we measured
 
-The details of the method have [their own post](/blog/2026/benchmark-faster). The short version:
+The details of the method have [their own post](./benchmark-faster.md). The short version:
 
 - **Machine**: AWS `i8g.4xlarge` (AWS Graviton4 / Neoverse-V2, 16 physical cores at 1 thread/core, 128 GiB RAM, AWS Nitro Gen3 local NVMe on XFS, Ubuntu 24.04 Linux 7.0, no swap)
 - **Settings**: 16 threads and a 96 GiB memory limit on both sides, zero environment overrides (default `GOOSE_LOCAL_IO=auto`). DuckDB reads the Parquet files through views over `read_parquet`, with its temp directory disabled. Neither engine spilled a single byte on any query
@@ -65,7 +65,7 @@ The details of the method have [their own post](/blog/2026/benchmark-faster). Th
 - **Timing**: from submitting the SQL to the last row arriving in Python, the same scope on both sides
 - **Parity**: every run's output is compared row by row against the other engine (absolute tolerance 1e-9, relative 1e-10). All 367 pairs matched
 
-Engines: GooseDB at commit `3ed2aecf`, DuckDB `2.0.1` from PyPI. The harness is in the repo, and the [reproduce guide](/benchmarks/reproduce) walks through running it.
+Engines: GooseDB at commit `3ed2aecf`, DuckDB `2.0.1` from PyPI. The harness is in the repo, and the [reproduce guide](../../benchmarks/reproduce.md) walks through running it.
 
 ## Less work, and now better I/O concurrency too
 
@@ -415,7 +415,7 @@ Q01 is the honest one. It scans `lineitem`, filters on one date, and computes ei
 
 The changes that moved it were in the Parquet decoder and in aggregation. On the decode side, dictionary-encoded runs are gathered in batches and `Decimal128` values are decoded in a fused loop, instead of passing through an intermediate vector. On the aggregation side, expressions like `SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax))` with few groups are computed in a single pass over 64-bit values. The 128-bit path is still there, and the fast loop checks magnitude as it goes; any value too wide, a NULL, or an unexpected encoding sends the batch back to the general evaluator without touching the accumulators.
 
-Result: **1.46 s vs 1.92 s**, 21.0 vs 26.6 core-seconds — down from 1.76 s on `3e6885b8` once Linux `io_uring` + `O_DIRECT` eliminated page-cache readahead stalls (see the [2026-12-10 follow-up on our prefetch post](/blog/2026/prefetch)).
+Result: **1.46 s vs 1.92 s**, 21.0 vs 26.6 core-seconds — down from 1.76 s on `3e6885b8` once Linux `io_uring` + `O_DIRECT` eliminated page-cache readahead stalls (see the [2026-12-10 follow-up on our prefetch post](./prefetch.md)).
 
 ### TPC-DS Q67: rollup over a big join
 
@@ -473,7 +473,7 @@ LIMIT 100;
 
 Q67 is a `ROLLUP` over eight grouping columns, with a `rank()` window on top. It's DuckDB's slowest query in the suite and the most memory-hungry one for both engines.
 
-Two things changed. The partial rollup now groups on dictionary codes rather than full string values, with multi-column keys packed into fixed-width integers. And the window operator now keeps one copy of its buffered input instead of duplicates, which lowers its peak memory. Earlier we had also removed a lock that most worker threads were waiting on (the [thread heat map](/blog/2026/thread-heat) is the tool for spotting that kind of thing).
+Two things changed. The partial rollup now groups on dictionary codes rather than full string values, with multi-column keys packed into fixed-width integers. And the window operator now keeps one copy of its buffered input instead of duplicates, which lowers its peak memory. Earlier we had also removed a lock that most worker threads were waiting on (the [thread heat map](./thread-heat.md) is the tool for spotting that kind of thing).
 
 Result: **3.24 s vs 6.81 s**, 36.9 vs 97.7 core-seconds, and 7.33 GiB peak vs 19.66 GiB.
 

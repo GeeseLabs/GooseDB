@@ -31,7 +31,7 @@ The binder rejects `TIME '12:00'` as an unsupported type. To alias a column name
 
 ## Type Promotion & Comparisons
 
-For `CASE`, `COALESCE`, `IN`, `VALUES`, set operations, and `DIV` vs. `/`, see [SQL Type Rules](/reference/sql/type-rules).
+For `CASE`, `COALESCE`, `IN`, `VALUES`, set operations, and `DIV` vs. `/`, see [SQL Type Rules](./type-rules.md).
 
 - **Integer widening**: Same-signedness integers widen to the larger bit width. Mixed signed and unsigned integers widen to the next larger signed type when unsigned width `>=` signed width, or to **`Decimal(20, 0)`** when combining `UInt64` with signed integers.
 - **Floats & `Decimal`**: Mixed floating-point and exact numeric arithmetic (`+`, `-`, `*`, `/`) produces `Float64`. `Int64`/`UInt64` vs. float comparisons evaluate without 53-bit truncation, and `Decimal` vs. integer comparisons use exact scaled coefficients. `Decimal` `+`, `-`, `*`, and `%` use 80-digit intermediates with half-away-from-zero rounding; `/` returns `Float64`, whereas `DIV` computes an exact integer quotient truncated toward zero.
@@ -56,7 +56,7 @@ FROM (VALUES (0, '42'), (5, '9223372036854775807')) AS t(d, raw);
 
 ## Semi-Structured `Variant`
 
-`Variant` stores JSON objects, arrays, and typed scalars in a binary container with sorted unique keys. For the complete table of JSON, array, and map built-ins, see [Functions Reference — Array, Map & Variant](/reference/sql/functions#array-map-variant).
+`Variant` stores JSON objects, arrays, and typed scalars in a binary container with sorted unique keys. For the complete table of JSON, array, and map built-ins, see [Functions Reference — Array, Map & Variant](./functions.md#array-map-variant).
 
 | Syntax | Result Type | Semantics |
 | --- | --- | --- |

@@ -15,7 +15,7 @@ description: GooseDB 安装与源码构建指南，涵盖 pygoose Python 包、g
 | **容器镜像与本地集群** | `ghcr.io/geeselabs/goosedb:<tag>` 多架构镜像或 `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose（`linux/amd64`, `linux/arm64`） |
 | **TypeScript 与 Go 远程客户端** | 从源码仓库 `sdks/typescript` 与 `sdks/go` 引用 | `Node.js 24+` 或 `Go 1.22+` |
 
-开发版的目录路由和作业恢复需要[用同一份源码构建命令行和 Python 客户端](/zh/guide/local-to-cluster)。
+开发版的目录路由和作业恢复需要[用同一份源码构建命令行和 Python 客户端](./local-to-cluster.md)。
 
 ## Python 包（`pygoose`）
 
@@ -33,7 +33,7 @@ python3 -m pip install pygoose
 python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)").show()'
 ```
 
-在尚无预编译 Wheel 的平台上，如果仅连接远程 HTTP Coordinator 集群，可以设置 `GOOSE_NO_BUNDLE_LIB=1` 安装纯标准库远程客户端；如需进程内嵌入，可先按下一节编译 `goose-dataframe` 再执行 `pip install -e ./python`。详见 [Python 嵌入（`pygoose`）](/zh/guide/embed/python)。
+在尚无预编译 Wheel 的平台上，如果仅连接远程 HTTP Coordinator 集群，可以设置 `GOOSE_NO_BUNDLE_LIB=1` 安装纯标准库远程客户端；如需进程内嵌入，可先按下一节编译 `goose-dataframe` 再执行 `pip install -e ./python`。详见 [Python 嵌入（`pygoose`）](./embed/python.md)。
 
 ## `goose` CLI 与 C11 库（预编译包或源码编译）
 
@@ -75,7 +75,7 @@ cargo build --locked --release -p goose-dataframe
 docker build --target cabi --output dist .
 ```
 
-完整的 12 个导出符号与内存所有权约定请参阅 [C ABI 与 Rust 嵌入](/zh/guide/embed/c-abi-and-rust)。
+完整的 12 个导出符号与内存所有权约定请参阅 [C ABI 与 Rust 嵌入](./embed/c-abi-and-rust.md)。
 
 ## 容器镜像与本地集群（Docker Compose）
 
@@ -94,7 +94,7 @@ cd GooseDB
 docker compose -f deploy/compose.yaml up --build
 ```
 
-默认只在本机回环地址发布服务。可以用 `GOOSE_HTTP_PORT=127.0.0.1:9090` 更改宿主机端口。默认客户端开发令牌为 `goose-dev-token`，集群内部 Worker 注册令牌为 `goose-dev-cluster-token`，均可在启动前通过环境变量 `GOOSE_CLIENT_TOKEN` 与 `GOOSE_CLUSTER_TOKEN` 覆盖。生产部署与多节点拓扑请参阅 [Coordinator 与 Worker 集群](/zh/guide/cluster/coordinator-and-workers)。
+默认只在本机回环地址发布服务。可以用 `GOOSE_HTTP_PORT=127.0.0.1:9090` 更改宿主机端口。默认客户端开发令牌为 `goose-dev-token`，集群内部 Worker 注册令牌为 `goose-dev-cluster-token`，均可在启动前通过环境变量 `GOOSE_CLIENT_TOKEN` 与 `GOOSE_CLUSTER_TOKEN` 覆盖。生产部署与多节点拓扑请参阅 [Coordinator 与 Worker 集群](./cluster/coordinator-and-workers.md)。
 
 ## TypeScript 与 Go 远程客户端
 
@@ -103,4 +103,4 @@ TypeScript 与 Go 远程 HTTP 客户端目前均作为零外部依赖的源码�
 - **TypeScript 客户端（`sdks/typescript`）**：要求 `Node.js 24+`（基于原生 `fetch` 与 `JSON.rawJSON`），直接从检出的仓库导入 `./sdks/typescript/goose.ts`。
 - **Go 客户端（`sdks/go`）**：要求 `Go 1.22+`（仅依赖 Go 标准库），在业务项目中通过 `go mod edit -replace` 指向本地克隆的 `sdks/go` 文件目录。
 
-具体接入步骤与 SQL 类型映射规则请参阅 [TypeScript 与 Go 客户端](/zh/guide/embed/sdks)。
+具体接入步骤与 SQL 类型映射规则请参阅 [TypeScript 与 Go 客户端](./embed/sdks.md)。

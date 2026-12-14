@@ -15,9 +15,9 @@ description: 使用零第三方依赖的 pygoose 在 Python 进程内嵌入 Goos
 python3 -m pip install pygoose
 ```
 
-本地嵌入模式按以下顺序查找原生动态库：环境变量 `GOOSE_LIB_PATH` → Wheel 内置的 `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}` → 源码构建产物 `target/release/` → `target/debug/`。远程 `http(s)://` 连接完全走 Python 标准库，不加载原生动态库。更多源码构建选项请参阅 [安装与构建](/zh/guide/installation)。
+本地嵌入模式按以下顺序查找原生动态库：环境变量 `GOOSE_LIB_PATH` → Wheel 内置的 `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}` → 源码构建产物 `target/release/` → `target/debug/`。远程 `http(s)://` 连接完全走 Python 标准库，不加载原生动态库。更多源码构建选项请参阅 [安装与构建](../installation.md)。
 
-要使用命名计算连接和作业恢复，请[从同一份源码构建客户端和服务端](/zh/guide/local-to-cluster)。
+要使用命名计算连接和作业恢复，请[从同一份源码构建客户端和服务端](../local-to-cluster.md)。
 
 ## 进程内查询与零拷贝 DataFrame 交换
 
@@ -88,7 +88,7 @@ with pygoose.connect(read_only=True) as db:
 
 ## 显式 `Database` / `Session` 限额与 `apply_workspace`
 
-向 `connect` 或 `apply_workspace` 传入文件路径时，本地挂载和凭据文件的相对路径以 Goosefile 所在目录为基准。直接传入 DSL 时，以当前工作目录为基准。向现有会话加载文件也遵循 [Goosefile 声明规则](/zh/reference/workspace-dsl)。
+向 `connect` 或 `apply_workspace` 传入文件路径时，本地挂载和凭据文件的相对路径以 Goosefile 所在目录为基准。直接传入 DSL 时，以当前工作目录为基准。向现有会话加载文件也遵循 [Goosefile 声明规则](../../reference/workspace-dsl.md)。
 
 在服务端或多线程宿主应用中，可通过 `Database`（或 `pygoose.connect(...)`）创建独立的嵌入式引擎实例，再通过 `db.session(...)` 派生多个写时复制（Copy-on-Write）并发会话。所有子会话共享底层对象缓存与加权公平队列（WFQ）调度器，但各自拥有独立的临时表、工作区覆盖层、租户权重与内存上限：
 
@@ -119,13 +119,13 @@ with pygoose.connect(
 ```
 
 - **线程安全控制**：`session.cancel()` 与 `session.progress()` 均为无锁线程安全调用，可从另一工作线程随时读取阶段进度（`phase`、`current_stage`、`splits_done`、`rows_scanned`、`bytes_scanned`、`spilled_bytes`）或取消慢查询。
-- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Workspace DSL（`Goosefile`）](/zh/reference/workspace-dsl) 与 [缓存、内存预算与外部落盘](/zh/guide/caching-and-spill)。
+- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Workspace DSL（`Goosefile`）](../../reference/workspace-dsl.md) 与 [缓存、内存预算与外部落盘](../caching-and-spill.md)。
 
 ## 同一个连接中切换计算位置
 
-如果想在本机从头跑一遍，请看[从本地到集群](/zh/guide/local-to-cluster)。此处的目录路由和作业恢复使用当前源码中的 Python 包、原生库和 Coordinator。
+如果想在本机从头跑一遍，请看[从本地到集群](../local-to-cluster.md)。此处的目录路由和作业恢复使用当前源码中的 Python 包、原生库和 Coordinator。
 
-连接共享集群时，将示例域名换成实际的 HTTPS 地址，并设置 `SG_TOKEN`。服务端需要同名的 `prod` 目录，使用 `mount prod sample "tpch"` 可以复现下面的计数。客户端的挂载也可以写入 [Goosefile](/zh/reference/workspace-dsl)。
+连接共享集群时，将示例域名换成实际的 HTTPS 地址，并设置 `SG_TOKEN`。服务端需要同名的 `prod` 目录，使用 `mount prod sample "tpch"` 可以复现下面的计数。客户端的挂载也可以写入 [Goosefile](../../reference/workspace-dsl.md)。
 
 ```python
 import os
@@ -198,4 +198,4 @@ with pygoose.connect(
 | `job.progress()` / `job.wait(timeout=None)` | 立即拉取最新进度字典，或通过受限长轮询等待进入终态 |
 | `job.result()` / `job.cancel()` | 拉取 Arrow IPC `QueryResult` 结果流，或向 Coordinator 发送取消请求 |
 
-本地 `Database` 与 `Session` 同样支持 `db.submit(...)` 在后台线程异步运行查询，保持统一的 `wait()`、`progress()`、`cancel()` 与 `result()` 调用方式。完整符号签名与异常说明请参阅 [Python API 参考 (EN)](/reference/clients/python)。
+本地 `Database` 与 `Session` 同样支持 `db.submit(...)` 在后台线程异步运行查询，保持统一的 `wait()`、`progress()`、`cancel()` 与 `result()` 调用方式。完整符号签名与异常说明请参阅 [Python API 参考 (EN)](../../../reference/clients/python.md)。

@@ -75,7 +75,7 @@ secret az_lake azure {
 }
 ```
 
-配置阿里云 ECS 实例 RAM 角色（`sources = ["aliyun_ecs"]`）时，`endpoint` 必须使用 HTTPS S3 兼容 OSS 域名（公网 `s3.oss-<region>.aliyuncs.com` 或内网 `s3.oss-<region>-internal.aliyuncs.com`，默认采用虚拟主机寻址），不可使用原生 OSS 域名且不可同时指定 `role_arn`。你可以使用 `goose workspace check` 在离线状态下验证 `Goosefile` 语法与作用域冲突，详见 [Workspace DSL（`Goosefile`）](/zh/reference/workspace-dsl)。
+配置阿里云 ECS 实例 RAM 角色（`sources = ["aliyun_ecs"]`）时，`endpoint` 必须使用 HTTPS S3 兼容 OSS 域名（公网 `s3.oss-<region>.aliyuncs.com` 或内网 `s3.oss-<region>-internal.aliyuncs.com`，默认采用虚拟主机寻址），不可使用原生 OSS 域名且不可同时指定 `role_arn`。你可以使用 `goose workspace check` 在离线状态下验证 `Goosefile` 语法与作用域冲突，详见 [Workspace DSL（`Goosefile`）](../reference/workspace-dsl.md)。
 
 ## 查询与写入 Parquet、CSV 及 JSONL
 
@@ -211,4 +211,4 @@ OPTIMIZE TABLE './warehouse/orders' (
 );
 ```
 
-注意：由文件目录挂载或 REST Catalog 托管的命名 Iceberg 表需要通过对应 `Catalog` 协调元数据提交，GooseDB 会拒绝直接对这类表名执行 `OPTIMIZE`。完整的编码属性与 DDL 选项请参阅 [开放表与文件格式参考 (EN)](/reference/formats/open-formats) 与 [DDL 与 DML 参考 (EN)](/reference/sql/dml-and-ddl)。
+注意：由文件目录挂载或 REST Catalog 托管的命名 Iceberg 表需要通过对应 `Catalog` 协调元数据提交，GooseDB 会拒绝直接对这类表名执行 `OPTIMIZE`。完整的编码属性与 DDL 选项请参阅 [开放表与文件格式参考 (EN)](../../reference/formats/open-formats.md) 与 [DDL 与 DML 参考 (EN)](../../reference/sql/dml-and-ddl.md)。

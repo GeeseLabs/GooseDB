@@ -4,7 +4,7 @@ Engine file, object-store and catalog access goes through `goose-io`. It impleme
 
 ## Workspace
 
-A workspace describes where data lives and how to reach it: mounts, secrets and settings. It is written in a small language, in a `Goosefile` or typed in the REPL. `goose_io::workspace` compiles it into a `WorkspaceSpec`. The language is described in the [Workspace DSL reference](/reference/workspace-dsl).
+A workspace describes where data lives and how to reach it: mounts, secrets and settings. It is written in a small language, in a `Goosefile` or typed in the REPL. `goose_io::workspace` compiles it into a `WorkspaceSpec`. The language is described in the [Workspace DSL reference](../reference/workspace-dsl.md).
 
 A compiled workspace has a fingerprint, a `blake3` hash from `fingerprint()`, so two equal workspaces can be recognized.
 
@@ -48,7 +48,7 @@ On a local disk the writer locks the catalog file, checks its previous contents 
 
 ## The native `.goose` format
 
-`.goose` is GooseDB's single-file, multi-table columnar format; its files start with the magic `GOOSEDB1`. For SQL options and compaction usage, see [Native `.goose` Format](/reference/formats/goose-format); for the binary wire layout, see [`.goose` v2 Wire Specification](/architecture/goose-format-spec).
+`.goose` is GooseDB's single-file, multi-table columnar format; its files start with the magic `GOOSEDB1`. For SQL options and compaction usage, see [Native `.goose` Format](../reference/formats/goose-format.md); for the binary wire layout, see [`.goose` v2 Wire Specification](./goose-format-spec.md).
 
 - The file has two 80-byte root slots (plus an 80-byte tail footer), written alternately so a crash during a write leaves the other slot valid.
 - On object storage, the table catalog sits near the end of the file and is read with one 512 KiB range request from the tail (catalogs under 64 KiB stay uncompressed), when it fits.
@@ -134,7 +134,7 @@ Cache behavior that protects warm data:
 - After the cache is reopened, stored object suffixes are revalidated.
 - Parquet prefetch is armed (`arm_morsels`) only after scan ranges are assigned to workers.
 
-The [caching and spill guide](/guide/caching-and-spill) covers configuration.
+The [caching and spill guide](../guide/caching-and-spill.md) covers configuration.
 
 <a id="io-scheduling"></a>
 

@@ -1,6 +1,6 @@
 # Open Table & File Formats
 
-GooseDB reads and writes Apache Parquet, Apache Iceberg (v1–v3), CSV, TSV, and JSONL/NDJSON directly across local filesystems and object storage. For custom Rust format plugins, see [Storage Architecture](/architecture/storage).
+GooseDB reads and writes Apache Parquet, Apache Iceberg (v1–v3), CSV, TSV, and JSONL/NDJSON directly across local filesystems and object storage. For custom Rust format plugins, see [Storage Architecture](../../architecture/storage.md).
 
 Supported remote URI schemes: `s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, and `https://` (HTTP probes fall back to `GET Range: bytes=0-0` when `HEAD` returns `403`, `405`, or `501`).
 

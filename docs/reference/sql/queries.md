@@ -1,6 +1,6 @@
 # Query Syntax
 
-GooseDB implements a declarative analytical SQL query grammar including leading-`FROM` queries, projection wildcard modifiers, streaming `ASOF JOIN`, `GROUP BY ALL`, `WINDOW` / `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs, and correlated subqueries. For built-in scalar, aggregate, window, and table functions, see [Functions Reference](/reference/sql/functions).
+GooseDB implements a declarative analytical SQL query grammar including leading-`FROM` queries, projection wildcard modifiers, streaming `ASOF JOIN`, `GROUP BY ALL`, `WINDOW` / `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs, and correlated subqueries. For built-in scalar, aggregate, window, and table functions, see [Functions Reference](./functions.md).
 
 ## `SELECT`, Leading `FROM` & Wildcard Modifiers
 
@@ -60,7 +60,7 @@ WINDOW w AS (PARTITION BY instrument_id ORDER BY quote_ts DESC)
 QUALIFY ROW_NUMBER() OVER w = 1;
 ```
 
-See [Window Functions](/reference/sql/functions#window-functions) for supported ranking, navigation, aggregate window functions, and `ROWS` / `RANGE` frame bounds.
+See [Window Functions](./functions.md#window-functions) for supported ranking, navigation, aggregate window functions, and `ROWS` / `RANGE` frame bounds.
 
 ## `PIVOT`, `UNPIVOT`, `UNNEST` & `SUMMARIZE`
 
@@ -77,5 +77,5 @@ UNPIVOT quarterly_sales ON q1, q2, q3, q4 INTO NAME quarter VALUE revenue;
 ## CTEs, Set Operations & Subqueries
 
 - **CTEs & inline tables**: Non-recursive `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations (including `VERSION AS OF <snapshot_id>` time travel on Iceberg tables).
-- **Set operations**: `UNION`, `INTERSECT`, and `EXCEPT` with `DISTINCT` (default) or `ALL`, bound under variadic [SQL Type Rules](/reference/sql/type-rules).
+- **Set operations**: `UNION`, `INTERSECT`, and `EXCEPT` with `DISTINCT` (default) or `ALL`, bound under variadic [SQL Type Rules](./type-rules.md).
 - **Subqueries**: Scalar subqueries, correlated predicates, `[NOT] EXISTS (...)`, and `expr [NOT] IN (SELECT ...)` with full three-valued `NULL` semantics.

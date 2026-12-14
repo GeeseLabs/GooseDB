@@ -112,7 +112,7 @@ The last command prints five JSON lines. Press Ctrl+C in terminal one to stop th
 
 ## Use your own data
 
-- Mount your Iceberg catalog or object storage in the server [Goosefile](/reference/workspace-dsl) and grant it read access. Reuse the SQL when table and column names match. Files on the client stay on the client.
-- Configure [HTTPS and authentication](/guide/cluster/security-and-deployment). In Python, pass an authenticated connection to [`compute`](/guide/embed/python). In the CLI config, add `token_file` under `[connection.sg]`.
+- Mount your Iceberg catalog or object storage in the server [Goosefile](../reference/workspace-dsl.md) and grant it read access. Reuse the SQL when table and column names match. Files on the client stay on the client.
+- Configure [HTTPS and authentication](./cluster/security-and-deployment.md). In Python, pass an authenticated connection to [`compute`](./embed/python.md). In the CLI config, add `token_file` under `[connection.sg]`.
 - A remote read must use a single compute target. The client rejects statements that mix local and remote tables, span targets or write to remote mounts. To join with local data, fetch the rows you need explicitly as in step 3.
-- To see workers start, run `python3 scripts/verify-provisioning.py` from the repository root. This [local scaling test](/guide/cluster/coordinator-and-workers) starts its own services and checks that the worker count goes from zero to two and back to zero.
+- To see workers start, run `python3 scripts/verify-provisioning.py` from the repository root. This [local scaling test](./cluster/coordinator-and-workers.md) starts its own services and checks that the worker count goes from zero to two and back to zero.

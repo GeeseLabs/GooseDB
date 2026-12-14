@@ -21,7 +21,7 @@ GOOSE_FLOW_SAMPLE_MS=20 \
   goose sql "CALL tpch(9)"
 ```
 
-Drop any `goose-flow-v0` `.jsonl` trace onto the canvas above or click **Load .jsonl**. See the [Profiling guide](/guide/profiling) for details.
+Drop any `goose-flow-v0` `.jsonl` trace onto the canvas above or click **Load .jsonl**. See the [Profiling guide](../guide/profiling.md) for details.
 
 - **Operator DAG**: Probe spine flows left to right; dashed edges mark build inputs. Click any operator for per-worker counters.
 - **CPU heatmap & timeline**: Click or drag to scrub; hover cells for thread and operator details.

@@ -55,4 +55,4 @@ func regions(ctx context.Context) error {
 
 A query inherits its workspace execution mode (`"auto"`, `"interactive"`, or `"batch"`). Override it for a single submission with `{stageExecutionMode: "interactive"}` in TypeScript or `goose.WithStageExecutionMode("batch")` in Go.
 
-Waiting uses the coordinator's bounded long poll, while explicit progress calls return the latest snapshot immediately. For remote Python sessions and `Job` timing properties, see [Python (`pygoose`)](/guide/embed/python).
+Waiting uses the coordinator's bounded long poll, while explicit progress calls return the latest snapshot immediately. For remote Python sessions and `Job` timing properties, see [Python (`pygoose`)](./python.md).

@@ -6,7 +6,7 @@ source: /guide/cluster/coordinator-and-workers
 
 # Coordinator 与无状态 Worker
 
-客户端选择把查询发给哪个 Coordinator。到达服务端后，Coordinator 负责规划，决定自己执行还是租用 Worker。先用[同一条 SQL 验证客户端选址](/zh/guide/local-to-cluster)，再用本页的步骤观察 Worker 分配和回收。
+客户端选择把查询发给哪个 Coordinator。到达服务端后，Coordinator 负责规划，决定自己执行还是租用 Worker。先用[同一条 SQL 验证客户端选址](../local-to-cluster.md)，再用本页的步骤观察 Worker 分配和回收。
 
 Worker 通过 TCP 直接交换数据，查询之间不保留目录状态。Coordinator 在内存里跟踪作业，恢复作业需要回到原实例。
 
@@ -36,7 +36,7 @@ goose worker --join http://127.0.0.1:8080
 
 `--min-workers` 指定池中至少保留多少个 Worker。默认 `manual` 模式下，进程启停由操作者或外部控制器负责。需要固定容量时，将最小值与实际启动的进程数设为一致，关闭 Worker 自身的空闲退出。
 
-也可以从仓库根目录用 [Docker Compose](/zh/guide/cluster/operations-runbook) 启动一个 Coordinator 和两个常驻 Worker。跨主机部署前，请配置[认证与共享存储](/zh/guide/cluster/security-and-deployment)。以下两条命令各用一个终端，要求两个令牌文件和服务端工作区已就绪。Worker 在空闲时自行退出，适合由控制器补充进程的环境。
+也可以从仓库根目录用 [Docker Compose](./operations-runbook.md) 启动一个 Coordinator 和两个常驻 Worker。跨主机部署前，请配置[认证与共享存储](./security-and-deployment.md)。以下两条命令各用一个终端，要求两个令牌文件和服务端工作区已就绪。Worker 在空闲时自行退出，适合由控制器补充进程的环境。
 
 ```sh
 goose serve -w /etc/goose/Goosefile --http 127.0.0.1:8080 \
@@ -61,7 +61,7 @@ goose sql
 # 在交互提示符下输入：.connect http://127.0.0.1:8080 --token-file /etc/goose-auth/client-token
 ```
 
-Python（`pygoose.connect("http://127.0.0.1:8080", token=...)`）、[TypeScript 与 Go 客户端](/zh/guide/embed/sdks) 共享同一套 Bearer 令牌协议。生产级 Kubernetes 清单、Prometheus 告警与滚动升级流程见 [集群运维手册](/zh/guide/cluster/operations-runbook)。
+Python（`pygoose.connect("http://127.0.0.1:8080", token=...)`）、[TypeScript 与 Go 客户端](../embed/sdks.md) 共享同一套 Bearer 令牌协议。生产级 Kubernetes 清单、Prometheus 告警与滚动升级流程见 [集群运维手册](./operations-runbook.md)。
 
 **共享输出路径**：`goose serve` 拒绝相对本地输出路径（如 `COPY ... TO './out.goose'`）；写入目标必须是已挂载的 Catalog、对象存储 URI 或共享绝对路径。
 
@@ -147,11 +147,11 @@ goose job wait "$job_id"
 curl -fsS "$GOOSE_ENDPOINT/api/v1/cluster"
 ```
 
-作业的 `needed_workers` 描述本次需求。集群响应中的 `autoscaler.desired_workers` 描述希望维持的总容量。预热时前者可以为零，后者可以大于零。申请资源的时间 `provisioning_ms` 已包含在 `pool_wait_ms` 中。详见[作业字段](/reference/api/protocols-and-console)。
+作业的 `needed_workers` 描述本次需求。集群响应中的 `autoscaler.desired_workers` 描述希望维持的总容量。预热时前者可以为零，后者可以大于零。申请资源的时间 `provisioning_ms` 已包含在 `pool_wait_ms` 中。详见[作业字段](../../../reference/api/protocols-and-console.md)。
 
 `manual` 模式在 `GET /api/v1/cluster/autoscaler` 暴露容量计划，`webhook` 模式向外部服务推送同一份 `ProvisioningPlan`（包含 `coordinator_id`、`desired_workers` 以及每个 Worker 的 `generation` 与 `releasable`）。控制器应对照 `desired_workers` 扩容，并仅回收标记为 `releasable: true` 的排空实例。空闲超时只会把多余的 Worker 标记为排空。确认进程已退出，请检查进程管理器或容器状态。
 
-要在本机持续运行一个控制器，或为算力服务编写适配器，请看[接入弹性算力服务](/zh/guide/cluster/provisioning)。
+要在本机持续运行一个控制器，或为算力服务编写适配器，请看[接入弹性算力服务](./provisioning.md)。
 
 ## 弹性扩缩容至零与池参数
 

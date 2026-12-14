@@ -134,7 +134,7 @@ The replay page went through several rounds of review. A few of the lessons are 
 
 Looking back, the three things most worth optimizing in Q9, one join inflating bytes 13.6×, a memory staircase up to 7.90 GB, and the 3-second single-threaded flatline on the development machine, are all invisible in the totals. The textbook didn't lie. It just didn't tell you everything. **You can't optimize what you can't see.**
 
-Sampling is merged to main, and [One core out of sixteen: who is running?](/blog/2026/thread-heat) follows up with the before-and-after Q9 traces once the flatline fix and per-thread heat map landed. Next in the series, [Cardinality estimation: the annoying part of join ordering](/blog/2026/cardinality-estimation) looks at what happens before execution even starts — when the same TPC-H Q05 files produce row-count estimates 4,000× apart.
+Sampling is merged to main, and [One core out of sixteen: who is running?](./thread-heat.md) follows up with the before-and-after Q9 traces once the flatline fix and per-thread heat map landed. Next in the series, [Cardinality estimation: the annoying part of join ordering](./cardinality-estimation.md) looks at what happens before execution even starts — when the same TPC-H Q05 files produce row-count estimates 4,000× apart.
 
 ---
 

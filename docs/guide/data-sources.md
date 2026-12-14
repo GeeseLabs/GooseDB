@@ -5,7 +5,7 @@ description: Query and write Apache Parquet, Apache Iceberg v1-v3, CSV/TSV, and 
 
 # Parquet, Iceberg & Cloud Storage
 
-GooseDB reads and writes Apache Parquet, Apache Iceberg (v1–v3 read, v2–v3 write), CSV/TSV, and JSON Lines directly on local filesystems and cloud object storage. Storage credentials and catalog mounts live outside SQL in a declarative [`Goosefile`](/reference/workspace-dsl) or session overlay, so queries remain identical from laptop scripts to stateless clusters.
+GooseDB reads and writes Apache Parquet, Apache Iceberg (v1–v3 read, v2–v3 write), CSV/TSV, and JSON Lines directly on local filesystems and cloud object storage. Storage credentials and catalog mounts live outside SQL in a declarative [`Goosefile`](../reference/workspace-dsl.md) or session overlay, so queries remain identical from laptop scripts to stateless clusters.
 
 > [!IMPORTANT]
 > **Zero ambient cloud credentials by default**: GooseDB never implicitly reads host `AWS_*` environment variables, `~/.aws/credentials`, or cloud instance metadata endpoints (IMDS). Remote object-store requests run anonymously unless you explicitly declare a `secret` block in a trusted `Goosefile` or call `db.apply_workspace(...)`.
@@ -226,4 +226,4 @@ SELECT COUNT(*) FROM storage_lake.sales.events;
 - **Compact Iceberg tables**: Run `OPTIMIZE TABLE './orders_iceberg' (ALL, TARGET_FILE_SIZE_MB 128)` to rewrite small data files, compact manifests, expire old snapshots, and clean up orphan files.
 - **Single-file `.goose` working sets**: Mount or open `.goose` containers (`mount work goose "./working.goose"`) when you want a self-contained local multi-table file with snapshot isolation.
 
-See [Open Formats](/reference/formats/open-formats), [Workspace DSL (`Goosefile`)](/reference/workspace-dsl), [DML, DDL & Maintenance](/reference/sql/dml-and-ddl), and [Native `.goose` Format](/reference/formats/goose-format) for full syntax specifications.
+See [Open Formats](../reference/formats/open-formats.md), [Workspace DSL (`Goosefile`)](../reference/workspace-dsl.md), [DML, DDL & Maintenance](../reference/sql/dml-and-ddl.md), and [Native `.goose` Format](../reference/formats/goose-format.md) for full syntax specifications.

@@ -22,7 +22,7 @@ Applies to `README.md`, `ARCHITECTURE.md`, every page under `docs/`, and `CHANGE
 
 - Use **GooseDB** for the product in prose and titles. Use `goose` only for the CLI binary and `pygoose` for the Python package.
 - Define each technical term in plain words on first use — for example, "morsel: one scheduled unit of work, usually a slice of rows from a row group."
-- Keep shared definitions in `docs/reference/glossary.md` ([Glossary](/reference/glossary)) and link there on first use.
+- Keep shared definitions in `docs/reference/glossary.md` ([Glossary](../reference/glossary.md)) and link there on first use.
 - Use one name per concept. Put code identifiers in backticks and prefer plain nouns in prose ("memory pool", with `MemoryPool` when needed).
 
 ## 4. Numbers and Constants

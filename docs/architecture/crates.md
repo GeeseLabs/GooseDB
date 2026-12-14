@@ -1,6 +1,6 @@
 # Crate boundaries
 
-GooseDB is a Cargo workspace of 14 crates plus the `xtask` build helper. The split keeps the engine core free of I/O, so the same engine can run embedded or distributed and stays deterministic in tests. This page lists what each crate may depend on and which rules enforce it. For what each crate owns, see the [Architecture overview](/architecture/#crates-and-why-the-boundaries-are-where-they-are) and [ARCHITECTURE.md](https://github.com/GeeseLabs/GooseDB/blob/main/ARCHITECTURE.md#crates-and-why-the-boundaries-are-where-they-are).
+GooseDB is a Cargo workspace of 14 crates plus the `xtask` build helper. The split keeps the engine core free of I/O, so the same engine can run embedded or distributed and stays deterministic in tests. This page lists what each crate may depend on and which rules enforce it. For what each crate owns, see the [Architecture overview](./index.md#crates-and-why-the-boundaries-are-where-they-are) and [ARCHITECTURE.md](https://github.com/GeeseLabs/GooseDB/blob/main/ARCHITECTURE.md#crates-and-why-the-boundaries-are-where-they-are).
 
 The minimum supported Rust version is 1.98 (`rust-version` in the workspace `Cargo.toml`).
 

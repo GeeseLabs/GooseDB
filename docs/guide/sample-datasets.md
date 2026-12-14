@@ -81,7 +81,7 @@ Both `key = value` and `key => value` accept 12 canonical options (16 keys with 
 | `catalog` | `database` | active database | Target mounted catalog alias |
 | `schema` | — | active namespace | Target schema |
 
-GooseDB validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` and `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Workspace DSL](/reference/workspace-dsl).
+GooseDB validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` and `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Workspace DSL](../reference/workspace-dsl.md).
 
 ## Built-In Queries
 

@@ -84,4 +84,4 @@ Worker 之间没有任何 TCP 直连，也不知道彼此的存在。所有中�
 
 问题摆在眼前就很有意思了：**在不改一行 DuckDB C++ 源码的前提下，能不能只靠纯 SQL 技巧，把跨 stage runtime filter 硬生生补回 `duckdb-scales-zero` 上？补完之后，它离原生分布式引擎还差多少？**
 
-这就是下一篇的内容：[零改 C++：我们在 duckdb-scales-zero 上用纯 SQL 搓出了一套三层跨 Stage Runtime Filter](/zh/blog/2026/pure-sql-runtime-filter)。
+这就是下一篇的内容：[零改 C++：我们在 duckdb-scales-zero 上用纯 SQL 搓出了一套三层跨 Stage Runtime Filter](./pure-sql-runtime-filter.md)。

@@ -35,7 +35,7 @@ with pygoose.connect("http://127.0.0.1:8080", token=token) as db:
 PY
 ```
 
-Expect the sum `(577999983000000,)`. A first line of `DistributedCluster warm_lease 2` means the query reused both workers. If you see `LocalScaleUp`, check the [routing reason](/guide/cluster/coordinator-and-workers) for prewarming or a local cost decision.
+Expect the sum `(577999983000000,)`. A first line of `DistributedCluster warm_lease 2` means the query reused both workers. If you see `LocalScaleUp`, check the [routing reason](./coordinator-and-workers.md) for prewarming or a local cost decision.
 
 ### Resize or stop the cluster
 

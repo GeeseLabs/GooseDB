@@ -2,7 +2,7 @@
 
 `pygoose` is GooseDB's zero-dependency Python client (`Python >= 3.10`) for embedded local databases and remote HTTP coordinators. Local sessions call `libgoose_dataframe` over the C11 Arrow C Stream ABI, while remote sessions stream Arrow IPC directly over Python's standard HTTP library without requiring the native shared library.
 
-For installation, wheel platforms, and end-to-end recipes, see [Python Bindings](/guide/embed/python).
+For installation, wheel platforms, and end-to-end recipes, see [Python Bindings](../../guide/embed/python.md).
 
 ## Module Exports & Top-Level Helpers
 
@@ -31,13 +31,13 @@ Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib
 
 ### Flock sessions
 
-Use `pygoose.connect(flock="analytics")` inside a [local Flock context](/guide/cluster/provisioning#run-a-local-flock). Alternatively pass a `compute` mapping to resolve the name explicitly against a URL, remote session or provider. Unknown names fail before any query. Configure credentials, server workspace and connection options on the binding.
+Use `pygoose.connect(flock="analytics")` inside a [local Flock context](../../guide/cluster/provisioning.md#run-a-local-flock). Alternatively pass a `compute` mapping to resolve the name explicitly against a URL, remote session or provider. Unknown names fail before any query. Configure credentials, server workspace and connection options on the binding.
 
 The session supports `sql`, `execute`, `submit`, `resume`, `session`, `cursor`, `progress`, `cancel` and `close`. Call `db.resume(**job.reference)` while the original coordinator retains the result. Closing a borrowed session leaves the Flock alive. Closing the anonymous owner also ends access for child sessions.
 
 `pygoose.Flock(name=None, *, threads=None, memory_limit=None, profile=None, min_workers=0, max_workers=0, provider=None, idle_secs=60)` manages a compute pool configured with physical per-node limits (`threads`, `memory_limit`, or a recommended `profile` such as `"dev"` / `"small"`) and elasticity (`min_workers`, `max_workers`, `idle_secs`). Pass the object or its name to `pygoose.connect(flock=...)` or call `pool.connect()`; clients can also join a CLI-started Flock directly by name (`pygoose.connect(flock="<cli-flock>")`).
 
-Use `pygoose.compute.profiles(provider=...)` to list recommended physical profiles. The default local provider uses [the CLI profile resolver](/reference/cli#goose-flock-profiles). Local limits apply to engine execution and do not reserve physical memory or processors.
+Use `pygoose.compute.profiles(provider=...)` to list recommended physical profiles. The default local provider uses [the CLI profile resolver](../cli.md#goose-flock-profiles). Local limits apply to engine execution and do not reserve physical memory or processors.
 
 A custom `pygoose.flock.Provisioner` supplies `profiles()` and resolves each request with `resolve(profile=..., threads=..., memory_limit=..., min_workers=..., max_workers=...)` returning `NodeLimits`. The first query calls `start(spec)` with the resolved physical spec (`FlockSpec`). Return a `RunningFlock` with a reader session, coordinator ID, and worker count. Its liveness check must never restart compute. Its close method releases that incarnation.
 
@@ -48,7 +48,7 @@ A custom `pygoose.flock.Provisioner` supplies `profiles()` and resolves each req
 
 ### Catalog placement
 
-Set `compute` on an embedded database to map [remote catalog connections](/reference/workspace-dsl#read-local-and-remote-catalogs-in-one-session) to HTTP(S) URLs, authenticated `RemoteSession` objects or providers from `pygoose.compute`. Child sessions inherit the mapping. Each routed statement gets a separate session with the target's credentials, TLS options and workspace.
+Set `compute` on an embedded database to map [remote catalog connections](../workspace-dsl.md#read-local-and-remote-catalogs-in-one-session) to HTTP(S) URLs, authenticated `RemoteSession` objects or providers from `pygoose.compute`. Child sessions inherit the mapping. Each routed statement gets a separate session with the target's credentials, TLS options and workspace.
 
 | Provider API | Contract |
 | --- | --- |
@@ -57,9 +57,9 @@ Set `compute` on an embedded database to map [remote catalog connections](/refer
 | `OnDemandCompute(start)` | Share one lazy target across databases. The zero-argument factory returns a context manager yielding a ready session. Concurrent first reads serialize startup. After a failed start a new query may retry. |
 | `OnDemandCompute.close()` | Exit the factory context once. The provider cannot reopen. Closing a database leaves the provider and other databases intact. |
 
-Providers are trusted application objects. They receive no SQL, parameters or workspace declarations. They own resource cleanup. Keep the provider open for as long as jobs or result streams need the service. See [Open a coordinator on demand](/guide/cluster/provisioning#open-a-coordinator-on-demand).
+Providers are trusted application objects. They receive no SQL, parameters or workspace declarations. They own resource cleanup. Keep the provider open for as long as jobs or result streams need the service. See [Open a coordinator on demand](../../guide/cluster/provisioning.md#open-a-coordinator-on-demand).
 
-With this mapping, pass one statement per parameterized call or asynchronous submission. Each unparameterized script statement is routed independently. Use `EXPLAIN PLACEMENT` to inspect the destination offline. See [the end-to-end example](/guide/embed/python#run-local-and-remote-queries-in-one-connection).
+With this mapping, pass one statement per parameterized call or asynchronous submission. Each unparameterized script statement is routed independently. Use `EXPLAIN PLACEMENT` to inspect the destination offline. See [the end-to-end example](../../guide/embed/python.md#run-local-and-remote-queries-in-one-connection).
 
 ### Execution, Workspace & Arrow Registration Methods
 
@@ -71,7 +71,7 @@ The methods below are available identically on both `Database` (delegating to it
 | `submit(sql, params=None)` | `Job` | Runs local SQL on a background thread or submits a remote read to its named coordinator. |
 | `resume(compute, job_id, *, coordinator_id)` | `Job` | Reopen a retained job with `db.resume("sg", **job.reference)`. |
 | `cursor()` | `Cursor` | Creates a DB-API 2.0 row cursor bound to this database or session. |
-| `apply_workspace(workspace)` | `None` | Applies [Workspace DSL](/reference/workspace-dsl) text, a `Path` to a `Goosefile`, or a workspace `dict` (including `mount`, `unmount`, `secret`, `use`, and `set`). `read_only=True` enforces `RemoteUntrusted` posture rules. |
+| `apply_workspace(workspace)` | `None` | Applies [Workspace DSL](../workspace-dsl.md) text, a `Path` to a `Goosefile`, or a workspace `dict` (including `mount`, `unmount`, `secret`, `use`, and `set`). `read_only=True` enforces `RemoteUntrusted` posture rules. |
 | `import_arrow_stream(name, obj)` / `register(name, obj)` | `None` | Registers an Arrow C Stream (`__arrow_c_stream__`), Arrow C Array (`__arrow_c_array__`), `pyarrow` Table/RecordBatch/Array, `Polars` DataFrame/LazyFrame, or `pandas` DataFrame/Series (`__dataframe__`) as a named session table. |
 | `progress()` | `dict[str, int \| str]` | Atomic snapshot containing `phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`, and `remaining_table_bytes` (`None` when unlimited). |
 | `cancel()` | `None` | Thread-safe, lock-free cancellation of the currently running statement on this session. |
@@ -81,14 +81,14 @@ The methods below are available identically on both `Database` (delegating to it
 
 ## Worker provisioning
 
-`RemoteSession.provisioning_plan(*, coordinator_id=None)` returns a `ProvisioningPlan` from the [admin API](/reference/api/protocols-and-console). The current Python source includes `pygoose.provisioning` for writing external controllers. It has no cloud SDK dependencies.
+`RemoteSession.provisioning_plan(*, coordinator_id=None)` returns a `ProvisioningPlan` from the [admin API](../api/protocols-and-console.md). The current Python source includes `pygoose.provisioning` for writing external controllers. It has no cloud SDK dependencies.
 
 | Type or method | Contract |
 | --- | --- |
 | `ProvisioningPlan` | Immutable coordinator ID, desired count, minimum, maximum and a tuple of registrations. |
 | `Registration` | Worker ID, generation string, state and a boolean release decision. |
 | `Allocation(slot, worker_id, resource_id, stopping=False)` | One resource known to the provider. Use a unique non-negative integer slot per live allocation. Retain a stopping resource until termination is confirmed. |
-| `WorkerProvider` | Protocol for inventory, idempotent creation and targeted release. See [adapter responsibilities](/guide/cluster/provisioning). |
+| `WorkerProvider` | Protocol for inventory, idempotent creation and targeted release. See [adapter responsibilities](../../guide/cluster/provisioning.md). |
 | `WorkerController(session, provider, *, max_workers)` | Serializes reconciliations on this controller and pins the first coordinator ID. The lower of the coordinator and controller limits caps new starts. Only explicit release decisions can trigger stops. |
 | `controller.reconcile()` | Reads a fresh plan and inventory, validates ownership records, requests changes and returns the observed plan. Exceptions propagate. After an ambiguous failure, call again to reconcile against current state. |
 

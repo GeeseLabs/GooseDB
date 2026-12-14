@@ -113,7 +113,7 @@ goose job --config client.toml --connection sg result "$job_id" --format jsonl
 
 ## 换成自己的数据
 
-- 在服务端 [Goosefile](/zh/reference/workspace-dsl) 挂载实际的 Iceberg 或对象存储目录，并授权读取。只有当表名和列名匹配时，示例 SQL 才能原样复用。客户端的本地文件不会自动上传。
-- 在客户端配置 [HTTPS 和访问令牌](/zh/guide/cluster/security-and-deployment)。Python 可将已认证的远端连接传给 [`compute`](/zh/guide/embed/python)。CLI 可在 `[connection.sg]` 下配置 `token_file`。
+- 在服务端 [Goosefile](../reference/workspace-dsl.md) 挂载实际的 Iceberg 或对象存储目录，并授权读取。只有当表名和列名匹配时，示例 SQL 才能原样复用。客户端的本地文件不会自动上传。
+- 在客户端配置 [HTTPS 和访问令牌](./cluster/security-and-deployment.md)。Python 可将已认证的远端连接传给 [`compute`](./embed/python.md)。CLI 可在 `[connection.sg]` 下配置 `token_file`。
 - 一条远端只读语句只能使用同一个计算目标。混用本地表、不同远端或向远端挂载写入时，客户端会拒绝请求。要与本地数据关联，先像上面一样明确取回所需的行。
-- 要验证 Worker 是否真的启动，回到仓库根目录运行 `python3 scripts/verify-provisioning.py`。这个[本机扩缩容测试](/zh/guide/cluster/coordinator-and-workers)使用独立的临时服务，验证 Worker 从零增加到两个，再回到零。
+- 要验证 Worker 是否真的启动，回到仓库根目录运行 `python3 scripts/verify-provisioning.py`。这个[本机扩缩容测试](./cluster/coordinator-and-workers.md)使用独立的临时服务，验证 Worker 从零增加到两个，再回到零。

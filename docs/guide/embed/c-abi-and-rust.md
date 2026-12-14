@@ -73,7 +73,7 @@ docker build --target cabi --output dist .   # exports Linux libgoose_dataframe.
 
 ### Workspace input
 
-Both `GooseDbOptions.workspace_dsl` and `goose_session_apply_workspace` accept inline DSL. For a file, pass a UTF-8 JSON object containing the original source and the absolute directory containing the file, for example `{"dsl":"mount lake iceberg \"./warehouse\"","base_dir":"/project"}`. File inputs follow the [Goosefile rules](/reference/workspace-dsl). The caller's existing path restrictions still apply.
+Both `GooseDbOptions.workspace_dsl` and `goose_session_apply_workspace` accept inline DSL. For a file, pass a UTF-8 JSON object containing the original source and the absolute directory containing the file, for example `{"dsl":"mount lake iceberg \"./warehouse\"","base_dir":"/project"}`. File inputs follow the [Goosefile rules](../../reference/workspace-dsl.md). The caller's existing path restrictions still apply.
 
 ### Minimal C11 Example
 
@@ -138,4 +138,4 @@ int main(void) {
 
 ## Full C11 Specification
 
-See [C11 ABI (`goose.h`)](/reference/clients/c-abi) for the complete 12-function signature table, struct field layouts, thread-safety rules, and Arrow C Data Interface ownership guarantees.
+See [C11 ABI (`goose.h`)](../../reference/clients/c-abi.md) for the complete 12-function signature table, struct field layouts, thread-safety rules, and Arrow C Data Interface ownership guarantees.

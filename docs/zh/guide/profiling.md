@@ -48,7 +48,7 @@ EXPLAIN ANALYZE VERBOSE CALL sample_query('market', 1);
 goose sql --profile --export operators.html "SELECT COUNT(*) FROM sample.tpch.lineitem"
 ```
 
-如果查询在远程 Worker 集群上执行，双击打开生成的 HTML 文件并切换到 **Critical path** 视图，即可查看跨 Stage 的关键路径以及 **Saved at 2×** 估算（预测若将某一 Stage 组提速一倍，整体最终响应可提前多少毫秒返回，同时通过 **Show all groups** 识别限制收益的并行分支）。原理详见 [可观测性架构 (EN)](/architecture/observability#critical-path-and-counterfactuals)。
+如果查询在远程 Worker 集群上执行，双击打开生成的 HTML 文件并切换到 **Critical path** 视图，即可查看跨 Stage 的关键路径以及 **Saved at 2×** 估算（预测若将某一 Stage 组提速一倍，整体最终响应可提前多少毫秒返回，同时通过 **Show all groups** 识别限制收益的并行分支）。原理详见 [可观测性架构 (EN)](../../architecture/observability.md#critical-path-and-counterfactuals)。
 
 ### `goose profile` 进程级时间线与 CPU 调用栈采集
 
@@ -96,4 +96,4 @@ GOOSE_FLOW_SAMPLE_MS=20 GOOSE_FLOW_SAMPLE_OUT=trace.jsonl \
 - **算子累计流量帧（`op: "n0"..`）**：记录每个物理算子节点的累计 `rows_in`、`rows_out`、`bytes_in` 与 `bytes_out`（其中 `ParquetScan` 的 `bytes_in` 为实际扫描的压缩字节数，其余非扫描算子满足输入等于子节点输出之和）。
 - **Worker 资源与逐线程热度帧（`op: null`）**：记录实时 `MemoryPool` 预留内存 `mem_bytes`、实时磁盘落盘量 `disk_bytes`、累计对象存储读取量 `s3_bytes_read`、预取队列驻留字节 `prefetch_bytes`、整体 CPU 繁忙度 `cpu_busy`，以及每个 OS 线程在当前采样窗口内的繁忙度与正在执行的算子 ID（`threads`）。
 
-录制完成后，在浏览器中打开 **[执行数据流回放](/zh/benchmarks/flow)** 页面，将本地的 `trace.jsonl` 直接拖入页面（或点击文件选择器加载），即可离线同步回放算子数据流 DAG 的瞬时边宽吞吐率、存储与内存池水位时间轴以及逐线程算子热度分布。
+录制完成后，在浏览器中打开 **[执行数据流回放](../benchmarks/flow.md)** 页面，将本地的 `trace.jsonl` 直接拖入页面（或点击文件选择器加载），即可离线同步回放算子数据流 DAG 的瞬时边宽吞吐率、存储与内存池水位时间轴以及逐线程算子热度分布。

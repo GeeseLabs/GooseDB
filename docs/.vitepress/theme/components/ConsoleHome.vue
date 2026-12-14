@@ -566,6 +566,24 @@ async function copyExample() {
       </div>
     </section>
 
+    <!-- Construction Notice Band -->
+    <section class="home-section construction-section" aria-label="Under Ultra-Fast Construction">
+      <figure class="construction-card">
+        <img
+          :src="withBase('/under-construction.jpg')"
+          :alt="
+            isZh
+              ? 'GooseDB 高速施工中：戴安全帽的鹅提醒当前处于实验阶段，暂勿用于生产环境'
+              : 'GooseDB is Building Fast — Under Ultra-Fast Construction, do not deploy to production yet'
+          "
+          class="construction-img"
+          width="1280"
+          height="720"
+          loading="eager"
+        />
+      </figure>
+    </section>
+
     <!-- Band 2: Interactive Code Workbench -->
     <section class="home-section workbench-section" aria-labelledby="examples-heading">
       <div class="section-head">
@@ -873,3 +891,25 @@ async function copyExample() {
     </footer>
   </div>
 </template>
+
+<style scoped>
+.construction-section {
+  padding-top: 1.5rem;
+  padding-bottom: 0.5rem;
+}
+
+.construction-card {
+  margin: 0 auto;
+  max-width: 960px;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  box-shadow: 0 12px 32px rgba(11, 15, 23, 0.16);
+}
+
+.construction-img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+</style>

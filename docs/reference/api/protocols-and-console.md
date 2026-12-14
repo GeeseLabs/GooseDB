@@ -98,7 +98,7 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `GET /api/v1/cluster` | Introspection | `cluster:admin` | Worker registrations, sandbox posture, object cache diagnostics (`cache`) and pool metrics (`autoscaler`) |
 | `GET /api/v1/workers/{id}?after={seq}` | Introspection | `cluster:admin` | Slot occupancy, WFQ drivers and events after an optional sequence number |
 | `PATCH /api/v1/workers/{id}` | Admin | `cluster:admin` | Send `{"state":"draining"}` to stop new assignments. Include the observed `generation` to target a specific registration |
-| `GET /api/v1/cluster/autoscaler` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](/guide/cluster/provisioning) |
+| `GET /api/v1/cluster/autoscaler` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](../../guide/cluster/provisioning.md) |
 | `/api/v1/internal/worker/*` | Internal | Cluster token (`--cluster-token-file`) | Worker bootstrap, registration, WebSocket control channel (`/channel`), heartbeat, internal drain |
 
 Send JSON request bodies with `Content-Type: application/json`. Browser writes require a matching or explicitly allowed origin. Worker updates accept a generation as an unsigned integer or the decimal string from the cluster snapshot. A stale generation returns HTTP 404. Unsupported states return HTTP 400 with `invalid_sql`.
@@ -177,7 +177,7 @@ The six scopes are independent. Writes that read tables require both query scope
 
 The reload endpoint applies the usual Origin and Host checks. Success returns HTTP 200 with counts such as `{"reloaded":true,"mounts":2,"static_tokens":3,"cluster_tokens":2}`. Invalid configuration returns 400 and retains the active generation. An embedded coordinator without a reload callback returns 409.
 
-Unix `SIGHUP` invokes the same reload. For dual-key rotation, supply one key per line in `--cluster-token-file` or use the ordered TOML list `[auth].cluster_token_files`. The first key is primary. See [rotation steps](/guide/cluster/security-and-deployment#rotate-cluster-keys-and-reload-configuration).
+Unix `SIGHUP` invokes the same reload. For dual-key rotation, supply one key per line in `--cluster-token-file` or use the ordered TOML list `[auth].cluster_token_files`. The first key is primary. See [rotation steps](../../guide/cluster/security-and-deployment.md#rotate-cluster-keys-and-reload-configuration).
 
 ### Unauthenticated Local Notebook Writes (`Origin` Policy)
 

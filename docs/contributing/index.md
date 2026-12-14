@@ -34,7 +34,7 @@ Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and u
 
 ## Documentation & Release Notes
 
-- Follow the [Documentation Style Guide](/contributing/doc-style) when editing guides, reference pages, architecture docs, or [CHANGELOG.md](https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md).
+- Follow the [Documentation Style Guide](./doc-style.md) when editing guides, reference pages, architecture docs, or [CHANGELOG.md](https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md).
 - To preview or build the documentation site locally:
 
 ```sh
@@ -44,4 +44,4 @@ npm --prefix docs run build
 node docs/scripts/check-blog.mjs
 ```
 
-- See [Architecture](/architecture/) and [Crate boundaries](/architecture/crates) before adding dependencies across workspace crates.
+- See [Architecture](../architecture/index.md) and [Crate boundaries](../architecture/crates.md) before adding dependencies across workspace crates.

@@ -1,6 +1,6 @@
 # Coordinator service and CLI
 
-The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them on workers and stores their results. It lives in `goose-control` and is started with `goose serve`. A coordinator keeps jobs in memory and treats workers as interchangeable, so several coordinators can run side by side. How a job runs on workers is in [Distributed execution](distributed.md). User guides: [Coordinator and workers](/guide/cluster/coordinator-and-workers), [Protocols and console](/reference/api/protocols-and-console).
+The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them on workers and stores their results. It lives in `goose-control` and is started with `goose serve`. A coordinator keeps jobs in memory and treats workers as interchangeable, so several coordinators can run side by side. How a job runs on workers is in [Distributed execution](distributed.md). User guides: [Coordinator and workers](../guide/cluster/coordinator-and-workers.md), [Protocols and console](../reference/api/protocols-and-console.md).
 
 ## The `goose` CLI
 
@@ -79,11 +79,11 @@ Authentication and request guards are in [Security](security.md).
 
 Coordinators run active-active. Workers are provisioned either by hand (`manual`) or by calling out to a webhook (`webhook`). Each coordinator identifies itself with the `X-Goose-Coordinator-Id` header.
 
-The [worker plan](/guide/cluster/provisioning) combines membership and admission state under the pool lock. The pool withholds release permission while a draining worker holds a query slot or a maintenance lease, even between tasks. External providers own resource identity, startup and termination. A new process joins through normal registration and health checks.
+The [worker plan](../guide/cluster/provisioning.md) combines membership and admission state under the pool lock. The pool withholds release permission while a draining worker holds a query slot or a maintenance lease, even between tasks. External providers own resource identity, startup and termination. A new process joins through normal registration and health checks.
 
 An administrator can send `POST /api/v1/cluster/reload`. Unix `SIGHUP` invokes the same callback. The coordinator stages the Goosefile, secrets, static token table and cluster keys before publishing a generation under one write lock. Each HTTP request pins a generation before authentication. In-flight jobs keep their workspace, and invalid input leaves the active generation intact.
 
-During rotation, `--cluster-token-file` accepts one key per line, with the primary first. The ordered TOML alternative is `[auth].cluster_token_files`. Outbound connections use the primary. HTTP and direct RPC listeners accept all configured keys. [Rotate keys](/guide/cluster/security-and-deployment#rotate-cluster-keys-and-reload-configuration) by rolling workers through the overlap period.
+During rotation, `--cluster-token-file` accepts one key per line, with the primary first. The ordered TOML alternative is `[auth].cluster_token_files`. Outbound connections use the primary. HTTP and direct RPC listeners accept all configured keys. [Rotate keys](../guide/cluster/security-and-deployment.md#rotate-cluster-keys-and-reload-configuration) by rolling workers through the overlap period.
 
 ## Authorization
 

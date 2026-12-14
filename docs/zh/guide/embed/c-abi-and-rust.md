@@ -85,7 +85,7 @@ docker build --target cabi --output dist .
 
 ### 工作区输入
 
-`GooseDbOptions.workspace_dsl` 和 `goose_session_apply_workspace` 都支持直接传入 DSL。加载文件时，传入包含原文和文件所在目录绝对路径的 UTF-8 JSON 对象，例如 `{"dsl":"mount lake iceberg \"./warehouse\"","base_dir":"/project"}`。引擎按 [Goosefile 文件规则](/zh/reference/workspace-dsl) 解析，调用方原有的路径访问限制仍然生效。
+`GooseDbOptions.workspace_dsl` 和 `goose_session_apply_workspace` 都支持直接传入 DSL。加载文件时，传入包含原文和文件所在目录绝对路径的 UTF-8 JSON 对象，例如 `{"dsl":"mount lake iceberg \"./warehouse\"","base_dir":"/project"}`。引擎按 [Goosefile 文件规则](../../reference/workspace-dsl.md) 解析，调用方原有的路径访问限制仍然生效。
 
 ### 结构化 JSON 错误（`goose_session_last_error_json`）
 
@@ -177,4 +177,4 @@ int main(void) {
 }
 ```
 
-各结构体字段偏移、Arrow 格式字符串映射与链接参数详表请参阅 [C11 ABI 参考 (EN)](/reference/clients/c-abi)。
+各结构体字段偏移、Arrow 格式字符串映射与链接参数详表请参阅 [C11 ABI 参考 (EN)](../../../reference/clients/c-abi.md)。

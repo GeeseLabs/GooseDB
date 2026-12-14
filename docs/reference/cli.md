@@ -205,7 +205,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 
 ## Interactive REPL Dot-Commands
 
-Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or positional SQL. Enter [Workspace DSL](/reference/workspace-dsl) statements (`mount`, `unmount`, `secret`, `use`, `set`, `unset`) inline at the prompt.
+Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or positional SQL. Enter [Workspace DSL](./workspace-dsl.md) statements (`mount`, `unmount`, `secret`, `use`, `set`, `unset`) inline at the prompt.
 
 | Group | Command | Aliases | Behavior |
 | --- | --- | --- | --- |

@@ -20,7 +20,7 @@ next:
   link: /blog/2026/single-node-performance
 ---
 
-In [Giving a query a heart monitor](/blog/2026/query-heart-monitor), the Q9 CPU curve had a flat stretch: CPU busy sat at about 6%, which is almost exactly 1/16. One core out of sixteen was working.
+In [Giving a query a heart monitor](./query-heart-monitor.md), the Q9 CPU curve had a flat stretch: CPU busy sat at about 6%, which is almost exactly 1/16. One core out of sixteen was working.
 
 An aggregate curve tells you how busy the machine is. It can't tell you who is busy, or on whose behalf. In that post we found the cause by reading code, guessing, and checking, and traced it to a single-threaded scan while an aggregation was being prepared. This time we wanted the chart to answer the question directly, so the flow replay gained a per-thread CPU heat map. Below, the same Q9 is drawn twice from two real traces, once before the fix and once after.
 
@@ -77,7 +77,7 @@ Sampling is off by default and only starts when both environment variables are s
 GOOSE_FLOW_SAMPLE_MS=20 GOOSE_FLOW_SAMPLE_OUT=q9.flow.jsonl goose sql < q9.sql
 ```
 
-Per-thread data is only recorded for local execution on platforms where thread CPU clocks are available (64-bit Linux and macOS). Elsewhere the `threads` field is simply omitted and the heat map does not appear. Once you have a file, open the [execution flow replay](/benchmarks/flow) and drop the `.jsonl` onto the page, or use "Load .jsonl".
+Per-thread data is only recorded for local execution on platforms where thread CPU clocks are available (64-bit Linux and macOS). Elsewhere the `threads` field is simply omitted and the heat map does not appear. Once you have a file, open the [execution flow replay](../../benchmarks/flow.md) and drop the `.jsonl` onto the page, or use "Load .jsonl".
 
 The aggregate curve tells you something is wrong; the heat map tells you who. Both traces from this post are also presets in the replay, so you can compare them side by side there.
 

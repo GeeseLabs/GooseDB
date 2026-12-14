@@ -5,7 +5,7 @@ description: Step-by-step instructions and repository scripts to reproduce the p
 
 # Reproduce Benchmarks
 
-Everything needed to reproduce the [SF100 comparison chart](/benchmarks/) between GooseDB and DuckDB `2.0.1` lives in `scripts/bench/` and runs locally without external services.
+Everything needed to reproduce the [SF100 comparison chart](./index.md) between GooseDB and DuckDB `2.0.1` lives in `scripts/bench/` and runs locally without external services.
 
 ## 1. Check out the measured revision and install both engines
 

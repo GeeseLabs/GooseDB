@@ -5,7 +5,7 @@ description: Everyday workflow with the goose CLI — subcommands, SQL shorthand
 
 # CLI & Interactive REPL
 
-The single `goose` binary runs local in-process SQL, connects to remote coordinators, validates `Goosefile` workspaces, profiles queries, and hosts stateless coordinator and worker nodes. Build `goose` from source with Rust `1.98.0+` (see [Installation & Platforms](/guide/installation)).
+The single `goose` binary runs local in-process SQL, connects to remote coordinators, validates `Goosefile` workspaces, profiles queries, and hosts stateless coordinator and worker nodes. Build `goose` from source with Rust `1.98.0+` (see [Installation & Platforms](./installation.md)).
 
 ## Subcommands & Shorthands
 
@@ -94,7 +94,7 @@ Pass `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-dir` on any lo
 
 Client defaults can also live in `~/.config/goose/config.toml` or `./goose.toml` (inspect effective values with `goose config show`).
 
-- Full subcommand flag and TOML reference: [CLI Subcommands, Flags & TOML](/reference/cli)
-- Memory limits, object caching, and disk spill: [Memory Budgets, Cache & Spill](/guide/caching-and-spill)
-- `EXPLAIN ANALYZE`, `goose profile`, and flow traces: [Profiling & Observability](/guide/profiling)
-- Coordinator and worker JSON stderr logs: [Operations Runbook](/guide/cluster/operations-runbook)
+- Full subcommand flag and TOML reference: [CLI Subcommands, Flags & TOML](../reference/cli.md)
+- Memory limits, object caching, and disk spill: [Memory Budgets, Cache & Spill](./caching-and-spill.md)
+- `EXPLAIN ANALYZE`, `goose profile`, and flow traces: [Profiling & Observability](./profiling.md)
+- Coordinator and worker JSON stderr logs: [Operations Runbook](./cluster/operations-runbook.md)

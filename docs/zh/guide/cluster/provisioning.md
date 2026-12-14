@@ -16,7 +16,7 @@ source: /guide/cluster/provisioning
 
 ## 在本机运行共享 Flock
 
-[Flock](/zh/architecture/compute-control-plane) 是共享的托管计算池，把**算力运维**与**客户端使用**彻底分开：运维/平台负责启停、定容和弹性扩缩容；任意一只本地 Goose（CLI 或 Python）随时可以加入一个 Flock 执行查询、预览或二次钻取保留结果，用完即离开，不绑死计算池生命周期。
+[Flock](../../architecture/compute-control-plane.md) 是共享的托管计算池，把**算力运维**与**客户端使用**彻底分开：运维/平台负责启停、定容和弹性扩缩容；任意一只本地 Goose（CLI 或 Python）随时可以加入一个 Flock 执行查询、预览或二次钻取保留结果，用完即离开，不绑死计算池生命周期。
 
 本机开发或单机隔离时，可以用 `goose flock` 管理一个共享本地 Flock：
 
@@ -89,9 +89,9 @@ with OnDemandCompute(open_reader) as pool:
 
 如果需要临时算力，可以将 `open_reader` 换成一个上下文管理器，负责启动进程、等待就绪、交付查询会话，在退出时回收进程。多个会话并发发起首次查询时只启动一次。关闭嵌入式数据库不会关闭提供方，读取结果之前请保留外层上下文。
 
-这个提供方在当前进程中管理一个实例。需要跨进程查找实例时，按[接口说明](/reference/clients/python#catalog-placement)实现两个方法。作业引用只包含作业 ID 和 Coordinator ID。原实例重启或结果被淘汰后，引用就会失效。
+这个提供方在当前进程中管理一个实例。需要跨进程查找实例时，按[接口说明](../../../reference/clients/python.md#catalog-placement)实现两个方法。作业引用只包含作业 ID 和 Coordinator ID。原实例重启或结果被淘汰后，引用就会失效。
 
-用带 `query:read` 权限的[只读令牌](/zh/guide/cluster/security-and-deployment)读取服务端目录时，写出完整表名。覆盖工作区设置（例如 `use prod`）需要 `workspace:override` 权限。每次 HTTP 请求前都会调用令牌函数，可以为同一身份轮换凭据。基础设施凭据和 Worker 注册密钥留在运维侧。
+用带 `query:read` 权限的[只读令牌](./security-and-deployment.md)读取服务端目录时，写出完整表名。覆盖工作区设置（例如 `use prod`）需要 `workspace:override` 权限。每次 HTTP 请求前都会调用令牌函数，可以为同一身份轮换凭据。基础设施凭据和 Worker 注册密钥留在运维侧。
 
 ## 先在本机验证
 
@@ -144,7 +144,7 @@ python3 scripts/verify-k8s-provisioning.py --context orbstack
 
 | 算力服务支持的操作 | 接入方式 |
 | --- | --- |
-| 设置副本总数 | 用 [容量计划](/reference/api/protocols-and-console) 中的 `desired_workers` 作为目标总数。接入前确认平台能够在终止实例前完成排空。 |
+| 设置副本总数 | 用 [容量计划](../../../reference/api/protocols-and-console.md) 中的 `desired_workers` 作为目标总数。接入前确认平台能够在终止实例前完成排空。 |
 | 启动或停止指定实例 | 读取 `GET /api/v1/cluster/autoscaler`。每个实例运行一个 Worker，通过下表中的三个操作管理实例。 |
 | 接收 webhook | 用通知唤醒控制器，每次重新拉取计划。保留周期轮询，因为任务结束或实例启动失败时，目标总数可能不变。 |
 
@@ -172,4 +172,4 @@ def run_controller(admin, provider, stopping):
 
 控制器将启动中的实例与已注册的 Worker 按 ID 去重。其他来源的健康 Worker 也能满足需求，但控制器只释放自己拥有的实例。正在终止的实例仍占用容量上限。只有 `releasable=true` 才表示当前注册已排空，且没有活跃任务、查询租约或维护租约。
 
-生产适配器需要记录已接受但尚未出现在云端清单的请求，并处理启动超时、失败和控制器重启。调用超时后，用原键重试。新一轮先获取最新计划和完整清单。参考 [Python 接口](/reference/clients/python) 和[调度原因](/zh/guide/cluster/coordinator-and-workers)。
+生产适配器需要记录已接受但尚未出现在云端清单的请求，并处理启动超时、失败和控制器重启。调用超时后，用原键重试。新一轮先获取最新计划和完整清单。参考 [Python 接口](../../../reference/clients/python.md) 和[调度原因](./coordinator-and-workers.md)。

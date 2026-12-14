@@ -49,7 +49,7 @@ GooseDB 在所有运行形态下共用同一套 SQL 绑定器、优化器与向�
 
 GooseDB 并非每条都更快：共有 **18 条查询慢于 DuckDB 2.0.1**，其中 8 条慢了 10% 以上且差距超过 100 ms（`DS75`、`Q01`、`DS04`、`DS74`、`DS02`、`DS11`、`DS47`、`DS39`）。
 
-查看 [SF100 基准测试](/zh/benchmarks/) 浏览全部 121 条逐条交互图表，或通过 [复现指南](/zh/benchmarks/reproduce) 运行仓库中的 `scripts/bench/paired_cold.py`。
+查看 [SF100 基准测试](../../benchmarks/index.md) 浏览全部 121 条逐条交互图表，或通过 [复现指南](../../benchmarks/reproduce.md) 运行仓库中的 `scripts/bench/paired_cold.py`。
 
 ## 0.1 版本的当前边界
 
@@ -78,4 +78,4 @@ cargo build --locked --release -p goose-cli
 ./target/release/goose "CALL tpch(6)"
 ```
 
-继续阅读 [快速上手](/zh/guide/quickstart)、[文档总览](/zh/guide/)，或浏览英文 [Reference](/reference/) 与 [Architecture](/architecture/)。
+继续阅读 [快速上手](../../guide/quickstart.md)、[文档总览](../../guide/index.md)，或浏览英文 [Reference](../../../reference/index.md) 与 [Architecture](../../../architecture/index.md)。
