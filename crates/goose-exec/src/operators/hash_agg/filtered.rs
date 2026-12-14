@@ -73,6 +73,146 @@ impl Value {
             _ => None,
         }
     }
+
+    #[inline]
+    pub(super) fn i64_at(&self, row: usize) -> Option<Option<i64>> {
+        let (column, row) = match self {
+            Self::Column(v) => match v.decoded_row(row) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+            Self::Literal(ScalarValue::Int64(v)) => return Some(Some(*v)),
+            Self::Literal(ScalarValue::Null(_)) => return Some(None),
+            Self::Literal(_) => return None,
+            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+        };
+        match column {
+            Vector::Flat(FlatVector::Int64 { values, .. }) => Some(Some(values[row])),
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Int64(v) => Some(Some(*v)),
+                ScalarValue::Null(_) => Some(None),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn i32_at(&self, row: usize) -> Option<Option<i32>> {
+        let (column, row) = match self {
+            Self::Column(v) => match v.decoded_row(row) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+            Self::Literal(ScalarValue::Int32(v)) => return Some(Some(*v)),
+            Self::Literal(ScalarValue::Null(_)) => return Some(None),
+            Self::Literal(_) => return None,
+            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+        };
+        match column {
+            Vector::Flat(FlatVector::Int32 { values, .. }) => Some(Some(values[row])),
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Int32(v) => Some(Some(*v)),
+                ScalarValue::Null(_) => Some(None),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn exact_f64_at(&self, row: usize) -> Option<Option<f64>> {
+        let (column, row) = match self {
+            Self::Column(v) => match v.decoded_row(row) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+            Self::Literal(ScalarValue::Float64(v)) => return Some(Some(*v)),
+            Self::Literal(ScalarValue::Null(_)) => return Some(None),
+            Self::Literal(_) => return None,
+            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+        };
+        match column {
+            Vector::Flat(FlatVector::Float64 { values, .. }) => Some(Some(values[row])),
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Float64(v) => Some(Some(*v)),
+                ScalarValue::Null(_) => Some(None),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn float_f64_at(&self, row: usize) -> Option<Option<f64>> {
+        let (column, row) = match self {
+            Self::Column(v) => match v.decoded_row(row) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+            Self::Literal(ScalarValue::Float64(v)) => return Some(Some(*v)),
+            Self::Literal(ScalarValue::Float32(v)) => return Some(Some(f64::from(*v))),
+            Self::Literal(ScalarValue::Null(_)) => return Some(None),
+            Self::Literal(_) => return None,
+            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+        };
+        match column {
+            Vector::Flat(FlatVector::Float64 { values, .. }) => Some(Some(values[row])),
+            Vector::Flat(FlatVector::Float32 { values, .. }) => Some(Some(f64::from(values[row]))),
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Float64(v) => Some(Some(*v)),
+                ScalarValue::Float32(v) => Some(Some(f64::from(*v))),
+                ScalarValue::Null(_) => Some(None),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn numeric_f64_at(&self, row: usize) -> Option<Option<f64>> {
+        let (column, row) = match self {
+            Self::Column(v) => match v.decoded_row(row) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+            Self::Literal(ScalarValue::Null(_)) => return Some(None),
+            Self::Literal(v) => return super::scalar_as_f64(v).map(Some),
+            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
+                Some(pair) => pair,
+                None => return Some(None),
+            },
+        };
+        match column {
+            Vector::Flat(FlatVector::Float64 { values, .. }) => Some(Some(values[row])),
+            Vector::Flat(FlatVector::Float32 { values, .. }) => Some(Some(f64::from(values[row]))),
+            Vector::Flat(FlatVector::Int64 { values, .. }) => Some(Some(values[row] as f64)),
+            Vector::Flat(FlatVector::Int32 { values, .. }) => Some(Some(f64::from(values[row]))),
+            Vector::Flat(FlatVector::Int16 { values, .. }) => Some(Some(f64::from(values[row]))),
+            Vector::Flat(FlatVector::Int8 { values, .. }) => Some(Some(f64::from(values[row]))),
+            Vector::Flat(FlatVector::UInt64 { values, .. }) => Some(Some(values[row] as f64)),
+            Vector::Flat(FlatVector::UInt32 { values, .. }) => Some(Some(f64::from(values[row]))),
+            Vector::Flat(FlatVector::UInt16 { values, .. }) => Some(Some(f64::from(values[row]))),
+            Vector::Flat(FlatVector::UInt8 { values, .. }) => Some(Some(f64::from(values[row]))),
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Null(_) => Some(None),
+                other => super::scalar_as_f64(other).map(Some),
+            },
+            _ => None,
+        }
+    }
 }
 
 fn zero(v: &ScalarValue) -> bool {
@@ -417,11 +557,16 @@ fn arguments_with_programs<'a>(
                     .as_ref()
                     .map(|expr| value(Some(expr), &spec.extra_type))
                     .transpose()?;
-                let order_keys = spec
-                    .ordering()
-                    .iter()
-                    .map(|s| value(Some(&s.expr), &s.expr.get_type()))
-                    .collect::<exn::Result<_, ExecError>>()?;
+                let order_keys = if matches!(spec.func, AggFunc::Mode | AggFunc::PercentileDisc)
+                    && spec.order_by.len() == 1
+                {
+                    Vec::new()
+                } else {
+                    spec.ordering()
+                        .iter()
+                        .map(|s| value(Some(&s.expr), &s.expr.get_type()))
+                        .collect::<exn::Result<_, ExecError>>()?
+                };
                 return Ok(Argument::Extended {
                     order_keys,
                     selected,
@@ -904,8 +1049,8 @@ pub(super) fn update(
                         continue;
                     }
                     let group = gids.map_or(0, |g| g[i] as usize);
-                    if order_keys.is_empty()
-                        && let AggSlot::Extended(state) = &mut slots[group]
+                    if let AggSlot::Extended(state) = &mut slots[group]
+                        && (order_keys.is_empty() || !state.needs_order_keys())
                     {
                         state.add_input(value, extra.as_ref(), row, &spec.input_type);
                         continue;
