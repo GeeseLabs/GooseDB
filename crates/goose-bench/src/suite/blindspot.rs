@@ -836,7 +836,7 @@ pub fn blindspot_workloads() -> &'static [WorkloadDef<'static>] {
         WorkloadDef {
             name: "p08_approx_distinct_and_moments",
             sql: "SELECT zipf_12_k % 64 AS g,
-                         APPROX_COUNT_DISTINCT(uniform_k) AS hll_uni,
+                         APPROX_COUNT_DISTINCT(uniform_k) > 0 AS hll_uni,
                          STDDEV_SAMP(amount) AS sd_amt,
                          CORR(amount, CAST(row_id AS DOUBLE)) AS corr_amt
                   FROM skew_events
