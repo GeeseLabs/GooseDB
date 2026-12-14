@@ -20,10 +20,13 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use super::IcebergTableSource;
+use crate::ParquetTableSource;
 use crate::iceberg::writer::IcebergTableWriter;
 use crate::iceberg::writer::PartitionConfig;
 use crate::iceberg::writer::PartitionTransform;
@@ -171,8 +174,6 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
 
     // Omit optional writer statistics to exercise readers of older snapshots.
     // Asking for a costing value must never populate the manifest cache.
-    use goose_ir::stats::Estimate;
-    use goose_ir::stats::Provenance;
     let mut older = IcebergTableSource::open("parted", &dir, None).unwrap();
     assert_eq!(
         older.estimated_row_count(),
@@ -250,6 +251,15 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
         )
         .unwrap();
         table.prepare_statistics().unwrap();
+        // Only the matching snapshot can use the Puffin sketch, independently of ranges.
+        assert_eq!(
+            table.distinct_estimate("id"),
+            expected.map(|point| Estimate::Sketch {
+                point,
+                interval: None,
+                source: Provenance::IcebergTheta { snapshot },
+            })
+        );
         assert_eq!(table.estimated_distinct_count("id"), expected);
         assert!(table.column_stats("id").is_none());
         assert_eq!(table.loaded_manifest_count(), 0);
@@ -454,11 +464,41 @@ fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
     IcebergTableWriter::write_table_v3(&dir, &schema, &[batch], None, 12, &[(0, vec![26])])
         .unwrap();
     let source = IcebergTableSource::open("r", &dir, None).unwrap();
+    let direct = ParquetTableSource::open("r", vec![dir.join("data/part-00000.parquet")]).unwrap();
+    source.prepare_statistics().unwrap();
+    direct.prepare_statistics().unwrap();
+    // Physical rows include position 26. Only the Iceberg read below applies the delete.
+    assert_eq!(
+        direct.estimated_row_count(),
+        Some(Estimate::Exact {
+            value: 72,
+            source: Provenance::ParquetFooter
+        })
+    );
+    assert_eq!(
+        source.estimated_row_count(),
+        Some(Estimate::Upper {
+            limit: 72,
+            source: Provenance::IcebergSummary
+        })
+    );
+    assert_eq!(source.row_count_upper_bound(), Some(72));
+    let tail = [col("id").gte(lit(48_i64))];
+    // Manifest pruning retains the whole file. The footer can exclude four groups.
+    assert_eq!(
+        source.estimated_scan_input_bytes(None, &tail),
+        direct.estimated_scan_input_bytes(None, &[])
+    );
+    let tail_bytes = direct.estimated_scan_input_bytes(None, &tail).unwrap();
+    assert!(tail_bytes < direct.estimated_scan_input_bytes(None, &[]).unwrap());
     for (drivers, minimum, expected_splits) in [(3, 0, 6), (4, 0, 12), (2, 48, 4), (1, 48, 2)] {
         let (tasks, stats) = source
             .plan_morsels_for_drivers(None, &[col("id").gte(lit(minimum))], &[], 8, drivers)
             .unwrap();
         assert_eq!(tasks.len(), expected_splits);
+        if minimum == 48 {
+            assert_eq!(stats.bytes_scanned, tail_bytes);
+        }
         assert_eq!(
             tasks
                 .iter()
@@ -484,34 +524,147 @@ fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
-    use parquet::file::reader::FileReader;
-    use parquet::file::reader::SerializedFileReader;
-
-    let dir = std::env::temp_dir().join(crate::new_run_id());
+fn estimate_sources() -> (tempfile::TempDir, ParquetTableSource, IcebergTableSource) {
+    let dir = tempfile::tempdir().unwrap();
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("payload", DataType::Utf8, false),
-        Field::new("unused", DataType::Int64, false),
+        Field::new("sequence", DataType::Int64, true),
     ]);
     let ids: Vec<_> = (0..2048).map(|i| ScalarValue::Int64(i % 4)).collect();
     let payload: Vec<_> = (0..2048)
         .map(|i| ScalarValue::Utf8(format!("repeated-{}", i % 8)))
         .collect();
+    let mut unique: Vec<_> = (0..2048).map(ScalarValue::Int64).collect();
+    unique[1] = ScalarValue::Null(DataType::Int64);
     let columns = vec![
         Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
         Arc::new(Vector::from_scalars(&DataType::Utf8, &payload).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Int64, &unique).unwrap()),
     ];
     let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
-    IcebergTableWriter::write_table(&dir, &schema, &[batch], None, 1024, &[]).unwrap();
-    let file = dir.join("data/part-00000.parquet");
-    let reader = SerializedFileReader::new(std::fs::File::open(&file).unwrap()).unwrap();
+    IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 1024, &[]).unwrap();
+    let file = dir.path().join("data/part-00000.parquet");
+    let direct = ParquetTableSource::open("t", vec![file]).unwrap();
+    let snapshot = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    assert_eq!(snapshot.estimated_scan_input_bytes(None, &[]), None);
+    assert_eq!(snapshot.loaded_manifest_count(), 0);
+    direct.prepare_statistics().unwrap();
+    snapshot.prepare_statistics().unwrap();
+    assert_eq!(snapshot.loaded_manifest_count(), 1);
+    (dir, direct, snapshot)
+}
+
+#[test]
+fn same_file_row_and_column_estimates() {
+    use ScalarValue::Int64;
+    use ScalarValue::Utf8;
+
+    let (_dir, direct, snapshot) = estimate_sources();
+    // The footer counts physical rows exactly. Snapshot totals bound rows after deletes.
+    for (source, rows, provenance, text_ndv) in [
+        (
+            &direct as &dyn TableSource,
+            Estimate::Exact {
+                value: 2048,
+                source: Provenance::ParquetFooter,
+            },
+            Provenance::ParquetFooter,
+            Some(8),
+        ),
+        (
+            &snapshot,
+            Estimate::Upper {
+                limit: 2048,
+                source: Provenance::IcebergSummary,
+            },
+            Provenance::ColumnRange,
+            None,
+        ),
+    ] {
+        assert_eq!(source.estimated_row_count(), Some(rows));
+        assert_eq!(source.row_count_upper_bound(), Some(2048));
+        // The integer ranges bound NDV including NULL. Only the footer has the
+        // unencoded length that bounds the string domain without a Puffin sketch.
+        for (name, min, max, nulls, limit) in [
+            ("id", Int64(0), Int64(3), 0, Some(4)),
+            ("sequence", Int64(0), Int64(2047), 1, Some(2048)),
+            (
+                "payload",
+                Utf8("repeated-0".into()),
+                Utf8("repeated-7".into()),
+                0,
+                text_ndv,
+            ),
+        ] {
+            let distinct = limit.map(|limit| Estimate::Upper {
+                limit,
+                source: provenance,
+            });
+            assert_eq!(
+                source.column_stats(name),
+                Some(goose_ir::ColumnStatistics {
+                    min_value: Some(min),
+                    max_value: Some(max),
+                    null_count: Some(nulls),
+                    distinct_count: distinct,
+                }),
+                "{name}"
+            );
+            assert_eq!(source.distinct_estimate(name), distinct);
+            assert_eq!(source.estimated_distinct_count(name), limit);
+        }
+        // A range alone supplies no frequency for a key within a nonconstant group.
+        assert_eq!(
+            source.estimated_equality_rows("id", &ScalarValue::Int64(2)),
+            None
+        );
+        assert_eq!(source.estimated_decoded_column_bytes(0), Some(2048 * 8));
+        assert_eq!(source.estimated_decoded_column_bytes(2), Some(2048 * 8));
+        assert_eq!(source.estimated_decoded_column_bytes(3), None);
+    }
+    // Only Parquet has resident row-group frequency bands at binding.
+    let outside = ScalarValue::Int64(4);
+    assert_eq!(direct.estimated_equality_rows("id", &outside), Some(0.0));
+    assert_eq!(snapshot.estimated_equality_rows("id", &outside), None);
+    assert_eq!(snapshot.parquet_footer_reads(), 0);
+}
+
+#[test]
+fn incomplete_manifest_sizes_leave_projected_input_unknown() {
+    let (_dir, direct, snapshot) = estimate_sources();
+    let id = snapshot.ice_fields[0].id;
+    {
+        let mut manifests = snapshot.manifest_cache.write();
+        let manifest = manifests
+            .get_mut(&snapshot.data_manifest_indices[0])
+            .unwrap();
+        let (tracked, _) = &mut Arc::get_mut(manifest).unwrap().data[0];
+        tracked.file.column_sizes.remove(&id);
+    }
+    // The footer still covers both columns. Only projections needing the missing
+    // size lose their manifest estimate, including a predicate-only use of id.
+    let predicate = [col("id").eq(lit(2_i64))];
+    let payload = Some(&[1][..]);
+    let size = direct.estimated_scan_input_bytes(payload, &[]).unwrap();
+    assert_eq!(
+        snapshot.estimated_scan_input_bytes(payload, &[]),
+        Some(size)
+    );
+    assert_eq!(
+        snapshot.estimated_scan_input_bytes(payload, &predicate),
+        None
+    );
+    assert_eq!(snapshot.estimated_scan_input_bytes(None, &[]), None);
+    assert_eq!(snapshot.parquet_footer_reads(), 0);
+}
+
+#[test]
+fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
+    let (_dir, direct, snapshot) = estimate_sources();
+    let groups = direct.files()[0].metadata.row_groups();
     let chunks = |cols: &[usize]| -> u64 {
-        reader
-            .metadata()
-            .row_groups()
+        groups
             .iter()
             .flat_map(|rg| {
                 cols.iter()
@@ -519,29 +672,65 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
             })
             .sum()
     };
-    let direct = crate::ParquetTableSource::open("t", vec![file]).unwrap();
-    let snapshot = IcebergTableSource::open("t", &dir, None).unwrap();
-    let predicate = [col("id").eq(lit(ScalarValue::Int64(2)))];
+    let predicate = [col("id").eq(lit(2_i64))];
+    assert!(
+        groups
+            .iter()
+            .all(|rg| rg.column(1).dictionary_page_offset().is_some())
+    );
+    // Each row needs a 16-byte slot and the full string, even for repeated dictionary keys.
+    let decoded = 2048 * (16 + "repeated-0".len() as u64);
+    assert!(chunks(&[1]) < decoded);
+    assert_eq!(direct.estimated_decoded_column_bytes(1), Some(decoded));
+    assert_eq!(snapshot.estimated_decoded_column_bytes(1), None);
+    // Direct costing expects the caller to include predicate inputs exactly once.
+    // Iceberg also accepts the output projection and adds pushed inputs itself.
+    assert_eq!(
+        direct.estimated_scan_input_bytes(Some(&[1]), &predicate),
+        Some(chunks(&[1]))
+    );
+    // Duplicate projection indices: ParquetTableSource::compressed_leaf_bytes sums
+    // repeated projection entries, whereas IcebergTableSource deduplicates physical
+    // field IDs. Assert both explicitly so the intentional divergence stays visible.
+    assert_eq!(
+        direct.estimated_scan_input_bytes(Some(&[0, 1, 0]), &predicate),
+        Some(chunks(&[0, 1, 0]))
+    );
+    assert_eq!(
+        snapshot.estimated_scan_input_bytes(Some(&[0, 1, 0]), &predicate),
+        Some(chunks(&[0, 1]))
+    );
     let residual = [goose_ir::binary(
-        goose_ir::binary(col("id"), goose_ir::BinaryOp::Add, col("unused")),
+        goose_ir::binary(col("id"), goose_ir::BinaryOp::Add, col("sequence")),
         goose_ir::BinaryOp::Gt,
         lit(ScalarValue::Int64(5)),
     )];
+    let cases = [
+        (None, &[][..], &[0, 1, 2][..]),
+        (Some(&[1][..]), &[][..], &[1][..]),
+        (Some(&[1][..]), predicate.as_slice(), &[0, 1][..]),
+        (Some(&[0, 1, 0][..]), predicate.as_slice(), &[0, 1][..]),
+        (Some(&[1][..]), residual.as_slice(), &[1][..]),
+        (Some(&[0, 1, 2][..]), residual.as_slice(), &[0, 1, 2][..]),
+        (Some(&[][..]), &[][..], &[][..]),
+    ];
+    for (projection, filters, inputs) in cases {
+        let bytes = Some(chunks(inputs));
+        assert_eq!(
+            direct.estimated_scan_input_bytes(projection.map(|_| inputs), filters),
+            bytes
+        );
+        assert_eq!(
+            snapshot.estimated_scan_input_bytes(projection, filters),
+            bytes
+        );
+    }
+    assert_eq!(snapshot.parquet_footer_reads(), 0);
     for source in [&direct as &dyn TableSource, &snapshot] {
-        for (projection, filters, bytes) in [
-            (None, &[][..], chunks(&[0, 1, 2])),
-            (Some(&[1][..]), &[][..], chunks(&[1])),
-            (Some(&[1][..]), predicate.as_slice(), chunks(&[0, 1])),
-            (Some(&[0, 1, 0][..]), predicate.as_slice(), chunks(&[0, 1])),
-            (Some(&[1][..]), residual.as_slice(), chunks(&[1])),
-            (
-                Some(&[0, 1, 2][..]),
-                residual.as_slice(),
-                chunks(&[0, 1, 2]),
-            ),
-            (Some(&[][..]), &[][..], 0),
-        ] {
+        for (projection, filters, inputs) in cases {
+            let bytes = chunks(inputs);
             let (ranges, stats) = source.plan_morsels(projection, filters, 1024).unwrap();
+            assert_eq!(ranges.len(), 2);
             assert_eq!(
                 ranges
                     .iter()
@@ -552,6 +741,8 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
             assert_eq!(stats.bytes_scanned, bytes, "{projection:?} {filters:?}");
         }
     }
+    assert_eq!(snapshot.estimated_decoded_column_bytes(1), Some(decoded));
+    assert_eq!(snapshot.parquet_footer_reads(), 1);
     let remote = IcebergTableSource::open_with_store(
         "t",
         snapshot.metadata_location.as_deref().unwrap(),
@@ -578,7 +769,175 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
         assert_eq!(stats.bytes_scanned, chunks(projection));
         assert_eq!(ticket.planned_bytes(), stats.bytes_scanned);
     }
-    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![Field::new("bytes", DataType::Binary, false)]);
+    let values = [ScalarValue::Binary(vec![1, 2, 3])];
+    let column = Vector::from_scalars(&DataType::Binary, &values).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 1024, &[]).unwrap();
+    let mut metadata = crate::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
+    let mut evolved = metadata.schemas[0].clone();
+    evolved.schema_id = 1;
+    evolved.fields.insert(
+        0,
+        serde_json::from_value(serde_json::json!({
+            "id": 2, "name": "added", "required": false,
+            "type": {"type": "struct", "fields": [
+                {"id": 7, "type": "long"},
+                {"id": 8, "type": {"type": "list", "element-id": 9, "element": {
+                    "type": "map", "key-id": 10, "key": "string", "value-id": 11, "value": "int"
+                }}}
+            ]}
+        }))
+        .unwrap(),
+    );
+    metadata.schemas.push(evolved);
+    metadata.current_schema_id = 1;
+    let mut source =
+        IcebergTableSource::open_local_metadata("t".into(), dir.path().to_owned(), metadata, None)
+            .unwrap();
+    let old = source.try_data_files().unwrap().pop().unwrap();
+    let stored = old.column_sizes[&1] as u64;
+    assert_eq!(source.estimated_scan_input_bytes(Some(&[0]), &[]), Some(0));
+    assert_eq!(source.estimated_scan_input_bytes(None, &[]), Some(stored));
+    assert_eq!(source.estimated_decoded_column_bytes(0), None);
+    assert_eq!(source.estimated_decoded_column_bytes(1), None);
+    assert_eq!(source.parquet_footer_reads(), 0);
+    source.load_cached_parquet_metadata(&old.file_path).unwrap();
+    assert_eq!(source.estimated_decoded_column_bytes(1), Some(16 + 3));
+
+    // Model a rewritten manifest containing both an old file and a new file.
+    // The same missing metric is valid only in the old file.
+    let mut next = source.snapshots[0].clone();
+    next.snapshot_id = 2;
+    next.schema_id = Some(1);
+    source.snapshots.push(next);
+    let idx = source.data_manifest_indices[0];
+    source.manifest_list[idx].added_snapshot_id = 2;
+    let mut new = old.clone();
+    new.file_path = "new.parquet".into();
+    new.column_sizes.extend([(7, 10), (10, 20), (11, 30)]);
+    let entry = |status, snapshot_id, data_file| super::ManifestEntry {
+        status,
+        snapshot_id,
+        sequence_number: None,
+        file_sequence_number: None,
+        first_row_id: None,
+        data_file,
+    };
+    for expected in [Some(60), None] {
+        source.manifest_cache.write().remove(&idx);
+        source
+            .build_parsed_manifest(
+                idx,
+                vec![entry(0, Some(1), old.clone()), entry(1, None, new.clone())],
+            )
+            .unwrap();
+        assert_eq!(
+            source.estimated_scan_input_bytes(Some(&[0, 0]), &[]),
+            expected
+        );
+        assert_eq!(
+            source.estimated_scan_input_bytes(Some(&[1]), &[]),
+            Some(2 * stored)
+        );
+        assert_eq!(source.estimated_decoded_column_bytes(1), None);
+        new.column_sizes.remove(&11);
+    }
+    assert_eq!(source.parquet_footer_reads(), 1);
+
+    // P1 regression 1: dropped nested subfields in an older file must still be charged,
+    // because execution maps the nested root to all of its physical leaves in that file.
+    let mut shrunk = source.all_schemas[1].clone();
+    shrunk.schema_id = 2;
+    shrunk.fields[0].field_type = serde_json::json!({
+        "type": "struct",
+        "fields": [
+            {"id": 7, "name": "a", "required": false, "type": "int"}
+        ]
+    });
+    source.ice_fields = shrunk.fields.clone();
+    source.all_schemas.push(shrunk);
+    let mut old_nested = old.clone();
+    old_nested.file_path = "old_nested.parquet".into();
+    old_nested
+        .column_sizes
+        .extend([(7, 10), (10, 20), (11, 30)]);
+    source.manifest_cache.write().remove(&idx);
+    source
+        .build_parsed_manifest(idx, vec![entry(0, Some(2), old_nested.clone())])
+        .unwrap();
+    // Snapshot 2 had schema_id 1 with leaves 7, 10, 11 under root 6; current schema only
+    // exposes leaf 7, yet all three physical leaves (10 + 20 + 30 = 60) must be charged.
+    assert_eq!(source.estimated_scan_input_bytes(Some(&[0]), &[]), Some(60));
+    // If origin snapshot is unknown under multi-schema evolution, fail closed with None.
+    let unknown_origin = super::ManifestEntry {
+        status: 0,
+        snapshot_id: None,
+        sequence_number: None,
+        file_sequence_number: None,
+        first_row_id: None,
+        data_file: old_nested.clone(),
+    };
+    source.manifest_list[idx].added_snapshot_id = 999;
+    source.manifest_cache.write().remove(&idx);
+    source
+        .build_parsed_manifest(idx, vec![unknown_origin])
+        .unwrap();
+    assert_eq!(source.estimated_scan_input_bytes(Some(&[0]), &[]), None);
+
+    // P1 regression 2: applicable equality-delete key columns must be charged even for
+    // an empty or non-key projection, and an uncached delete manifest must return None.
+    source.manifest_list[idx].added_snapshot_id = 2;
+    source.manifest_cache.write().remove(&idx);
+    source
+        .build_parsed_manifest(idx, vec![entry(0, Some(2), old_nested.clone())])
+        .unwrap();
+    let del_idx = source.manifest_list.len();
+    let mut del_entry = source.manifest_list[idx].clone();
+    del_entry.content = 1;
+    del_entry.manifest_path = "eq-delete-manifest.avro".into();
+    del_entry.sequence_number = source.manifest_list[idx].sequence_number + 1;
+    source.manifest_list.push(del_entry);
+    source.delete_manifest_indices.push(del_idx);
+    source
+        .active_snapshot_summary
+        .insert("total-equality-deletes".into(), "1".into());
+    // Delete manifest is not resident yet -> must fail closed with None without I/O.
+    assert_eq!(source.estimated_scan_input_bytes(Some(&[]), &[]), None);
+    let mut eq_del_file = old_nested.clone();
+    eq_del_file.content = 2;
+    eq_del_file.file_path = "eq-del.parquet".into();
+    eq_del_file.record_count = 1;
+    eq_del_file.equality_ids = vec![1];
+    source.manifest_cache.write().insert(
+        del_idx,
+        Arc::new(super::ParsedManifest {
+            data: Vec::new(),
+            pos_deletes: Vec::new(),
+            eq_deletes: vec![super::TrackedFile {
+                file: eq_del_file,
+                sequence_number: source.manifest_list[del_idx].sequence_number,
+                spec_id: 0,
+                legacy_mixed_manifest: false,
+            }],
+        }),
+    );
+    // Empty projection now charges equality-delete key leaf id=1 (`stored` bytes).
+    assert_eq!(
+        source.estimated_scan_input_bytes(Some(&[]), &[]),
+        Some(stored)
+    );
+    // Projecting nested column 0 charges its 60 bytes PLUS equality-delete key id=1 (`stored`).
+    assert_eq!(
+        source.estimated_scan_input_bytes(Some(&[0]), &[]),
+        Some(60 + stored)
+    );
+    assert_eq!(source.parquet_footer_reads(), 1);
 }
 
 /// Each data file's manifest entry records its length, so opening its footer through a store
@@ -629,6 +988,7 @@ fn manifest_file_sizes_open_data_footers_without_size_probes() {
         ids
     };
     let local = IcebergTableSource::open("t", &dir, None).unwrap();
+    local.prepare_statistics().unwrap();
     let log = Arc::new(RequestLogStore::wrapping(Arc::new(
         crate::LocalFileStore::default(),
     )));
@@ -640,11 +1000,49 @@ fn manifest_file_sizes_open_data_footers_without_size_probes() {
         Default::default(),
     )
     .unwrap();
+    let before = log.requests();
+    assert_eq!(remote.estimated_scan_input_bytes(None, &[]), None);
+    assert_eq!(remote.estimated_decoded_column_bytes(0), Some(4096 * 8));
+    assert_eq!(remote.estimated_decoded_column_bytes(1), None);
+    assert_eq!(log.requests(), before);
     assert_eq!(read_ids(&remote), ids);
     assert_eq!(read_ids(&local), ids);
     assert_eq!(remote.parquet_footer_reads(), 3);
 
     let requests = log.requests();
+    let paths = (0..3)
+        .map(|i| dir.join(format!("data/part-{i:05}.parquet")))
+        .collect();
+    let direct = ParquetTableSource::open("t", paths).unwrap();
+    direct.prepare_statistics().unwrap();
+    let bytes = direct.estimated_scan_input_bytes(None, &[]).unwrap();
+    assert_eq!(remote.estimated_scan_input_bytes(None, &[]), Some(bytes));
+    assert_eq!(
+        remote.estimated_decoded_column_bytes(1),
+        Some(4096 * (16 + 2))
+    );
+    assert_eq!(log.requests(), requests);
+    // Six groups across three files keep two drivers busy. Iceberg makes this
+    // decision per file, splitting each 1024-row group into two 512-row tasks.
+    for (source, count) in [(&direct as &dyn TableSource, 6), (&local, 9)] {
+        let (tasks, stats) = source
+            .plan_morsels_for_drivers(None, &[], &[], 512, 2)
+            .unwrap();
+        assert_eq!(tasks.len(), count);
+        assert_eq!(stats.bytes_scanned, bytes);
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|m| m.planned_scan_bytes().unwrap())
+                .sum::<u64>(),
+            bytes
+        );
+    }
+    // Each group is constant within its partition. Manifest ranges carry no frequencies.
+    let eu = ScalarValue::Utf8("eu".into());
+    assert_eq!(direct.estimated_equality_rows("region", &eu), Some(1365.0));
+    assert_eq!(local.estimated_equality_rows("region", &eu), None);
+
     let mut data_files: Vec<&str> = requests
         .iter()
         .map(Request::key)
