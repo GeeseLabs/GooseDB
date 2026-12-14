@@ -13,10 +13,10 @@ For catalog routing and job recovery in the development version, [build the CLI 
 
 | Component | Distribution | Supported Platforms & Requirements | Install / Build Command |
 | --- | --- | --- | --- |
-| **Python (`pygoose`)** | PyPI prebuilt wheels | Python `3.10+`, zero Python dependencies; Linux `x86_64` & `aarch64` (`glibc >= 2.28`), macOS `14+` Apple silicon (`arm64`), Windows `x64` (`win_amd64`) | `pip install pygoose` |
-| **CLI (`goose`)** | GitHub Releases archives or source build (`goose-cli`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28` or static `musl`), macOS `14+` `arm64`, Windows `x64` (`.zip`); source requires Rust `1.98.0+` | `curl -fsSL https://goosedb.org/install.sh \| sh` or download `goose-<tag>-<target>.{tar.gz,zip}` |
+| **Python (`pygoose`)** | PyPI prebuilt wheels | Python `3.10+`, zero Python dependencies; Linux `x86_64` & `aarch64` (`glibc >= 2.28`), macOS `14+` Apple silicon (`arm64`) | `pip install pygoose` |
+| **CLI (`goose`)** | GitHub Releases tarballs or source build (`goose-cli`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28` or static `musl`), macOS `14+` `arm64`; source requires Rust `1.98.0+` | `curl -fsSL https://goosedb.org/install.sh \| sh` or download `goose-<tag>-<target>.tar.gz` |
 | **Coordinator & Worker Cluster** | GHCR multi-arch image or Docker Compose (`deploy/compose.yaml`) | Linux `amd64`/`arm64` containers; Docker Engine with Compose plugin | `docker pull ghcr.io/geeselabs/goosedb:<tag>` or `docker compose -f deploy/compose.yaml up --build` |
-| **Rust & C11 ABI (`goose.h`)** | GitHub Releases C SDK archives or source build (`goose-dataframe`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28`), macOS `14+` `arm64`, Windows `x64` (`.zip`); source requires Rust `1.98.0+` or Docker | Download `libgoose_dataframe-<tag>-<target>.{tar.gz,zip}` or `cargo build --locked --release -p goose-dataframe` |
+| **Rust & C11 ABI (`goose.h`)** | GitHub Releases C SDK tarballs or source build (`goose-dataframe`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28`), macOS `14+` `arm64`; source requires Rust `1.98.0+` or Docker | Download `libgoose_dataframe-<tag>-<target>.tar.gz` or `cargo build --locked --release -p goose-dataframe` |
 | **TypeScript HTTP Client** | In-repository module (`sdks/typescript`) | Node.js `24+` (zero npm runtime dependencies) | Import `sdks/typescript/goose.ts` from checkout |
 | **Go HTTP Client** | In-repository module (`sdks/go`) | Go `1.22+` (standard library only) | `go mod edit -replace` to local `sdks/go` |
 
@@ -37,20 +37,17 @@ On platforms without a prebuilt native wheel, `pygoose` can still connect to rem
 
 ## 2. `goose` CLI (Prebuilt Binaries or Source)
 
-Tagged releases publish prebuilt archives with `SHA256SUMS` on [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) for:
+Tagged releases publish prebuilt `goose-<tag>-<target>.tar.gz` archives with `SHA256SUMS` on [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) for:
 
-- Linux `glibc >= 2.28`: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
-- Linux static `musl` (zero shared library dependencies, for Alpine/containers/older distros): `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (`.tar.gz`)
-- macOS 14+ Apple silicon: `aarch64-apple-darwin` (`.tar.gz`)
-- Windows x64: `x86_64-pc-windows-msvc` (`.zip`)
+- Linux `glibc >= 2.28`: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
+- Linux static `musl` (zero shared library dependencies, for Alpine/containers/older distros): `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`
+- macOS 14+ Apple silicon: `aarch64-apple-darwin`
 
-On Linux and macOS, install the SHA-256-verified binary into `~/.local/bin` (auto-detecting `musl` on Alpine, or forcing it with `GOOSE_LIBC=musl`):
+Install the SHA-256-verified binary into `~/.local/bin` (auto-detecting `musl` on Alpine, or forcing it with `GOOSE_LIBC=musl`):
 
 ```sh
 curl -fsSL https://goosedb.org/install.sh | sh
 ```
-
-On Windows, download `goose-<tag>-x86_64-pc-windows-msvc.zip`, extract `goose.exe` onto your `PATH`, and verify with `goose --version`.
 
 To build the `goose` binary from source (requires **Rust 1.98.0 or newer**):
 
@@ -85,7 +82,7 @@ The default host binding is loopback. To change it, set `GOOSE_HTTP_PORT` to a h
 
 ## 4. Rust Crate & C11 Library (`libgoose_dataframe`)
 
-Tagged releases publish prebuilt `libgoose_dataframe-<tag>-<target>.tar.gz` archives (Linux `glibc` & macOS: `lib/libgoose_dataframe.{so,dylib}`, `lib/libgoose_dataframe.a`, `include/goose.h`) and `libgoose_dataframe-<tag>-x86_64-pc-windows-msvc.zip` (Windows x64: `lib/goose_dataframe.dll`, `lib/goose_dataframe.dll.lib`, `lib/goose_dataframe.lib`, `include/goose.h`) on [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases).
+Tagged releases publish prebuilt `libgoose_dataframe-<tag>-<target>.tar.gz` archives (containing `lib/libgoose_dataframe.{so,dylib}`, `lib/libgoose_dataframe.a`, and `include/goose.h`) on [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases).
 
 To embed GooseDB in Rust applications from a workspace or git checkout, or compile the 12-symbol C11 shared and static libraries matching `crates/goose-dataframe/include/goose.h` from source:
 

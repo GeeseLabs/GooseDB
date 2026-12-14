@@ -89,8 +89,11 @@ pub(crate) fn memory_backed(file: &std::fs::File) -> std::io::Result<bool> {
         }
         // SAFETY: fstatfs succeeded and initialized the structure.
         let stat = unsafe { stat.assume_init() };
-        const RAMFS_MAGIC: u32 = 0x8584_58f6; // linux/magic.h
-        Ok(stat.f_type == libc::TMPFS_MAGIC || stat.f_type as u32 == RAMFS_MAGIC)
+        const TMPFS_MAGIC: i128 = 0x0102_1994; // linux/magic.h
+        const RAMFS_MAGIC: i128 = 0x8584_58f6; // linux/magic.h
+        // glibc defines `statfs.f_type` as signed while musl defines it as unsigned.
+        let magic = i128::from(stat.f_type);
+        Ok(magic == TMPFS_MAGIC || magic == RAMFS_MAGIC)
     }
     #[cfg(not(target_os = "linux"))]
     {

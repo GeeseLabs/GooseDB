@@ -118,20 +118,16 @@ def find_library_path() -> Path | None:
             raise GooseError(f"GOOSE_LIB_PATH does not name a shared library file: {path}")
         return path.resolve()
 
-    names = {
-        "darwin": ("libgoose_dataframe.dylib",),
-        "win32": ("goose_dataframe.dll", "libgoose_dataframe.dll"),
-    }.get(sys.platform, ("libgoose_dataframe.so",))
+    name = {
+        "darwin": "libgoose_dataframe.dylib",
+        "win32": "libgoose_dataframe.dll",
+    }.get(sys.platform, "libgoose_dataframe.so")
     package = Path(__file__).resolve().parent
-    candidates = [package / "_lib" / name for name in names]
+    candidates = [package / "_lib" / name]
     # An installed wheel can live at any depth. Only walk up for a source checkout.
     for parent in package.parents:
         if (parent / "crates" / "goose-dataframe" / "Cargo.toml").is_file():
-            candidates.extend(
-                parent / "target" / profile / name
-                for profile in ("release", "debug")
-                for name in names
-            )
+            candidates.extend(parent / "target" / profile / name for profile in ("release", "debug"))
             break
     for path in candidates:
         if path.is_file():
@@ -144,7 +140,7 @@ def _library_path() -> Path:
     if path is None:
         name = {
             "darwin": "libgoose_dataframe.dylib",
-            "win32": "goose_dataframe.dll",
+            "win32": "libgoose_dataframe.dll",
         }.get(sys.platform, "libgoose_dataframe.so")
         raise GooseError(
             f"Could not find {name}. Set GOOSE_LIB_PATH or run "
