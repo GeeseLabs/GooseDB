@@ -1170,21 +1170,43 @@ struct Candidate {
     unknown: PlanNodes,
 }
 
-/// Each winner must justify all its delays against its own alternatives.
-/// Protection only grows, so an adopted trial can never be requested again.
+type BridgeMask = Vec<*const LogicalPlan>;
+
+impl Candidate {
+    fn delay_free(&self) -> bool {
+        self.delayed.is_empty() && self.unknown.is_empty()
+    }
+
+    fn followup(&self, mask: &[*const LogicalPlan]) -> Option<BridgeMask> {
+        // A follow-up must protect another node on this particular branch.
+        if self.delay_free() {
+            return None;
+        }
+        let mut next = mask.to_vec();
+        next.extend(&self.delayed);
+        next.extend(&self.unknown);
+        next.sort_unstable();
+        next.dedup();
+        (next.len() > mask.len()).then_some(next)
+    }
+}
+
+/// Each winner must justify all its delays against its own direct alternatives.
+/// Only the final round can spawn speculative searches.
 fn select_bridges(
     mut best: Candidate,
     mut work: f64,
     mut search: impl FnMut(&PlanNodes) -> Result<Option<(Candidate, f64)>, goose_ir::IrError>,
 ) -> Result<Option<(Candidate, f64)>, goose_ir::IrError> {
+    // Bound speculative masks by the same limit used for join enumeration.
+    const MAX_LEAVES: usize = 12;
     let mut protected = Vec::new();
     let mut best_safe = None;
-    let mut seen_bridges: PlanNodes = best.delayed.iter().copied().collect();
-    // Remember which masks supplied a measured baseline without retaining plans.
-    let mut measured = HashMap::<_, bool>::new();
+    let mut missing = false;
+    let mut terminal_followups = Vec::new();
+    // Retain baseline availability and the next mask, never the losing plan.
+    let mut measured = HashMap::<_, (bool, Option<BridgeMask>)>::new();
     while !best.delayed.is_empty() {
-        // Unknown delays are also in delayed. Price their joint protection as
-        // well when it differs from the individual and fully protected trials.
         let mut trials = best.delayed.iter().map(|&b| vec![b]).collect::<Vec<_>>();
         if best.unknown.len() > 1 && best.unknown.len() < best.delayed.len() {
             trials.push(best.unknown.iter().copied().collect());
@@ -1192,7 +1214,7 @@ fn select_bridges(
         if best.delayed.len() > 1 {
             trials.push(best.delayed.clone());
         }
-        let mut missing = false;
+        missing = false;
         let mut winner = None;
         // An unmeasured delay is never a valid winner. Resolve it before
         // comparing work, then prefer more protection on an exact cost tie.
@@ -1202,34 +1224,22 @@ fn select_bridges(
             std::cmp::Reverse(protected.len()),
             best.delayed.len(),
         );
-        // After the direct trials, price one shared closure. Each further
-        // speculative search must cover a newly discovered bridge.
-        let mut trials = trials.into_iter();
-        loop {
-            let (mut key, direct) = match trials.next() {
-                Some(mut key) => {
-                    key.extend_from_slice(&protected);
-                    (key, true)
-                }
-                None => (seen_bridges.iter().copied().collect(), false),
-            };
+        for key in &mut trials {
+            key.extend_from_slice(&protected);
             key.sort_unstable();
-            let individual = direct && key.len() == protected.len() + 1;
-            if let Some(&known) = measured.get(&key) {
-                if !direct {
-                    break;
-                }
+            let individual = key.len() == protected.len() + 1;
+            if let Some(&(known, _)) = measured.get(key) {
                 missing |= individual && !known;
                 continue;
             }
             let trial = search(&key.iter().copied().collect())?;
             let known = trial.as_ref().is_some_and(|(c, _)| c.unknown.is_empty());
-            measured.insert(key.clone(), known);
+            let followup = trial.as_ref().and_then(|(c, _)| c.followup(key));
+            measured.insert(key.clone(), (known, followup));
             missing |= individual && !known;
             let Some((candidate, cost)) = trial else {
                 continue;
             };
-            seen_bridges.extend(&candidate.delayed);
             if !candidate.unknown.is_empty()
                 && (!candidate.unknown.is_subset(&best.unknown)
                     || candidate.unknown.len() >= best.unknown.len())
@@ -1242,30 +1252,67 @@ fn select_bridges(
                 std::cmp::Reverse(key.len()),
                 candidate.delayed.len(),
             );
-            if candidate.delayed.is_empty() && candidate.unknown.is_empty() {
-                if best_safe.as_ref().is_none_or(|(r, _)| next < *r) {
-                    best_safe = Some((next, (candidate, cost)));
-                }
-            } else if direct && next < rank {
+            if candidate.delay_free() {
+                keep_safe(&mut best_safe, candidate, cost, key.len());
+            } else if next < rank {
                 rank = next;
-                winner = Some((key, candidate, cost));
+                winner = Some((key.clone(), candidate, cost));
             }
         }
-        // A delay-free plan needs no further validation, even on a cost tie.
-        let (unknown, best_work, ..) = rank;
-        if best_safe
-            .as_ref()
-            .is_some_and(|(_, (_, cost))| unknown > 0 || *cost <= best_work)
-            || (winner.is_none() && (missing || !best.unknown.is_empty()))
-        {
-            return Ok(best_safe.map(|(_, result)| result));
+        // A direct delay-free winner needs no further validation.
+        if let Some((safe, price, _)) = best_safe.take_if(|(_, price, _)| *price <= rank.1) {
+            return Ok(Some((safe, price)));
         }
-        let Some(next) = winner else { break };
+        let Some(next) = winner else {
+            terminal_followups = trials
+                .into_iter()
+                .filter_map(|key| measured.get_mut(&key)?.1.take())
+                .collect();
+            break;
+        };
         (protected, best, work) = next;
         measured.retain(|mask, _| protected.iter().all(|b| mask.binary_search(b).is_ok()));
     }
-    debug_assert!(best.unknown.is_empty());
-    Ok(Some((best, work)))
+
+    // At most one growing chain per terminal trial. Branches share only the
+    // visited masks, so unrelated delays never enter a branch's protection set.
+    let mut seen = measured.into_keys().collect::<HashSet<_>>();
+    for mut mask in terminal_followups {
+        while mask.len() <= MAX_LEAVES && seen.insert(mask.clone()) {
+            let Some((candidate, cost)) = search(&mask.iter().copied().collect())? else {
+                break;
+            };
+            if candidate.delay_free() {
+                keep_safe(&mut best_safe, candidate, cost, mask.len());
+                break;
+            }
+            let Some(next) = candidate.followup(&mask) else {
+                break;
+            };
+            mask = next;
+        }
+    }
+    let valid = !missing && best.unknown.is_empty();
+    if let Some((safe, cost, _)) = best_safe
+        && (!valid || cost <= work)
+    {
+        return Ok(Some((safe, cost)));
+    }
+    Ok(valid.then_some((best, work)))
+}
+
+fn keep_safe(
+    best: &mut Option<(Candidate, f64, usize)>,
+    plan: Candidate,
+    cost: f64,
+    protected: usize,
+) {
+    if best
+        .as_ref()
+        .is_none_or(|(_, price, count)| cost < *price || (cost == *price && protected > *count))
+    {
+        *best = Some((plan, cost, protected));
+    }
 }
 
 /// None records a visited, unchanged leaf. Its original tree remains available.

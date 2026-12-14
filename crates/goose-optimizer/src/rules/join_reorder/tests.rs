@@ -1969,6 +1969,28 @@ fn bridge_table(
 }
 
 #[test]
+fn direct_descent_prices_each_new_delay_before_speculation() {
+    let result = bridge_table((100, 0b001), |mask| match mask {
+        0b001 => Some((90, 0b010)),
+        0b011 => Some((80, 0b100)),
+        0b111 => Some((110, 0)),
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(80.));
+}
+
+#[test]
+fn terminal_followup_protects_only_its_own_branch() {
+    let result = bridge_table((100, 0b011), |mask| match mask {
+        0b001 => Some((110, 0b100)),
+        0b101 => Some((60, 0)),
+        0b010 | 0b011 | 0b111 => None,
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(60.));
+}
+
+#[test]
 fn speculative_delay_cannot_displace_a_direct_winner() {
     let mut probes = Vec::new();
     let result = bridge_table((100, 0b011), |mask| {
@@ -1983,20 +2005,27 @@ fn speculative_delay_cannot_displace_a_direct_winner() {
         }
     });
     assert_eq!(result, Some(80.));
-    assert!(probes.contains(&0b111));
-    assert!(!probes.contains(&0b110));
+    // The losing branch is discarded as soon as the direct winner advances.
+    assert_eq!(probes, [0b001, 0b010, 0b011]);
 
-    // Even a cheaper probe of the full closure cannot compete while it
-    // still delays a bridge. Follow it only to look for a delay-free order.
-    let result = bridge_table((100, 0b011), |mask| match mask {
-        0b001 => Some((80, 0b010)),
-        0b010 => Some((120, 0b100)),
-        0b011 => Some((150, 0)),
-        0b111 => Some((70, 0b1000)),
-        0b1111 => None,
-        _ => unreachable!(),
-    });
-    assert_eq!(result, Some(80.));
+    // Only a delay on the cached terminal trial 011 should trigger 111.
+    // Even then the cheaper speculative order still has a delay.
+    for delays in [0, 0b100] {
+        let mut followed = false;
+        let result = bridge_table((100, 0b011), |mask| match mask {
+            0b001 => Some((80, 0b010)),
+            0b010 => Some((120, 0b100)),
+            0b011 => Some((150, delays)),
+            0b111 => {
+                followed = true;
+                Some((70, 0b1000))
+            }
+            0b1111 => None,
+            _ => unreachable!(),
+        });
+        assert_eq!(followed, delays != 0);
+        assert_eq!(result, Some(80.));
+    }
 }
 
 #[test]
