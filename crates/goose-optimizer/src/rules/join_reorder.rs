@@ -18,6 +18,7 @@ mod partitioned;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -1177,17 +1178,25 @@ fn select_bridges(
     mut work: f64,
     mut search: impl FnMut(&PlanNodes) -> Result<Option<(Candidate, f64)>, goose_ir::IrError>,
 ) -> Result<Option<(Candidate, f64)>, goose_ir::IrError> {
-    let mut protected = PlanNodes::new();
-    let mut memo = HashMap::new();
+    let mut protected = Vec::new();
+    let mut best_safe = None;
+    // Ranks only improve and the set of unknown delays can only shrink.
+    // A previously priced trial can never win later. Only its availability
+    // as a measured baseline matters if another winner requests it again.
+    let mut measured = HashMap::<_, bool>::new();
     while !best.delayed.is_empty() {
         // Unknown delays are also in delayed. Price their joint protection as
         // well when it differs from the individual and fully protected trials.
-        let mut trials = best.delayed.iter().map(|&b| vec![b]).collect::<Vec<_>>();
+        let mut trials = best
+            .delayed
+            .iter()
+            .map(|&b| vec![b])
+            .collect::<VecDeque<_>>();
         if best.unknown.len() > 1 && best.unknown.len() < best.delayed.len() {
-            trials.push(best.unknown.iter().copied().collect());
+            trials.push_back(best.unknown.iter().copied().collect());
         }
         if best.delayed.len() > 1 {
-            trials.push(best.delayed.clone());
+            trials.push_back(best.delayed.clone());
         }
         let mut missing = false;
         let mut winner = None;
@@ -1199,47 +1208,57 @@ fn select_bridges(
             std::cmp::Reverse(protected.len()),
             best.delayed.len(),
         );
-        for mut key in trials {
-            let individual = key.len() == 1;
-            key.extend(&protected);
+        while let Some(mut key) = trials.pop_front() {
+            key.extend_from_slice(&protected);
             key.sort_unstable();
-            debug_assert!(key.len() > protected.len() && key.is_sorted_by(|a, b| a < b));
-            let trial = match memo.entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(search(&key.iter().copied().collect())?)
-                }
-            };
+            key.dedup();
+            let individual = key.len() == protected.len() + 1;
+            if let Some(&known) = measured.get(&key) {
+                missing |= individual && !known;
+                continue;
+            }
+            let mut nodes: PlanNodes = key.iter().copied().collect();
+            let trial = search(&nodes)?;
+            let known = trial.as_ref().is_some_and(|(c, _)| c.unknown.is_empty());
+            measured.insert(key.clone(), known);
+            missing |= individual && !known;
             let Some((candidate, cost)) = trial else {
-                missing |= individual;
                 continue;
             };
+            // Even a losing trial can expose a cheaper fully protected order.
+            nodes.extend(&candidate.delayed);
+            nodes.extend(&candidate.unknown);
+            if nodes.len() > key.len() {
+                trials.push_back(nodes.into_iter().collect());
+            }
             if !candidate.unknown.is_empty()
                 && (!candidate.unknown.is_subset(&best.unknown)
                     || candidate.unknown.len() >= best.unknown.len())
             {
-                missing |= individual;
                 continue;
             }
             let next = (
                 candidate.unknown.len(),
-                *cost,
+                cost,
                 std::cmp::Reverse(key.len()),
                 candidate.delayed.len(),
             );
-            if next < rank {
+            if candidate.delayed.is_empty() && candidate.unknown.is_empty() {
+                if best_safe.as_ref().is_none_or(|(r, _)| next < *r) {
+                    best_safe = Some((next, (candidate, cost)));
+                }
+            } else if next < rank {
                 rank = next;
-                winner = Some(key);
+                winner = Some((key, candidate, cost));
             }
         }
-        let Some(key) = winner else {
-            if missing || !best.unknown.is_empty() {
-                return Ok(None);
-            }
-            break;
-        };
-        (best, work) = memo.remove(&key).flatten().expect("priced bridge trial");
-        protected = key.into_iter().collect();
+        if best_safe.as_ref().is_some_and(|(r, _)| *r < rank)
+            || (winner.is_none() && (missing || !best.unknown.is_empty()))
+        {
+            return Ok(best_safe.map(|(_, result)| result));
+        }
+        let Some(next) = winner else { break };
+        (protected, best, work) = next;
     }
     debug_assert!(best.unknown.is_empty());
     Ok(Some((best, work)))

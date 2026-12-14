@@ -1915,12 +1915,32 @@ fn admission_cannot_use_a_delay_without_a_baseline() {
     assert!(report.contains("missing bridge baseline"), "{report}");
 }
 
-/// Model a search by protection mask. Addresses only identify the three
-/// synthetic bridge nodes, and the input order must never affect prices.
+/// Model a search by protection mask. Each bit identifies one bridge node.
 fn bridge_table(initial: (u32, u8), mut trial: impl FnMut(u8) -> Option<(u32, u8)>) -> Option<f64> {
-    let nodes = ["a", "b", "c"].map(|name| crate::test_utils::scan(name, &[name]));
+    use std::sync::Arc;
+
+    let nodes = ["a", "b", "c", "d", "e", "f"].map(|name| crate::test_utils::scan(name, &[name]));
+    // Give each plan a reference to the same bitmap so retaining a plan
+    // (including a clone) is observable without instrumenting the optimizer.
+    let words = Arc::new(vec![1]);
     let candidate = |mask: u8| Candidate {
-        plan: nodes[0].clone(),
+        plan: {
+            let mut plan = nodes[0].clone();
+            let LogicalPlan::TableScan(scan) = &mut plan else {
+                unreachable!()
+            };
+            scan.key_sets.push(goose_ir::ScanKeySet {
+                slot: 0,
+                base: 0,
+                max: 0,
+                is_bloom: false,
+                words: words.clone(),
+            });
+            // Exclude the test's own handle. At most best, safe, winner and
+            // the candidate currently being priced can be live.
+            assert!(Arc::strong_count(&words) - 1 <= 4);
+            plan
+        },
         guard_cost: true,
         delayed: nodes
             .iter()
@@ -1943,6 +1963,57 @@ fn bridge_table(initial: (u32, u8), mut trial: impl FnMut(u8) -> Option<(u32, u8
     })
     .unwrap()
     .map(|(_, cost)| cost)
+}
+
+#[test]
+fn losing_trial_can_expose_a_cheaper_protected_order() {
+    let result = bridge_table((100, 0b001), |mask| match mask {
+        0b001 => Some((110, 0b010)),
+        0b011 => Some((60, 0)),
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(60.));
+
+    // Keep following new delays when more than one trial loses.
+    let result = bridge_table((100, 0b001), |mask| match mask {
+        0b001 => Some((110, 0b010)),
+        0b011 => Some((120, 0b100)),
+        0b111 => Some((60, 0)),
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(60.));
+}
+
+#[test]
+fn missing_follow_up_keeps_the_cheapest_delay_free_order() {
+    let result = bridge_table((100, 0b111), |mask| match mask {
+        0b001 => Some((90, 0)),
+        0b010 => Some((80, 0b100)),
+        0b100 => Some((110, 0b011)),
+        0b111 => Some((85, 0)),
+        0b110 => None,
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(85.));
+}
+
+#[test]
+fn bridge_memo_releases_losing_plans() {
+    const ALL: u8 = 0b111111;
+    let mut searches = 0;
+    // Single protections tie at each step. Keep the full protection more
+    // expensive to exercise all six rounds and reuse its memo entry.
+    let result = bridge_table((100, ALL), |mask| {
+        searches += 1;
+        let cost = if mask == ALL {
+            110
+        } else {
+            100 - mask.count_ones()
+        };
+        Some((cost, ALL ^ mask))
+    });
+    assert_eq!(result, Some(95.));
+    assert_eq!(searches, 6 + 5 + 4 + 3 + 2 + 1);
 }
 
 #[test]
