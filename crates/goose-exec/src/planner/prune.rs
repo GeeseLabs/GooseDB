@@ -154,25 +154,91 @@ fn project_layout(plan: &mut PhysicalPlan, schema: Schema) {
     }
 }
 
+/// Bypass a column projection only when every reference in the consumer
+/// binds to the same source slot with and without the projection.
+fn bypass_column_project<'a>(
+    input: &mut PhysicalPlan,
+    mut consumers: impl Iterator<Item = &'a Expr>,
+    eligible: impl FnOnce(&PhysicalPlan) -> bool,
+) {
+    let PhysicalPlan::Project {
+        input: child,
+        exprs,
+        schema,
+    } = input
+    else {
+        return;
+    };
+    if !eligible(child) {
+        return;
+    }
+    let source = child.schema_ref();
+    let slot = goose_ir::properties::column_slot;
+    if exprs.iter().all(|e| slot(e, &source).is_some())
+        && consumers.all(|expr| {
+            !expr.any_expr(&mut |e| {
+                matches!(e, Expr::Column { .. })
+                    && !slot(e, schema)
+                        .is_some_and(|i| slot(&exprs[i], &source) == slot(e, &source))
+            })
+        })
+    {
+        *input = child.take();
+    }
+}
+
 #[stacksafe::stacksafe]
 fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, Schema>) {
-    if let PhysicalPlan::CteRef { id, schema, .. } = plan {
-        if let Some(shared) = layouts.get(id)
-            && shared != schema
-        {
-            let local = std::mem::replace(schema, shared.clone());
-            project_layout(plan, local);
+    match plan {
+        PhysicalPlan::CteRef { id, schema, .. } => {
+            if let Some(shared) = layouts.get(id)
+                && shared != schema
+            {
+                let local = std::mem::replace(schema, shared.clone());
+                project_layout(plan, local);
+            }
         }
-    } else if let PhysicalPlan::WithCtes { ctes, .. } = plan {
-        let mut visible = layouts.clone();
-        for cte in ctes {
-            visible.remove(&cte.id);
+        PhysicalPlan::WithCtes { ctes, .. } => {
+            let mut visible = layouts.clone();
+            for cte in ctes {
+                visible.remove(&cte.id);
+            }
+            if !visible.is_empty() {
+                plan.for_each_child_mut(|p| restore_cte_layouts(p, &visible));
+            }
         }
-        if !visible.is_empty() {
-            plan.for_each_child_mut(|p| restore_cte_layouts(p, &visible));
+        PhysicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => {
+            restore_cte_layouts(input, layouts);
+            merge_column_project(input, exprs);
+            if absorb_project(input, exprs, schema) {
+                *plan = input.take();
+            }
         }
-    } else {
-        plan.for_each_child_mut(|p| restore_cte_layouts(p, layouts));
+        PhysicalPlan::HashAgg {
+            mode: HashAggMode::Single | HashAggMode::Partial,
+            input,
+            group_exprs,
+            aggr_exprs,
+            ..
+        } => {
+            restore_cte_layouts(input, layouts);
+            bypass_column_project(input, group_exprs.iter().chain(aggr_exprs.iter()), |p| {
+                matches!(p, PhysicalPlan::CteRef { .. })
+            });
+        }
+        PhysicalPlan::Expand {
+            input, projections, ..
+        } => {
+            restore_cte_layouts(input, layouts);
+            bypass_column_project(input, projections.iter().flatten(), |p| {
+                matches!(p, PhysicalPlan::CteRef { .. })
+            });
+        }
+        _ => plan.for_each_child_mut(|p| restore_cte_layouts(p, layouts)),
     }
 }
 
@@ -292,27 +358,9 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
             );
             // Raw aggregation binds columns by identity. A reorder between the join and
             // aggregate otherwise hides runtime-verified build keys from grouping.
-            if let PhysicalPlan::Project {
-                input: join,
-                exprs,
-                schema,
-            } = input.as_mut()
-            {
-                let source = join.schema();
-                let slot = goose_ir::properties::column_slot;
-                if matches!(join.as_ref(), PhysicalPlan::HashJoin { .. })
-                    && exprs.iter().all(|e| slot(e, &source).is_some())
-                    && group_exprs.iter().chain(aggr_exprs.iter()).all(|expr| {
-                        !expr.any_expr(&mut |e| {
-                            matches!(e, Expr::Column { .. })
-                                && !slot(e, schema)
-                                    .is_some_and(|i| slot(&exprs[i], &source) == slot(e, &source))
-                        })
-                    })
-                {
-                    **input = join.take();
-                }
-            }
+            bypass_column_project(input, group_exprs.iter().chain(aggr_exprs.iter()), |p| {
+                matches!(p, PhysicalPlan::HashJoin { .. })
+            });
         }
         PhysicalPlan::Unnest {
             input,
@@ -623,6 +671,102 @@ mod tests {
                 .any(|pair| pair == ["ProjectExec: [id, v]", "FilterExec: (x > y)"]),
             "{plan}"
         );
+    }
+
+    fn cte_layout(first: &str) -> Schema {
+        Schema::new(vec![
+            Field::new(first, DataType::Int64, false).with_id(next_column_id()),
+            Field::new("v", DataType::Int64, false).with_id(next_column_id()),
+        ])
+    }
+
+    fn restored_cte_input(
+        shared: Schema,
+        consumer: impl FnOnce(Box<PhysicalPlan>) -> PhysicalPlan,
+    ) -> PhysicalPlan {
+        let mut plan = consumer(Box::new(PhysicalPlan::CteRef {
+            id: 1,
+            schema: shared.project(&[1]).unwrap(),
+            partitioning: None,
+        }));
+        restore_cte_layouts(&mut plan, &HashMap::from([(1, shared)]));
+        plan
+    }
+
+    #[test]
+    fn project_composes_with_restored_cte_layout() {
+        let shared = cte_layout("unused");
+        let plan = restored_cte_input(shared.clone(), |input| PhysicalPlan::Project {
+            input,
+            exprs: vec![col("v")],
+            schema: Schema::new(vec![Field::new("out", DataType::Int64, false)]),
+        });
+        let PhysicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } = plan
+        else {
+            panic!("expected the renamed output");
+        };
+        assert!(matches!(*input, PhysicalPlan::CteRef { .. }));
+        assert_eq!(exprs, vec![col_ref(shared.field(1))]);
+        assert_eq!(schema.field(0).name, "out");
+    }
+
+    fn aggregate_cte(shared: Schema, mode: HashAggMode) -> PhysicalPlan {
+        restored_cte_input(shared, |input| PhysicalPlan::HashAgg {
+            input,
+            mode,
+            group_exprs: vec![],
+            aggr_exprs: vec![goose_ir::sum(col("v"))],
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: Schema::new(vec![Field::new("total", DataType::Int64, true)]),
+        })
+    }
+
+    #[test]
+    fn raw_aggregate_reads_restored_cte_directly() {
+        let shared = cte_layout("unused");
+        for mode in [HashAggMode::Single, HashAggMode::Partial] {
+            let PhysicalPlan::HashAgg { input, .. } = aggregate_cte(shared.clone(), mode) else {
+                unreachable!();
+            };
+            assert!(matches!(*input, PhysicalPlan::CteRef { .. }));
+            assert_eq!(input.schema(), shared);
+        }
+    }
+
+    #[test]
+    fn restored_cte_keeps_projection_for_ambiguous_aggregate_argument() {
+        let shared = cte_layout("v");
+        let PhysicalPlan::HashAgg { input, .. } =
+            aggregate_cte(shared.clone(), HashAggMode::Single)
+        else {
+            unreachable!();
+        };
+        let PhysicalPlan::Project { input, exprs, .. } = *input else {
+            panic!("bare v must still bind to the second column");
+        };
+        assert!(matches!(*input, PhysicalPlan::CteRef { .. }));
+        assert_eq!(exprs, vec![col_ref(shared.field(1))]);
+    }
+
+    #[test]
+    fn expand_checks_all_projections_against_restored_cte() {
+        for first in ["unused", "v"] {
+            let shared = cte_layout(first);
+            let plan = restored_cte_input(shared.clone(), |input| PhysicalPlan::Expand {
+                input,
+                projections: vec![vec![col_ref(shared.field(1))], vec![col("v")]],
+                schema: shared.project(&[1]).unwrap(),
+            });
+            let PhysicalPlan::Expand { input, .. } = plan else {
+                unreachable!();
+            };
+            assert_eq!(matches!(*input, PhysicalPlan::CteRef { .. }), first != "v");
+        }
     }
 
     struct FilteringSource(Schema);
