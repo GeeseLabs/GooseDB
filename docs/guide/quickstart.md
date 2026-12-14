@@ -7,6 +7,14 @@ description: Run SQL in Python or the CLI, read and write Parquet and Iceberg, a
 
 Choose Python or the CLI to query built-in samples and local files in an empty directory. To send a query to another process, go straight to [From local to cluster](/guide/local-to-cluster). The optional Docker Compose example at the end requires a repository checkout.
 
+::: tip Using a coding agent?
+Paste this prompt into Claude Code, Codex, Cursor, or any AI agent:
+
+`Read https://goosedb.org/skill.md and install GooseDB for this workspace.`
+
+The hosted [Agent Skill (`skill.md`)](https://goosedb.org/skill.md) installs `pygoose` or the `goose` CLI, saves the skill locally on request, and covers machine-readable `--format jsonl` and detached job workflows.
+:::
+
 ## 1. Query five regions in Python
 
 Use Python 3.10+ on a [supported platform](/guide/installation). The wheel includes the engine. Skip the first two lines if you already have a virtual environment.
@@ -98,7 +106,13 @@ print(polars_df)
 
 ## 2. `goose` CLI Workflow
 
-Build the `goose` binary from source with Rust `1.98.0+` (see [Installation & Platforms](/guide/installation)) and run the same Parquet and Iceberg workflow from a fresh directory:
+Install the prebuilt binary on Linux (`x86_64`/`aarch64`, `glibc >= 2.28`) or macOS Apple Silicon with one command (or build from source with Rust `1.98.0+`, see [Installation & Platforms](/guide/installation)):
+
+```sh
+curl -fsSL https://goosedb.org/install.sh | sh
+```
+
+Then run the same Parquet and Iceberg workflow from a fresh directory:
 
 ```sh
 mkdir goose-demo && cd goose-demo

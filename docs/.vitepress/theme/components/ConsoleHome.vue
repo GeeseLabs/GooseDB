@@ -17,17 +17,106 @@ const props = withDefaults(
 
 const isZh = computed(() => props.lang === 'zh')
 
-const installCmd = 'pip install pygoose'
+interface QuickStartOption {
+  id: 'python' | 'cli' | 'agent' | 'live'
+  label: string
+  prompt: string
+  isAgent?: boolean
+  cmd: string
+  hint: string
+  links?: { text: string; href: string; external?: boolean }[]
+}
+
+const quickStartOptions = computed<QuickStartOption[]>(() => [
+  {
+    id: 'python',
+    label: 'Python',
+    prompt: '$',
+    cmd: 'pip install pygoose',
+    hint: isZh.value
+      ? 'Python 3.10+ · 零第三方依赖 · 内置原生引擎'
+      : 'Python 3.10+ · zero deps · bundles native engine',
+    links: [
+      { text: 'PyPI ↗', href: 'https://pypi.org/project/pygoose/', external: true },
+    ],
+  },
+  {
+    id: 'cli',
+    label: 'CLI',
+    prompt: '$',
+    cmd: 'curl -fsSL https://goosedb.org/install.sh | sh',
+    hint: isZh.value
+      ? 'Linux x86_64/arm64 与 macOS Apple Silicon · SHA-256 校验'
+      : 'Linux & macOS Apple Silicon · SHA-256 verified',
+    links: [
+      { text: isZh.value ? '查看脚本' : 'install.sh', href: withBase('/install.sh'), external: true },
+    ],
+  },
+  {
+    id: 'agent',
+    label: 'Agent',
+    prompt: '›',
+    isAgent: true,
+    cmd: isZh.value
+      ? '阅读 https://goosedb.org/skill.md，为当前环境安装并配置 GooseDB。'
+      : 'Read https://goosedb.org/skill.md and install GooseDB for this workspace.',
+    hint: isZh.value
+      ? '发给 Claude Code、Codex、Cursor 或任意编程 Agent'
+      : 'Paste into Claude Code, Codex, Cursor, or any coding agent',
+    links: [
+      { text: 'skill.md', href: withBase('/skill.md'), external: true },
+      { text: 'llms.txt', href: withBase('/llms.txt'), external: true },
+    ],
+  },
+  {
+    id: 'live',
+    label: isZh.value ? '在线试跑' : 'Live API',
+    prompt: '$',
+    cmd: `curl -sS https://play.goosedb.org/api/v1/jobs -H 'Content-Type: application/json' -d '{"sql":"SELECT r_name FROM sample.tpch.region ORDER BY 1","wait_ms":15000}'`,
+    hint: isZh.value
+      ? '免安装 · 直连 play.goosedb.org 只读 Serverless 沙箱'
+      : 'Zero install · read-only serverless sandbox at play.goosedb.org',
+  },
+])
+
+const activeQs = ref(0)
+const qsTabs = ref<HTMLElement>()
+const selectedQs = computed(() => quickStartOptions.value[activeQs.value])
 const installState = ref<'idle' | 'ok' | 'err'>('idle')
 let installTimer: ReturnType<typeof setTimeout> | undefined
+
+function selectQs(index: number) {
+  activeQs.value = index
+  installState.value = 'idle'
+  clearTimeout(installTimer)
+}
+
+function moveQsTab(event: KeyboardEvent, index: number) {
+  const n = quickStartOptions.value.length
+  const targets: Record<string, number> = {
+    ArrowLeft: (index + n - 1) % n,
+    ArrowRight: (index + 1) % n,
+    Home: 0,
+    End: n - 1,
+  }
+  const next = targets[event.key]
+  if (next === undefined) return
+  event.preventDefault()
+  selectQs(next)
+  qsTabs.value?.querySelector<HTMLButtonElement>(`#home-qs-tab-${next}`)?.focus()
+}
+
 async function copyInstall() {
   clearTimeout(installTimer)
+  const index = activeQs.value
   try {
-    await navigator.clipboard.writeText(installCmd)
-    installState.value = 'ok'
-    installTimer = setTimeout(() => { installState.value = 'idle' }, 2200)
+    await navigator.clipboard.writeText(selectedQs.value.cmd)
+    if (activeQs.value === index) {
+      installState.value = 'ok'
+      installTimer = setTimeout(() => { installState.value = 'idle' }, 2200)
+    }
   } catch {
-    installState.value = 'err'
+    if (activeQs.value === index) installState.value = 'err'
   }
 }
 
@@ -149,7 +238,7 @@ const pillars = computed(() =>
         {
           index: '03',
           title: '直读开放格式',
-          body: '直连 Parquet、Iceberg、.goose 与零拷贝 Arrow 流。',
+          body: '直连 Parquet、Iceberg、CSV/JSON 与零拷贝 Arrow 流。',
           link: '/zh/guide/data-sources',
           linkText: '数据源与格式',
         },
@@ -172,7 +261,7 @@ const pillars = computed(() =>
         {
           index: '03',
           title: 'Direct on open formats',
-          body: 'Parquet, Iceberg, .goose, and zero-copy Arrow streams.',
+          body: 'Parquet, Iceberg, CSV/JSON, and zero-copy Arrow streams.',
           link: '/guide/data-sources',
           linkText: 'Data sources',
         },
@@ -280,28 +369,80 @@ async function copyExample() {
             </a>
           </div>
 
-          <div class="pip-line">
-            <span class="pip-prompt" aria-hidden="true">$</span>
-            <code>{{ installCmd }}</code>
-            <button
-              type="button"
-              class="pip-copy-btn"
-              :class="{ 'is-ok': installState === 'ok', 'is-err': installState === 'err' }"
-              :aria-label="isZh ? `复制安装命令 ${installCmd}` : `Copy install command: ${installCmd}`"
-              @click="copyInstall"
+          <div class="qs-box" :class="{ 'is-agent': selectedQs.isAgent }">
+            <div
+              ref="qsTabs"
+              class="qs-tabs"
+              role="tablist"
+              :aria-label="isZh ? '选择一条命令上手方式' : 'Choose a one-command quickstart'"
             >
-              {{
-                installState === 'ok'
-                  ? (isZh ? '已复制' : 'Copied')
-                  : installState === 'err'
-                    ? (isZh ? '手动复制' : 'Select')
-                    : (isZh ? '复制' : 'Copy')
-              }}
-            </button>
+              <button
+                v-for="(opt, idx) in quickStartOptions"
+                :id="`home-qs-tab-${idx}`"
+                :key="opt.id"
+                type="button"
+                class="qs-tab"
+                :class="{ active: activeQs === idx, 'is-agent-tab': opt.isAgent }"
+                role="tab"
+                :aria-selected="activeQs === idx"
+                :aria-controls="`home-qs-panel-${idx}`"
+                :tabindex="activeQs === idx ? 0 : -1"
+                @click="selectQs(idx)"
+                @keydown="moveQsTab($event, idx)"
+              >
+                <span v-if="opt.isAgent" class="qs-agent-dot" aria-hidden="true" />
+                {{ opt.label }}
+              </button>
+            </div>
+
+            <div
+              :id="`home-qs-panel-${activeQs}`"
+              class="qs-panel"
+              role="tabpanel"
+              :aria-labelledby="`home-qs-tab-${activeQs}`"
+            >
+              <div class="qs-cmd-row">
+                <span class="qs-prompt" :class="{ 'is-agent': selectedQs.isAgent }" aria-hidden="true">
+                  {{ selectedQs.prompt }}
+                </span>
+                <code class="qs-cmd" :title="selectedQs.cmd">{{ selectedQs.cmd }}</code>
+                <button
+                  type="button"
+                  class="pip-copy-btn"
+                  :class="{ 'is-ok': installState === 'ok', 'is-err': installState === 'err' }"
+                  :aria-label="isZh ? `复制 ${selectedQs.label} 命令` : `Copy ${selectedQs.label} command`"
+                  @click="copyInstall"
+                >
+                  {{
+                    installState === 'ok'
+                      ? (isZh ? '已复制' : 'Copied')
+                      : installState === 'err'
+                        ? (isZh ? '手动复制' : 'Select')
+                        : (isZh ? '复制' : 'Copy')
+                  }}
+                </button>
+              </div>
+              <div class="qs-meta">
+                <span class="qs-hint">{{ selectedQs.hint }}</span>
+                <span v-if="selectedQs.links?.length" class="qs-links">
+                  <a
+                    v-for="link in selectedQs.links"
+                    :key="link.href"
+                    :href="link.href"
+                    class="qs-link"
+                    :target="link.external ? '_blank' : undefined"
+                    :rel="link.external ? 'noopener noreferrer' : undefined"
+                  >
+                    {{ link.text }}
+                  </a>
+                </span>
+              </div>
+            </div>
+
             <span class="sr-only" role="status" aria-live="polite">
               {{
                 installState === 'ok'
-                  ? (isZh ? '已复制 pip install pygoose' : 'Copied pip install pygoose')
+                  ? (isZh ? `已复制 ${selectedQs.label} 命令` : `Copied ${selectedQs.label} command`)
                   : installState === 'err'
                     ? (isZh ? '复制失败，请手动选中命令复制' : 'Clipboard unavailable; select command to copy')
                     : ''
@@ -568,6 +709,8 @@ async function copyExample() {
           <span class="font-tech-label">{{ isZh ? '实验室与社区' : 'PROJECT' }}</span>
           <a :href="withBase(isZh ? '/zh/blog/' : '/blog/')">{{ isZh ? '博客' : 'Blog' }}</a>
           <a :href="withBase(isZh ? '/zh/contributing/' : '/contributing/')">{{ isZh ? '参与贡献' : 'Contributing' }}</a>
+          <a :href="withBase('/skill.md')" target="_blank" rel="noopener noreferrer">{{ isZh ? 'Agent Skill (skill.md)' : 'Agent Skill (skill.md)' }}</a>
+          <a :href="withBase('/llms.txt')" target="_blank" rel="noopener noreferrer">llms.txt</a>
           <a href="https://github.com/GeeseLabs/GooseDB" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
           <a :href="withBase(isZh ? '/zh/feed.xml' : '/feed.xml')">RSS</a>
         </div>

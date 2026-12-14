@@ -302,6 +302,8 @@ export function writeLlmsTxt(siteConfig: SiteConfig, description: string): void 
     `> ${description}. Apache-2.0. Source: ${REPO}`,
     '',
     'GooseDB runs the same engine in-process (Rust, C ABI, Python), as a CLI, or as a coordinator with stateless workers.',
+    `Agent Skill (install & usage instructions for coding agents): ${SITE}/skill.md`,
+    `CLI one-line installer (Linux x86_64/arm64, macOS Apple Silicon): ${SITE}/install.sh`,
     'Benchmarks on this site are TPC-H and TPC-DS at SF100 against DuckDB, with the methodology and raw results linked from each page.',
     `Chinese versions of all user guides, benchmarks, architecture/reference overviews, and engineering blog posts live under ${SITE}/zh/.`,
     '',
@@ -313,7 +315,15 @@ export function writeLlmsTxt(siteConfig: SiteConfig, description: string): void 
     for (const p of inSection) lines.push(`- [${p.title}](${p.url})${p.description ? `: ${p.description}` : ''}`)
     lines.push('')
   }
-  lines.push('## Optional', '', `- [Full text of all English pages](${SITE}/llms-full.txt)`, `- [RSS](${SITE}/feed.xml)`, '')
+  lines.push(
+    '## Optional',
+    '',
+    `- [Agent Skill (SKILL.md)](${SITE}/skill.md)`,
+    `- [CLI Install Script](${SITE}/install.sh)`,
+    `- [Full text of all English pages](${SITE}/llms-full.txt)`,
+    `- [RSS](${SITE}/feed.xml)`,
+    '',
+  )
   writeFileSync(path.join(siteConfig.outDir, 'llms.txt'), lines.join('\n'))
 
   const full: string[] = [`# GooseDB documentation and blog (full text)`, '', `> Source: ${SITE}. Generated at build time.`, '']
