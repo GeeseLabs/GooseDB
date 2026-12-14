@@ -1441,13 +1441,18 @@ fn unrelated_equality_does_not_connect_an_early_residual() {
             vec![(col_ref(&ak), col_ref(&ka)), (col_ref(&ck), col_ref(&kc))],
         );
         let trace = RefCell::new(JoinTrace::default());
-        let (out, changed) = JoinReorder::LOCAL
+        let (out, _) = JoinReorder::LOCAL
             .search(root.clone(), Some(&stats), Some(&trace))
             .unwrap();
         let report = trace.into_inner().text;
-        assert!(!changed, "{report}");
-        assert_eq!(out, root);
-        assert!(report.contains("accepted=false"), "{report}");
+        // The opaque alternative may reverse build and probe or defer D.
+        assert_eq!(out.schema(), root.schema());
+        assert_subtree(&out, &left);
+        assert_eq!(
+            report.matches("opaque bridge baseline").count(),
+            1,
+            "{report}"
+        );
     }
 }
 
@@ -1494,44 +1499,118 @@ fn directional_cost_uses_the_strongest_measured_endpoint() {
 }
 
 #[test]
-fn bridge_scope_matches_simple_paths_on_all_five_leaf_graphs() {
-    // Enumerate paths directly as an independent oracle. This includes cycles
-    // attached at one cut vertex, alternate paths and disconnected terminals.
-    fn paths(adj: &[Vec<usize>], v: usize, path: usize, terminals: usize) -> usize {
-        let mut union = if terminals & (1 << v) != 0 { path } else { 0 };
-        for &w in &adj[v] {
-            if path & (1 << w) == 0 {
-                union |= paths(adj, w, path | (1 << w), terminals);
-            }
-        }
-        union
-    }
+fn redundant_equality_cannot_subsidize_delaying_a_bridge() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::filter;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
 
-    const N: usize = 5;
-    let edges = (0..N)
-        .flat_map(|i| (0..i).map(move |j| (i, j)))
-        .collect::<Vec<_>>();
-    for graph in 0usize..1 << edges.len() {
-        let mut adj = vec![vec![]; N];
-        for (bit, &(a, b)) in edges.iter().enumerate() {
-            if graph & (1 << bit) != 0 {
-                adj[a].push(b);
-                adj[b].push(a);
+    let n = 10_000;
+    let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
+    let ac = filter(
+        cross(scan("a", &["ak", "ax"]), scan("c", &["ck", "ct"])),
+        col("ax").lt(col("ct")),
+    );
+    let be = inner_join(
+        scan("b", &["ka", "bid"]),
+        scan("e", &["ec", "eid"]),
+        vec![(col("bid"), col("eid"))],
+    );
+    for d_rows in [10 * n, 100 * n] {
+        let stats = MockStats::rows([("a", n), ("b", n), ("c", 1), ("d", d_rows), ("e", n)])
+            .with_ndvs([
+                ("a", "ak", 1),
+                ("c", "ck", 1),
+                ("b", "ka", 1),
+                ("e", "ec", 1),
+                ("b", "bid", n),
+                ("e", "eid", n),
+                ("d", "did", d_rows),
+            ]);
+        for redundant in [false, true] {
+            let mut on = vec![
+                (col("ak"), col("ka")),
+                (col("ck"), col("ec")),
+                (col("did"), col("eid")),
+            ];
+            if redundant {
+                on.push((col("did"), col("bid")));
             }
-        }
-        for mask in 1usize..1 << N {
-            let terminals = (0..N).filter(|i| mask & (1 << i) != 0).collect::<Vec<_>>();
-            let union = terminals
-                .iter()
-                .fold(0, |set, &v| set | paths(&adj, v, 1 << v, mask));
-            let expected = (0..N).map(|v| union & (1 << v) != 0).collect::<Vec<_>>();
+            let root = inner_join(cross(ac.clone(), scan("d", &["did"])), be.clone(), on);
+            let trace = RefCell::new(JoinTrace::default());
+            let (out, changed) = JoinReorder::LOCAL
+                .search(root.clone(), Some(&stats), Some(&trace))
+                .unwrap();
+            let report = trace.into_inner().text;
+            assert!(changed, "{report}");
+            assert_eq!(out.schema(), root.schema());
+            assert!(report.contains("preferred=opaque"), "{report}");
             assert_eq!(
-                bridge_scope(&adj, &terminals),
-                expected,
-                "{adj:?} {terminals:?}"
+                report.matches("opaque bridge baseline").count(),
+                1,
+                "{report}"
             );
+            assert_eq!(
+                out.display_tree().matches("Join (Cross)").count(),
+                1,
+                "{report}"
+            );
+            assert_subtree(&out, &ac);
         }
     }
+}
+
+#[test]
+fn selective_side_join_reduces_a_filtered_product() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::filter;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+
+    let n = 10_000;
+    let stats =
+        MockStats::rows([("a", n), ("c", n), ("b", 1)]).with_ndvs([("a", "ak", n), ("b", "bk", 1)]);
+    let a = scan("a", &["ak", "ax"]);
+    let b = scan("b", &["bk"]);
+    let c = scan("c", &["ct"]);
+    let predicate = col("ax").lt(col("ct"));
+    let ac = filter(
+        join(a.clone(), c.clone(), JoinType::Cross, vec![], None),
+        predicate.clone(),
+    );
+    let ctes = HashMap::new();
+    let estimates = HashMap::new();
+    let cost = |p: &LogicalPlan| join_plan_cost(p, Some(&stats), &ctes, &estimates);
+    assert_eq!(
+        cost(&ac).work,
+        join_step_work(10_000., 10_000., 100_000_000.)
+    );
+    assert_eq!(
+        cost(&ac).rows.est_rows,
+        100_000_000. * estimate_predicate_selectivity(&predicate)
+    );
+    assert_eq!(join_domain(&ac, &col("ak"), Some(&stats), &ctes), Some(n));
+    let on = vec![(col("ak"), col("bk"))];
+    let root = inner_join(ac, b.clone(), on.clone());
+    let trace = RefCell::new(JoinTrace::default());
+    let (out, changed) = JoinReorder::LOCAL
+        .search(root.clone(), Some(&stats), Some(&trace))
+        .unwrap();
+    let report = trace.into_inner().text;
+    assert!(changed, "{report}");
+    assert_eq!(out.schema(), root.schema());
+    assert!(report.contains("preferred=flattened"), "{report}");
+    assert!(cost(&out).work * 1000. < cost(&root).work);
+    assert_eq!(
+        report.matches("opaque bridge baseline").count(),
+        1,
+        "{report}"
+    );
+    let ab = inner_join(a, b, on);
+    let expected = filter(join(ab, c, JoinType::Cross, vec![], None), predicate);
+    assert_subtree(&out, &expected);
 }
 
 #[test]
@@ -1583,7 +1662,16 @@ fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
                 .search(root, Some(&stats), Some(&trace))
                 .unwrap();
             let report = trace.into_inner().text;
-            assert!(report.contains("reason=bridge cost"), "{report}");
+            assert_eq!(
+                report.matches("opaque bridge baseline").count(),
+                1,
+                "{report}"
+            );
+            assert_eq!(
+                out.display_tree().matches("Join (Cross)").count(),
+                if connected { 1 } else { 2 },
+                "{report}"
+            );
             assert_subtree(&out, &ac);
             let work = report
                 .lines()
