@@ -18,15 +18,23 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
+use goose_exec::PhysicalPlanner;
 use goose_exec::distributed::verify_plan_layouts;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_optimizer::Optimizer;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
+use goose_vector::AlignedBuffer;
+use goose_vector::ConstantVector;
+use goose_vector::DictionaryVector;
+use goose_vector::RowVector;
+use goose_vector::Vector;
 
 fn fixture(workers: usize) -> SessionContext {
     let mut config = ExecutionConfig::default().with_num_drivers(if workers == 1 { 1 } else { 4 });
@@ -351,4 +359,326 @@ fn shared_consumers_keep_disjoint_columns_and_row_counts() {
             UNION ALL SELECT COUNT(*) FROM stg ORDER BY v",
         );
     }
+}
+
+// Plan the bound tree directly so both runs use the same runtime error semantics.
+fn compare_execution(ctx: &SessionContext, sql: &str, error: Option<ErrorCode>) -> LogicalPlan {
+    let bound = ctx
+        .query_logical_plan(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let raw = PhysicalPlanner::new(ctx.config(), ctx.catalog())
+        .plan(&bound)
+        .unwrap();
+    let optimized = ctx.physical_query_plan(&bound).unwrap();
+    let run = |plan: &PhysicalPlan| {
+        ctx.execute_physical(plan)
+            .map(|(batches, _)| concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap())
+            .map_err(|e| e.code)
+    };
+    let expected = run(&raw);
+    assert_eq!(
+        expected.as_ref().err().copied(),
+        error,
+        "{sql}: {expected:?}"
+    );
+    assert_eq!(
+        run(&optimized),
+        expected,
+        "{sql}\n{}",
+        optimized.display_tree()
+    );
+    ctx.optimize_logical(&bound).unwrap()
+}
+
+#[test]
+fn truncated_windows_preserve_runtime_errors() {
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new("txt", DataType::Utf8, false),
+    ]);
+    let rows = row_batch(
+        &schema,
+        &[
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(2)],
+            vec![ScalarValue::Int64(i64::MAX), ScalarValue::Int64(1)],
+            vec![
+                ScalarValue::Utf8("1".into()),
+                ScalarValue::Utf8("bad".into()),
+            ],
+        ],
+    );
+    ctx.register_memory("t", schema, vec![rows]);
+    let plan = compare_execution(
+        &ctx,
+        "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn,
+        SUM(v) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS s
+        FROM t QUALIFY NOT (rn > 1)",
+        Some(ErrorCode::Overflow),
+    );
+    assert!(prefix(&plan).is_empty());
+    let safe = compare_execution(
+        &ctx,
+        "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn,
+            SUM(CAST(v AS DOUBLE)) OVER (ORDER BY id) AS s,
+            AVG(CAST(v AS DECIMAL(38, 2))) OVER (ORDER BY id) AS a
+         FROM t QUALIFY NOT (rn > 1)",
+        None,
+    );
+    assert_eq!(prefix(&safe), vec![1]);
+    for predicate in ["rn <= 0", "rn <= -1", "NOT (rn >= 1)"] {
+        for (key, error) in [
+            ("id", None),
+            ("CAST(txt AS BIGINT)", Some(ErrorCode::TypeMismatch)),
+        ] {
+            let sql = format!(
+                "SELECT ROW_NUMBER() OVER (ORDER BY {key}) AS rn FROM t QUALIFY {predicate}"
+            );
+            let plan = compare_execution(&ctx, &sql, error);
+            if error.is_some() {
+                assert!(prefix(&plan).is_empty());
+            } else if predicate.starts_with("NOT") {
+                assert_eq!(prefix(&plan), vec![0]);
+            }
+        }
+    }
+    compare_execution(
+        &ctx,
+        "SELECT id FROM (SELECT id, CAST(v AS INT) AS narrowed FROM t) s LIMIT 1",
+        Some(ErrorCode::Overflow),
+    );
+}
+
+#[test]
+fn narrowing_rank_cast_still_checks_rows_beyond_the_prefix() {
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let rows = row_batch(&schema, &[(1..=128).map(ScalarValue::Int64).collect()]);
+    ctx.register_memory("t", schema, vec![rows]);
+    let plan = compare_execution(
+        &ctx,
+        "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn
+        FROM t QUALIFY CAST(rn AS TINYINT) <= 1",
+        Some(ErrorCode::Overflow),
+    );
+    assert!(prefix(&plan).is_empty());
+}
+
+#[test]
+fn peer_ranges_preserve_backward_values() {
+    let ctx = fixture(1);
+    for rank in ["RANK", "DENSE_RANK"] {
+        let sql = format!(
+            "SELECT id, {rank}() OVER (ORDER BY k) AS rn,
+            LAG(k) OVER (ORDER BY k) AS prev,
+            FIRST_VALUE(k) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS first_k
+            FROM wide QUALIFY rn <= 2 ORDER BY id"
+        );
+        let plan = compare_execution(&ctx, &sql, None);
+        assert_eq!(prefix(&plan), vec![2]);
+    }
+}
+
+#[test]
+fn empty_and_shared_union_inputs_preserve_counts_and_pages() {
+    let ctx = fixture(1);
+    for (with, source) in [
+        (
+            "",
+            "SELECT id FROM wide WHERE id < 0 UNION ALL SELECT id FROM wide_b",
+        ),
+        (
+            "WITH c AS MATERIALIZED (SELECT * FROM wide)",
+            "SELECT id FROM c UNION ALL SELECT id FROM c",
+        ),
+    ] {
+        for page in ["", "LIMIT 5", "ORDER BY id DESC LIMIT 5"] {
+            let sql = format!("{with} SELECT COUNT(*) FROM ({source} {page}) u");
+            compare_execution(&ctx, &sql, None);
+        }
+        let sql = format!("{with} {source} ORDER BY id DESC LIMIT 5");
+        compare_execution(&ctx, &sql, None);
+    }
+}
+
+#[test]
+fn bounded_cte_consumers_converge_without_reinserting_limits() {
+    let ctx = fixture(1);
+    let bound = ctx
+        .query_logical_plan(
+            "WITH c AS MATERIALIZED (SELECT id FROM wide LIMIT 1)
+        SELECT id FROM c UNION ALL SELECT id FROM c LIMIT 10",
+        )
+        .unwrap();
+    let result = Optimizer::new().optimize_with_trace(bound).unwrap();
+    let passes = result
+        .trace
+        .iter()
+        .filter(|e| e.rule_name == "LimitPushdown")
+        .collect::<Vec<_>>();
+    assert!(
+        !passes.is_empty() && passes.len() < 8,
+        "{}",
+        result.format_trace()
+    );
+    // Only the producer can acquire a scan limit.
+    assert!(
+        passes.iter().all(|e| (!e.changed || e.iteration == 0)
+            && e.plan_tree.matches("Limit: skip=0, fetch=Some(10)").count() <= 1),
+        "{}",
+        result.format_trace()
+    );
+}
+
+#[test]
+fn retained_total_expressions_agree_across_vector_encodings() {
+    use ScalarValue::*;
+    let schema = Schema::new(vec![
+        Field::new("ts", DataType::TimestampMicros, true),
+        Field::new("d", DataType::Date32, true),
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("f", DataType::Float64, true),
+        Field::new("decval", DataType::Decimal(38, 5), true),
+        Field::new("u", DataType::UInt64, true),
+    ]);
+    let max = 10_i128.pow(38) - 1;
+    let flat = row_batch(
+        &schema,
+        &[
+            vec![
+                TimestampMicros(i64::MIN),
+                TimestampMicros(i64::MAX),
+                TimestampMicros(-1),
+                Null(DataType::TimestampMicros),
+            ],
+            vec![
+                Date32(i32::MIN),
+                Date32(i32::MAX),
+                Date32(1),
+                Null(DataType::Date32),
+            ],
+            vec![
+                Boolean(false),
+                Boolean(true),
+                Boolean(true),
+                Null(DataType::Boolean),
+            ],
+            vec![
+                Float64(f64::NAN),
+                Float64(f64::INFINITY),
+                Float64(f64::NEG_INFINITY),
+                Null(DataType::Float64),
+            ],
+            vec![
+                Decimal128(-max, 38, 5),
+                Decimal128(max, 38, 5),
+                Decimal128(0, 38, 5),
+                Null(DataType::Decimal(38, 5)),
+            ],
+            vec![
+                UInt64(0),
+                UInt64(u64::MAX),
+                UInt64(1),
+                Null(DataType::UInt64),
+            ],
+        ],
+    );
+    let mut outputs = vec![
+        "CAST(ts AS DATE)",
+        "CAST(CAST(d AS INT) AS DATE)",
+        "CAST(CAST(ts AS BIGINT) AS TIMESTAMP)",
+        "CAST(d AS INT) IN (CAST(1 AS BIGINT), CAST(2 AS SMALLINT), NULL)",
+        "DATE_PART('year', d)",
+        "DATE_TRUNC('day', d)",
+        "DATE_TRUNC('month', CAST(ts AS DATE))",
+        "CAST(ts AS VARCHAR)",
+        "CAST(d AS VARCHAR)",
+        "CAST(flag AS VARCHAR)",
+        "CAST(f AS VARCHAR)",
+        "CAST(decval AS VARCHAR)",
+        "CAST(u AS VARCHAR)",
+        "CAST(CAST(ts AS BIGINT) AS VARCHAR)",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    for ty in [
+        "TINYINT", "SMALLINT", "INT", "BIGINT", "UINT8", "UINT16", "UINT32", "UINT64", "REAL",
+        "DOUBLE",
+    ] {
+        outputs.push(format!("CAST(flag AS {ty})"));
+        outputs.push(format!("CAST(CAST(flag AS {ty}) AS VARCHAR)"));
+    }
+    let sql = format!(
+        "SELECT {} FROM extremes",
+        outputs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| format!("{e} AS v{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let run = |batch| {
+        let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        ctx.register_memory("extremes", schema.clone(), vec![batch]);
+        let bound = ctx.query_logical_plan(&sql).unwrap();
+        let plan = ctx.physical_query_plan(&bound).unwrap();
+        let (batches, _) = ctx.execute_physical(&plan).unwrap();
+        concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap()
+    };
+    let expected = run(flat.clone());
+    assert_eq!(expected.len(), 4);
+    for (i, row) in expected.iter().enumerate() {
+        assert_eq!(row.len(), outputs.len());
+        assert_eq!(row[1], flat.columns[1].get_scalar(i));
+        assert_eq!(row[2], flat.columns[0].get_scalar(i));
+        assert_eq!(
+            row[3],
+            if i == 2 {
+                Boolean(true)
+            } else {
+                Null(DataType::Boolean)
+            }
+        );
+        assert_eq!(row[5], row[1]);
+        for (j, value) in row.iter().enumerate() {
+            assert_eq!(
+                value.is_null(),
+                i == 3 || (j == 3 && i != 2),
+                "{}",
+                outputs[j]
+            );
+        }
+        let constants = flat
+            .columns
+            .iter()
+            .map(|v| {
+                Arc::new(Vector::Constant(ConstantVector {
+                    value: v.get_scalar(i),
+                    len: 2,
+                }))
+            })
+            .collect();
+        assert_eq!(
+            run(RowVector::new(flat.schema.clone(), constants).unwrap()),
+            vec![row.clone(); 2]
+        );
+    }
+    let codes = [3, 1, 2, 0, 1];
+    let dict = flat
+        .columns
+        .iter()
+        .map(|v| {
+            Arc::new(Vector::Dictionary(DictionaryVector {
+                indices: AlignedBuffer::from_slice(&codes),
+                values: v.clone(),
+                nulls: None,
+            }))
+        })
+        .collect();
+    assert_eq!(
+        run(RowVector::new(flat.schema.clone(), dict).unwrap()),
+        codes.map(|i| expected[i as usize].clone())
+    );
 }

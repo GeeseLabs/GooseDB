@@ -15,8 +15,11 @@
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
+use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
+use goose_ir::WindowExpr;
+use goose_ir::WindowFunc;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
 use goose_ir::split_conjunction;
@@ -92,13 +95,21 @@ impl OptimizerRule for WindowTopNPushdown {
                     schema,
                     input: source,
                 } = input
-                    && goose_ir::WindowExpr::supports_prefix(window_exprs)
-                    && window_exprs.iter().filter(|w| w.func.is_value()).all(|w| {
-                        w.args
-                            .iter()
-                            .all(|arg| goose_function::expr_is_infallible(arg, Some(schema)))
-                    })
+                    && WindowExpr::supports_prefix(window_exprs)
                 {
+                    let input_schema = source.schema_ref();
+                    if !window_exprs.iter().all(|w| prefix_safe(w, &input_schema)) {
+                        return Ok(Transformed::no(node));
+                    }
+                    // An empty prefix bypasses even partitioning and sorting.
+                    let keys_safe = std::cell::LazyCell::new(|| {
+                        window_exprs.iter().all(|w| {
+                            w.partition_by
+                                .iter()
+                                .chain(w.order_by.iter().map(|s| &s.expr))
+                                .all(|e| goose_function::expr_is_infallible(e, Some(&input_schema)))
+                        })
+                    });
                     let base_len = schema.len().saturating_sub(window_exprs.len());
                     let predicates = predicates
                         .iter()
@@ -150,6 +161,7 @@ impl OptimizerRule for WindowTopNPushdown {
                         for e in &predicates {
                             if let Some(k) = rank_limit(e, &rank_key)
                                 && partition_limit.is_none_or(|old| k < old)
+                                && (k != 0 || *keys_safe)
                             {
                                 *partition_limit = Some(k);
                                 changed = true;
@@ -165,6 +177,24 @@ impl OptimizerRule for WindowTopNPushdown {
         })?;
         Ok((result.data, result.transformed))
     }
+}
+
+fn prefix_safe(window: &WindowExpr, input: &Schema) -> bool {
+    use WindowFunc::*;
+    // Integer and decimal SUM check the result on every row. AVG converts
+    // the wide accumulator directly to Float64, including for decimal inputs.
+    let safe = match window.func {
+        Sum => {
+            matches!(window.args.as_slice(), [arg] if arg.data_type(input).is_ok_and(|ty| ty.is_float()))
+        }
+        Count | Min | Max | Avg | RowNumber | Rank | DenseRank | Lag | FirstValue => true,
+        Lead | LastValue => false,
+    };
+    safe && window
+        .args
+        .iter()
+        .chain(window.filter.as_deref())
+        .all(|e| goose_function::expr_is_infallible(e, Some(input)))
 }
 
 #[stacksafe::stacksafe]
@@ -241,10 +271,7 @@ mod tests {
     use goose_ir::ColumnKey;
     use goose_ir::DataType;
     use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
-    use goose_ir::WindowExpr;
-    use goose_ir::WindowFunc;
     use goose_ir::binary;
     use goose_ir::cast;
     use goose_ir::col;

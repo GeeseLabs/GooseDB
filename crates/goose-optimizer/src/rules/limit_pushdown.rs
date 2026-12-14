@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
+use goose_ir::map_plan_children;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::direct_slot;
-use goose_ir::transform_plan_up;
 
 use super::bindings::map_columns;
 use super::bindings::slot;
@@ -33,75 +35,110 @@ impl OptimizerRule for LimitPushdown {
     }
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let res = transform_plan_up(plan, &mut |mut node| {
-            let changed = match &mut node {
-                LogicalPlan::TopN {
-                    input,
-                    exprs,
-                    fetch,
-                } => push_order(input, exprs, *fetch),
-                LogicalPlan::Limit {
-                    input,
-                    skip,
-                    fetch: Some(fetch),
-                } => {
-                    let bound = skip.saturating_add(*fetch);
-                    let mut child = input.as_mut();
-                    loop {
-                        match child {
-                            LogicalPlan::SubqueryAlias { input, .. } => child = input,
-                            LogicalPlan::Project { input, exprs, .. } => {
-                                let schema = input.schema_ref();
-                                if !exprs
-                                    .iter()
-                                    .all(|e| goose_function::expr_is_infallible(e, Some(&schema)))
-                                {
-                                    return Ok(Transformed::no(node));
-                                }
-                                child = input;
-                            }
-                            _ => break,
-                        }
-                    }
-                    match child {
-                        LogicalPlan::TableScan(spec)
-                            if *skip == 0
-                                && spec.filters.is_empty()
-                                && spec.limit.is_none_or(|old| old > bound) =>
-                        {
-                            spec.limit = Some(bound);
-                            true
-                        }
-                        LogicalPlan::Sort {
-                            input: source,
-                            exprs,
-                        } => {
-                            push_order(source, exprs, bound);
-                            *child = LogicalPlan::TopN {
-                                input: Box::new(source.take()),
-                                exprs: std::mem::take(exprs),
-                                fetch: bound,
-                            };
-                            if *skip == 0 {
-                                return Ok(Transformed::yes(input.take()));
-                            }
-                            true
-                        }
-                        LogicalPlan::Union {
-                            all: true, inputs, ..
-                        } => bound_branches(inputs, bound, None),
-                        _ => false,
-                    }
-                }
-                _ => false,
-            };
-            Ok(Transformed {
-                data: node,
-                transformed: changed,
-            })
-        })?;
+        let res = push_in_scope(plan, &CteScope::new())?;
         Ok((res.data, res.transformed))
     }
+}
+
+type CteScope = HashMap<u64, LogicalProperties>;
+
+#[stacksafe::stacksafe]
+fn push_in_scope(
+    mut plan: LogicalPlan,
+    scope: &CteScope,
+) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
+        let mut scoped = scope.clone();
+        let mut changed = false;
+        for def in ctes {
+            scoped.remove(&def.id);
+            let result = push_in_scope(def.plan.take(), &scoped)?;
+            changed |= result.transformed;
+            def.plan = result.data;
+            scoped.insert(def.id, LogicalProperties::in_scope(&def.plan, &scoped));
+        }
+        let result = push_in_scope(body.take(), &scoped)?;
+        **body = result.data;
+        return Ok(Transformed {
+            data: plan,
+            transformed: changed || result.transformed,
+        });
+    }
+    let children = map_plan_children(plan, |child| push_in_scope(child, scope))?;
+    let mut result = push_node(children.data, scope)?;
+    result.transformed |= children.transformed;
+    Ok(result)
+}
+
+fn push_node(
+    mut node: LogicalPlan,
+    scope: &CteScope,
+) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    let changed = match &mut node {
+        LogicalPlan::TopN {
+            input,
+            exprs,
+            fetch,
+        } => push_order(input, exprs, *fetch, scope),
+        LogicalPlan::Limit {
+            input,
+            skip,
+            fetch: Some(fetch),
+        } => {
+            let bound = skip.saturating_add(*fetch);
+            let mut child = input.as_mut();
+            loop {
+                match child {
+                    LogicalPlan::SubqueryAlias { input, .. } => child = input,
+                    LogicalPlan::Project { input, exprs, .. } => {
+                        let schema = input.schema_ref();
+                        if !exprs
+                            .iter()
+                            .all(|e| goose_function::expr_is_infallible(e, Some(&schema)))
+                        {
+                            return Ok(Transformed::no(node));
+                        }
+                        child = input;
+                    }
+                    _ => break,
+                }
+            }
+            match child {
+                LogicalPlan::TableScan(spec)
+                    if *skip == 0
+                        && spec.filters.is_empty()
+                        && spec.limit.is_none_or(|old| old > bound) =>
+                {
+                    spec.limit = Some(bound);
+                    true
+                }
+                LogicalPlan::Sort {
+                    input: source,
+                    exprs,
+                } => {
+                    push_order(source, exprs, bound, scope);
+                    *child = LogicalPlan::TopN {
+                        input: Box::new(source.take()),
+                        exprs: std::mem::take(exprs),
+                        fetch: bound,
+                    };
+                    if *skip == 0 {
+                        return Ok(Transformed::yes(input.take()));
+                    }
+                    true
+                }
+                LogicalPlan::Union {
+                    all: true, inputs, ..
+                } => bound_branches(inputs, bound, None, scope),
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    Ok(Transformed {
+        data: node,
+        transformed: changed,
+    })
 }
 
 // Aliases and direct output slots can change both names and column IDs.
@@ -128,7 +165,12 @@ fn remap(
         .collect()
 }
 
-fn push_order(mut child: &mut LogicalPlan, keys: &[SortExpr], fetch: usize) -> bool {
+fn push_order(
+    mut child: &mut LogicalPlan,
+    keys: &[SortExpr],
+    fetch: usize,
+    scope: &CteScope,
+) -> bool {
     let mut keys = std::borrow::Cow::Borrowed(keys);
     loop {
         let mapped = match child {
@@ -176,7 +218,7 @@ fn push_order(mut child: &mut LogicalPlan, keys: &[SortExpr], fetch: usize) -> b
                 else {
                     return false;
                 };
-                return bound_branches(inputs, fetch, Some(orders));
+                return bound_branches(inputs, fetch, Some(orders), scope);
             }
             _ => return false,
         };
@@ -191,12 +233,13 @@ fn bound_branches(
     inputs: &mut [LogicalPlan],
     fetch: usize,
     orders: Option<Vec<Vec<SortExpr>>>,
+    scope: &CteScope,
 ) -> bool {
     let mut changed = false;
     let mut orders = orders.into_iter().flatten();
     for branch in inputs {
         let order = orders.next();
-        if LogicalProperties::derive(branch)
+        if LogicalProperties::in_scope(branch, scope)
             .max_rows
             .is_some_and(|n| n <= fetch)
         {
