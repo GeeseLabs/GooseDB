@@ -304,8 +304,8 @@ pub(super) fn resolve_wire_compression(
 }
 
 const DEFAULT_VIRTUAL_SHUFFLE_BUCKETS: usize = 64;
-const OBJECT_STORE_ADAPTIVE_BUCKETS_PER_TARGET: usize = 4;
-const OBJECT_STORE_MAX_ADAPTIVE_BUCKETS: usize = 512;
+const ADAPTIVE_BUCKETS_PER_TARGET: usize = 4;
+const MAX_ADAPTIVE_BUCKETS: usize = 512;
 
 /// Virtual buckets of an exchange with `targets` consumers. Across several consumers the
 /// count is a multiple of `targets`, so every consumer owns the same number of buckets.
@@ -319,24 +319,21 @@ fn shuffle_bucket_count(part: &Partitioning, targets: usize, virtual_buckets: us
     }
 }
 
-/// Scales default virtual buckets with cluster width on large object-store shuffles (`N > 16`)
-/// so every worker retains enough contiguous buckets for AQE skew-split and coalescing without
-/// altering small-cluster or explicitly configured bucket counts.
+/// Scale default virtual buckets for wide exchanges so AQE can split and coalesce
+/// work on both direct and object-store shuffles.
 pub(super) fn shuffle_bucket_count_for_mode(
     part: &Partitioning,
     targets: usize,
     virtual_buckets: usize,
-    object_store: bool,
+    _object_store: bool,
 ) -> usize {
-    let effective =
-        if object_store && virtual_buckets == DEFAULT_VIRTUAL_SHUFFLE_BUCKETS && targets > 16 {
-            targets
-                .saturating_mul(OBJECT_STORE_ADAPTIVE_BUCKETS_PER_TARGET)
-                .min(OBJECT_STORE_MAX_ADAPTIVE_BUCKETS)
-                .max(virtual_buckets)
-        } else {
-            virtual_buckets
-        };
+    let effective = if virtual_buckets == DEFAULT_VIRTUAL_SHUFFLE_BUCKETS && targets > 16 {
+        targets
+            .saturating_mul(ADAPTIVE_BUCKETS_PER_TARGET)
+            .min(MAX_ADAPTIVE_BUCKETS)
+    } else {
+        virtual_buckets
+    };
     shuffle_bucket_count(part, targets, effective)
 }
 
@@ -813,21 +810,28 @@ mod bucket_count_tests {
     }
 
     #[test]
-    fn adaptive_object_store_buckets_scale_for_wide_clusters_and_respect_overrides() {
+    fn adaptive_buckets_scale_for_wide_clusters_and_respect_overrides() {
         let hash = Partitioning::Hash(vec![], 64);
-        // Small clusters (<= 16 workers) keep 64 buckets unchanged.
-        for (targets, want) in [(4, 64), (8, 64), (16, 64), (32, 128), (64, 256), (128, 512)] {
-            assert_eq!(
-                shuffle_bucket_count_for_mode(&hash, targets, 64, true),
-                want,
-                "object_store targets={targets}"
-            );
+        for object_store in [false, true] {
+            for (targets, buckets, want) in [
+                (4, 64, 64),
+                (8, 64, 64),
+                (16, 64, 64),
+                (17, 64, 68),
+                (32, 64, 128),
+                (64, 64, 256),
+                (128, 64, 512),
+                (256, 64, 512),
+                (32, 32, 32),
+                (64, 128, 128),
+            ] {
+                assert_eq!(
+                    shuffle_bucket_count_for_mode(&hash, targets, buckets, object_store),
+                    want,
+                    "object_store={object_store} targets={targets} buckets={buckets}"
+                );
+            }
         }
-        // Explicit non-default virtual_shuffle_buckets are always respected.
-        assert_eq!(shuffle_bucket_count_for_mode(&hash, 32, 32, true), 32);
-        assert_eq!(shuffle_bucket_count_for_mode(&hash, 64, 128, true), 128);
-        // DirectTcp retains existing sizing.
-        assert_eq!(shuffle_bucket_count_for_mode(&hash, 64, 64, false), 64);
     }
 
     #[test]

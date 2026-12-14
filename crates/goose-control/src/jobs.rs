@@ -257,6 +257,14 @@ pub const DEFAULT_MAX_INPUT_ROWS: usize = 1_000_000;
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_INPUTS_PER_JOB: usize = 32;
 
+/// Default inline input limit, capped at one eighth of memory with a 16 MiB floor.
+pub fn default_max_input_bytes() -> usize {
+    goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map(|bytes| (bytes / 8).clamp(16 << 20, DEFAULT_MAX_INPUT_BYTES))
+        .unwrap_or(DEFAULT_MAX_INPUT_BYTES)
+}
+
 fn is_valid_cell_alias(alias: &str) -> bool {
     let mut bytes = alias.bytes();
     let Some(first) = bytes.next() else {
@@ -757,7 +765,7 @@ impl Default for JobOptions {
             max_inline_result_bytes: 16 << 20,
             max_cached_result_bytes: 64 << 20,
             max_input_rows: DEFAULT_MAX_INPUT_ROWS,
-            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            max_input_bytes: default_max_input_bytes(),
             notebooks_dir: None,
             auth: None,
             cluster_auth: ClusterTokens::default(),
@@ -2116,6 +2124,23 @@ fn bind_params_mapped<'a>(
         }
     })
     .map_err(ControlError::from_sql)
+}
+
+#[test]
+fn default_input_limit_scales_with_memory_capacity() {
+    for (capacity, limit) in [
+        (Some(64 << 20), 16 << 20),
+        (Some(256 << 20), 32 << 20),
+        (Some(512 << 20), 64 << 20),
+        (Some(2 << 30), DEFAULT_MAX_INPUT_BYTES),
+        (None, DEFAULT_MAX_INPUT_BYTES),
+    ] {
+        let _guard = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(capacity)
+            .build()
+            .enter();
+        assert_eq!(JobOptions::default().max_input_bytes, limit);
+    }
 }
 
 #[cfg(test)]

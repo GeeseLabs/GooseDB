@@ -37,15 +37,22 @@ const ENTRY: usize = 12;
 const RECORD_CHARGE: usize = size_of::<(u16, u64, u64, u32)>() + ENTRY;
 const INDEX_PREFIX_BYTES: usize = 64 << 10;
 pub(super) const WINDOW: usize = 8 << 20;
-/// Ceiling on a producer's owner-scaled staging buffer. Up to 32 consumers can each
-/// accumulate one full [`WINDOW`] before the buffer reaches it.
-const MAX_ADAPTIVE_STAGE_BYTES: usize = 256 << 20;
+
+fn max_adaptive_stage_bytes(pool: &MemoryPool) -> usize {
+    if pool.is_bounded() {
+        return (pool.limit_bytes() / 8).clamp(128 << 20, 1024 << 20);
+    }
+    goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map(|bytes| (bytes / 16).clamp(128 << 20, 1024 << 20))
+        .unwrap_or(256 << 20)
+}
 
 /// Resolves the staging buffer of a producer that writes to `num_owners` consumers.
 ///
 /// A store that requests no staging streams frames directly. Otherwise the buffer
 /// grows so that every consumer can accumulate a full [`WINDOW`], up to
-/// [`MAX_ADAPTIVE_STAGE_BYTES`]. A bounded pool further caps it at an eighth of its
+/// [`max_adaptive_stage_bytes`]. A bounded pool further caps it at an eighth of its
 /// limit and a quarter of its current headroom. A buffer smaller than two upload
 /// blocks disables staging.
 fn adaptive_stage_limit(
@@ -59,7 +66,7 @@ fn adaptive_stage_limit(
     }
     let desired = requested
         .max(num_owners.saturating_mul(WINDOW))
-        .min(MAX_ADAPTIVE_STAGE_BYTES);
+        .min(max_adaptive_stage_bytes(pool));
     if !pool.is_bounded() {
         return desired;
     }
@@ -1621,13 +1628,14 @@ mod tests {
     fn stage_limit_scales_with_consumer_owners_and_pool_headroom() {
         const REQUESTED: usize = 32 << 20;
         const BLOCK: usize = 1 << 20;
+        let host = goose_ir::GlobalContext::isolated().build().enter();
         let unbounded = MemoryPool::unbounded();
         for (owners, want) in [
             (1, 32 << 20),
             (4, 32 << 20),
             (16, 128 << 20),
             (32, 256 << 20),
-            (64, MAX_ADAPTIVE_STAGE_BYTES),
+            (64, 256 << 20),
         ] {
             assert_eq!(
                 adaptive_stage_limit(REQUESTED, owners, BLOCK, &unbounded),
@@ -1636,6 +1644,11 @@ mod tests {
             );
         }
         assert_eq!(adaptive_stage_limit(0, 16, BLOCK, &unbounded), 0);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            adaptive_stage_limit(REQUESTED, 64, BLOCK, &MemoryPool::new(4 << 30)),
+            512 << 20
+        );
 
         // A bounded pool caps staging at an eighth of its limit...
         let bounded = MemoryPool::new(64 << 20);
@@ -1656,6 +1669,7 @@ mod tests {
             0
         );
 
+        drop(host);
         let dir =
             std::env::temp_dir().join(format!("goose-packed-adaptive-{}", goose_io::new_run_id()));
         let bucket_owners: Vec<u16> = (0..16).collect();

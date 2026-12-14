@@ -140,10 +140,15 @@ impl PartialOutput<'_> {
     }
 }
 
-/// Groups a streaming partial keeps per driver before emitting them. A partial only
+/// Bytes a streaming partial keeps per driver before emitting groups. A partial only
 /// pre-reduces shuffle volume, so a larger table mainly holds memory that an overlapped
 /// consumer stage on the same worker needs for its decoders and final aggregation.
-const MAX_STREAMING_PARTIAL_DRIVER_BYTES: usize = 64 * 1024 * 1024;
+fn streaming_partial_driver_cap() -> usize {
+    goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map(|bytes| (bytes / 64).clamp(32 << 20, 256 << 20))
+        .unwrap_or(64 << 20)
+}
 
 /// True when the query pool has less than a quarter of its limit left. The partial then
 /// emits its groups early instead of holding memory that other operators must spill for.
@@ -188,7 +193,7 @@ impl<'a> DriverPartialAgg<'a> {
             reservation: MemoryReservation::new(ctx.memory_pool.clone(), "HashAggStreamingPartial"),
             output,
             soft_limit: (hard_limit / effective_drivers.max(1) / 2)
-                .clamp(1, MAX_STREAMING_PARTIAL_DRIVER_BYTES),
+                .clamp(1, streaming_partial_driver_cap()),
             flush_before_ingest,
             batch_size: ctx.config.batch_size.max(1),
             flushed_any: false,
@@ -1287,6 +1292,26 @@ mod tests {
     }
 
     #[test]
+    fn streaming_partial_driver_cap_scales_with_memory_capacity() {
+        let cases: &[(Option<usize>, usize)] = &[
+            (Some(256 << 20), 32 << 20),
+            (Some(2 << 30), 32 << 20),
+            #[cfg(target_pointer_width = "64")]
+            (Some(8 << 30), 128 << 20),
+            #[cfg(target_pointer_width = "64")]
+            (Some(16 << 30), 256 << 20),
+            (None, 64 << 20),
+        ];
+        for &(capacity, cap) in cases {
+            let _guard = goose_ir::GlobalContext::isolated()
+                .cgroup_memory_limit_bytes(capacity)
+                .build()
+                .enter();
+            assert_eq!(streaming_partial_driver_cap(), cap);
+        }
+    }
+
+    #[test]
     fn streaming_partial_caps_its_table_and_flushes_under_pool_pressure() {
         use crate::memory_pool::MemoryPool;
 
@@ -1342,7 +1367,7 @@ mod tests {
         let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(large.clone());
         let output = sink(&large);
         let agg = DriverPartialAgg::new(exec.clone(), PartialSink::Pull(&output), 4, &ctx);
-        assert_eq!(agg.soft_limit, MAX_STREAMING_PARTIAL_DRIVER_BYTES);
+        assert_eq!(agg.soft_limit, streaming_partial_driver_cap());
         drop(agg);
 
         let pool = MemoryPool::new(64 << 20);

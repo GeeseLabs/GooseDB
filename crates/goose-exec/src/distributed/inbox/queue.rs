@@ -587,7 +587,7 @@ impl InboxInner {
     }
 
     pub(super) fn soft_limit(limit: usize) -> usize {
-        (limit / 2).min(MAX_SOFT_HOT_LIMIT_BYTES)
+        (limit / 2).min(soft_hot_limit_cap())
     }
 
     pub(super) fn evict(&mut self, job_id: u64, target: usize) -> Option<SpillWork> {
