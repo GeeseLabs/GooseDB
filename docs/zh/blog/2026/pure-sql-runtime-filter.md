@@ -32,7 +32,7 @@ prev:
 说起来，在“一切皆 SQL 切片”的架构里用 SQL 层自己算过滤器，倒也不是我们拍脑袋发明的野路子。Google BigQuery 团队早在 PVLDB 2021 的论文 *Big Metadata: When Metadata is Big Data* 里就提过类似的做法：为了不破坏无状态 worker 与存储解耦的边界，宁可把 Bloom filter 物化到 SQL 执行层里去算。那我们索性沿着这条路走到底，看看只靠未魔改的 DuckDB SQL 和 S3 Parquet，能不能把跨 stage runtime filter 做到实战可用。
 
 <DdzRfArchWidget lang="zh">
-  点击切换三层纯 SQL 跨 Stage Runtime Filter 与 AQE 动态广播的数据流，以及 Tier 2 的 64-bit Blocked Bloom 位图切分方式。
+  三层纯 SQL Runtime Filter 与 AQE 数据流，及 Tier 2 的 64-bit Blocked Bloom 位切分。
 </DdzRfArchWidget>
 
 ## 第一层：白嫖 `RETURN_STATS` 的 Min/Max 下推
@@ -147,7 +147,7 @@ WHERE (rf.bits & bp.__rfm) = bp.__rfm;
 顺手加上的 AQE 动态广播则是水到渠成：既然我们已经等 Build stage 提交完了、手握它的精确字节数，只要某条安全 Join 边的 Build 实际产出不超过 8 MiB（比如 Q17 的 1.06 MiB、Q18 的 1.53 MiB、Q21 的 4.62 MiB），Coordinator 就当场把 Build 侧升级成 Broadcast，同时把 Probe stage 从 16 路哈希重分区改成直接 `keep` 输出——既省掉一轮哈希分桶，又把下游聚合/Join 的单任务峰值内存直接腰斩。
 
 <DdzRfAblationWidget lang="zh">
-  Top-5 重 Shuffle 题（Q05、Q09、Q17、Q18、Q21）四档消融实测：点击切换耗时、S3 Shuffle 与峰值 RSS，以及单题明细（留意 Q21 的纯 Bloom 反慢悬崖和 Q09 的 Min/Max 串行惩罚）。
+  Top-5 重 Shuffle 题四档消融实测（可切换耗时 / Shuffle / 峰值内存及单题）。
 </DdzRfAblationWidget>
 
 最后一行对比纯 Bloom 档尤其值得细看：在 shuffle 字节数几乎没变（140.3 对 141.6 GiB）的情况下，仅仅是加上“小表转 Semi-Join 借壳 + 饱和 Bloom 熔断 + AQE 动态广播”，5 题耗时又硬生生砍掉 28.68 秒（Q21 从 91.94 秒降到 74.11 秒，Q18 从 54.72 秒降到 48.06 秒，Q09 从 54.91 秒降到 51.58 秒），单任务峰值 RSS 从 13.46 GiB 跌到 7.93 GiB。
@@ -169,7 +169,7 @@ WHERE (rf.bits & bp.__rfm) = bp.__rfm;
 最耐人寻味的对照，是把这套打满纯 SQL 三层补丁的 `duckdb-scales-zero`，和原生分布式引擎 [GooseDB](https://github.com/GeeseLabs/GooseDB) 放进完全相同的 16 台 `i8g.2xlarge` 集群、冷读同一份 231 GiB SF1000 S3 Parquet，拉成一张表横向比对：
 
 <DdzRfCompareWidget lang="zh">
-  同硬件 16 节点（128 vCPU / 1 TiB RAM）SF1000 全量 22 题实测对照：可切换“Shuffle vs 耗时”总览与“全量 22 题逐题 S3 Shuffle 削减”。
+  同硬件 16 节点 SF1000 全量 22 题对照：总览与逐题 S3 Shuffle 削减。
 </DdzRfCompareWidget>
 
 这张表里有两件让人停下来细想的事。

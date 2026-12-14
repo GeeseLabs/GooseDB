@@ -21,10 +21,10 @@ const bars = computed(() => {
   }
   const base = pick('off')
   const items = [
-    { key: 'off', labelZh: 'Baseline（关闭 RF）', labelEn: 'Baseline (RF off)', val: pick('off'), fill: 'var(--blog-fig-muted)' },
-    { key: 'minmax', labelZh: 'Tier 0（仅 Min/Max）', labelEn: 'Tier 0 (Min/Max only)', val: pick('minmax'), fill: 'var(--blog-fig-orange)' },
-    { key: 'bloom', labelZh: 'Tier 0 + 2（纯 Bloom）', labelEn: 'Tier 0 + 2 (Bloom only)', val: pick('bloom'), fill: 'var(--blog-fig-red)' },
-    { key: 'auto', labelZh: 'Full Auto（三层+熔断+AQE）', labelEn: 'Full Auto (3-tier+cutoff+AQE)', val: pick('auto'), fill: 'var(--blog-fig-blue)' },
+    { key: 'off', labelZh: 'Baseline', labelEn: 'Baseline', val: pick('off'), fill: 'var(--blog-fig-muted)' },
+    { key: 'minmax', labelZh: 'Tier 0 · Min/Max', labelEn: 'Tier 0 · Min/Max', val: pick('minmax'), fill: 'var(--blog-fig-orange)' },
+    { key: 'bloom', labelZh: 'Tier 0+2 · Bloom', labelEn: 'Tier 0+2 · Bloom', val: pick('bloom'), fill: 'var(--blog-fig-red)' },
+    { key: 'auto', labelZh: 'Full Auto', labelEn: 'Full Auto', val: pick('auto'), fill: 'var(--blog-fig-blue)' },
   ]
   const maxV = Math.max(1, ...items.map((i) => i.val))
   return items.map((item) => {
@@ -34,12 +34,12 @@ const bars = computed(() => {
 })
 
 function fmt(v: number) {
-  if (metric.value === 'wall') return `${v.toFixed(2)}s`
+  if (metric.value === 'wall') return `${v.toFixed(1)}s`
   return `${v.toFixed(metric.value === 'shuffle' && v < 1 ? 2 : 1)} GiB`
 }
 
 function fmtDelta(d: number, key: string) {
-  if (key === 'off') return isZh.value ? '基线' : 'baseline'
+  if (key === 'off') return isZh.value ? '基线' : 'base'
   const sign = d > 0 ? '+' : ''
   return `${sign}${d.toFixed(1)}%`
 }
@@ -51,13 +51,13 @@ function fmtDelta(d: number, key: string) {
       <div class="blog-ctrl">
         <div class="blog-seg" role="group" :aria-label="isZh ? '指标选择' : 'Metric selector'">
           <button type="button" :aria-pressed="metric === 'wall'" @click="metric = 'wall'">
-            {{ isZh ? '耗时 (s)' : 'Wall Clock (s)' }}
+            {{ isZh ? '耗时' : 'Wall' }}
           </button>
           <button type="button" :aria-pressed="metric === 'shuffle'" @click="metric = 'shuffle'">
-            {{ isZh ? 'S3 Shuffle (GiB)' : 'S3 Shuffle (GiB)' }}
+            Shuffle
           </button>
           <button type="button" :aria-pressed="metric === 'rss'" @click="metric = 'rss'">
-            {{ isZh ? '峰值 RSS (GiB)' : 'Peak RSS (GiB)' }}
+            {{ isZh ? '峰值内存' : 'Peak RSS' }}
           </button>
         </div>
 
@@ -75,30 +75,30 @@ function fmtDelta(d: number, key: string) {
       </div>
 
       <svg
-        viewBox="0 0 680 198"
+        viewBox="0 0 680 186"
         role="img"
         class="rf-ablation-svg"
         :aria-label="
           isZh
-            ? 'Top-5 重 Shuffle 题四档消融（Baseline、Min/Max、纯 Bloom、Full Auto）实测对比图'
-            : 'Four-arm ablation comparison across Top-5 shuffle queries (Baseline, Min/Max, Bloom only, Full Auto)'
+            ? 'Top-5 重 Shuffle 题四档消融实测对比图'
+            : 'Four-arm ablation across Top-5 shuffle queries'
         "
       >
-        <g v-for="(b, idx) in bars" :key="b.key" :transform="`translate(0, ${14 + idx * 45})`">
-          <text x="12" y="15" font-size="11.5" :font-weight="b.key === 'auto' ? '700' : '500'" class="bf-t-fg">
+        <g v-for="(b, idx) in bars" :key="b.key" :transform="`translate(0, ${12 + idx * 43})`">
+          <text x="12" y="16" font-size="11.5" :font-weight="b.key === 'auto' ? '700' : '500'" class="bf-t-fg">
             {{ isZh ? b.labelZh : b.labelEn }}
           </text>
-          <rect x="210" y="2" width="340" height="22" rx="4" fill="var(--blog-fig-neutral)" />
+          <rect x="136" y="2" width="404" height="22" rx="4" fill="var(--blog-fig-neutral)" />
           <rect
-            x="210"
+            x="136"
             y="2"
-            :width="Math.max(4, (b.pct / 100) * 340)"
+            :width="Math.max(4, (b.pct / 100) * 404)"
             height="22"
             rx="4"
             :fill="b.fill"
             :fill-opacity="b.key === 'auto' ? 0.92 : 0.72"
           />
-          <text x="560" y="17" font-size="11.5" font-weight="700" class="bf-t-fg">
+          <text x="550" y="17" font-size="11.5" font-weight="700" class="bf-t-fg">
             {{ fmt(b.val) }}
           </text>
           <text

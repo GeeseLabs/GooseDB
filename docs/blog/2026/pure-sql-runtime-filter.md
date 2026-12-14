@@ -32,7 +32,7 @@ On 16 `i8g.2xlarge` nodes (128 vCPU / 1 TiB RAM, cold-reading 231 GiB of SF1000 
 For what it's worth, pushing filter logic up into SQL to preserve a pure SQL-slicing design isn't even our invention. Google's BigQuery team described doing something very similar in their PVLDB 2021 paper, *Big Metadata: When Metadata is Big Data*, evaluating Bloom filters in the SQL layer rather than breaking the boundary between stateless workers and storage. So we decided to take that idea all the way and see if pure SQL on stock DuckDB can make cross-stage runtime filtering practical at 1 TB.
 
 <DdzRfArchWidget lang="en">
-  Click to inspect each tier of the pure-SQL cross-stage runtime filter and AQE broadcast flow, plus the Tier 2 64-bit blocked Bloom bit layout.
+  Three-tier pure-SQL runtime filter and AQE flow, plus Tier 2's 64-bit blocked Bloom bit layout.
 </DdzRfArchWidget>
 
 ## Tier 0: Free min/max pushdown from `RETURN_STATS`
@@ -147,7 +147,7 @@ First, on the worker side: if a build task's row count implies the whole stage e
 The bonus is real post-stage AQE broadcast. Since the coordinator already waited for the build stage and knows its exact committed Parquet byte size, whenever a safe join edge comes out at 8 MiB or less (like Q17 at 1.06 MiB, Q18 at 1.53 MiB, or Q21 at 4.62 MiB), the coordinator promotes that build side to broadcast and switches the probe stage from 16-way hash repartitioning to `keep`. That avoids a full hash shuffle and cuts downstream per-task hash-table memory nearly in half.
 
 <DdzRfAblationWidget lang="en">
-  Four-arm ablation across the Top-5 shuffle queries (Q05, Q09, Q17, Q18, Q21): switch between wall clock, S3 shuffle, and peak RSS, or inspect individual queries (notice Q21’s Bloom-only regression and Q09’s min/max serialization penalty).
+  Four-arm ablation across the Top-5 shuffle queries (wall, shuffle, and peak RSS).
 </DdzRfAblationWidget>
 
 Compare the last two rows closely. With almost identical shuffle bytes (140.3 vs. 141.6 GiB), adding Tier 1 semi-join hijack, saturation cutoffs, and AQE dynamic broadcast shaved another 28.68 s off the five queries (Q21 down from 91.94 s to 74.11 s, Q18 from 54.72 s to 48.06 s, Q09 from 54.91 s to 51.58 s) and slashed peak single-task RSS from 13.46 GiB to 7.93 GiB.
@@ -169,7 +169,7 @@ Still, hiding the regressions would miss half the lesson. A few queries got slig
 The sharpest comparison comes when we put `duckdb-scales-zero` with all three SQL filter tiers next to a native distributed engine, [GooseDB](https://github.com/GeeseLabs/GooseDB), on the exact same 16 `i8g.2xlarge` cluster cold-reading the exact same 231 GiB SF1000 S3 Parquet dataset:
 
 <DdzRfCompareWidget lang="en">
-  Same-hardware 16-node (128 vCPU / 1 TiB RAM) SF1000 comparison across all 22 queries: toggle between the Shuffle-vs-Wall overview and per-query S3 shuffle cuts.
+  Same-hardware 16-node SF1000 comparison across all 22 queries (overview and per-query shuffle).
 </DdzRfCompareWidget>
 
 Two things jump off that chart.
