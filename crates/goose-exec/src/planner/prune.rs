@@ -59,6 +59,67 @@ fn merge_column_project(input: &mut Box<PhysicalPlan>, exprs: &mut Vec<Expr>) {
     }
 }
 
+fn qualifier_compatible(
+    src: &goose_ir::Field,
+    dst: &goose_ir::Field,
+    output: &Schema,
+    idx: usize,
+) -> bool {
+    if dst.qualifier == src.qualifier {
+        return true;
+    }
+    let (None, Some(q)) = (&dst.qualifier, &src.qualifier) else {
+        return false;
+    };
+    !output.fields.iter().enumerate().any(|(j, other)| {
+        j != idx
+            && ((other.qualifier.as_deref() == Some(q.as_str()) && other.name == dst.name)
+                || other
+                    .name
+                    .strip_prefix(q.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    == Some(dst.name.as_str()))
+    })
+}
+
+/// Use the child's actual layout after pruning. Only a scan can change
+/// its output order here. A residual filter still needs its input columns.
+fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema) -> bool {
+    let source = input.schema_ref();
+    if exprs.len() != output.len() || output.len() > source.len() {
+        return false;
+    }
+    let mut slots = Vec::new();
+    for (out_idx, (expr, field)) in exprs.iter().zip(&output.fields).enumerate() {
+        let Some(i) = goose_ir::properties::direct_slot(expr, &source) else {
+            return false;
+        };
+        let src = source.field(i);
+        if src != field || !qualifier_compatible(src, field, output, out_idx) || slots.contains(&i)
+        {
+            return false;
+        }
+        slots.push(i);
+    }
+    let same_width = slots.len() == source.len();
+    if same_width && slots.iter().copied().eq(0..source.len()) {
+        return true;
+    }
+    let PhysicalPlan::Scan { spec } = input else {
+        return false;
+    };
+    if !same_width && !spec.filters.is_empty() {
+        return false;
+    }
+    if let Some(projection) = &spec.projection {
+        for slot in &mut slots {
+            *slot = projection[*slot];
+        }
+    }
+    spec.projection = Some(slots);
+    true
+}
+
 fn prune_with<'a>(
     input: &mut PhysicalPlan,
     mut required: HashSet<ColumnKey>,
@@ -131,13 +192,7 @@ pub(crate) fn prune_join_outputs(
             });
             prune_join_outputs(input, &child_req, catalog);
             merge_column_project(input, exprs);
-            let source = input.schema();
-            if *schema == source
-                && exprs
-                    .iter()
-                    .enumerate()
-                    .all(|(i, e)| goose_ir::properties::column_slot(e, &source) == Some(i))
-            {
+            if absorb_project(input, exprs, schema) {
                 *plan = input.take();
             }
         }
@@ -375,4 +430,79 @@ fn prune_join_node_outputs(
     } else {
         Some((l_idxs, r_idxs))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_dataframe::SessionContext;
+
+    use super::*;
+
+    #[test]
+    fn scan_composes_existing_projection_in_output_order() {
+        let schema = Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+            Field::new("z", DataType::Int64, true),
+        ]);
+        let mut spec = TableScanSpec::new("t", schema.clone());
+        spec.projection = Some(vec![0, 2]);
+        let mut input = PhysicalPlan::Scan { spec };
+        let output = schema.project(&[2, 0]).unwrap();
+        assert!(absorb_project(
+            &mut input,
+            &[col("z"), col("x").alias("x")],
+            &output
+        ));
+        assert_eq!(input.schema(), output);
+    }
+
+    fn scan_join(predicate: &str) -> (String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("items.csv");
+        std::fs::write(&path, "id,v,x,y\n1,10,2,3\n1,20,4,2\n2,30,3,2\n").unwrap();
+        let scan = format!("read_csv('{}')", path.display());
+        let ctx = SessionContext::new();
+        let run = |prefix: &str, source: &str| {
+            let sql = format!(
+                "{prefix} SELECT a.v, b.v FROM {source} a JOIN {source} b ON a.id = b.id
+                 WHERE {predicate} ORDER BY a.v, b.v"
+            );
+            let logical = ctx.query_logical_plan(&sql).unwrap();
+            let plan = ctx.physical_query_plan(&logical).unwrap();
+            let (batches, _) = ctx.execute_physical(&plan).unwrap();
+            let mut rows = Vec::new();
+            for batch in batches {
+                let batch = batch.compact();
+                rows.extend((0..batch.num_rows).map(|i| batch.get_row(i)));
+            }
+            (plan.display_tree(), rows)
+        };
+        let (direct, expected) = run("", &scan);
+        let (inlined, rows) = run(&format!("WITH src AS (SELECT * FROM {scan})"), "src");
+        assert!(!expected.is_empty());
+        assert_eq!(rows, expected);
+        (inlined, direct)
+    }
+
+    #[test]
+    fn repeated_scan_cte_matches_direct_scans() {
+        for predicate in ["b.v > 12", "b.v > a.v"] {
+            let (inlined, direct) = scan_join(predicate);
+            assert!(!inlined.contains("ProjectExec"), "{inlined}");
+            assert_eq!(inlined, direct);
+        }
+    }
+
+    #[test]
+    fn residual_filter_keeps_predicate_columns_until_projection() {
+        let (plan, _) = scan_join("b.x > b.y");
+        let nodes: Vec<_> = plan.lines().map(str::trim).collect();
+        assert!(
+            nodes
+                .windows(2)
+                .any(|pair| pair == ["ProjectExec: [id, v]", "FilterExec: (x > y)"]),
+            "{plan}"
+        );
+    }
 }

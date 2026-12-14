@@ -112,24 +112,26 @@ fn visit_reachable(
     }
 }
 
+#[stacksafe::stacksafe]
+fn collect_refs(plan: &LogicalPlan, out: &mut std::collections::HashSet<u64>) {
+    match plan {
+        LogicalPlan::CteRef { id, .. } => {
+            out.insert(*id);
+        }
+        _ => {
+            visit_direct_subqueries(plan, &mut |sub| collect_refs(sub, out));
+            for child in plan.children() {
+                collect_refs(child, out);
+            }
+        }
+    }
+}
+
 /// Topologically sort CTE definitions so every referenced CTE appears before its dependents,
 /// inspecting both relational children and nested expression subqueries.
 pub(crate) fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
     if ctes.len() <= 1 {
         return ctes;
-    }
-    fn collect_refs(plan: &LogicalPlan, out: &mut std::collections::HashSet<u64>) {
-        match plan {
-            LogicalPlan::CteRef { id, .. } => {
-                out.insert(*id);
-            }
-            _ => {
-                visit_direct_subqueries(plan, &mut |sub| collect_refs(sub, out));
-                for child in plan.children() {
-                    collect_refs(child, out);
-                }
-            }
-        }
     }
     let by_id: HashMap<u64, usize> = ctes.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
     let mut visited = vec![false; ctes.len()];
@@ -240,8 +242,12 @@ impl OptimizerRule for InlineCte {
         let mut uses = HashMap::new();
         visit_reachable(&plan, &mut uses, &mut |_| {});
 
+        #[cfg(debug_assertions)]
+        let mut removed = std::collections::HashSet::new();
         let res = transform_plan_up(plan, &mut |mut node| match &mut node {
             LogicalPlan::WithCtes { ctes, body } => {
+                #[cfg(debug_assertions)]
+                removed.extend(ctes.iter().map(|cte| cte.id));
                 let mut changed = false;
                 let mut kept: Vec<(usize, CteDef)> = Vec::with_capacity(ctes.len());
                 let mut to_inline = HashMap::new();
@@ -299,6 +305,10 @@ impl OptimizerRule for InlineCte {
                 }
 
                 let kept: Vec<CteDef> = kept.into_iter().map(|(_, c)| c).collect();
+                #[cfg(debug_assertions)]
+                for cte in &kept {
+                    removed.remove(&cte.id);
+                }
                 if kept.is_empty() {
                     Ok(Transformed::yes(body))
                 } else {
@@ -313,6 +323,16 @@ impl OptimizerRule for InlineCte {
             }
             _ => Ok(Transformed::no(node)),
         })?;
+        #[cfg(debug_assertions)]
+        if !removed.is_empty() {
+            let mut refs = std::collections::HashSet::new();
+            collect_refs(&res.data, &mut refs);
+            debug_assert!(
+                removed.is_disjoint(&refs),
+                "dangling CTE references: {:?}",
+                removed.intersection(&refs)
+            );
+        }
         Ok((res.data, res.transformed))
     }
 }
@@ -463,6 +483,67 @@ impl OptimizerRule for SharedCteFilters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_reaches_nested_expression_subqueries() {
+        let scan = crate::test_utils::scan("items", &["k"]);
+        let body = |input: LogicalPlan| LogicalPlan::Filter {
+            input: Box::new(input.clone()),
+            predicate: Expr::Exists {
+                negated: false,
+                subquery: Box::new(LogicalPlan::Filter {
+                    input: Box::new(input.clone()),
+                    predicate: Expr::InSubquery {
+                        comparison: goose_ir::BinaryOp::Eq,
+                        negated: false,
+                        expr: Box::new(Expr::ScalarSubquery(Box::new(input.clone()))),
+                        subquery: Box::new(input),
+                    },
+                }),
+            },
+        };
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: false,
+                plan: scan.clone(),
+            }],
+            body: Box::new(body(LogicalPlan::CteRef {
+                id: 1,
+                schema: scan.schema(),
+            })),
+        };
+        assert_eq!(
+            InlineCte.optimize(plan).unwrap(),
+            (body(scan.clone()), true)
+        );
+
+        // Verify distinct CTE IDs are visited in every relational and expression-subquery slot.
+        let cte_ref = |id| LogicalPlan::CteRef {
+            id,
+            schema: scan.schema(),
+        };
+        let distinct_plan = LogicalPlan::Filter {
+            input: Box::new(cte_ref(10)),
+            predicate: Expr::Exists {
+                negated: false,
+                subquery: Box::new(LogicalPlan::Filter {
+                    input: Box::new(cte_ref(11)),
+                    predicate: Expr::InSubquery {
+                        comparison: goose_ir::BinaryOp::Eq,
+                        negated: false,
+                        expr: Box::new(Expr::ScalarSubquery(Box::new(cte_ref(12)))),
+                        subquery: Box::new(cte_ref(13)),
+                    },
+                }),
+            },
+        };
+        let mut counts = HashMap::new();
+        visit_reachable(&distinct_plan, &mut counts, &mut |_| {});
+        for id in [10, 11, 12, 13] {
+            assert_eq!(counts.get(&id).copied(), Some(1), "missing CTE id {id}");
+        }
+    }
 
     #[test]
     fn statistics_follow_live_cte_dependencies_and_expression_subqueries() {

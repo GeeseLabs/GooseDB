@@ -12,10 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
+use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::properties::direct_slot;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::properties::rewrite_with_properties;
 use goose_ir::transform_expr_up_opt;
@@ -108,6 +113,151 @@ fn try_merge_projects(
         });
     }
     Some(merged)
+}
+
+fn rebind_columns(expr: &mut Expr, bindings: &HashMap<ColumnId, ColumnId>) {
+    *expr = goose_ir::transform_expr_up_infallible(expr.take(), &mut |mut e| {
+        if let Expr::Column { id, .. } = &mut e
+            && let Some(&new) = bindings.get(id)
+        {
+            *id = new;
+            return Transformed::yes(e);
+        }
+        Transformed::no(e)
+    })
+    .data;
+}
+
+/// Self-joins can assign fresh IDs to a scan's outputs. Move those bindings
+/// down to their producer, keeping both pushed and residual predicates in sync.
+#[stacksafe::stacksafe]
+fn rebase_scan(
+    plan: &mut LogicalPlan,
+    source: &Schema,
+    bindings: &HashMap<ColumnId, ColumnId>,
+) -> bool {
+    let rebind = |schema: &mut Schema| {
+        for field in &mut schema.fields {
+            if let Some(id) = bindings.get(&field.column_id()) {
+                field.id = Some(*id);
+            }
+        }
+    };
+    match plan {
+        LogicalPlan::SubqueryAlias { input, schema, .. } => {
+            if schema != source || !rebase_scan(input, source, bindings) {
+                return false;
+            }
+            rebind(schema);
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            if predicate.contains_subquery() || !rebase_scan(input, source, bindings) {
+                return false;
+            }
+            rebind_columns(predicate, bindings);
+        }
+        LogicalPlan::TableScan(scan) => {
+            if scan.projected_schema() != *source
+                || scan.filters.iter().any(Expr::contains_subquery)
+                || scan.schema.fields.iter().any(|f| !f.column_id().is_bound())
+                || bindings
+                    .values()
+                    .any(|&id| scan.schema.index_of_id(id).is_some())
+            {
+                return false;
+            }
+            rebind(&mut scan.schema);
+            for predicate in &mut scan.filters {
+                rebind_columns(predicate, bindings);
+            }
+        }
+        // A projection below an alias owns its output IDs independently of its inputs.
+        LogicalPlan::Project { schema, .. }
+            if schema == source
+                && bindings
+                    .values()
+                    .all(|&id| schema.index_of_id(id).is_none()) =>
+        {
+            rebind(schema)
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Exposing `src.qualifier` on an unqualified output field only affects lookups for
+/// `(src.qualifier, dst.name)`. That is safe iff no other output field matches that key.
+fn qualifier_compatible(
+    src: &goose_ir::Field,
+    dst: &goose_ir::Field,
+    output: &Schema,
+    idx: usize,
+) -> bool {
+    if dst.qualifier == src.qualifier {
+        return true;
+    }
+    let (None, Some(q)) = (&dst.qualifier, &src.qualifier) else {
+        return false;
+    };
+    !output.fields.iter().enumerate().any(|(j, other)| {
+        j != idx
+            && ((other.qualifier.as_deref() == Some(q.as_str()) && other.name == dst.name)
+                || other
+                    .name
+                    .strip_prefix(q.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    == Some(dst.name.as_str()))
+    })
+}
+
+/// Keep a narrowing project until physical pruning knows which predicates
+/// the scan can evaluate without returning their columns.
+fn rebase_project(
+    input: &mut LogicalPlan,
+    source: &Schema,
+    exprs: &mut [Expr],
+    output: &Schema,
+) -> bool {
+    if exprs.len() != output.len()
+        || exprs.len() > source.len()
+        || source.fields.iter().any(|f| !f.column_id().is_bound())
+    {
+        return false;
+    }
+    let mut bindings = HashMap::new();
+    let mut next = 0;
+    for (out_idx, (expr, field)) in exprs.iter().zip(&output.fields).enumerate() {
+        let Some(i) = direct_slot(expr, source) else {
+            return false;
+        };
+        let src = source.field(i);
+        if i < next
+            || src.name != field.name
+            || src.data_type != field.data_type
+            || src.nullable != field.nullable
+            || !qualifier_compatible(src, field, output, out_idx)
+        {
+            return false;
+        }
+        next = i + 1;
+        if src.id != field.id {
+            if !src.column_id().is_bound()
+                || !field.column_id().is_bound()
+                || slot(&col_ref(field), output).is_none()
+                || slot(&col_ref(src), source) != Some(i)
+            {
+                return false;
+            }
+            bindings.insert(src.column_id(), field.column_id());
+        }
+    }
+    if bindings.is_empty() || !rebase_scan(input, source, &bindings) {
+        return false;
+    }
+    for expr in exprs {
+        rebind_columns(expr, &bindings);
+    }
+    true
 }
 
 fn schemas_type_compatible(a: &goose_ir::Schema, b: &goose_ir::Schema) -> bool {
@@ -302,15 +452,19 @@ impl OptimizerRule for RedundantElimination {
                         changed = true;
                     }
                 }
-                let input_schema = input.schema();
-                if exprs.len() == input_schema.len() && *schema == input_schema {
-                    let is_identity = exprs.iter().enumerate().all(|(i, e)| {
-                        matches!(e, Expr::Column { id, qualifier, name, .. }
-                            if input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i))
-                    });
-                    if is_identity {
-                        return Ok(Transformed::yes(input.take()));
-                    }
+                let mut input_schema = input.schema();
+                if *schema != input_schema && rebase_project(input, &input_schema, exprs, schema) {
+                    input_schema = input.schema();
+                    changed = true;
+                }
+                if exprs.len() == input_schema.len()
+                    && *schema == input_schema
+                    && exprs.iter().enumerate().all(|(i, e)| {
+                        qualifier_compatible(input_schema.field(i), schema.field(i), schema, i)
+                            && direct_slot(e, &input_schema) == Some(i)
+                    })
+                {
+                    return Ok(Transformed::yes(input.take()));
                 }
                 Ok(Transformed {
                     data: node,
@@ -413,6 +567,107 @@ mod tests {
     use goose_ir::Schema;
 
     use super::*;
+
+    #[test]
+    fn scan_rebinding_preserves_layout_and_predicates() {
+        let raw = crate::test_utils::scan("t", &["unused", "k", "v"])
+            .schema()
+            .with_global_ids();
+        let predicate = col_ref(raw.field(2)).gt(goose_ir::lit(0_i64));
+        let mut scan = goose_ir::TableScanSpec::new("t", raw);
+        scan.projection = Some(vec![1, 2]);
+        scan.filters.push(predicate.clone());
+        let input = crate::test_utils::filter(LogicalPlan::TableScan(scan), predicate);
+        let source = input.schema();
+        let output = source.with_global_ids();
+        let project = |schema| LogicalPlan::Project {
+            input: Box::new(input.clone()),
+            exprs: source.fields.iter().map(col_ref).collect(),
+            schema,
+        };
+        let (plan, changed) = RedundantElimination
+            .optimize(project(output.clone()))
+            .unwrap();
+        assert!(changed);
+        assert_eq!(plan.schema(), output);
+        let LogicalPlan::Filter { input, predicate } = &plan else {
+            panic!("expected filter")
+        };
+        let LogicalPlan::TableScan(scan) = input.as_ref() else {
+            panic!("expected scan")
+        };
+        assert_eq!(
+            *predicate,
+            col_ref(output.field(1)).gt(goose_ir::lit(0_i64))
+        );
+        assert_eq!(scan.filters, std::slice::from_ref(predicate));
+
+        for change in [
+            |s: &mut Schema| s.fields.swap(0, 1),
+            |s: &mut Schema| s.fields[0].name = "renamed".into(),
+            |s: &mut Schema| s.fields[0].nullable = false,
+            |s: &mut Schema| s.fields[0].qualifier = Some("other".into()),
+            |s: &mut Schema| s.fields[0].data_type = DataType::Int32,
+        ] {
+            let mut schema = output.clone();
+            change(&mut schema);
+            let plan = project(schema);
+            assert_eq!(
+                RedundantElimination.optimize(plan.clone()).unwrap(),
+                (plan, false)
+            );
+        }
+    }
+
+    #[test]
+    fn qualifier_clearing_project_is_kept_when_it_would_shadow_dotted_column() {
+        let raw = Schema::new(vec![
+            Field::new("x", DataType::Int64, true).with_qualifier("q"),
+            Field::new("q.x", DataType::Int64, true),
+        ])
+        .with_global_ids();
+        let input = LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", raw.clone()));
+        let mut cleared = raw.clone();
+        cleared.fields[0].qualifier = None;
+        let plan = LogicalPlan::Project {
+            input: Box::new(input),
+            exprs: raw.fields.iter().map(col_ref).collect(),
+            schema: cleared,
+        };
+        assert_eq!(
+            RedundantElimination.optimize(plan.clone()).unwrap(),
+            (plan, false)
+        );
+    }
+
+    #[test]
+    fn mixed_bound_and_unbound_schema_is_not_rebased() {
+        let mut raw = Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("y", DataType::Int64, true).with_id(goose_ir::ColumnId(1)),
+        ]);
+        let mut scan = goose_ir::TableScanSpec::new("t", raw.clone());
+        let pred = Expr::Column {
+            id: goose_ir::ColumnId(2),
+            qualifier: None,
+            name: "x".into(),
+            data_type: DataType::Int64,
+        }
+        .gt(goose_ir::lit(0_i64));
+        scan.filters.push(pred.clone());
+        let input = crate::test_utils::filter(LogicalPlan::TableScan(scan), pred);
+        raw.fields[1].id = Some(goose_ir::ColumnId(2));
+        let plan = LogicalPlan::Project {
+            input: Box::new(input.clone()),
+            exprs: input.schema().fields.iter().map(col_ref).collect(),
+            schema: raw,
+        };
+        assert_eq!(
+            RedundantElimination.optimize(plan.clone()).unwrap(),
+            (plan, false)
+        );
+    }
+
     #[test]
     fn a_distinct_union_can_flatten_children_that_a_bag_union_must_retain() {
         let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
