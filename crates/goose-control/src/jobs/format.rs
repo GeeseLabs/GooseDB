@@ -37,11 +37,8 @@ impl Format {
             Self::Tsv => "text/tab-separated-values",
         }
     }
-    pub(crate) fn negotiate(header: Option<&String>) -> Option<Self> {
-        let Some(header) = header else {
-            return Some(Self::Arrow);
-        };
-        let ranges = header
+    pub(crate) fn accept_ranges(header: &str) -> Vec<(String, u16, usize)> {
+        header
             .split(',')
             .enumerate()
             .filter_map(|(i, v)| {
@@ -59,27 +56,41 @@ impl Format {
                     .contains(&quality)
                     .then_some((mime, (quality * 1000.).round() as u16, i))
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    pub(crate) fn preference(
+        ranges: &[(String, u16, usize)],
+        media: &str,
+    ) -> Option<(u8, u16, usize)> {
+        let group = media.split_once('/')?.0;
+        ranges
+            .iter()
+            .filter_map(|(mime, q, i)| {
+                let score = if mime == media {
+                    2
+                } else if mime.strip_suffix("/*") == Some(group) {
+                    1
+                } else if mime == "*/*" {
+                    0
+                } else {
+                    return None;
+                };
+                Some((score, *q, usize::MAX - i))
+            })
+            .max()
+    }
+
+    pub(crate) fn negotiate(header: Option<&String>) -> Option<Self> {
+        let Some(header) = header else {
+            return Some(Self::Arrow);
+        };
+        let ranges = Self::accept_ranges(header);
         [Self::Arrow, Self::Json, Self::Ndjson, Self::Csv, Self::Tsv]
             .into_iter()
             .filter_map(|f| {
                 let media = f.media();
-                let group = media.split_once('/')?.0;
-                let (specificity, quality, order) = ranges
-                    .iter()
-                    .filter_map(|(mime, q, i)| {
-                        let score = if mime == media {
-                            2
-                        } else if mime.strip_suffix("/*") == Some(group) {
-                            1
-                        } else if mime == "*/*" {
-                            0
-                        } else {
-                            return None;
-                        };
-                        Some((score, *q, usize::MAX - i))
-                    })
-                    .max()?;
+                let (specificity, quality, order) = Self::preference(&ranges, media)?;
                 (quality > 0).then_some(((quality, specificity, order), f))
             })
             .reduce(|a, b| if b.0 > a.0 { b } else { a })
@@ -142,6 +153,7 @@ pub(crate) struct JsonWindow {
     pub(crate) rows: usize,
     pub(crate) total_rows: Option<usize>,
     pub(crate) source_total_rows: Option<usize>,
+    pub(crate) next: Option<(usize, Value)>,
 }
 
 pub(crate) enum Encoder<W: Write> {
@@ -181,6 +193,16 @@ impl<W: Write> Encoder<W> {
             }
             if let Some(source_total) = w.source_total_rows {
                 write!(out, ",\"source_total_rows\":{source_total}").map_err(io_error)?;
+            }
+            if let Some((offset, next)) = w.next {
+                write!(
+                    out,
+                    ",\"has_more\":true,\"next_offset\":{offset},\"next\":{next}"
+                )
+                .map_err(io_error)?;
+            } else {
+                out.write_all(b",\"has_more\":false,\"next_offset\":null")
+                    .map_err(io_error)?;
             }
             out.write_all(b",\"rows\":[").map_err(io_error)?;
         }

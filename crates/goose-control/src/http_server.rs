@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod jobs;
+mod query;
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
 use asyncband::shutdown::ShutdownWatch;
+use fastant::Instant;
 use goose_exec::distributed::protocol::WireMessage;
 use goose_exec::distributed::transport;
 use serde::Deserialize;
@@ -361,7 +363,8 @@ pub(crate) async fn route_request(
     local: SocketAddr,
     control: &ControlPlane,
 ) -> HttpOut {
-    let needs_affinity = req.path == "/api/v1/jobs"
+    let needs_affinity = req.path == query::PATH
+        || req.path == "/api/v1/jobs"
         || req.path.starts_with("/api/v1/jobs/")
         || req.path == "/api/v1/cluster/autoscaler";
     let response = route_with_cors(req, local, &control.request_snapshot()).await;
@@ -388,7 +391,7 @@ async fn route_with_cors(
         && !control.jobs.options.insecure_no_auth
         && !authority.is_some_and(|host| host.matches_socket(local))
     {
-        return HttpOut::error(&ControlError::access_denied(
+        return req.api_error(&ControlError::access_denied(
             "Host does not match the local HTTP endpoint",
         ));
     }
@@ -408,7 +411,7 @@ async fn route_with_cors(
             .get("origin")
             .is_some_and(|value| !authority.is_some_and(|host| host.matches_origin(value)))
     {
-        return HttpOut::error(&ControlError::access_denied(
+        return req.api_error(&ControlError::access_denied(
             "Origin is not allowed for this request",
         ));
     }
@@ -437,6 +440,7 @@ async fn route_authorized_request(
     local: SocketAddr,
     control: &ControlPlane,
 ) -> HttpOut {
+    let started = Instant::now();
     let options = &control.jobs.options;
     let header = req.headers.get("authorization").map(String::as_str);
     let internal = req.path.starts_with(WORKER_PREFIX);
@@ -450,11 +454,23 @@ async fn route_authorized_request(
         Some((goose_io::auth::Principal::operator(), None))
     };
     let Some((mut principal, caller)) = principal else {
-        return HttpOut::error(&ControlError::auth_required(
-            "Bearer authorization required",
-        ))
-        .with_header("WWW-Authenticate", "Bearer");
+        return req
+            .api_error(&ControlError::auth_required(
+                "Bearer authorization required",
+            ))
+            .with_header("WWW-Authenticate", "Bearer");
     };
+
+    let allowed_method = match req.path.as_str() {
+        "/" | "/api/v1" => Some("GET"),
+        query::PATH => Some("POST"),
+        _ => None,
+    };
+    if let Some(method) = allowed_method.filter(|method| req.method != *method) {
+        return req
+            .api_error_with_status(405, &ControlError::invalid_sql("Unsupported method"))
+            .with_header("Allow", method);
+    }
 
     let worker_id = req
         .path
@@ -463,6 +479,7 @@ async fn route_authorized_request(
     let json_post = matches!(
         req.path.as_str(),
         "/api/v1/jobs"
+            | query::PATH
             | "/api/v1/workspaces/validate"
             | "/api/v1/notebooks/check-versions"
             | "/api/v1/internal/worker/register"
@@ -483,7 +500,7 @@ async fn route_authorized_request(
                 .eq_ignore_ascii_case("application/json")
         })
     {
-        return HttpOut::error_with_status(
+        return req.api_error_with_status(
             415,
             &ControlError::invalid_sql("Expected Content-Type application/json"),
         );
@@ -496,17 +513,18 @@ async fn route_authorized_request(
             && !principal.scopes.contains("cluster:admin")
             && id.is_some_and(|id| id != principal.tenant)
         {
-            return HttpOut::error(&ControlError::access_denied(
+            return req.api_error(&ControlError::access_denied(
                 "Tenant override requires cluster:admin",
             ));
         }
         if id.is_some() || auth.requires_auth() {
             tenant = match crate::parse_tenant(id.or(Some(&principal.tenant)), None) {
                 Ok(t) => t,
-                Err(e) => return HttpOut::error(&e),
+                Err(e) => return req.api_error(&e),
             };
         }
     }
+    let query_route = req.method == "POST" && req.path == query::PATH;
     let job_route = req.path == "/api/v1/jobs" || req.path.starts_with("/api/v1/jobs/");
     let validate_workspace = req.method == "POST" && req.path == "/api/v1/workspaces/validate";
     let admin = principal.scopes.contains("cluster:admin");
@@ -525,8 +543,8 @@ async fn route_authorized_request(
                 "Workspace validation requires a query or workspace scope",
             ));
         }
-    } else if job_route {
-        let submit = req.method == "POST" && req.path == "/api/v1/jobs";
+    } else if job_route || query_route {
+        let submit = query_route || (req.method == "POST" && req.path == "/api/v1/jobs");
         let allowed = principal.scopes.contains("query:read")
             || if submit {
                 principal.scopes.contains("query:write")
@@ -534,7 +552,7 @@ async fn route_authorized_request(
                 admin
             };
         if !allowed {
-            return HttpOut::error(&ControlError::access_denied(if submit {
+            return req.api_error(&ControlError::access_denied(if submit {
                 "Job submission requires a query scope"
             } else {
                 "Job access requires query:read or cluster:admin"
@@ -575,7 +593,16 @@ async fn route_authorized_request(
     }
     principal.tenant = tenant.id().into();
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") => return HttpOut::html(200, CONSOLE_HTML),
+        ("GET", "/api/v1") => return query::manifest(control),
+        ("GET", "/") => {
+            let response = if query::prefers_json(&req) {
+                query::manifest(control)
+            } else {
+                HttpOut::html(200, CONSOLE_HTML)
+            };
+            return response.with_header("Vary", "Accept");
+        }
+        ("GET", "/index.html") => return HttpOut::html(200, CONSOLE_HTML),
         ("GET", "/metrics") => return HttpOut::text(200, control.prometheus_metrics()),
         ("GET", "/healthz") => {
             return HttpOut::json(
@@ -602,14 +629,14 @@ async fn route_authorized_request(
             .get("x-goose-timeout-ms")
             .is_some_and(|raw| raw.parse::<u64>().is_err())
         {
-            return HttpOut::error(&ControlError::invalid_sql("Invalid X-Goose-Timeout-Ms"));
+            return req.api_error(&ControlError::invalid_sql("Invalid X-Goose-Timeout-Ms"));
         }
         if req
             .query
             .get("limit")
             .is_some_and(|raw| raw.parse::<usize>().is_err())
         {
-            return HttpOut::error(&ControlError::invalid_sql("Invalid limit"));
+            return req.api_error(&ControlError::invalid_sql("Invalid limit"));
         }
     }
 
@@ -617,9 +644,12 @@ async fn route_authorized_request(
         && req.method == "POST"
         && matches!(
             req.path.as_str(),
-            "/api/v1/jobs" | "/api/v1/internal/worker/register"
+            "/api/v1/jobs" | query::PATH | "/api/v1/internal/worker/register"
         )
     {
+        if query_route {
+            return query::error(&ControlError::transport("Coordinator is draining"));
+        }
         return HttpOut::json(503, &json!({"error": "Coordinator is draining"}));
     }
     // A controller polls even when demand is zero. Observing the pool must
@@ -646,6 +676,7 @@ async fn route_authorized_request(
             crate::notebooks::route(&req, local, &scoped).await
         }
         _ if validate_workspace => jobs::validate_workspace(&req, &request_control()),
+        _ if query_route => query::run(&req, &request_control(), started).await,
         _ if job_route => {
             let scoped = request_control();
             jobs::route(

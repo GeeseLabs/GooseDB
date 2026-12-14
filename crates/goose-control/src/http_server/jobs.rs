@@ -20,6 +20,7 @@ use serde_json::json;
 
 use super::HttpOut;
 use super::ParsedHttpRequest;
+use super::query;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::JobRecord;
@@ -81,6 +82,7 @@ struct Window {
     count: usize,
     total_rows: Option<usize>,
     source_total_rows: Option<usize>,
+    next: Option<(usize, Value)>,
 }
 /// Encodes a result window on a blocking thread.
 fn spawn_result_stream(
@@ -134,6 +136,7 @@ fn stream_results(
             rows: window.rows,
             total_rows: window.total_rows,
             source_total_rows: window.source_total_rows,
+            next: window.next,
         }),
     )?;
     data.visit(window.offset, window.rows, |batch| encoder.push(&batch))?;
@@ -236,9 +239,17 @@ async fn results(
         Ok(n) => n.min(max),
         Err(e) => return error(400, e),
     };
+    let rows = limit.min(record.total_rows - offset);
+    let end = offset + rows;
     let window = Window {
         offset,
-        rows: limit.min(record.total_rows - offset),
+        rows,
+        next: (format == Format::Json && end < record.total_rows).then(|| {
+            (
+                end,
+                query::results_link(control, &record.job_id, end, limit.max(1)),
+            )
+        }),
         index: offset / crate::jobs::CHUNK_ROWS,
         count,
         total_rows: None,
@@ -445,14 +456,14 @@ pub(super) async fn route(
                     Err(e) => return error(400, e),
                 };
                 if wait == 0 || j.state.terminal() {
-                    return HttpOut::json(200, &control.jobs.live_record(j));
+                    return query::status(req, control, control.jobs.live_record(j));
                 }
                 match control
                     .jobs
                     .wait(id, Duration::from_millis(wait as u64))
                     .await
                 {
-                    Some(record) => HttpOut::json(200, &control.jobs.live_record(record)),
+                    Some(record) => query::status(req, control, record),
                     None => error(410, "Job expired"),
                 }
             }
@@ -498,22 +509,25 @@ async fn query_results(
     };
     let source_total_rows = record.total_rows;
     let manager = control.jobs.clone();
-    let filters = query.filters;
-    let sort = query.sort;
-    let (source, filtered_total) =
-        match crate::spawn_blocking(move || manager.query_view(&record, &filters, sort.as_ref()))
-            .await
-        {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return HttpOut::error(&e),
-            Err(e) => return error(500, format!("Result query task failed: {e}")),
-        };
+    let id = record.job_id.clone();
+    let (source, filtered_total, query) = match crate::spawn_blocking(move || {
+        manager
+            .query_view(&record, &query.filters, query.sort.as_ref())
+            .map(|(source, total)| (source, total, query))
+    })
+    .await
+    {
+        Ok(Ok(view)) => view,
+        Ok(Err(e)) => return HttpOut::error(&e),
+        Err(e) => return error(500, format!("Result query task failed: {e}")),
+    };
     let count = filtered_total.div_ceil(crate::jobs::CHUNK_ROWS);
     let offset = query.offset.unwrap_or(0).min(filtered_total);
     let limit = query
         .limit
         .unwrap_or(filtered_total)
         .min(filtered_total.saturating_sub(offset));
+    let end = offset + limit;
     let window = Window {
         offset,
         rows: limit,
@@ -521,6 +535,14 @@ async fn query_results(
         count,
         total_rows: Some(filtered_total),
         source_total_rows: Some(source_total_rows),
+        next: (format == Format::Json && end < filtered_total).then(|| {
+            let mut next = query::link(control, format!("/api/v1/jobs/{id}/results"));
+            next["method"] = json!("POST");
+            next["headers"]["Content-Type"] = json!("application/json");
+            next["body"] = json!({"offset": end, "limit": limit.max(1),
+                "filters": query.filters, "sort": query.sort});
+            (end, next)
+        }),
     };
     let mut response = HttpOut::empty(200);
     response.content_type = format.media().into();
