@@ -16,8 +16,8 @@ prev:
   text: "Does shuffle compression still pay for itself?"
   link: /blog/2026/shuffle-compression
 next:
-  text: "Zero C++ changed: pure-SQL runtime filters on DuckDB Scales"
-  link: /blog/2026/pure-sql-runtime-filter
+  text: "Building our own clone: duckdb-scales-zero in pure Python and stock DuckDB 2.0.1"
+  link: /blog/2026/duckdb-scales-zero
 ---
 
 In [part 1](/blog/2026/single-node-performance), a single 16-core machine finished all 121 SF100 queries in 93.8 s. Now push the scale up to SF1000 — 1 TB, right at the bottom of what people call big data. One machine can still handle it, just not a laptop; you need a 32-core workstation, or you leave the files in object storage and spin up a handful of stateless machines directly over them.

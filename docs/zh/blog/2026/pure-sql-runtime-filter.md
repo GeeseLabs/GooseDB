@@ -1,7 +1,7 @@
 ---
-title: "零改 C++：我们在 DuckDB Scales 上用纯 SQL 搓出了一套三层跨 Stage Runtime Filter"
+title: "零改 C++：我们在 duckdb-scales-zero 上用纯 SQL 搓出了一套三层跨 Stage Runtime Filter"
 date: 2026-12-14
-order: 9
+order: 10
 author: [goosedb-team]
 hideAuthor: true
 editorial: true
@@ -13,8 +13,8 @@ outline: [2, 3]
 aside: true
 sidebar: false
 prev:
-  text: "性能系列 Part 2：把 1 TB 从单机跑上多机对象存储"
-  link: /zh/blog/2026/scaling-to-one-terabyte
+  text: "动手复现一个山寨版：用纯 Python 和 DuckDB 2.0.1 搭出 duckdb-scales-zero"
+  link: /zh/blog/2026/duckdb-scales-zero
 ---
 
 我们在 16 台 AWS 机器上用未改一行 C++ 的 DuckDB 2.0.1 跑了一遍 1 TB TPC-H：全套 22 道题一共往 S3 写了 833.6 GiB 的 Parquet 中间文件，其中光 Q17 一道题就倒出 103.6 GiB，只为了在下一个 stage 把其中 99.8% 全扔掉。于是我们用纯 SQL 的位运算、`bit_or()` 和 `SEMI JOIN` 搓了一套三层跨 stage runtime filter，把整个集群的 S3 shuffle 流量硬生生砍掉 67.4%（单轮少写 561.7 GiB），连单任务峰值内存也降了 42.1%。**可真正的反转在后半段：就算把 S3 shuffle 字节数压到比原生分布式引擎还低，总耗时依然慢了 1.84 倍。**

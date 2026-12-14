@@ -1,7 +1,7 @@
 ---
-title: "Zero C++ changed: building a three-tier cross-stage runtime filter in pure SQL on DuckDB Scales"
+title: "Zero C++ changed: building a three-tier cross-stage runtime filter in pure SQL on duckdb-scales-zero"
 date: 2026-12-14
-order: 9
+order: 10
 author: [goosedb-team]
 hideAuthor: true
 editorial: true
@@ -13,8 +13,8 @@ outline: [2, 3]
 aside: true
 sidebar: false
 prev:
-  text: "Performance, part 2: scaling 1 TB from one machine to an S3 cluster"
-  link: /blog/2026/scaling-to-one-terabyte
+  text: "Building our own clone: duckdb-scales-zero in pure Python and stock DuckDB 2.0.1"
+  link: /blog/2026/duckdb-scales-zero
 ---
 
 We ran 1 TB TPC-H across 16 AWS machines on an unmodified DuckDB 2.0.1—not a single line of C++ touched. Across all 22 queries, the cluster dumped 833.6 GiB of intermediate Parquet files into S3; Q17 alone wrote 103.6 GiB to object storage just so the next stage could throw 99.8% of those rows away. So we built a three-tier cross-stage runtime filter entirely in pure SQL—using bit shifts, `bit_or()`, and `SEMI JOIN`—which cut total S3 shuffle volume by 67.4% (saving 561.7 GiB per run) and dropped peak worker memory by 42.1%. **The real twist comes at the end: even after bringing S3 shuffle down below a native distributed engine, total wall time was still 1.84× slower.**
