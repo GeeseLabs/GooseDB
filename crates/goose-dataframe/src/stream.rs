@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -26,6 +27,7 @@ use goose_exec::PhysicalPlanner;
 use goose_exec::metrics::CardinalitySummary;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
 use goose_optimizer::OptimizationResult;
 use goose_optimizer::PricedSubset;
 use goose_vector::RowVector;
@@ -256,12 +258,37 @@ impl PlannedQuery<'_> {
     }
 
     fn explain_physical(&self, opt: &LogicalPlan) -> exn::Result<String, DataFrameError> {
-        let catalog = self
-            .ctx
-            .catalog_for_plan_tables(&opt.referenced_tables(), true)?;
-        PhysicalPlanner::new_with_stats(self.ctx.config(), &catalog, Some(self.ctx))
+        let tables = opt.referenced_tables();
+        let catalog = self.ctx.catalog_for_plan_tables(&tables, true)?;
+        let mut text = PhysicalPlanner::new_with_stats(self.ctx.config(), &catalog, Some(self.ctx))
             .explain_for_workers(opt, 1)
-            .map_err(DataFrameError::from_exec)
+            .map_err(DataFrameError::from_exec)?;
+
+        // Source totals precede projection and filtering. Repeated scans share one entry.
+        let mut header = true;
+        for table in tables {
+            let Some(stats) = self.ctx.table_stats(&table) else {
+                continue;
+            };
+            if stats.num_rows.is_none() && stats.total_byte_size.is_none() {
+                continue;
+            }
+            if header {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("\n== Source Estimates (before pushdown) ==");
+                header = false;
+            }
+            let _ = write!(text, "\n{table}:");
+            if let Some(rows) = stats.num_rows {
+                let _ = write!(text, " rows={rows}");
+            }
+            if let Some(bytes) = stats.total_byte_size {
+                let _ = write!(text, " bytes={bytes}");
+            }
+        }
+        Ok(text)
     }
 
     pub fn explain(&self) -> exn::Result<String, DataFrameError> {

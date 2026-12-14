@@ -16,7 +16,7 @@ TopN: fetch=1, sort=[amount DESC NULLS LAST]
 
 == Physical Plan ==
 TopNExec: fetch=1, [amount DESC NULLS LAST]
-  HashJoinExec (Inner): on=[id = id], pruned_cols=(2+0)
+  HashJoinExec (Inner): on=[id = id], pruned_cols=(2+0), build=right
     ProjectExec: [column1 AS id, column2 AS amount]
       FilterExec: (column2 > 15)
         ValuesExec: 2 rows

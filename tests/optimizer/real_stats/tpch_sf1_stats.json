@@ -1,0 +1,611 @@
+{
+  "suite": "tpch",
+  "scale_factor": 1,
+  "tables": {
+    "customer": {
+      "num_rows": 150000,
+      "file_bytes": 9431466,
+      "uncompressed_bytes": 25901193,
+      "columns": [
+        {
+          "name": "c_custkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "150000",
+          "null_count": 0,
+          "distinct_count": 150000
+        },
+        {
+          "name": "c_name",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "Customer#000000001",
+          "max": "Customer#000150000",
+          "null_count": 0,
+          "distinct_count": 150000
+        },
+        {
+          "name": "c_address",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "   2uZwVhQvwA",
+          "max": "zzxGktzXTMKS1BxZlgQ9nqQ",
+          "null_count": 0,
+          "distinct_count": 150000
+        },
+        {
+          "name": "c_nationkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "0",
+          "max": "24",
+          "null_count": 0,
+          "distinct_count": 25
+        },
+        {
+          "name": "c_phone",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "10-100-106-1617",
+          "max": "34-999-618-6881",
+          "null_count": 0,
+          "distinct_count": 150000
+        },
+        {
+          "name": "c_acctbal",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "-999.99",
+          "max": "9999.99",
+          "null_count": 0,
+          "distinct_count": 140187
+        },
+        {
+          "name": "c_mktsegment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "AUTOMOBILE",
+          "max": "MACHINERY",
+          "null_count": 0,
+          "distinct_count": 5
+        },
+        {
+          "name": "c_comment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": " Tiresias according to the slyly blithe instructions detect quickly at the slyly express courts. express dinos wake ",
+          "max": "zzle. blithely regular instructions cajol",
+          "null_count": 0,
+          "distinct_count": 149968
+        }
+      ]
+    },
+    "lineitem": {
+      "num_rows": 6001215,
+      "file_bytes": 180594300,
+      "uncompressed_bytes": 378071923,
+      "columns": [
+        {
+          "name": "l_orderkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "6000000",
+          "null_count": 0,
+          "distinct_count": 1500000
+        },
+        {
+          "name": "l_partkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "200000",
+          "null_count": 0,
+          "distinct_count": 200000
+        },
+        {
+          "name": "l_suppkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "10000",
+          "null_count": 0,
+          "distinct_count": 10000
+        },
+        {
+          "name": "l_linenumber",
+          "type": "INTEGER",
+          "nullable": true,
+          "min": "1",
+          "max": "7",
+          "null_count": 0,
+          "distinct_count": 7
+        },
+        {
+          "name": "l_quantity",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "1.00",
+          "max": "50.00",
+          "null_count": 0,
+          "distinct_count": 50
+        },
+        {
+          "name": "l_extendedprice",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "901.00",
+          "max": "104949.50",
+          "null_count": 0,
+          "distinct_count": 933900
+        },
+        {
+          "name": "l_discount",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "0.00",
+          "max": "0.10",
+          "null_count": 0,
+          "distinct_count": 11
+        },
+        {
+          "name": "l_tax",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "0.00",
+          "max": "0.08",
+          "null_count": 0,
+          "distinct_count": 9
+        },
+        {
+          "name": "l_returnflag",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "A",
+          "max": "R",
+          "null_count": 0,
+          "distinct_count": 3
+        },
+        {
+          "name": "l_linestatus",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "F",
+          "max": "O",
+          "null_count": 0,
+          "distinct_count": 2
+        },
+        {
+          "name": "l_shipdate",
+          "type": "DATE",
+          "nullable": true,
+          "min": "1992-01-02",
+          "max": "1998-12-01",
+          "null_count": 0,
+          "distinct_count": 2526
+        },
+        {
+          "name": "l_commitdate",
+          "type": "DATE",
+          "nullable": true,
+          "min": "1992-01-31",
+          "max": "1998-10-31",
+          "null_count": 0,
+          "distinct_count": 2466
+        },
+        {
+          "name": "l_receiptdate",
+          "type": "DATE",
+          "nullable": true,
+          "min": "1992-01-04",
+          "max": "1998-12-31",
+          "null_count": 0,
+          "distinct_count": 2554
+        },
+        {
+          "name": "l_shipinstruct",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "COLLECT COD",
+          "max": "TAKE BACK RETURN",
+          "null_count": 0,
+          "distinct_count": 4
+        },
+        {
+          "name": "l_shipmode",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "AIR",
+          "max": "TRUCK",
+          "null_count": 0,
+          "distinct_count": 7
+        },
+        {
+          "name": "l_comment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": " Tiresias ",
+          "max": "zzle? slyly final platelets sleep quickly. ",
+          "null_count": 0,
+          "distinct_count": 4580667
+        }
+      ]
+    },
+    "nation": {
+      "num_rows": 25,
+      "file_bytes": 2678,
+      "uncompressed_bytes": 2684,
+      "columns": [
+        {
+          "name": "n_nationkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "0",
+          "max": "24",
+          "null_count": 0,
+          "distinct_count": 25
+        },
+        {
+          "name": "n_name",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "ALGERIA",
+          "max": "VIETNAM",
+          "null_count": 0,
+          "distinct_count": 25
+        },
+        {
+          "name": "n_regionkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "0",
+          "max": "4",
+          "null_count": 0,
+          "distinct_count": 5
+        },
+        {
+          "name": "n_comment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": " haggle. carefully final deposits detect slyly agai",
+          "max": "y final packages. slow foxes cajole quickly. quickly silent platelets breach ironic accounts. unusual pinto be",
+          "null_count": 0,
+          "distinct_count": 25
+        }
+      ]
+    },
+    "orders": {
+      "num_rows": 1500000,
+      "file_bytes": 44820817,
+      "uncompressed_bytes": 125030473,
+      "columns": [
+        {
+          "name": "o_orderkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "6000000",
+          "null_count": 0,
+          "distinct_count": 1500000
+        },
+        {
+          "name": "o_custkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "149999",
+          "null_count": 0,
+          "distinct_count": 99996
+        },
+        {
+          "name": "o_orderstatus",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "F",
+          "max": "P",
+          "null_count": 0,
+          "distinct_count": 3
+        },
+        {
+          "name": "o_totalprice",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "857.71",
+          "max": "555285.16",
+          "null_count": 0,
+          "distinct_count": 1464556
+        },
+        {
+          "name": "o_orderdate",
+          "type": "DATE",
+          "nullable": true,
+          "min": "1992-01-01",
+          "max": "1998-08-02",
+          "null_count": 0,
+          "distinct_count": 2406
+        },
+        {
+          "name": "o_orderpriority",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "1-URGENT",
+          "max": "5-LOW",
+          "null_count": 0,
+          "distinct_count": 5
+        },
+        {
+          "name": "o_clerk",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "Clerk#000000001",
+          "max": "Clerk#000001000",
+          "null_count": 0,
+          "distinct_count": 1000
+        },
+        {
+          "name": "o_shippriority",
+          "type": "INTEGER",
+          "nullable": true,
+          "min": "0",
+          "max": "0",
+          "null_count": 0,
+          "distinct_count": 1
+        },
+        {
+          "name": "o_comment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": " Tiresias about the blithely ironic a",
+          "max": "zzle? furiously ironic instructions among the unusual t",
+          "null_count": 0,
+          "distinct_count": 1482071
+        }
+      ]
+    },
+    "part": {
+      "num_rows": 200000,
+      "file_bytes": 4983593,
+      "uncompressed_bytes": 13987251,
+      "columns": [
+        {
+          "name": "p_partkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "200000",
+          "null_count": 0,
+          "distinct_count": 200000
+        },
+        {
+          "name": "p_name",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "almond antique blue royal burnished",
+          "max": "yellow white seashell lavender black",
+          "null_count": 0,
+          "distinct_count": 199997
+        },
+        {
+          "name": "p_mfgr",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "Manufacturer#1",
+          "max": "Manufacturer#5",
+          "null_count": 0,
+          "distinct_count": 5
+        },
+        {
+          "name": "p_brand",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "Brand#11",
+          "max": "Brand#55",
+          "null_count": 0,
+          "distinct_count": 25
+        },
+        {
+          "name": "p_type",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "ECONOMY ANODIZED BRASS",
+          "max": "STANDARD POLISHED TIN",
+          "null_count": 0,
+          "distinct_count": 150
+        },
+        {
+          "name": "p_size",
+          "type": "INTEGER",
+          "nullable": true,
+          "min": "1",
+          "max": "50",
+          "null_count": 0,
+          "distinct_count": 50
+        },
+        {
+          "name": "p_container",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "JUMBO BAG",
+          "max": "WRAP PKG",
+          "null_count": 0,
+          "distinct_count": 40
+        },
+        {
+          "name": "p_retailprice",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "901.00",
+          "max": "2098.99",
+          "null_count": 0,
+          "distinct_count": 20899
+        },
+        {
+          "name": "p_comment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": " Tire",
+          "max": "zzle. quickly si",
+          "null_count": 0,
+          "distinct_count": 131753
+        }
+      ]
+    },
+    "partsupp": {
+      "num_rows": 800000,
+      "file_bytes": 31026278,
+      "uncompressed_bytes": 114345187,
+      "columns": [
+        {
+          "name": "ps_partkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "200000",
+          "null_count": 0,
+          "distinct_count": 200000
+        },
+        {
+          "name": "ps_suppkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "10000",
+          "null_count": 0,
+          "distinct_count": 10000
+        },
+        {
+          "name": "ps_availqty",
+          "type": "INTEGER",
+          "nullable": true,
+          "min": "1",
+          "max": "9999",
+          "null_count": 0,
+          "distinct_count": 9999
+        },
+        {
+          "name": "ps_supplycost",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "1.00",
+          "max": "1000.00",
+          "null_count": 0,
+          "distinct_count": 99865
+        },
+        {
+          "name": "ps_comment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": " Tiresias according to the quiet courts sleep against the ironic, final requests. carefully unusual requests affix fluffily quickly ironic packages. regular ",
+          "max": "zzle. unusual decoys detect slyly blithely express frays. furiously ironic packages about the bold accounts are close requests. slowly silent reque",
+          "null_count": 0,
+          "distinct_count": 799124
+        }
+      ]
+    },
+    "region": {
+      "num_rows": 5,
+      "file_bytes": 1513,
+      "uncompressed_bytes": 554,
+      "columns": [
+        {
+          "name": "r_regionkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "0",
+          "max": "4",
+          "null_count": 0,
+          "distinct_count": 5
+        },
+        {
+          "name": "r_name",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "AFRICA",
+          "max": "MIDDLE EAST",
+          "null_count": 0,
+          "distinct_count": 5
+        },
+        {
+          "name": "r_comment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "ges. thinly even pinto beans ca",
+          "max": "uickly special accounts cajole carefully blithely close requests. carefully final asymptotes haggle furiousl",
+          "null_count": 0,
+          "distinct_count": 5
+        }
+      ]
+    },
+    "supplier": {
+      "num_rows": 10000,
+      "file_bytes": 629926,
+      "uncompressed_bytes": 1636997,
+      "columns": [
+        {
+          "name": "s_suppkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "1",
+          "max": "10000",
+          "null_count": 0,
+          "distinct_count": 10000
+        },
+        {
+          "name": "s_name",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "Supplier#000000001",
+          "max": "Supplier#000010000",
+          "null_count": 0,
+          "distinct_count": 10000
+        },
+        {
+          "name": "s_address",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "  9aW1wwnBJJPnCx,nox0MA48Y0zpI1IeVfYZ",
+          "max": "zzfDhdtZcvmVzA8rNFU,Yctj1zBN",
+          "null_count": 0,
+          "distinct_count": 10000
+        },
+        {
+          "name": "s_nationkey",
+          "type": "BIGINT",
+          "nullable": true,
+          "min": "0",
+          "max": "24",
+          "null_count": 0,
+          "distinct_count": 25
+        },
+        {
+          "name": "s_phone",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": "10-102-116-6785",
+          "max": "34-998-900-4911",
+          "null_count": 0,
+          "distinct_count": 10000
+        },
+        {
+          "name": "s_acctbal",
+          "type": "DECIMAL(15,2)",
+          "nullable": true,
+          "min": "-998.22",
+          "max": "9999.72",
+          "null_count": 0,
+          "distinct_count": 9955
+        },
+        {
+          "name": "s_comment",
+          "type": "VARCHAR",
+          "nullable": true,
+          "min": " about the blithely express foxes. bli",
+          "max": "zzle furiously. bold accounts haggle furiously ironic excuses. fur",
+          "null_count": 0,
+          "distinct_count": 10000
+        }
+      ]
+    }
+  }
+}
