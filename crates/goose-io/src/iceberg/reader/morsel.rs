@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -26,14 +27,22 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use roaring::RoaringTreemap;
 
+use super::IcebergTableSource;
 use super::deletes::BoundEqualityDelete;
 use super::evolution::FileColumnSource;
+use super::evolution::planned_leaves;
 use super::evolution::promote_vector;
 use crate::error::IoError;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_reader::collect_table_early_predicates;
+use crate::parquet_reader::indexed_morsel;
+use crate::parquet_reader::indexed_morsel_parts;
+use crate::parquet_reader::page_index::IndexFile;
+use crate::parquet_reader::page_index::PageScanPlan;
 use crate::runtime_filter::RuntimeFilter;
 use crate::runtime_filter::RuntimeFilterKind;
+use crate::table_source::IoMorsel;
+use crate::table_source::ParquetMorsel;
 
 type VariantPaths = Vec<(usize, Arc<[Vec<String>]>)>;
 pub(super) struct PhysicalColumns {
@@ -57,11 +66,7 @@ impl PhysicalColumns {
         if columns.is_empty() {
             return Ok(Vec::new());
         }
-        let mut scan = self.template.clone();
-        scan.row_group_idx = morsel.row_group_idx;
-        scan.start_row_in_rg = morsel.start_row_in_rg;
-        scan.rg_file_row_offset = morsel.rg_file_row_offset;
-        scan.num_rows = morsel.num_rows;
+        let mut scan = morsel.physical_scan();
         let full_schema = Arc::make_mut(&mut scan.full_schema);
         let projection: Vec<usize> = columns
             .iter()
@@ -140,6 +145,224 @@ pub struct IcebergAdaptedMorsel {
     pub(super) physical: Arc<PhysicalColumns>,
     pub(crate) runtime_filters: Arc<Vec<RuntimeFilter>>,
     pub(crate) scan_filters: Arc<Vec<Expr>>,
+}
+
+impl IcebergAdaptedMorsel {
+    fn projected_columns(&self) -> Vec<usize> {
+        self.projection
+            .clone()
+            .unwrap_or_else(|| (0..self.full_schema.len()).collect())
+    }
+
+    fn physical_scan(&self) -> ParquetMorsel {
+        ParquetMorsel {
+            row_group_idx: self.row_group_idx,
+            start_row_in_rg: self.start_row_in_rg,
+            rg_file_row_offset: self.rg_file_row_offset,
+            num_rows: self.num_rows,
+            rg_rows: self.rg_rows,
+            rg_planned_bytes: self.rg_planned_bytes,
+            ..self.physical.template.clone()
+        }
+    }
+}
+
+pub(super) fn parquet_integer_bounds(split: &IoMorsel, output: usize) -> Option<(i64, i64)> {
+    if let Some((m, _)) = indexed_morsel_parts(split) {
+        // A rename can preserve physical ordinals, but Parquet resolves statistics by name.
+        let root = match &m.projection {
+            Some(cols) => *cols.get(output)?,
+            None => output,
+        };
+        let field = m.full_schema.fields.get(root)?;
+        let desc = m.local_metadata()?.file_metadata().schema_descr();
+        let name = desc.columns().get(root)?.name();
+        if field.name == name {
+            return m.integer_bounds(output);
+        }
+        let mut scan = m.clone();
+        Arc::make_mut(&mut scan.full_schema).fields[root].name = name.to_owned();
+        return scan.integer_bounds(output);
+    }
+
+    let m = split.downcast_custom::<IcebergAdaptedMorsel>()?;
+    if !m.runtime_filters.is_empty() || !m.scan_filters.is_empty() {
+        return None;
+    }
+    let column = match &m.projection {
+        Some(cols) => *cols.get(output)?,
+        None => output,
+    };
+    let leaf = match m.column_sources.get(column)? {
+        FileColumnSource::Direct { file_col_idx }
+        | FileColumnSource::Promoted {
+            file_col_idx,
+            file_type: DataType::Int32,
+        } => *file_col_idx,
+        _ => return None,
+    };
+    // Deletes and subranges only narrow the set of values certified by the row group.
+    let desc = m.physical.metadata.file_metadata().schema_descr();
+    m.physical_scan()
+        .integer_bounds(desc.get_column_root_idx(leaf))
+}
+
+pub(super) struct ParquetTail<'a> {
+    file: &'a ParquetMorsel,
+    adapted: Option<&'a IcebergAdaptedMorsel>,
+    existing_pages: Option<&'a Arc<PageScanPlan>>,
+    group: usize,
+    start: usize,
+    pub(super) rows: usize,
+    leaves: Cow<'a, [usize]>,
+}
+
+impl<'a> ParquetTail<'a> {
+    pub(super) fn new(split: &'a IoMorsel) -> Option<Self> {
+        let adapted = split.downcast_custom::<IcebergAdaptedMorsel>();
+        let (file, existing_pages, group, start, rows) = if let Some(m) = adapted {
+            if !m.scan_filters.is_empty() || !m.runtime_filters.is_empty() {
+                return None;
+            }
+            (
+                &m.physical.template,
+                m.pages.as_ref(),
+                m.row_group_idx,
+                m.start_row_in_rg,
+                m.num_rows,
+            )
+        } else {
+            let (m, pages) = indexed_morsel_parts(split)?;
+            (m, pages, m.row_group_idx, m.start_row_in_rg, m.num_rows)
+        };
+        if file.object_store.is_some()
+            || file.pread_file.is_none()
+            || file.struct_leaf_paths.is_some()
+            || !file.runtime_filters.is_empty()
+            || !file.scan_filters.is_empty()
+        {
+            return None;
+        }
+        let meta = file.local_metadata()?;
+        if crate::parquet_variant::has_nested_parquet_fields(meta) {
+            return None;
+        }
+        let leaves = if let Some(m) = adapted {
+            let keys = m
+                .eq_deletes
+                .iter()
+                .flat_map(|d| d.table_col_indices.iter().copied());
+            let inputs = m.projected_columns().into_iter().chain(keys);
+            Cow::Owned(planned_leaves(&m.column_sources, inputs))
+        } else if let Some(cols) = file.projection.as_deref() {
+            Cow::Borrowed(cols)
+        } else {
+            Cow::Owned((0..file.full_schema.len()).collect())
+        };
+        let rg = meta.row_groups().get(group)?;
+        let supported = |col: usize| {
+            let column = rg.column(col);
+            let ty = &file.full_schema.field(col).data_type;
+            column.offset_index_range().is_some()
+                && column.dictionary_page_offset().is_none()
+                && !ty.is_variable_width()
+                && crate::parquet_decoder::supports_native_col(rg, col, ty)
+        };
+        (!leaves.is_empty() && leaves.iter().copied().all(supported)).then_some(Self {
+            file,
+            adapted,
+            existing_pages,
+            group,
+            start,
+            rows,
+            leaves,
+        })
+    }
+
+    pub(super) fn split(
+        self,
+        source: &IcebergTableSource,
+        grain: usize,
+    ) -> exn::Result<Option<(IoMorsel, IoMorsel)>, IoError> {
+        let grain = grain.max(1);
+        if self.rows / 2 < grain {
+            return Ok(None);
+        }
+        let scan = self.file;
+        let leaves = &self.leaves;
+        let pages = if let Some(pages) = self.existing_pages.cloned() {
+            pages
+        } else {
+            let Some(footer) = source
+                .footer_cache
+                .read()
+                .get(scan.file_key.as_ref())
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let file = IndexFile {
+                key: &scan.file_key,
+                file_size: footer.file_len,
+                metadata: &footer.metadata,
+                file_schema: &scan.full_schema,
+                pread: scan.pread_file.as_ref(),
+                tail_bytes: footer.tail_bytes.as_ref(),
+            };
+            let Some(pages) = footer.indexes.plan(
+                &file,
+                self.group,
+                leaves,
+                None,
+                None,
+                source.object_store_opts.coalesce,
+            )?
+            else {
+                return Ok(None);
+            };
+            pages
+        };
+        // A cut must start a fresh page in every input, including unprojected equality keys.
+        let start = self.start;
+        let end = start + self.rows;
+        let middle = start + self.rows / 2;
+        let Some(first) = pages.columns.get(&leaves[0]) else {
+            return Ok(None);
+        };
+        let Some(at) = first
+            .iter()
+            .map(|page| page.rows.start)
+            .filter(|&row| row >= start + grain && row <= end - grain)
+            .filter(|row| {
+                leaves[1..].iter().all(|col| {
+                    pages.columns.get(col).is_some_and(|column| {
+                        column
+                            .binary_search_by_key(row, |page| page.rows.start)
+                            .is_ok()
+                    })
+                })
+            })
+            .min_by_key(|row| row.abs_diff(middle))
+        else {
+            return Ok(None);
+        };
+        let range = |start, end| {
+            if let Some(m) = self.adapted {
+                IoMorsel::custom(IcebergAdaptedMorsel {
+                    start_row_in_rg: start,
+                    num_rows: end - start,
+                    pages: Some(pages.clone()),
+                    ..m.clone()
+                })
+            } else {
+                let mut child = scan.clone();
+                child.start_row_in_rg = start;
+                child.num_rows = end - start;
+                indexed_morsel(child, Some(pages.clone()))
+            }
+        };
+        Ok(Some((range(start, at), range(at, end))))
+    }
 }
 
 impl fmt::Debug for IcebergAdaptedMorsel {
@@ -285,10 +508,7 @@ pub(super) fn stream_adapted_iceberg_morsel(
 }
 
 fn adapt_window(morsel: &IcebergAdaptedMorsel) -> exn::Result<Option<RowVector>, IoError> {
-    let proj_indices: Vec<usize> = match &morsel.projection {
-        Some(idxs) => idxs.clone(),
-        None => (0..morsel.full_schema.len()).collect(),
-    };
+    let proj_indices = morsel.projected_columns();
     let proj_schema = Arc::new(
         morsel
             .full_schema
@@ -338,6 +558,13 @@ fn adapt_window(morsel: &IcebergAdaptedMorsel) -> exn::Result<Option<RowVector>,
     // 5. Materialize projected output columns.
     let rows = sel.filter(|s| !s.is_all_selected()).map(|s| s.to_indices());
     if let Some(rows) = &rows {
+        // Tail children must use their page plan even when deletes leave a sparse selection.
+        if morsel.pages.is_some()
+            && morsel.scan_filters.is_empty()
+            && morsel.runtime_filters.is_empty()
+        {
+            load_table_columns(morsel, &mut loaded_cols, &proj_indices, None)?;
+        }
         loaded_cols.retain(|ci, _| proj_indices.contains(ci));
         for col in loaded_cols.values_mut() {
             *col = Arc::new(col.take(rows));

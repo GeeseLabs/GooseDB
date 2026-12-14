@@ -383,6 +383,19 @@ pub(crate) fn indexed_morsel(inner: ParquetMorsel, pages: Option<Arc<PageScanPla
     })
 }
 
+pub(crate) fn indexed_morsel_parts(
+    split: &IoMorsel,
+) -> Option<(&ParquetMorsel, Option<&Arc<PageScanPlan>>)> {
+    if let Some(m) = split.downcast_custom::<ParquetMorsel>() {
+        return Some((m, None));
+    }
+    let planned = split.downcast_custom::<PlannedParquetMorsel>()?;
+    if planned.alignment.is_some() || planned.arrow_cache.is_some() {
+        return None;
+    }
+    Some((&planned.inner, planned.pages.as_ref()))
+}
+
 fn wrap_planned_morsel(morsel: PlannedParquetMorsel) -> IoMorsel {
     if morsel.alignment.is_none() && morsel.pages.is_none() && morsel.arrow_cache.is_none() {
         IoMorsel::custom(morsel.inner)

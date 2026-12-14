@@ -45,6 +45,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 pub use morsel::IcebergAdaptedMorsel;
+use morsel::ParquetTail;
 use morsel::stream_adapted_iceberg_morsel;
 use parking_lot::RwLock;
 use parquet::file::metadata::ParquetMetaData;
@@ -1579,11 +1580,24 @@ impl TableSource for IcebergTableSource {
         true
     }
 
+    fn host_page_cache(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_none_or(|store| store.supports_local_replay())
+    }
+
+    fn replayable_integer_bounds(&self, split: &IoMorsel, output: usize) -> Option<(i64, i64)> {
+        morsel::parquet_integer_bounds(split, output)
+    }
+
     fn scan_tail_rows(&self, split: &IoMorsel) -> usize {
-        split
+        if let Some(goose) = split
             .downcast_custom::<IcebergGooseMorsel>()
             .filter(|goose| goose.adapt.is_none())
-            .map_or(0, |goose| goose.file.source.scan_tail_rows(&goose.inner))
+        {
+            return goose.file.source.scan_tail_rows(&goose.inner);
+        }
+        ParquetTail::new(split).map_or(0, |tail| tail.rows)
     }
 
     fn split_scan_tail(
@@ -1595,7 +1609,7 @@ impl TableSource for IcebergTableSource {
             .downcast_custom::<IcebergGooseMorsel>()
             .filter(|goose| goose.adapt.is_none())
         else {
-            return Ok(None);
+            return ParquetTail::new(split).map_or(Ok(None), |tail| tail.split(self, grain));
         };
         let Some((left, right)) = goose.file.source.split_scan_tail(&goose.inner, grain)? else {
             return Ok(None);
