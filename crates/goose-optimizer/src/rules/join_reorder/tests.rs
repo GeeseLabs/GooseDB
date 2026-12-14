@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use goose_ir::TableStatistics;
 use goose_ir::col;
 
 use super::*;
@@ -931,9 +935,9 @@ fn residual_bounds_use_only_leaf_domains() {
     for n in [1, i64::MAX] {
         let ab = join(
             values(&a, n),
-            values(&b, 2),
-            JoinType::Cross,
-            vec![],
+            values(&b, n),
+            JoinType::Inner,
+            vec![(col_ref(&a), col_ref(&b))],
             Some((col_ref(&a) * lit(2_i64)).lt(col_ref(&b))),
         );
         // The sibling equality would discard MAX. It cannot justify moving the comparison.
@@ -942,38 +946,41 @@ fn residual_bounds_use_only_leaf_domains() {
             values(&c, 1),
             vec![(col_ref(&a), col_ref(&c)), (col_ref(&b), col_ref(&c))],
         );
-        let (plan, _) = JoinReorder::LOCAL.search(root, None, None).unwrap();
-        assert_eq!(plan.display_tree().contains("Join (Cross)"), n == i64::MAX);
+        let trace = std::cell::RefCell::new(JoinTrace::default());
+        JoinReorder::LOCAL.search(root, None, Some(&trace)).unwrap();
+        assert_eq!(
+            trace
+                .into_inner()
+                .text
+                .contains("path=dynamic-programming leaves=3"),
+            n != i64::MAX
+        );
+    }
+}
+
+struct CountingStats {
+    interval: Option<(i128, i128)>,
+    calls: AtomicUsize,
+}
+
+impl StatisticsProvider for CountingStats {
+    fn table_stats(&self, _: &str) -> Option<TableStatistics> {
+        None
+    }
+    fn integer_bounds(&self, _: &str, _: &str) -> Option<(i128, i128)> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.interval
     }
 }
 
 #[test]
 fn repeated_projected_operands_visit_each_slot_once() {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
     use goose_ir::DataType;
-    use goose_ir::TableStatistics;
     use goose_ir::lit;
 
     use crate::test_utils::bound_field;
     use crate::test_utils::bound_scan;
     use crate::test_utils::project;
-
-    struct CountingStats {
-        interval: Option<(i128, i128)>,
-        calls: AtomicUsize,
-    }
-
-    impl StatisticsProvider for CountingStats {
-        fn table_stats(&self, _: &str) -> Option<TableStatistics> {
-            None
-        }
-        fn integer_bounds(&self, _: &str, _: &str) -> Option<(i128, i128)> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            self.interval
-        }
-    }
 
     let x = bound_field("x", DataType::Int8);
     let mut plan = bound_scan("t", &[&x], vec![]);
@@ -1014,6 +1021,21 @@ fn repeated_projected_operands_visit_each_slot_once() {
     }
 }
 
+fn assert_subtree(plan: &LogicalPlan, expected: &LogicalPlan) {
+    let mut found = false;
+    plan.try_visit(&mut |node| {
+        found |= node == expected;
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert!(
+        found,
+        "missing {} in {}",
+        expected.display_tree(),
+        plan.display_tree()
+    );
+}
+
 #[test]
 fn selective_bridge_precedes_many_to_many_join() {
     use goose_ir::DataType;
@@ -1038,15 +1060,12 @@ fn selective_bridge_precedes_many_to_many_join() {
         Some(col_ref(&ax).lt(col_ref(&cx))),
     );
     let root = inner_join(
-        ac,
+        ac.clone(),
         bound_scan("b", &[&bk], vec![]),
         vec![(col_ref(&ak), col_ref(&bk))],
     );
-    let (out, changed) = JoinReorder::LOCAL
-        .search(root.clone(), Some(&stats), None)
-        .unwrap();
-    assert!(!changed);
-    assert_eq!(out, root);
+    let (out, _) = JoinReorder::LOCAL.search(root, Some(&stats), None).unwrap();
+    assert_subtree(&out, &ac);
 }
 
 #[test]
@@ -1098,7 +1117,7 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
             lower.then(|| reciprocal(col_ref(&a) - col_ref(&a))),
         );
         let projected = LogicalPlan::Project {
-            input: Box::new(ab),
+            input: Box::new(ab.clone()),
             exprs: vec![col_ref(&b).alias("y"), col_ref(&a).alias("x")],
             schema: Schema::new(vec![y.clone(), x.clone()]),
         };
@@ -1116,8 +1135,8 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
         );
         let (out, changed) = JoinReorder::LOCAL.search(root.clone(), None, None).unwrap();
         if lower {
-            assert!(!changed);
-            assert_eq!(out, root);
+            assert_eq!(out.schema(), root.schema());
+            assert_subtree(&out, &ab);
             continue;
         }
         assert!(changed);
@@ -1137,4 +1156,137 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
             }
         ));
     }
+}
+
+#[test]
+fn unbound_projection_alias_cannot_capture_a_sibling_output() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::project;
+
+    let values = |names: &[&str], row: &[i64]| LogicalPlan::Values {
+        schema: Schema::new(
+            names
+                .iter()
+                .map(|&name| Field::new(name, DataType::Int64, false))
+                .collect(),
+        ),
+        rows: vec![row.iter().copied().map(Into::into).collect()],
+    };
+    let ad = join(
+        values(&["a"], &[1]),
+        values(&["d"], &[10]),
+        JoinType::Cross,
+        vec![],
+        None,
+    );
+    let left = project(ad, vec![col("a"), col("d").alias("x")]);
+    let right = values(&["b", "x"], &[1, 20]);
+    let root = inner_join(left, right, vec![(col("a"), col("b"))]);
+    let schema = root.schema();
+    assert_eq!(schema.field(1).key(), schema.field(3).key());
+    let (out, changed) = JoinReorder::LOCAL.search(root.clone(), None, None).unwrap();
+    assert!(!changed);
+    assert_eq!(out, root);
+}
+
+#[test]
+fn later_equalities_cannot_delay_a_selective_product() {
+    use goose_ir::DataType;
+
+    use crate::test_utils::MockStats;
+    use crate::test_utils::bound_field;
+    use crate::test_utils::bound_scan;
+    use crate::test_utils::filter;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+
+    let stats = MockStats::rows([("a", 10_000), ("b", 10_000), ("c", 2), ("d", 2)]).with_ndvs([
+        ("a", "k", 1),
+        ("a", "x", 10_000),
+        ("b", "ka", 1),
+        ("b", "kc", 1),
+        ("c", "k", 1),
+        ("c", "t", 2),
+    ]);
+    let [ak, x, ka, kc, ck, t, d] =
+        ["k", "x", "ka", "kc", "k", "t", "d"].map(|n| bound_field(n, DataType::Int64));
+    for (kind, attached) in [
+        (JoinType::Cross, true),
+        (JoinType::Inner, true),
+        (JoinType::Cross, false),
+    ] {
+        let predicate = col_ref(&x).lt(col_ref(&t));
+        let ac = join(
+            bound_scan("a", &[&ak, &x], vec![]),
+            bound_scan("c", &[&ck, &t], vec![]),
+            kind,
+            vec![],
+            attached.then(|| predicate.clone()),
+        );
+        let ac = if attached { ac } else { filter(ac, predicate) };
+        let bd = join(
+            bound_scan("b", &[&ka, &kc], vec![]),
+            bound_scan("d", &[&d], vec![]),
+            JoinType::Cross,
+            vec![],
+            None,
+        );
+        let root = inner_join(
+            ac.clone(),
+            bd,
+            vec![(col_ref(&ak), col_ref(&ka)), (col_ref(&ck), col_ref(&kc))],
+        );
+        let (out, _) = JoinReorder::LOCAL.search(root, Some(&stats), None).unwrap();
+        assert_subtree(&out, &ac);
+    }
+}
+
+#[test]
+fn floating_division_never_requests_integer_statistics() {
+    use goose_ir::BinaryOp;
+    use goose_ir::DataType;
+    use goose_ir::binary;
+    use goose_ir::cast;
+
+    use crate::test_utils::bound_field;
+    use crate::test_utils::bound_scan;
+    use crate::test_utils::join;
+
+    let [ak, x, y, bk, threshold] =
+        ["k", "x", "y", "k", "threshold"].map(|name| bound_field(name, DataType::Int64));
+    let a = bound_scan("a", &[&ak, &x, &y], vec![]);
+    let b = bound_scan("b", &[&bk, &threshold], vec![]);
+    let stats = CountingStats {
+        interval: Some((1, 10)),
+        calls: AtomicUsize::new(0),
+    };
+    let div = binary(col_ref(&x), BinaryOp::Div, col_ref(&y));
+    assert_eq!(div.get_type(), DataType::Float64);
+    let ctes = HashMap::new();
+    let bounds = LeafBounds::new(Some(&stats), &ctes);
+    let casted = cast(div.clone(), DataType::Int64);
+    for expr in [&div, &casted] {
+        assert_eq!(
+            expr_numeric_bound(expr, &a.schema_ref(), false, &|i| bounds.column(&a, i)),
+            None
+        );
+        assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
+    }
+    let root = join(
+        a,
+        b,
+        JoinType::Inner,
+        vec![(col_ref(&ak), col_ref(&bk))],
+        Some(casted.lt(col_ref(&threshold))),
+    );
+    let (out, changed) = JoinReorder::LOCAL
+        .search(root.clone(), Some(&stats), None)
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(out, root);
+    assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
 }

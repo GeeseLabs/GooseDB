@@ -21,11 +21,15 @@ use goose_exec::PhysicalPlanner;
 use goose_io::IcebergTableWriter;
 use goose_io::MemoryTableSource;
 use goose_ir::BinaryOp;
+use goose_ir::DataType;
 use goose_ir::ErrorCode;
+use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_ir::binary;
+use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_test_utils::eval_oracle;
@@ -96,11 +100,8 @@ fn q09_temp_tables() {
     connected(&ctx, Q09, &[&["A", "2024", "30"], &["B", "2025", "40"]]);
 }
 
-#[test]
-fn q09_iceberg_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
+fn iceberg_copy(memory: &SessionContext, dir: &tempfile::TempDir) -> SessionContext {
     let mut iceberg = SessionContext::new();
-    let memory = tables();
     for (name, source) in memory.catalog() {
         let path = dir.path().join(name);
         let table = source.as_any().downcast_ref::<MemoryTableSource>().unwrap();
@@ -108,6 +109,13 @@ fn q09_iceberg_snapshot() {
             .unwrap();
         iceberg.register_iceberg(name, &path, None).unwrap();
     }
+    iceberg
+}
+
+#[test]
+fn q09_iceberg_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let iceberg = iceberg_copy(&tables(), &dir);
     connected(&iceberg, Q09, &[&["A", "2024", "30"], &["B", "2025", "40"]]);
 }
 
@@ -121,9 +129,12 @@ fn q05_and_q07_comma_joins() {
     ",
     )
     .unwrap();
-    connected(
-        &ctx,
-        "SELECT n_name, SUM(ol_amount)
+    let dir = tempfile::tempdir().unwrap();
+    let iceberg = iceberg_copy(&ctx, &dir);
+    for source in [&ctx, &iceberg] {
+        connected(
+            source,
+            "SELECT n_name, SUM(ol_amount)
         FROM customer, orders, order_line, stock, supplier, nation, region
         WHERE c_id = o_c_id AND ol_w_id = o_w_id AND ol_d_id = o_d_id AND ol_o_id = o_id
           AND ol_i_id = s_i_id AND ol_supply_w_id = s_w_id
@@ -131,11 +142,11 @@ fn q05_and_q07_comma_joins() {
           AND c_nationkey = su_nationkey AND su_nationkey = n_nationkey
           AND n_regionkey = r_regionkey AND r_name = 'west'
         GROUP BY n_name",
-        &[&["A", "80"]],
-    );
-    connected(
-        &ctx,
-        "SELECT s.n_name, c.n_name, EXTRACT(YEAR FROM o_entry_d), SUM(ol_amount)
+            &[&["A", "80"]],
+        );
+        connected(
+            source,
+            "SELECT s.n_name, c.n_name, EXTRACT(YEAR FROM o_entry_d), SUM(ol_amount)
         FROM supplier, stock, order_line, orders, customer, nation s, nation c
         WHERE ((s_w_id * s_i_id) % 500) + 1 = su_suppkey
           AND ol_i_id = s_i_id AND ol_supply_w_id = s_w_id
@@ -143,8 +154,9 @@ fn q05_and_q07_comma_joins() {
           AND c_id = o_c_id AND su_nationkey = s.n_nationkey AND c_nationkey = c.n_nationkey
           AND s.n_name <> c.n_name
         GROUP BY s.n_name, c.n_name, EXTRACT(YEAR FROM o_entry_d)",
-        &[&["B", "A", "2025", "40"]],
-    );
+            &[&["B", "A", "2025", "40"]],
+        );
+    }
 }
 
 #[test]
@@ -240,13 +252,40 @@ fn four_workers_preserve_aliases_and_disconnected_multisets() {
     ",
     )
     .unwrap();
-    for sql in [
-        "SELECT l.x, r.x, s.x FROM t l, s, t r WHERE l.k=r.k AND r.x<s.x",
-        "SELECT u.x, l.k, r.k, s.x, l.x, r.x FROM t l, s, u, t r
+    for (sql, leaves) in [
+        (
+            "SELECT l.x, r.x, s.x FROM t l, s, t r WHERE l.k=r.k AND r.x<s.x",
+            2,
+        ),
+        (
+            "SELECT u.x, l.k, r.k, s.x, l.x, r.x FROM t l, s, u, t r
          WHERE l.k=r.k AND r.x<s.x AND r.x<u.x",
+            2,
+        ),
+        // Reusing m.k across edges makes the hash layout relevant to the
+        // three-leaf search. The fourth input remains a singleton.
+        (
+            "SELECT l.x, m.x, r.x, s.x FROM t l, s, t m, t r
+         WHERE l.k=m.k AND m.k=r.k AND r.x<s.x",
+            3,
+        ),
     ] {
         let original = ctx.query_logical_plan(sql).unwrap();
-        let optimized = ctx.optimize_logical(&original).unwrap();
+        let result = ctx
+            .optimizer()
+            .optimize_with_trace_and_stats(original.clone(), Some(&ctx))
+            .unwrap();
+        if leaves == 3 {
+            assert!(
+                result
+                    .join_trace
+                    .contains("path=dynamic-programming leaves=3")
+                    && result.join_trace.contains("path=cross components=2"),
+                "{}",
+                result.join_trace
+            );
+        }
+        let optimized = result.plan;
         assert_eq!(optimized.schema(), original.schema());
         let tree = optimized.display_tree();
         assert!(
@@ -298,6 +337,7 @@ fn only_root_residuals_can_follow_the_rebuilt_product() {
             let b = col_ref(schema.field(1));
             *filter = Some(binary(lit(1_i64), BinaryOp::IntDiv, a - b).eq(lit(1_i64)));
         }
+        let product = input.as_ref().clone();
         let x = col_ref(ab.schema_ref().field(1));
         let y = col_ref(ab.schema_ref().field(0));
         let ck = col_ref(c.schema_ref().field(0));
@@ -325,13 +365,15 @@ fn only_root_residuals_can_follow_the_rebuilt_product() {
         assert_eq!(original.schema(), result.plan.schema());
         let expected = execute(&ctx, &original, 1);
         if lower {
-            assert!(
-                result
-                    .join_trace
-                    .contains("abandoned reason=fallible join expression"),
-                "{}",
-                result.join_trace
-            );
+            let mut preserved = false;
+            result
+                .plan
+                .try_visit(&mut |node| {
+                    preserved |= node == &product;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert!(preserved, "{}", result.plan.display_tree());
             assert_eq!(expected, Err(ErrorCode::DivisionByZero));
         } else {
             assert!(
@@ -348,4 +390,55 @@ fn only_root_residuals_can_follow_the_rebuilt_product() {
             result.plan.display_tree()
         );
     }
+}
+
+#[test]
+fn unbound_alias_and_sibling_keep_distinct_values() {
+    // Build unbound IR directly. The SQL binder normally assigns distinct IDs.
+    let field = |name: &str| Field::new(name, DataType::Int64, false);
+    let values = |names: &[&str], row: &[i64]| LogicalPlan::Values {
+        schema: Schema::new(names.iter().map(|name| field(name)).collect()),
+        rows: vec![row.iter().copied().map(ScalarValue::Int64).collect()],
+    };
+    let join = |left: LogicalPlan, right: LogicalPlan, join_type, on| LogicalPlan::Join {
+        schema: left.schema().merge(&right.schema_ref()),
+        left: Box::new(left),
+        right: Box::new(right),
+        join_type,
+        on,
+        filter: None,
+    };
+    let ad = join(
+        values(&["a"], &[1]),
+        values(&["d"], &[10]),
+        JoinType::Cross,
+        vec![],
+    );
+    let left = LogicalPlan::Project {
+        input: Box::new(ad),
+        exprs: vec![col("a"), col("d").alias("x")],
+        schema: Schema::new(vec![field("a"), field("x")]),
+    };
+    let root = join(
+        left,
+        values(&["b", "x"], &[1, 20]),
+        JoinType::Inner,
+        vec![(col("a"), col("b"))],
+    );
+    let ctx = SessionContext::new();
+    let expected = vec![
+        vec![1, 10, 1, 20]
+            .into_iter()
+            .map(ScalarValue::Int64)
+            .collect::<Vec<_>>(),
+    ];
+    assert_eq!(execute(&ctx, &root, 1).unwrap(), expected);
+    let optimized = ctx.optimize_logical(&root).unwrap();
+    assert_eq!(optimized.schema(), root.schema());
+    assert_eq!(
+        execute(&ctx, &optimized, 1).unwrap(),
+        expected,
+        "{}",
+        optimized.display_tree()
+    );
 }

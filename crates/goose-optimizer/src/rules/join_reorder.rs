@@ -533,6 +533,7 @@ fn collect_inner_component_refs<'a>(
     leaves: &mut Vec<&'a LogicalPlan>,
     raw_on: &mut Vec<(Expr, Expr)>,
     raw_filters: &mut Vec<Residual>,
+    aliases: &mut Vec<ColumnKey>,
     from_root: bool,
 ) -> Option<HashMap<ColumnKey, Expr>> {
     match plan {
@@ -544,21 +545,25 @@ fn collect_inner_component_refs<'a>(
             filter,
             ..
         } => {
+            // A later equality can connect both inputs through a high-fanout
+            // third table. Keep the filtered product together before that join.
+            if !from_root && on.is_empty() && filter.is_some() {
+                return None;
+            }
             let mut child = |p: &'a LogicalPlan| {
-                collect_inner_component_refs(p, leaves, raw_on, raw_filters, false).unwrap_or_else(
-                    || {
+                collect_inner_component_refs(p, leaves, raw_on, raw_filters, aliases, false)
+                    .unwrap_or_else(|| {
                         leaves.push(p);
                         HashMap::new()
-                    },
-                )
+                    })
             };
             let mut remap = child(left);
             let right_map = child(right);
-            remap.extend(right_map);
             raw_on.extend(
                 on.iter()
-                    .map(|(l, r)| (rewrite_with_map(l, &remap), rewrite_with_map(r, &remap))),
+                    .map(|(l, r)| (rewrite_with_map(l, &remap), rewrite_with_map(r, &right_map))),
             );
+            remap.extend(right_map);
             if let Some(f) = filter {
                 raw_filters.push(Residual {
                     predicate: rewrite_with_map(f, &remap),
@@ -568,7 +573,16 @@ fn collect_inner_component_refs<'a>(
             Some(remap)
         }
         LogicalPlan::Filter { input, predicate } => {
-            let child = collect_inner_component_refs(input, leaves, raw_on, raw_filters, false)?;
+            // A separate Filter over a product has the same evaluation boundary.
+            let mut base = input.as_ref();
+            while let LogicalPlan::Project { input, .. } = base {
+                base = input;
+            }
+            if matches!(base, LogicalPlan::Join { on, .. } if on.is_empty()) {
+                return None;
+            }
+            let child =
+                collect_inner_component_refs(input, leaves, raw_on, raw_filters, aliases, false)?;
             raw_filters.push(Residual {
                 predicate: rewrite_with_map(predicate, &child),
                 from_root: false,
@@ -581,7 +595,15 @@ fn collect_inner_component_refs<'a>(
             schema,
         } => {
             let mapping = trivial_project_map(exprs, schema, &input.schema_ref())?;
-            let child = collect_inner_component_refs(input, leaves, raw_on, raw_filters, false)?;
+            let child =
+                collect_inner_component_refs(input, leaves, raw_on, raw_filters, aliases, false)?;
+            // Reserve even names hidden by a later projection. An identity
+            // projection simply forwards the existing key.
+            for (key, source) in &mapping {
+                if column_key(source).as_ref() != Some(key) {
+                    aliases.push(key.clone());
+                }
+            }
             Some(
                 mapping
                     .into_iter()
@@ -859,11 +881,13 @@ fn reorder_component(
     let mut leaf_refs = Vec::new();
     let mut raw_on = Vec::new();
     let mut raw_filter_refs = Vec::new();
+    let mut aliases = Vec::new();
     let root_remap = collect_inner_component_refs(
         &orig_plan,
         &mut leaf_refs,
         &mut raw_on,
         &mut raw_filter_refs,
+        &mut aliases,
         true,
     )
     .expect("root is an inner or cross join");
@@ -883,6 +907,27 @@ fn reorder_component(
             for field in &leaf.schema_ref().fields {
                 if owners.insert(field.key(), i).is_some() {
                     return abandon(orig_plan, "ambiguous column ownership");
+                }
+            }
+        }
+        // Flattening erases projection scopes. A name introduced on one side
+        // must never redirect a sibling output or a residual on the other side.
+        let mut seen = HashSet::new();
+        for key in aliases {
+            if owners.contains_key(&key) || !seen.insert(key) {
+                return abandon(orig_plan, "ambiguous projection alias");
+            }
+        }
+        if !root_remap.is_empty() {
+            seen.clear();
+            for field in &orig_schema.fields {
+                let key = field.key();
+                let source = root_remap
+                    .get(&key)
+                    .and_then(column_key)
+                    .unwrap_or_else(|| key.clone());
+                if !seen.insert(key) || !owners.contains_key(&source) {
+                    return abandon(orig_plan, "ambiguous output mapping");
                 }
             }
         }

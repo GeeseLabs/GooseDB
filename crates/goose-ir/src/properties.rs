@@ -1305,6 +1305,9 @@ pub fn expr_numeric_bound(
         Expr::Column { .. } => {
             let slot = column_slot(expr, schema)?;
             let ty = &schema.field(slot).data_type;
+            if !ty.is_integer() && !matches!(ty, DataType::Decimal(..)) {
+                return None;
+            }
             match col_bound(slot) {
                 Some(NumericBound::Integer(lo, hi)) if ty.is_integer() => {
                     checked_integer_bound(lo, hi, ty)
@@ -1321,6 +1324,9 @@ pub fn expr_numeric_bound(
             }
         }
         Expr::Cast { expr, data_type } if data_type.is_integer() => {
+            if !expr.data_type(schema).ok()?.is_integer() {
+                return None;
+            }
             match expr_numeric_bound(expr, schema, decimal_types, col_bound)? {
                 NumericBound::Integer(lo, hi) => checked_integer_bound(lo, hi, data_type),
                 NumericBound::Decimal(..) => None,
@@ -1329,10 +1335,10 @@ pub fn expr_numeric_bound(
         Expr::UnaryExpr {
             op: UnaryOp::Neg,
             expr: input,
-            ..
+            data_type,
         } => {
             let ty = input.data_type(schema).ok()?;
-            if !ty.is_signed_integer() {
+            if !ty.is_signed_integer() || (*data_type != DataType::Null && *data_type != ty) {
                 return None;
             }
             let NumericBound::Integer(lo, hi) =
@@ -1352,27 +1358,46 @@ pub fn expr_numeric_bound(
                 DataType::Null => expr.data_type(schema).ok()?,
                 ty => ty.clone(),
             };
+            // A column lookup can scan an entire in-memory column. Check the
+            // operation and its types before requesting either operand's domain.
+            let decimal_op = matches!(out_ty, DataType::Decimal(..))
+                && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul);
+            if !out_ty.is_integer() && !decimal_op {
+                return None;
+            }
+            let lhs = left.data_type(schema).ok()?;
+            let rhs = right.data_type(schema).ok()?;
+            if decimal_types && decimal_op {
+                // Fixed-point projections can set a narrower result precision
+                // or combine scales. fixed_arithmetic checks that exact target.
+                // Never fetch an integer column to promote it to decimal.
+                let fixed = |e: &Expr, ty: &DataType| {
+                    matches!(ty, DataType::Decimal(..))
+                        || (ty.is_integer() && matches!(e, Expr::Literal(_)))
+                };
+                if !fixed(left, &lhs) || !fixed(right, &rhs) {
+                    return None;
+                }
+            } else if lhs != out_ty || rhs != out_ty {
+                return None;
+            }
             let lb = expr_numeric_bound(left, schema, decimal_types, col_bound)?;
             let rb = expr_numeric_bound(right, schema, decimal_types, col_bound)?;
-            match (lb, rb, &out_ty) {
-                (NumericBound::Integer(a_lo, a_hi), NumericBound::Integer(b_lo, b_hi), t)
-                    if t.is_integer()
-                        && left.data_type(schema).ok().as_ref() == Some(t)
-                        && right.data_type(schema).ok().as_ref() == Some(t) =>
+            match (lb, rb, out_ty) {
+                (NumericBound::Integer(a_lo, a_hi), NumericBound::Integer(b_lo, b_hi), ty)
+                    if ty.is_integer() =>
                 {
-                    integer_arithmetic_bound((a_lo, a_hi), *op, (b_lo, b_hi), t)
+                    integer_arithmetic_bound((a_lo, a_hi), *op, (b_lo, b_hi), &ty)
                 }
-                (a, b, DataType::Decimal(p, s))
-                    if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) =>
-                {
+                (a, b, DataType::Decimal(p, s)) => {
                     let op = if *op == BinaryOp::Sub {
                         BinaryOp::Add
                     } else {
                         *op
                     };
                     Some(NumericBound::Decimal(
-                        decimal::fixed_arithmetic(to_dec(a)?, op, to_dec(b)?, *p, *s).ok()?,
-                        *s,
+                        decimal::fixed_arithmetic(to_dec(a)?, op, to_dec(b)?, p, s).ok()?,
+                        s,
                     ))
                 }
                 _ => None,
@@ -1863,6 +1888,40 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn unsupported_arithmetic_skips_operand_domains() {
+        let schema = Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int32, false),
+            Field::new("d", DataType::Decimal(12, 2), false),
+            Field::new("f", DataType::Float32, false),
+        ]);
+        let widened = col("d") * col("d");
+        assert_eq!(
+            expr_numeric_bound(&widened, &schema, false, &|_| panic!("unexpected lookup")),
+            None
+        );
+        assert_eq!(
+            expr_numeric_bound(&widened, &schema, true, &|_| None),
+            Some(NumericBound::Decimal((10_i128.pow(12) - 1).pow(2), 4))
+        );
+        for expr in [
+            crate::binary(col("x"), BinaryOp::Div, col("x")),
+            col("x") + col("y"),
+            col("f") * col("f"),
+            crate::unary(UnaryOp::Neg, col("f")),
+            crate::binary(col("d"), BinaryOp::Mod, col("d")),
+            col("d") + col("x"),
+        ] {
+            assert_eq!(
+                expr_numeric_bound(&expr, &schema, true, &|_| panic!(
+                    "unexpected lookup for {expr}"
+                )),
+                None
+            );
+        }
     }
 
     #[test]
