@@ -24,6 +24,7 @@ use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use exn::Exn;
@@ -934,6 +935,7 @@ pub struct MemoryTableSource {
     schema: Schema,
     batches: Arc<Vec<RowVector>>,
     decoded_column_bytes: Vec<u64>,
+    integer_bounds: Vec<OnceLock<Option<(i128, i128)>>>,
     distributed_scan: bool,
 }
 
@@ -952,6 +954,7 @@ impl MemoryTableSource {
         }
         Self {
             name: name.into(),
+            integer_bounds: vec![OnceLock::new(); schema.len()],
             schema,
             batches: Arc::new(compacted),
             decoded_column_bytes,
@@ -998,6 +1001,23 @@ impl MemoryTableSource {
 }
 
 impl TableSource for MemoryTableSource {
+    fn integer_bounds(&self, column: &str) -> Option<(i128, i128)> {
+        let index = self.schema.index_of(column)?;
+        if !self.schema.field(index).data_type.is_integer() {
+            return None;
+        }
+        *self.integer_bounds[index].get_or_init(|| {
+            self.batches
+                .iter()
+                .flat_map(|batch| {
+                    let values = &batch.columns[index];
+                    (0..batch.num_rows).filter_map(move |row| values.get_scalar(row).as_integer())
+                })
+                .map(|n| (n, n))
+                .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+        })
+    }
+
     fn supports_stable_rescan(&self) -> bool {
         true
     }
@@ -1659,4 +1679,55 @@ pub trait WorkerStorageProvider: SinkRuntime {
     }
 
     fn execute_compaction_task_json(&self, task_json: &[u8]) -> exn::Result<Vec<u8>, IoError>;
+}
+
+#[test]
+fn memory_bounds_ignore_nulls_and_cover_all_batches() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+
+    use crate::Vector;
+
+    for ty in [
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+    ] {
+        let schema = Schema::new(vec![Field::new("x", ty.clone(), true)]);
+        let batch = |n| {
+            let values = [
+                ScalarValue::Null(ty.clone()),
+                ScalarValue::from_integer(n, &ty).unwrap(),
+            ];
+            RowVector::new(
+                Arc::new(schema.clone()),
+                vec![Arc::new(Vector::from_scalars(&ty, &values).unwrap())],
+            )
+            .unwrap()
+        };
+        let lo = if ty.is_signed_integer() { -7 } else { 1 };
+        let hi = if ty == DataType::UInt64 {
+            i128::from(u64::MAX)
+        } else {
+            99
+        };
+        let table = MemoryTableSource::new("t", schema.clone(), vec![batch(hi), batch(lo)]);
+        assert_eq!(table.integer_bounds("x"), Some((lo, hi)));
+        assert_eq!(table.integer_bounds("other"), None);
+        let nulls = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Vector::new_null(ty, 2))],
+        )
+        .unwrap();
+        assert_eq!(
+            MemoryTableSource::new("t", schema, vec![nulls]).integer_bounds("x"),
+            None
+        );
+    }
 }

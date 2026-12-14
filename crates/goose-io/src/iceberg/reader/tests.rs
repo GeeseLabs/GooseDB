@@ -225,6 +225,20 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     assert_eq!(older.loaded_manifest_count(), 0);
     let files = older.try_data_files().unwrap();
     assert_eq!(older.row_count_upper_bound(), Some(6));
+    assert!(older.integer_bounds("id").is_some());
+    assert_eq!(older.integer_bounds("region"), None);
+    for lower in [true, false] {
+        let mut incomplete = files.clone();
+        let file = &mut incomplete[0];
+        if lower {
+            file.lower_bounds.remove(&1);
+        } else {
+            file.upper_bounds.remove(&1);
+        }
+        *older.all_data_files.write() = Some(incomplete);
+        assert_eq!(older.integer_bounds("id"), None);
+    }
+    *older.all_data_files.write() = Some(files.clone());
     // The first file's key range spans three rows. Matching endpoints do not prove uniqueness.
     let contiguous = files
         .iter()

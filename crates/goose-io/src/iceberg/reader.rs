@@ -1944,6 +1944,16 @@ impl TableSource for IcebergTableSource {
             .or_else(|| self.column_stats(name)?.distinct_count)
     }
 
+    fn integer_bounds(&self, name: &str) -> Option<(i128, i128)> {
+        // Both the prepared single manifest and the complete file cache use
+        // planning_stats, which drops both endpoints on any missing non-null
+        // file bound. Deletes can only narrow the surviving range.
+        let stats = self.column_stats(name)?;
+        let lo = stats.min_value?.as_integer()?;
+        let hi = stats.max_value?.as_integer()?;
+        (lo <= hi).then_some((lo, hi))
+    }
+
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.schema.index_of(name)?;
         let prepared = self.statistics.as_ref().and_then(|s| s.get());

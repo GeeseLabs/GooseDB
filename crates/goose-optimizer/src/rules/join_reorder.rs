@@ -28,6 +28,9 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::map_plan_children;
+use goose_ir::properties::LogicalProperties;
+use goose_ir::properties::NumericBound;
+use goose_ir::properties::expr_numeric_bound;
 use goose_ir::split_conjunction;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
@@ -58,6 +61,14 @@ struct Context<'a> {
     pool: JoinReorder,
     admission: bool,
     trace: Option<&'a std::cell::RefCell<JoinTrace>>,
+}
+
+impl Context<'_> {
+    fn report(self, write: impl FnOnce(&mut String)) {
+        if let Some(trace) = self.trace {
+            write(&mut trace.borrow_mut().text);
+        }
+    }
 }
 
 impl JoinReorder {
@@ -566,33 +577,80 @@ fn collect_inner_component_refs<'a>(
     }
 }
 
-fn is_connected(num_leaves: usize, edges: &[EquiEdge]) -> bool {
-    if num_leaves <= 1 {
-        return true;
+/// Keep leaf order within each search so that masks and tie breaks are stable.
+fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec<EquiEdge>)> {
+    let mut neighbors = vec![Vec::new(); n];
+    for edge in &edges {
+        neighbors[edge.left_leaf].push(edge.right_leaf);
+        neighbors[edge.right_leaf].push(edge.left_leaf);
     }
-    let mut visited = vec![false; num_leaves];
-    let mut stack = vec![0usize];
-    visited[0] = true;
-    let mut seen = 1usize;
-    while let Some(u) = stack.pop() {
-        for edge in edges {
-            let next = if edge.left_leaf == u {
-                Some(edge.right_leaf)
-            } else if edge.right_leaf == u {
-                Some(edge.left_leaf)
-            } else {
-                None
-            };
-            if let Some(v) = next
-                && !visited[v]
-            {
-                visited[v] = true;
-                seen += 1;
-                stack.push(v);
+    let mut group = vec![usize::MAX; n];
+    let mut result = Vec::new();
+    for start in 0..n {
+        if group[start] != usize::MAX {
+            continue;
+        }
+        let mut stack = vec![start];
+        group[start] = result.len();
+        while let Some(i) = stack.pop() {
+            for &j in &neighbors[i] {
+                if group[j] == usize::MAX {
+                    group[j] = result.len();
+                    stack.push(j);
+                }
             }
         }
+        result.push((Vec::new(), Vec::new()));
     }
-    seen == num_leaves
+    let mut local = Vec::with_capacity(n);
+    for (i, &g) in group.iter().enumerate() {
+        local.push(result[g].0.len());
+        result[g].0.push(i);
+    }
+    for mut edge in edges {
+        let g = group[edge.left_leaf];
+        edge.left_leaf = local[edge.left_leaf];
+        edge.right_leaf = local[edge.right_leaf];
+        result[g].1.push(edge);
+    }
+    result
+}
+
+/// Only facts below this leaf survive every possible split of the join graph.
+#[stacksafe::stacksafe]
+fn leaf_bound(
+    plan: &LogicalPlan,
+    slot: usize,
+    stats: Option<&dyn StatisticsProvider>,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<NumericBound> {
+    if let LogicalPlan::TableScan(scan) = plan {
+        let schema = scan.projected_schema();
+        let (lo, hi) = stats?.integer_bounds(&scan.table_name, &schema.fields.get(slot)?.name)?;
+        return Some(NumericBound::Integer(lo, hi));
+    }
+    if let Some(bound) = LogicalProperties::derive(plan)
+        .domain(slot)
+        .and_then(|d| d.to_numeric_bound())
+    {
+        return Some(bound);
+    }
+    match plan {
+        LogicalPlan::Project { input, exprs, .. } => {
+            expr_numeric_bound(exprs.get(slot)?, &input.schema_ref(), false, &|i| {
+                leaf_bound(input, i, stats, ctes)
+            })
+        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::SubqueryAlias { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => leaf_bound(input, slot, stats, ctes),
+        LogicalPlan::CteRef { id, .. } => {
+            let mut scope = ctes.clone();
+            leaf_bound(scope.remove(id)?, slot, stats, &scope)
+        }
+        _ => None,
+    }
 }
 
 fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnKey, usize>) -> Option<usize> {
@@ -709,10 +767,12 @@ fn reorder_component(
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
     use std::fmt::Write;
     let stats = cx.stats;
-    let report = |write: &dyn Fn(&mut String)| {
-        if let Some(trace) = cx.trace {
-            write(&mut trace.borrow_mut().text);
+    let abandon = |plan, reason: &str| {
+        cx.report(|out| writeln!(out, "join path=abandoned reason={reason}").unwrap());
+        if cx.admission {
+            return Ok(Transformed::no(plan));
         }
+        map_plan_children(plan, |child| reorder(child, cx, cte_plans, cte_ests, &[]))
     };
     let orig_schema = orig_plan.schema();
     let mut leaf_refs = Vec::new();
@@ -729,86 +789,214 @@ fn reorder_component(
         && (!(3..=12).contains(&leaf_refs.len())
             || leaf_refs.iter().any(|p| admission_leaf(p).is_none()))
     {
-        report(&|out| out.push_str("join path=abandoned reason=admission constraints\n"));
-        return Ok(Transformed::no(orig_plan));
+        return abandon(orig_plan, "admission constraints");
     }
-    let (mut edges, allow_equivalents, owners) = {
-        // A different split can expose a fallible residual or key to previously
-        // unmatched rows. Preserve that evaluation domain.
-        if raw_filter_refs.iter().any(|e| !e.is_infallible())
-            || raw_on
-                .iter()
-                .any(|(l, r)| !l.is_infallible() || !r.is_infallible())
-        {
-            report(&|out| out.push_str("join path=abandoned reason=fallible join expression\n"));
-            return map_plan_children(orig_plan, |child| {
-                reorder(child, cx, cte_plans, cte_ests, &[])
-            });
-        }
+    let mut filters = Vec::new();
+    let mut final_filter = None;
+    let groups = {
         // Require pairwise-disjoint leaf ColumnKeys (ColumnIds when bound) so references never
         // collide.
         let mut owners = HashMap::new();
         for (i, leaf) in leaf_refs.iter().enumerate() {
             for field in &leaf.schema_ref().fields {
                 if owners.insert(field.key(), i).is_some() {
-                    report(&|out| {
-                        out.push_str("join path=abandoned reason=ambiguous column ownership\n")
-                    });
-                    return map_plan_children(orig_plan, |child| {
-                        reorder(child, cx, cte_plans, cte_ests, &[])
-                    });
+                    return abandon(orig_plan, "ambiguous column ownership");
                 }
             }
         }
-        // Map each equijoin pair to its two distinct owner leaves
         let mut edges = Vec::with_capacity(raw_on.len());
-        for (l_expr, r_expr) in raw_on {
-            let Some(lo) = single_owner_leaf(&l_expr, &owners) else {
-                report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
-                return map_plan_children(orig_plan, |child| {
-                    reorder(child, cx, cte_plans, cte_ests, &[])
-                });
+        for (left_expr, right_expr) in raw_on {
+            let pair = single_owner_leaf(&left_expr, &owners)
+                .zip(single_owner_leaf(&right_expr, &owners))
+                .filter(|(l, r)| l != r);
+            let Some((left_leaf, right_leaf)) = pair else {
+                return abandon(orig_plan, "key ownership");
             };
-            let Some(ro) = single_owner_leaf(&r_expr, &owners) else {
-                report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
-                return map_plan_children(orig_plan, |child| {
-                    reorder(child, cx, cte_plans, cte_ests, &[])
-                });
+            let safe = |expr: &Expr, leaf: &LogicalPlan| {
+                expr.is_infallible()
+                    || matches!(
+                        expr_numeric_bound(expr, &leaf.schema_ref(), false, &|slot| leaf_bound(
+                            leaf, slot, stats, cte_plans
+                        )),
+                        Some(NumericBound::Integer(..))
+                    )
             };
-            if lo == ro {
-                report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
-                return map_plan_children(orig_plan, |child| {
-                    reorder(child, cx, cte_plans, cte_ests, &[])
-                });
+            if !safe(&left_expr, leaf_refs[left_leaf]) || !safe(&right_expr, leaf_refs[right_leaf])
+            {
+                return abandon(orig_plan, "fallible join expression");
             }
             edges.push(EquiEdge {
-                left_leaf: lo,
-                right_leaf: ro,
-                left_expr: l_expr,
-                right_expr: r_expr,
+                left_leaf,
+                right_leaf,
+                left_expr,
+                right_expr,
             });
         }
-        if edges.is_empty() || !is_connected(leaf_refs.len(), &edges) {
-            report(&|out| out.push_str("join path=abandoned reason=disconnected equijoin graph\n"));
-            return map_plan_children(orig_plan, |child| {
-                reorder(child, cx, cte_plans, cte_ests, &[])
-            });
+        let groups = components(leaf_refs.len(), edges);
+        if groups.len() == leaf_refs.len() || (cx.admission && groups.len() > 1) {
+            return abandon(orig_plan, "disconnected equijoin graph");
         }
-        debug_assert!(raw_filter_refs.iter().all(|f| {
-            let mut refs = HashSet::new();
-            f.referenced_column_keys(&mut refs);
-            refs.iter().all(|key| owners.contains_key(key))
-        }));
-        (edges, raw_filter_refs.is_empty(), owners)
+        // A residual can span leaves. Resolve each slot against its own input,
+        // never against facts implied by another edge or residual.
+        let schema = std::cell::LazyCell::new(|| {
+            Schema::new(
+                leaf_refs
+                    .iter()
+                    .flat_map(|p| p.schema_ref().fields.clone())
+                    .collect(),
+            )
+        });
+        let safe_filter = |expr: &Expr| {
+            if expr.is_infallible() {
+                return true;
+            }
+            let Expr::BinaryExpr {
+                left, op, right, ..
+            } = expr
+            else {
+                return false;
+            };
+            op.is_comparison()
+                && left.get_type().is_integer()
+                && left.get_type() == right.get_type()
+                && [left, right].into_iter().all(|e| {
+                    matches!(
+                        expr_numeric_bound(e, &schema, false, &|i| {
+                            let key = schema.field(i).key();
+                            let leaf = leaf_refs[*owners.get(&key)?];
+                            leaf_bound(
+                                leaf,
+                                leaf.schema_ref().index_of_key(&key)?,
+                                stats,
+                                cte_plans,
+                            )
+                        }),
+                        Some(NumericBound::Integer(..))
+                    )
+                })
+        };
+        let root_has_filter = matches!(
+            &orig_plan,
+            LogicalPlan::Join {
+                filter: Some(_),
+                ..
+            }
+        );
+        let count = raw_filter_refs.len();
+        for (i, predicate) in raw_filter_refs.into_iter().enumerate() {
+            let parts = split_conjunction(predicate.clone());
+            if parts.iter().all(safe_filter) {
+                filters.extend(parts);
+            } else if groups.len() > 1 && root_has_filter && i + 1 == count {
+                // Preserve short circuiting and evaluate on exactly the original matches.
+                final_filter = Some(predicate);
+            } else {
+                return abandon(orig_plan, "fallible join expression");
+            }
+        }
+        groups
     };
-    let mut raw_filters = raw_filter_refs
-        .into_iter()
-        .flat_map(split_conjunction)
+    let disconnected = groups.len() > 1;
+    let target: Vec<_> = desired
+        .iter()
+        .filter(|_| !disconnected)
+        .map(|key| {
+            root_remap
+                .get(key)
+                .and_then(bare_column_key)
+                .unwrap_or_else(|| key.clone())
+        })
         .collect();
-    let leaves = leaf_refs
+    let mut plans = Vec::with_capacity(groups.len());
+    for (indices, edges) in groups {
+        let mut leaves = indices
+            .into_iter()
+            .map(|i| reorder(leaf_refs[i].clone(), cx, cte_plans, cte_ests, &[]).map(|r| r.data))
+            .collect::<Result<Vec<_>, _>>()?;
+        let plan = if leaves.len() == 1 {
+            leaves.pop().unwrap()
+        } else if let Some(plan) = search_connected(
+            leaves,
+            edges,
+            &mut filters,
+            cx,
+            cte_plans,
+            cte_ests,
+            &target,
+        ) {
+            plan
+        } else {
+            return abandon(orig_plan, "no legal tree");
+        };
+        let rows = if disconnected {
+            estimate_with_evidence(&plan, stats, cte_ests, |id| cte_plans.get(&id).copied())
+                .cardinality()
+                .est_rows
+        } else {
+            0.0
+        };
+        plans.push((rows, plan));
+    }
+    if disconnected {
+        cx.report(|out| writeln!(out, "join path=cross components={}", plans.len()).unwrap());
+        plans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let mut plan = plans
         .into_iter()
-        .map(|leaf| reorder(leaf.clone(), cx, cte_plans, cte_ests, &[]).map(|r| r.data))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|(_, p)| p)
+        .reduce(|left, right| join_inputs(left, right, Vec::new(), &mut filters))
+        .unwrap();
+    if !filters.is_empty() {
+        return abandon(orig_plan, "unplaced residual");
+    }
+    if let Some(predicate) = final_filter {
+        plan = LogicalPlan::Filter {
+            input: Box::new(plan),
+            predicate,
+        };
+    }
+    let plan = if root_remap.is_empty() && plan.schema() == orig_schema {
+        plan
+    } else {
+        let exprs = orig_schema
+            .fields
+            .iter()
+            .map(|f| {
+                let base = root_remap
+                    .get(&f.key())
+                    .cloned()
+                    .unwrap_or_else(|| col_ref(f));
+                if base.output_name() == f.name {
+                    base
+                } else {
+                    base.alias(&f.name)
+                }
+            })
+            .collect();
+        LogicalPlan::Project {
+            input: Box::new(plan),
+            exprs,
+            schema: orig_schema,
+        }
+    };
+    Ok(Transformed {
+        transformed: plan != orig_plan,
+        data: plan,
+    })
+}
+
+fn search_connected(
+    leaves: Vec<LogicalPlan>,
+    mut edges: Vec<EquiEdge>,
+    filters: &mut Vec<Expr>,
+    cx: Context,
+    cte_plans: &HashMap<u64, &LogicalPlan>,
+    cte_ests: &HashMap<u64, RowEstimate>,
+    desired: &[ColumnKey],
+) -> Option<LogicalPlan> {
+    use std::fmt::Write;
+    let allow_equivalents = filters.is_empty();
+    let stats = cx.stats;
     let sources: Vec<_> = leaves
         .iter()
         .map(|leaf| estimate_with_evidence(leaf, stats, cte_ests, |id| cte_plans.get(&id).copied()))
@@ -837,7 +1025,7 @@ fn reorder_component(
         )
         .unwrap();
     }
-    report(&|out| {
+    cx.report(|out| {
         for (i, ((leaf, est), evidence)) in leaves.iter().zip(&ests).zip(&sources).enumerate() {
             let table = admission_leaf(leaf).unwrap_or("<subplan>");
             writeln!(
@@ -871,7 +1059,7 @@ fn reorder_component(
         SearchPath::Binary => {
             // The two orientations share the same output distribution. Only
             // materialize its evidence if the caller asks for a trace.
-            report(&|out| price_pairs(&edges).write_risks(out, 0));
+            cx.report(|out| price_pairs(&edges).write_risks(out, 0));
             let (l, r) = (ests[0], ests[1]);
             // Both orientations produce the same join cardinality. The local cost
             // charges more per build row; network search starts at three leaves.
@@ -900,7 +1088,7 @@ fn reorder_component(
                 .enumerate()
                 .map(|(i, basis)| {
                     let pricing = price_pairs(&basis);
-                    report(&|out| {
+                    cx.report(|out| {
                         pricing.write_risks(out, i);
                         for factor in &pricing.factors {
                             write!(
@@ -1015,13 +1203,9 @@ fn reorder_component(
                             desired
                                 .iter()
                                 .map(|key| {
-                                    let resolved = root_remap
-                                        .get(key)
-                                        .and_then(bare_column_key)
-                                        .unwrap_or_else(|| key.clone());
-                                    let &leaf = owners.get(&resolved)?;
-                                    let slot = leaves[leaf].schema_ref().index_of_key(&resolved)?;
-                                    Some((leaf, slot))
+                                    leaves.iter().enumerate().find_map(|(i, leaf)| {
+                                        Some((i, leaf.schema_ref().index_of_key(key)?))
+                                    })
                                 })
                                 .collect()
                         })
@@ -1052,7 +1236,7 @@ fn reorder_component(
                     Some(layouts) => partitioned::search::<2>(&neighbors, &rows, Some(&layouts[i])),
                     None => partitioned::search::<1>(&neighbors, &rows, None),
                 };
-                report(&|out| {
+                cx.report(|out| {
                     if let Some((tree, cost)) = &candidate {
                         writeln!(out, "candidate basis={i} tree={tree} cost={cost}").unwrap();
                     }
@@ -1068,54 +1252,10 @@ fn reorder_component(
         }
         SearchPath::Greedy => greedy_tree(&ests, &edges, cx.trace),
     };
-    let Some(tree) = tree else {
-        report(&|out| out.push_str("join path=abandoned reason=no legal tree\n"));
-        return map_plan_children(orig_plan, |child| {
-            reorder(child, cx, cte_plans, cte_ests, &[])
-        });
-    };
-    let chosen = cx.trace.map(|_| tree.to_string());
+    let tree = tree?;
+    cx.report(|out| writeln!(out, "chosen tree={tree}").unwrap());
     let mut available = leaves.into_iter().map(Some).collect::<Vec<_>>();
-    let (plan, _) = tree.build(&mut available, &edges, &mut raw_filters);
-    if !raw_filters.is_empty() {
-        report(&|out| out.push_str("join path=abandoned reason=unplaced residual\n"));
-        return map_plan_children(orig_plan, |child| {
-            reorder(child, cx, cte_plans, cte_ests, &[])
-        });
-    }
-    if let Some(chosen) = chosen {
-        report(&|out| {
-            writeln!(out, "chosen tree={chosen}").unwrap();
-        });
-    }
-    let plan = if root_remap.is_empty() && plan.schema() == orig_schema {
-        plan
-    } else {
-        let exprs = orig_schema
-            .fields
-            .iter()
-            .map(|f| {
-                let base = root_remap
-                    .get(&f.key())
-                    .cloned()
-                    .unwrap_or_else(|| col_ref(f));
-                if base.output_name() == f.name {
-                    base
-                } else {
-                    base.alias(&f.name)
-                }
-            })
-            .collect();
-        LogicalPlan::Project {
-            input: Box::new(plan),
-            exprs,
-            schema: orig_schema,
-        }
-    };
-    Ok(Transformed {
-        transformed: plan != orig_plan,
-        data: plan,
-    })
+    Some(tree.build(&mut available, &edges, filters).0)
 }
 
 enum JoinTree {
@@ -1149,7 +1289,6 @@ impl JoinTree {
         };
         let (left, mut left_group) = l.build(leaves, edges, filters);
         let (right, right_group) = r.build(leaves, edges, filters);
-        let schema = left.schema().merge(&right.schema_ref());
         let mut on = Vec::new();
         for e in edges {
             if left_group.contains(&e.left_leaf) && right_group.contains(&e.right_leaf) {
@@ -1159,28 +1298,41 @@ impl JoinTree {
             }
         }
         left_group.extend(right_group);
-        let (ready, remaining) = std::mem::take(filters).into_iter().partition(|f: &Expr| {
-            let mut refs = HashSet::new();
-            f.referenced_column_keys(&mut refs);
-            refs.iter().all(|c| schema.index_of_key(c).is_some())
-        });
-        *filters = remaining;
-        let join = LogicalPlan::Join {
-            left: Box::new(left),
-            right: Box::new(right),
-            join_type: JoinType::Inner,
-            on,
-            filter: None,
-            schema,
-        };
-        let plan = match combine_conjunction(ready) {
-            Some(predicate) => LogicalPlan::Filter {
-                input: Box::new(join),
-                predicate,
-            },
-            None => join,
-        };
-        (plan, left_group)
+        (join_inputs(left, right, on, filters), left_group)
+    }
+}
+
+fn join_inputs(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    on: Vec<(Expr, Expr)>,
+    filters: &mut Vec<Expr>,
+) -> LogicalPlan {
+    let schema = left.schema().merge(&right.schema_ref());
+    let (ready, remaining) = std::mem::take(filters).into_iter().partition(|f: &Expr| {
+        let mut refs = HashSet::new();
+        f.referenced_column_keys(&mut refs);
+        refs.iter().all(|c| schema.index_of_key(c).is_some())
+    });
+    *filters = remaining;
+    let join = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        join_type: if on.is_empty() {
+            JoinType::Cross
+        } else {
+            JoinType::Inner
+        },
+        on,
+        filter: None,
+        schema,
+    };
+    match combine_conjunction(ready) {
+        Some(predicate) => LogicalPlan::Filter {
+            input: Box::new(join),
+            predicate,
+        },
+        None => join,
     }
 }
 

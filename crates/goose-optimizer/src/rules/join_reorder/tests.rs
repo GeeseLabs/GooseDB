@@ -876,3 +876,73 @@ fn reorders_through_stacked_project_and_filter_preserving_output_schema() {
     assert!(changed);
     assert_eq!(reordered.schema(), orig_schema);
 }
+
+#[test]
+fn disconnected_search_has_local_masks_and_preserves_admission_boundary() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+
+    let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
+    let a = scan("a", &["ak"]);
+    let b = scan("b", &["bk"]);
+    let c = scan("c", &["ck"]);
+    let d = scan("d", &["dk"]);
+    let e = scan("e", &["ek"]);
+    let root = inner_join(
+        inner_join(
+            inner_join(cross(a, b), c, vec![(col("ak"), col("ck"))]),
+            d,
+            vec![(col("bk"), col("dk"))],
+        ),
+        e,
+        vec![(col("ck"), col("ek"))],
+    );
+    let original = root.schema();
+    assert!(JoinReorder::admission_shape(&root, &MockStats::default()).is_none());
+    let trace = std::cell::RefCell::new(JoinTrace::default());
+    let (plan, changed) = JoinReorder::LOCAL.search(root, None, Some(&trace)).unwrap();
+    assert!(changed);
+    assert_eq!(plan.schema(), original);
+    let trace = trace.into_inner();
+    assert_eq!(trace.scan_components.len(), 2);
+    assert_eq!(trace.subsets.len(), 7);
+    assert!(trace.subsets.iter().all(|p| p.component == 0 && p.mask < 8));
+    let tree = plan.display_tree();
+    assert_eq!(tree.matches("Join (Cross)").count(), 1, "{tree}");
+    assert_eq!(tree.matches("Join (Inner)").count(), 3, "{tree}");
+}
+
+#[test]
+fn residual_bounds_use_only_leaf_domains() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::lit;
+
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+
+    let [a, b, c] = ["a", "b", "c"].map(|name| Field::new(name, DataType::Int64, false));
+    let values = |field: &Field, n: i64| LogicalPlan::Values {
+        schema: Schema::new(vec![field.clone()]),
+        rows: vec![vec![n.into()]],
+    };
+    for n in [1, i64::MAX] {
+        let ab = join(
+            values(&a, n),
+            values(&b, 2),
+            JoinType::Cross,
+            vec![],
+            Some((col_ref(&a) * lit(2_i64)).lt(col_ref(&b))),
+        );
+        // The sibling equality would discard MAX. It cannot justify moving the comparison.
+        let root = inner_join(
+            ab,
+            values(&c, 1),
+            vec![(col_ref(&a), col_ref(&c)), (col_ref(&b), col_ref(&c))],
+        );
+        let (plan, _) = JoinReorder::LOCAL.search(root, None, None).unwrap();
+        assert_eq!(plan.display_tree().contains("Join (Cross)"), n == i64::MAX);
+    }
+}
