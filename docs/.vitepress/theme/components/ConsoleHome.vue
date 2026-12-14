@@ -72,10 +72,10 @@ const quickStartOptions = computed<QuickStartOption[]>(() => [
     id: 'live',
     label: isZh.value ? '在线试跑' : 'Live API',
     prompt: '$',
-    cmd: `curl -sS https://play.goosedb.org/api/v1/jobs -H 'Content-Type: application/json' -d '{"sql":"SELECT r_name FROM sample.tpch.region ORDER BY 1","wait_ms":15000}'`,
+    cmd: `curl -sS https://play.goosedb.org/api/v1/jobs -H 'Content-Type: application/json' -d '{"sql":"CALL tpch(6)","wait_ms":15000}'`,
     hint: isZh.value
-      ? '免安装 · 直连 play.goosedb.org 只读 Serverless 沙箱'
-      : 'Zero install · read-only serverless sandbox at play.goosedb.org',
+      ? '免安装 · 直连 play.goosedb.org 实时跑 TPC-H SF1（600 万行）'
+      : 'Zero install · live TPC-H SF1 (6M rows) sandbox at play.goosedb.org',
   },
 ])
 

@@ -54,14 +54,14 @@ git clone https://github.com/GeeseLabs/GooseDB.git && cd GooseDB
 cargo build --locked --release -p goose-cli
 ```
 
-### C. Zero-Install Live Read-Only Check
+### C. Zero-Install Live Read-Only Check (TPC-H SF1)
 
-To test GooseDB SQL over HTTP without installing anything locally:
+To test GooseDB SQL over HTTP against the live read-only TPC-H SF1 (6M-row `lineitem`) sandbox without installing anything locally:
 
 ```sh
 curl -sS https://play.goosedb.org/api/v1/jobs \
   -H 'Content-Type: application/json' \
-  -d '{"sql":"SELECT side, COUNT(*) AS trades FROM sample.market.trades GROUP BY 1 ORDER BY 1","wait_ms":15000}'
+  -d '{"sql":"CALL tpch(6)","wait_ms":15000}'
 ```
 
 ## 3. Agent-Native Workflows
