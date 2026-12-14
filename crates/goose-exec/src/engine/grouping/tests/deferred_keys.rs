@@ -64,7 +64,7 @@ fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {
     ]));
     let mut steps = vec![StreamStep::HashJoinProbe {
         table: Arc::clone(&table),
-        probe_keys: vec![col("l_orderkey")],
+        probe_keys: vec![col("l_orderkey")].into(),
         residual_filter: None,
         probe_schema,
         output_schema: Arc::clone(&join_out_schema),
@@ -150,7 +150,7 @@ fn defer_build_keys_verifies_uniqueness_when_structurally_eligible() {
         ]));
         let mut steps = vec![StreamStep::HashJoinProbe {
             table: Arc::clone(&table),
-            probe_keys: vec![col("l_orderkey")],
+            probe_keys: vec![col("l_orderkey")].into(),
             residual_filter: None,
             probe_schema,
             output_schema: Arc::clone(&join_out_schema),

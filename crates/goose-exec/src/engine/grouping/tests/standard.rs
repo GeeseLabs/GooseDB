@@ -242,7 +242,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     ]));
     let join_steps = vec![StreamStep::HashJoinProbe {
         table: build_table,
-        probe_keys: vec![col("k")],
+        probe_keys: vec![col("k")].into(),
         residual_filter: None,
         probe_schema: schema.as_ref().clone(),
         output_schema: Arc::clone(&join_out),

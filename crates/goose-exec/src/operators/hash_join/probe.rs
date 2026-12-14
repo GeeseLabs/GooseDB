@@ -38,8 +38,9 @@ use super::hash_u64;
 use super::lookup::Lookup;
 use super::lookup::Probe;
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
-use crate::expr_eval::eval_filter;
+use crate::memory_pool::MemoryPool;
+use crate::memory_pool::MemoryReservation;
+use crate::operators::exchange::KeyPrograms;
 
 /// Select physical inputs used by the residual, keeping their original binding order.
 fn residual_inputs(
@@ -612,6 +613,55 @@ fn probe_direct_slice<const LEFT: bool, const ANTI: bool, T: Copy + Into<i64>>(
 }
 
 impl HashJoinTable {
+    // Detach the thread-local scope before invoking any downstream callback.
+    fn eval_probe_keys(
+        &self,
+        keys: &[Expr],
+        batch: &RowVector,
+    ) -> exn::Result<(Vec<Arc<Vector>>, MemoryReservation), ExecError> {
+        let mut charge = MemoryReservation::new(self.probe_pool.clone(), "HashJoin probe");
+        let scope = charge.pool().and_then(MemoryPool::enter_eval_memory_scope);
+        let values = self
+            .probe_programs
+            .get_or_init(|| {
+                KeyPrograms::new(keys, &batch.schema).with_pool(self.probe_pool.as_ref())
+            })
+            .eval(keys, batch)?;
+        if scope.is_some() {
+            let retained = super::build::retained_key_bytes(batch, &values)?;
+            charge.absorb_eval_scope(scope, retained)?;
+        }
+        Ok((values, charge))
+    }
+
+    fn flatten_probe_keys(
+        keys: &[Arc<Vector>],
+        charge: &mut MemoryReservation,
+    ) -> exn::Result<Vec<FlatVector>, ExecError> {
+        keys.iter()
+            .map(|key| {
+                charge.try_grow(crate::operators::window::flatten_workspace_bytes(key))?;
+                key.try_to_flat_shared().map_err(ExecError::from_vector)
+            })
+            .collect()
+    }
+
+    fn eval_residual(
+        &self,
+        filter: &Expr,
+        batch: &RowVector,
+    ) -> exn::Result<(SelectivityVector, MemoryReservation), ExecError> {
+        let mut charge = MemoryReservation::new(self.probe_pool.clone(), "HashJoin residual");
+        let scope = charge.pool().and_then(MemoryPool::enter_eval_memory_scope);
+        let sel = self.residual.eval(filter, batch)?;
+        let mut retained = 0;
+        if let Some(bitmap) = sel.bitmap() {
+            bitmap.visit_allocation(&mut |_, bytes| retained = bytes);
+        }
+        charge.absorb_eval_scope(scope, retained)?;
+        Ok((sel, charge))
+    }
+
     #[inline]
     fn mark_right_semi_row(&self, build_row: usize) {
         let flag = &self.matched_build[build_row];
@@ -774,10 +824,7 @@ impl HashJoinTable {
         t0: Instant,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let mut probe_keys = Vec::with_capacity(spec.probe_keys.len());
-        for ke in spec.probe_keys {
-            probe_keys.push(eval_expr(ke, probe_batch)?);
-        }
+        let (probe_keys, mut keys_charge) = self.eval_probe_keys(spec.probe_keys, probe_batch)?;
 
         let probe_rows = probe_batch.num_rows;
         let sel = probe_batch.selection.as_ref();
@@ -809,6 +856,9 @@ impl HashJoinTable {
             _ => None,
         };
 
+        let inputs = dictionary.map_or(probe_keys.as_slice(), |d| std::slice::from_ref(&d.values));
+        let flat = Self::flatten_probe_keys(inputs, &mut keys_charge)?;
+
         // Tight vectorized batch fast path for unique direct-mapped integer build tables
         // and existence-only integer bitsets (LeftSemi / LeftAnti).
         if dictionary.is_none()
@@ -819,44 +869,37 @@ impl HashJoinTable {
                 JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
             )
         {
-            if let Some((min, span, words, build_dt)) = index.int_bitset_info() {
-                let flat_key = probe_keys[0].to_flat();
-                if let Some(dkey) = DirectIntKey::from_flat(&flat_key, &build_dt) {
-                    return self.probe_int_bitset(
-                        probe_batch,
-                        dkey,
-                        sel,
-                        min,
-                        span,
-                        words,
-                        scratch,
-                        &mut emitter,
-                        t0,
-                    );
-                }
+            if let Some((min, span, words, build_dt)) = index.int_bitset_info()
+                && let Some(dkey) = DirectIntKey::from_flat(&flat[0], &build_dt)
+            {
+                return self.probe_int_bitset(
+                    probe_batch,
+                    dkey,
+                    sel,
+                    min,
+                    span,
+                    words,
+                    scratch,
+                    &mut emitter,
+                    t0,
+                );
             }
-            if let Some((lo, buckets, build_dt)) = index.unique_direct_info() {
-                let flat_key = probe_keys[0].to_flat();
-                if let Some(dkey) = DirectIntKey::from_flat(&flat_key, &build_dt) {
-                    return self.probe_direct_unique(
-                        probe_batch,
-                        dkey,
-                        sel,
-                        lo,
-                        buckets,
-                        scratch,
-                        &mut emitter,
-                        t0,
-                    );
-                }
+            if let Some((lo, buckets, build_dt)) = index.unique_direct_info()
+                && let Some(dkey) = DirectIntKey::from_flat(&flat[0], &build_dt)
+            {
+                return self.probe_direct_unique(
+                    probe_batch,
+                    dkey,
+                    sel,
+                    lo,
+                    buckets,
+                    scratch,
+                    &mut emitter,
+                    t0,
+                );
             }
         }
 
-        let flat: Vec<_> = if let Some(d) = dictionary {
-            vec![d.values.to_flat()]
-        } else {
-            probe_keys.iter().map(|v| v.to_flat()).collect()
-        };
         let probe = index.probe(
             &flat,
             dictionary.map_or(probe_rows, |d| d.values.len()),
@@ -1014,11 +1057,9 @@ impl HashJoinTable {
     ) -> exn::Result<(), ExecError> {
         let compact_probe = probe_batch.compact();
         let probe_rows = compact_probe.num_rows;
-        let mut probe_keys = Vec::with_capacity(spec.probe_keys.len());
-        for ke in spec.probe_keys {
-            probe_keys.push(eval_expr(ke, &compact_probe)?);
-        }
-        let flat = probe_keys.iter().map(|v| v.to_flat()).collect::<Vec<_>>();
+        let (probe_keys, mut keys_charge) =
+            self.eval_probe_keys(spec.probe_keys, &compact_probe)?;
+        let flat = Self::flatten_probe_keys(&probe_keys, &mut keys_charge)?;
         let probe = index.probe(
             &flat,
             probe_rows,
@@ -1056,7 +1097,7 @@ impl HashJoinTable {
             }
             let cand_batch =
                 assemble_join_batch(&compact_probe, &self.build_batch, cp, cb, &cand_assemble)?;
-            let sel = eval_filter(flt, &cand_batch)?;
+            let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
             for i in sel.iter_selected() {
                 let p_row = cp[i];
                 let b_row = cb[i];
@@ -1217,7 +1258,7 @@ impl HashJoinTable {
                 p_idxs.clear();
                 b_idxs.clear();
                 if let Some(flt) = residual_filter {
-                    let sel = eval_filter(flt, &out)?;
+                    let (sel, _filter_charge) = self.eval_residual(flt, &out)?;
                     if sel.active_count() == 0 {
                         return Ok(());
                     }

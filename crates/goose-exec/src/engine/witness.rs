@@ -33,6 +33,7 @@ use self::stacked::*;
 use super::*;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::exchange::PreparedFilter;
 use crate::operators::hash_join::membership_budget;
 use crate::planner::WitnessSpec as Spec;
 
@@ -60,7 +61,7 @@ pub(super) fn integer(vector: &Vector, row: usize) -> Option<i64> {
 pub(super) struct CandidateIndex {
     spec: Spec,
     groups: WitnessTable,
-    fused: Option<FusedObserve>,
+    fused: Option<(FusedObserve, PreparedFilter)>,
     charge: MemoryReservation,
     pub(super) metrics: Arc<OperatorMetrics>,
 }
@@ -130,7 +131,7 @@ impl CandidateIndex {
         let mut index = Self {
             spec,
             groups,
-            fused,
+            fused: fused.map(|f| (f, PreparedFilter::new(ctx.memory_pool.as_ref()))),
             metrics,
             charge: MemoryReservation::new(ctx.memory_pool.clone(), "Candidate join index"),
         };
@@ -306,11 +307,11 @@ impl CandidateIndex {
     fn observe_dual_batch<V: DualWitnessValue>(
         &self,
         groups: &WitnessGroups<V>,
-        fused: &FusedObserve,
+        (fused, program): &(FusedObserve, PreparedFilter),
         batch: &RowVector,
     ) -> exn::Result<(), ExecError> {
         let cond_mask = match &fused.cond_pred {
-            Some(pred) => Some(crate::expr_eval::eval_filter(pred, batch)?),
+            Some(pred) => Some(program.eval(pred, batch)?),
             None => None,
         };
         if let Some(sel) = &batch.selection {

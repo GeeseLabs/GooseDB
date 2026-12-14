@@ -35,10 +35,10 @@ use goose_vector::Vector;
 use super::super::ordering::comparator;
 use super::super::ordering::sql_cmp_f32;
 use super::super::ordering::sql_cmp_f64;
+use super::SortPrograms;
 use super::compare_scalars_with_sort;
 use super::sort_batches_parallel_with_reservation;
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::estimate_batches_bytes;
@@ -252,7 +252,8 @@ struct SortRunCursor {
 impl SortRunCursor {
     fn open(
         reader: Box<dyn SpillFileReader>,
-        sort_exprs: &[SortExpr],
+        compiled: &SortPrograms,
+        charge: &mut MemoryReservation,
     ) -> exn::Result<Option<Self>, ExecError> {
         let mut cursor = Self {
             reader,
@@ -263,14 +264,18 @@ impl SortRunCursor {
             row_idx: 0,
             batch_bytes: 0,
         };
-        if cursor.load_next_batch(sort_exprs)? {
+        if cursor.load_next_batch(compiled, charge)? {
             Ok(Some(cursor))
         } else {
             Ok(None)
         }
     }
 
-    fn load_next_batch(&mut self, sort_exprs: &[SortExpr]) -> exn::Result<bool, ExecError> {
+    fn load_next_batch(
+        &mut self,
+        compiled: &SortPrograms,
+        charge: &mut MemoryReservation,
+    ) -> exn::Result<bool, ExecError> {
         while self.next_batch_idx < self.reader.num_batches() {
             let batch = self
                 .reader
@@ -281,21 +286,22 @@ impl SortRunCursor {
             if compact.num_rows == 0 {
                 continue;
             }
-            self.key_cols = sort_exprs
-                .iter()
-                .map(|se| eval_expr(&se.expr, &compact).map(|v| v.to_flat()))
-                .collect::<Result<Vec<_>, _>>()?;
             self.num_rows = compact.num_rows;
             self.flat_cols = compact.columns.iter().map(|c| c.to_flat()).collect();
             let mut seen = goose_ir::hash::TableSet::default();
             self.batch_bytes = 0;
-            for col in self.flat_cols.iter().chain(&self.key_cols) {
+            for col in &self.flat_cols {
                 col.visit_allocations(&mut |id, bytes| {
                     if seen.insert(id) {
                         self.batch_bytes += bytes;
                     }
                 });
             }
+            let before = charge.bytes();
+            charge.try_grow(self.batch_bytes)?;
+            let live = charge.bytes();
+            self.key_cols = compiled.flat(&compact, 1, charge, live, seen)?;
+            self.batch_bytes = charge.bytes() - before;
             self.row_idx = 0;
             return Ok(true);
         }
@@ -471,8 +477,8 @@ fn merge_layout(
 /// Per-driver streaming sort accumulator that spills sorted LZ4 `GooseFrame` runs whenever
 /// `MemoryReservation` hits `MemoryLimitExceeded` and `spill_runtime` is configured.
 pub struct LocalSortState {
+    compiled: Arc<SortPrograms>,
     schema: Arc<Schema>,
-    sort_exprs: Arc<Vec<SortExpr>>,
     spill_batch_size: usize,
     buffered: Vec<RowVector>,
     seen_allocs: goose_ir::hash::TableSet<usize>,
@@ -496,10 +502,28 @@ impl LocalSortState {
         spill_runtime: Option<Arc<dyn SpillRuntime>>,
         metrics: Arc<OperatorMetrics>,
     ) -> Self {
+        Self::with_programs(
+            schema,
+            SortPrograms::new(sort_exprs),
+            batch_size,
+            memory_pool,
+            spill_runtime,
+            metrics,
+        )
+    }
+
+    pub(crate) fn with_programs(
+        schema: Arc<Schema>,
+        compiled: Arc<SortPrograms>,
+        batch_size: usize,
+        memory_pool: Option<Arc<MemoryPool>>,
+        spill_runtime: Option<Arc<dyn SpillRuntime>>,
+        metrics: Arc<OperatorMetrics>,
+    ) -> Self {
         let (spill_batch_size, _) = merge_layout(&schema, batch_size, memory_pool.as_ref());
         Self {
             schema,
-            sort_exprs,
+            compiled,
             spill_batch_size,
             buffered: Vec::new(),
             seen_allocs: goose_ir::hash::TableSet::default(),
@@ -533,7 +557,7 @@ impl LocalSortState {
         let sorted = sort_batches_parallel_with_reservation(
             &batches,
             self.schema.clone(),
-            &self.sort_exprs,
+            &self.compiled,
             self.spill_batch_size,
             1,
             0..usize::MAX,
@@ -542,17 +566,61 @@ impl LocalSortState {
         match sorted {
             Ok(sorted) => {
                 drop(batches);
-                self.spill_ordered_batches(sorted.into_iter().map(Ok))?;
+                self.spill_ordered_batches(
+                    sorted.into_iter().map(Ok),
+                    cancelled,
+                    parent_cancelled,
+                )?;
             }
             Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
                 // Keep the entire source charged: a late slice can retain an early
                 // batch's backing slab even after its own rows have been written.
                 let retained = estimate_batches_bytes(&batches);
+                let competing = batches.len() > 1
+                    && self
+                        .compiled
+                        .exprs
+                        .iter()
+                        .map(|s| super::count_fallible_ops(&s.expr, &self.schema))
+                        .sum::<usize>()
+                        > 1;
+                if competing {
+                    // The merged evaluation ran key-major. Discard its workspace
+                    // and check competing keys before publishing any single run.
+                    self.reservation.try_resize(retained)?;
+                    let referenced = super::exprs_referenced_columns(
+                        self.compiled.exprs.iter().map(|s| &s.expr),
+                        &self.schema,
+                    );
+                    let mut validated = 0;
+                    super::validate_fallible_keys_in_order(
+                        &self.compiled,
+                        &batches,
+                        &mut validated,
+                        self.memory_pool.as_ref(),
+                        &referenced,
+                        cancelled.or(self.cancelled.as_deref()),
+                        parent_cancelled,
+                    )?;
+                }
                 for batch in &batches {
                     if self.deferred.is_some() {
-                        self.defer_input_with(batch, cancelled, parent_cancelled)?;
+                        self.defer_input_with(
+                            batch,
+                            0,
+                            competing,
+                            None,
+                            cancelled,
+                            parent_cancelled,
+                        )?;
                     } else {
-                        self.spill_batch_slices_with(batch, retained, cancelled, parent_cancelled)?;
+                        self.spill_batch_slices_with(
+                            batch,
+                            retained,
+                            competing,
+                            cancelled,
+                            parent_cancelled,
+                        )?;
                     }
                 }
             }
@@ -568,9 +636,48 @@ impl LocalSortState {
     fn defer_input_with(
         &mut self,
         batch: &RowVector,
+        start_row: usize,
+        already_safe: bool,
+        validate_from: Option<usize>,
         cancelled: Option<&AtomicBool>,
         parent_cancelled: Option<&AtomicBool>,
     ) -> exn::Result<(), ExecError> {
+        if start_row >= batch.num_rows {
+            return Ok(());
+        }
+        let fallible_ops: Vec<usize> = self
+            .compiled
+            .exprs
+            .iter()
+            .map(|s| super::count_fallible_ops(&s.expr, &batch.schema))
+            .collect();
+        let mut allow_split = already_safe || fallible_ops.iter().sum::<usize>() <= 1;
+        // Preserve error precedence across deferred batches: never validate a later batch ahead of
+        // an earlier deferred batch whose keys have not been validated yet, and never restart
+        // validation from key 0 when the caller already validated a prefix or exhausted budget.
+        if !allow_split
+            && start_row == 0
+            && self.deferred.is_none()
+            && let Some(mut start_key) = validate_from
+        {
+            let referenced = super::exprs_referenced_columns(
+                self.compiled.exprs.iter().map(|s| &s.expr),
+                &batch.schema,
+            );
+            match super::validate_fallible_keys_in_order(
+                &self.compiled,
+                std::slice::from_ref(batch),
+                &mut start_key,
+                self.memory_pool.as_ref(),
+                &referenced,
+                cancelled.or(self.cancelled.as_deref()),
+                parent_cancelled,
+            ) {
+                Ok(()) => allow_split = true,
+                Err(err) if err.code != ErrorCode::MemoryLimitExceeded => return Err(err),
+                Err(_) => {}
+            }
+        }
         if self.deferred.is_none() {
             self.deferred = Some(
                 self.spill_runtime
@@ -586,20 +693,41 @@ impl LocalSortState {
             .memory_pool
             .as_ref()
             .map_or(usize::MAX, |p| p.limit_bytes() / 8);
-        let mut start = 0;
-        let mut chunk = self.spill_batch_size;
+        let mut start = start_row;
+        let mut chunk = if allow_split {
+            self.spill_batch_size
+        } else {
+            (batch.num_rows - start_row).max(1)
+        };
         while start < batch.num_rows {
             check_sort_cancelled(cancelled.or(self.cancelled.as_deref()), parent_cancelled)?;
             let len = chunk.min(batch.num_rows - start);
-            let slice = batch.slice(start, len);
-            if len > 1 && slice.decoded_bytes() > max_bytes {
+            if allow_split
+                && len > 1
+                && batch.decoded_bytes_in_range(start..start + len) > max_bytes
+            {
                 chunk = len.div_ceil(2);
                 continue;
             }
+            let (slice, _charge) =
+                match super::spill_slice(batch, start, len, self.memory_pool.as_ref()) {
+                    Ok(sliced) => sliced,
+                    Err(err)
+                        if err.code == ErrorCode::MemoryLimitExceeded && allow_split && len > 1 =>
+                    {
+                        chunk = len.div_ceil(2);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
             self.metrics
                 .add_spilled_bytes(writer.write_batch(&slice).map_err(ExecError::from_io)?);
             start += len;
-            chunk = len.saturating_mul(2).min(self.spill_batch_size);
+            chunk = if allow_split {
+                len.saturating_mul(2).min(self.spill_batch_size)
+            } else {
+                (batch.num_rows - start).max(1)
+            };
         }
         Ok(())
     }
@@ -610,72 +738,133 @@ impl LocalSortState {
         &mut self,
         batch: &RowVector,
         retained_bytes: usize,
+        already_validated: bool,
         cancelled: Option<&AtomicBool>,
         parent_cancelled: Option<&AtomicBool>,
     ) -> exn::Result<(), ExecError> {
+        let fallible_ops: Vec<usize> = self
+            .compiled
+            .exprs
+            .iter()
+            .map(|s| super::count_fallible_ops(&s.expr, &batch.schema))
+            .collect();
+        let referenced = super::exprs_referenced_columns(
+            self.compiled.exprs.iter().map(|s| &s.expr),
+            &batch.schema,
+        );
+        let mut slice_safe = already_validated || fallible_ops.iter().sum::<usize>() <= 1;
         let mut start = 0;
         let mut next = batch.num_rows;
         while start < batch.num_rows {
             check_sort_cancelled(cancelled.or(self.cancelled.as_deref()), parent_cancelled)?;
             let len = next.min(batch.num_rows - start);
-            let slice = batch.slice(start, len);
-            let decoded = slice.decoded_bytes();
+            let is_full = start == 0 && len == batch.num_rows;
+            let decoded = batch.decoded_bytes_in_range(start..start + len);
             let scratch = decoded
                 .saturating_mul(3)
-                .saturating_add(sort_overhead_bytes(len, self.sort_exprs.len()))
+                .saturating_add(sort_overhead_bytes(len, self.compiled.exprs.len()))
+                .saturating_add(if is_full {
+                    0
+                } else {
+                    len.saturating_mul(size_of::<u32>())
+                })
                 .saturating_add(self.schema.len().saturating_mul(128));
-            match self
-                .reservation
-                .try_resize(retained_bytes.saturating_add(scratch))
-            {
-                Ok(()) => {}
+            let live = retained_bytes.saturating_add(scratch);
+            let mut evaluated_keys = 0;
+            let keys = match self.reservation.try_resize(live).and_then(|()| {
+                let slice = super::super::window::slice_referenced_columns(
+                    batch,
+                    start,
+                    len,
+                    &referenced,
+                    &mut self.reservation,
+                )?;
+                let live = self.reservation.bytes();
+                self.compiled.flat_tracking(
+                    &slice,
+                    1,
+                    &mut self.reservation,
+                    live,
+                    super::input_allocations(&slice),
+                    &mut evaluated_keys,
+                )
+            }) {
+                Ok(keys) => keys,
                 Err(err) if err.code == ErrorCode::MemoryLimitExceeded && len > 1 => {
-                    next = len.div_ceil(2);
-                    continue;
+                    let mut validation_oomed = false;
+                    if !slice_safe && is_full {
+                        let remaining_ops: usize = fallible_ops[evaluated_keys..].iter().sum();
+                        if remaining_ops <= 1 {
+                            slice_safe = true;
+                        } else {
+                            let _ = self.reservation.try_resize(retained_bytes);
+                            match super::validate_fallible_keys_in_order(
+                                &self.compiled,
+                                std::slice::from_ref(batch),
+                                &mut evaluated_keys,
+                                self.memory_pool.as_ref(),
+                                &referenced,
+                                cancelled.or(self.cancelled.as_deref()),
+                                parent_cancelled,
+                            ) {
+                                Ok(()) => slice_safe = true,
+                                Err(val_err) if val_err.code != ErrorCode::MemoryLimitExceeded => {
+                                    return Err(val_err);
+                                }
+                                Err(_) => validation_oomed = true,
+                            }
+                        }
+                    }
+                    if slice_safe {
+                        next = len.div_ceil(2);
+                        continue;
+                    }
+                    if self.can_defer {
+                        let next_validate = if validation_oomed {
+                            None
+                        } else {
+                            Some(evaluated_keys)
+                        };
+                        return self.defer_input_with(
+                            batch,
+                            start,
+                            slice_safe,
+                            next_validate,
+                            cancelled,
+                            parent_cancelled,
+                        );
+                    }
+                    return Err(err);
                 }
                 Err(err) if err.code == ErrorCode::MemoryLimitExceeded && self.can_defer => {
                     return self.defer_input_with(
-                        &batch.slice(start, batch.num_rows - start),
+                        batch,
+                        start,
+                        slice_safe,
+                        Some(evaluated_keys),
                         cancelled,
                         parent_cancelled,
                     );
                 }
                 Err(err) => return Err(err),
-            }
-            let keys = self
-                .sort_exprs
-                .iter()
-                .map(|key| eval_expr(&key.expr, &slice).map(|v| v.to_flat()))
-                .collect::<exn::Result<Vec<_>, _>>()?;
-            let key_bytes = super::additional_key_bytes(&slice, &keys);
-            if key_bytes > 0 {
-                match self.reservation.try_grow(key_bytes) {
-                    Ok(()) => {}
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded && len > 1 => {
-                        next = len.div_ceil(2);
-                        continue;
-                    }
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded && self.can_defer => {
-                        return self.defer_input_with(
-                            &batch.slice(start, batch.num_rows - start),
-                            cancelled,
-                            parent_cancelled,
-                        );
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
+            };
             let n = u32::try_from(len)
                 .map_err(|_| ExecError::internal("Sort input exceeds vector row limit"))?;
             let mut order: Vec<_> = (0..n).collect();
-            let compare = comparator(&keys, &self.sort_exprs);
+            let compare = comparator(&keys, &self.compiled.exprs);
             order.sort_unstable_by(|a, b| compare(*a as usize, *b as usize).then_with(|| a.cmp(b)));
             drop(compare);
             drop(keys);
+            // Keep the gathered columns and writer workspace admitted until
+            // the writer finishes. Only the sort keys have died at this point.
+            self.reservation.try_resize(live)?;
+            let (slice, _charge) = super::spill_slice(batch, start, len, None)?;
             let sorted = order
                 .chunks(self.spill_batch_size)
                 .map(|rows| slice.take(rows));
-            self.spill_ordered_batches(sorted.map(Ok))?;
+            self.spill_ordered_batches(sorted.map(Ok), cancelled, parent_cancelled)?;
+            drop((slice, order));
+            self.reservation.try_resize(retained_bytes)?;
             start += len;
             next = len.saturating_mul(2);
         }
@@ -698,7 +887,10 @@ impl LocalSortState {
     pub(super) fn spill_ordered_batches(
         &mut self,
         batches: impl IntoIterator<Item = exn::Result<RowVector, ExecError>>,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
     ) -> exn::Result<(), ExecError> {
+        check_sort_cancelled(cancelled, parent_cancelled)?;
         let mut batches = batches
             .into_iter()
             .filter(|batch| !batch.as_ref().is_ok_and(|batch| batch.active_rows() == 0))
@@ -714,6 +906,7 @@ impl LocalSortState {
             .create_spill_file("sort_run")
             .map_err(ExecError::from_io)?;
         for batch in batches {
+            check_sort_cancelled(cancelled, parent_cancelled)?;
             self.metrics
                 .add_spilled_bytes(writer.write_batch(&batch?).map_err(ExecError::from_io)?);
         }
@@ -727,7 +920,7 @@ impl LocalSortState {
         self.ingest_unmetered_with(batch, None, None)
     }
 
-    fn ingest_unmetered_with(
+    pub(super) fn ingest_unmetered_with(
         &mut self,
         batch: RowVector,
         cancelled: Option<&AtomicBool>,
@@ -739,7 +932,7 @@ impl LocalSortState {
         }
 
         if self.deferred.is_some() {
-            return self.defer_input_with(&compact, cancelled, parent_cancelled);
+            return self.defer_input_with(&compact, 0, false, None, cancelled, parent_cancelled);
         }
 
         // Deduplicate shared backing allocations (e.g. sliced batches) across buffered inputs.
@@ -756,7 +949,7 @@ impl LocalSortState {
                 unique_bytes = unique_bytes.saturating_add(bytes);
             }
         });
-        let overhead = sort_overhead_bytes(compact.num_rows, self.sort_exprs.len());
+        let overhead = sort_overhead_bytes(compact.num_rows, self.compiled.exprs.len());
         // A buffered external run must be able to flush under concurrent pressure.
         // Input, concatenation and gather can coexist while sorting the run.
         let overhead = if self.spill_runtime.is_some() {
@@ -784,7 +977,14 @@ impl LocalSortState {
                 if !self.buffered.is_empty() {
                     self.flush_buffered_to_disk_with(cancelled, parent_cancelled)?;
                     if self.deferred.is_some() {
-                        return self.defer_input_with(&compact, cancelled, parent_cancelled);
+                        return self.defer_input_with(
+                            &compact,
+                            0,
+                            false,
+                            None,
+                            cancelled,
+                            parent_cancelled,
+                        );
                     }
                 }
                 let fresh_bytes = compact.approx_memory_bytes().saturating_add(overhead);
@@ -808,6 +1008,7 @@ impl LocalSortState {
                         self.spill_batch_slices_with(
                             &compact,
                             retained,
+                            false,
                             cancelled,
                             parent_cancelled,
                         )?;
@@ -840,7 +1041,7 @@ pub struct FinishSortParams<'a> {
     pub metrics: &'a Arc<OperatorMetrics>,
 }
 
-fn check_sort_cancelled(
+pub(super) fn check_sort_cancelled(
     cancelled: Option<&AtomicBool>,
     parent_cancelled: Option<&AtomicBool>,
 ) -> exn::Result<(), ExecError> {
@@ -854,9 +1055,9 @@ fn check_sort_cancelled(
 }
 
 struct MergeGroupSpec<'a> {
+    compiled: Arc<SortPrograms>,
     pool: Option<Arc<MemoryPool>>,
     schema: Arc<Schema>,
-    sort_exprs: &'a [SortExpr],
     out_batch_size: usize,
     fetch: Option<usize>,
     skip: usize,
@@ -867,12 +1068,12 @@ struct MergeGroupSpec<'a> {
 /// Suspends the final merge between output batches while retaining only the current
 /// input frames, heap and their reservation. A reader advances only on demand.
 struct MergeCursor {
+    compiled: Arc<SortPrograms>,
     cursors: Vec<Option<SortRunCursor>>,
     heap: RunMinHeap,
     charge: MemoryReservation,
     live: usize,
     schema: Arc<Schema>,
-    keys: Vec<SortExpr>,
     batch_size: usize,
     skip: usize,
     fetch: usize,
@@ -893,15 +1094,14 @@ impl MergeCursor {
         let mut cursors = Vec::with_capacity(runs.len());
         for reader in runs {
             check_sort_cancelled(spec.cancelled, spec.parent_cancelled)?;
-            if let Some(cursor) = SortRunCursor::open(reader, spec.sort_exprs)? {
+            if let Some(cursor) = SortRunCursor::open(reader, &spec.compiled, &mut charge)? {
                 live = live.saturating_add(cursor.batch_bytes);
-                charge.try_resize(live)?;
                 cursors.push(Some(cursor));
             }
         }
         let mut heap = RunMinHeap::with_capacity(cursors.len());
         for i in 0..cursors.len() {
-            heap.push(i, &cursors, spec.sort_exprs);
+            heap.push(i, &cursors, &spec.compiled.exprs);
         }
         Ok(Self {
             cursors,
@@ -909,7 +1109,7 @@ impl MergeCursor {
             charge,
             live,
             schema: spec.schema.clone(),
-            keys: spec.sort_exprs.to_vec(),
+            compiled: spec.compiled.clone(),
             batch_size: spec.out_batch_size.max(1),
             skip: spec.skip,
             fetch: spec.fetch.unwrap_or(usize::MAX),
@@ -940,15 +1140,13 @@ impl MergeCursor {
             if let Some(idx) = self.reload.take() {
                 check()?;
                 let cursor = self.cursors[idx].as_mut().expect("pending reader");
-                if cursor.load_next_batch(&self.keys)? {
+                if cursor.load_next_batch(&self.compiled, &mut self.charge)? {
                     self.live = self.live.saturating_add(cursor.batch_bytes);
-                    self.charge
-                        .try_resize(self.live.saturating_add(builder.allocated_bytes()))?;
                 } else {
                     self.cursors[idx] = None;
                     self.heap.items.swap_remove(0);
                 }
-                self.heap.repair_root(&self.cursors, &self.keys);
+                self.heap.repair_root(&self.cursors, &self.compiled.exprs);
             }
             let Some(&idx) = self.heap.items.first() else {
                 break;
@@ -963,7 +1161,9 @@ impl MergeCursor {
                 self.batch_size - builder.len
             };
             let cap = capacity.min(self.fetch - self.visited);
-            let count = self.heap.winning_range(&self.cursors, &self.keys, cap);
+            let count = self
+                .heap
+                .winning_range(&self.cursors, &self.compiled.exprs, cap);
             let cursor = self.cursors[idx].as_mut().unwrap();
             let direct = skip == 0 && builder.len == 0 && count == cursor.num_rows;
             let batch = if direct {
@@ -1005,7 +1205,7 @@ impl MergeCursor {
                 }
             }
             if self.reload.is_none() {
-                self.heap.repair_root(&self.cursors, &self.keys);
+                self.heap.repair_root(&self.cursors, &self.compiled.exprs);
             }
             if self.variable_width || exhausted {
                 self.charge
@@ -1082,6 +1282,12 @@ pub(crate) fn finish_sort_states_for_output(
     output: SortOutput,
 ) -> exn::Result<BatchStream, ExecError> {
     let t0 = Instant::now();
+    let Some(first) = states.first() else {
+        params.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+        return Ok(BatchStream::default());
+    };
+    let compiled = first.compiled.clone();
+    debug_assert_eq!(compiled.exprs.len(), params.sort_exprs.len());
     let any_spilled = states
         .iter()
         .any(|s| !s.spilled_runs.is_empty() || s.deferred.is_some());
@@ -1101,7 +1307,7 @@ pub(crate) fn finish_sort_states_for_output(
         match sort_batches_parallel_with_reservation(
             &all_batches,
             Arc::clone(&params.schema),
-            params.sort_exprs,
+            &compiled,
             params.batch_size,
             params.drivers,
             params.skip..params.fetch.unwrap_or(usize::MAX),
@@ -1139,9 +1345,9 @@ pub(crate) fn finish_sort_states_for_output(
                 if params.spill_runtime.is_none() {
                     return Err(err);
                 }
-                let mut state = LocalSortState::new(
+                let mut state = LocalSortState::with_programs(
                     params.schema.clone(),
-                    Arc::new(params.sort_exprs.to_vec()),
+                    compiled.clone(),
                     params.batch_size,
                     params.memory_pool.clone(),
                     params.spill_runtime.clone(),
@@ -1171,9 +1377,9 @@ pub(crate) fn finish_sort_states_for_output(
     for (sorted, deferred) in inputs {
         runs.extend(sorted);
         if let Some(reader) = deferred {
-            let mut replay = LocalSortState::new(
+            let mut replay = LocalSortState::with_programs(
                 params.schema.clone(),
-                Arc::new(params.sort_exprs.to_vec()),
+                compiled.clone(),
                 params.batch_size,
                 params.memory_pool.clone(),
                 params.spill_runtime.clone(),
@@ -1193,7 +1399,7 @@ pub(crate) fn finish_sort_states_for_output(
             runs.extend(replay.spilled_runs);
         }
     }
-    finish_kway_merge(runs, params, t0, output)
+    finish_kway_merge(runs, compiled, params, t0, output)
 }
 
 struct RankedReader {
@@ -1332,13 +1538,13 @@ fn merge_passes(
 
 fn finish_kway_merge(
     mut runs: Vec<Box<dyn SpillFileReader>>,
+    mut compiled: Arc<SortPrograms>,
     params: FinishSortParams<'_>,
     t0: Instant,
     output: SortOutput,
 ) -> exn::Result<BatchStream, ExecError> {
     let FinishSortParams {
         schema,
-        sort_exprs,
         batch_size,
         fetch,
         skip,
@@ -1353,7 +1559,6 @@ fn finish_kway_merge(
     let skip = skip.saturating_sub(discarded);
     let fetch = fetch.map(|n| n.saturating_sub(discarded));
     let (mut spill_bs, mut fan_in) = merge_layout(&schema, batch_size, memory_pool.as_ref());
-    let mut merge_keys = sort_exprs.to_vec();
     if runs.len() > fan_in {
         let rt = spill_runtime.as_deref().ok_or_else(|| {
             ExecError::internal("Multi-pass external sort merge requires SpillRuntime")
@@ -1368,7 +1573,10 @@ fn finish_kway_merge(
         intermediate
             .fields
             .push(goose_ir::Field::new(&name, DataType::UInt64, false));
+        // The augmented input has a different schema and one additional key.
+        let mut merge_keys = compiled.exprs.as_ref().clone();
         merge_keys.push(SortExpr::new(goose_ir::col(&name), true, false));
+        compiled = SortPrograms::new(Arc::new(merge_keys));
         // The ordinal occupies cursor and builder space throughout every pass.
         (spill_bs, fan_in) = merge_layout(&intermediate, batch_size, memory_pool.as_ref());
         let intermediate = Arc::new(intermediate);
@@ -1384,9 +1592,9 @@ fn finish_kway_merge(
             })
             .collect();
         let spec = MergeGroupSpec {
+            compiled: compiled.clone(),
             pool: memory_pool.clone(),
             schema: intermediate,
-            sort_exprs: &merge_keys,
             out_batch_size: spill_bs,
             fetch,
             skip: 0,
@@ -1397,9 +1605,9 @@ fn finish_kway_merge(
     }
 
     let final_spec = MergeGroupSpec {
+        compiled,
         pool: memory_pool.clone(),
         schema,
-        sort_exprs: &merge_keys,
         out_batch_size: spill_bs,
         fetch,
         skip,
@@ -1463,6 +1671,268 @@ mod merge_budget_tests {
     use super::*;
 
     #[test]
+    fn sort_fallback_checks_earlier_keys_across_buffered_batches() {
+        use goose_ir::BinaryOp;
+        use goose_ir::ScalarFunc;
+        use goose_ir::col;
+        use goose_ir::lit;
+
+        let schema = Arc::new(Schema::new(vec![
+            goose_ir::Field::new("s", DataType::Utf8, false),
+            goose_ir::Field::new("c", DataType::Utf8, false),
+            goose_ir::Field::new("d", DataType::Int64, false),
+        ]));
+        let batch = |c: &str, d| {
+            let columns = [
+                ScalarValue::Utf8("a".into()),
+                ScalarValue::Utf8(c.into()),
+                ScalarValue::Int64(d),
+            ];
+            RowVector::new(
+                schema.clone(),
+                columns
+                    .into_iter()
+                    .map(|v| Arc::new(Vector::from_scalars(&v.data_type(), &vec![v; 384]).unwrap()))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let keys = Arc::new(vec![
+            SortExpr::new(
+                goose_ir::scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(1024_i64)]),
+                true,
+                false,
+            ),
+            SortExpr::new(goose_ir::cast(col("c"), DataType::Int64), true, false),
+            SortExpr::new(
+                goose_ir::binary(lit(1_i64), BinaryOp::IntDiv, col("d")),
+                true,
+                false,
+            ),
+        ]);
+        let compound = SortExpr::new(
+            goose_ir::binary(keys[1].expr.clone(), BinaryOp::Add, keys[2].expr.clone()),
+            true,
+            false,
+        );
+        // Check both competing keys and competing operations inside one key.
+        for keys in [keys.clone(), Arc::new(vec![keys[0].clone(), compound])] {
+            // The 768 KiB REPEAT output fits only in the larger pool.
+            for limit in [4 << 20, 512 << 10] {
+                let pool = MemoryPool::new(limit);
+                let mut sort = LocalSortState::new(
+                    schema.clone(),
+                    keys.clone(),
+                    1024,
+                    Some(pool.clone()),
+                    Some(Arc::new(goose_io::DiskSpillRuntime::new(
+                        std::env::temp_dir(),
+                    ))),
+                    OperatorMetrics::new_arc(),
+                );
+                sort.ingest(batch("1", 0)).unwrap();
+                sort.ingest(batch("bad", 1)).unwrap();
+                assert_eq!(sort.buffered.len(), 2);
+                let err = sort.flush_buffered_to_disk_with(None, None).unwrap_err();
+                assert_eq!(err.code, ErrorCode::TypeMismatch);
+                drop(sort);
+                assert_eq!(pool.reserved_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_sort_releases_prefixes_and_admits_outputs_in_key_order() {
+        use goose_ir::ScalarFunc;
+        use goose_ir::col;
+        use goose_ir::lit;
+        use goose_ir::scalar_fn;
+
+        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+            "s",
+            DataType::Utf8,
+            false,
+        )]));
+        let values = vec![ScalarValue::Utf8("a".repeat(1024)); 1024];
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
+            )],
+        )
+        .unwrap();
+        let prefix = |n: i64| scalar_fn(ScalarFunc::Left, vec![col("s"), lit(n)]);
+        let mut keys = Vec::new();
+        for (func, needle) in [(ScalarFunc::StartsWith, "a"), (ScalarFunc::EndsWith, "z")] {
+            for n in 1000..1016 {
+                keys.push(SortExpr::new(
+                    scalar_fn(func, vec![prefix(n), lit(needle)]),
+                    true,
+                    false,
+                ));
+            }
+        }
+        // Only one ~1 MiB prefix and the small Boolean outputs should be live.
+        let pool = MemoryPool::new(2 << 20);
+        let mut charge = MemoryReservation::new(Some(pool.clone()), "Sort keys");
+        let programs = SortPrograms::new(Arc::new(keys));
+        let keys = programs
+            .flat(
+                &batch,
+                4,
+                &mut charge,
+                0,
+                super::super::input_allocations(&batch),
+            )
+            .unwrap();
+        assert_eq!(keys.len(), 32);
+        assert_eq!(keys[0].get_scalar(0), ScalarValue::Boolean(true));
+        assert_eq!(keys[31].get_scalar(0), ScalarValue::Boolean(false));
+        // Pool counters alone cannot detect uncharged cross-output DAG slots.
+        assert!(
+            programs
+                .values
+                .iter()
+                .all(|key| key.compiled().unwrap().len() == 1)
+        );
+        // Live kernel metering observes the single ~1 MiB transient prefix while keeping peak
+        // well below 2 MiB across all 32 keys, and only the small Boolean outputs remain charged.
+        assert!(pool.peak_bytes() >= 1024 * 1000);
+        assert!(pool.peak_bytes() < 2 << 20);
+        assert!(charge.bytes() < 64 << 10);
+        drop(keys);
+        drop(programs);
+        charge.clear();
+
+        // The second wide output exceeds the pool before the third key executes.
+        let programs = SortPrograms::new(Arc::new(vec![
+            SortExpr::new(prefix(1022), true, false),
+            SortExpr::new(prefix(1023), true, false),
+            SortExpr::new(goose_ir::cast(lit("bad"), DataType::Int64), true, false),
+        ]));
+        let err = programs
+            .flat(
+                &batch,
+                4,
+                &mut charge,
+                0,
+                super::super::input_allocations(&batch),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+        assert!(programs.values[2].compiled().is_none());
+        drop(programs);
+        drop(charge);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn spilling_drivers_share_one_in_list_program_after_flush() {
+        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+            "s",
+            DataType::Utf8,
+            false,
+        )]));
+        let key = goose_ir::Expr::InList {
+            expr: Box::new(goose_ir::col("s")),
+            list: (0..1024)
+                .map(|i| goose_ir::lit(format!("item-{i}")))
+                .collect(),
+            negated: false,
+        };
+        let programs = SortPrograms::new(Arc::new(vec![SortExpr::new(key, true, false)]));
+        let pool = MemoryPool::new(1 << 20);
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let caches = MorselThreadPool::new(4).map(4, 4, |i| {
+            let mut state = LocalSortState::with_programs(
+                schema.clone(),
+                programs.clone(),
+                16,
+                Some(pool.clone()),
+                Some(runtime.clone()),
+                OperatorMetrics::new_arc(),
+            );
+            let value = Vector::new_constant(ScalarValue::Utf8(format!("item-{i}")), 8);
+            state
+                .ingest(RowVector::new(schema.clone(), vec![Arc::new(value)]).unwrap())
+                .unwrap();
+            state.flush_buffered_to_disk_with(None, None).unwrap();
+            assert_eq!(state.reservation.bytes(), 0);
+            state.compiled
+        });
+        let program = programs.values[0].compiled().unwrap();
+        for cache in caches {
+            assert!(std::ptr::eq(program, cache.values[0].compiled().unwrap()));
+        }
+    }
+
+    #[test]
+    fn computed_sort_and_spill_merge_match_interpreted_null_order() {
+        use goose_ir::BinaryOp;
+        use goose_ir::Field;
+        use goose_ir::binary;
+        use goose_ir::col;
+        use goose_ir::lit;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+        let keys = Arc::new(vec![SortExpr::new(
+            binary(lit(0_i64), BinaryOp::Sub, col("x")),
+            true,
+            false,
+        )]);
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let mut sort = LocalSortState::new(
+            schema.clone(),
+            keys.clone(),
+            1,
+            None,
+            Some(runtime),
+            OperatorMetrics::new_arc(),
+        );
+        let mut expected = Vec::new();
+        for values in [[Some(1), None, Some(4)], [Some(2), Some(5), Some(3)]] {
+            let values =
+                values.map(|v| v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64));
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+                )],
+            )
+            .unwrap();
+            let key = crate::expr_eval::eval_expr(&keys[0].expr, &batch).unwrap();
+            expected.extend(
+                values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (key.get_scalar(i), v)),
+            );
+            sort.ingest(batch).unwrap();
+            sort.flush_buffered_to_disk_with(None, None).unwrap();
+        }
+        expected.sort_by(|a, b| super::super::compare_scalars_with_sort(&a.0, &b.0, &keys[0]));
+        let spec = MergeGroupSpec {
+            compiled: sort.compiled.clone(),
+            pool: None,
+            schema,
+            out_batch_size: 2,
+            fetch: None,
+            skip: 0,
+            cancelled: None,
+            parent_cancelled: None,
+        };
+        let mut cursor = MergeCursor::open(sort.spilled_runs, &spec).unwrap();
+        let mut actual = Vec::new();
+        while let Some(batch) = cursor.next(&|| Ok(())).unwrap() {
+            actual.extend((0..batch.num_rows).map(|i| batch.column(0).get_scalar(i)));
+        }
+        assert_eq!(
+            actual,
+            expected.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn copies_utf8_winning_ranges_within_output_batch() {
         let pool = MemoryPool::new(64 << 10);
         let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
@@ -1488,9 +1958,13 @@ mod merge_budget_tests {
             runs.push(writer.finish().unwrap());
         }
         let spec = MergeGroupSpec {
+            compiled: SortPrograms::new(Arc::new(vec![SortExpr::new(
+                goose_ir::col("s"),
+                true,
+                false,
+            )])),
             pool: Some(pool.clone()),
             schema,
-            sort_exprs: &[SortExpr::new(goose_ir::col("s"), true, false)],
             out_batch_size: 16,
             skip: 0,
             fetch: None,
@@ -1505,6 +1979,7 @@ mod merge_budget_tests {
         assert_eq!(actual, values);
         assert_eq!(cursor.copied_ranges, 8);
         drop(cursor);
+        drop(spec);
         assert_eq!(pool.reserved_bytes(), 0);
     }
 
@@ -1554,12 +2029,14 @@ mod merge_budget_tests {
                     as Box<dyn SpillFileReader>,
             );
         }
+        let keys = Arc::new(vec![SortExpr::new(goose_ir::lit(0i64), true, false)]);
         let stream = finish_kway_merge(
             runs,
+            SortPrograms::new(keys.clone()),
             FinishSortParams {
                 memory_pool: Some(pool.clone()),
                 schema,
-                sort_exprs: &[SortExpr::new(goose_ir::lit(0i64), true, false)],
+                sort_exprs: &keys,
                 batch_size: 32,
                 drivers: 4,
                 fetch: None,
@@ -1621,7 +2098,7 @@ mod merge_budget_tests {
             metrics.clone(),
         );
         state
-            .spill_ordered_batches([Ok(RowVector::empty(schema.clone()))])
+            .spill_ordered_batches([Ok(RowVector::empty(schema.clone()))], None, None)
             .unwrap();
         assert_eq!(runtime.files_created(), 0);
         for n in (0..32).rev() {
@@ -1671,7 +2148,30 @@ mod merge_budget_tests {
         let mut peer = MemoryReservation::new(Some(pool.clone()), "ConcurrentOperator");
         peer.try_grow(32 * 1024).unwrap();
         let metrics = OperatorMetrics::new_arc();
-        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        struct CheckedRuntime(Arc<MemoryPool>, goose_io::DiskSpillRuntime);
+        impl SpillRuntime for CheckedRuntime {
+            fn create_spill_file(
+                &self,
+                tag: &str,
+            ) -> exn::Result<Box<dyn SpillFileWriter>, goose_vector::IoError> {
+                if tag == "sort_run" {
+                    // The peer and input hold 80 KiB. A 256-row slice
+                    // needs another 6 KiB for gather and serialization.
+                    assert!(self.0.reserved_bytes() >= 86 << 10);
+                }
+                self.1.create_spill_file(tag)
+            }
+            fn bytes_spilled(&self) -> u64 {
+                self.1.bytes_spilled()
+            }
+            fn files_created(&self) -> u64 {
+                self.1.files_created()
+            }
+        }
+        let runtime = Arc::new(CheckedRuntime(
+            pool.clone(),
+            goose_io::DiskSpillRuntime::new(std::env::temp_dir()),
+        ));
         let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
             "k",
             DataType::Int64,
@@ -1701,7 +2201,11 @@ mod merge_budget_tests {
         local.ingest(input).unwrap();
         assert!(local.spilled_runs.len() > 1);
         assert!(pool.peak_bytes() > peer.bytes());
-        assert_eq!(pool.reserved_bytes(), peer.bytes());
+        let cache = local.compiled.values[0]
+            .compiled()
+            .unwrap()
+            .approx_memory_bytes();
+        assert_eq!(pool.reserved_bytes(), peer.bytes() + cache);
         let stream = finish_sort_states(
             vec![local],
             FinishSortParams {
@@ -1730,6 +2234,7 @@ mod merge_budget_tests {
             }
         }
         assert_eq!(expected, 16_384);
+        drop(stream);
         assert_eq!(pool.reserved_bytes(), peer.bytes());
     }
 
@@ -1763,11 +2268,13 @@ mod merge_budget_tests {
             .map(|i| Box::new(Run(schema.clone(), reads.clone(), i)) as Box<dyn SpillFileReader>)
             .collect();
         let metrics = OperatorMetrics::new_arc();
+        let keys = Arc::new(vec![SortExpr::new(goose_ir::col("k"), true, false)]);
         let stream = finish_kway_merge(
             runs,
+            SortPrograms::new(keys.clone()),
             FinishSortParams {
                 schema,
-                sort_exprs: &[SortExpr::new(goose_ir::col("k"), true, false)],
+                sort_exprs: &keys,
                 batch_size: 1,
                 drivers: 4,
                 fetch: None,
@@ -1839,9 +2346,13 @@ mod merge_budget_tests {
         let rows = merge_run_group_into_sink(
             runs,
             &MergeGroupSpec {
+                compiled: SortPrograms::new(Arc::new(vec![SortExpr::new(
+                    goose_ir::col("k"),
+                    true,
+                    false,
+                )])),
                 pool: Some(pool.clone()),
                 schema,
-                sort_exprs: &[SortExpr::new(goose_ir::col("k"), true, false)],
                 out_batch_size: 1,
                 fetch: None,
                 skip: 0,

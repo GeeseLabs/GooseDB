@@ -15,6 +15,19 @@
 //! Disk run partitioning, slice materialization, and streaming external sort for window spills.
 
 use super::*;
+use crate::operators::sort;
+
+fn materialization_bytes(slice: &RowVector) -> usize {
+    slice
+        .decoded_bytes()
+        .saturating_mul(3)
+        .saturating_add(
+            slice
+                .active_rows()
+                .saturating_mul(size_of::<ScalarValue>() + 16),
+        )
+        .saturating_add(slice.columns.len().saturating_mul(size_of::<Vector>() + 32))
+}
 
 // A borrowed slice can retain the entire upstream slab. Bound its decoded
 // volume before gathering an independent chunk for the spill file or sorter.
@@ -31,15 +44,7 @@ pub(super) fn spill_slices(
         let mut len = next_rows.min(batch.num_rows - offset);
         loop {
             let slice = batch.slice(offset, len);
-            let bytes = slice
-                .decoded_bytes()
-                .saturating_mul(3)
-                .saturating_add(
-                    slice
-                        .active_rows()
-                        .saturating_mul(size_of::<ScalarValue>() + 16),
-                )
-                .saturating_add(slice.columns.len().saturating_mul(size_of::<Vector>() + 32));
+            let bytes = materialization_bytes(&slice);
             if bytes <= max_bytes() || len == 1 {
                 if slice.active_rows() != 0 {
                     visit(slice, bytes)?;
@@ -101,7 +106,22 @@ pub(super) fn materialize_rows(
                 if buffers.is_empty() {
                     return Ok(Arc::new(column.take(indices)));
                 }
-                let mut builder = goose_vector::StringViewBuilder::with_capacity(indices.len());
+                let ool_bytes: usize = indices
+                    .iter()
+                    .filter(|&&row| valid(row as usize))
+                    .map(|&row| {
+                        let len = views[row as usize].len as usize;
+                        if len > goose_vector::StringView::INLINE_MAX {
+                            len
+                        } else {
+                            0
+                        }
+                    })
+                    .sum();
+                let mut builder = goose_vector::StringViewBuilder::with_capacity_and_bytes(
+                    indices.len(),
+                    ool_bytes,
+                );
                 for &row in indices {
                     let row = row as usize;
                     if valid(row) {
@@ -123,13 +143,91 @@ pub(super) fn materialize_rows(
                     DataType::Utf8 | DataType::Binary | DataType::Variant
                 );
             if needs_pack {
-                let values = indices
-                    .iter()
-                    .map(|&index| column.get_scalar(index as usize))
-                    .collect::<Vec<_>>();
-                Vector::from_scalars(&data_type, &values)
-                    .map(Arc::new)
-                    .map_err(ExecError::from_vector)
+                match data_type {
+                    DataType::Utf8 => {
+                        let str_at = |row: usize| -> Option<&str> {
+                            match column.decoded_row(row)? {
+                                (Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), i) => {
+                                    Some(views[i].as_str(buffers))
+                                }
+                                (Vector::Constant(c), _) => match &c.value {
+                                    ScalarValue::Utf8(s) => Some(s.as_str()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        };
+                        let ool_bytes: usize = indices
+                            .iter()
+                            .filter_map(|&row| str_at(row as usize))
+                            .map(|s| {
+                                if s.len() > goose_vector::StringView::INLINE_MAX {
+                                    s.len()
+                                } else {
+                                    0
+                                }
+                            })
+                            .sum();
+                        let mut builder = goose_vector::StringViewBuilder::with_capacity_and_bytes(
+                            indices.len(),
+                            ool_bytes,
+                        );
+                        for &row in indices {
+                            if let Some(s) = str_at(row as usize) {
+                                builder.try_append_str(s).map_err(ExecError::from_vector)?;
+                            } else {
+                                builder.append_null();
+                            }
+                        }
+                        Ok(Arc::new(Vector::Flat(builder.finish())))
+                    }
+                    DataType::Binary => {
+                        let bytes_at = |row: usize| -> Option<&[u8]> {
+                            match column.decoded_row(row)? {
+                                (Vector::Flat(FlatVector::Binary { views, buffers, .. }), i) => {
+                                    Some(views[i].0.as_bytes(buffers))
+                                }
+                                (Vector::Constant(c), _) => match &c.value {
+                                    ScalarValue::Binary(b) => Some(b.as_slice()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        };
+                        let ool_bytes: usize = indices
+                            .iter()
+                            .filter_map(|&row| bytes_at(row as usize))
+                            .map(|b| {
+                                if b.len() > goose_vector::StringView::INLINE_MAX {
+                                    b.len()
+                                } else {
+                                    0
+                                }
+                            })
+                            .sum();
+                        let mut builder = goose_vector::BinaryViewBuilder::with_capacity_and_bytes(
+                            indices.len(),
+                            ool_bytes,
+                        );
+                        for &row in indices {
+                            if let Some(b) = bytes_at(row as usize) {
+                                builder.try_append(b).map_err(ExecError::from_vector)?;
+                            } else {
+                                builder.append_null();
+                            }
+                        }
+                        Ok(Arc::new(Vector::Flat(builder.finish())))
+                    }
+                    _ => {
+                        let values = indices
+                            .iter()
+                            .map(|&index| column.get_scalar(index as usize))
+                            .collect::<Vec<_>>();
+                        Vector::from_scalars(&data_type, &values)
+                            .map(Arc::new)
+                            .map_err(ExecError::from_vector)
+                    }
+                }
             } else {
                 let taken = column.take(indices);
                 Ok(Arc::new(match taken {
@@ -152,6 +250,104 @@ pub(super) struct SpillRun {
 }
 
 impl SpillRun {
+    pub(super) fn read_charged(
+        &self,
+        stage: &WindowStage<'_>,
+        index: usize,
+    ) -> exn::Result<(RowVector, MemoryReservation), ExecError> {
+        stage.check()?;
+        let mut memory = stage.charge();
+        if let Some(bytes) = self.reader.read_working_bytes(index) {
+            memory.try_grow(bytes)?;
+        }
+        let batch = self.reader.read_batch(index).map_err(ExecError::from_io)?;
+        memory.try_resize(batch.approx_memory_bytes())?;
+        Ok((batch, memory))
+    }
+
+    // Eager operands run left to right across the entire logical input.
+    // Once a child has succeeded everywhere it can safely be recomputed
+    // block by block while checking its parent.
+    #[stacksafe::stacksafe]
+    pub(super) fn validate_key(
+        &self,
+        stage: &WindowStage<'_>,
+        key: &Expr,
+    ) -> exn::Result<(), ExecError> {
+        let ops = sort::count_fallible_ops(key, &stage.input_schema);
+        if ops == 0 {
+            return Ok(());
+        }
+        let program = PreparedValue::new(stage.pool.as_ref());
+        if ops > 1 {
+            match key {
+                Expr::Alias { expr, .. }
+                | Expr::IsNull(expr)
+                | Expr::IsNotNull(expr)
+                | Expr::TryCast { expr, .. } => return self.validate_key(stage, expr),
+                Expr::Cast { expr, .. } | Expr::UnaryExpr { expr, .. } => {
+                    self.validate_key(stage, expr)?;
+                }
+                Expr::BinaryExpr {
+                    left, op, right, ..
+                } if !op.is_logical() => {
+                    self.validate_key(stage, left)?;
+                    self.validate_key(stage, right)?;
+                }
+                Expr::ScalarFunction { func, args, .. }
+                    if *func != goose_ir::ScalarFunc::Coalesce =>
+                {
+                    for arg in args {
+                        self.validate_key(stage, arg)?;
+                    }
+                }
+                _ => {
+                    // Guarded branches cannot run independently. Keep their
+                    // masks intact using the same admitted merge as sort.
+                    let mut input = stage.charge();
+                    let count = self.reader.num_batches();
+                    input.try_grow(count.saturating_mul(size_of::<RowVector>()))?;
+                    let referenced =
+                        sort::exprs_referenced_columns(std::iter::once(key), &stage.input_schema);
+                    let mut batches = Vec::with_capacity(count);
+                    for index in 0..count {
+                        let (mut batch, mut charge) = self.read_charged(stage, index)?;
+                        if referenced.contains(&false) {
+                            // All columns can share one mounted spill slab. Keep
+                            // slot numbers stable and copy the key inputs off it.
+                            for (column, &used) in batch.columns.iter_mut().zip(&referenced) {
+                                if !used {
+                                    *column = Arc::new(Vector::new_null(
+                                        column.data_type(),
+                                        batch.num_rows,
+                                    ));
+                                }
+                            }
+                            charge.try_grow(materialization_bytes(&batch))?;
+                            batch = materialize_slice(&batch)?;
+                        }
+                        // The batch headers were admitted with the Vec above.
+                        let retained = batch.approx_memory_bytes() - size_of::<RowVector>();
+                        input.take_charge(&mut charge, retained)?;
+                        batches.push(batch);
+                    }
+                    let merged = sort::merged_validation_input(&batches, key, &mut input, &|| {
+                        stage.check()
+                    })?;
+                    if let Some(batch) = merged.as_ref().or_else(|| batches.first()) {
+                        stage.validate_partition_key(batch, key, &program)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        for index in 0..self.reader.num_batches() {
+            let (batch, _charge) = self.read_charged(stage, index)?;
+            stage.validate_partition_key(&batch, key, &program)?;
+        }
+        Ok(())
+    }
+
     // Scratch for grouping, evaluated arguments and output scales with both
     // the decoded input and the number of rows.
     pub(super) fn working_bytes(&self, stage: &WindowStage<'_>) -> usize {
@@ -164,6 +360,27 @@ impl SpillRun {
         self.bytes
             .saturating_mul(5)
             .saturating_add(self.rows.saturating_mul(200))
+    }
+}
+
+impl WindowStage<'_> {
+    fn validate_partition_key(
+        &self,
+        batch: &RowVector,
+        key: &Expr,
+        program: &PreparedValue,
+    ) -> exn::Result<(), ExecError> {
+        self.eval_slices(
+            batch,
+            key,
+            batch.selection.as_ref(),
+            &mut self.charge(),
+            |slice, mask, memory, base| {
+                let _scope = memory.pool().and_then(MemoryPool::enter_eval_memory_scope);
+                program.eval(key, slice, mask)?;
+                memory.try_resize(base)
+            },
+        )
     }
 }
 
@@ -215,6 +432,7 @@ pub(super) struct WindowPartitionWriters<'a> {
     writers: Vec<Mutex<Option<RunWriter<'a>>>>,
     first_hash: Option<u64>,
     mixed_hashes: bool,
+    keys: OnceLock<CompiledKeys>,
 }
 
 impl<'a> WindowPartitionWriters<'a> {
@@ -226,6 +444,7 @@ impl<'a> WindowPartitionWriters<'a> {
                 .collect(),
             first_hash: None,
             mixed_hashes: false,
+            keys: Default::default(),
         }
     }
 
@@ -238,10 +457,22 @@ impl<'a> WindowPartitionWriters<'a> {
         let stage = self.stage;
         let mut input_memory = stage.charge();
         input_memory.try_grow(batch.approx_memory_bytes())?;
-        self.ingest_charged(&batch, keys, depth)
+        // Recursive partitions already passed full-input validation.
+        if depth == 0 && competing_partition_keys(keys, &batch.schema) {
+            for key in keys {
+                if sort::count_fallible_ops(key, &batch.schema) > 0 {
+                    stage.validate_partition_key(
+                        &batch,
+                        key,
+                        &PreparedValue::new(stage.pool.as_ref()),
+                    )?;
+                }
+            }
+        }
+        self.ingest_validated(&batch, keys, depth)
     }
 
-    pub(super) fn ingest_charged(
+    pub(super) fn ingest_validated(
         &mut self,
         batch: &RowVector,
         keys: &[Expr],
@@ -282,10 +513,19 @@ impl<'a> WindowPartitionWriters<'a> {
             let start = lane * chunk;
             let slice = batch.slice(start, chunk.min(batch.num_rows - start));
             let mut hashes = vec![0; slice.num_rows];
+            let programs = self
+                .keys
+                .get_or_init(|| CompiledKeys::new(keys.to_vec(), &slice.schema));
             for (index, key) in keys.iter().enumerate() {
-                let vector = eval_expr(key, &slice)?;
                 let mut charge = self.stage.charge();
-                charge.try_grow(vector_bytes(&vector, &mut input_allocations(&slice)))?;
+                let vector = self.stage.eval_value(
+                    &slice,
+                    key,
+                    None,
+                    &mut charge,
+                    &mut input_allocations(&slice),
+                    |part, _| programs.eval_one(index, part),
+                )?;
                 goose_vector::hash_key_column(&vector, &mut hashes, index, keys.len());
             }
             let first = hashes[0];
@@ -346,7 +586,18 @@ impl<'a> WindowPartitionWriters<'a> {
     }
 }
 
+// Cache by window position so SQL equality cannot merge signed zeros or
+// distinct NaN payloads across partition cursor restarts.
+#[derive(Default)]
+pub(super) struct WindowPrograms {
+    pub(super) argument: PreparedValue,
+    pub(super) offset: PreparedValue,
+    pub(super) range: PreparedValue,
+    pub(super) filter: PreparedFilter,
+}
+
 pub(super) struct IndexedRun {
+    pub(super) programs: Vec<WindowPrograms>,
     pub(super) run: SpillRun,
     pub(super) ends: Vec<usize>,
     _memory: MemoryReservation,
@@ -358,6 +609,11 @@ pub(super) fn sort_spill_reader_streaming(
     mut order: Vec<SortExpr>,
     chunk_rows: usize,
 ) -> exn::Result<IndexedRun, ExecError> {
+    let programs = stage
+        .exprs
+        .iter()
+        .map(|_| WindowPrograms::default())
+        .collect::<Vec<_>>();
     let mut writer = RunWriter::new(stage, "window_ordered")?;
     let mut ends = Vec::new();
     let mut index_memory = stage.charge();
@@ -373,7 +629,7 @@ pub(super) fn sort_spill_reader_streaming(
             |slice, bytes| {
                 scratch.try_grow(bytes)?;
                 let chunk = materialize_slice(&slice)?;
-                validate_fallible_inputs(stage.exprs, &chunk)?;
+                validate_fallible_inputs(stage, &programs, &chunk)?;
                 index_memory.try_grow(entry_bytes)?;
                 writer.write(&chunk)?;
                 ends.push(writer.rows);
@@ -487,6 +743,7 @@ pub(super) fn sort_spill_reader_streaming(
         stage.metrics.add_spilled_bytes(stats.spilled_bytes);
     }
     Ok(IndexedRun {
+        programs,
         run: writer.finish()?,
         ends,
         _memory: index_memory,
@@ -497,22 +754,38 @@ pub(super) fn sort_spill_reader_streaming(
 // the complete partition. A row outside the emitted prefix/range can still
 // have a fallible argument, but a FILTER can mask that row.
 pub(super) fn validate_fallible_inputs(
-    exprs: &[WindowExpr],
+    stage: &WindowStage<'_>,
+    programs: &[WindowPrograms],
     batch: &RowVector,
 ) -> exn::Result<(), ExecError> {
-    for expr in exprs {
+    for (expr, program) in stage.exprs.iter().zip(programs) {
+        let mut memory = stage.charge();
         let argument = expr.args.first().filter(|arg| !arg.is_infallible());
         let selected = expr
             .filter
             .as_ref()
             .filter(|pred| argument.is_some() || !pred.is_infallible())
-            .map(|pred| crate::expr_eval::eval_filter(pred, batch))
+            .map(|pred| stage.eval_filter(batch, pred, &program.filter, &mut memory))
             .transpose()?;
+        let mut validate =
+            |arg: &Expr, program: &PreparedValue, active: Option<&SelectivityVector>| {
+                stage.eval_slices(
+                    batch,
+                    arg,
+                    active,
+                    &mut memory,
+                    |slice, mask, memory, base| {
+                        let _scope = memory.pool().and_then(MemoryPool::enter_eval_memory_scope);
+                        program.eval_preserving_dictionaries(arg, slice, mask)?;
+                        memory.try_resize(base)
+                    },
+                )
+            };
         if let Some(arg) = argument {
-            let _ = crate::expr_eval::eval_expr_with_active(arg, batch, selected.as_ref())?;
+            validate(arg, &program.argument, selected.as_ref())?;
         }
         if let Some(offset) = expr.args.get(1).filter(|offset| !offset.is_infallible()) {
-            let _ = eval_expr(offset, batch)?;
+            validate(offset, &program.offset, batch.selection.as_ref())?;
         }
     }
     Ok(())

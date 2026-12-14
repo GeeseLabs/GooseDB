@@ -52,6 +52,10 @@ impl<'a> SpillWork<'a> {
         }
     }
 
+    pub(crate) fn cancellation(&self) -> CheckCancelled<'a> {
+        self.cancelled
+    }
+
     pub(crate) fn record(
         &mut self,
         written: u64,

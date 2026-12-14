@@ -107,6 +107,30 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
+    /// Retained program storage, excluding the input schema shared with the operator.
+    pub fn approx_memory_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.bound_slots.capacity() * size_of::<BoundSlot>()
+            + self
+                .bound_slots
+                .iter()
+                .map(BoundSlot::name_bytes)
+                .sum::<usize>()
+            + self.decimal_bound_slots.capacity() * size_of::<(usize, u8)>()
+            + self.output_types.capacity() * size_of::<DataType>()
+            + self.output_infallible.capacity()
+            + self.block.approx_memory_bytes(&mut Default::default())
+            + self
+                .filter
+                .as_ref()
+                .map_or(0, CompiledFilter::approx_memory_bytes)
+    }
+
+    /// Returns whether this program retains compiled matchers (`IN`, `LIKE`, `REGEX`).
+    pub fn has_matchers(&self) -> bool {
+        self.block.has_matchers()
+    }
+
     /// Number of unique nodes in the shared outer evaluation scope.
     pub fn node_count(&self) -> usize {
         self.block.nodes.len()
@@ -152,8 +176,7 @@ impl CompiledProgram {
         active: Option<&SelectivityVector>,
     ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
         self.validate_batch(batch)?;
-        let effective = resolve_active(batch, active)?;
-        self.block.eval(batch, effective.as_deref())
+        self.block.eval(batch, active, false)
     }
 
     pub fn eval_one(
@@ -163,8 +186,7 @@ impl CompiledProgram {
     ) -> exn::Result<Arc<Vector>, ExecError> {
         self.check_single()?;
         self.validate_batch(batch)?;
-        let effective = resolve_active(batch, active)?;
-        self.block.one(batch, effective.as_deref())
+        self.block.one(batch, active, false)
     }
 
     pub fn eval_filter(&self, batch: &RowVector) -> exn::Result<SelectivityVector, ExecError> {
@@ -178,8 +200,7 @@ impl CompiledProgram {
     ) -> exn::Result<SelectivityVector, ExecError> {
         let filter = self.checked_filter()?;
         self.validate_batch(batch)?;
-        let effective = resolve_active(batch, active)?;
-        filter.eval_with_active(batch, effective.as_deref())
+        filter.eval_with_active(batch, active)
     }
 
     fn checked_filter(&self) -> exn::Result<&CompiledFilter, ExecError> {
@@ -215,8 +236,7 @@ impl CompiledProgram {
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
-        let effective = resolve_active(batch, active)?;
-        self.block.eval(batch, effective.as_deref())
+        self.block.eval(batch, active, false)
     }
 
     pub(crate) fn try_eval_one_trusted(
@@ -229,8 +249,21 @@ impl CompiledProgram {
         }
         Some((|| {
             self.check_single()?;
-            let effective = resolve_active(batch, active)?;
-            self.block.one(batch, effective.as_deref())
+            self.block.one(batch, active, false)
+        })())
+    }
+
+    pub(crate) fn try_eval_one_preserving_dictionaries(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> Option<exn::Result<Arc<Vector>, ExecError>> {
+        if !self.matches_batch_schema(batch) {
+            return None;
+        }
+        Some((|| {
+            self.check_single()?;
+            self.block.one(batch, active, true)
         })())
     }
 
@@ -244,7 +277,14 @@ impl CompiledProgram {
         }
         Some((|| {
             self.check_single()?;
-            self.block.on_rows(eval::Frame { batch, slots: None }, rows)
+            self.block.on_rows(
+                eval::Frame {
+                    batch,
+                    slots: None,
+                    preserve_dictionaries: false,
+                },
+                rows,
+            )
         })())
     }
 
@@ -258,8 +298,7 @@ impl CompiledProgram {
         }
         Some((|| {
             let filter = self.checked_filter()?;
-            let effective = resolve_active(batch, active)?;
-            filter.eval_with_active(batch, effective.as_deref())
+            filter.eval_with_active(batch, active)
         })())
     }
 }
@@ -288,7 +327,9 @@ impl ExprCompiler {
         let mut output_infallible = Vec::with_capacity(exprs.len());
         for (i, expr) in exprs.iter().enumerate() {
             let checked = prepare_scalar_expr(expr, &schema)?;
-            collect_bound_slots(&checked, &schema, &mut bound_slots)?;
+            // Type checking fills in missing IDs. Keep name-based bindings for
+            // unbound references so a rename with the same ID invalidates them.
+            collect_bound_slots(expr, &schema, &mut bound_slots)?;
             output_types.push(checked.get_type());
             output_infallible.push(
                 goose_function::expr_is_infallible(&checked, Some(&schema))

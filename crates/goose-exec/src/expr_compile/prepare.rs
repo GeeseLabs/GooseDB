@@ -28,6 +28,12 @@ pub(super) struct BoundSlot {
     data_type: DataType,
 }
 
+impl BoundSlot {
+    pub(super) fn name_bytes(&self) -> usize {
+        self.name.capacity() + self.qualifier.as_ref().map_or(0, String::capacity)
+    }
+}
+
 #[stacksafe::stacksafe]
 pub(super) fn collect_decimal_compute_slots(
     expr: &Expr,
@@ -679,8 +685,23 @@ pub(super) fn resolve_active<'a>(
         )));
     }
     Ok(match (batch.selection.as_ref(), active) {
-        (Some(bs), Some(mask)) if std::ptr::eq(bs, mask) => Some(Cow::Borrowed(bs)),
-        (Some(bs), Some(mask)) => Some(Cow::Owned(bs.intersect(mask))),
+        (Some(bs), Some(mask))
+            if std::ptr::eq(bs, mask) || mask.is_all_selected() || bs.is_empty_selection() =>
+        {
+            Some(Cow::Borrowed(bs))
+        }
+        (Some(bs), Some(mask)) if bs.is_all_selected() || mask.is_empty_selection() => {
+            Some(Cow::Borrowed(mask))
+        }
+        (Some(bs), Some(mask)) => {
+            let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+            scratch
+                .try_reserve_total(eval::bitmap_bytes(batch.num_rows))
+                .map_err(ExecError::from_vector)?;
+            let intersection = bs.intersect(mask);
+            scratch.transfer_to_scope();
+            Some(Cow::Owned(intersection))
+        }
         (Some(bs), None) => Some(Cow::Borrowed(bs)),
         (None, Some(mask)) => Some(Cow::Borrowed(mask)),
         (None, None) => None,

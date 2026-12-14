@@ -43,17 +43,19 @@ impl<'a> FrameState<'a> {
         stage: &'a WindowStage<'a>,
         run: &'a IndexedRun,
         expr: &'a WindowExpr,
+        programs: &'a WindowPrograms,
         chunk_rows: usize,
     ) -> exn::Result<Self, ExecError> {
         let arg = expr.args.first();
-        let filter = expr.filter.as_deref();
+        let filter = expr.filter.as_deref().map(|f| (f, &programs.filter));
         let input_type = arg
             .map(|argument| argument.data_type(&stage.input_schema))
             .transpose()
             .map_err(ExecError::from)?
             .unwrap_or(DataType::Null);
+        let arg = arg.map(|e| (e, &programs.argument));
         let start_arg = if expr.func.is_offset() {
-            expr.args.get(1)
+            expr.args.get(1).map(|e| (e, &programs.offset))
         } else {
             arg
         };
@@ -80,7 +82,12 @@ impl<'a> FrameState<'a> {
             bounds: FrameBounds::default(),
             keys: expr.frame.filter(|f| f.has_range_offset()).map(|_| {
                 std::array::from_fn(|_| {
-                    ValueCursor::new(stage, run, Some(&expr.order_by[0].expr), None)
+                    ValueCursor::new(
+                        stage,
+                        run,
+                        Some((&expr.order_by[0].expr, &programs.range)),
+                        None,
+                    )
                 })
             }),
             from: ValueCursor::new(stage, run, start_arg, filter),

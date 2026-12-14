@@ -35,6 +35,7 @@ use goose_vector::Vector;
 use goose_vector::eval_between_selection;
 use goose_vector::eval_cmp_selection_with_active;
 use goose_vector::eval_is_null;
+use goose_vector::eval_memory;
 use goose_vector::select_boolean;
 use stacksafe::stacksafe;
 
@@ -145,6 +146,44 @@ pub(crate) fn adjusted_decimal_product(
     try_operand(0).or_else(|| try_operand(1))
 }
 
+/// Admit the decoded concat peak before materializing any branch. Reordering
+/// shares its slabs and arena, so only their retained payload outlives concat.
+pub(crate) fn assemble_case(
+    target: &DataType,
+    parts: &[Arc<Vector>],
+    order: &[u32],
+) -> exn::Result<Arc<Vector>, ExecError> {
+    let mut scratch = eval_memory::EvalScratchGuard::default();
+    if eval_memory::is_active() {
+        scratch
+            .try_reserve_total(crate::operators::window::concat_workspace_bytes(parts))
+            .map_err(ExecError::from_vector)?;
+    }
+    let vectors: Vec<_> = parts.iter().map(Arc::as_ref).collect();
+    let joined = Arc::new(Vector::concat(target, &vectors).map_err(ExecError::from_vector)?);
+    if joined.len() == order.len() && matches!(joined.as_ref(), Vector::Constant(_)) {
+        scratch.transfer_to_scope();
+        return Ok(joined);
+    }
+    let out = joined
+        .gather_with_indices(order, &mut None)
+        .map_err(ExecError::from_vector)?;
+    let retained = match &out {
+        Vector::Flat(FlatVector::Variant { arena, .. }) => arena.len(),
+        Vector::Flat(FlatVector::Utf8 { .. } | FlatVector::Binary { .. }) => parts
+            .iter()
+            .map(|p| crate::operators::window::peeled_constant_payload_bytes(p))
+            .sum(),
+        _ => 0,
+    };
+    drop(joined);
+    scratch
+        .try_resize(retained)
+        .map_err(ExecError::from_vector)?;
+    scratch.transfer_to_scope();
+    Ok(Arc::new(out))
+}
+
 /// Evaluates an expression directly into a `Vector`.
 pub fn eval_expr(expr: &Expr, batch: &RowVector) -> exn::Result<Arc<Vector>, ExecError> {
     eval_expr_with_active(expr, batch, batch.selection.as_ref())
@@ -180,6 +219,10 @@ pub fn eval_expr_with_active(
             if let DataType::Decimal(precision, scale) = batch.schema.field(idx).data_type {
                 match col.as_ref() {
                     Vector::Flat(FlatVector::Int64 { values, nulls }) => {
+                        goose_vector::eval_memory::try_reserve_eval_bytes(
+                            values.len().saturating_mul(size_of::<i128>()),
+                        )
+                        .map_err(ExecError::from_vector)?;
                         let widened = goose_vector::AlignedBuffer::from_fn(values.len(), |i| {
                             i128::from(values[i])
                         });
@@ -194,6 +237,10 @@ pub fn eval_expr_with_active(
                         if let Vector::Flat(FlatVector::Int64 { values, nulls }) =
                             dict.values.as_ref()
                         {
+                            goose_vector::eval_memory::try_reserve_eval_bytes(
+                                values.len().saturating_mul(size_of::<i128>()),
+                            )
+                            .map_err(ExecError::from_vector)?;
                             let widened = goose_vector::AlignedBuffer::from_fn(values.len(), |i| {
                                 i128::from(values[i])
                             });
@@ -231,7 +278,7 @@ pub fn eval_expr_with_active(
             }
             Ok(Arc::clone(col))
         }
-        Expr::Literal(sv) => Ok(Arc::new(Vector::new_constant(sv.clone(), n))),
+        Expr::Literal(sv) => literal_vector(sv, n).map(Arc::new),
         Expr::Alias { expr, .. } => eval_expr_with_active(expr, batch, active),
         Expr::Cast { expr, data_type } => {
             let v = eval_expr_with_active(expr, batch, active)?;
@@ -536,6 +583,17 @@ pub fn eval_filter_with_active(
     })
 }
 
+pub(crate) fn literal_vector(value: &ScalarValue, len: usize) -> exn::Result<Vector, ExecError> {
+    let bytes = match value {
+        ScalarValue::Utf8(s) => s.len(),
+        ScalarValue::Binary(b) => b.len(),
+        ScalarValue::Variant(v) => v.as_bytes().len(),
+        _ => 0,
+    };
+    eval_memory::try_reserve_eval_bytes(bytes).map_err(ExecError::from_vector)?;
+    Ok(Vector::new_constant(value.clone(), len))
+}
+
 fn eval_try(
     expr: &Expr,
     batch: &RowVector,
@@ -554,17 +612,56 @@ fn eval_try(
     if active.is_some_and(SelectivityVector::is_empty_selection) || len == 0 {
         return Ok(Arc::new(Vector::new_null(data_type, len)));
     }
+    let mark = eval_memory::held_bytes();
     match eval_expr_with_active(expr, batch, active) {
         Ok(vector) => Ok(vector),
         Err(error) if error.code.is_try_recoverable() => {
+            eval_memory::release_eval_bytes(eval_memory::held_bytes().saturating_sub(mark));
+            let mut guard = eval_memory::EvalScratchGuard::default();
+            let count = active.map_or(len, SelectivityVector::active_count);
+            guard
+                .try_reserve_total(count * size_of::<u32>() + len * size_of::<ScalarValue>())
+                .map_err(ExecError::from_vector)?;
             let rows = active.map_or_else(
                 || SelectivityVector::all(len).to_indices(),
                 SelectivityVector::to_indices,
             );
-            gather_try_result(expr, batch, data_type, &rows)
+            gather_try_result(expr, batch, data_type, &rows, &mut guard)
         }
         Err(error) => Err(error),
     }
+}
+
+pub(crate) fn copy_try_rows(
+    values: &Vector,
+    rows: &[u32],
+    out: &mut [ScalarValue],
+    out_guard: &mut eval_memory::EvalScratchGuard,
+) -> exn::Result<(), ExecError> {
+    for (i, &row) in rows.iter().enumerate() {
+        // Peel dictionaries without cloning constant payloads. NULL
+        // rows already have a typed placeholder in the recovery buffer.
+        let Some((source, index)) = values.decoded_row(i) else {
+            continue;
+        };
+        let bytes = match source {
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Utf8(s) => s.len(),
+                ScalarValue::Binary(b) => b.len(),
+                ScalarValue::Variant(v) => v.as_bytes().len(),
+                _ => 0,
+            },
+            Vector::Flat(FlatVector::Utf8 { views, .. }) => views[index].len as usize,
+            Vector::Flat(FlatVector::Binary { views, .. }) => views[index].0.len as usize,
+            Vector::Flat(FlatVector::Variant { slices, .. }) => slices[index].len as usize,
+            _ => 0,
+        };
+        out_guard
+            .try_reserve_additional(bytes)
+            .map_err(ExecError::from_vector)?;
+        out[row as usize] = source.get_scalar(index);
+    }
+    Ok(())
 }
 
 fn gather_try_result(
@@ -572,6 +669,7 @@ fn gather_try_result(
     batch: &RowVector,
     data_type: DataType,
     rows: &[u32],
+    guard: &mut eval_memory::EvalScratchGuard,
 ) -> exn::Result<Arc<Vector>, ExecError> {
     fn fill(
         expr: &Expr,
@@ -580,26 +678,30 @@ fn gather_try_result(
         out: &mut [ScalarValue],
         deadline: goose_vector::QueryDeadline,
         known_failed: bool,
+        guard: &mut eval_memory::EvalScratchGuard,
     ) -> exn::Result<(), ExecError> {
         if deadline.remaining_ms() == Some(0) {
             exn::bail!(ExecError::cancelled("Query deadline exceeded"));
         }
         if !known_failed {
+            let mark = eval_memory::held_bytes();
             match eval_on_rows(expr, batch, rows) {
                 Ok(values) => {
-                    for (idx, &row) in rows.iter().enumerate() {
-                        out[row as usize] = values.get_scalar(idx);
-                    }
+                    copy_try_rows(&values, rows, out, guard)?;
+                    drop(values);
+                    eval_memory::release_eval_bytes(eval_memory::held_bytes().saturating_sub(mark));
                     return Ok(());
                 }
-                Err(error) if error.code.is_try_recoverable() => {}
+                Err(error) if error.code.is_try_recoverable() => {
+                    eval_memory::release_eval_bytes(eval_memory::held_bytes().saturating_sub(mark))
+                }
                 Err(error) => return Err(error),
             }
         }
         if rows.len() > 1 {
             let (left, right) = rows.split_at(rows.len() / 2);
-            fill(expr, batch, left, out, deadline, false)?;
-            fill(expr, batch, right, out, deadline, false)?;
+            fill(expr, batch, left, out, deadline, false, guard)?;
+            fill(expr, batch, right, out, deadline, false, guard)?;
         }
         Ok(())
     }
@@ -613,6 +715,7 @@ fn gather_try_result(
         &mut out,
         deadline,
         rows.len() == batch.num_rows,
+        guard,
     )?;
     Vector::from_scalars(&data_type, &out)
         .map(Arc::new)

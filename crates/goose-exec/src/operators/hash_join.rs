@@ -205,10 +205,32 @@ pub(crate) struct ProbeSpec<'a> {
     pub(crate) batch_size: usize,
 }
 
+/// One admitted copy of a side's keys shared by the pipeline, collectors
+/// and recursive Grace writers. The last owner returns the charge.
+#[derive(Clone)]
+pub(crate) struct JoinKeys(pub(crate) Arc<(Vec<Expr>, MemoryReservation)>);
+
+impl std::ops::Deref for JoinKeys {
+    type Target = Vec<Expr>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.0
+    }
+}
+
+impl From<Vec<Expr>> for JoinKeys {
+    fn from(keys: Vec<Expr>) -> Self {
+        Self(Arc::new((keys, MemoryReservation::new(None, "Join keys"))))
+    }
+}
+
 /// Compact, lock-free read-only join index backed by `Lookup` (supporting direct-mapped
 /// integer keys, hashed packed 64/128-bit keys, and generic multi-column / string keys).
 pub struct HashJoinTable {
     pub build_batch: RowVector,
+    probe_programs: std::sync::OnceLock<crate::operators::exchange::KeyPrograms>,
+    probe_pool: Option<Arc<MemoryPool>>,
+    residual: crate::operators::exchange::PreparedFilter,
     pub right_col_map: Option<Vec<usize>>,
     pub(super) index: Option<Lookup>,
     pub(super) rf_reservation: Mutex<MemoryReservation>,
@@ -224,6 +246,11 @@ pub struct HashJoinTable {
 }
 
 impl HashJoinTable {
+    pub(crate) fn set_probe_pool(&mut self, pool: Option<&Arc<MemoryPool>>) {
+        self.probe_pool = pool.cloned();
+        self.residual = crate::operators::exchange::PreparedFilter::new(pool);
+    }
+
     #[cfg(test)]
     pub(crate) fn build_pool_limit(&self) -> usize {
         self._reservation.pool().unwrap().limit_bytes()

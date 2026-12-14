@@ -83,6 +83,7 @@ use crate::metrics::ExecutionProfile;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::StageExecutionSummary;
 use crate::metrics::WorkerStageSample;
+#[cfg(test)]
 use crate::operators::exchange::partition_batch;
 use crate::planner::PhysicalPlan;
 

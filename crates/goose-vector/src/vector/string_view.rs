@@ -296,6 +296,16 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
         }
     }
 
+    pub fn try_with_capacity(num_items: usize) -> exn::Result<Self, VectorError> {
+        if crate::eval_memory::is_active() {
+            let desc = num_items
+                .saturating_mul(std::mem::size_of::<V>())
+                .saturating_add(num_items.div_ceil(8));
+            crate::eval_memory::try_reserve_eval_bytes(desc)?;
+        }
+        Ok(Self::with_capacity(num_items))
+    }
+
     pub fn with_capacity_and_bytes(num_items: usize, byte_capacity: usize) -> Self {
         Self {
             views: MutableBuffer::with_capacity(num_items),
@@ -315,7 +325,8 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
             let offset = checked_vector_u32(self.current_buf.len(), "Byte view chunk")?;
             if !self.current_buf.is_empty()
                 && (offset.checked_add(len).is_none()
-                    || self.current_buf.len().saturating_add(bytes.len()) > self.chunk_size)
+                    || self.current_buf.len().saturating_add(bytes.len())
+                        > self.chunk_size.max(self.current_buf.capacity()))
             {
                 let finished = std::mem::take(&mut self.current_buf);
                 self.buffers.push(StringBuffer::from(finished));
@@ -323,14 +334,38 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
             let buf_idx = checked_vector_u32(self.buffers.len(), "Byte view buffer index")?;
             let offset = checked_vector_u32(self.current_buf.len(), "Byte view chunk")?;
             let view = StringView::try_new_out_of_line(bytes, buf_idx, offset)?;
-            let allocation = if self.current_buf.capacity() < bytes.len() {
-                self.chunk_size.max(bytes.len())
+            if crate::eval_memory::is_active() {
+                let prev_cap = self.current_buf.capacity();
+                let min_cap = self.current_buf.len().saturating_add(bytes.len());
+                if min_cap > prev_cap {
+                    let target_cap = if prev_cap == 0 {
+                        bytes.len().max(4096.min(self.chunk_size))
+                    } else {
+                        prev_cap.saturating_mul(2).min(self.chunk_size).max(min_cap)
+                    };
+                    let preferred_delta = target_cap.saturating_sub(prev_cap);
+                    let chosen_cap =
+                        if crate::eval_memory::try_reserve_eval_bytes(preferred_delta).is_ok() {
+                            target_cap
+                        } else {
+                            let min_delta = min_cap.saturating_sub(prev_cap);
+                            crate::eval_memory::try_reserve_eval_bytes(min_delta)?;
+                            min_cap
+                        };
+                    self.current_buf
+                        .try_reserve_exact(chosen_cap.saturating_sub(self.current_buf.len()))
+                        .map_err(|_| VectorError::overflow("Could not reserve byte view chunk"))?;
+                }
             } else {
-                bytes.len()
-            };
-            self.current_buf
-                .try_reserve(allocation)
-                .map_err(|_| VectorError::overflow("Could not reserve byte view chunk"))?;
+                let allocation = if self.current_buf.capacity() < bytes.len() {
+                    self.chunk_size.max(bytes.len())
+                } else {
+                    bytes.len()
+                };
+                self.current_buf
+                    .try_reserve(allocation)
+                    .map_err(|_| VectorError::overflow("Could not reserve byte view chunk"))?;
+            }
             self.current_buf.extend_from_slice(bytes);
             self.views.push(view.into());
         }
@@ -400,6 +435,10 @@ impl StringViewBuilder {
 
     pub fn with_capacity(rows: usize) -> Self {
         Self(ByteViewBuilder::with_capacity(rows))
+    }
+
+    pub fn try_with_capacity(rows: usize) -> exn::Result<Self, VectorError> {
+        ByteViewBuilder::try_with_capacity(rows).map(Self)
     }
 
     pub fn with_capacity_and_bytes(rows: usize, bytes: usize) -> Self {
@@ -477,6 +516,10 @@ impl BinaryViewBuilder {
 
     pub fn with_capacity(rows: usize) -> Self {
         Self(ByteViewBuilder::with_capacity(rows))
+    }
+
+    pub fn try_with_capacity(rows: usize) -> exn::Result<Self, VectorError> {
+        ByteViewBuilder::try_with_capacity(rows).map(Self)
     }
 
     pub fn with_capacity_and_bytes(rows: usize, bytes: usize) -> Self {

@@ -66,7 +66,139 @@ impl<'a> SpillCursor<'a> {
     }
 }
 
+impl WindowStage<'_> {
+    // Retry only row-ordered expressions. A compound expression must see the
+    // whole block so that a later operation cannot report an error first.
+    pub(super) fn eval_slices(
+        &self,
+        batch: &RowVector,
+        expr: &Expr,
+        active: Option<&SelectivityVector>,
+        memory: &mut MemoryReservation,
+        mut visit: impl FnMut(
+            &RowVector,
+            Option<&SelectivityVector>,
+            &mut MemoryReservation,
+            usize,
+        ) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        use crate::operators::sort;
+        if batch.num_rows == 0 || !self.pool.as_ref().is_some_and(|pool| pool.is_bounded()) {
+            self.check()?;
+            let base = memory.bytes();
+            return visit(batch, active, memory, base);
+        }
+        let referenced = sort::exprs_referenced_columns(std::iter::once(expr), &batch.schema);
+        let can_slice = sort::count_fallible_ops(expr, &batch.schema) <= 1;
+        let mut start = 0;
+        let mut step = batch.num_rows;
+        while start < batch.num_rows {
+            self.check()?;
+            let len = step.min(batch.num_rows - start);
+            let base = memory.bytes();
+            let mut attempt = |memory: &mut MemoryReservation| {
+                let slice;
+                let selection;
+                let (input, mask) = if len == batch.num_rows {
+                    (batch, active)
+                } else {
+                    slice = super::super::slice_referenced_columns(
+                        batch,
+                        start,
+                        len,
+                        &referenced,
+                        memory,
+                    )?;
+                    selection = active.map(|m| slice_selectivity(m, start, len));
+                    (&slice, selection.as_ref())
+                };
+                let compacted = sort::compact_dictionary_columns(
+                    input,
+                    mask,
+                    &referenced,
+                    memory,
+                    &mut input_allocations(input),
+                    None,
+                )?;
+                visit(&compacted, mask, memory, base)
+            };
+            match attempt(memory) {
+                Ok(()) => start += len,
+                Err(err) => {
+                    memory.shrink(memory.bytes().saturating_sub(base));
+                    if !can_slice || len <= 1 || err.code != ErrorCode::MemoryLimitExceeded {
+                        return Err(err);
+                    }
+                    step = len / 2;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn eval_filter(
+        &self,
+        batch: &RowVector,
+        pred: &Expr,
+        program: &PreparedFilter,
+        memory: &mut MemoryReservation,
+    ) -> exn::Result<SelectivityVector, ExecError> {
+        memory.try_grow(batch.num_rows.div_ceil(8))?;
+        let mut bits = goose_vector::MutableBitmap::with_capacity(batch.num_rows);
+        self.eval_slices(batch, pred, None, memory, |slice, _, memory, base| {
+            let _scope = memory.pool().and_then(MemoryPool::enter_eval_memory_scope);
+            let selected = program.eval(pred, slice)?;
+            for row in 0..slice.num_rows {
+                bits.push(selected.is_selected(row));
+            }
+            memory.try_resize(base)
+        })?;
+        Ok(SelectivityVector::from_bitmap(bits.freeze()))
+    }
+
+    pub(super) fn eval_value(
+        &self,
+        batch: &RowVector,
+        expr: &Expr,
+        active: Option<&SelectivityVector>,
+        memory: &mut MemoryReservation,
+        seen: &mut TableSet<usize>,
+        eval: impl Fn(&RowVector, Option<&SelectivityVector>) -> exn::Result<Arc<Vector>, ExecError>,
+    ) -> exn::Result<Arc<Vector>, ExecError> {
+        let initial = memory.bytes();
+        let mut parts = Vec::new();
+        let mut retained = seen.clone();
+        self.eval_slices(batch, expr, active, memory, |slice, mask, memory, base| {
+            let scope = memory.pool().and_then(MemoryPool::enter_eval_memory_scope);
+            let value = eval(slice, mask)?;
+            let mut added = TableSet::default();
+            let mut bytes = 0usize;
+            value.visit_allocations(&mut |id, size| {
+                if !retained.contains(&id) && added.insert(id) {
+                    bytes = bytes.saturating_add(size);
+                }
+            });
+            memory.absorb_eval_scope_resize(scope, base.saturating_add(bytes))?;
+            retained.extend(added);
+            parts.push(value);
+            Ok(())
+        })?;
+        if parts.len() == 1 {
+            *seen = retained;
+            return Ok(parts.pop().unwrap());
+        }
+        memory.try_grow(concat_workspace_bytes(&parts))?;
+        let refs = parts.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+        let joined =
+            Arc::new(Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?);
+        drop(parts);
+        memory.try_resize(initial.saturating_add(vector_bytes(&joined, seen)))?;
+        Ok(joined)
+    }
+}
+
 pub(super) struct KeyCursor<'a> {
+    compiled: CompiledKeys,
     keys: &'a [SortExpr],
     input: SpillCursor<'a>,
     values: Vec<Arc<Vector>>,
@@ -80,6 +212,7 @@ impl<'a> KeyCursor<'a> {
         keys: &'a [SortExpr],
     ) -> Self {
         Self {
+            compiled: CompiledKeys::sort(keys, &stage.input_schema),
             keys,
             input: SpillCursor::new(stage, run),
             values: Vec::new(),
@@ -95,10 +228,15 @@ impl<'a> KeyCursor<'a> {
         let (local, changed) = self.input.load(row)?;
         if changed {
             let mut allocations = input_allocations(self.input.batch());
-            for key in self.keys {
-                let value = eval_expr(&key.expr, self.input.batch())?;
-                self.memory
-                    .try_grow(vector_bytes(&value, &mut allocations))?;
+            for (index, key) in self.keys.iter().enumerate() {
+                let value = self.input.stage.eval_value(
+                    self.input.batch(),
+                    &key.expr,
+                    None,
+                    &mut self.memory,
+                    &mut allocations,
+                    |slice, _| self.compiled.eval_one(index, slice),
+                )?;
                 self.values.push(value);
             }
         }
@@ -182,8 +320,8 @@ pub(super) fn vector_bytes(value: &Vector, seen: &mut goose_ir::hash::TableSet<u
 
 pub(super) struct ValueCursor<'a> {
     input: SpillCursor<'a>,
-    expr: Option<&'a Expr>,
-    filter: Option<&'a Expr>,
+    expr: Option<(&'a Expr, &'a PreparedValue)>,
+    filter: Option<(&'a Expr, &'a PreparedFilter)>,
     values: Option<Arc<Vector>>,
     selected: Option<SelectivityVector>,
     memory: MemoryReservation,
@@ -193,8 +331,8 @@ impl<'a> ValueCursor<'a> {
     pub(super) fn new(
         stage: &'a WindowStage<'a>,
         run: &'a IndexedRun,
-        expr: Option<&'a Expr>,
-        filter: Option<&'a Expr>,
+        expr: Option<(&'a Expr, &'a PreparedValue)>,
+        filter: Option<(&'a Expr, &'a PreparedFilter)>,
     ) -> Self {
         Self {
             input: SpillCursor::new(stage, run),
@@ -215,19 +353,22 @@ impl<'a> ValueCursor<'a> {
         let (local, changed) = self.input.load(row)?;
         if changed {
             let batch = self.input.batch();
+            let stage = self.input.stage;
             self.selected = self
                 .filter
-                .map(|filter| crate::expr_eval::eval_filter(filter, batch))
+                .map(|(filter, program)| {
+                    stage.eval_filter(batch, filter, program, &mut self.memory)
+                })
                 .transpose()?;
-            if self.selected.is_some() {
-                self.memory.try_grow(batch.num_rows.div_ceil(8))?;
-            }
-            if let Some(expr) = self.expr {
-                let values =
-                    crate::expr_eval::eval_expr_with_active(expr, batch, self.selected.as_ref())?;
-                self.memory
-                    .try_grow(vector_bytes(&values, &mut input_allocations(batch)))?;
-                self.values = Some(values);
+            if let Some((expr, program)) = self.expr {
+                self.values = Some(stage.eval_value(
+                    batch,
+                    expr,
+                    self.selected.as_ref(),
+                    &mut self.memory,
+                    &mut input_allocations(batch),
+                    |slice, active| program.eval_preserving_dictionaries(expr, slice, active),
+                )?);
             }
         }
         Ok(
@@ -392,7 +533,10 @@ impl<'a, 'out> OrderedWindow<'a, 'out> {
         let mut states = stage
             .exprs
             .iter()
-            .map(|expr| FrameState::new(stage, self.run, expr, self.chunk_rows))
+            .zip(&self.run.programs)
+            .map(|(expr, programs)| {
+                FrameState::new(stage, self.run, expr, programs, self.chunk_rows)
+            })
             .collect::<exn::Result<Vec<_>, ExecError>>()?;
         let mut current = partition.start;
         let mut peer = current..current;

@@ -20,6 +20,7 @@ mod unordered;
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
@@ -38,10 +39,12 @@ use super::ordering::comparator;
 use super::ordering::concat_batches;
 use crate::config::ExecutionConfig;
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::estimate_batches_bytes;
+use crate::operators::exchange::CompiledKeys;
+use crate::operators::exchange::PreparedFilter;
+use crate::operators::exchange::PreparedValue;
 use crate::operators::filter::FilterOp;
 use crate::operators::hash_agg::AggSlot;
 use crate::operators::hash_agg::AggSpec;
@@ -109,9 +112,107 @@ pub(crate) fn execute_batches(
     execute_batches_with_pool(batches, input, exprs, limit, schema, config, None)
 }
 
+#[derive(Default)]
+struct WindowKeys(OnceLock<Vec<PreparedValue>>);
+
+impl WindowKeys {
+    fn key_expr(expr: &WindowExpr, index: usize) -> &Expr {
+        let partitions = expr.partition_by.len();
+        if index < partitions {
+            &expr.partition_by[index]
+        } else {
+            &expr.order_by[index - partitions].expr
+        }
+    }
+
+    fn get(&self, expr: &WindowExpr) -> &[PreparedValue] {
+        self.0.get_or_init(|| {
+            let count = expr.partition_by.len() + expr.order_by.len();
+            (0..count).map(|_| PreparedValue::default()).collect()
+        })
+    }
+
+    fn eval_value(
+        &self,
+        expr: &WindowExpr,
+        index: usize,
+        batch: &RowVector,
+    ) -> exn::Result<Arc<Vector>, ExecError> {
+        self.get(expr)[index].eval(Self::key_expr(expr, index), batch, batch.selection.as_ref())
+    }
+
+    fn eval(
+        &self,
+        expr: &WindowExpr,
+        batch: &RowVector,
+    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+        let count = expr.partition_by.len() + expr.order_by.len();
+        (0..count)
+            .map(|i| self.eval_value(expr, i, batch))
+            .collect()
+    }
+
+    fn eval_one(
+        &self,
+        expr: &WindowExpr,
+        index: usize,
+        batch: &RowVector,
+    ) -> exn::Result<FlatVector, ExecError> {
+        Ok(self.eval_value(expr, index, batch)?.to_flat())
+    }
+
+    fn evaluate(
+        &self,
+        first: &WindowExpr,
+        parallel: Option<(&MorselThreadPool, usize)>,
+        evaluate: impl Fn(usize) -> exn::Result<FlatVector, ExecError> + Sync,
+        mut admit: impl FnMut(&FlatVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(Vec<FlatVector>, Vec<FlatVector>), ExecError> {
+        let partitions = first.partition_by.len();
+        let count = partitions + first.order_by.len();
+        if count == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let Some((pool, workers)) = parallel else {
+            let mut keys = Vec::with_capacity(count);
+            for i in 0..count {
+                let col = evaluate(i)?;
+                admit(&col)?;
+                keys.push(col);
+            }
+            let ordering = keys.split_off(partitions);
+            return Ok((keys, ordering));
+        };
+        // Map preserves input order. Each key also collects its chunks in order,
+        // so scheduling cannot change which key or chunk reports an error.
+        let mut keys = if count == 1 {
+            vec![evaluate(0)?]
+        } else {
+            pool.map(count, workers, evaluate)
+                .into_iter()
+                .collect::<exn::Result<Vec<_>, _>>()?
+        };
+        for col in &keys {
+            admit(col)?;
+        }
+        let ordering = keys.split_off(partitions);
+        Ok((keys, ordering))
+    }
+}
+
+// A local rank prefix may evaluate later partition operations before
+// earlier ones have seen rows owned by other batches or drivers.
+fn competing_partition_keys(keys: &[Expr], schema: &Schema) -> bool {
+    keys.iter()
+        .map(|key| super::sort::count_fallible_ops(key, schema))
+        .sum::<usize>()
+        > 1
+}
+
 /// Reduces each driver's output before the window input buffer takes ownership.
 #[derive(Clone)]
 pub(crate) struct RankPrefix {
+    keys: Arc<WindowKeys>,
     exprs: Arc<[WindowExpr]>,
     limit: usize,
     function: WindowFunc,
@@ -125,6 +226,7 @@ impl RankPrefix {
         }
         Some(Self {
             limit,
+            keys: Default::default(),
             function: WindowExpr::prefix_function(exprs)?,
             exprs: exprs.into(),
         })
@@ -150,10 +252,14 @@ impl DriverRankPrefix {
         pool: Option<&Arc<MemoryPool>>,
     ) -> exn::Result<RowVector, ExecError> {
         let prefix = &self.prefix;
+        if competing_partition_keys(&prefix.exprs[0].partition_by, &batch.schema) {
+            return Ok(batch);
+        }
         let batch = if prefix.exprs.len() == 1 && prefix.function == WindowFunc::Rank {
-            rank_cutoffs::filter(
+            rank_cutoffs::filter_compiled(
                 batch,
                 &prefix.exprs[0],
+                &prefix.keys,
                 prefix.limit,
                 pool,
                 &mut self.cutoffs,
@@ -165,9 +271,9 @@ impl DriverRankPrefix {
         if batch.active_rows() <= prefix.limit {
             return Ok(batch);
         }
-        let candidates = streaming_bounded_rank_prefilter(
+        let candidates = prefilter_with_keys(
             std::slice::from_ref(&batch),
-            &prefix.exprs[0],
+            (&prefix.exprs[0], &prefix.keys),
             &prefix.exprs,
             prefix.limit,
             prefix.function,
@@ -185,6 +291,190 @@ impl DriverRankPrefix {
 fn streaming_bounded_rank_prefilter(
     batches: &[RowVector],
     first: &WindowExpr,
+    exprs: &[WindowExpr],
+    k: usize,
+    bound_func: WindowFunc,
+    workers: usize,
+    memory_pool: Option<&Arc<MemoryPool>>,
+) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
+    prefilter_with_keys(
+        batches,
+        (first, &WindowKeys::default()),
+        exprs,
+        k,
+        bound_func,
+        workers,
+        memory_pool,
+    )
+}
+
+fn constant_payload_bytes(vec: &Vector) -> usize {
+    let Vector::Constant(c) = vec else {
+        return 0;
+    };
+    match &c.value {
+        ScalarValue::Utf8(s) if s.len() > 12 => s.len(),
+        ScalarValue::Binary(b) if b.len() > 12 => b.len(),
+        ScalarValue::Variant(v) => v.as_bytes().len(),
+        _ => 0,
+    }
+}
+
+pub(crate) fn peeled_constant_payload_bytes(mut vec: &Vector) -> usize {
+    while let Vector::Dictionary(dict) = vec {
+        vec = &dict.values;
+    }
+    constant_payload_bytes(vec)
+}
+
+pub(crate) fn flatten_workspace_bytes(vec: &Vector) -> usize {
+    match vec {
+        Vector::Flat(_) => 0,
+        Vector::Constant(c) => {
+            let desc = super::sort::descriptor_bytes(&c.value.data_type(), c.len);
+            let nulls = if c.value.is_null() {
+                c.len.div_ceil(8)
+            } else {
+                0
+            };
+            desc.saturating_add(nulls)
+                .saturating_add(constant_payload_bytes(vec))
+        }
+        Vector::Dictionary(_) => vec.dictionary_decode_bytes(vec.len().div_ceil(8)),
+    }
+}
+
+pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
+    if parts.is_empty() {
+        return 0;
+    }
+    let total_len: usize = parts.iter().map(|p| p.len()).sum();
+    let ty = parts[0].data_type();
+    if let Vector::Constant(first) = parts[0].as_ref()
+        && parts
+            .iter()
+            .all(|p| matches!(p.as_ref(), Vector::Constant(c) if first.same_value(c)))
+    {
+        // Cloning a scalar copies even a string that would fit in a flat view.
+        return match &first.value {
+            ScalarValue::Utf8(s) => s.len(),
+            ScalarValue::Binary(b) => b.len(),
+            _ => constant_payload_bytes(&parts[0]),
+        };
+    }
+    if let Vector::Dictionary(first) = parts[0].as_ref()
+        && parts.iter().all(|p| matches!(p.as_ref(), Vector::Dictionary(d) if Arc::ptr_eq(&first.values, &d.values)))
+    {
+        return total_len.saturating_mul(size_of::<u32>()).saturating_add(total_len.div_ceil(8));
+    }
+    let desc = super::sort::descriptor_bytes(&ty, total_len);
+    let any_null = parts.iter().any(|p| p.may_have_nulls());
+    let nulls = if any_null { total_len.div_ceil(8) } else { 0 };
+    let peak_part_flat = parts
+        .iter()
+        .map(|p| {
+            let flat = flatten_workspace_bytes(p);
+            // Byte-view concat retains these copies in the output slabs
+            // accounted for below. Only descriptors are temporary.
+            if matches!(ty, goose_ir::DataType::Utf8 | goose_ir::DataType::Binary) {
+                flat.saturating_sub(peeled_constant_payload_bytes(p))
+            } else {
+                flat
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    if ty == goose_ir::DataType::Variant {
+        // `VariantVectorBuilder::finish` copies its arena once during finalization.
+        let variant_payload = parts
+            .iter()
+            .fold(0usize, |n, p| n.saturating_add(p.decoded_bytes()));
+        return desc
+            .saturating_add(nulls)
+            .saturating_add(variant_payload.saturating_mul(3))
+            .saturating_add(peak_part_flat);
+    }
+    // Byte-view concatenation remaps every source buffer, even if only
+    // one view in the branch is selected. Include mapping, backing Vec
+    // growth and the identity table with spare buckets during a rehash.
+    let mut remap = 0usize;
+    if matches!(ty, goose_ir::DataType::Utf8 | goose_ir::DataType::Binary) {
+        let per_buffer = size_of::<u32>()
+            + 4 * size_of::<goose_vector::StringBuffer>()
+            + 4 * (size_of::<((usize, usize), u32)>() + 1);
+        for part in parts {
+            let mut inner = part.as_ref();
+            while let Vector::Dictionary(dict) = inner {
+                inner = &dict.values;
+            }
+            let count = match inner {
+                Vector::Flat(
+                    FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. },
+                ) => buffers.len(),
+                _ => usize::from(constant_payload_bytes(inner) != 0),
+            };
+            remap = remap.saturating_add(count.saturating_mul(per_buffer));
+        }
+    }
+    let const_payload: usize = parts.iter().map(|p| peeled_constant_payload_bytes(p)).sum();
+    desc.saturating_add(nulls)
+        .saturating_add(remap)
+        .saturating_add(const_payload)
+        .saturating_add(peak_part_flat)
+}
+
+// Keep physical column indices stable without cloning unrelated broadcasts.
+pub(super) fn slice_referenced_columns(
+    batch: &RowVector,
+    start: usize,
+    len: usize,
+    referenced: &[bool],
+    memory: &mut MemoryReservation,
+) -> exn::Result<RowVector, ExecError> {
+    if len == batch.num_rows {
+        return Ok(batch.clone());
+    }
+    let mut columns = Vec::with_capacity(batch.columns.len());
+    for (col, &used) in batch.columns.iter().zip(referenced) {
+        columns.push(Arc::new(if used {
+            memory.try_grow(constant_payload_bytes(col))?;
+            col.slice(start, len)
+        } else {
+            Vector::new_null(col.data_type(), len)
+        }));
+    }
+    Ok(RowVector {
+        schema: batch.schema.clone(),
+        columns,
+        num_rows: len,
+        selection: batch
+            .selection
+            .as_ref()
+            .map(|s| s.slice(start, len))
+            .filter(|s| !s.is_all_selected()),
+    })
+}
+
+fn slice_selectivity(
+    sel: &goose_vector::SelectivityVector,
+    start: usize,
+    len: usize,
+) -> goose_vector::SelectivityVector {
+    if sel.is_all_selected() {
+        return goose_vector::SelectivityVector::all(len);
+    }
+    let mut bits = goose_vector::MutableBitmap::new_all_unset(len);
+    for i in 0..len {
+        if sel.is_selected(start + i) {
+            bits.set(i);
+        }
+    }
+    goose_vector::SelectivityVector::from_bitmap(bits.freeze())
+}
+
+fn prefilter_with_keys(
+    batches: &[RowVector],
+    (first, programs): (&WindowExpr, &WindowKeys),
     exprs: &[WindowExpr],
     k: usize,
     bound_func: WindowFunc,
@@ -222,29 +512,117 @@ fn streaming_bounded_rank_prefilter(
                     fallback.store(true, Relaxed);
                     return Ok(None);
                 }
-                let partition = first
-                    .partition_by
-                    .iter()
-                    .map(|e| eval_expr(e, batch).map(|v| v.to_flat()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let ordering = first
-                    .order_by
-                    .iter()
-                    .map(|s| eval_expr(&s.expr, batch).map(|v| v.to_flat()))
-                    .collect::<Result<Vec<_>, _>>()?;
                 let mut allocations = goose_ir::hash::TableSet::default();
-                let mut key_bytes = 0usize;
-                for col in partition.iter().chain(&ordering) {
-                    col.visit_allocations(&mut |id, bytes| {
-                        if allocations.insert(id) {
-                            key_bytes = key_bytes.saturating_add(bytes);
+                batch.visit_allocations(|id, _| {
+                    allocations.insert(id);
+                });
+                let bounded = memory_pool.is_some_and(|p| p.is_bounded());
+                let (partition, ordering) = if bounded {
+                    let count = first.partition_by.len() + first.order_by.len();
+                    let mut all_keys = Vec::with_capacity(count);
+                    let mut oom = false;
+                    for index in 0..count {
+                        let key_expr = WindowKeys::key_expr(first, index);
+                        let referenced = super::sort::exprs_referenced_columns(
+                            std::iter::once(key_expr),
+                            &batch.schema,
+                        );
+                        let base = scratch.bytes();
+                        let mut temp_seen = allocations.clone();
+                        let compacted = match super::sort::compact_dictionary_columns(
+                            batch,
+                            batch.selection.as_ref(),
+                            &referenced,
+                            &mut scratch,
+                            &mut temp_seen,
+                            None,
+                        ) {
+                            Ok(c) => c,
+                            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                                oom = true;
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let eval_scope =
+                            scratch.pool().and_then(MemoryPool::enter_eval_memory_scope);
+                        let val = match programs.get(first)[index].eval_preserving_dictionaries(
+                            key_expr,
+                            &compacted,
+                            compacted.selection.as_ref(),
+                        ) {
+                            Ok(v) => v,
+                            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                                oom = true;
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let mut extra = 0usize;
+                        val.visit_allocations(&mut |id, bytes| {
+                            if temp_seen.insert(id) {
+                                extra = extra.saturating_add(bytes);
+                            }
+                        });
+                        if let Err(err) = scratch.absorb_eval_scope(eval_scope, extra) {
+                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                                oom = true;
+                                break;
+                            }
+                            return Err(err);
                         }
-                    });
-                }
-                if scratch.try_grow(key_bytes).is_err() {
-                    fallback.store(true, Relaxed);
-                    return Ok(None);
-                }
+                        if let Err(err) = scratch.try_grow(flatten_workspace_bytes(&val)) {
+                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                                oom = true;
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        let flat = val.try_to_flat_shared().map_err(ExecError::from_vector)?;
+                        let mut retained = 0usize;
+                        flat.visit_allocations(&mut |id, bytes| {
+                            if allocations.insert(id) {
+                                retained = retained.saturating_add(bytes);
+                            }
+                        });
+                        if let Err(err) = scratch.try_resize(base.saturating_add(retained)) {
+                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                                oom = true;
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        all_keys.push(flat);
+                    }
+                    if oom {
+                        fallback.store(true, Relaxed);
+                        return Ok(None);
+                    }
+                    let ordering = all_keys.split_off(first.partition_by.len());
+                    (all_keys, ordering)
+                } else {
+                    match programs.evaluate(
+                        first,
+                        None,
+                        |index| programs.eval_one(first, index, batch),
+                        |col| {
+                            let mut new_bytes = 0usize;
+                            col.visit_allocations(&mut |id, bytes| {
+                                if allocations.insert(id) {
+                                    new_bytes = new_bytes.saturating_add(bytes);
+                                }
+                            });
+                            scratch.try_grow(new_bytes)
+                        },
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                            fallback.store(true, Relaxed);
+                            return Ok(None);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
                 let hashes = if keys::is_single_int(&partition) {
                     Vec::new()
                 } else {
@@ -431,16 +809,20 @@ fn execute_charged(
         .iter()
         .map(|b| b.active_rows())
         .sum();
+    let programs = WindowKeys::default();
     let mut prefiltered = if let (
         Some(k),
         Some(bf @ (WindowFunc::Rank | WindowFunc::RowNumber | WindowFunc::DenseRank)),
     ) = (limit, bound_func)
     {
         let src = dense.as_deref().unwrap_or(input_batches.as_slice());
-        if src.len() >= 2 && raw_rows >= k.saturating_mul(16).max(8_192) {
-            streaming_bounded_rank_prefilter(
+        if src.len() >= 2
+            && raw_rows >= k.saturating_mul(16).max(8_192)
+            && !competing_partition_keys(&first.partition_by, input)
+        {
+            prefilter_with_keys(
                 src,
-                first,
+                (first, &programs),
                 exprs,
                 k,
                 bf,
@@ -650,52 +1032,321 @@ fn execute_charged(
     }
     u32::try_from(n).map_err(|_| ExecError::internal("Window input exceeds vector row limit"))?;
     let eval_workers = MorselThreadPool::effective_workers(n, 16, workers);
-    let evaluate = |e: &Expr| -> exn::Result<FlatVector, ExecError> {
-        if eval_workers <= 1 || matches!(e, Expr::Column { .. } | Expr::Literal(_)) {
-            return Ok(eval_expr(e, &batch)?.to_flat());
-        }
-        let chunk = n.div_ceil(eval_workers).max(8192);
-        let parts = pool
-            .map(n.div_ceil(chunk), eval_workers, |i| {
-                eval_expr(e, &batch.slice(i * chunk, chunk.min(n - i * chunk)))
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Vector::concat(
-            &parts[0].data_type(),
-            &parts.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
-        )
-        .map_err(ExecError::from_vector)?
-        .to_flat())
-    };
-    let keys = pool
-        .map(first.partition_by.len(), workers, |i| {
-            evaluate(&first.partition_by[i])
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-    let ordering = pool
-        .map(first.order_by.len(), workers, |i| {
-            evaluate(&first.order_by[i].expr)
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
+    let bounded = reservation.pool().is_some_and(|p| p.is_bounded());
     let mut allocations = goose_ir::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         allocations.insert(id);
     });
-    let mut charge_vector = |column: &FlatVector| -> exn::Result<(), ExecError> {
-        let mut new_bytes = 0usize;
-        column.visit_allocations(&mut |id, bytes| {
+    let eval_chunked_unbounded =
+        |e: &Expr, program: &PreparedValue| -> exn::Result<FlatVector, ExecError> {
+            if eval_workers <= 1
+                || matches!(e, Expr::Column { .. } | Expr::Literal(_))
+                || super::sort::count_fallible_ops(e, &batch.schema) > 1
+            {
+                return Ok(program.eval(e, &batch, None)?.to_flat());
+            }
+            let chunk = n.div_ceil(eval_workers).max(8192);
+            let chunks = n.div_ceil(chunk);
+            let eval_chunk =
+                |i: usize| program.eval(e, &batch.slice(i * chunk, chunk.min(n - i * chunk)), None);
+            let parts = pool
+                .map(chunks, eval_workers, eval_chunk)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Vector::concat(
+                &parts[0].data_type(),
+                &parts.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            )
+            .map_err(ExecError::from_vector)?
+            .to_flat())
+        };
+    let eval_chunked_bounded = |e: &Expr,
+                                program: &PreparedValue,
+                                active: Option<&goose_vector::SelectivityVector>,
+                                reservation: &mut MemoryReservation,
+                                allocations: &mut goose_ir::hash::TableSet<usize>|
+     -> exn::Result<FlatVector, ExecError> {
+        let base = reservation.bytes();
+        let referenced = super::sort::exprs_referenced_columns(std::iter::once(e), &batch.schema);
+        let mut temp_seen = allocations.clone();
+        let can_slice = super::sort::count_fallible_ops(e, &batch.schema) <= 1;
+        let out = if matches!(e, Expr::Column { .. } | Expr::Literal(_)) || n <= 1 || !can_slice {
+            let compacted = super::sort::compact_dictionary_columns(
+                &batch,
+                active,
+                &referenced,
+                reservation,
+                &mut temp_seen,
+                None,
+            )?;
+            let eval_scope = reservation
+                .pool()
+                .and_then(MemoryPool::enter_eval_memory_scope);
+            let val = program.eval_preserving_dictionaries(e, &compacted, active)?;
+            let mut extra = 0usize;
+            val.visit_allocations(&mut |id, bytes| {
+                if temp_seen.insert(id) {
+                    extra = extra.saturating_add(bytes);
+                }
+            });
+            reservation.absorb_eval_scope(eval_scope, extra)?;
+            reservation.try_grow(flatten_workspace_bytes(&val))?;
+            val.try_to_flat_shared().map_err(ExecError::from_vector)?
+        } else {
+            let mut parts: Vec<Arc<Vector>> = Vec::new();
+            let mut start = 0usize;
+            let mut step = if eval_workers <= 1 {
+                n.clamp(1, 8192)
+            } else {
+                n.div_ceil(eval_workers).max(8192)
+            };
+            let mut compacted_added = Vec::new();
+            let mut part_added = Vec::new();
+            while start < n {
+                check_cancelled()?;
+                let len = step.min(n - start);
+                let slice_base = reservation.bytes();
+                let slice = slice_referenced_columns(&batch, start, len, &referenced, reservation)?;
+                let slice_active_owned = active.map(|sel| slice_selectivity(sel, start, len));
+                let slice_active = slice_active_owned.as_ref();
+                compacted_added.clear();
+                let compacted = match super::sort::compact_dictionary_columns(
+                    &slice,
+                    slice_active,
+                    &referenced,
+                    reservation,
+                    &mut temp_seen,
+                    Some(&mut compacted_added),
+                ) {
+                    Ok(c) => c,
+                    Err(err)
+                        if can_slice
+                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                            && len > 1 =>
+                    {
+                        for id in compacted_added.drain(..) {
+                            temp_seen.remove(&id);
+                        }
+                        reservation.shrink(reservation.bytes().saturating_sub(slice_base));
+                        step = (len / 2).max(1);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let eval_scope = reservation
+                    .pool()
+                    .and_then(MemoryPool::enter_eval_memory_scope);
+                let part = match program.eval_preserving_dictionaries(e, &compacted, slice_active) {
+                    Ok(v) => v,
+                    Err(err)
+                        if can_slice
+                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                            && len > 1 =>
+                    {
+                        drop(eval_scope);
+                        drop(compacted);
+                        for id in compacted_added.drain(..) {
+                            temp_seen.remove(&id);
+                        }
+                        reservation.shrink(reservation.bytes().saturating_sub(slice_base));
+                        step = (len / 2).max(1);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                drop(compacted);
+                for id in compacted_added.drain(..) {
+                    temp_seen.remove(&id);
+                }
+                part_added.clear();
+                let mut part_retained = 0usize;
+                part.visit_allocations(&mut |id, bytes| {
+                    if !temp_seen.contains(&id) && !part_added.contains(&id) {
+                        part_added.push(id);
+                        part_retained = part_retained.saturating_add(bytes);
+                    }
+                });
+                if let Err(err) = reservation
+                    .absorb_eval_scope_resize(eval_scope, slice_base.saturating_add(part_retained))
+                {
+                    if can_slice && err.code == goose_ir::ErrorCode::MemoryLimitExceeded && len > 1
+                    {
+                        drop(part);
+                        reservation.shrink(reservation.bytes().saturating_sub(slice_base));
+                        step = (len / 2).max(1);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                temp_seen.extend(part_added.drain(..));
+                parts.push(part);
+                start += len;
+                step = len;
+            }
+            if parts.len() == 1 {
+                let only = parts.pop().unwrap();
+                reservation.try_grow(flatten_workspace_bytes(&only))?;
+                only.try_to_flat_shared().map_err(ExecError::from_vector)?
+            } else {
+                reservation.try_grow(concat_workspace_bytes(&parts))?;
+                let refs: Vec<&Vector> = parts.iter().map(AsRef::as_ref).collect();
+                let joined =
+                    Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?;
+                drop(parts);
+                reservation.try_grow(flatten_workspace_bytes(&joined))?;
+                joined
+                    .try_to_flat_shared()
+                    .map_err(ExecError::from_vector)?
+            }
+        };
+        let mut retained = 0usize;
+        out.visit_allocations(&mut |id, bytes| {
             if allocations.insert(id) {
-                new_bytes = new_bytes.saturating_add(bytes);
+                retained = retained.saturating_add(bytes);
             }
         });
-        reservation.try_grow(new_bytes)
+        reservation.try_resize(base.saturating_add(retained))?;
+        Ok(out)
     };
-    for column in keys.iter().chain(&ordering) {
-        charge_vector(column)?;
-    }
+    let (keys, ordering) = if bounded {
+        let partitions = first.partition_by.len();
+        let count = partitions + first.order_by.len();
+        let mut all_keys = Vec::with_capacity(count);
+        for index in 0..count {
+            let col = eval_chunked_bounded(
+                WindowKeys::key_expr(first, index),
+                &programs.get(first)[index],
+                None,
+                reservation,
+                &mut allocations,
+            )?;
+            all_keys.push(col);
+        }
+        let ordering = all_keys.split_off(partitions);
+        (all_keys, ordering)
+    } else {
+        let evaluate_key = |index: usize| -> exn::Result<FlatVector, ExecError> {
+            eval_chunked_unbounded(
+                WindowKeys::key_expr(first, index),
+                &programs.get(first)[index],
+            )
+        };
+        let mut charge_vector = |column: &FlatVector| -> exn::Result<(), ExecError> {
+            let mut new_bytes = 0usize;
+            column.visit_allocations(&mut |id, bytes| {
+                if allocations.insert(id) {
+                    new_bytes = new_bytes.saturating_add(bytes);
+                }
+            });
+            reservation.try_grow(new_bytes)
+        };
+        let parallel = (workers > 1).then_some((pool.as_ref(), workers));
+        programs.evaluate(first, parallel, evaluate_key, &mut charge_vector)?
+    };
+    let eval_filter_chunked_bounded =
+        |pred: &Expr,
+         program: &PreparedFilter,
+         reservation: &mut MemoryReservation,
+         allocations: &goose_ir::hash::TableSet<usize>|
+         -> exn::Result<goose_vector::SelectivityVector, ExecError> {
+            let base = reservation.bytes();
+            let can_slice = super::sort::count_fallible_ops(pred, &batch.schema) <= 1;
+            let referenced =
+                super::sort::exprs_referenced_columns(std::iter::once(pred), &batch.schema);
+            let mut temp_seen = allocations.clone();
+            if n <= 1 || !can_slice {
+                let compacted = super::sort::compact_dictionary_columns(
+                    &batch,
+                    None,
+                    &referenced,
+                    reservation,
+                    &mut temp_seen,
+                    None,
+                )?;
+                let eval_scope = reservation
+                    .pool()
+                    .and_then(MemoryPool::enter_eval_memory_scope);
+                let sel = program.eval(pred, &compacted)?;
+                drop(compacted);
+                reservation
+                    .absorb_eval_scope_resize(eval_scope, base.saturating_add(n.div_ceil(8)))?;
+                return Ok(sel);
+            }
+            let mut bits = goose_vector::MutableBitmap::with_capacity(n);
+            let bitmap_bytes = n.div_ceil(8);
+            reservation.try_grow(bitmap_bytes)?;
+            let out_base = reservation.bytes();
+            let mut start = 0usize;
+            let mut step = if eval_workers <= 1 {
+                n.clamp(1, 8192)
+            } else {
+                n.div_ceil(eval_workers).max(8192)
+            };
+            let mut compacted_added = Vec::new();
+            while start < n {
+                check_cancelled()?;
+                let len = step.min(n - start);
+                let slice_base = reservation.bytes();
+                let slice = slice_referenced_columns(&batch, start, len, &referenced, reservation)?;
+                compacted_added.clear();
+                let compacted = match super::sort::compact_dictionary_columns(
+                    &slice,
+                    None,
+                    &referenced,
+                    reservation,
+                    &mut temp_seen,
+                    Some(&mut compacted_added),
+                ) {
+                    Ok(c) => c,
+                    Err(err)
+                        if can_slice
+                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                            && len > 1 =>
+                    {
+                        for id in compacted_added.drain(..) {
+                            temp_seen.remove(&id);
+                        }
+                        reservation.shrink(reservation.bytes().saturating_sub(slice_base));
+                        step = (len / 2).max(1);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let eval_scope = reservation
+                    .pool()
+                    .and_then(MemoryPool::enter_eval_memory_scope);
+                let sel = match program.eval(pred, &compacted) {
+                    Ok(s) => s,
+                    Err(err)
+                        if can_slice
+                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                            && len > 1 =>
+                    {
+                        drop(eval_scope);
+                        drop(compacted);
+                        for id in compacted_added.drain(..) {
+                            temp_seen.remove(&id);
+                        }
+                        reservation.shrink(reservation.bytes().saturating_sub(slice_base));
+                        step = (len / 2).max(1);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                drop(eval_scope);
+                drop(compacted);
+                for id in compacted_added.drain(..) {
+                    temp_seen.remove(&id);
+                }
+                reservation.shrink(reservation.bytes().saturating_sub(out_base));
+                for i in 0..len {
+                    bits.push(sel.is_selected(i));
+                }
+                start += len;
+                step = len;
+            }
+            Ok(goose_vector::SelectivityVector::from_bitmap(bits.freeze()))
+        };
     let compare = comparator(&ordering, &first.order_by);
     let mut prepared = Vec::with_capacity(exprs.len());
     for expr in exprs {
@@ -720,23 +1371,67 @@ fn execute_charged(
         let selected = expr
             .filter
             .as_ref()
-            .map(|pred| crate::expr_eval::eval_filter(pred, &batch))
+            .map(|pred| {
+                if bounded {
+                    eval_filter_chunked_bounded(
+                        pred,
+                        &PreparedFilter::default(),
+                        reservation,
+                        &allocations,
+                    )
+                } else {
+                    PreparedFilter::default().eval(pred, &batch)
+                }
+            })
             .transpose()?;
         let values = expr
             .args
             .first()
             .map(|arg| {
-                if let Some(selected) = &selected {
-                    crate::expr_eval::eval_expr_with_active(arg, &batch, Some(selected))
+                if bounded {
+                    eval_chunked_bounded(
+                        arg,
+                        &PreparedValue::default(),
+                        selected.as_ref(),
+                        reservation,
+                        &mut allocations,
+                    )
+                } else if let Some(selected) = &selected {
+                    PreparedValue::default()
+                        .eval(arg, &batch, Some(selected))
                         .map(|v| v.to_flat())
                 } else {
-                    evaluate(arg)
+                    eval_chunked_unbounded(arg, &PreparedValue::default())
                 }
             })
             .transpose()?;
-        let offsets = expr.args.get(1).map(evaluate).transpose()?;
-        for column in values.iter().chain(&offsets) {
-            charge_vector(column)?;
+        let offsets = expr
+            .args
+            .get(1)
+            .map(|arg| {
+                if bounded {
+                    eval_chunked_bounded(
+                        arg,
+                        &PreparedValue::default(),
+                        None,
+                        reservation,
+                        &mut allocations,
+                    )
+                } else {
+                    eval_chunked_unbounded(arg, &PreparedValue::default())
+                }
+            })
+            .transpose()?;
+        if !bounded {
+            for column in values.iter().chain(&offsets) {
+                let mut new_bytes = 0usize;
+                column.visit_allocations(&mut |id, bytes| {
+                    if allocations.insert(id) {
+                        new_bytes = new_bytes.saturating_add(bytes);
+                    }
+                });
+                reservation.try_grow(new_bytes)?;
+            }
         }
         prepared.push(PreparedWindow {
             expr,
@@ -1288,6 +1983,442 @@ mod prefilter_tests {
             }
         }
         counts
+    }
+
+    #[test]
+    fn independent_window_keys_use_driver_pool_and_report_errors_in_key_order() {
+        use goose_ir::BinaryOp;
+        use goose_ir::binary;
+        use goose_ir::cast;
+        use goose_ir::lit;
+
+        let pool = MorselThreadPool::new(4);
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Int64, false)]));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(
+                ScalarValue::Int64(0),
+                16_384,
+            ))],
+        )
+        .unwrap();
+        assert_eq!(
+            MorselThreadPool::effective_workers(batch.num_rows, 16, 4),
+            1
+        );
+        let expr = WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![
+                col("d").add(lit(1_i64)),
+                binary(lit(1_i64), BinaryOp::IntDiv, col("d")),
+            ],
+            order_by: vec![
+                SortExpr::new(cast(lit("bad"), DataType::Int64), true, false),
+                SortExpr::new(col("d"), true, true),
+            ],
+            filter: None,
+            frame: None,
+            output_name: "rn".into(),
+            data_type: DataType::Int64,
+        };
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let keys = WindowKeys::default();
+        let err = keys
+            .evaluate(
+                &expr,
+                Some((&pool, 4)),
+                |index| {
+                    assert!(crate::pool::current_pipeline_driver().is_some());
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    keys.eval_one(&expr, index, &batch)
+                },
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(calls.into_inner(), 4);
+        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+    }
+
+    #[test]
+    fn bounded_window_keys_evaluate_sequentially_and_admit_incrementally() {
+        use goose_ir::ScalarFunc;
+        use goose_ir::cast;
+        use goose_ir::lit;
+        use goose_ir::scalar_fn;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let values = vec![ScalarValue::Utf8("abcd".to_owned()); 4_096];
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
+            )],
+        )
+        .unwrap();
+        let repeat = |n: i64| scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(n)]);
+        let len_repeat = |n: i64| scalar_fn(ScalarFunc::Length, vec![repeat(n)]);
+        let expr = WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![
+                SortExpr::new(len_repeat(383), true, false),
+                SortExpr::new(len_repeat(384), true, false),
+            ],
+            filter: None,
+            frame: None,
+            output_name: "rn".into(),
+            data_type: DataType::Int64,
+        };
+        let mem = MemoryPool::new(8 << 20);
+        let mut charge = MemoryReservation::new(Some(mem.clone()), "Window keys");
+        let programs = WindowKeys::default();
+        let (keys, ordering) = programs
+            .evaluate(
+                &expr,
+                None,
+                |index| programs.eval_one(&expr, index, &batch),
+                |column| {
+                    let mut bytes = 0usize;
+                    column.visit_allocations(&mut |_, b| bytes += b);
+                    charge.try_grow(bytes)
+                },
+            )
+            .unwrap();
+        assert!(keys.is_empty() && ordering.len() == 2);
+        assert_eq!(ordering[0].get_scalar(0), ScalarValue::Int32(1532));
+        assert_eq!(ordering[1].get_scalar(0), ScalarValue::Int32(1536));
+        assert!(
+            programs
+                .get(&expr)
+                .iter()
+                .all(|key| key.compiled().unwrap().len() == 1)
+        );
+        drop(ordering);
+        charge.clear();
+
+        // When key 0's output fills the tight pool, key 1 is rejected before key 2 runs.
+        let tight = MemoryPool::new(2 << 20);
+        let mut tight_charge = MemoryReservation::new(Some(tight.clone()), "Window keys");
+        let oom_expr = WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![
+                SortExpr::new(repeat(100), true, false),
+                SortExpr::new(repeat(101), true, false),
+                SortExpr::new(cast(lit("bad"), DataType::Int64), true, false),
+            ],
+            filter: None,
+            frame: None,
+            output_name: "rn".into(),
+            data_type: DataType::Int64,
+        };
+        let oom_programs = WindowKeys::default();
+        let err = oom_programs
+            .evaluate(
+                &oom_expr,
+                None,
+                |index| oom_programs.eval_one(&oom_expr, index, &batch),
+                |column| {
+                    let mut bytes = 0usize;
+                    column.visit_allocations(&mut |_, b| bytes += b);
+                    tight_charge.try_grow(bytes)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert!(oom_programs.get(&oom_expr)[2].compiled().is_none());
+        drop(tight_charge);
+        assert_eq!(tight.reserved_bytes(), 0);
+
+        // Rank prefilter also admits keys incrementally and abandons prefiltering before key 2
+        // runs.
+        let prefilter_pool = MemoryPool::new(2 << 20);
+        let prefilter_programs = WindowKeys::default();
+        let reduced = prefilter_with_keys(
+            std::slice::from_ref(&batch),
+            (&oom_expr, &prefilter_programs),
+            std::slice::from_ref(&oom_expr),
+            1,
+            WindowFunc::RowNumber,
+            1,
+            Some(&prefilter_pool),
+        )
+        .unwrap();
+        assert!(reduced.is_none());
+        assert!(prefilter_programs.get(&oom_expr)[2].compiled().is_none());
+        drop(prefilter_programs);
+        assert_eq!(prefilter_pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn masked_chunks_and_untyped_nulls_include_flattened_storage() {
+        let mask = goose_vector::Bitmap::from_bools(&[true, false]);
+        let parts: Vec<_> = (0..8)
+            .map(|_| {
+                Arc::new(
+                    Vector::new_constant(ScalarValue::Utf8("x".repeat(1 << 20)), 2)
+                        .with_active_rows(Some(&mask))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert!(concat_workspace_bytes(&parts) >= 8 << 20);
+        assert!(flatten_workspace_bytes(&Vector::new_null(DataType::Null, 262_144)) >= 4 << 20);
+    }
+
+    #[test]
+    fn flatten_admits_composed_indices_and_validity() {
+        let wrap = |values| {
+            Vector::Dictionary(goose_vector::DictionaryVector {
+                values: Arc::new(values),
+                indices: goose_vector::AlignedBuffer::new_filled(0, 1024),
+                nulls: Some(goose_vector::Bitmap::new_all_set(1024)),
+            })
+        };
+        let inner = wrap(Vector::new_constant(ScalarValue::Int64(1), 1));
+        let bytes = flatten_workspace_bytes(&inner);
+        assert!(flatten_workspace_bytes(&wrap(inner)) >= bytes + 4096 + 128);
+    }
+
+    #[test]
+    fn compound_window_keys_and_filters_preserve_bounded_error_order() {
+        use goose_ir::BinaryOp;
+        use goose_ir::binary;
+        use goose_ir::cast;
+        use goose_ir::lit;
+
+        let input = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("d", DataType::Int64, false),
+        ]));
+        let batches = [("1", 0), ("bad", 1)].map(|(s, d)| {
+            RowVector::new(
+                input.clone(),
+                vec![
+                    Arc::new(Vector::new_constant(s.into(), 16_384)),
+                    Arc::new(Vector::new_constant(ScalarValue::Int64(d), 16_384)),
+                ],
+            )
+            .unwrap()
+        });
+        let key =
+            cast(col("s"), DataType::Int64).add(binary(lit(1_i64), BinaryOp::IntDiv, col("d")));
+        let exprs = [WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![SortExpr::new(key, true, false)],
+            filter: None,
+            frame: None,
+            output_name: "rn".into(),
+            data_type: DataType::Int64,
+        }];
+        let schema = WindowExpr::stage_schema(&exprs, None, &input).unwrap();
+        let config = ExecutionConfig {
+            num_drivers: 2,
+            ..Default::default()
+        };
+        let error = execute_batches(&batches, &input, &exprs, None, &schema, &config).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::TypeMismatch);
+        let bounded_error = execute_batches_with_pool(
+            &batches,
+            &input,
+            &exprs,
+            None,
+            &schema,
+            &config,
+            Some(MemoryPool::new(64 << 20)),
+        )
+        .unwrap_err();
+        assert_eq!(bounded_error.code, goose_ir::ErrorCode::TypeMismatch);
+        // Single-driver bounded evaluation must preserve whole-batch error precedence
+        // (`TypeMismatch`) matching unbounded single-driver evaluation for compound
+        // fallible expressions.
+        let single_config = ExecutionConfig {
+            num_drivers: 1,
+            ..Default::default()
+        };
+        let single_unbounded =
+            execute_batches(&batches, &input, &exprs, None, &schema, &single_config).unwrap_err();
+        assert_eq!(single_unbounded.code, goose_ir::ErrorCode::TypeMismatch);
+        let single_bounded = execute_batches_with_pool(
+            &batches,
+            &input,
+            &exprs,
+            None,
+            &schema,
+            &single_config,
+            Some(MemoryPool::new(64 << 20)),
+        )
+        .unwrap_err();
+        assert_eq!(single_bounded.code, goose_ir::ErrorCode::TypeMismatch);
+
+        let count = [WindowExpr {
+            func: WindowFunc::Count,
+            order_by: vec![],
+            filter: Some(Box::new(binary(
+                cast(col("s"), DataType::Int64),
+                BinaryOp::Gt,
+                binary(lit(1_i64), BinaryOp::IntDiv, col("d")),
+            ))),
+            ..exprs[0].clone()
+        }];
+        let count_schema = WindowExpr::stage_schema(&count, None, &input).unwrap();
+        for cfg in [&single_config, &config] {
+            for pool in [None, Some(MemoryPool::new(64 << 20))] {
+                let err = execute_batches_with_pool(
+                    &batches,
+                    &input,
+                    &count,
+                    None,
+                    &count_schema,
+                    cfg,
+                    pool,
+                )
+                .unwrap_err();
+                assert_eq!(err.code, goose_ir::ErrorCode::TypeMismatch);
+            }
+        }
+
+        // Filtered 2-driver compound expression must also match unbounded filtered evaluation
+        // (`TypeMismatch`, not `DivisionByZero` from chunk slicing).
+        let filt_input = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("d", DataType::Int64, false),
+            Field::new("keep", DataType::Boolean, false),
+        ]));
+        let filt_batches: Vec<RowVector> = batches
+            .iter()
+            .map(|b| {
+                RowVector::new(
+                    filt_input.clone(),
+                    vec![
+                        b.column(0).clone(),
+                        b.column(1).clone(),
+                        Arc::new(Vector::new_constant(ScalarValue::Boolean(true), b.num_rows)),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let filt_exprs = [WindowExpr {
+            func: WindowFunc::Count,
+            args: vec![cast(col("s"), DataType::Int64).add(binary(
+                lit(1_i64),
+                BinaryOp::IntDiv,
+                col("d"),
+            ))],
+            partition_by: vec![],
+            order_by: vec![],
+            filter: Some(Box::new(col("keep"))),
+            frame: None,
+            output_name: "cnt".into(),
+            data_type: DataType::Int64,
+        }];
+        let filt_schema = WindowExpr::stage_schema(&filt_exprs, None, &filt_input).unwrap();
+        let filt_unbounded = execute_batches(
+            &filt_batches,
+            &filt_input,
+            &filt_exprs,
+            None,
+            &filt_schema,
+            &config,
+        )
+        .unwrap_err();
+        assert_eq!(filt_unbounded.code, goose_ir::ErrorCode::TypeMismatch);
+        let filt_bounded = execute_batches_with_pool(
+            &filt_batches,
+            &filt_input,
+            &filt_exprs,
+            None,
+            &filt_schema,
+            &config,
+            Some(MemoryPool::new(64 << 20)),
+        )
+        .unwrap_err();
+        assert_eq!(filt_bounded.code, goose_ir::ErrorCode::TypeMismatch);
+    }
+
+    #[test]
+    fn computed_window_masks_division_before_ordered_sum() {
+        use goose_ir::BinaryOp;
+        use goose_ir::binary;
+        use goose_ir::lit;
+
+        use crate::expr_eval::eval_expr;
+        use crate::expr_eval::eval_expr_with_active;
+        use crate::expr_eval::eval_filter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let values = [0, 2, 1, 4, 3].map(ScalarValue::Int64);
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+            )],
+        )
+        .unwrap();
+        let mut output = (*schema).clone();
+        output.fields.push(Field::new("s", DataType::Int64, true));
+        let expr = WindowExpr {
+            func: WindowFunc::Sum,
+            args: vec![binary(lit(12_i64), BinaryOp::IntDiv, col("x"))],
+            partition_by: vec![binary(col("x"), BinaryOp::Mod, lit(2_i64))],
+            order_by: vec![SortExpr::new(
+                binary(lit(0_i64), BinaryOp::Sub, col("x")),
+                true,
+                false,
+            )],
+            filter: Some(Box::new(binary(col("x"), BinaryOp::NotEq, lit(0_i64)))),
+            frame: None,
+            output_name: "s".into(),
+            data_type: DataType::Int64,
+        };
+        let partition = eval_expr(&expr.partition_by[0], &batch).unwrap();
+        let order = eval_expr(&expr.order_by[0].expr, &batch).unwrap();
+        let selected = eval_filter(expr.filter.as_ref().unwrap(), &batch).unwrap();
+        let arg = eval_expr_with_active(&expr.args[0], &batch, Some(&selected)).unwrap();
+        let expected = (0..batch.num_rows)
+            .map(|i| {
+                let sum = selected
+                    .iter_selected()
+                    .filter(|&j| {
+                        partition.get_scalar(i) == partition.get_scalar(j)
+                            && order
+                                .get_scalar(j)
+                                .partial_cmp(&order.get_scalar(i))
+                                .unwrap()
+                                .is_le()
+                    })
+                    .map(|j| match arg.get_scalar(j) {
+                        ScalarValue::Int64(n) => n,
+                        _ => unreachable!(),
+                    })
+                    .sum::<i64>();
+                (values[i].clone(), ScalarValue::Int64(sum))
+            })
+            .collect::<goose_ir::hash::TableMap<_, _>>();
+        let out = execute_batches(
+            &[batch],
+            &schema,
+            &[expr],
+            None,
+            &output,
+            &ExecutionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), values.len());
+        for b in out {
+            for i in 0..b.num_rows {
+                assert_eq!(
+                    b.column(1).get_scalar(i),
+                    expected[&b.column(0).get_scalar(i)]
+                );
+            }
+        }
     }
 
     #[test]
@@ -1941,5 +3072,333 @@ mod prefilter_tests {
         );
         assert_eq!(ref_rows.len(), n);
         assert_eq!(par_rows, ref_rows);
+    }
+
+    #[test]
+    fn bounded_window_checks_cancellation_before_retrying_values_and_filters() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use goose_ir::ScalarFunc;
+        use goose_ir::lit;
+        use goose_ir::scalar_fn;
+
+        let input = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let data = vec![ScalarValue::Utf8("x".into()); 256];
+        let batch = RowVector::new(
+            input.clone(),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Utf8, &data).unwrap(),
+            )],
+        )
+        .unwrap();
+        let repeat = scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(65536_i64)]);
+        for filter in [false, true] {
+            let exprs = [WindowExpr {
+                func: WindowFunc::Count,
+                args: if filter { vec![] } else { vec![repeat.clone()] },
+                filter: filter.then(|| Box::new(goose_ir::is_not_null(repeat.clone()))),
+                partition_by: vec![],
+                order_by: vec![],
+                frame: None,
+                data_type: DataType::Int64,
+                output_name: "cnt".into(),
+            }];
+            let schema = WindowExpr::stage_schema(&exprs, None, &input).unwrap();
+            let pool = MemoryPool::new(8 << 20);
+            let cancelled = AtomicBool::new(false);
+            let err = execute_batches_with_cancel(
+                std::slice::from_ref(&batch),
+                &input,
+                &exprs,
+                None,
+                &schema,
+                &ExecutionConfig::default(),
+                Some(pool.clone()),
+                &|| {
+                    if pool.peak_bytes() > 4 << 20 {
+                        cancelled.store(true, Relaxed);
+                    }
+                    if cancelled.load(Relaxed) {
+                        exn::bail!(ExecError::cancelled("cancelled during evaluation"));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn bounded_window_charges_each_chunk_incrementally_before_concat() {
+        use goose_ir::ScalarFunc;
+        use goose_ir::lit;
+        use goose_ir::scalar_fn;
+
+        let n = 65_536usize;
+        let dict_vals: Vec<_> = (0..128_u32)
+            .map(|i| ScalarValue::Utf8(format!("{i:04}{}", "x".repeat(124))))
+            .collect();
+        let dict_vec = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_vals).unwrap());
+        let codes: Vec<u32> = (0..n).map(|i| (i % 128) as u32).collect();
+        let s_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+            indices: goose_vector::AlignedBuffer::from_slice(&codes),
+            values: dict_vec,
+            nulls: None,
+        }));
+        let input_schema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
+        let batch = RowVector::new(Arc::new(input_schema.clone()), vec![s_col]).unwrap();
+        let exprs = vec![WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(1024_i64)])],
+            order_by: vec![],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rn".to_owned(),
+        }];
+        let out_schema = Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("rn", DataType::Int64, false),
+        ]);
+        let cfg = ExecutionConfig {
+            num_drivers: 4,
+            ..ExecutionConfig::default()
+        };
+        let pool = MemoryPool::new(32 << 20);
+        let err = execute_batches_with_pool(
+            std::slice::from_ref(&batch),
+            &input_schema,
+            &exprs,
+            None,
+            &out_schema,
+            &cfg,
+            Some(pool.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert!(pool.peak_bytes() <= 32 << 20);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // Constant 4 KiB string over 65,536 rows flattens with shared payload (~1 MiB, not 257 MiB)
+        // and therefore succeeds cleanly under a 32 MiB bounded pool.
+        let const_batch = RowVector::new(
+            Arc::new(input_schema.clone()),
+            vec![Arc::new(Vector::new_constant(
+                ScalarValue::Utf8("k".repeat(4096)),
+                n,
+            ))],
+        )
+        .unwrap();
+        let const_exprs = vec![WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![col("s")],
+            order_by: vec![],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rn".to_owned(),
+        }];
+        let const_pool = MemoryPool::new(32 << 20);
+        let const_out = execute_batches_with_pool(
+            std::slice::from_ref(&const_batch),
+            &input_schema,
+            &const_exprs,
+            None,
+            &out_schema,
+            &cfg,
+            Some(const_pool.clone()),
+        )
+        .unwrap();
+        let const_rows: usize = const_out.iter().map(|b| b.num_rows).sum();
+        assert_eq!(const_rows, n);
+        assert!(const_pool.peak_bytes() <= 32 << 20);
+        assert_eq!(const_pool.reserved_bytes(), 0);
+
+        // Bounded Window chunks compact referenced dictionaries and preserve dictionary evaluation
+        // for `LENGTH(REPEAT(s, 1024))` on 32,768 rows (> 50% density) without 8 GiB amplification.
+        let mut wide_dict_vals = Vec::with_capacity(16_385);
+        wide_dict_vals.push(ScalarValue::Utf8("z".repeat(512)));
+        for i in 1..16_385_u32 {
+            wide_dict_vals.push(ScalarValue::Utf8(format!("{i:04}")));
+        }
+        let wide_dict_vec =
+            Arc::new(Vector::from_scalars(&DataType::Utf8, &wide_dict_vals).unwrap());
+        let mut wide_codes = vec![0_u32; 16_384];
+        wide_codes.extend(1_u32..16_385);
+        let wide_batch = RowVector::new(
+            Arc::new(input_schema.clone()),
+            vec![Arc::new(Vector::Dictionary(
+                goose_vector::DictionaryVector {
+                    indices: goose_vector::AlignedBuffer::from_slice(&wide_codes),
+                    values: wide_dict_vec,
+                    nulls: None,
+                },
+            ))],
+        )
+        .unwrap();
+        let wide_exprs = vec![WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![scalar_fn(
+                ScalarFunc::Length,
+                vec![scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(1024_i64)])],
+            )],
+            order_by: vec![],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rn".to_owned(),
+        }];
+        let wide_pool = MemoryPool::new(32 << 20);
+        let wide_out = execute_batches_with_pool(
+            std::slice::from_ref(&wide_batch),
+            &input_schema,
+            &wide_exprs,
+            None,
+            &out_schema,
+            &cfg,
+            Some(wide_pool.clone()),
+        )
+        .unwrap();
+        let wide_rows: usize = wide_out.iter().map(|b| b.num_rows).sum();
+        assert_eq!(wide_rows, 32_768);
+        assert!(wide_pool.peak_bytes() <= 32 << 20);
+        assert_eq!(wide_pool.reserved_bytes(), 0);
+
+        // Filtered window argument (`FILTER (WHERE keep)`) compacts dictionary against the
+        // effective selection so 16,384 repeated rows collapse to 1 active code instead of 8 GiB.
+        let keep_vals: Vec<ScalarValue> = (0..32_768)
+            .map(|i| ScalarValue::Boolean(i < 16_384))
+            .collect();
+        let filt_schema = Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("keep", DataType::Boolean, false),
+        ]);
+        let filt_batch = RowVector::new(
+            Arc::new(filt_schema.clone()),
+            vec![
+                wide_batch.column(0).clone(),
+                Arc::new(Vector::from_scalars(&DataType::Boolean, &keep_vals).unwrap()),
+            ],
+        )
+        .unwrap();
+        let filt_exprs = vec![WindowExpr {
+            func: WindowFunc::Count,
+            args: vec![scalar_fn(
+                ScalarFunc::Length,
+                vec![scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(1024_i64)])],
+            )],
+            partition_by: vec![],
+            order_by: vec![],
+            frame: None,
+            filter: Some(Box::new(col("keep"))),
+            data_type: DataType::Int64,
+            output_name: "cnt".to_owned(),
+        }];
+        let filt_out_schema = Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("keep", DataType::Boolean, false),
+            Field::new("cnt", DataType::Int64, false),
+        ]);
+        let filt_pool = MemoryPool::new(16 << 20);
+        let filt_out = execute_batches_with_pool(
+            std::slice::from_ref(&filt_batch),
+            &filt_schema,
+            &filt_exprs,
+            None,
+            &filt_out_schema,
+            &cfg,
+            Some(filt_pool.clone()),
+        )
+        .unwrap();
+        let filt_rows: usize = filt_out.iter().map(|b| b.num_rows).sum();
+        assert_eq!(filt_rows, 32_768);
+        assert!(filt_pool.peak_bytes() <= 16 << 20);
+        assert_eq!(filt_pool.reserved_bytes(), 0);
+
+        // Filtered window argument with ALL 32,768 rows selected also adaptively slices inside
+        // 16 MiB without materializing the 70 MiB whole-batch intermediate.
+        let all_keep_vals = vec![ScalarValue::Boolean(true); 32_768];
+        let all_filt_batch = RowVector::new(
+            Arc::new(filt_schema.clone()),
+            vec![
+                wide_batch.column(0).clone(),
+                Arc::new(Vector::from_scalars(&DataType::Boolean, &all_keep_vals).unwrap()),
+            ],
+        )
+        .unwrap();
+        let all_filt_pool = MemoryPool::new(16 << 20);
+        let all_filt_out = execute_batches_with_pool(
+            std::slice::from_ref(&all_filt_batch),
+            &filt_schema,
+            &filt_exprs,
+            None,
+            &filt_out_schema,
+            &cfg,
+            Some(all_filt_pool.clone()),
+        )
+        .unwrap();
+        let all_filt_rows: usize = all_filt_out.iter().map(|b| b.num_rows).sum();
+        assert_eq!(all_filt_rows, 32_768);
+        assert!(all_filt_pool.peak_bytes() <= 16 << 20);
+        assert_eq!(all_filt_pool.reserved_bytes(), 0);
+
+        // Bounded Window FILTER (WHERE LENGTH(REPEAT(s, n)) > 0) meters live in the kernel
+        // and slices 8,192 4-byte rows * 65536 (2 GiB raw) strictly inside an 8 MiB pool.
+        let wf_schema = Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]);
+        let wf_s: Vec<_> = (0..8192_u32)
+            .map(|i| ScalarValue::Utf8(format!("{i:04}")))
+            .collect();
+        let wf_n = vec![ScalarValue::Int64(65_536); 8192];
+        let wf_batch = RowVector::new(
+            Arc::new(wf_schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &wf_s).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &wf_n).unwrap()),
+            ],
+        )
+        .unwrap();
+        let wf_pred = scalar_fn(
+            ScalarFunc::Length,
+            vec![scalar_fn(ScalarFunc::Repeat, vec![col("s"), col("n")])],
+        )
+        .gt(lit(0_i32));
+        let wf_exprs = vec![WindowExpr {
+            func: WindowFunc::Count,
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![],
+            frame: None,
+            filter: Some(Box::new(wf_pred)),
+            data_type: DataType::Int64,
+            output_name: "cnt".to_owned(),
+        }];
+        let wf_out_schema = Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("n", DataType::Int64, false),
+            Field::new("cnt", DataType::Int64, false),
+        ]);
+        let wf_pool = MemoryPool::new(8 << 20);
+        let wf_out = execute_batches_with_pool(
+            std::slice::from_ref(&wf_batch),
+            &wf_schema,
+            &wf_exprs,
+            None,
+            &wf_out_schema,
+            &cfg,
+            Some(wf_pool.clone()),
+        )
+        .unwrap();
+        assert_eq!(wf_out[0].column(2).get_scalar(0), ScalarValue::Int64(8192));
+        assert!(wf_pool.peak_bytes() <= 8 << 20);
+        assert_eq!(wf_pool.reserved_bytes(), 0);
     }
 }

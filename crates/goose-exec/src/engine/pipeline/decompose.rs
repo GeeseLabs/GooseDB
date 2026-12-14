@@ -37,7 +37,6 @@ use crate::engine::ExecutionContext;
 use crate::engine::semi;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::steps::coerce_join_key;
 use crate::engine::steps::try_push_simple_step;
 use crate::error::ExecError;
 use crate::operators::hash_join::RF_MAX_SELECTIVITY;
@@ -329,21 +328,16 @@ pub(super) fn decompose_for_sink<'plan>(
         built_joins[spec.rev_idx] = Some(build(spec, &built_joins, incoming)?);
     }
     for (rev_idx, built) in built_joins.iter_mut().enumerate() {
-        if let Some(BuiltJoin::Full { table, .. }) = built
+        if let Some(BuiltJoin::Full {
+            table, probe_keys, ..
+        }) = built
             && let Some(ht) = Arc::get_mut(table)
-            && let PhysicalPlan::HashJoin {
-                left, right, on, ..
-            } = rev_nodes[rev_idx]
+            && let PhysicalPlan::HashJoin { left, .. } = rev_nodes[rev_idx]
         {
             let left_schema = left.schema();
-            let right_schema = right.schema();
-            if let Ok(probe_types) = on
+            if let Ok(probe_types) = probe_keys
                 .iter()
-                .map(|(l, r)| {
-                    coerce_join_key(l, &left_schema, r, &right_schema)
-                        .0
-                        .data_type(&left_schema)
-                })
+                .map(|key| key.data_type(&left_schema))
                 .collect::<Result<Vec<_>, _>>()
             {
                 ht.release_redundant_keys(&probe_types);
@@ -441,12 +435,13 @@ pub(super) fn decompose_for_sink<'plan>(
             } => match built_joins[rev_idx].take().expect("Missing HashJoinTable") {
                 BuiltJoin::Full {
                     table: ht,
+                    probe_keys,
                     right_profile: right_prof,
                     filters,
                     ..
                 } => {
                     runtime_filters.extend(filters);
-                    steps.push(full_join_step(node, ht, right_prof, ctx, None));
+                    steps.push(full_join_step(node, ht, probe_keys, right_prof, ctx, None));
                 }
                 BuiltJoin::ElidedExactRf {
                     charge,

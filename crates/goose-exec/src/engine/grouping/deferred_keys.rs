@@ -393,7 +393,7 @@ pub(super) fn rank_before_recovery(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
     let metrics = OperatorMetrics::new_arc();
-    let order = Arc::new(order);
+    let order = crate::operators::sort::SortPrograms::new(Arc::new(order));
     let mut heap = crate::engine::pipeline::topn_state(fetch, &schema, &order, &metrics, ctx);
     while let Some(batch) = batches.next_batch()? {
         ctx.check_cancelled()?;
@@ -403,7 +403,7 @@ pub(super) fn rank_before_recovery(
         vec![heap],
         crate::engine::FinishSortParams {
             schema,
-            sort_exprs: &order,
+            sort_exprs: &order.exprs,
             batch_size: ctx.config.batch_size,
             drivers: ctx.config.num_drivers,
             skip: 0,

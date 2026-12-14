@@ -32,10 +32,10 @@ use super::execute_sort_node_with_spill_output;
 use super::steps::PipelineSource;
 use crate::ProfileOperatorKind;
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::operators::exchange::CompiledKeys;
 use crate::operators::sort::scalar_slice_bytes;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
@@ -105,8 +105,8 @@ pub(super) fn build_source(
         .map(|&i| right_schema.field(i).data_type.clone())
         .collect();
     let mut merge = AsofMerge {
-        left: Cursor::new(sorted_left, left_keys, left_time.clone()),
-        right: Cursor::new(sorted_right, right_keys, right_time.clone()),
+        left: Cursor::new(sorted_left, left_keys, left_time.clone(), left_schema),
+        right: Cursor::new(sorted_right, right_keys, right_time.clone(), right_schema),
         best: None,
         pool: ctx.memory_pool.clone(),
         batch_size: ctx.config.batch_size.max(1),
@@ -193,18 +193,22 @@ struct SortBatch {
 
 struct Cursor {
     input: BatchStream,
-    group_exprs: Vec<Expr>,
-    time_expr: Expr,
+    keys: CompiledKeys,
     current: Option<SortBatch>,
     row: usize,
 }
 
 impl Cursor {
-    fn new(input: BatchStream, group_exprs: Vec<Expr>, time_expr: Expr) -> Self {
+    fn new(
+        input: BatchStream,
+        mut group_exprs: Vec<Expr>,
+        time_expr: Expr,
+        schema: Schema,
+    ) -> Self {
+        group_exprs.push(time_expr);
         Self {
             input,
-            group_exprs,
-            time_expr,
+            keys: CompiledKeys::new(group_exprs, &Arc::new(schema)),
             current: None,
             row: 0,
         }
@@ -231,12 +235,9 @@ impl Cursor {
             if batch.num_rows == 0 {
                 continue;
             }
-            let group = self
-                .group_exprs
-                .iter()
-                .map(|e| eval_expr(e, &batch))
-                .collect::<exn::Result<Vec<_>, _>>()?;
-            let time = eval_expr(&self.time_expr, &batch)?;
+            let scope = pool.as_ref().and_then(MemoryPool::enter_eval_memory_scope);
+            let mut group = self.keys.eval(&batch)?;
+            let time = group.pop().expect("time follows group keys");
             let mut seen = goose_ir::hash::TableSet::default();
             batch.visit_allocations(|id, _| {
                 seen.insert(id);
@@ -249,7 +250,7 @@ impl Cursor {
                     }
                 });
             }
-            charge.try_grow(bytes)?;
+            charge.absorb_eval_scope(scope, bytes)?;
             self.current = Some(SortBatch {
                 data: batch,
                 group,
@@ -430,5 +431,103 @@ impl AsofMerge {
             return Ok(Some(batch));
         }
         Ok(None)
+    }
+}
+
+#[test]
+fn asof_cursor_adopts_evaluated_keys_at_the_live_byte_limit() {
+    let schema = Schema::new(vec![goose_ir::Field::new("t", DataType::Int64, false)]);
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 1))],
+    )
+    .unwrap();
+    let run = |limit| {
+        let mut cursor = Cursor::new(
+            BatchStream::from_references(vec![batch.clone()]),
+            vec![goose_ir::lit("k".repeat(64 << 10))],
+            goose_ir::col("t"),
+            schema.clone(),
+        );
+        // Isolate adoption from the one-time program admission.
+        drop(cursor.keys.eval(&batch).unwrap());
+        let pool = MemoryPool::new(limit);
+        assert!(cursor.ensure_batch(Some(pool.clone()), &|| Ok(())).unwrap());
+        let live = pool.reserved_bytes();
+        assert!(live >= 64 << 10);
+        assert_eq!(pool.peak_bytes(), live);
+        drop(cursor);
+        assert_eq!(pool.reserved_bytes(), 0);
+        live
+    };
+    let live = run(1 << 20);
+    assert_eq!(run(live), live);
+}
+
+#[test]
+fn computed_asof_cursors_match_interpreted_predecessors() {
+    use goose_ir::BinaryOp;
+    use goose_ir::Field;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
+
+    use crate::expr_eval::eval_expr;
+
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let group = binary(col("x"), BinaryOp::IntDiv, lit(10_i64));
+    let time = binary(col("x"), BinaryOp::Add, lit(1_i64));
+    let side = |values: &[i64]| {
+        let values = values
+            .iter()
+            .copied()
+            .map(ScalarValue::Int64)
+            .collect::<Vec<_>>();
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+            )],
+        )
+        .unwrap();
+        let groups = eval_expr(&group, &batch).unwrap();
+        let times = eval_expr(&time, &batch).unwrap();
+        let rows = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (groups.get_scalar(i), times.get_scalar(i), v))
+            .collect::<Vec<_>>();
+        let input =
+            BatchStream::from_references((0..batch.num_rows).map(|i| batch.slice(i, 1)).collect());
+        (
+            Cursor::new(input, vec![group.clone()], time.clone(), schema.clone()),
+            rows,
+        )
+    };
+    let (left, probes) = side(&[1, 4, 11, 15]);
+    let (right, build) = side(&[2, 3, 10, 12, 14]);
+    let mut merge = AsofMerge {
+        left,
+        right,
+        best: None,
+        pool: None,
+        batch_size: 2,
+        output_schema: Arc::new(schema.clone()),
+        left_columns: vec![],
+        right_columns: vec![0],
+        right_types: vec![DataType::Int64],
+        join_type: AsofJoinType::Left,
+        match_op: AsofMatchOp::GtEq,
+    };
+    for (group, time, _) in probes {
+        let expected = build
+            .iter()
+            .rev()
+            .find(|(g, t, _)| *g == group && cmp_value(t, &time).unwrap().is_le())
+            .map_or(ScalarValue::Null(DataType::Int64), |row| row.2.clone());
+        assert_eq!(
+            merge.next(&|| Ok(())).unwrap().unwrap().get_row(0),
+            [expected]
+        );
     }
 }

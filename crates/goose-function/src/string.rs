@@ -78,15 +78,18 @@ pub fn eval_octet_length(
         .map_err(FunctionError::from_vector)
 }
 
-fn hex_bytes(bytes: &[u8], out: &mut String) -> exn::Result<(), FunctionError> {
+fn hex_bytes(
+    bytes: &[u8],
+    out: &mut String,
+    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let capacity = bytes
         .len()
         .checked_mul(2)
         .filter(|n| u32::try_from(*n).is_ok())
         .ok_or_else(|| FunctionError::overflow("Hex result exceeds string size limit"))?;
-    out.try_reserve(capacity)
-        .map_err(|_| FunctionError::overflow("Could not reserve hex result"))?;
+    reserve_guarded(out, out.len().saturating_add(capacity), guard)?;
     for &byte in bytes {
         out.push(char::from(DIGITS[usize::from(byte >> 4)]));
         out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
@@ -118,8 +121,10 @@ pub fn eval_hex(
         active.and_then(SelectivityVector::bitmap)
     };
     let valid = source.nulls();
-    let mut result = StringViewBuilder::with_capacity(input.len());
+    let mut result =
+        StringViewBuilder::try_with_capacity(input.len()).map_err(FunctionError::from_vector)?;
     let mut scratch = String::new();
+    let mut scratch_guard = goose_vector::eval_memory::EvalScratchGuard::default();
     macro_rules! rows {
         (|$i:ident| $write:expr) => {
             for $i in 0..input.len() {
@@ -148,8 +153,8 @@ pub fn eval_hex(
                         }
                     });
                 })+
-                FlatVector::Utf8 { views, buffers, .. } => rows!(|i| hex_bytes(views[i].as_bytes(buffers), &mut scratch)?),
-                FlatVector::Binary { views, buffers, .. } => rows!(|i| hex_bytes(views[i].0.as_bytes(buffers), &mut scratch)?),
+                FlatVector::Utf8 { views, buffers, .. } => rows!(|i| hex_bytes(views[i].as_bytes(buffers), &mut scratch, &mut scratch_guard)?),
+                FlatVector::Binary { views, buffers, .. } => rows!(|i| hex_bytes(views[i].0.as_bytes(buffers), &mut scratch, &mut scratch_guard)?),
                 _ => exn::bail!(FunctionError::type_mismatch("Expected text, binary, or integer")),
             }
         };
@@ -187,7 +192,8 @@ pub fn eval_unhex(
         };
     }
     let active = active.and_then(SelectivityVector::bitmap);
-    let mut output = BinaryViewBuilder::with_capacity(len);
+    let mut output =
+        BinaryViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     for row in 0..len {
         if let Some(value) = active
             .is_none_or(|m| m.is_set(row))
@@ -285,19 +291,31 @@ fn eval_string_scalar(
         return concat_values(args.iter().filter(|value| !value.is_null()));
     }
     if let (ScalarFunc::ConcatWs, [sep, values @ ..]) = (func, args) {
-        let ScalarValue::Utf8(sep) = sep else {
+        if sep.is_null() {
             return Ok(ScalarValue::Null(DataType::Utf8));
+        }
+        let mut sep_owned = String::new();
+        let mut guard = goose_vector::eval_memory::EvalScratchGuard::default();
+        let sep_str: &str = match sep {
+            ScalarValue::Utf8(s) => s.as_str(),
+            other => {
+                write_scalar_bounded(other, &mut sep_owned, &mut guard)?;
+                sep_owned.as_str()
+            }
         };
         let mut result = String::new();
         let mut first = true;
-        for value in values.iter().filter_map(|v| match v {
-            ScalarValue::Utf8(s) => Some(s.as_str()),
-            _ => None,
-        }) {
-            if !first {
-                push_bounded(&mut result, sep)?;
+        for value in values {
+            if value.is_null() {
+                continue;
             }
-            push_bounded(&mut result, value)?;
+            if !first {
+                push_bounded_guarded(&mut result, sep_str, &mut guard)?;
+            }
+            match value {
+                ScalarValue::Utf8(s) => push_bounded_guarded(&mut result, s, &mut guard)?,
+                other => write_scalar_bounded(other, &mut result, &mut guard)?,
+            }
             first = false;
         }
         return Ok(ScalarValue::Utf8(result));
@@ -421,35 +439,41 @@ fn replace_into<'a>(
     from: &str,
     to: &str,
     out: &'a mut String,
+    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
 ) -> exn::Result<&'a str, FunctionError> {
     if from.is_empty() {
         return Ok(s);
     }
-    let mut end = 0;
-    let mut replace = |start: usize, at: usize| -> exn::Result<usize, FunctionError> {
-        push_bounded(out, &s[start..at])?;
-        push_bounded(out, to)?;
-        Ok(at + from.len())
-    };
-    if s.len() <= SHORT_TEXT_BYTES && (2..=SHORT_NEEDLE_BYTES).contains(&from.len()) {
-        while let Some(pos) = find_literal(&s[end..], from) {
-            end = replace(end, end + pos)?;
-        }
-    } else {
-        // Reuse one searcher for long values and single-byte delimiters.
-        for (at, _) in s.match_indices(from) {
-            end = replace(end, at)?;
-        }
-    }
-    if end == 0 && s.len() <= MAX_STRING_BYTES {
+    // Overflow is recoverable in TRY. Establish the complete result length
+    // before a large, but still legal, prefix can exhaust the query pool.
+    let matches = s.matches(from).count();
+    let needed = matches
+        .checked_mul(from.len())
+        .and_then(|removed| s.len().checked_sub(removed))
+        .and_then(|rest| rest.checked_add(matches.checked_mul(to.len())?))
+        .filter(|&bytes| bytes <= MAX_STRING_BYTES)
+        .ok_or_else(string_overflow)?;
+    if matches == 0 {
         return Ok(s);
     }
-    push_bounded(out, &s[end..])?;
+    reserve_guarded(out, needed, guard)?;
+    let mut end = 0;
+    for (at, _) in s.match_indices(from) {
+        out.push_str(&s[end..at]);
+        out.push_str(to);
+        end = at + from.len();
+    }
+    out.push_str(&s[end..]);
     Ok(out)
 }
 
 // Grow in powers of two so large repeats need logarithmically many copies.
-fn append_repeated(out: &mut String, text: &str, count: usize) -> exn::Result<(), FunctionError> {
+fn append_repeated(
+    out: &mut String,
+    text: &str,
+    count: usize,
+    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
     if count == 0 || text.is_empty() {
         return Ok(());
     }
@@ -459,7 +483,7 @@ fn append_repeated(out: &mut String, text: &str, count: usize) -> exn::Result<()
         .checked_mul(count)
         .filter(|&n| n <= MAX_STRING_BYTES - start)
         .ok_or_else(string_overflow)?;
-    out.try_reserve(size).map_err(|_| string_overflow())?;
+    reserve_guarded(out, start.saturating_add(size), guard)?;
     out.push_str(text);
     while out.len() - start < size {
         let copied = out.len() - start;
@@ -484,25 +508,39 @@ impl Transform<'_> {
             usize,
             &'s str,
             &'s mut String,
+            &mut goose_vector::eval_memory::EvalScratchGuard,
         ) -> exn::Result<Option<&'s str>, FunctionError>,
     ) -> exn::Result<Vector, FunctionError> {
         let len = self.len;
         let mut scratch = String::new();
+        let mut scratch_guard = goose_vector::eval_memory::EvalScratchGuard::default();
         if self.constant {
-            let value = apply(0, self.input.get(0).unwrap(), &mut scratch)?
-                .map_or(ScalarValue::Null(DataType::Utf8), |s| {
+            let value = match apply(
+                0,
+                self.input.get(0).unwrap(),
+                &mut scratch,
+                &mut scratch_guard,
+            )? {
+                Some(s) => {
+                    if s.len() > goose_vector::vector::StringView::INLINE_MAX {
+                        goose_vector::eval_memory::try_reserve_eval_bytes(s.len())
+                            .map_err(FunctionError::from_vector)?;
+                    }
                     ScalarValue::Utf8(s.to_owned())
-                });
+                }
+                None => ScalarValue::Null(DataType::Utf8),
+            };
             return Vector::new_constant(value, len)
                 .with_active_rows(self.active.and_then(SelectivityVector::bitmap))
                 .map_err(FunctionError::from_vector);
         }
-        let mut out = StringViewBuilder::with_capacity(len);
+        let mut out =
+            StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
         for row in 0..len {
             scratch.clear();
             if self.active.is_none_or(|m| m.is_selected(row))
                 && let Some(s) = self.input.get(row)
-                && let Some(value) = apply(row, s, &mut scratch)?
+                && let Some(value) = apply(row, s, &mut scratch, &mut scratch_guard)?
             {
                 out.try_append_str(value)
                     .map_err(FunctionError::from_vector)?;
@@ -564,12 +602,12 @@ fn eval_transform(
     match func {
         Left | Right => {
             let count = number(args[1])?;
-            batch.map(|row, s, _| Ok(count.get(row).map(|n| edge_slice(s, n.0, func == Left))))
+            batch.map(|row, s, _, _| Ok(count.get(row).map(|n| edge_slice(s, n.0, func == Left))))
         }
         SplitPart => {
             let delimiter = text(args[1])?;
             let index = number(args[2])?;
-            batch.map(|row, s, _| {
+            batch.map(|row, s, _, _| {
                 Ok(delimiter
                     .get(row)
                     .zip(index.get(row))
@@ -579,28 +617,28 @@ fn eval_transform(
         Replace => {
             let from = text(args[1])?;
             let to = text(args[2])?;
-            batch.map(|row, s, scratch| {
+            batch.map(|row, s, scratch, guard| {
                 from.get(row)
                     .zip(to.get(row))
-                    .map(|(f, t)| replace_into(s, f, t, scratch))
+                    .map(|(f, t)| replace_into(s, f, t, scratch, guard))
                     .transpose()
             })
         }
         Lpad | Rpad => {
             let count = number(args[1])?;
             let pad = args.get(2).map(|v| text(v)).transpose()?;
-            batch.map(|row, s, scratch| {
+            batch.map(|row, s, scratch, guard| {
                 let pad = pad.as_ref().map_or(Some(" "), |v| v.get(row));
                 let Some((n, pad)) = count.get(row).zip(pad) else {
                     return Ok(None);
                 };
                 let len = usize::try_from(n.0.max(0)).map_err(|_| string_overflow())?;
-                Ok(Some(pad_to(s, len, pad, func == Lpad, scratch)?))
+                Ok(Some(pad_to(s, len, pad, func == Lpad, scratch, guard)?))
             })
         }
         Repeat => {
             let count = number(args[1])?;
-            batch.map(|row, s, scratch| {
+            batch.map(|row, s, scratch, guard| {
                 let Some(n) = count.get(row) else {
                     return Ok(None);
                 };
@@ -608,11 +646,13 @@ fn eval_transform(
                     scratch,
                     s,
                     usize::try_from(n.0.max(0)).map_err(|_| string_overflow())?,
+                    guard,
                 )?;
                 Ok(Some(scratch))
             })
         }
-        Reverse => batch.map(|_, s, scratch| {
+        Reverse => batch.map(|_, s, scratch, guard| {
+            reserve_guarded(scratch, s.len(), guard)?;
             scratch.extend(s.chars().rev());
             Ok(Some(scratch))
         }),
@@ -787,48 +827,30 @@ fn eval_typed_text(
             }
             Ok(Vector::Flat(out.finish().upcast()))
         }
-        ScalarFunc::Concat | ScalarFunc::ConcatStrict | ScalarFunc::ConcatWs => {
-            let mut output = StringViewBuilder::with_capacity(len);
+        ScalarFunc::Concat | ScalarFunc::ConcatStrict => {
+            let mut output =
+                StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
             let mut scratch = String::new();
+            let mut scratch_guard = goose_vector::eval_memory::EvalScratchGuard::default();
             for row in 0..len {
                 if !in_scope(row) {
                     output.append_null();
                     continue;
                 }
                 scratch.clear();
-                if func == ScalarFunc::ConcatWs {
-                    let Some(sep) = inputs[0].get(row) else {
-                        output.append_null();
-                        continue;
-                    };
-                    let mut values = inputs[1..].iter().filter_map(|arg| arg.get(row));
-                    if let Some(first) = values.next() {
-                        push_bounded(&mut scratch, first)?;
-                        for value in values {
-                            push_bounded(&mut scratch, sep)?;
-                            push_bounded(&mut scratch, value)?;
-                        }
-                    }
-                } else if let [left, right] = inputs {
-                    // The strict operator is always binary. Read each nullable input once.
-                    let (left, right) = (left.get(row), right.get(row));
-                    if func == ScalarFunc::ConcatStrict && (left.is_none() || right.is_none()) {
-                        output.append_null();
-                        continue;
-                    }
-                    let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
-                    let bytes = left.len().saturating_add(right.len());
-                    if bytes > MAX_STRING_BYTES {
-                        exn::bail!(string_overflow());
-                    }
-                    scratch.try_reserve(bytes).map_err(|_| string_overflow())?;
-                    scratch.push_str(left);
-                    scratch.push_str(right);
-                } else {
-                    for value in inputs.iter().filter_map(|arg| arg.get(row)) {
-                        push_bounded(&mut scratch, value)?;
-                    }
+                let (left, right) = (inputs[0].get(row), inputs[1].get(row));
+                if func == ScalarFunc::ConcatStrict && (left.is_none() || right.is_none()) {
+                    output.append_null();
+                    continue;
                 }
+                let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
+                let bytes = left.len().saturating_add(right.len());
+                if bytes > MAX_STRING_BYTES {
+                    exn::bail!(string_overflow());
+                }
+                reserve_guarded(&mut scratch, bytes, &mut scratch_guard)?;
+                scratch.push_str(left);
+                scratch.push_str(right);
                 output
                     .try_append_str(&scratch)
                     .map_err(FunctionError::from_vector)?;
@@ -836,7 +858,8 @@ fn eval_typed_text(
             Ok(Vector::Flat(output.finish()))
         }
         ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
-            let mut output = StringViewBuilder::with_capacity(len);
+            let mut output =
+                StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
             for row in 0..len {
                 if !in_scope(row) {
                     output.append_null();
@@ -864,7 +887,8 @@ fn eval_substring(
     length: Option<ConcreteVector<Int64Type>>,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
-    let mut out = StringViewBuilder::with_capacity(text.len());
+    let mut out =
+        StringViewBuilder::try_with_capacity(text.len()).map_err(FunctionError::from_vector)?;
     for row in 0..text.len() {
         if active.is_some_and(|mask| !mask.is_selected(row)) {
             out.append_null();
@@ -956,6 +980,17 @@ pub fn eval_generic_string_func(
         ScalarFunc::Concat | ScalarFunc::ConcatWs => true,
         _ => false,
     };
+    // Both typed downcasts and scalar fallback own their constants. Keep
+    // broadcasts borrowed, including all-constant and dictionary calls.
+    if matches!(
+        func,
+        ScalarFunc::Concat | ScalarFunc::ConcatWs | ScalarFunc::ConcatStrict
+    ) && (args.len() != 2
+        || func == ScalarFunc::ConcatWs
+        || args.iter().any(|arg| !matches!(arg, Vector::Flat(_))))
+    {
+        return eval_mixed_concat(func, args, active, len);
+    }
     if typed_arity && args.iter().any(|arg| !matches!(arg, Vector::Constant(_))) {
         let inputs: Option<Vec<_>> = args
             .iter()
@@ -975,9 +1010,223 @@ pub fn eval_generic_string_func(
             return eval_typed_text(func, &inputs, active, len);
         }
     }
+    if matches!(
+        func,
+        ScalarFunc::Concat | ScalarFunc::ConcatStrict | ScalarFunc::ConcatWs
+    ) && args.iter().any(|arg| !matches!(arg, Vector::Constant(_)))
+    {
+        return eval_mixed_concat(func, args, active, len);
+    }
     crate::vectorize::eval_masked_scalar(args, active, out_type, len, |row| {
         eval_string_scalar(func, row, out_type)
     })
+}
+
+struct BoundedWriter<'a> {
+    out: &'a mut String,
+    guard: &'a mut goose_vector::eval_memory::EvalScratchGuard,
+    error: Option<exn::Exn<FunctionError>>,
+}
+
+impl std::fmt::Write for BoundedWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.error.is_some() {
+            return Err(std::fmt::Error);
+        }
+        if let Err(err) = push_bounded_guarded(self.out, s, self.guard) {
+            self.error = Some(err);
+            return Err(std::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
+fn push_binary_hex_bounded(
+    bytes: &[u8],
+    out: &mut String,
+    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    // Matches `ScalarValue::Binary` Display (`\x` prefix + 2 lowercase hex chars per byte).
+    let hex_len = bytes
+        .len()
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(2))
+        .ok_or_else(string_overflow)?;
+    let needed = out.len().saturating_add(hex_len);
+    if needed > MAX_STRING_BYTES {
+        exn::bail!(string_overflow());
+    }
+    reserve_guarded(out, needed, guard)?;
+    out.push_str("\\x");
+    for &byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    Ok(())
+}
+
+fn write_scalar_bounded(
+    val: &ScalarValue,
+    out: &mut String,
+    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    use std::fmt::Write;
+    if let ScalarValue::Binary(bytes) = val {
+        return push_binary_hex_bounded(bytes, out, guard);
+    }
+    let mut writer = BoundedWriter {
+        out,
+        guard,
+        error: None,
+    };
+    if write!(&mut writer, "{val}").is_err() {
+        return Err(writer.error.unwrap_or_else(|| string_overflow().into()));
+    }
+    Ok(())
+}
+
+fn concat_arg_len(source: &Vector, row: usize) -> usize {
+    struct Counter(usize);
+    impl std::fmt::Write for Counter {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(text.len());
+            Ok(())
+        }
+    }
+    let binary = |n: usize| n.saturating_mul(2).saturating_add(2);
+    let owned;
+    let value = match source {
+        Vector::Flat(FlatVector::Utf8 { views, .. }) => return views[row].len as usize,
+        Vector::Flat(FlatVector::Binary { views, .. }) => return binary(views[row].0.len as usize),
+        Vector::Flat(FlatVector::Variant { slices, arena, .. }) => {
+            let mut count = Counter(0);
+            goose_ir::variant::json::write_variant_json_to(
+                slices[row].as_variant(arena.as_slice()),
+                &mut count,
+            )
+            .expect("infallible length counter");
+            return count.0;
+        }
+        Vector::Constant(c) => &c.value,
+        _ => {
+            owned = source.get_scalar(row);
+            &owned
+        }
+    };
+    match value {
+        ScalarValue::Utf8(s) => s.len(),
+        ScalarValue::Binary(b) => binary(b.len()),
+        _ => {
+            let mut count = Counter(0);
+            write!(&mut count, "{value}").expect("infallible length counter");
+            count.0
+        }
+    }
+}
+
+fn eval_mixed_concat(
+    func: ScalarFunc,
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
+        return Ok(Vector::new_null(DataType::Utf8, len));
+    }
+    let constant = args.iter().all(|arg| matches!(arg, Vector::Constant(_)));
+    let mut output = StringViewBuilder::try_with_capacity(if constant { 0 } else { len })
+        .map_err(FunctionError::from_vector)?;
+    let mut scratch = String::new();
+    let mut scratch_guard = goose_vector::eval_memory::EvalScratchGuard::default();
+    let write_arg = |(source, i): (&Vector, usize),
+                     scratch: &mut String,
+                     guard: &mut goose_vector::eval_memory::EvalScratchGuard|
+     -> exn::Result<(), FunctionError> {
+        match source {
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Utf8(s) => push_bounded_guarded(scratch, s, guard)?,
+                ScalarValue::Binary(b) => push_binary_hex_bounded(b, scratch, guard)?,
+                other => write_scalar_bounded(other, scratch, guard)?,
+            },
+            Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
+                push_bounded_guarded(scratch, views[i].as_str(buffers), guard)?
+            }
+            Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {
+                push_binary_hex_bounded(views[i].0.as_bytes(buffers), scratch, guard)?
+            }
+            Vector::Flat(FlatVector::Variant { slices, arena, .. }) => {
+                let mut writer = BoundedWriter {
+                    out: scratch,
+                    guard,
+                    error: None,
+                };
+                if goose_ir::variant::json::write_variant_json_to(
+                    slices[i].as_variant(arena.as_slice()),
+                    &mut writer,
+                )
+                .is_err()
+                {
+                    return Err(writer.error.unwrap_or_else(|| string_overflow().into()));
+                }
+            }
+            _ => write_scalar_bounded(&source.get_scalar(i), scratch, guard)?,
+        }
+        Ok(())
+    };
+    let ws = func == ScalarFunc::ConcatWs;
+    let values = &args[usize::from(ws)..];
+    let rows = if constant { 1 } else { len };
+    for row in 0..rows {
+        if !constant && active.is_some_and(|m| !m.is_selected(row)) {
+            output.append_null();
+            continue;
+        }
+        let separator = if ws { args[0].decoded_row(row) } else { None };
+        if (ws && separator.is_none())
+            || (func == ScalarFunc::ConcatStrict && values.iter().any(|v| v.is_null(row)))
+        {
+            if constant {
+                return Ok(Vector::new_null(DataType::Utf8, len));
+            }
+            output.append_null();
+            continue;
+        }
+        let items = || values.iter().filter_map(|v| v.decoded_row(row));
+        // Check the complete row before admitting scratch. TRY must see a
+        // recoverable overflow even if the first item alone exceeds the pool.
+        let sep_len = separator.map_or(0, |(v, i)| concat_arg_len(v, i));
+        let mut needed = 0usize;
+        for (index, (v, i)) in items().enumerate() {
+            if index != 0 {
+                needed = needed.saturating_add(sep_len);
+            }
+            needed = needed.saturating_add(concat_arg_len(v, i));
+            if needed > MAX_STRING_BYTES {
+                exn::bail!(string_overflow());
+            }
+        }
+        scratch.clear();
+        reserve_guarded(&mut scratch, needed, &mut scratch_guard)?;
+        for (index, item) in items().enumerate() {
+            if index != 0
+                && let Some(sep) = separator
+            {
+                write_arg(sep, &mut scratch, &mut scratch_guard)?;
+            }
+            write_arg(item, &mut scratch, &mut scratch_guard)?;
+        }
+        if constant {
+            scratch_guard.transfer_to_scope();
+            return Vector::new_constant(ScalarValue::Utf8(scratch), len)
+                .with_active_rows(active.and_then(SelectivityVector::bitmap))
+                .map_err(FunctionError::from_vector);
+        }
+        output
+            .try_append_str(&scratch)
+            .map_err(FunctionError::from_vector)?;
+    }
+    Ok(Vector::Flat(output.finish()))
 }
 
 pub(crate) use goose_vector::MAX_STRING_BYTES;
@@ -1015,12 +1264,54 @@ pub(crate) fn push_bounded(out: &mut String, s: &str) -> exn::Result<(), Functio
     Ok(())
 }
 
+fn reserve_guarded(
+    out: &mut String,
+    needed: usize,
+    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    if needed <= out.capacity() {
+        return Ok(());
+    }
+    let cap_limit = MAX_STRING_BYTES.max(needed);
+    let target = out.capacity().saturating_mul(2).max(needed).min(cap_limit);
+    let chosen = if guard.try_reserve_total(target).is_ok() {
+        target
+    } else {
+        guard
+            .try_reserve_total(needed)
+            .map_err(FunctionError::from_vector)?;
+        needed
+    };
+    out.try_reserve_exact(chosen.saturating_sub(out.len()))
+        .map_err(|_| string_overflow())?;
+    let actual_cap = out.capacity();
+    if actual_cap > chosen {
+        let _ = guard.try_reserve_total(actual_cap);
+    }
+    Ok(())
+}
+
+pub(crate) fn push_bounded_guarded(
+    out: &mut String,
+    s: &str,
+    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    let needed = out.len().saturating_add(s.len());
+    if needed > MAX_STRING_BYTES {
+        exn::bail!(string_overflow());
+    }
+    reserve_guarded(out, needed, guard)?;
+    out.push_str(s);
+    Ok(())
+}
+
 fn pad_to<'a>(
     s: &'a str,
     length: usize,
     pad: &str,
     left: bool,
     out: &'a mut String,
+    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
 ) -> exn::Result<&'a str, FunctionError> {
     let actual = s.chars().count();
     if actual >= length || pad.is_empty() {
@@ -1044,11 +1335,11 @@ fn pad_to<'a>(
         .and_then(|n| n.checked_add(s.len()))
         .filter(|&n| n <= MAX_STRING_BYTES)
         .ok_or_else(string_overflow)?;
-    out.try_reserve(bytes).map_err(|_| string_overflow())?;
+    reserve_guarded(out, bytes, guard)?;
     if !left {
         out.push_str(s);
     }
-    append_repeated(out, pad, repeats)?;
+    append_repeated(out, pad, repeats, guard)?;
     out.push_str(&pad[..remainder]);
     if left {
         out.push_str(s);
@@ -1079,7 +1370,14 @@ mod typed_text_tests {
                         s.replace(needle, "ß!")
                     };
                     assert_eq!(
-                        replace_into(s, needle, "ß!", &mut scratch).unwrap(),
+                        replace_into(
+                            s,
+                            needle,
+                            "ß!",
+                            &mut scratch,
+                            &mut goose_vector::eval_memory::EvalScratchGuard::default(),
+                        )
+                        .unwrap(),
                         expected
                     );
                 }

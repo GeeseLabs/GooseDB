@@ -31,6 +31,15 @@ enum Lookup<T> {
 }
 
 impl<T: Ord + Hash> Lookup<T> {
+    fn approx_memory_bytes(&self, payload: impl Fn(&T) -> usize) -> usize {
+        match self {
+            Self::Tiny(v) => v.capacity() * size_of::<T>() + v.iter().map(payload).sum::<usize>(),
+            Self::Hash(h) => {
+                h.capacity() * (size_of::<T>() + 1) + h.iter().map(payload).sum::<usize>()
+            }
+        }
+    }
+
     fn new(mut keys: Vec<T>) -> Self {
         keys.sort_unstable();
         keys.dedup();
@@ -178,7 +187,7 @@ pub(super) fn boolean(len: usize, mut at: impl FnMut(usize) -> Option<bool>) -> 
     })
 }
 
-fn selected(
+pub(super) fn selected(
     len: usize,
     active: Option<&SelectivityVector>,
     mut at: impl FnMut(usize) -> bool,
@@ -196,6 +205,15 @@ fn selected(
 }
 
 impl CompiledInSet {
+    pub fn approx_memory_bytes(&self) -> usize {
+        match &self.keys {
+            Storage::Number(v) => v.approx_memory_bytes(|_| 0),
+            Storage::DenseBitset { words, .. } => words.capacity() * size_of::<u64>(),
+            Storage::Bytes(v) => v.approx_memory_bytes(Vec::capacity),
+            Storage::Variant(v) => v.approx_memory_bytes(|x| x.as_bytes().len()),
+        }
+    }
+
     pub fn try_new(input_type: &DataType, list: &[Expr], negated: bool) -> Option<Self> {
         let mut has_null = false;
         let mut numbers = Vec::new();
@@ -256,7 +274,7 @@ impl CompiledInSet {
         matches!(self.keys, Storage::DenseBitset { .. })
     }
 
-    fn probe(&self, input: &Vector, row: usize) -> Option<bool> {
+    pub(super) fn probe(&self, input: &Vector, row: usize) -> Option<bool> {
         let (source, r) = input.decoded_row(row)?;
         let found = match source {
             Vector::Flat(flat) => self.keys.flat(flat, r),
@@ -264,6 +282,36 @@ impl CompiledInSet {
             Vector::Dictionary(_) => unreachable!("decoded row"),
         };
         (found || !self.has_null).then_some(found != self.negated)
+    }
+
+    pub(super) fn projection_workspace(
+        &self,
+        mut input: &Vector,
+        active: Option<&SelectivityVector>,
+    ) -> usize {
+        if input.is_empty() || active.is_some_and(SelectivityVector::is_empty_selection) {
+            return 0;
+        }
+        let mut masked = active.is_some_and(|m| !m.is_all_selected());
+        let mut bytes = 0usize;
+        while let Vector::Dictionary(d) = input
+            && d.values.len() < input.len()
+        {
+            if masked && d.nulls.is_some() {
+                bytes = bytes.saturating_add(eval::bitmap_bytes(input.len()));
+            }
+            // The used codes become the active mask for the next layer and
+            // may coexist with both its Boolean values and its validity.
+            input = &d.values;
+            bytes = bytes.saturating_add(eval::bitmap_bytes(input.len()));
+            masked = true;
+        }
+        let bits = eval::bitmap_bytes(input.len());
+        bytes.saturating_add(if matches!(input, Vector::Constant(_)) {
+            bits * usize::from(masked && !input.is_empty() && self.probe(input, 0).is_some())
+        } else {
+            2 * bits
+        })
     }
 
     pub fn eval_vector(&self, input: &Vector, active: Option<&SelectivityVector>) -> Vector {
@@ -297,6 +345,23 @@ impl CompiledInSet {
                 None
             }
         })
+    }
+
+    pub(super) fn filter_workspace(&self, input: &Vector) -> usize {
+        let mut bytes = eval::bitmap_bytes(input.len());
+        if self.negated && self.has_null {
+            return bytes;
+        }
+        let mut layer = input;
+        while let Vector::Dictionary(d) = layer
+            && d.values.len() < layer.len()
+        {
+            // The used-code mask and the result for those entries overlap
+            // the expanded selection. Probes read nested codes directly.
+            bytes = bytes.saturating_add(2 * eval::bitmap_bytes(d.values.len()));
+            layer = &d.values;
+        }
+        bytes
     }
 
     pub fn eval_filter(
@@ -357,6 +422,15 @@ pub(super) struct CompiledShortPrefix {
 }
 
 impl CompiledShortPrefix {
+    pub fn approx_memory_bytes(&self) -> usize {
+        match &self.keys {
+            Keys::U32 { keys, .. } => keys.capacity() * size_of::<u32>(),
+            Keys::U128 { keys, prefix4, .. } => {
+                keys.capacity() * size_of::<u128>() + prefix4.capacity() * size_of::<u32>()
+            }
+        }
+    }
+
     pub fn try_new(input: &Expr, list: &[Expr], negated: bool, schema: &Schema) -> Option<Self> {
         let Expr::ScalarFunction {
             func: goose_ir::ScalarFunc::Substring,

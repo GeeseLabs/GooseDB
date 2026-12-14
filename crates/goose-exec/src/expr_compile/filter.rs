@@ -18,18 +18,22 @@ use goose_ir::hash::TableMap;
 use goose_vector::MutableBitmap;
 use goose_vector::eval_between_selection;
 use goose_vector::eval_cmp_selection_with_active;
+use goose_vector::eval_memory::EvalScratchGuard;
 use goose_vector::select_boolean;
 
 use super::dag::Block;
 use super::dag::NodeId;
 use super::dag::Op;
 use super::eval::Frame;
+use super::eval::bitmap_bytes;
+use super::eval::selection_alloc;
 use super::*;
 
 pub(super) type FilterId = usize;
 
 #[derive(Debug, Clone)]
 pub(super) struct CompiledFilter {
+    source: Block,
     pub nodes: Vec<FilterNode>,
     pub root: FilterId,
 }
@@ -75,11 +79,289 @@ fn schedule(block: &DagBlock, outputs: &[NodeId]) -> Block {
     DagBlock::new(nodes, outputs.iter().map(|i| remap[i]).collect())
 }
 
+// A nested filter borrows its parent's current mask. The parent still
+// owns that allocation when it settles the result against its own mark.
+#[derive(Clone, Copy)]
+struct BorrowedAllocs<'a> {
+    frame: Frame<'a>,
+    slots: &'a [usize],
+    caller: Option<usize>,
+    active: Option<usize>,
+}
+
+impl<'a> BorrowedAllocs<'a> {
+    fn new(frame: Frame<'a>, slots: &'a [usize], active: Option<&SelectivityVector>) -> Self {
+        Self {
+            frame,
+            slots,
+            caller: active.and_then(selection_alloc).map(|(ptr, _)| ptr),
+            active: None,
+        }
+    }
+
+    fn with_active(self, active: Option<&SelectivityVector>) -> Self {
+        Self {
+            active: active.and_then(selection_alloc).map(|(ptr, _)| ptr),
+            ..self
+        }
+    }
+
+    fn contains(self, ptr: usize) -> bool {
+        !goose_vector::eval_memory::is_active()
+            || self.active == Some(ptr)
+            || self.caller == Some(ptr)
+            || self
+                .frame
+                .batch
+                .selection
+                .as_ref()
+                .and_then(selection_alloc)
+                .is_some_and(|(id, _)| id == ptr)
+            || borrows_bitmap(self.frame, self.slots, ptr)
+    }
+}
+
+// Selections can alias only validity and Boolean values. Check their backing
+// allocations on demand, including slices, without indexing payload buffers.
+pub(super) fn borrows_bitmap(frame: Frame<'_>, slots: &[usize], ptr: usize) -> bool {
+    let same = |bitmap: &goose_vector::Bitmap| {
+        let mut found = false;
+        bitmap.visit_allocation(&mut |id, _| found |= id == ptr);
+        found
+    };
+    slots.iter().any(|&slot| {
+        let mut input = frame.column(slot).as_ref();
+        while let Vector::Dictionary(d) = input {
+            if d.nulls.as_ref().is_some_and(same) {
+                return true;
+            }
+            input = &d.values;
+        }
+        matches!(input, Vector::Flat(f) if f.nulls().is_some_and(same)
+            || matches!(f, FlatVector::Boolean { values, .. } if same(values)))
+    })
+}
+
+fn owned_selection_bytes(sel: &SelectivityVector, borrowed: BorrowedAllocs<'_>) -> usize {
+    match selection_alloc(sel) {
+        Some((ptr, bytes)) if !borrowed.contains(ptr) => bytes,
+        _ => 0,
+    }
+}
+
+fn pair_owned_selection_bytes(
+    a: Option<&SelectivityVector>,
+    b: &SelectivityVector,
+    borrowed: BorrowedAllocs<'_>,
+) -> usize {
+    let bytes = owned_selection_bytes(b, borrowed);
+    if let Some((ptr, size)) = a.and_then(selection_alloc)
+        && !borrowed.contains(ptr)
+        && selection_alloc(b).is_none_or(|(other, _)| ptr != other)
+    {
+        bytes.saturating_add(size)
+    } else {
+        bytes
+    }
+}
+
+fn admit(bytes: usize) -> exn::Result<EvalScratchGuard, ExecError> {
+    let mut scratch = EvalScratchGuard::default();
+    scratch
+        .try_reserve_total(bytes)
+        .map_err(ExecError::from_vector)?;
+    Ok(scratch)
+}
+
+fn selection(
+    bytes: usize,
+    build: impl FnOnce() -> exn::Result<SelectivityVector, ExecError>,
+) -> exn::Result<SelectivityVector, ExecError> {
+    let mut scratch = admit(bytes)?;
+    let out = build()?;
+    if !out.is_all_selected() {
+        scratch.transfer_to_scope();
+    }
+    Ok(out)
+}
+
+fn empty(n: usize) -> exn::Result<SelectivityVector, ExecError> {
+    selection(bitmap_bytes(n), || Ok(SelectivityVector::empty(n)))
+}
+
+fn scalar_selection(
+    matched: bool,
+    n: usize,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<SelectivityVector, ExecError> {
+    if matched {
+        Ok(active.cloned().unwrap_or_else(|| SelectivityVector::all(n)))
+    } else {
+        empty(n)
+    }
+}
+
+fn compare(
+    lhs: &Vector,
+    op: BinaryOp,
+    rhs: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<SelectivityVector, ExecError> {
+    let n = lhs.len();
+    // A true scalar comparison can return the parent's mask without a second bitmap.
+    if matches!((lhs, rhs), (Vector::Constant(_), Vector::Constant(_))) {
+        let scalar = if op.is_distinct_comparison() {
+            goose_function::cmp::eval_distinct(op, lhs, rhs, None)
+                .map_err(ExecError::from_function)?
+        } else {
+            goose_vector::eval_comparison(lhs, op, rhs).map_err(ExecError::from_vector)?
+        };
+        return scalar_selection(
+            matches!(scalar, Vector::Constant(c) if c.value == ScalarValue::Boolean(true)),
+            n,
+            active,
+        );
+    }
+    let bits = bitmap_bytes(n);
+    if op.is_distinct_comparison() {
+        let need =
+            if op == BinaryOp::IsDistinctFrom || (lhs.may_have_nulls() && rhs.may_have_nulls()) {
+                2 * bits
+            } else {
+                bits
+            };
+        selection(need, || {
+            goose_function::cmp::eval_distinct_selection(op, lhs, rhs, active)
+                .map_err(ExecError::from_function)
+        })
+    } else {
+        selection(bits, || {
+            eval_cmp_selection_with_active(lhs, op, rhs, active).map_err(ExecError::from_vector)
+        })
+    }
+}
+
+fn null_selection(
+    input: &Vector,
+    negated: bool,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<SelectivityVector, ExecError> {
+    let len = input.len();
+    let rows = active
+        .cloned()
+        .unwrap_or_else(|| SelectivityVector::all(len));
+    if matches!(input, Vector::Constant(_)) || !input.may_have_nulls() {
+        return if input.may_have_nulls() != negated {
+            Ok(rows)
+        } else {
+            empty(len)
+        };
+    }
+    if matches!(input, Vector::Dictionary(d) if d.values.may_have_nulls()) {
+        return selection(bitmap_bytes(len), || {
+            Ok(super::matchers::selected(len, active, |row| {
+                input.is_null(row) != negated
+            }))
+        });
+    }
+    let valid = SelectivityVector::from_bitmap(input.null_bitmap().expect("nullable input"));
+    if negated && rows.is_all_selected() {
+        return Ok(valid);
+    }
+    selection(bitmap_bytes(len), || {
+        Ok(if negated {
+            rows.intersect(&valid)
+        } else {
+            rows.difference(&valid)
+        })
+    })
+}
+
+fn boolean_selection(
+    input: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<SelectivityVector, ExecError> {
+    let bits = bitmap_bytes(input.len());
+    let masked = active.is_some_and(|s| !s.is_all_selected());
+    let bytes = match input {
+        Vector::Constant(c) if c.value == ScalarValue::Boolean(true) => 0,
+        Vector::Flat(f) => bits * (usize::from(masked) + usize::from(f.nulls().is_some())),
+        Vector::Dictionary(d)
+            if d.values.len() <= active.map_or(input.len(), SelectivityVector::active_count) =>
+        {
+            bits.saturating_add(bitmap_bytes(d.values.len()))
+        }
+        _ => bits,
+    };
+    selection(bytes, || {
+        select_boolean(input, true, active).map_err(ExecError::from_vector)
+    })
+}
+
+struct FilterRollback {
+    mark: usize,
+    armed: bool,
+}
+
+impl FilterRollback {
+    fn enter() -> Self {
+        Self {
+            mark: goose_vector::eval_memory::held_bytes(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FilterRollback {
+    fn drop(&mut self) {
+        if self.armed {
+            let excess = goose_vector::eval_memory::held_bytes().saturating_sub(self.mark);
+            goose_vector::eval_memory::release_eval_bytes(excess);
+        }
+    }
+}
+
+fn settle_bytes(mark: usize, keep: usize) -> exn::Result<(), ExecError> {
+    let target = mark.saturating_add(keep);
+    let current = goose_vector::eval_memory::held_bytes();
+    if current > target {
+        goose_vector::eval_memory::release_eval_bytes(current - target);
+    } else if target > current {
+        goose_vector::eval_memory::try_reserve_eval_bytes(target - current)
+            .map_err(ExecError::from_vector)?;
+    }
+    Ok(())
+}
+
 impl CompiledFilter {
+    pub fn approx_memory_bytes(&self) -> usize {
+        // Leaf schedules share their operators and matchers with the source DAG.
+        self.nodes.capacity() * size_of::<FilterNode>()
+            + self
+                .nodes
+                .iter()
+                .map(|node| match &node.plan {
+                    Plan::And(ids) | Plan::Or(ids) => ids.capacity() * size_of::<FilterId>(),
+                    Plan::Leaf { source, values, .. } if !Arc::ptr_eq(source, values) => {
+                        values.schedule_bytes()
+                    }
+                    Plan::Leaf { .. } => 0,
+                })
+                .sum::<usize>()
+    }
+
     pub fn compile(block: &Block) -> Self {
         let mut nodes = Vec::new();
         let root = Self::build(&mut nodes, block, block.outputs[0]);
-        Self { nodes, root }
+        Self {
+            source: block.clone(),
+            nodes,
+            root,
+        }
     }
 
     #[cfg(test)]
@@ -203,7 +485,19 @@ impl CompiledFilter {
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<SelectivityVector, ExecError> {
-        self.eval_frame(Frame { batch, slots: None }, active)
+        let mut rollback = FilterRollback::enter();
+        let frame = Frame {
+            batch,
+            slots: None,
+            preserve_dictionaries: false,
+        };
+        let borrowed = BorrowedAllocs::new(frame, &self.source.used_slots, active);
+        let effective = resolve_active(batch, active)?;
+        let out = self.eval_node(self.root, frame, effective.as_deref(), borrowed)?;
+        drop(effective);
+        settle_bytes(rollback.mark, owned_selection_bytes(&out, borrowed))?;
+        rollback.disarm();
+        Ok(out)
     }
 
     pub(super) fn eval_frame(
@@ -211,7 +505,12 @@ impl CompiledFilter {
         frame: Frame<'_>,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<SelectivityVector, ExecError> {
-        self.eval_node(self.root, frame, active)
+        self.eval_node(
+            self.root,
+            frame,
+            active,
+            BorrowedAllocs::new(frame, &self.source.used_slots, active),
+        )
     }
 
     #[stacksafe::stacksafe]
@@ -220,37 +519,79 @@ impl CompiledFilter {
         filter_id: FilterId,
         frame: Frame<'_>,
         active: Option<&SelectivityVector>,
+        borrowed: BorrowedAllocs<'_>,
     ) -> exn::Result<SelectivityVector, ExecError> {
         let batch = frame.batch;
         let n = batch.num_rows;
-        if n == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
-            return Ok(SelectivityVector::empty(n));
+        if let Some(mask) = active
+            && mask.is_empty_selection()
+        {
+            return Ok(mask.clone());
         }
-        match &self.nodes[filter_id].plan {
+        if n == 0 {
+            return Ok(SelectivityVector::all(0));
+        }
+        let bits = bitmap_bytes(n);
+        let borrowed = borrowed.with_active(active);
+        let mut rollback = FilterRollback::enter();
+        let mark = rollback.mark;
+        let out = match &self.nodes[filter_id].plan {
             Plan::And(conjuncts) => {
                 let mut rows = active.cloned().unwrap_or_else(|| SelectivityVector::all(n));
                 for &conjunct in conjuncts {
-                    rows = self.eval_node(conjunct, frame, Some(&rows))?;
+                    rows = self.eval_node(conjunct, frame, Some(&rows), borrowed)?;
+                    settle_bytes(mark, owned_selection_bytes(&rows, borrowed))?;
                     if rows.is_empty_selection() {
                         break;
                     }
                 }
-                Ok(rows)
+                rows
             }
             Plan::Or(disjuncts) => {
-                let mut matched = SelectivityVector::empty(n);
+                let mut matched: Option<SelectivityVector> = None;
                 let mut remaining = active.cloned().unwrap_or_else(|| SelectivityVector::all(n));
-                for &disjunct in disjuncts {
+                for (i, &disjunct) in disjuncts.iter().enumerate() {
                     if remaining.is_empty_selection() {
                         break;
                     }
-                    let hits = self.eval_node(disjunct, frame, Some(&remaining))?;
-                    if !hits.is_empty_selection() {
-                        remaining = remaining.difference(&hits);
-                        matched = matched.union(&hits);
+                    let hits = self.eval_node(disjunct, frame, Some(&remaining), borrowed)?;
+                    if hits.is_all_selected() {
+                        matched = Some(hits);
+                        break;
                     }
+                    if hits.is_empty_selection() {
+                        if matched.is_none() && i + 1 == disjuncts.len() {
+                            remaining = hits;
+                        } else {
+                            drop(hits);
+                        }
+                    } else {
+                        if i + 1 < disjuncts.len() {
+                            remaining = selection(bits, || Ok(remaining.difference(&hits)))?;
+                        } else {
+                            // No later arm needs the old mask.
+                            remaining = SelectivityVector::all(n);
+                        }
+                        settle_bytes(
+                            mark,
+                            pair_owned_selection_bytes(matched.as_ref(), &remaining, borrowed)
+                                .saturating_add(owned_selection_bytes(&hits, borrowed)),
+                        )?;
+                        matched = Some(match matched {
+                            None => hits,
+                            Some(previous) => selection(bits, || Ok(previous.union(&hits)))?,
+                        });
+                    }
+                    settle_bytes(
+                        mark,
+                        pair_owned_selection_bytes(matched.as_ref(), &remaining, borrowed),
+                    )?;
                 }
-                Ok(matched)
+                match matched {
+                    Some(matched) => matched,
+                    None if remaining.is_empty_selection() => remaining,
+                    None => empty(n)?,
+                }
             }
             Plan::Leaf { source, id, values } => {
                 let node = &source.nodes[*id];
@@ -258,96 +599,112 @@ impl CompiledFilter {
                     && let Some(mask) = active
                     && mask.active_count() < n
                 {
-                    let rows = mask.to_indices();
-                    let compact = batch.take(&rows);
+                    let count = mask.active_count();
+                    let _indices = admit(count.saturating_mul(size_of::<u32>()))?;
+                    let mut rows = Vec::with_capacity(count);
+                    for row in mask.iter_selected() {
+                        rows.push(row as u32);
+                    }
+                    let cols: Vec<_> = values
+                        .used_slots
+                        .iter()
+                        .map(|&slot| frame.index(slot))
+                        .collect();
+                    let compact = batch
+                        .gather_selected(&cols, &rows)
+                        .map_err(ExecError::from_vector)?;
+                    let compact_frame = Frame {
+                        batch: &compact,
+                        slots: Some(&values.used_slots),
+                        preserve_dictionaries: frame.preserve_dictionaries,
+                    };
                     let selected = self.eval_node(
                         filter_id,
-                        Frame {
-                            batch: &compact,
-                            slots: frame.slots,
-                        },
+                        compact_frame,
                         None,
+                        BorrowedAllocs::new(compact_frame, &values.used_slots, None),
                     )?;
-                    let mut bits = MutableBitmap::new_all_unset(n);
-                    for row in selected.iter_selected() {
-                        bits.set(rows[row] as usize);
-                    }
-                    return Ok(SelectivityVector::from_bitmap(bits.freeze()));
-                }
-                let args = values.run(frame, active)?;
-                match node.op.as_ref() {
-                    Op::Binary(entry) if entry.op.is_distinct_comparison() => {
-                        goose_function::cmp::eval_distinct_selection(
-                            entry.op, &args[0], &args[1], active,
-                        )
-                        .map_err(ExecError::from_function)
-                    }
-                    Op::Binary(entry) if entry.op.is_comparison() => {
-                        eval_cmp_selection_with_active(&args[0], entry.op, &args[1], active)
-                            .map_err(ExecError::from_vector)
-                    }
-                    Op::Between { not, .. } => {
-                        let input = &args[0];
-                        if not.is_none()
-                            && let (Op::Literal(lo), Op::Literal(hi)) = (
-                                source.nodes[node.inputs[1]].op.as_ref(),
-                                source.nodes[node.inputs[2]].op.as_ref(),
-                            )
+                    drop(compact);
+                    settle_bytes(mark, owned_selection_bytes(&selected, borrowed))?;
+                    selection(bits, || {
+                        let mut out = MutableBitmap::new_all_unset(n);
+                        for row in selected.iter_selected() {
+                            out.set(rows[row] as usize);
+                        }
+                        Ok(SelectivityVector::from_bitmap(out.freeze()))
+                    })?
+                } else {
+                    let args = values.run(frame, active)?;
+                    match node.op.as_ref() {
+                        Op::Binary(entry)
+                            if entry.op.is_distinct_comparison() || entry.op.is_comparison() =>
                         {
-                            return eval_between_selection(input, lo, hi, active)
-                                .map_err(ExecError::from_vector);
+                            compare(&args[0], entry.op, &args[1], active)?
                         }
-                        let cmp = |op, i: usize, mask: Option<&SelectivityVector>| {
-                            eval_cmp_selection_with_active(input, op, &args[i], mask)
-                                .map_err(ExecError::from_vector)
-                        };
-                        if not.is_some() {
-                            let below = cmp(BinaryOp::Lt, 1, active)?;
-                            let above = cmp(BinaryOp::Gt, 2, active)?;
-                            return Ok(below.union(&above));
-                        }
-                        let lower = cmp(BinaryOp::GtEq, 1, active)?;
-                        if lower.is_empty_selection() {
-                            return Ok(lower);
-                        }
-                        cmp(BinaryOp::LtEq, 2, Some(&lower))
-                    }
-                    Op::IsNull(negated) => {
-                        let rows = active.cloned().unwrap_or_else(|| SelectivityVector::all(n));
-                        if let Vector::Constant(c) = args[0].as_ref() {
-                            return Ok(if c.value.is_null() != *negated {
-                                rows
+                        Op::Between { not, .. } => {
+                            let input = &args[0];
+                            if not.is_none()
+                                && let (Op::Literal(lo), Op::Literal(hi)) = (
+                                    source.nodes[node.inputs[1]].op.as_ref(),
+                                    source.nodes[node.inputs[2]].op.as_ref(),
+                                )
+                            {
+                                if let Vector::Constant(c) = input.as_ref() {
+                                    let matched = c
+                                        .matches_between(lo, hi)
+                                        .map_err(ExecError::from_vector)?;
+                                    scalar_selection(matched, n, active)?
+                                } else {
+                                    selection(bits, || {
+                                        eval_between_selection(input, lo, hi, active)
+                                            .map_err(ExecError::from_vector)
+                                    })?
+                                }
+                            } else if not.is_some() {
+                                let below = compare(input, BinaryOp::Lt, &args[1], active)?;
+                                let above = compare(input, BinaryOp::Gt, &args[2], active)?;
+                                if below.is_empty_selection() || above.is_all_selected() {
+                                    above
+                                } else if above.is_empty_selection() || below.is_all_selected() {
+                                    below
+                                } else {
+                                    selection(bits, || Ok(below.union(&above)))?
+                                }
                             } else {
-                                SelectivityVector::empty(n)
-                            });
+                                let lower = compare(input, BinaryOp::GtEq, &args[1], active)?;
+                                if lower.is_empty_selection() {
+                                    lower
+                                } else {
+                                    compare(input, BinaryOp::LtEq, &args[2], Some(&lower))?
+                                }
+                            }
                         }
-                        let Some(valid) = args[0].null_bitmap() else {
-                            return Ok(if *negated {
-                                rows
+                        Op::IsNull(negated) => null_selection(&args[0], *negated, active)?,
+                        Op::LiteralIn(set) if matches!(args[0].as_ref(), Vector::Constant(_)) => {
+                            scalar_selection(set.probe(&args[0], 0) == Some(true), n, active)?
+                        }
+                        Op::LiteralIn(set) => selection(set.filter_workspace(&args[0]), || {
+                            Ok(set.eval_filter(&args[0], active))
+                        })?,
+                        Op::ShortPrefixIn(prefix, fallback) => {
+                            let mut scratch = admit(bits)?;
+                            if let Some(sel) =
+                                prefix.eval_filter_input(frame.column(prefix.slot), active)
+                            {
+                                scratch.transfer_to_scope();
+                                sel
                             } else {
-                                SelectivityVector::empty(n)
-                            });
-                        };
-                        let valid = SelectivityVector::from_bitmap(valid);
-                        Ok(if *negated {
-                            rows.intersect(&valid)
-                        } else {
-                            rows.difference(&valid)
-                        })
-                    }
-                    Op::LiteralIn(set) => Ok(set.eval_filter(&args[0], active)),
-                    Op::ShortPrefixIn(prefix, fallback) => {
-                        if let Some(sel) =
-                            prefix.eval_filter_input(frame.column(prefix.slot), active)
-                        {
-                            return Ok(sel);
+                                drop(scratch);
+                                boolean_selection(&*fallback.value(frame, active)?, active)?
+                            }
                         }
-                        select_boolean(fallback.value(frame, active)?.as_ref(), true, active)
-                            .map_err(ExecError::from_vector)
+                        _ => boolean_selection(&args[0], active)?,
                     }
-                    _ => select_boolean(&args[0], true, active).map_err(ExecError::from_vector),
                 }
             }
-        }
+        };
+        settle_bytes(mark, owned_selection_bytes(&out, borrowed))?;
+        rollback.disarm();
+        Ok(out)
     }
 }

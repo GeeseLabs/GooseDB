@@ -82,13 +82,14 @@ use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::distinct::SetOperation;
 use crate::operators::distinct::SetResources;
-use crate::operators::exchange::partition_batch;
+use crate::operators::exchange::CompiledPartitioning;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::rollup;
 use crate::operators::limit::LimitOp;
 use crate::operators::ordering::concat_batches;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::SortOutput;
+use crate::operators::sort::SortPrograms;
 use crate::operators::sort::finish_sort_states_for_output;
 use crate::operators::sort::merge_topn_states;
 use crate::operators::sort::split_row_vector;
@@ -263,7 +264,7 @@ impl<'a> ExecutionContext<'a> {
         self.cancelled.or(self.shared_cancelled.as_deref())
     }
 
-    fn check_cancelled(&self) -> exn::Result<(), ExecError> {
+    pub(crate) fn check_cancelled(&self) -> exn::Result<(), ExecError> {
         if self.config.query_deadline.remaining_ms() == Some(0)
             || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
         {
@@ -1334,13 +1335,9 @@ fn run_sort(
     rows: std::ops::Range<usize>,
     metrics: Arc<OperatorMetrics>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    let sort_exprs = Arc::new(exprs.to_vec());
+    let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
     let schema = Arc::new(input.schema());
-    let sink = PipelineSinkKind::Sort(
-        Arc::clone(&schema),
-        Arc::clone(&sort_exprs),
-        Arc::clone(&metrics),
-    );
+    let sink = PipelineSinkKind::Sort(Arc::clone(&schema), programs, Arc::clone(&metrics));
     let (source, steps) = pipeline::decompose_pipeline(input, ctx, vec![])?;
     let pipe_res = pipeline::run_decomposed_pipeline(source, steps, stable_ties, sink, ctx)?;
     let GlobalSinkResult::SortStates(states) = pipe_res.sink_result else {
@@ -1394,16 +1391,11 @@ fn execute_ordered_topn(
     }
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
-    let sort_exprs = Arc::new(exprs.to_vec());
+    let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
     let schema = Arc::new(input.schema());
     let pipe_res = run_streaming_pipeline(
         input,
-        PipelineSinkKind::TopN(
-            fetch,
-            Arc::clone(&schema),
-            Arc::clone(&sort_exprs),
-            Arc::clone(&metrics),
-        ),
+        PipelineSinkKind::TopN(fetch, Arc::clone(&schema), programs, Arc::clone(&metrics)),
         ctx,
     )?;
     let GlobalSinkResult::TopNStates(states) = pipe_res.sink_result else {
@@ -1824,13 +1816,19 @@ fn execute_node_stream(
                 Arc::clone(&metrics),
                 "ShuffleExchangeOutput",
             );
+            let compiled =
+                CompiledPartitioning::new(partitioning).with_pool(ctx.memory_pool.as_ref());
             let mut in_rows = 0u64;
             while let Some(b) = in_batches.next_batch()? {
                 in_rows += b.active_rows() as u64;
-                // In local execution of an explicit Exchange node, partition then combine
-                for (_p, pb) in partition_batch(b, partitioning, ctx.config.hash_partitions, &rr)? {
-                    out.push(pb)?;
-                }
+                compiled.scatter_batch_compiled(
+                    b,
+                    ctx.config.hash_partitions,
+                    &rr,
+                    0,
+                    &|| ctx.check_cancelled(),
+                    |_, pb| out.push(pb),
+                )?;
             }
             metrics.add_rows_in(in_rows);
             metrics.add_rows_out(in_rows);

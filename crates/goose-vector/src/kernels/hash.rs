@@ -54,26 +54,23 @@ pub fn hash_key_column(vec: &Vector, hashes: &mut [u64], index: usize, width: us
     }
 }
 
+fn component<const PAIR: bool>(column: &Vector, row: usize) -> u64 {
+    match column.decoded_row(row) {
+        None => NULL_HASH,
+        Some((Vector::Constant(c), _)) => hash_scalar::<PAIR>(&c.value),
+        Some((Vector::Flat(flat), i)) => match flat {
+            FlatVector::Utf8 { views, buffers, .. } => hash_bytes(views[i].as_bytes(buffers)),
+            FlatVector::Binary { views, buffers, .. } => hash_bytes(views[i].0.as_bytes(buffers)),
+            FlatVector::Variant { slices, arena, .. } => hash_value(slices[i].as_variant(arena)),
+            fixed => hash_scalar::<PAIR>(&fixed.get_scalar(i)),
+        },
+        Some((Vector::Dictionary(_), _)) => unreachable!("decoded row"),
+    }
+}
+
 /// Hash one selected row with the same key encoding as `hash_key_column`.
 /// Dictionary indices and variable-width values are borrowed in place.
 pub fn hash_key_row(columns: &[Arc<Vector>], row: usize) -> u64 {
-    fn component<const PAIR: bool>(column: &Vector, row: usize) -> u64 {
-        match column.decoded_row(row) {
-            None => NULL_HASH,
-            Some((Vector::Constant(c), _)) => hash_scalar::<PAIR>(&c.value),
-            Some((Vector::Flat(flat), i)) => match flat {
-                FlatVector::Utf8 { views, buffers, .. } => hash_bytes(views[i].as_bytes(buffers)),
-                FlatVector::Binary { views, buffers, .. } => {
-                    hash_bytes(views[i].0.as_bytes(buffers))
-                }
-                FlatVector::Variant { slices, arena, .. } => {
-                    hash_value(slices[i].as_variant(arena))
-                }
-                fixed => hash_scalar::<PAIR>(&fixed.get_scalar(i)),
-            },
-            Some((Vector::Dictionary(_), _)) => unreachable!("decoded row"),
-        }
-    }
     if let [a, b] = columns {
         return extend::<true>(component::<true>(a, row), component::<true>(b, row));
     }
@@ -102,7 +99,7 @@ fn extend<const PAIR: bool>(first: u64, next: u64) -> u64 {
 
 fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool) {
     assert_eq!(vec.len(), hashes.len());
-    let flat_holder;
+    let mut scratch = crate::eval_memory::EvalScratchGuard::default();
     let flat = match vec {
         Vector::Flat(f) => f,
         Vector::Constant(c) => {
@@ -118,7 +115,12 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
         }
         Vector::Dictionary(dict)
             if dict.values.len() < hashes.len()
-                && matches!(dict.values.as_ref(), Vector::Flat(_)) =>
+                && matches!(dict.values.as_ref(), Vector::Flat(_))
+                // The code table is optional. If it does not fit, the indexed
+                // flat kernel below borrows the same entries directly.
+                && scratch
+                    .try_reserve_total(dict.values.len().saturating_mul(size_of::<u64>()))
+                    .is_ok() =>
         {
             let mut values = vec![0; dict.values.len()];
             fill_hashes::<PAIR>(&dict.values, &mut values, false);
@@ -172,8 +174,13 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
             return;
         }
         Vector::Dictionary(_) => {
-            flat_holder = vec.to_flat();
-            &flat_holder
+            // Decode nested codes in place, including broadcasts whose
+            // payload could exceed the entire partition workspace.
+            for (row, dst) in hashes.iter_mut().enumerate() {
+                let h = component::<PAIR>(vec, row);
+                *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
+            }
+            return;
         }
     };
 

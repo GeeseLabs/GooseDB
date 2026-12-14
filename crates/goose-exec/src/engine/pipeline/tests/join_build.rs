@@ -131,9 +131,11 @@ fn retained_join_build_reserves_for_its_probe_before_the_probe_opens() {
         else {
             panic!("small build should stay resident");
         };
+        // The key pair owns both one-byte identifiers before sizing the child pool.
+        let available = budget - 2 * (size_of::<Expr>() + 1);
         assert_eq!(
             table.build_pool_limit(),
-            budget - if buffered { budget / 10 } else { nominal }
+            available - if buffered { available / 10 } else { nominal }
         );
         drop(table);
         let (rows, _) = execute_node(&join, &ctx, &mut None).unwrap();
@@ -183,5 +185,63 @@ fn grace_retry_sink_defers_first_output_until_partition_reservations_drop() {
     drop(table);
     collect_global_sink_result(kind, vec![sink], false, &mut None, &ctx).unwrap();
     assert_eq!(rows.load(Relaxed), 3);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn join_key_copies_are_admitted_once_and_shared() {
+    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
+    let pool = crate::MemoryPool::new(1 << 20);
+    let long = goose_ir::col("x".repeat(2 << 20));
+    let result = crate::engine::steps::join_keys(
+        &[(long, goose_ir::col("s"))],
+        &schema,
+        &schema,
+        None,
+        Some(&pool),
+    );
+    assert_eq!(
+        result.err().unwrap().code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    let narrow = Schema::new(vec![Field::new("s", DataType::Int32, false)]);
+    let wide = Schema::new(vec![Field::new("s", DataType::Int64, false)]);
+    let pair = crate::engine::steps::join_keys(
+        &[(goose_ir::col("s"), goose_ir::col("s"))],
+        &narrow,
+        &wide,
+        None,
+        Some(&pool),
+    )
+    .unwrap();
+    assert_eq!(pool.reserved_bytes(), 3 * size_of::<Expr>() + 2);
+    drop(pair);
+    let keys = [(
+        Expr::InList {
+            expr: Box::new(goose_ir::col("s")),
+            list: (0..32)
+                .map(|i| goose_ir::lit(format!("{i}{}", "x".repeat(65536))))
+                .collect(),
+            negated: false,
+        },
+        goose_ir::lit(true),
+    )];
+    let prepare = |pool: &Arc<crate::MemoryPool>| {
+        crate::engine::steps::join_keys(&keys, &schema, &schema, None, Some(pool))
+    };
+    assert_eq!(
+        prepare(&crate::MemoryPool::new(1 << 20))
+            .err()
+            .unwrap()
+            .code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    let pool = crate::MemoryPool::new(4 << 20);
+    let (probe, build) = prepare(&pool).unwrap();
+    let shared = probe.clone();
+    assert_eq!(probe.as_ptr(), shared.as_ptr());
+    drop((probe, build));
+    assert!(pool.reserved_bytes() >= 2 << 20);
+    drop(shared);
     assert_eq!(pool.reserved_bytes(), 0);
 }

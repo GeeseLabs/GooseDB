@@ -25,8 +25,8 @@ use goose_vector::RowVector;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
+use super::WindowKeys;
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
@@ -116,15 +116,15 @@ impl PartitionCutoffs {
 
 /// A driver that already saw k better rows in the same partition can drop a
 /// strictly worse row. Keeping ties, NULL sort keys and cache misses is conservative.
-pub(super) fn filter(
+pub(super) fn filter_compiled(
     batch: RowVector,
     expr: &WindowExpr,
+    programs: &WindowKeys,
     k: usize,
     pool: Option<&Arc<MemoryPool>>,
     state: &mut Option<Box<PartitionCutoffs>>,
 ) -> exn::Result<RowVector, ExecError> {
-    let ([partition @ Expr::Column { .. }], [order]) =
-        (expr.partition_by.as_slice(), expr.order_by.as_slice())
+    let ([Expr::Column { .. }], [order]) = (expr.partition_by.as_slice(), expr.order_by.as_slice())
     else {
         return Ok(batch);
     };
@@ -135,8 +135,16 @@ pub(super) fn filter(
     {
         return Ok(batch);
     }
-    let partition_vector = eval_expr(partition, &batch)?;
-    let score_vector = eval_expr(&order.expr, &batch)?;
+    let keys = {
+        let _scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
+        match programs.eval(expr, &batch) {
+            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => return Ok(batch),
+            result => result?,
+        }
+    };
+    let [partition_vector, score_vector] = keys.as_slice() else {
+        unreachable!()
+    };
     let Vector::Flat(FlatVector::Decimal128 {
         values,
         nulls: score_validity,
@@ -271,6 +279,16 @@ mod tests {
     use goose_vector::SelectivityVector;
 
     use super::*;
+
+    fn filter(
+        batch: RowVector,
+        expr: &WindowExpr,
+        k: usize,
+        pool: Option<&Arc<MemoryPool>>,
+        state: &mut Option<Box<PartitionCutoffs>>,
+    ) -> exn::Result<RowVector, ExecError> {
+        filter_compiled(batch, expr, &WindowKeys::default(), k, pool, state)
+    }
 
     #[test]
     fn previous_batches_keep_ties_new_partitions_nulls_and_selected_rows() {

@@ -669,7 +669,8 @@ pub fn eval_strftime(
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .map_err(FunctionError::from_vector);
     }
-    let mut output = StringViewBuilder::with_capacity(len);
+    let mut output =
+        StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     for row in 0..len {
         if active.is_none_or(|s| s.is_selected(row))
             && let Some((value, format)) = input.micros(row).zip(fmt.get(row))

@@ -500,7 +500,10 @@ pub(super) fn simple_case(
             batch.num_rows,
         ))));
     }
-    if !simple_predicate(when) || batch.num_rows == 0 || *target == DataType::Null {
+    if !simple_predicate(when)
+        || batch.num_rows == 0
+        || matches!(target, DataType::Null | DataType::Variant)
+    {
         return Ok(None);
     }
     let other = match otherwise {
@@ -576,22 +579,25 @@ pub(super) fn simple_case(
                 };
             }
             (FlatVector::Utf8 { views, buffers, .. }, ScalarValue::Utf8(v)) => {
-                let mut out = StringViewBuilder::with_capacity(len);
+                let mut out =
+                    StringViewBuilder::try_with_capacity(len).map_err(ExecError::from_vector)?;
                 for r in 0..len {
                     if validity.as_ref().is_some_and(|n| !n.is_set(r)) {
                         out.append_null();
                     } else {
-                        out.append_str(if mask.is_set(r) {
+                        out.try_append_str(if mask.is_set(r) {
                             views[r].as_str(buffers)
                         } else {
                             &v
-                        });
+                        })
+                        .map_err(ExecError::from_vector)?;
                     }
                 }
                 return Ok(Some(Arc::new(Vector::Flat(out.finish()))));
             }
             (FlatVector::Binary { views, buffers, .. }, ScalarValue::Binary(v)) => {
-                let mut out = goose_vector::BinaryViewBuilder::with_capacity(len);
+                let mut out = goose_vector::BinaryViewBuilder::try_with_capacity(len)
+                    .map_err(ExecError::from_vector)?;
                 for r in 0..len {
                     if validity.as_ref().is_some_and(|n| !n.is_set(r)) {
                         out.append_null();
@@ -623,8 +629,11 @@ pub(crate) fn eval_on_rows(
         eval_expr(expr, batch)
     } else {
         match expr {
-            Expr::Literal(v) => Ok(Arc::new(Vector::new_constant(v.clone(), rows.len()))),
-            Expr::Column { .. } => Ok(Arc::new(eval_expr(expr, batch)?.take(rows))),
+            Expr::Literal(v) => super::literal_vector(v, rows.len()).map(Arc::new),
+            Expr::Column { .. } => eval_expr(expr, batch)?
+                .gather_with_indices(rows, &mut None)
+                .map(Arc::new)
+                .map_err(ExecError::from_vector),
             _ => {
                 // Bind against the original schema before narrowing. In particular,
                 // a quoted field name can contain a dot of its own.
@@ -645,15 +654,9 @@ pub(crate) fn eval_on_rows(
                     false
                 });
                 columns.sort_unstable();
-                let subset = RowVector::new_with_rows(
-                    Arc::new(batch.schema.project(&columns).map_err(ExecError::from)?),
-                    columns
-                        .iter()
-                        .map(|&i| Arc::new(batch.column(i).take(rows)))
-                        .collect(),
-                    rows.len(),
-                )
-                .map_err(ExecError::from_vector)?;
+                let subset = batch
+                    .gather_selected(&columns, rows)
+                    .map_err(ExecError::from_vector)?;
                 eval_expr(expr, &subset)
             }
         }
@@ -703,6 +706,7 @@ pub(super) fn case(
             break;
         }
         let pending = indices(&remaining);
+        let mark = goose_vector::eval_memory::held_bytes();
         let value = eval(when, &pending)?;
         let mut matched = Vec::new();
         let mut rest = MutableBitmap::new_all_unset(n);
@@ -745,6 +749,10 @@ pub(super) fn case(
                 base_rest.push(i as u32);
             }
         }
+        drop((comparison, bools, value));
+        goose_vector::eval_memory::release_eval_bytes(
+            goose_vector::eval_memory::held_bytes().saturating_sub(mark),
+        );
         assign(then, &matched)?;
         remaining = rest.freeze();
         if let Some(v) = &mut base
@@ -771,12 +779,7 @@ pub(super) fn case(
             }
         }
     }
-    let vectors: Vec<_> = parts.iter().map(Arc::as_ref).collect();
-    Ok(Arc::new(
-        Vector::concat(target, &vectors)
-            .map_err(ExecError::from_vector)?
-            .take(&order),
-    ))
+    crate::expr_eval::assemble_case(target, &parts, &order)
 }
 
 #[cfg(test)]

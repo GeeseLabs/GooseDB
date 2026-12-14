@@ -481,6 +481,54 @@ pub(crate) fn eval_masked_scalar(
             .map_err(FunctionError::from_vector);
     }
     let mut row = Vec::with_capacity(args.len());
+    match out_type {
+        DataType::Utf8 => {
+            let mut builder = goose_vector::StringViewBuilder::try_with_capacity(len)
+                .map_err(FunctionError::from_vector)?;
+            for i in 0..len {
+                if active.is_some_and(|s| !s.is_selected(i)) {
+                    builder.append_null();
+                    continue;
+                }
+                row.clear();
+                row.extend(args.iter().map(|v| v.get_scalar(i)));
+                match eval(&row)? {
+                    ScalarValue::Utf8(s) => builder
+                        .try_append_str(&s)
+                        .map_err(FunctionError::from_vector)?,
+                    ScalarValue::Null(_) => builder.append_null(),
+                    other => builder
+                        .try_append_str(&other.to_string())
+                        .map_err(FunctionError::from_vector)?,
+                }
+            }
+            return Ok(Vector::Flat(builder.finish()));
+        }
+        DataType::Binary => {
+            let mut builder = goose_vector::BinaryViewBuilder::try_with_capacity(len)
+                .map_err(FunctionError::from_vector)?;
+            for i in 0..len {
+                if active.is_some_and(|s| !s.is_selected(i)) {
+                    builder.append_null();
+                    continue;
+                }
+                row.clear();
+                row.extend(args.iter().map(|v| v.get_scalar(i)));
+                match eval(&row)? {
+                    ScalarValue::Binary(b) => {
+                        builder.try_append(&b).map_err(FunctionError::from_vector)?
+                    }
+                    ScalarValue::Null(_) => builder.append_null(),
+                    other => exn::bail!(FunctionError::type_mismatch(format!(
+                        "Expected binary output, got {}",
+                        other.data_type()
+                    ))),
+                }
+            }
+            return Ok(Vector::Flat(builder.finish()));
+        }
+        _ => {}
+    }
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         if active.is_some_and(|s| !s.is_selected(i)) {

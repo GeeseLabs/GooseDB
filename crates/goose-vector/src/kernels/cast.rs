@@ -29,6 +29,7 @@ use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
 use crate::buffer::MutableBuffer;
 use crate::error::VectorError;
+use crate::eval_memory::EvalScratchGuard;
 use crate::vector::BinaryViewBuilder;
 use crate::vector::FlatVector;
 use crate::vector::StringViewBuilder;
@@ -114,7 +115,7 @@ fn on_cast_lane<T>(
 ) -> exn::Result<Option<T>, VectorError> {
     match value.map(convert).transpose() {
         Ok(value) => Ok(value.flatten()),
-        Err(_) if try_mode => Ok(None),
+        Err(error) if try_mode && error.code.is_try_recoverable() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -224,6 +225,87 @@ fn format_value(value: CastValue<'_>, scratch: &mut String) {
     formatted.expect("write to String");
 }
 
+fn variant_display_workspace(value: VariantRef<'_>) -> usize {
+    match value {
+        VariantRef::JsonNull | VariantRef::String(_) => 0,
+        VariantRef::Binary(bytes) => bytes.len().saturating_mul(2),
+        VariantRef::Array(_) | VariantRef::Object(_) => {
+            // Count the actual escaped JSON, including nested binary values.
+            struct Length(usize);
+            impl std::fmt::Write for Length {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    self.0 = self.0.saturating_add(s.len());
+                    Ok(())
+                }
+            }
+            let mut bytes = Length(0);
+            goose_ir::variant::json::write_variant_json_to(value, &mut bytes)
+                .expect("counting bytes cannot fail");
+            bytes.0
+        }
+        // Includes the sign and leading fractional zeros of a subnormal f64.
+        _ => 352,
+    }
+}
+
+impl Vector {
+    /// CAST and TRY_CAST both visit only represented codes first. The former
+    /// can retry in row order, in which case the kernel admits the difference.
+    pub fn cast_workspace(&self, target: &DataType, masked: bool) -> usize {
+        let len = self.len();
+        let source = self.data_type();
+        if len == 0 || *target == DataType::Null || source == DataType::Null {
+            return 0;
+        }
+        let bits = len.div_ceil(64) * size_of::<u64>();
+        let validity = match self {
+            Self::Constant(c) => {
+                return if !masked || c.value.is_null() {
+                    0
+                } else if *target == DataType::Boolean {
+                    bits
+                } else {
+                    len.saturating_mul(size_of::<u32>())
+                };
+            }
+            Self::Flat(f) => f.nulls().is_some(),
+            Self::Dictionary(d) => d.nulls.is_some(),
+        };
+        let mask_bytes = if masked && validity { bits } else { 0 };
+        if source == *target {
+            return mask_bytes;
+        }
+        if let Self::Dictionary(d) = self
+            && d.values.len() < len
+        {
+            let used = d.values.len().div_ceil(64) * size_of::<u64>();
+            return mask_bytes
+                .saturating_add(used)
+                .saturating_add(d.values.cast_workspace(target, true));
+        }
+        mask_bytes.saturating_add(self.dense_cast_workspace(target))
+    }
+
+    fn dense_cast_workspace(&self, target: &DataType) -> usize {
+        let len = self.len();
+        let bits = len.div_ceil(64) * size_of::<u64>();
+        let output = match (self.data_type(), target) {
+            // Reinterpretation moves the decoded buffers into the result.
+            (DataType::TimestampMicros, DataType::Int64)
+            | (DataType::Int64, DataType::TimestampMicros)
+            | (DataType::Date32, DataType::Int32)
+            | (DataType::Int32, DataType::Date32) => 0,
+            // Variable-width builders admit their own storage.
+            (_, ty) if ty.is_variable_width() => 0,
+            (_, DataType::Boolean) => 2 * bits,
+            (_, ty) => len
+                .saturating_mul(ty.nominal_byte_width())
+                .saturating_add(bits),
+        };
+        self.dictionary_decode_bytes(bits).saturating_add(output)
+    }
+}
+
 /// Casts selected lanes, producing SQL NULL for inactive lanes and for failed TRY_CAST lanes.
 pub fn cast_vector_with_active(
     vec: &Vector,
@@ -259,6 +341,7 @@ pub fn cast_vector_with_active(
         };
         return Vector::new_constant(value, len).with_active_rows(active);
     }
+    let mut retry = EvalScratchGuard::default();
     if let Vector::Dictionary(dict) = vec
         && dict.values.len() < len
     {
@@ -269,18 +352,35 @@ pub fn cast_vector_with_active(
         }
         // On failure the ordinary path reports the first failing input row,
         // which need not have the first failing dictionary code.
-        if let Ok(values) = cast_vector_with_active(&dict.values, Some(&used), target, try_mode) {
-            return Ok(Vector::Dictionary(crate::DictionaryVector {
-                indices: dict.indices.clone(),
-                values: std::sync::Arc::new(values),
-                nulls: valid,
-            }));
+        let mark = crate::eval_memory::held_bytes();
+        match cast_vector_with_active(&dict.values, Some(&used), target, try_mode) {
+            Ok(values) => {
+                return Ok(Vector::Dictionary(crate::DictionaryVector {
+                    indices: dict.indices.clone(),
+                    values: std::sync::Arc::new(values),
+                    nulls: valid,
+                }));
+            }
+            Err(err) if !err.code.is_try_recoverable() => return Err(err),
+            Err(_) => {
+                let now = crate::eval_memory::held_bytes();
+                crate::eval_memory::release_eval_bytes(now.saturating_sub(mark));
+                drop((valid, used));
+                if crate::eval_memory::is_active() {
+                    // The entry workspace remains reserved by the caller. The
+                    // same mask merge is needed on both paths.
+                    retry.try_reserve_total(
+                        vec.dense_cast_workspace(target)
+                            .saturating_sub(vec.cast_workspace(target, false)),
+                    )?;
+                }
+            }
         }
     }
     let flat = if active.is_some() {
-        vec.clone().with_active_rows(active)?.try_to_flat()?
+        vec.clone().with_active_rows(active)?.try_to_flat_shared()?
     } else {
-        vec.try_to_flat()?
+        vec.try_to_flat_shared()?
     };
 
     macro_rules! widen {
@@ -530,12 +630,19 @@ pub fn cast_vector_with_active(
             }
         }
         DataType::Utf8 => {
-            let mut output = StringViewBuilder::with_capacity(len);
+            let mut output = StringViewBuilder::try_with_capacity(len)?;
+            let mut format_guard = EvalScratchGuard::default();
             let mut scratch = String::new();
             cast_lanes(&flat, |value| {
                 let written = on_cast_lane(value, try_mode, |value| {
                     match value {
                         CastValue::Variant(value) => {
+                            if crate::eval_memory::is_active() {
+                                let bytes = variant_display_workspace(value);
+                                format_guard.try_reserve_total(bytes)?;
+                                scratch.clear();
+                                scratch.reserve_exact(bytes);
+                            }
                             if let Some(value) = value.display_text(&mut scratch) {
                                 output.try_append_str(value)?;
                             } else {
@@ -562,7 +669,7 @@ pub fn cast_vector_with_active(
             output.finish()
         }
         DataType::Binary => {
-            let mut output = BinaryViewBuilder::with_capacity(len);
+            let mut output = BinaryViewBuilder::try_with_capacity(len)?;
             cast_lanes(&flat, |value| {
                 let written = on_cast_lane(value, try_mode, |value| {
                     match value {
@@ -607,14 +714,18 @@ pub fn try_cast_vector(vec: &Vector, target: &DataType) -> exn::Result<Vector, V
 
 fn cast_flat_to_variant(flat: &FlatVector) -> exn::Result<Vector, VectorError> {
     let len = flat.len();
-    let mut out = VariantVectorBuilder::with_capacity(len);
+    let mut out = VariantVectorBuilder::try_with_capacity(len)?;
     let mut vb = goose_ir::VariantBuilder::new();
     macro_rules! encode_slice {
         ($slice:expr, $nulls:expr, |$item:ident| $add:stmt) => {
+            encode_slice!($slice, $nulls, |$item| 0, $add);
+        };
+        ($slice:expr, $nulls:expr, |$item:ident| $payload:expr, $add:stmt) => {
             for (i, $item) in $slice.iter().enumerate() {
                 if $nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
                     out.append_null();
                 } else {
+                    out.try_reserve_row($payload, 1)?;
                     $add
                     out.try_append_builder(&mut vb)?;
                 }
@@ -627,6 +738,7 @@ fn cast_flat_to_variant(flat: &FlatVector) -> exn::Result<Vector, VectorError> {
                 if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
                     out.append_null();
                 } else {
+                    out.try_reserve_row(0, 1)?;
                     vb.add_bool(values.is_set(i));
                     out.try_append_builder(&mut vb)?;
                 }
@@ -681,22 +793,30 @@ fn cast_flat_to_variant(flat: &FlatVector) -> exn::Result<Vector, VectorError> {
             buffers,
             nulls,
         } => {
-            encode_slice!(views.as_slice(), nulls, |v| vb
-                .add_string(v.try_as_str(buffers)?)
-                .map_err(VectorError::from)?);
+            encode_slice!(
+                views.as_slice(),
+                nulls,
+                |v| v.len as usize,
+                vb.add_string(v.try_as_str(buffers)?)
+                    .map_err(VectorError::from)?
+            );
         }
         FlatVector::Binary {
             views,
             buffers,
             nulls,
         } => {
-            encode_slice!(views.as_slice(), nulls, |v| vb
-                .add_binary(v.0.as_bytes(buffers))
-                .map_err(VectorError::from)?);
+            encode_slice!(
+                views.as_slice(),
+                nulls,
+                |v| v.0.len as usize,
+                vb.add_binary(v.0.as_bytes(buffers))
+                    .map_err(VectorError::from)?
+            );
         }
         FlatVector::Variant { .. } => return Ok(Vector::Flat(flat.clone())),
     }
-    Ok(Vector::Flat(out.finish()))
+    Ok(Vector::Flat(out.try_finish()?))
 }
 
 #[cfg(test)]

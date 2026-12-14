@@ -37,18 +37,21 @@ use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use super::HashJoinTable;
+use super::JoinKeys;
 use super::JoinProbeScratch;
 use super::ProbeSpec;
 use super::assemble::projected_batch;
 use super::hash_u64;
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::spill_partitions;
 use crate::metrics::OperatorMetrics;
+use crate::operators::exchange::KeyPrograms;
+use crate::spill_arbiter::CheckCancelled;
 use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::spill_decode_scratch;
 use crate::spill_buffer::spill_working_bytes;
@@ -279,32 +282,37 @@ impl SpillKeyRange {
     }
 }
 
+fn partition_scratch(rows: usize, parts: usize) -> usize {
+    rows.saturating_mul(size_of::<u64>() + size_of::<u32>())
+        .saturating_add(parts.saturating_mul(size_of::<usize>() + size_of::<Vec<u32>>()))
+}
+
 fn partition_batch_by_exprs(
     batch: &RowVector,
-    key_exprs: &[Expr],
+    keys: (&KeyPrograms, &[Expr]),
     seed: u64,
-    hash_buf: &mut Vec<u64>,
     filter: Option<&SpillKeyRange>,
     parts: usize,
 ) -> exn::Result<Vec<Vec<u32>>, ExecError> {
     let n = batch.num_rows;
-    let key_vecs: Vec<Arc<Vector>> = key_exprs
-        .iter()
-        .map(|expr| eval_expr(expr, batch))
-        .collect::<Result<Vec<_>, _>>()?;
+    let key_vecs = keys.0.eval(keys.1, batch)?;
     if let Some(filter) = filter {
         filter.observe(&key_vecs[filter.key]);
     }
-    hash_buf.resize(n, 0);
+    let mut hash_buf = vec![0; n];
     for (ki, kv) in key_vecs.iter().enumerate() {
-        goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
+        goose_vector::hash_key_column(kv, &mut hash_buf, ki, key_vecs.len());
     }
     let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
-    for (row, &h) in hash_buf.iter().enumerate() {
-        let mixed = hash_u64(h ^ seed_mix);
-        let part = (mixed as usize) & (parts - 1);
-        buckets[part].push(row as u32);
+    // Count first so bucket capacities sum to exactly n even under skew.
+    let mut counts = vec![0usize; parts];
+    for h in &mut hash_buf {
+        *h = hash_u64(*h ^ seed_mix) & (parts - 1) as u64;
+        counts[*h as usize] += 1;
+    }
+    let mut buckets: Vec<Vec<u32>> = counts.into_iter().map(Vec::with_capacity).collect();
+    for (row, part) in hash_buf.into_iter().enumerate() {
+        buckets[part as usize].push(row as u32);
     }
     Ok(buckets)
 }
@@ -423,19 +431,24 @@ type CountedPartition = (Option<Box<dyn SpillFileReader>>, usize);
 /// Thread-safe radix spill writer set for one side (build or probe) of a Grace join.
 pub(crate) struct GracePartitionWriters {
     tag_prefix: &'static str,
-    key_exprs: Vec<Expr>,
+    key_exprs: JoinKeys,
+    compiled: std::sync::OnceLock<KeyPrograms>,
+    pool: Option<Arc<MemoryPool>>,
     spill_runtime: Arc<dyn SpillRuntime>,
     metrics: Arc<OperatorMetrics>,
     writers: Vec<Mutex<StagedSpillPartition>>,
     seed: u64,
+    computed_retry_gate: RwLock<()>,
+    publishing_scratch: RwLock<()>,
     first_partition: AtomicUsize,
+    drivers: usize,
     filter: Option<Arc<SpillKeyRange>>,
 }
 
 impl GracePartitionWriters {
     pub(crate) fn new(
         tag_prefix: &'static str,
-        key_exprs: Vec<Expr>,
+        key_exprs: impl Into<JoinKeys>,
         spill_runtime: Arc<dyn SpillRuntime>,
         metrics: Arc<OperatorMetrics>,
         seed: u64,
@@ -443,12 +456,17 @@ impl GracePartitionWriters {
     ) -> Self {
         Self {
             tag_prefix,
-            key_exprs,
+            key_exprs: key_exprs.into(),
+            compiled: Default::default(),
+            pool: None,
             spill_runtime,
             metrics,
             writers: Self::partitions(None, parts),
             seed,
+            computed_retry_gate: RwLock::new(()),
+            publishing_scratch: RwLock::new(()),
             first_partition: AtomicUsize::new(0),
+            drivers: 1,
             filter: None,
         }
     }
@@ -467,12 +485,32 @@ impl GracePartitionWriters {
 
     /// Charges rows staged for coalescing to `pool`. Call before the first write.
     pub(crate) fn with_memory_pool(mut self, pool: Option<Arc<MemoryPool>>) -> Self {
+        self.pool = pool.clone();
         self.writers = Self::partitions(pool, self.writers.len());
         self
     }
 
-    pub(crate) fn write_batch(&self, batch: RowVector) -> exn::Result<(), ExecError> {
-        self.write_partitions(batch, None)
+    pub(crate) fn with_drivers(mut self, drivers: usize) -> Self {
+        self.drivers = drivers.max(1);
+        self
+    }
+
+    pub(crate) fn min_slice_scratch(&self) -> usize {
+        partition_scratch(1, self.writers.len()).saturating_add(size_of::<u32>())
+    }
+
+    #[cfg(test)]
+    fn write_batch(&self, batch: RowVector) -> exn::Result<(), ExecError> {
+        self.write_batch_checking(batch, &|| check_cancelled(None, None))
+    }
+
+    pub(crate) fn write_batch_checking(
+        &self,
+        batch: RowVector,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<(), ExecError> {
+        let mut scratch = MemoryReservation::new(self.pool.clone(), "Grace partition scratch");
+        self.write_batch_with_budget(batch, check, &mut scratch)
     }
 
     fn write_frame(
@@ -506,26 +544,226 @@ impl GracePartitionWriters {
         Ok(())
     }
 
+    fn keys(&self, batch: &RowVector) -> &KeyPrograms {
+        self.compiled.get_or_init(|| {
+            KeyPrograms::new(&self.key_exprs, &batch.schema).with_pool(self.pool.as_ref())
+        })
+    }
+
+    pub(crate) fn computed_keys(&self) -> bool {
+        self.key_exprs
+            .iter()
+            .any(|e| !matches!(e, Expr::Column { .. }))
+    }
+
+    // Validate in key order before switching to slice-major hashing. A key
+    // with competing errors of its own must stay whole.
+    fn validate_key(
+        &self,
+        batch: &RowVector,
+        i: usize,
+        key: &Expr,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<(), ExecError> {
+        let pool = self.pool.as_ref();
+        let ops = crate::operators::sort::count_fallible_ops(key, &batch.schema);
+        if ops == 0 {
+            return Ok(());
+        }
+        let mut start = 0;
+        let mut len = batch.num_rows;
+        while start < batch.num_rows {
+            check()?;
+            len = len.min(batch.num_rows - start);
+            let (slice, _charge) =
+                match crate::operators::sort::spill_slice(batch, start, len, pool) {
+                    Err(err) if len > 1 && err.code == ErrorCode::MemoryLimitExceeded => {
+                        len = len.div_ceil(2);
+                        continue;
+                    }
+                    other => other?,
+                };
+            let _scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
+            match self.keys(batch).eval_one(i, key, &slice) {
+                Err(err) if ops == 1 && len > 1 && err.code == ErrorCode::MemoryLimitExceeded => {
+                    len = len.div_ceil(2);
+                }
+                Err(err) => return Err(err),
+                Ok(_) => start += len,
+            }
+        }
+        Ok(())
+    }
+
+    // Check earlier keys across every buffered batch before switching to
+    // batch-major (possibly parallel) partitioning.
+    pub(crate) fn validate_batches<'a>(
+        &self,
+        batches: impl Iterator<Item = &'a RowVector> + Clone,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<(), ExecError> {
+        // Even an infallible last key may need matcher admission. Only
+        // the final key itself can wait for ordinary partition evaluation.
+        let Some((_, prefix)) = self.key_exprs.split_last() else {
+            return Ok(());
+        };
+        for (i, key) in prefix.iter().enumerate() {
+            if matches!(key, Expr::Column { .. }) {
+                continue;
+            }
+            for batch in batches.clone() {
+                self.validate_key(batch, i, key, check)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_batch_with_budget(
+        &self,
+        batch: RowVector,
+        check: CheckCancelled<'_>,
+        scratch: &mut MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
+        self.write_partitions(batch, None, check, scratch, None)
+    }
+
     /// A forced spill (`work`) must return memory, so it writes its slices at once.
     fn write_partitions(
         &self,
         batch: RowVector,
         mut work: Option<&mut SpillWork>,
+        check: CheckCancelled<'_>,
+        scratch: &mut MemoryReservation,
+        mut wait_for_drain: Option<CheckCancelled<'_>>,
     ) -> exn::Result<(), ExecError> {
         let batch = batch.compact();
         if batch.num_rows == 0 {
             return Ok(());
         }
         let t0 = Instant::now();
-        let mut hash_buf = Vec::new();
-        let buckets = partition_batch_by_exprs(
-            &batch,
-            &self.key_exprs,
-            self.seed,
-            &mut hash_buf,
-            self.filter.as_deref(),
-            self.writers.len(),
-        )?;
+        let pool = self.pool.as_ref().filter(|p| p.is_bounded());
+        let keys = self.keys(&batch);
+        let parts = self.writers.len();
+        let base = scratch.bytes();
+        let broadcast = batch.columns.iter().any(|col| {
+            matches!(col.as_ref(), Vector::Constant(_)) && col.data_type().is_variable_width()
+        });
+        let mut start = 0;
+        let mut step = batch.num_rows;
+        let mut validated = false;
+        let computed = pool.is_some() && self.computed_keys();
+        let mut retry = false;
+        while start < batch.num_rows {
+            check()?;
+            let mut len = if retry {
+                1
+            } else {
+                step.min(batch.num_rows - start)
+            };
+            if let Some(pool) = pool {
+                // Leave room for sibling writers and the next scan morsel.
+                let budget = (pool.available_bytes() / self.drivers.saturating_add(2))
+                    .max(self.min_slice_scratch());
+                let per_row = size_of::<u64>() + size_of::<u32>() * (1 + usize::from(broadcast));
+                let rows = budget.saturating_sub(partition_scratch(0, parts)) / per_row;
+                len = len.min(rows.max(1));
+            }
+            let mut attempt = || -> exn::Result<_, ExecError> {
+                if len < batch.num_rows && !validated {
+                    if self
+                        .key_exprs
+                        .iter()
+                        .map(|key| crate::operators::sort::count_fallible_ops(key, &batch.schema))
+                        .sum::<usize>()
+                        > 1
+                    {
+                        for (i, key) in self.key_exprs.iter().enumerate() {
+                            self.validate_key(&batch, i, key, check)?;
+                        }
+                    }
+                    validated = true;
+                }
+                let slice = crate::operators::sort::spill_slice_with_budget(
+                    &batch,
+                    start,
+                    len,
+                    scratch,
+                    partition_scratch(len, parts),
+                )?;
+                let _scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
+                let buckets = partition_batch_by_exprs(
+                    &slice,
+                    (keys, &self.key_exprs),
+                    self.seed,
+                    self.filter.as_deref(),
+                    parts,
+                )?;
+                Ok((slice, buckets))
+            };
+            // Lock order is retry gate -> publication. Register a successful
+            // slice before releasing the gate. Publishers never reacquire it,
+            // and neither writer callbacks nor drain waits run under it.
+            let result = {
+                let _exclusive = retry.then(|| self.computed_retry_gate.write());
+                let _shared = (computed && !retry).then(|| self.computed_retry_gate.read());
+                if retry {
+                    // No new publisher can enter while this attempt is exclusive.
+                    drop(self.publishing_scratch.write());
+                    check()?;
+                }
+                match attempt() {
+                    Ok((slice, buckets)) => {
+                        // Only bucket storage and any shared broadcast indices
+                        // survive partitioning. Preserve the worker's permit.
+                        let retired = len * size_of::<u64>() + parts * size_of::<usize>();
+                        scratch.shrink(retired.min(scratch.bytes() - base));
+                        Ok((
+                            slice,
+                            buckets,
+                            computed.then(|| self.publishing_scratch.read()),
+                        ))
+                    }
+                    Err(err) => {
+                        scratch.shrink(scratch.bytes() - base);
+                        Err(err)
+                    }
+                }
+            };
+            // Only the unpublished slice may retry. A writer error can
+            // follow partial publication and must remain terminal.
+            match result {
+                Ok((slice, buckets, publication)) => {
+                    let written = self.write_buckets(slice, buckets, work.as_deref_mut());
+                    scratch.shrink(scratch.bytes() - base);
+                    drop(publication);
+                    written?;
+                    retry = false;
+                    start += len;
+                }
+                Err(e) if pool.is_some() && e.code == ErrorCode::MemoryLimitExceeded => {
+                    if len > 1 {
+                        step = len.div_ceil(2);
+                    } else if let Some(wait) = wait_for_drain.take() {
+                        wait()?;
+                    } else if computed && !retry {
+                        retry = true;
+                    } else {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+        Ok(())
+    }
+
+    fn write_buckets(
+        &self,
+        batch: RowVector,
+        buckets: Vec<Vec<u32>>,
+        mut work: Option<&mut SpillWork>,
+    ) -> exn::Result<(), ExecError> {
         // Drivers enter the partition writers at different points to avoid a convoy on shard 0.
         let first = self.first_partition.fetch_add(1, Ordering::Relaxed) % buckets.len();
         let direct = work.is_some();
@@ -549,7 +787,6 @@ impl GracePartitionWriters {
                     self.write_frame(slot, part, frame, work.as_deref_mut())
                 })?;
         }
-        self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
         Ok(())
     }
 
@@ -584,6 +821,7 @@ enum CollectorState {
         batches: Vec<RowVector>,
         seen_allocs: goose_ir::hash::TableSet<usize>,
         reservation: MemoryReservation,
+        scratch: MemoryReservation,
     },
     Spilled,
     Failed(ExecError),
@@ -604,6 +842,7 @@ pub(crate) enum GraceBuildOutcome {
         batches: Vec<RowVector>,
         writers: Box<GracePartitionWriters>,
         reservation: MemoryReservation,
+        scratch: MemoryReservation,
     },
     Spilled(Vec<Option<Box<dyn SpillFileReader>>>),
 }
@@ -631,13 +870,14 @@ impl crate::spill_arbiter::SpillConsumer for GraceBuildCollector {
         }
     }
     fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
-        self.spill_buffered(Some(work))
+        let check = work.cancellation();
+        self.spill_buffered(Some(work), None, check)
     }
 }
 
 impl GraceBuildCollector {
     pub(crate) fn new(
-        build_keys: Vec<Expr>,
+        build_keys: impl Into<JoinKeys>,
         spill_runtime: Arc<dyn SpillRuntime>,
         metrics: Arc<OperatorMetrics>,
         memory_pool: Option<Arc<MemoryPool>>,
@@ -653,6 +893,7 @@ impl GraceBuildCollector {
                 batches: Vec::new(),
                 seen_allocs: goose_ir::hash::TableSet::default(),
                 reservation: MemoryReservation::new(memory_pool.clone(), "HashJoinBuildCollect"),
+                scratch: MemoryReservation::new(memory_pool.clone(), "Grace partition scratch"),
             }),
             writers: GracePartitionWriters::new(
                 "grace_build",
@@ -662,7 +903,8 @@ impl GraceBuildCollector {
                 0,
                 parts,
             )
-            .with_memory_pool(memory_pool),
+            .with_memory_pool(memory_pool)
+            .with_drivers(drivers),
         }
     }
 
@@ -675,9 +917,24 @@ impl GraceBuildCollector {
         &self,
         batch: RowVector,
         work: Option<&mut SpillWork>,
+        check: CheckCancelled<'_>,
+        drain_scratch: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
         self.state.lock().check_live()?;
-        let result = self.writers.write_partitions(batch, work);
+        let wait = || {
+            drop(self.drain.lock());
+            self.state.lock().check_live()
+        };
+        let concurrent = drain_scratch.is_none() && self.drain.is_locked();
+        let mut local =
+            MemoryReservation::new(self.writers.pool.clone(), "Grace partition scratch");
+        let result = self.writers.write_partitions(
+            batch,
+            work,
+            check,
+            drain_scratch.unwrap_or(&mut local),
+            concurrent.then_some(&wait as CheckCancelled<'_>),
+        );
         let mut state = self.state.lock();
         state.check_live()?;
         if let Err(error) = result {
@@ -687,13 +944,27 @@ impl GraceBuildCollector {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn ingest_batch(&self, batch: RowVector) -> exn::Result<(), ExecError> {
+        self.ingest_batch_checking(batch, 0, &|| check_cancelled(None, None))
+    }
+
+    pub(crate) fn ingest_batch_checking(
+        &self,
+        batch: RowVector,
+        input_overhead: usize,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<(), ExecError> {
         let batch = batch.compact();
         if batch.num_rows == 0 {
             return self.state.lock().check_live();
         }
         if self.spilled.load(Ordering::Acquire) {
-            return self.write_spilled_batch(batch, None);
+            return self.write_spilled_batch(batch, None, check, None);
+        }
+        // The first spill must not compile a matcher against an already full pool.
+        if self.writers.computed_keys() {
+            self.writers.keys(&batch).prepare(&self.writers.key_exprs)?;
         }
         // Visiting nested dictionary buffers can be expensive. Collect their unique sizes
         // outside the lock; only publication and deduplication across batches must serialize.
@@ -706,12 +977,13 @@ impl GraceBuildCollector {
             CollectorState::Failed(error) => return Err(exn::Exn::new(error.clone())),
             CollectorState::Spilled => {
                 drop(guard);
-                return self.write_spilled_batch(batch, None);
+                return self.write_spilled_batch(batch, None, check, None);
             }
             CollectorState::InMemory {
                 batches,
                 seen_allocs,
                 reservation,
+                scratch,
             } => {
                 let mut bytes = std::mem::size_of::<RowVector>().saturating_add(
                     batch
@@ -723,8 +995,33 @@ impl GraceBuildCollector {
                 for (_, size) in &allocations {
                     bytes = bytes.saturating_add(*size);
                 }
-                match reservation.try_grow(bytes) {
+                // Leave room for a Boolean matcher result and DAG bookkeeping.
+                let headroom = if self.writers.computed_keys() {
+                    batch
+                        .num_rows
+                        .div_ceil(8)
+                        .saturating_mul(2)
+                        .saturating_add(4096)
+                } else {
+                    0
+                };
+                // The scan may need more than its prepaid decoder slot. Allow
+                // sibling drivers the same excess while retaining this batch.
+                let headroom = headroom.saturating_add(
+                    input_overhead
+                        .saturating_add(self.writers.min_slice_scratch())
+                        .saturating_mul(self.writers.drivers),
+                );
+                let keep =
+                    if batches.is_empty() && reservation.pool().is_some_and(|p| p.is_bounded()) {
+                        self.writers.min_slice_scratch()
+                    } else {
+                        0
+                    };
+                match reservation.try_grow(bytes.saturating_add(headroom).saturating_add(keep)) {
                     Ok(()) => {
+                        scratch.take_charge(reservation, keep)?;
+                        reservation.shrink(headroom);
                         seen_allocs.extend(allocations.into_iter().map(|(id, _)| id));
                         batches.push(batch);
                         return Ok(());
@@ -735,29 +1032,57 @@ impl GraceBuildCollector {
             }
         }
         drop(guard);
-        self.spill_buffered(None)?;
-        self.write_spilled_batch(batch, None)
+        self.spill_buffered(None, Some(&batch), check)?;
+        self.write_spilled_batch(batch, None, check, None)
     }
 
     /// Move the retained build input to its existing partition writers. Wait for any
     /// concurrent transition to finish releasing its input reservations.
-    fn spill_buffered(&self, mut work: Option<&mut SpillWork>) -> exn::Result<usize, ExecError> {
+    fn spill_buffered(
+        &self,
+        mut work: Option<&mut SpillWork>,
+        pending: Option<&RowVector>,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<usize, ExecError> {
         let _drain = self.drain.lock();
         let mut guard = self.state.lock();
         guard.check_live()?;
         let CollectorState::InMemory {
             batches,
-            reservation,
-            ..
+            mut reservation,
+            mut seen_allocs,
+            mut scratch,
         } = std::mem::replace(&mut *guard, CollectorState::Spilled)
         else {
             return Ok(0);
         };
+        // Don't publish the transition until validation finishes. Otherwise
+        // a concurrent writer could compile a later matcher first.
+        if let Err(err) = self
+            .writers
+            .validate_batches(batches.iter().chain(pending), check)
+        {
+            *guard = CollectorState::Failed((*err).clone());
+            return Err(err);
+        }
         self.spilled.store(true, Ordering::Release);
         drop(guard);
-        let freed = reservation.releasable_charge();
-        for batch in batches {
-            self.write_spilled_batch(batch, work.as_deref_mut())?;
+        let freed = reservation
+            .releasable_charge()
+            .saturating_add(scratch.bytes());
+        // Assign each shared slab to its last consumer without reordering rows.
+        let mut release = vec![0usize; batches.len()];
+        for (batch, bytes) in batches.iter().zip(&mut release).rev() {
+            *bytes = size_of::<RowVector>() + batch.columns.capacity() * size_of::<Arc<Vector>>();
+            batch.visit_allocations(|id, size| {
+                if seen_allocs.remove(&id) {
+                    *bytes = bytes.saturating_add(size);
+                }
+            });
+        }
+        for (batch, bytes) in batches.into_iter().zip(release) {
+            self.write_spilled_batch(batch, work.as_deref_mut(), check, Some(&mut scratch))?;
+            reservation.shrink(bytes);
         }
         drop(reservation);
         Ok(freed)
@@ -769,11 +1094,13 @@ impl GraceBuildCollector {
             CollectorState::InMemory {
                 batches,
                 reservation,
+                scratch,
                 ..
             } => Ok(GraceBuildOutcome::InMemory {
                 batches,
                 writers: Box::new(self.writers),
                 reservation,
+                scratch,
             }),
             CollectorState::Spilled => Ok(GraceBuildOutcome::Spilled(self.writers.finish()?)),
         }
@@ -788,8 +1115,8 @@ pub(crate) struct GraceSource {
     pub(crate) probe_schema: Arc<Schema>,
     pub(crate) build_schema: Arc<Schema>,
     pub(crate) output_schema: Arc<Schema>,
-    pub(crate) probe_keys: Vec<Expr>,
-    pub(crate) build_keys: Vec<Expr>,
+    pub(crate) probe_keys: JoinKeys,
+    pub(crate) build_keys: JoinKeys,
     pub(crate) null_equals_null: Vec<bool>,
     pub(crate) residual_filter: Option<Expr>,
     pub(crate) output_projection: Option<(Vec<usize>, Vec<usize>)>,
@@ -1079,6 +1406,15 @@ fn execute_single_partition(
                 if parallel {
                     return Ok(Some((Some(build_reader), Some(probe_reader))));
                 }
+                // A full partition loan may leave no room even for one
+                // radix slice. Release it and replay the original file.
+                if let Some(pool) = &params.memory_pool
+                    && pool.available_bytes() < partition_scratch(1, 64)
+                {
+                    part_build.clear();
+                    load_res.clear();
+                    overflow_next_idx = Some(0);
+                }
                 let remaining = overflow_next_idx.map(|next| (build_reader, next));
                 repartition_partition(
                     part_build,
@@ -1112,10 +1448,10 @@ fn repartition_partition(
     let seed = next_depth as u64;
     let observed = crate::memory_pool::estimate_batches_bytes(&buffered_build);
     let parts = spill_partitions(observed, params.memory_pool.as_deref());
-    let writers = |label, keys: &[Expr]| {
+    let writers = |label, keys: &JoinKeys| {
         GracePartitionWriters::new(
             label,
-            keys.to_vec(),
+            keys.clone(),
             Arc::clone(&params.spill_runtime),
             Arc::clone(&params.metrics),
             seed,
@@ -1126,18 +1462,19 @@ fn repartition_partition(
     let sub_build = writers("grace_build", &params.build_keys);
     let sub_probe = writers("grace_probe", &params.probe_keys);
 
+    let check = || check_cancelled(params.cancelled, params.parent_cancelled);
     for batch in buffered_build {
-        check_cancelled(params.cancelled, params.parent_cancelled)?;
-        sub_build.write_batch(batch)?;
+        check()?;
+        sub_build.write_batch_checking(batch, &check)?;
     }
     drop(input_charge);
     if let Some((reader, start_idx)) = remaining_build {
         params.read_batches(reader.as_ref(), start_idx, |batch| {
-            sub_build.write_batch(batch)
+            sub_build.write_batch_checking(batch, &check)
         })?;
     }
     params.read_batches(probe_reader.as_ref(), 0, |batch| {
-        sub_probe.write_batch(batch)
+        sub_probe.write_batch_checking(batch, &check)
     })?;
     drop(probe_reader);
 
@@ -1462,6 +1799,9 @@ mod arbitration_tests {
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| {
                     let check = || {
+                        if runtime.bytes_spilled() == 0 {
+                            return Ok(());
+                        }
                         writing.wait();
                         resume.wait();
                         if cancel {
@@ -1479,9 +1819,11 @@ mod arbitration_tests {
                 let partition = |key| {
                     partition_batch_by_exprs(
                         &make(key),
-                        &collector.writers.key_exprs,
+                        (
+                            collector.writers.keys(&make(key)),
+                            &collector.writers.key_exprs,
+                        ),
                         collector.writers.seed,
-                        &mut vec![],
                         None,
                         collector.writers.writers.len(),
                     )
@@ -1587,6 +1929,789 @@ mod arbitration_tests {
     }
 
     #[test]
+    fn grace_waits_only_for_the_unpublished_slice() {
+        let pool = MemoryPool::new(4096);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let writers = GracePartitionWriters::new(
+            "retry",
+            vec![goose_ir::col("k")],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            0,
+            4,
+        )
+        .with_memory_pool(Some(pool.clone()));
+        let batch = int_batch(&schema, 0..2);
+        writers.keys(&batch).prepare(&writers.key_exprs).unwrap();
+        let mut loan = MemoryReservation::new(Some(pool.clone()), "drain");
+        loan.try_grow(pool.available_bytes() - writers.min_slice_scratch())
+            .unwrap();
+        let loan = std::cell::RefCell::new(loan);
+        let checks = std::cell::Cell::new(0);
+        let check = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                // The first one-row slice has been published. Hold the rest
+                // of the pool until the writer actually waits for the drain.
+                loan.borrow_mut().try_grow(pool.available_bytes())?;
+            }
+            Ok(())
+        };
+        let wait = || {
+            assert_eq!(writers.first_partition.load(Ordering::Relaxed), 1);
+            loan.borrow_mut().clear();
+            Ok(())
+        };
+        let mut scratch = MemoryReservation::new(Some(pool.clone()), "scratch");
+        writers
+            .write_partitions(batch, None, &check, &mut scratch, Some(&wait))
+            .unwrap();
+        assert_eq!(checks.get(), 3);
+        let parts = writers.finish_counted().unwrap();
+        assert_eq!(parts.iter().map(|(_, n)| n).sum::<usize>(), 2);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_drain_permits_progress_with_two_writers_and_3200_bytes() {
+        let pool = MemoryPool::new(64 << 10);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let writers = GracePartitionWriters::new(
+            "parallel",
+            vec![goose_ir::col("k")],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            0,
+            4,
+        )
+        .with_memory_pool(Some(pool.clone()))
+        .with_drivers(2);
+        let permit = || {
+            let mut p = MemoryReservation::new(Some(pool.clone()), "drain");
+            p.try_grow(writers.min_slice_scratch()).unwrap();
+            p
+        };
+        let batch = |key| {
+            RowVector::new(
+                schema.clone(),
+                vec![Arc::new(Vector::new_constant(ScalarValue::Int64(key), 256))],
+            )
+            .unwrap()
+        };
+        let partition = |key| {
+            let input = batch(key);
+            partition_batch_by_exprs(
+                &input,
+                (writers.keys(&input), &writers.key_exprs),
+                0,
+                None,
+                4,
+            )
+            .unwrap()
+            .iter()
+            .position(|rows| !rows.is_empty())
+            .unwrap()
+        };
+        let first = partition(0);
+        let other = (1..1024).find(|&k| partition(k) != first).unwrap();
+        let mut retained = MemoryReservation::new(Some(pool.clone()), "buffered input");
+        retained.try_grow(pool.available_bytes() - 3200).unwrap();
+        let (mut a, mut b) = (permit(), permit());
+        // Pause A in its first frame write while its scratch and partition
+        // lock are live. B must be able to finish on another partition.
+        let (started, paused) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let timeout = std::time::Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let writer = &writers;
+            let permit = &mut a;
+            let first_batch = batch(0);
+            let driver = scope.spawn(move || {
+                let once = std::cell::Cell::new(false);
+                let pause = || {
+                    if !once.replace(true) {
+                        started.send(()).unwrap();
+                        release.recv_timeout(timeout).unwrap();
+                    }
+                    Ok(())
+                };
+                let mut work = SpillWork::new(u64::MAX, &pause);
+                writer.write_partitions(first_batch, Some(&mut work), &|| Ok(()), permit, None)
+            });
+            paused.recv_timeout(timeout).unwrap();
+            let result = writers.write_batch_with_budget(batch(other), &|| Ok(()), &mut b);
+            resume.send(()).unwrap();
+            result.unwrap();
+            driver.join().unwrap().unwrap();
+        });
+        assert_eq!(a.bytes(), writers.min_slice_scratch());
+        assert_eq!(b.bytes(), writers.min_slice_scratch());
+        drop((a, b, retained));
+        let parts = writers.finish_counted().unwrap();
+        assert_eq!(parts.iter().map(|(_, n)| n).sum::<usize>(), 512);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn computed_spill_retries_an_unpublished_singleton_after_pressure() {
+        let pool = MemoryPool::new(1 << 20);
+        let collector = GraceBuildCollector::new(
+            vec![goose_ir::scalar_fn(
+                goose_ir::ScalarFunc::Repeat,
+                vec![goose_ir::col("s"), goose_ir::lit(409600_i64)],
+            )],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            Some(pool.clone()),
+            2,
+            2,
+        );
+        let mut work = SpillWork::new(u64::MAX, &|| Ok(()));
+        collector.spill(&mut work).unwrap();
+        let batch = RowVector::new(
+            Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("a".into())]).unwrap(),
+            )],
+        )
+        .unwrap();
+        let mut loan = MemoryReservation::new(Some(pool.clone()), "sibling evaluation");
+        loan.try_grow(409600).unwrap();
+        let loan = std::cell::RefCell::new(loan);
+        let started = std::cell::Cell::new(false);
+        collector
+            .ingest_batch_checking(batch, 0, &|| {
+                if started.replace(true) {
+                    loan.borrow_mut().clear();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(collector.writers.first_partition.load(Ordering::Relaxed), 1);
+        drop(collector.into_outcome().unwrap());
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn publication_error_restores_prepaid_scratch_without_retrying() {
+        let pool = MemoryPool::new(1 << 20);
+        let writers = GracePartitionWriters::new(
+            "publication",
+            vec![goose_ir::lit(1_i64)],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            0,
+            4,
+        )
+        .with_memory_pool(Some(pool));
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let mut scratch = MemoryReservation::new(writers.pool.clone(), "worker permit");
+        scratch.try_grow(writers.min_slice_scratch()).unwrap();
+        let mut work = SpillWork::new(0, &|| Ok(()));
+        let error = writers
+            .write_partitions(
+                int_batch(&schema, 0..1024),
+                Some(&mut work),
+                &|| Ok(()),
+                &mut scratch,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
+        assert_eq!(scratch.bytes(), writers.min_slice_scratch());
+        assert_eq!(writers.first_partition.load(Ordering::Relaxed), 1);
+        assert!(writers.publishing_scratch.try_write().is_some());
+    }
+
+    #[test]
+    fn computed_retry_waits_for_published_bucket_storage() {
+        let pool = MemoryPool::new(1 << 20);
+        let collector = GraceBuildCollector::new(
+            vec![goose_ir::scalar_fn(
+                goose_ir::ScalarFunc::Repeat,
+                vec![goose_ir::col("s"), goose_ir::col("n")],
+            )],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            Some(pool.clone()),
+            2,
+            2,
+        );
+        collector
+            .spill(&mut SpillWork::new(u64::MAX, &|| Ok(())))
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let batch = |rows, count| {
+            let mut strings = goose_vector::StringViewBuilder::with_capacity(rows);
+            for _ in 0..rows {
+                strings.append_str("a");
+            }
+            RowVector::new(
+                schema.clone(),
+                vec![
+                    Arc::new(Vector::Flat(strings.finish())),
+                    Arc::new(Vector::new_constant(ScalarValue::Int64(count), rows)),
+                ],
+            )
+            .unwrap()
+        };
+        let first = batch(20_000, 1);
+        let second = batch(1, 409_600);
+        let writers = &collector.writers;
+        assert_eq!(writers.writers.len(), 4);
+        writers.keys(&first).prepare(&writers.key_exprs).unwrap();
+        let compiled = pool.reserved_bytes();
+        let (started, paused) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let timeout = std::time::Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let build = &collector;
+            let a = scope.spawn(move || {
+                let pause = || {
+                    started.send(()).unwrap();
+                    release.recv_timeout(timeout).unwrap();
+                    Ok(())
+                };
+                let mut work = SpillWork::new(u64::MAX, &pause);
+                build.write_spilled_batch(first, Some(&mut work), &|| Ok(()), None)
+            });
+            paused.recv_timeout(timeout).unwrap();
+            assert!(writers.computed_retry_gate.try_write().is_some());
+            assert!(writers.publishing_scratch.try_write().is_none());
+            let buckets = 20_000 * size_of::<u32>() + 4 * size_of::<Vec<u32>>();
+            assert_eq!(pool.reserved_bytes(), compiled + buckets);
+            // The singleton fits with the other input resident, but only once
+            // the first writer returns its bucket storage.
+            let mut input = MemoryReservation::new(Some(pool.clone()), "other input");
+            input.try_grow(180 << 10).unwrap();
+            let b = scope.spawn(|| collector.ingest_batch(second));
+            let start = Instant::now();
+            while !writers.computed_retry_gate.is_locked_exclusive() {
+                assert!(!b.is_finished() && start.elapsed() < timeout);
+                std::thread::yield_now();
+            }
+            resume.send(()).unwrap();
+            a.join().unwrap().unwrap();
+            b.join().unwrap().unwrap();
+        });
+        assert_eq!(writers.first_partition.load(Ordering::Relaxed), 2);
+        let GraceBuildOutcome::Spilled(parts) = collector.into_outcome().unwrap() else {
+            panic!("expected spilled build");
+        };
+        let rows = parts
+            .into_iter()
+            .flatten()
+            .map(|reader| {
+                (0..reader.num_batches())
+                    .map(|i| reader.read_batch(i).unwrap().num_rows)
+                    .sum::<usize>()
+            })
+            .sum::<usize>();
+        assert_eq!(rows, 20_001);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_dictionary_hash_table_is_optional_and_scoped() {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let column = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+            values: int_batch(&schema, 0..4).column(0).clone(),
+            indices: goose_vector::AlignedBuffer::from_fn(64, |i| (i % 4) as u32),
+            nulls: None,
+        }));
+        let batch = RowVector::new(schema.clone(), vec![column]).unwrap();
+        let keys = [goose_ir::col("k")];
+        let programs = KeyPrograms::new(&keys, &schema);
+        let partition =
+            || partition_batch_by_exprs(&batch, (&programs, &keys), 0, None, 4).unwrap();
+        let expected = partition();
+        let bytes = 4 * size_of::<u64>();
+        for limit in [bytes - 1, bytes] {
+            let pool = MemoryPool::new(limit);
+            let _scope = pool.enter_eval_memory_scope();
+            assert_eq!(partition(), expected);
+            assert_eq!(pool.peak_bytes(), if limit == bytes { bytes } else { 0 });
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn grace_hashes_nested_dictionary_with_only_the_prepaid_permit() {
+        let pool = MemoryPool::new(3 << 20);
+        let collector = GraceBuildCollector::new(
+            vec![goose_ir::col("s")],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            Some(pool.clone()),
+            1,
+            2,
+        );
+        let dict = |values| {
+            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                values,
+                indices: goose_vector::AlignedBuffer::new_filled(0, 1),
+                nulls: None,
+            }))
+        };
+        let payload = Arc::new(Vector::new_constant(
+            ScalarValue::Utf8("a".repeat(2 << 20)),
+            1,
+        ));
+        let batch = RowVector::new(
+            Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
+            vec![dict(dict(payload))],
+        )
+        .unwrap();
+        collector.ingest_batch(batch).unwrap();
+        let mut hold = MemoryReservation::new(Some(pool.clone()), "other input");
+        hold.try_grow(pool.available_bytes()).unwrap();
+        let mut work = SpillWork::new(u64::MAX, &|| Ok(()));
+        assert!(collector.spill(&mut work).unwrap() > 0);
+        drop(hold);
+        let GraceBuildOutcome::Spilled(parts) = collector.into_outcome().unwrap() else {
+            panic!("expected a buffered drain");
+        };
+        assert_eq!(
+            parts
+                .iter()
+                .flatten()
+                .map(|p| p.num_batches())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(pool.peak_bytes(), pool.limit_bytes());
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_buffered_drain_has_prepaid_broadcast_indices() {
+        let pool = MemoryPool::new(4096);
+        let collector = GraceBuildCollector::new(
+            vec![goose_ir::col("k")],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            Some(pool.clone()),
+            1,
+            1,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let batch = RowVector::new(
+            schema,
+            vec![
+                Arc::new(Vector::new_constant(ScalarValue::Int64(1), 2)),
+                Arc::new(Vector::new_constant(ScalarValue::Utf8("abc".into()), 2)),
+            ],
+        )
+        .unwrap();
+        collector.ingest_batch(batch).unwrap();
+        let mut hold = MemoryReservation::new(Some(pool.clone()), "other input");
+        hold.try_grow(pool.available_bytes()).unwrap();
+        let mut work = SpillWork::new(u64::MAX, &|| Ok(()));
+        assert!(collector.spill(&mut work).unwrap() > 0);
+        drop(hold);
+        drop(collector.into_outcome().unwrap());
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_hash_and_bucket_scratch_force_bounded_slices() {
+        let pool = MemoryPool::new(1 << 20);
+        let writers = GracePartitionWriters::new(
+            "bounded",
+            vec![goose_ir::lit(7_i64)],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            0,
+            4,
+        )
+        .with_memory_pool(Some(pool.clone()));
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let n = 1_000_000;
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), n))],
+        )
+        .unwrap();
+        writers.write_batch(batch).unwrap();
+        let parts = writers.finish_counted().unwrap();
+        assert_eq!(parts.iter().map(|(_, rows)| rows).sum::<usize>(), n);
+        // One writer can use one third of the original headroom, rounded
+        // down to a whole row. The rest remains available for the pipeline.
+        assert!(pool.peak_bytes() >= pool.limit_bytes() / 3 - size_of::<u64>() - size_of::<u32>());
+        assert!(pool.peak_bytes() < pool.limit_bytes() / 2);
+        assert!(
+            parts
+                .into_iter()
+                .filter_map(|(r, _)| r)
+                .any(|r| r.num_batches() > 1)
+        );
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_validation_retries_broadcast_indices_and_checks_cancellation() {
+        let n = 16384;
+        let pool = MemoryPool::new(24 << 10);
+        let key = goose_ir::scalar_fn(
+            goose_ir::ScalarFunc::Repeat,
+            vec![goose_ir::col("s"), goose_ir::lit(1_i64)],
+        );
+        let writers = GracePartitionWriters::new(
+            "validate",
+            vec![key.clone()],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            0,
+            4,
+        )
+        .with_memory_pool(Some(pool.clone()));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("unused", DataType::Utf8, false),
+        ]));
+        let batch = RowVector::new(
+            schema,
+            vec![
+                Arc::new(
+                    Vector::from_scalars(&DataType::Utf8, &vec![ScalarValue::Utf8("a".into()); n])
+                        .unwrap(),
+                ),
+                Arc::new(Vector::new_constant(ScalarValue::Utf8("v".into()), n)),
+            ],
+        )
+        .unwrap();
+        let attempts = std::cell::Cell::new(0);
+        writers
+            .validate_key(&batch, 0, &key, &|| {
+                attempts.set(attempts.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert!(attempts.get() > 2);
+        for parent in [false, true] {
+            let worker = AtomicBool::new(false);
+            let job = AtomicBool::new(false);
+            let check = || {
+                check_cancelled(Some(&worker), Some(&job))?;
+                if parent { &job } else { &worker }.store(true, Ordering::Relaxed);
+                Ok(())
+            };
+            assert_eq!(
+                writers
+                    .validate_key(&batch, 0, &key, &check)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Cancelled
+            );
+            worker.store(false, Ordering::Relaxed);
+            job.store(false, Ordering::Relaxed);
+            assert_eq!(
+                writers
+                    .write_batch_checking(batch.clone(), &check)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Cancelled
+            );
+        }
+        drop(writers);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_preserves_key_order_across_buffered_batches() {
+        use goose_ir::col;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c", DataType::Utf8, false),
+            Field::new("d", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false),
+        ]));
+        let collector = GraceBuildCollector::new(
+            vec![
+                goose_ir::cast(col("c"), DataType::Int64),
+                goose_ir::binary(goose_ir::lit(1_i64), goose_ir::BinaryOp::IntDiv, col("d")),
+                col("k"),
+            ],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            Some(MemoryPool::new(1 << 20)),
+            1,
+            1,
+        );
+        for (c, d, k) in [("1", 0, 1), ("bad", 1, 2)] {
+            let columns = [
+                ScalarValue::Utf8(c.into()),
+                ScalarValue::Int64(d),
+                ScalarValue::Int64(k),
+            ]
+            .map(|value| Arc::new(Vector::new_constant(value, 1)));
+            collector
+                .ingest_batch(RowVector::new(schema.clone(), columns.into()).unwrap())
+                .unwrap();
+        }
+        let err = collector
+            .spill_buffered(None, None, &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TypeMismatch);
+    }
+
+    #[test]
+    fn grace_slices_computed_keys_while_draining_full_collector() {
+        let pool = MemoryPool::new(224 << 10);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let collector = GraceBuildCollector::new(
+            vec![goose_ir::cast(goose_ir::col("k"), DataType::Utf8)],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            Some(pool.clone()),
+            1,
+            1,
+        );
+        for start in [0, 8192, 16384, 24576] {
+            collector
+                .ingest_batch(int_batch(&schema, start..start + 8192))
+                .unwrap();
+        }
+        let GraceBuildOutcome::Spilled(parts) = collector.into_outcome().unwrap() else {
+            panic!("expected spill");
+        };
+        let mut rows = 0;
+        for part in parts.into_iter().flatten() {
+            for i in 0..part.num_batches() {
+                rows += part.read_batch(i).unwrap().num_rows;
+            }
+        }
+        assert_eq!(rows, 32768);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_validation_precedes_later_keys_and_matcher_admission() {
+        use goose_ir::BinaryOp;
+        use goose_ir::ScalarFunc;
+        use goose_ir::binary;
+        use goose_ir::cast;
+        use goose_ir::col;
+        use goose_ir::lit;
+        use goose_ir::scalar_fn;
+        let n = 4096;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c", DataType::Utf8, false),
+            Field::new("d", DataType::Int64, false),
+        ]));
+        let mut text = vec![ScalarValue::Utf8("1".into()); n];
+        text[n - 1] = ScalarValue::Utf8("bad".into());
+        let batch = RowVector::new(
+            schema,
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &text).unwrap()),
+                Arc::new(Vector::new_constant(ScalarValue::Int64(0), n)),
+            ],
+        )
+        .unwrap();
+        let collector = |keys: Vec<Expr>| {
+            GraceBuildCollector::new(
+                keys,
+                Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+                OperatorMetrics::new_arc(),
+                Some(MemoryPool::new(1 << 20)),
+                1,
+                1,
+            )
+        };
+        let div = binary(lit(1_i64), BinaryOp::IntDiv, col("d"));
+        let keys = vec![
+            scalar_fn(ScalarFunc::Repeat, vec![col("c"), lit(1024_i64)]),
+            cast(col("c"), DataType::Int64),
+            div.clone(),
+        ];
+        assert_eq!(
+            collector(keys)
+                .writers
+                .write_batch(batch.clone())
+                .unwrap_err()
+                .code,
+            ErrorCode::TypeMismatch
+        );
+        let keys = vec![
+            div,
+            scalar_fn(ScalarFunc::RegexpMatches, vec![col("c"), lit("[ab]{10}")]),
+        ];
+        let collector = collector(keys);
+        collector.ingest_batch(batch).unwrap();
+        assert_eq!(
+            collector
+                .spill_buffered(None, None, &|| Ok(()))
+                .unwrap_err()
+                .code,
+            ErrorCode::DivisionByZero
+        );
+    }
+
+    #[test]
+    fn grace_admits_matchers_before_buffering_and_meters_build_keys() {
+        let pool = MemoryPool::new(128 << 10);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let key = Expr::InList {
+            expr: Box::new(goose_ir::col("k")),
+            list: (0..128_i64).map(goose_ir::lit).collect(),
+            negated: false,
+        };
+        let collector = GraceBuildCollector::new(
+            vec![key],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            Some(pool.clone()),
+            1,
+            1,
+        );
+        collector.ingest_batch(int_batch(&schema, 0..8192)).unwrap();
+        assert!(collector.writers.compiled.get().is_some());
+        collector
+            .ingest_batch(int_batch(&schema, 8192..16384))
+            .unwrap();
+        assert!(matches!(
+            collector.into_outcome().unwrap(),
+            GraceBuildOutcome::Spilled(_)
+        ));
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        let key = goose_ir::scalar_fn(
+            goose_ir::ScalarFunc::Repeat,
+            vec![goose_ir::lit("x"), goose_ir::col("k")],
+        );
+        let result = HashJoinTable::build_with_drivers_and_pool(
+            vec![int_batch(&schema, 65536..65664)],
+            schema,
+            &[key],
+            JoinType::Inner,
+            None,
+            OperatorMetrics::new_arc(),
+            2,
+            Some(pool.clone()),
+            &[false],
+        );
+        assert_eq!(result.err().unwrap().code, ErrorCode::MemoryLimitExceeded);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn computed_join_keys_and_guarded_residual_survive_spill() {
+        use goose_ir::BinaryOp;
+        use goose_ir::binary;
+        use goose_ir::col;
+        use goose_ir::lit;
+
+        use crate::expr_eval::eval_expr;
+        use crate::expr_eval::eval_filter;
+
+        let input = |name| {
+            let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
+            int_batch(&schema, 0..4).with_selection(goose_vector::SelectivityVector::from_bitmap(
+                goose_vector::Bitmap::from_bools(&[true, true, false, true]),
+            ))
+        };
+        let probe = input("p");
+        let build = input("b");
+        let key = |name| binary(col(name), BinaryOp::Add, lit(1_i64));
+        let filter = binary(
+            binary(col("p"), BinaryOp::NotEq, lit(0_i64)),
+            BinaryOp::And,
+            binary(
+                binary(lit(6_i64), BinaryOp::IntDiv, col("p")),
+                BinaryOp::Gt,
+                col("b"),
+            ),
+        );
+        let output = Arc::new(probe.schema.merge(&build.schema));
+        let candidates = RowVector::new(
+            output.clone(),
+            vec![probe.column(0).clone(), build.column(0).clone()],
+        )
+        .unwrap()
+        .with_selection(probe.selection.clone().unwrap());
+        let selected = eval_filter(&filter, &candidates).unwrap();
+        let left = eval_expr(&key("p"), &probe).unwrap();
+        let right = eval_expr(&key("b"), &build).unwrap();
+        let expected = candidates.take(
+            &selected
+                .iter_selected()
+                .filter(|&i| left.get_scalar(i) == right.get_scalar(i))
+                .map(|i| i as u32)
+                .collect::<Vec<_>>(),
+        );
+        let metrics = OperatorMetrics::new_arc();
+        let table = HashJoinTable::build(
+            vec![build.clone()],
+            build.schema.clone(),
+            &[key("b")],
+            JoinType::Inner,
+            None,
+            metrics.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            table
+                .probe(&probe, &[key("p")], Some(&filter), &output, None)
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let spill = |batch, expr| {
+            let writers = GracePartitionWriters::new(
+                "keys",
+                vec![expr],
+                runtime.clone(),
+                metrics.clone(),
+                0,
+                4,
+            );
+            writers.write_batch(batch).unwrap();
+            writers.finish().unwrap()
+        };
+        let source = GraceSource {
+            partitions: vec![],
+            join_type: JoinType::Inner,
+            probe_schema: probe.schema.clone(),
+            build_schema: build.schema.clone(),
+            output_schema: output,
+            probe_keys: vec![key("p")].into(),
+            build_keys: vec![key("b")].into(),
+            null_equals_null: vec![false],
+            residual_filter: Some(filter),
+            output_projection: None,
+            metrics: metrics.clone(),
+            spill_runtime: runtime.clone(),
+        };
+        let params = GraceJoinParams {
+            plan: &source,
+            batch_size: 1,
+            drivers: 1,
+            memory_pool: None,
+            cancelled: None,
+            parent_cancelled: None,
+        };
+        let mut rows = vec![];
+        for (b, p) in spill(build, key("b"))
+            .into_iter()
+            .zip(spill(probe, key("p")))
+        {
+            execute_single_partition(b, p, 0, false, &params, &mut |batch| {
+                rows.push(batch);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(rows, [expected]);
+    }
+
+    #[test]
     fn radix_slices_coalesce_into_frames_and_release_their_staging_charge() {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let batches = 16;
@@ -1664,8 +2789,8 @@ mod arbitration_tests {
                 probe_schema: probe_schema.clone(),
                 build_schema: build_schema.clone(),
                 output_schema: Arc::new(probe_schema.merge(&build_schema)),
-                probe_keys: vec![goose_ir::col("pk")],
-                build_keys: vec![goose_ir::col("bk")],
+                probe_keys: vec![goose_ir::col("pk")].into(),
+                build_keys: vec![goose_ir::col("bk")].into(),
                 null_equals_null: vec![false],
                 residual_filter: None,
                 output_projection: None,

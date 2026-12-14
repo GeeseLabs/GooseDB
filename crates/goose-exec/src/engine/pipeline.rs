@@ -42,7 +42,6 @@ use std::sync::Arc;
 
 use goose_ir::Schema;
 use goose_ir::SinkSpec;
-use goose_ir::SortExpr;
 use goose_vector::RuntimeFilter;
 use goose_vector::SinkDriverWriter;
 use goose_vector::SinkRuntime;
@@ -70,6 +69,7 @@ use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::operators::hash_join::spill::GraceBuildCollector;
 use crate::operators::hash_join::spill::GracePartitionWriters;
 use crate::operators::project::ProjectOp;
+use crate::operators::sort::SortPrograms;
 use crate::planner::PhysicalPlan;
 
 #[derive(Clone)]
@@ -95,8 +95,8 @@ pub(super) enum PipelineSinkKind<'a> {
     HashAgg(Arc<HashAggExec>, Option<Arc<AggSpillCoordinator>>),
     HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
     GroupedTopK(super::grouped_topk::Spec),
-    TopN(usize, Arc<Schema>, Arc<Vec<SortExpr>>, Arc<OperatorMetrics>),
-    Sort(Arc<Schema>, Arc<Vec<SortExpr>>, Arc<OperatorMetrics>),
+    TopN(usize, Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
+    Sort(Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
     SetInput(
         crate::operators::distinct::SetResources,
         Option<Arc<ProjectOp>>,
@@ -189,7 +189,7 @@ pub(super) fn run_pipeline_with_filters(
     filters: Vec<RuntimeFilter>,
 ) -> exn::Result<PipelineResult, ExecError> {
     let rank = match &sink_kind {
-        PipelineSinkKind::TopN(fetch, _, order, _) => Some((*fetch, order.as_slice())),
+        PipelineSinkKind::TopN(fetch, _, order, _) => Some((*fetch, order.exprs.as_slice())),
         _ => None,
     };
     let (source, steps) = decompose_for_sink(plan, ctx, filters, rank)?;
