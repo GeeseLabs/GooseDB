@@ -188,19 +188,15 @@ impl Expr {
         });
     }
 
-    /// Collects authoritative [`ColumnKey`]s referenced by this expression, resolving any unbound
-    /// `ColumnId::UNBOUND` references against `schema` so bound and unbound expressions
-    /// interoperate.
+    /// Collect column keys after resolving references against the input,
+    /// including qualified fallback when the input has no matching ID.
     pub fn referenced_keys_in(&self, schema: &Schema, out: &mut HashSet<ColumnKey>) {
         self.walk_scope_refs(&mut |node| match node {
             ScopeRef::Column(id, qualifier, name) => {
-                let key = if id.is_bound() {
-                    ColumnKey::Id(id)
-                } else if let Some(idx) = schema.index_of_column(qualifier, name) {
-                    schema.field(idx).key()
-                } else {
-                    ColumnKey::Name(name.to_owned())
-                };
+                let key = schema.resolve_column(id, qualifier, name).map_or_else(
+                    || ColumnKey::from_column(id, name),
+                    |idx| schema.field(idx).key(),
+                );
                 out.insert(key);
             }
             ScopeRef::Subquery(subquery) => subquery.outer_reference_keys_in(1, schema, out),

@@ -830,140 +830,156 @@ TopNExec: fetch=6, [n DESC NULLS LAST, channel ASC NULLS LAST, label ASC NULLS L
 
 === EXCEPT w=1 ===
 ProjectExec
-  FilterExec
-    DistinctExec
-      ProjectExec
-        HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-          MorselScanExec: changes projection=[k, v]
-          MorselScanExec: prior projection=[k, v]
-
-=== EXCEPT w=4 ===
-ProjectExec
-  FilterExec
-    DistinctExec
-      ShuffleExchangeExec: Hash([k, v], 4)
-        DistinctExec
-          ProjectExec
-            HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-              MorselScanExec: changes projection=[k, v]
-              ShuffleExchangeExec: Broadcast
-                MorselScanExec: prior projection=[k, v]
-
-=== EXCEPT tuples w=1 ===
-FilterExec
   DistinctExec
     ProjectExec
       HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-        MorselScanExec: changes projection=[k, v]
-        MorselScanExec: prior projection=[k, v]
+        FilterExec
+          MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+        FilterExec
+          MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
-=== EXCEPT tuples w=4 ===
-FilterExec
+=== EXCEPT w=4 ===
+ProjectExec
   DistinctExec
     ShuffleExchangeExec: Hash([k, v], 4)
       DistinctExec
         ProjectExec
           HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-            MorselScanExec: changes projection=[k, v]
+            FilterExec
+              MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
             ShuffleExchangeExec: Broadcast
-              MorselScanExec: prior projection=[k, v]
+              FilterExec
+                MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+
+=== EXCEPT tuples w=1 ===
+DistinctExec
+  ProjectExec
+    HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+      FilterExec
+        MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+      FilterExec
+        MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+
+=== EXCEPT tuples w=4 ===
+DistinctExec
+  ShuffleExchangeExec: Hash([k, v], 4)
+    DistinctExec
+      ProjectExec
+        HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+          FilterExec
+            MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+          ShuffleExchangeExec: Broadcast
+            FilterExec
+              MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === EXCEPT ALL w=1 ===
 ProjectExec
-  FilterExec
-    ExceptExec (all=true)
-      MorselScanExec: changes projection=[k, v]
-      MorselScanExec: prior projection=[k, v]
+  ExceptExec (all=true)
+    FilterExec
+      MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+    FilterExec
+      MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === EXCEPT ALL w=4 ===
 ProjectExec
-  FilterExec
-    ExceptExec (all=true)
-      ShuffleExchangeExec: Hash([k, v], 4)
-        MorselScanExec: changes projection=[k, v]
-      ShuffleExchangeExec: Hash([k, v], 4)
-        MorselScanExec: prior projection=[k, v]
+  ExceptExec (all=true)
+    ShuffleExchangeExec: Hash([k, v], 4)
+      FilterExec
+        MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+    ShuffleExchangeExec: Hash([k, v], 4)
+      FilterExec
+        MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === EXCEPT ALL tuples w=1 ===
-FilterExec
-  ExceptExec (all=true)
-    MorselScanExec: changes projection=[k, v]
-    MorselScanExec: prior projection=[k, v]
+ExceptExec (all=true)
+  FilterExec
+    MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+  FilterExec
+    MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === EXCEPT ALL tuples w=4 ===
-FilterExec
-  ExceptExec (all=true)
-    ShuffleExchangeExec: Hash([k, v], 4)
-      MorselScanExec: changes projection=[k, v]
-    ShuffleExchangeExec: Hash([k, v], 4)
-      MorselScanExec: prior projection=[k, v]
+ExceptExec (all=true)
+  ShuffleExchangeExec: Hash([k, v], 4)
+    FilterExec
+      MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+  ShuffleExchangeExec: Hash([k, v], 4)
+    FilterExec
+      MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === INTERSECT w=1 ===
 ProjectExec
-  FilterExec
-    DistinctExec
-      ProjectExec
-        HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-          MorselScanExec: changes projection=[k, v]
-          MorselScanExec: prior projection=[k, v]
-
-=== INTERSECT w=4 ===
-ProjectExec
-  FilterExec
-    DistinctExec
-      ShuffleExchangeExec: Hash([k, v], 4)
-        DistinctExec
-          ProjectExec
-            HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-              MorselScanExec: changes projection=[k, v]
-              ShuffleExchangeExec: Broadcast
-                MorselScanExec: prior projection=[k, v]
-
-=== INTERSECT tuples w=1 ===
-FilterExec
   DistinctExec
     ProjectExec
       HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-        MorselScanExec: changes projection=[k, v]
-        MorselScanExec: prior projection=[k, v]
+        FilterExec
+          MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+        FilterExec
+          MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
-=== INTERSECT tuples w=4 ===
-FilterExec
+=== INTERSECT w=4 ===
+ProjectExec
   DistinctExec
     ShuffleExchangeExec: Hash([k, v], 4)
       DistinctExec
         ProjectExec
           HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-            MorselScanExec: changes projection=[k, v]
+            FilterExec
+              MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
             ShuffleExchangeExec: Broadcast
-              MorselScanExec: prior projection=[k, v]
+              FilterExec
+                MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+
+=== INTERSECT tuples w=1 ===
+DistinctExec
+  ProjectExec
+    HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+      FilterExec
+        MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+      FilterExec
+        MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+
+=== INTERSECT tuples w=4 ===
+DistinctExec
+  ShuffleExchangeExec: Hash([k, v], 4)
+    DistinctExec
+      ProjectExec
+        HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+          FilterExec
+            MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+          ShuffleExchangeExec: Broadcast
+            FilterExec
+              MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === INTERSECT ALL w=1 ===
 ProjectExec
-  FilterExec
-    IntersectExec (all=true)
-      MorselScanExec: changes projection=[k, v]
-      MorselScanExec: prior projection=[k, v]
+  IntersectExec (all=true)
+    FilterExec
+      MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+    FilterExec
+      MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === INTERSECT ALL w=4 ===
 ProjectExec
-  FilterExec
-    IntersectExec (all=true)
-      ShuffleExchangeExec: Hash([k, v], 4)
-        MorselScanExec: changes projection=[k, v]
-      ShuffleExchangeExec: Hash([k, v], 4)
-        MorselScanExec: prior projection=[k, v]
+  IntersectExec (all=true)
+    ShuffleExchangeExec: Hash([k, v], 4)
+      FilterExec
+        MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+    ShuffleExchangeExec: Hash([k, v], 4)
+      FilterExec
+        MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === INTERSECT ALL tuples w=1 ===
-FilterExec
-  IntersectExec (all=true)
-    MorselScanExec: changes projection=[k, v]
-    MorselScanExec: prior projection=[k, v]
+IntersectExec (all=true)
+  FilterExec
+    MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+  FilterExec
+    MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
 
 === INTERSECT ALL tuples w=4 ===
-FilterExec
-  IntersectExec (all=true)
-    ShuffleExchangeExec: Hash([k, v], 4)
-      MorselScanExec: changes projection=[k, v]
-    ShuffleExchangeExec: Hash([k, v], 4)
-      MorselScanExec: prior projection=[k, v]
+IntersectExec (all=true)
+  ShuffleExchangeExec: Hash([k, v], 4)
+    FilterExec
+      MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+  ShuffleExchangeExec: Hash([k, v], 4)
+    FilterExec
+      MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]

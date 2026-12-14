@@ -394,12 +394,26 @@ fn reduce_empty_join(
         .then(|| empty(schema.clone()))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_UNION_INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn flatten_union(
+    children: &[LogicalProperties],
     inputs: Vec<LogicalPlan>,
     all: bool,
     outer_distinct: bool,
     schema: goose_ir::Schema,
 ) -> Transformed<LogicalPlan> {
+    // Even an empty input can block pushdown through a union. Keep that
+    // boundary if removing or flattening it could hide a sibling's error.
+    // Under DISTINCT or grouping the child already summarizes the union.
+    let can_prune = children.iter().all(|props| {
+        #[cfg(test)]
+        TEST_UNION_INPUT_CHECKS.with(|c| c.set(c.get() + 1));
+        props.infallible
+    });
     let mut pending: Vec<_> = inputs.into_iter().rev().collect();
     let mut out = Vec::new();
     let mut changed = false;
@@ -410,6 +424,8 @@ fn flatten_union(
                 all: child_all,
                 schema: child_schema,
             } if schemas_type_compatible(child_schema, &schema)
+                && (can_prune
+                    || super::predicate_pushdown::schema_has_unique_legacy_keys(child_schema))
                 && (*child_all || !all || outer_distinct) =>
             {
                 changed = true;
@@ -436,14 +452,15 @@ fn flatten_union(
             LogicalPlan::EmptyRelation {
                 produce_one_row: false,
                 ..
-            } => changed = true,
+            } if can_prune => changed = true,
             _ => out.push(node),
         }
     }
     if out.is_empty() {
         return Transformed::yes(empty(schema));
     }
-    if all
+    if can_prune
+        && all
         && let [only] = out.as_mut_slice()
         && let Some(single) = align(only, &schema)
     {
@@ -609,6 +626,7 @@ impl OptimizerRule for RedundantElimination {
                 all,
                 schema,
             } => Ok(flatten_union(
+                children,
                 std::mem::take(inputs),
                 *all,
                 false,
@@ -622,6 +640,7 @@ impl OptimizerRule for RedundantElimination {
                 } => {
                     let prev_all = *all;
                     let result = flatten_union(
+                        children,
                         std::mem::take(inputs),
                         true,
                         true,
@@ -657,6 +676,7 @@ impl OptimizerRule for RedundantElimination {
                 };
                 let prev_all = *all;
                 let result = flatten_union(
+                    children,
                     std::mem::take(inputs),
                     true,
                     true,
@@ -799,6 +819,33 @@ mod tests {
             RedundantElimination.optimize(plan.clone()).unwrap(),
             (plan, false)
         );
+    }
+
+    #[test]
+    fn empty_union_inputs_are_retained_around_a_fallible_survivor() {
+        let survivor = crate::test_utils::project(
+            crate::test_utils::scan("t", &["k"]),
+            vec![goose_ir::cast(goose_ir::col("k"), DataType::Int8).alias("n")],
+        );
+        for count in [0, 1, 256] {
+            let schema = survivor.schema();
+            let mut inputs = vec![empty(schema.clone()); count];
+            inputs.push(survivor.clone());
+            let union = LogicalPlan::Union {
+                inputs,
+                schema,
+                all: true,
+            };
+            TEST_UNION_INPUT_CHECKS.with(|c| c.set(0));
+            assert_eq!(
+                RedundantElimination.optimize(union.clone()).unwrap(),
+                (union, false)
+            );
+            assert_eq!(
+                TEST_UNION_INPUT_CHECKS.with(std::cell::Cell::get),
+                count + 1
+            );
+        }
     }
 
     #[test]

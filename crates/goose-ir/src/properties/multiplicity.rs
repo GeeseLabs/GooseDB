@@ -20,7 +20,6 @@ use super::non_null_domain;
 use super::nullable_domain;
 use crate::Expr;
 use crate::JoinType;
-use crate::LogicalPlan;
 use crate::Schema;
 use crate::SetOp;
 
@@ -90,22 +89,21 @@ pub(super) fn join(
     kind: JoinType,
     on: &[(Expr, Expr)],
     residual: Option<&Expr>,
-    (left, right): (&LogicalPlan, &LogicalPlan),
+    (ls, rs): (&Schema, &Schema),
     schema: &Schema,
     mut l: Facts,
     r: Facts,
 ) -> Facts {
     use JoinType::*;
     l.ordering.clear();
-    let (ls, rs) = (left.schema(), right.schema());
     match kind {
-        LeftSemi => return semi(l, r, &ls, equal_key_slots(on, &[], &ls, &rs)),
+        LeftSemi => return semi(l, r, ls, equal_key_slots(on, &[], ls, rs)),
         RightSemi => {
             return semi(
                 r,
                 l,
-                &rs,
-                equal_key_slots(on, &[], &ls, &rs).map(|(a, b)| (b, a)),
+                rs,
+                equal_key_slots(on, &[], ls, rs).map(|(a, b)| (b, a)),
             );
         }
         LeftAnti => {
@@ -134,7 +132,7 @@ pub(super) fn join(
         }
         _ => {}
     }
-    let (lk, rk): (Vec<_>, Vec<_>) = equal_key_slots(on, &[], &ls, &rs).unzip();
+    let (lk, rk): (Vec<_>, Vec<_>) = equal_key_slots(on, &[], ls, rs).unzip();
     let one_left = l.unique_on(&lk);
     let one_right = r.unique_on(&rk);
     let mut max_rows = product(
@@ -183,7 +181,7 @@ pub(super) fn join(
             result.add_equivalence(a, ls.len() + b, &ls.field(a).data_type);
         }
         if let Some(pred) = residual {
-            result.apply_filter_predicate(pred, &ls.merge(&rs));
+            result.apply_filter_predicate(pred, &ls.merge(rs));
         } else {
             result.propagate_equivalences();
         }
@@ -264,6 +262,7 @@ mod tests {
     use crate::CteDef;
     use crate::DataType;
     use crate::Field;
+    use crate::LogicalPlan;
     use crate::ScalarValue;
     use crate::SortExpr;
     use crate::col;

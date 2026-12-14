@@ -28,6 +28,8 @@ use crate::Schema;
 use crate::domain::DomainCut as Cut;
 use crate::domain::ObservedDomain;
 use crate::domain::ProvenDomain;
+use crate::properties::MAX_DOMAIN_RANGES;
+use crate::properties::widen_domain;
 
 /// Estimates conjunctions using column statistics and a fallback for terms without usable
 /// statistics. Returns `None` when the caller can use its existing estimate for all terms.
@@ -125,12 +127,13 @@ pub(super) fn conjunction_fraction(
         let estimated =
             ProvenDomain::from_predicate(&term, schema).and_then(|(index, condition)| {
                 let field = schema.field(index);
+                let condition = widen_domain(condition, MAX_DOMAIN_RANGES);
                 let literal = super::literal_domain(&term, &field.name).is_some();
                 if let Some((dist, previous)) = columns.get_mut(&index) {
                     if !dist.supports(&condition) {
                         return None;
                     }
-                    *previous = previous.intersect(&condition);
+                    *previous = widen_domain(previous.intersect(&condition), MAX_DOMAIN_RANGES);
                     dist.literal |= literal;
                 } else {
                     let (stats, rows) = column_stats(field)?;
@@ -216,13 +219,16 @@ pub fn merge_closed_ranges(left: &Expr, right: &Expr, schema: &Schema) -> Option
     let (Cut::Before(lo), Cut::After(hi)) = (range.start(), range.end()) else {
         return None;
     };
+    let mut column = crate::properties::resolved_col_ref(schema, i)?;
+    // A unique bound ID fixes the slot independently of its display qualifier.
+    // For ID-less fields only the spelling checked above is safe.
+    if let Expr::Column { id, qualifier, .. } = &mut column
+        && id.is_bound()
+    {
+        qualifier.clone_from(&field.qualifier);
+    }
     Some(Expr::Between {
-        expr: Box::new(crate::col_with_id(
-            field.column_id(),
-            field.qualifier.clone(),
-            field.name.clone(),
-            field.data_type.clone(),
-        )),
+        expr: Box::new(column),
         low: Box::new(Expr::Literal(lo.clone())),
         high: Box::new(Expr::Literal(hi.clone())),
         negated: false,

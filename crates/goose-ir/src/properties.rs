@@ -20,6 +20,7 @@ mod multiplicity;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::BinaryOp;
 use crate::DataType;
@@ -36,7 +37,8 @@ use crate::domain::ProvenDomain;
 use crate::domain::ValueDomain;
 use crate::domain::ValueRange;
 
-const MAX_DOMAIN_RANGES: usize = 64;
+/// Maximum fragmentation carried between successive property updates.
+pub const MAX_DOMAIN_RANGES: usize = 64;
 const MAX_BATCH_UNION_RANGES: usize = MAX_DOMAIN_RANGES * 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +46,18 @@ pub struct OrderKey {
     pub slot: usize,
     pub ascending: bool,
     pub nulls_first: bool,
+}
+
+// Optimizer tests link the IR as a dependency without cfg(test).
+#[cfg(any(test, debug_assertions))]
+std::thread_local! {
+    #[doc(hidden)]
+    pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_EQUIVALENCE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Bind a column exactly as evaluation does, using authoritative [`crate::ColumnId`] when bound and
@@ -58,6 +72,8 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     else {
         return None;
     };
+    #[cfg(any(test, debug_assertions))]
+    TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
     let i = schema.resolve_column(*id, qualifier.as_deref(), name)?;
     if id.is_bound() && schema.fields[i].id == Some(*id) {
         let dup = schema.fields[i + 1..].iter().any(|f| f.id == Some(*id));
@@ -78,9 +94,201 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     (!ambiguous).then_some(i)
 }
 
+/// Index the first match used by evaluation and whether it is unique enough
+/// for a rewrite. A duplicate bound ID must never fall back to a name lookup.
+pub struct SchemaSlotIndex<'a> {
+    schema: &'a Schema,
+    by_id: HashMap<crate::ColumnId, IndexedSlot>,
+    by_name: HashMap<&'a str, IndexedSlot>,
+    by_qualified: HashMap<(&'a str, &'a str), IndexedSlot>,
+}
+
+#[derive(Clone, Copy)]
+struct IndexedSlot {
+    first: usize,
+    unique: bool,
+}
+
+impl<'a> SchemaSlotIndex<'a> {
+    pub fn new(schema: &'a Schema) -> Self {
+        #[cfg(any(test, debug_assertions))]
+        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
+        let mut by_id = HashMap::new();
+        let mut by_name = HashMap::with_capacity(schema.len());
+        let mut by_qualified = HashMap::new();
+        for (first, field) in schema.fields.iter().enumerate() {
+            let slot = IndexedSlot {
+                first,
+                unique: true,
+            };
+            let duplicate = |s: &mut IndexedSlot| s.unique = false;
+            if field.column_id().is_bound() {
+                by_id
+                    .entry(field.column_id())
+                    .and_modify(duplicate)
+                    .or_insert(slot);
+            }
+            let name = field.name.as_str();
+            by_name.entry(name).and_modify(duplicate).or_insert(slot);
+            if let Some(q) = field.qualifier.as_deref() {
+                by_qualified
+                    .entry((q, name))
+                    .and_modify(duplicate)
+                    .or_insert(slot);
+            }
+        }
+        Self {
+            schema,
+            by_id,
+            by_name,
+            by_qualified,
+        }
+    }
+
+    pub fn schema(&self) -> &'a Schema {
+        self.schema
+    }
+
+    pub fn first_by_key(&self, key: &crate::ColumnKey) -> Option<usize> {
+        match key {
+            crate::ColumnKey::Id(id) => self.by_id.get(id),
+            crate::ColumnKey::Name(name) => self.by_name.get(name.as_str()),
+        }
+        .map(|s| s.first)
+    }
+
+    fn lookup(
+        &self,
+        id: crate::ColumnId,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<IndexedSlot> {
+        #[cfg(any(test, debug_assertions))]
+        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
+        if id.is_bound()
+            && let Some(slot) = self.by_id.get(&id)
+        {
+            return Some(*slot);
+        }
+        let slot = if let Some(q) = qualifier {
+            // Evaluation also accepts a literal dotted field name. Probe it
+            // here so index construction never hashes every possible split.
+            let dotted = [q, name].join(".");
+            let qualified = self.by_qualified.get(&(q, name));
+            let literal = self.by_name.get(dotted.as_str());
+            match (qualified, literal) {
+                (Some(a), Some(b)) => IndexedSlot {
+                    first: a.first.min(b.first),
+                    unique: a.unique && b.unique && a.first == b.first,
+                },
+                _ => *qualified.or(literal)?,
+            }
+        } else {
+            *self.by_name.get(name)?
+        };
+        (!id.is_bound() || self.schema.field(slot.first).id.is_none()).then_some(slot)
+    }
+
+    /// Same first match as [`Schema::resolve_column`], including ID-less fallback.
+    pub fn resolve_column(
+        &self,
+        id: crate::ColumnId,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<usize> {
+        self.lookup(id, qualifier, name).map(|slot| slot.first)
+    }
+
+    /// Indexed equivalent of [`column_slot`].
+    pub fn unique_slot(&self, expr: &Expr) -> Option<usize> {
+        let Expr::Column {
+            id,
+            qualifier,
+            name,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let slot = self.lookup(*id, qualifier.as_deref(), name)?;
+        slot.unique.then_some(slot.first)
+    }
+
+    pub fn resolved_col_ref(&self, i: usize) -> Option<Expr> {
+        checked_col_ref(self.schema, i, |e| self.unique_slot(e))
+    }
+}
+
+/// Source positions for materialized reads, matching physical layout restoration.
+/// A repeated source cannot be inverted to a unique output position.
+pub fn cte_replay_slots(producer: &Schema, consumer: &Schema) -> Vec<Option<usize>> {
+    if producer == consumer {
+        return (0..consumer.len()).map(Some).collect();
+    }
+    let index = SchemaSlotIndex::new(producer);
+    let mut slots = Vec::with_capacity(consumer.len());
+    let mut first = vec![None; producer.len()];
+    for field in &consumer.fields {
+        let source = index
+            .lookup(field.column_id(), None, &field.name)
+            .filter(|s| s.unique && producer.field(s.first).data_type == field.data_type)
+            .map(|s| s.first)
+            .filter(|&i| {
+                if let Some(previous) = first[i] {
+                    slots[previous] = None;
+                    return false;
+                }
+                first[i] = Some(slots.len());
+                true
+            });
+        slots.push(source);
+    }
+    slots
+}
+
+/// Build a reference only when it resolves uniquely back to the requested slot.
+/// Keep the usual bare spelling when possible and qualify ID-less name collisions.
+pub fn resolved_col_ref(schema: &Schema, i: usize) -> Option<Expr> {
+    checked_col_ref(schema, i, |e| column_slot(e, schema))
+}
+
+fn checked_col_ref(
+    schema: &Schema,
+    i: usize,
+    resolve: impl Fn(&Expr) -> Option<usize>,
+) -> Option<Expr> {
+    let field = schema.fields.get(i)?;
+    let bare = crate::col_ref(field);
+    if resolve(&bare) == Some(i) {
+        return Some(bare);
+    }
+    if field.column_id().is_bound() {
+        return None;
+    }
+    let qualified = crate::col_typed(
+        Some(field.qualifier.clone()?),
+        &field.name,
+        field.data_type.clone(),
+    );
+    (resolve(&qualified) == Some(i)).then_some(qualified)
+}
+
 /// Bind through aliases only. Computed or ambiguous columns have no direct slot.
 pub fn direct_slot(expr: &Expr, schema: &Schema) -> Option<usize> {
     column_slot(unalias(expr), schema)
+}
+
+// Amortize the index over repeated references in a wide projection. Small
+// projections can use a bounded number of direct schema scans.
+fn projection_resolver<'a>(
+    input: &'a Schema,
+    width: usize,
+) -> impl Fn(&Expr) -> Option<usize> + 'a {
+    let index = (width > 8 && input.len() > 16).then(|| SchemaSlotIndex::new(input));
+    move |e| match &index {
+        Some(index) => index.unique_slot(e),
+        None => column_slot(e, input),
+    }
 }
 
 /// Map input slots to their first representation-preserving projected outputs.
@@ -91,13 +299,14 @@ pub fn projected_slots<'a>(
     output: &'a Schema,
 ) -> impl FnMut(usize) -> Option<usize> + 'a {
     let mut positions = None;
+    let resolve = std::cell::LazyCell::new(move || projection_resolver(input, exprs.len()));
     let mut remaining = exprs.iter().zip(&output.fields).enumerate();
     move |wanted| {
         let positions = positions.get_or_insert_with(|| vec![None; input.len()]);
         if positions.get(wanted)?.is_none() {
             for (out, (expr, field)) in remaining.by_ref() {
-                if let Some(i) = direct_slot(expr, input)
-                    .filter(|&i| input.field(i).data_type == field.data_type)
+                if let Some(i) =
+                    resolve(unalias(expr)).filter(|&i| input.field(i).data_type == field.data_type)
                 {
                     positions[i].get_or_insert(out);
                     if i == wanted {
@@ -202,11 +411,20 @@ pub fn expression_constant<'a>(
     schema: &Schema,
     constants: &'a HashMap<usize, ScalarValue>,
 ) -> Option<&'a ScalarValue> {
+    resolved_constant(expr, schema, constants, |e| column_slot(e, schema))
+}
+
+fn resolved_constant<'a>(
+    expr: &'a Expr,
+    schema: &Schema,
+    constants: &'a HashMap<usize, ScalarValue>,
+    resolve: impl FnOnce(&Expr) -> Option<usize>,
+) -> Option<&'a ScalarValue> {
     let value = match unalias(expr) {
         Expr::Literal(v) => v,
         _ if constants.is_empty() => return None,
         other => {
-            let slot = column_slot(other, schema)?;
+            let slot = resolve(other)?;
             let value = constants.get(&slot)?;
             if value.data_type() != schema.field(slot).data_type {
                 return None;
@@ -215,23 +433,6 @@ pub fn expression_constant<'a>(
         }
     };
     (!value.is_null() && is_substitutable_eq_type(&value.data_type())).then_some(value)
-}
-
-fn project_constants(
-    exprs: &[Expr],
-    input: &Schema,
-    output: &Schema,
-    constants: &HashMap<usize, ScalarValue>,
-) -> HashMap<usize, ScalarValue> {
-    exprs
-        .iter()
-        .zip(&output.fields)
-        .enumerate()
-        .filter_map(|(i, (e, f))| {
-            let v = expression_constant(e, input, constants)?;
-            (f.data_type == v.data_type()).then(|| (i, v.clone()))
-        })
-        .collect()
 }
 
 fn unalias(mut expr: &Expr) -> &Expr {
@@ -263,9 +464,11 @@ fn extend_hull(hull: &mut Option<(DomainCut, DomainCut)>, start: &DomainCut, end
     }
 }
 
-pub(super) fn widen_domain(d: ProvenDomain) -> ProvenDomain {
+/// Retain the outer bounds and NULL and NaN membership when there are too many
+/// ranges to carry through subsequent intersections.
+pub fn widen_domain(d: ProvenDomain, max_ranges: usize) -> ProvenDomain {
     let ranges = d.ranges();
-    if ranges.len() <= MAX_DOMAIN_RANGES {
+    if ranges.len() <= max_ranges {
         return d;
     }
     let Some(hull) = ValueRange::new(
@@ -326,7 +529,7 @@ pub(super) fn union_domains(
     }
     ValueDomain::try_from_parts(dt.clone(), ranges, may_be_null, may_be_nan)
         .map(ProvenDomain::new)
-        .map(widen_domain)
+        .map(|d| widen_domain(d, MAX_DOMAIN_RANGES))
         .unwrap_or_else(|_| ProvenDomain::all(dt.clone()))
 }
 
@@ -367,7 +570,7 @@ fn scalar_domain<'a>(
     ValueDomain::try_from_parts(dt.clone(), ranges, null, nan)
         .ok()
         .map(ProvenDomain::new)
-        .map(widen_domain)
+        .map(|d| widen_domain(d, MAX_DOMAIN_RANGES))
 }
 
 // Integer ranges normalize to closed endpoints. Reject the entire mapping on any overflow.
@@ -392,11 +595,12 @@ fn derive_expr_domain(
     expr: &Expr,
     schema: &Schema,
     props: &LogicalProperties,
+    resolve: &impl Fn(&Expr) -> Option<usize>,
 ) -> (bool, Option<ProvenDomain>) {
-    let derive = |e: &Expr| derive_expr_domain(e, schema, props);
+    let derive = |e: &Expr| derive_expr_domain(e, schema, props, resolve);
     let unknown = (false, None);
     match unalias(expr) {
-        e @ Expr::Column { .. } => column_slot(e, schema).map_or(unknown, |i| {
+        e @ Expr::Column { .. } => resolve(e).map_or(unknown, |i| {
             (props.is_non_null(i), props.domain(i).cloned())
         }),
         Expr::Literal(v) => (
@@ -615,6 +819,8 @@ impl UniqueKeySet {
 
 #[derive(Default, Debug, Clone)]
 pub struct LogicalProperties {
+    /// The output layout in which the positional facts below were proved.
+    pub schema: Option<Arc<Schema>>,
     pub min_rows: usize,
     pub max_rows: Option<usize>,
     /// All SQL expressions in this subtree are safe on an enlarged evaluation domain.
@@ -646,7 +852,11 @@ impl LogicalProperties {
     pub fn equivalence_class(&self, slot: usize) -> Option<&[usize]> {
         self.equivalences
             .iter()
-            .find(|c| c.binary_search(&slot).is_ok())
+            .find(|c| {
+                #[cfg(test)]
+                TEST_EQUIVALENCE_PROBES.set(TEST_EQUIVALENCE_PROBES.get() + 1);
+                c.binary_search(&slot).is_ok()
+            })
             .map(Vec::as_slice)
     }
 
@@ -671,7 +881,7 @@ impl LogicalProperties {
 
     // Recording expression results never changes the number of rows.
     fn record_domain(&mut self, slot: usize, d: ProvenDomain) {
-        let d = widen_domain(d);
+        let d = widen_domain(d, MAX_DOMAIN_RANGES);
         if d.is_non_null() {
             self.non_null.insert(slot);
         } else if d == ProvenDomain::all(d.data_type().clone()) {
@@ -683,7 +893,8 @@ impl LogicalProperties {
         self.domains.insert(slot, d);
     }
 
-    fn tighten_domain(&mut self, slot: usize, mut d: ProvenDomain) {
+    fn tighten_domain(&mut self, slot: usize, d: ProvenDomain) {
+        let mut d = widen_domain(d, MAX_DOMAIN_RANGES);
         if let Some(old) = self.domain(slot) {
             d = old.intersect(&d);
         } else if self.is_non_null(slot) {
@@ -707,7 +918,7 @@ impl LogicalProperties {
         if *dt != DataType::Variant {
             for i in [a, b] {
                 if let Some(d) = self.domain(i) {
-                    shared = shared.intersect(d);
+                    shared = widen_domain(shared.intersect(d), MAX_DOMAIN_RANGES);
                 }
             }
         }
@@ -738,7 +949,7 @@ impl LogicalProperties {
             let domain = class
                 .iter()
                 .filter_map(|i| self.domains.get(i).cloned())
-                .reduce(|a, b| a.intersect(&b));
+                .reduce(|a, b| widen_domain(a.intersect(&b), MAX_DOMAIN_RANGES));
             if let Some(d) = domain {
                 for &slot in class {
                     self.record_restriction(slot, d.clone());
@@ -750,11 +961,21 @@ impl LogicalProperties {
         self.set_candidate_keys(keys.0);
     }
 
-    fn apply_filter_predicate(&mut self, predicate: &Expr, schema: &Schema) {
+    pub fn apply_filter_predicate(&mut self, predicate: &Expr, schema: &Schema) {
+        self.apply_filter_predicate_with_index(predicate, &SchemaSlotIndex::new(schema));
+    }
+
+    pub fn apply_filter_predicate_with_index(
+        &mut self,
+        predicate: &Expr,
+        index: &SchemaSlotIndex<'_>,
+    ) {
+        let schema = index.schema();
+        let direct = |e: &Expr| index.unique_slot(unalias(e));
         for term in crate::split_conjunction(predicate.clone()) {
             let term = unalias(&term);
             // Singleton comparisons also populate constants through record_domain.
-            if let Some((i, d)) = ProvenDomain::from_predicate(term, schema) {
+            if let Some((i, d)) = ProvenDomain::from_predicate_with_index(term, index) {
                 self.tighten_domain(i, d);
             } else if let Expr::BinaryExpr {
                 left,
@@ -763,11 +984,13 @@ impl LogicalProperties {
                 ..
             } = term
             {
-                if let Some((a, b)) = equal_slots(left, right, schema, schema) {
+                if let (Some(a), Some(b)) = (direct(left), direct(right))
+                    && schema.field(a).data_type == schema.field(b).data_type
+                {
                     self.add_equivalence(a, b, &schema.field(a).data_type);
                 }
             } else if let Expr::IsNotNull(inner) = term
-                && let Some(i) = direct_slot(inner, schema)
+                && let Some(i) = direct(inner)
             {
                 self.tighten_domain(i, non_null_domain(&schema.field(i).data_type));
             }
@@ -779,27 +1002,101 @@ impl LogicalProperties {
         let mut p = Self {
             min_rows: self.min_rows,
             max_rows: self.max_rows,
-            constants: project_constants(exprs, input, output, &self.constants),
             ..Self::default()
         };
+        let resolve = projection_resolver(input, exprs.len());
+        let representatives: HashMap<_, _> = self
+            .equivalences
+            .iter()
+            .flat_map(|class| class.iter().map(|&i| (i, class[0])))
+            .collect();
+        #[cfg(test)]
+        TEST_EQUIVALENCE_PROBES.set(TEST_EQUIVALENCE_PROBES.get() + representatives.len());
         let mut classes = BTreeMap::<usize, Vec<usize>>::new();
         for (i, (expr, f)) in exprs.iter().zip(&output.fields).enumerate() {
-            let (nn, domain) = derive_expr_domain(expr, input, self);
+            if let Some(v) = resolved_constant(expr, input, &self.constants, &resolve)
+                && f.data_type == v.data_type()
+            {
+                p.constants.insert(i, v.clone());
+            }
+            let (nn, domain) = derive_expr_domain(expr, input, self, &resolve);
             if let Some(d) = domain.filter(|d| d.data_type() == &f.data_type) {
                 p.record_domain(i, d);
             }
             if nn {
                 p.non_null.insert(i);
                 if is_substitutable_eq_type(&f.data_type)
-                    && let Some(src) = direct_slot(expr, input)
+                    && let Some(src) = resolve(unalias(expr))
                     && input.field(src).data_type == f.data_type
                 {
-                    let key = self.equivalence_class(src).map_or(src, |c| c[0]);
+                    #[cfg(test)]
+                    TEST_EQUIVALENCE_PROBES.set(TEST_EQUIVALENCE_PROBES.get() + 1);
+                    let key = representatives.get(&src).copied().unwrap_or(src);
                     classes.entry(key).or_default().push(i);
                 }
             }
         }
         p.equivalences = classes.into_values().filter(|c| c.len() > 1).collect();
+        p.equivalences.sort_unstable_by_key(|c| c[0]);
+        p
+    }
+
+    /// Materialized streams can interleave, and a differing consumer layout
+    /// is projected from the producer before any consumer predicate runs.
+    pub fn for_cte_consumer(&self, consumer: &Schema) -> Self {
+        if let Some(producer) = self.schema.as_deref()
+            && producer == consumer
+        {
+            let mut p = self.clone();
+            // Field equality ignores qualifiers. Downstream expressions still
+            // bind against the consumer's qualifiers after positional replay.
+            if producer
+                .fields
+                .iter()
+                .zip(&consumer.fields)
+                .any(|(a, b)| a.qualifier != b.qualifier)
+            {
+                p.schema = Some(Arc::new(consumer.clone()));
+            }
+            p.ordering.clear();
+            return p;
+        }
+        let mut p = Self {
+            schema: Some(Arc::new(consumer.clone())),
+            min_rows: self.min_rows,
+            max_rows: self.max_rows,
+            ..Self::default()
+        };
+        let Some(producer) = self.schema.as_deref() else {
+            return p;
+        };
+        let mut outputs = vec![None; producer.len()];
+        p.infallible = self.infallible;
+        for (out, source) in cte_replay_slots(producer, consumer).into_iter().enumerate() {
+            let Some(i) = source else {
+                p.infallible = false;
+                continue;
+            };
+            outputs[i] = Some(out);
+            if let Some(v) = self.constants.get(&i) {
+                p.constants.insert(out, v.clone());
+            }
+            if self.non_null.contains(&i) {
+                p.non_null.insert(out);
+            }
+            if let Some(d) = self.domain(i) {
+                p.domains.insert(out, d.clone());
+            }
+        }
+        let output = |i| outputs[i];
+        p.unique_keys = self.unique_keys.remap(output);
+        for class in &self.equivalences {
+            let mut mapped: Vec<_> = class.iter().copied().filter_map(output).collect();
+            if mapped.len() > 1 {
+                mapped.sort_unstable();
+                p.equivalences.push(mapped);
+            }
+        }
         p.equivalences.sort_unstable_by_key(|c| c[0]);
         p
     }
@@ -816,6 +1113,10 @@ impl LogicalProperties {
         Self::derive_in(plan, &HashMap::new(), &mut scope.clone())
     }
 
+    pub fn in_scope_mut(plan: &LogicalPlan, scope: &mut HashMap<u64, Self>) -> Self {
+        Self::derive_in(plan, &HashMap::new(), scope)
+    }
+
     #[stacksafe::stacksafe]
     fn derive_in(
         plan: &LogicalPlan,
@@ -823,10 +1124,11 @@ impl LogicalProperties {
         scoped: &mut HashMap<u64, Self>,
     ) -> Self {
         match plan {
-            LogicalPlan::CteRef { id, .. } => {
-                let mut p = if let Some(p) = scoped.get(id) {
-                    p.clone()
-                } else if let Some(def) = ctes.get(id) {
+            LogicalPlan::CteRef { id, schema } => {
+                if let Some(p) = scoped.get(id) {
+                    return p.for_cte_consumer(schema);
+                }
+                let p = if let Some(def) = ctes.get(id) {
                     // Unknown for recursive references, including malformed cyclic IR.
                     scoped.insert(*id, Self::default());
                     let p = Self::derive_in(def, ctes, scoped);
@@ -835,9 +1137,7 @@ impl LogicalProperties {
                 } else {
                     Self::default()
                 };
-                // Materialized reads can interleave producer streams.
-                p.ordering.clear();
-                p
+                p.for_cte_consumer(schema)
             }
             LogicalPlan::WithCtes { ctes: defs, body } => {
                 let mut restore = Vec::with_capacity(defs.len());
@@ -863,7 +1163,7 @@ impl LogicalProperties {
                 plan,
                 plan.children()
                     .into_iter()
-                    .map(|p| Self::derive_in(p, ctes, scoped))
+                    .map(|child| Self::derive_in(child, ctes, scoped))
                     .collect(),
             ),
         }
@@ -871,14 +1171,43 @@ impl LogicalProperties {
 
     /// Derive one node using facts in child order. CTE references are resolved by the caller.
     pub fn from_children(plan: &LogicalPlan, children: Vec<Self>) -> Self {
-        let safe = children.iter().all(|p| p.infallible) && node_is_infallible(plan);
-        let mut facts = Self::from_inputs(plan, children.into_iter());
+        let schemas: Vec<_> = children.iter().map_while(|p| p.schema.clone()).collect();
+        let refs: Vec<_> = schemas.iter().map(Arc::as_ref).collect();
+        Self::from_children_with_schemas(plan, children, &refs)
+    }
+
+    /// Derive one node using precomputed child schemas so pass-through nodes (`Sort`, `Filter`,
+    /// `Distinct`, `TopN`) never recursively walk down to a leaf to recompute `input.schema()`.
+    pub fn from_children_with_schemas(
+        plan: &LogicalPlan,
+        children: Vec<Self>,
+        input_schemas: &[&Schema],
+    ) -> Self {
+        let safe = children.iter().all(|p| p.infallible) && node_is_infallible(plan, input_schemas);
+        let schema = output_schema(
+            plan,
+            children.last().and_then(|p| p.schema.as_ref()),
+            input_schemas.first().copied(),
+        );
+        let mut facts = Self::from_inputs(plan, children.into_iter(), input_schemas);
+        facts.schema = Some(schema);
         facts.infallible = safe;
         facts
     }
 
-    fn from_inputs(plan: &LogicalPlan, mut children: impl Iterator<Item = Self>) -> Self {
+    fn from_inputs<'a>(
+        plan: &'a LogicalPlan,
+        mut children: impl Iterator<Item = Self>,
+        input_schemas: &[&'a Schema],
+    ) -> Self {
         let mut next = || children.next().expect("logical input facts");
+        let child_schema =
+            |idx: usize, fallback: &'a LogicalPlan| -> std::borrow::Cow<'a, Schema> {
+                match input_schemas.get(idx).copied() {
+                    Some(s) => std::borrow::Cow::Borrowed(s),
+                    None => fallback.schema_ref(),
+                }
+            };
         use LogicalPlan::*;
         let exact = |rows| Self {
             min_rows: rows,
@@ -921,7 +1250,7 @@ impl LogicalProperties {
                 schema: output,
             } => {
                 let child = next();
-                let schema = input.schema();
+                let schema = child_schema(0, input);
                 let mut p = child.project(exprs, &schema, output);
                 let mut output_slot = projected_slots(exprs, &schema, output);
                 p.set_candidate_keys(child.unique_keys.remap(&mut output_slot).0);
@@ -931,12 +1260,12 @@ impl LogicalProperties {
             Filter { input, predicate } => {
                 let mut p = next();
                 p.min_rows = 0;
-                p.apply_filter_predicate(predicate, &input.schema());
+                p.apply_filter_predicate(predicate, &child_schema(0, input));
                 p
             }
             Sort { input, exprs } | TopN { input, exprs, .. } => {
                 let mut p = next();
-                let schema = input.schema();
+                let schema = child_schema(0, input);
                 p.ordering = OrderKey::prefix(exprs, &schema);
                 if let TopN { fetch, .. } = plan {
                     p.limit(0, Some(*fetch));
@@ -950,11 +1279,12 @@ impl LogicalProperties {
             }
             Distinct { input } => {
                 let p = next();
+                let width = child_schema(0, input).len();
                 Self {
                     min_rows: p.min_rows.min(1),
                     max_rows: p.max_rows,
                     unique_keys: UniqueKeySet::one(
-                        (0..input.schema().len())
+                        (0..width)
                             .filter(|i| !p.constants.contains_key(i))
                             .collect(),
                     ),
@@ -970,7 +1300,7 @@ impl LogicalProperties {
                 schema,
             } if default_groups.is_empty() => {
                 let child = next();
-                let input = input.schema();
+                let input = child_schema(0, input);
                 let mut p = if group_exprs.is_empty() {
                     exact(1)
                 } else {
@@ -981,7 +1311,10 @@ impl LogicalProperties {
                 };
                 for (i, e) in aggr_exprs.iter().enumerate() {
                     let slot = group_exprs.len() + i;
-                    let dt = &schema.field(slot).data_type;
+                    let Some(field) = schema.fields.get(slot) else {
+                        continue;
+                    };
+                    let dt = &field.data_type;
                     let Expr::Aggregate {
                         func, args, filter, ..
                     } = unalias(e)
@@ -993,7 +1326,9 @@ impl LogicalProperties {
                             p.record_domain(slot, count_domain(0, child.max_rows));
                         }
                         (crate::AggFunc::Min | crate::AggFunc::Max, [arg]) => {
-                            let (nn, d) = derive_expr_domain(arg, &input, &child);
+                            let (nn, d) = derive_expr_domain(arg, &input, &child, &|e| {
+                                column_slot(e, &input)
+                            });
                             if let Some(d) = d.filter(|d| d.data_type() == dt) {
                                 let nullable = child.min_rows == 0 || !nn || filter.is_some();
                                 p.record_domain(
@@ -1014,15 +1349,19 @@ impl LogicalProperties {
                 on,
                 filter,
                 schema,
-            } => multiplicity::join(
-                *join_type,
-                on,
-                filter.as_ref(),
-                (left, right),
-                schema,
-                next(),
-                next(),
-            ),
+            } => {
+                let ls = child_schema(0, left);
+                let rs = child_schema(1, right);
+                multiplicity::join(
+                    *join_type,
+                    on,
+                    filter.as_ref(),
+                    (&ls, &rs),
+                    schema,
+                    next(),
+                    next(),
+                )
+            }
             Union { all, schema, .. } | SetOperation { all, schema, .. } => {
                 let operation = match plan {
                     SetOperation { op, .. } => Some(*op),
@@ -1046,7 +1385,7 @@ impl LogicalProperties {
             } => {
                 let mut p = next();
                 p.ordering.clear();
-                let start = input.schema().len();
+                let start = child_schema(0, input).len();
                 let prefix = crate::WindowExpr::prefix_function(window_exprs);
                 for (i, w) in window_exprs.iter().enumerate() {
                     if w.func.is_rank() {
@@ -1155,10 +1494,11 @@ pub fn rewrite_with_properties(
             inputs.push(facts);
             Ok(changed)
         })?;
-        let facts = if let LogicalPlan::CteRef { id, .. } = &children.data {
-            let mut p = scope.get(id).cloned().unwrap_or_default();
-            p.ordering.clear();
-            p
+        let facts = if let LogicalPlan::CteRef { id, schema } = &children.data {
+            scope
+                .get(id)
+                .unwrap_or(&LogicalProperties::default())
+                .for_cte_consumer(schema)
         } else {
             LogicalProperties::from_children(&children.data, inputs.clone())
         };
@@ -1174,7 +1514,40 @@ pub fn evaluation_is_infallible(plan: &LogicalPlan, ctes: &HashMap<u64, LogicalP
     LogicalProperties::with_ctes(plan, ctes).infallible
 }
 
-fn node_is_infallible(plan: &LogicalPlan) -> bool {
+/// Derive one node's output schema in O(1) from precomputed child schemas.
+pub fn plan_schema_from_children(
+    plan: &LogicalPlan,
+    child_schemas: &[std::rc::Rc<Schema>],
+) -> std::rc::Rc<Schema> {
+    output_schema(
+        plan,
+        child_schemas.last(),
+        child_schemas.first().map(AsRef::as_ref),
+    )
+}
+
+fn output_schema<S: Clone + From<Schema>>(
+    plan: &LogicalPlan,
+    last: Option<&S>,
+    input: Option<&Schema>,
+) -> S {
+    match plan {
+        LogicalPlan::Filter { .. }
+        | LogicalPlan::Sort { .. }
+        | LogicalPlan::Limit { .. }
+        | LogicalPlan::TopN { .. }
+        | LogicalPlan::Distinct { .. }
+        | LogicalPlan::WithCtes { .. } => last.cloned().unwrap_or_else(|| plan.schema().into()),
+        LogicalPlan::Unnest { fields, .. } if let Some(input) = input => {
+            let mut schema = input.clone();
+            schema.fields.extend(fields.iter().cloned());
+            schema.into()
+        }
+        _ => plan.schema().into(),
+    }
+}
+
+fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
     match plan {
         LogicalPlan::TableScan(s) => s.filters.iter().all(Expr::is_infallible),
         LogicalPlan::Values { .. }
@@ -1194,11 +1567,19 @@ fn node_is_infallible(plan: &LogicalPlan) -> bool {
             join_type: crate::JoinType::Inner | crate::JoinType::Cross,
             ..
         } => {
+            let ls = match input_schemas.first().copied() {
+                Some(s) => std::borrow::Cow::Borrowed(s),
+                None => left.schema_ref(),
+            };
+            let rs = match input_schemas.get(1).copied() {
+                Some(s) => std::borrow::Cow::Borrowed(s),
+                None => right.schema_ref(),
+            };
             on.iter().all(|(a, b)| {
                 a.is_infallible()
                     && b.is_infallible()
-                    && a.data_type(&left.schema())
-                        .is_ok_and(|ty| b.data_type(&right.schema()).ok().as_ref() == Some(&ty))
+                    && a.data_type(&ls)
+                        .is_ok_and(|ty| b.data_type(&rs).ok().as_ref() == Some(&ty))
             }) && filter.as_ref().is_none_or(Expr::is_infallible)
         }
         LogicalPlan::Aggregate {
@@ -1520,6 +1901,167 @@ mod tests {
             p.domain(i).unwrap().to_numeric_bound(),
             Some(NumericBound::Integer(lo, hi))
         );
+    }
+
+    #[test]
+    fn indexed_slot_resolution_matches_schema_scans() {
+        use crate::ColumnId;
+        let mut schema = integers(&["x", "x", "a.x", "a.b.x", "y", "y", "z"]);
+        schema.fields[0].qualifier = Some("a".into());
+        schema.fields[1].qualifier = Some("b".into());
+        schema.fields[1].id = Some(ColumnId::UNBOUND);
+        schema.fields[4].id = Some(ColumnId(7));
+        schema.fields[5].id = Some(ColumnId(7));
+        schema.fields[6].id = Some(ColumnId(8));
+        let index = SchemaSlotIndex::new(&schema);
+        for id in [ColumnId::UNBOUND, ColumnId(7), ColumnId(8), ColumnId(99)] {
+            for q in [None, Some("a"), Some("b"), Some("a.b")] {
+                for name in ["x", "b.x", "a.x", "y", "z", "missing"] {
+                    let e = crate::col_with_id(id, q.map(str::to_owned), name, DataType::Int64);
+                    assert_eq!(
+                        index.resolve_column(id, q, name),
+                        schema.resolve_column(id, q, name)
+                    );
+                    assert_eq!(index.unique_slot(&e), column_slot(&e, &schema), "{e:?}");
+                }
+            }
+        }
+        for i in 0..=schema.len() {
+            assert_eq!(index.resolved_col_ref(i), resolved_col_ref(&schema, i));
+        }
+    }
+
+    #[test]
+    fn dotted_names_have_one_index_entry_and_preserve_first_match() {
+        let name = "x.".repeat(8192);
+        let (q, suffix) = name.split_once('.').unwrap();
+        let reference = crate::qualified_col(q, suffix);
+        let literal = integers(&[&name]);
+        let index = SchemaSlotIndex::new(&literal);
+        assert_eq!(index.by_name.len(), 1);
+        assert!(index.by_qualified.is_empty());
+        assert_eq!(index.unique_slot(&col(&name)), Some(0));
+        assert_eq!(index.unique_slot(&reference), Some(0));
+        let qualified = Field::new(suffix, DataType::Int64, false).with_qualifier(q);
+        let mut schema = literal.merge(&Schema::new(vec![qualified]));
+        for _ in 0..2 {
+            let index = SchemaSlotIndex::new(&schema);
+            assert_eq!(index.by_qualified.len(), 1);
+            assert_eq!(
+                index.resolve_column(crate::ColumnId::UNBOUND, Some(q), suffix),
+                Some(0)
+            );
+            assert_eq!(index.unique_slot(&reference), None);
+            schema.fields.swap(0, 1);
+        }
+    }
+
+    #[test]
+    fn consecutive_wide_projections_index_equivalence_classes_once() {
+        const CLASSES: usize = 2048;
+        let schema = |width| {
+            Schema::new(
+                (0..width)
+                    .map(|i| Field::new(format!("v{i}"), DataType::Int64, false))
+                    .collect(),
+            )
+        };
+        let input = schema(CLASSES);
+        let output = schema(2 * CLASSES);
+        let props = LogicalProperties {
+            non_null: (0..CLASSES).collect(),
+            ..Default::default()
+        };
+        let repeated: Vec<_> = (0..output.len())
+            .map(|i| crate::col_ref(input.field(i / 2)))
+            .collect();
+        let pairs = props.project(&repeated, &input, &output);
+        assert_eq!(pairs.equivalences.len(), CLASSES);
+        let reversed: Vec<_> = output.fields.iter().rev().map(crate::col_ref).collect();
+        TEST_EQUIVALENCE_PROBES.set(0);
+        let projected = pairs.project(&reversed, &output, &output);
+        assert_eq!(projected.equivalences, pairs.equivalences);
+        let probes = TEST_EQUIVALENCE_PROBES.get();
+        assert!(
+            (output.len()..=2 * output.len()).contains(&probes),
+            "{probes} probes"
+        );
+    }
+
+    #[test]
+    fn deriving_narrowed_values_properties_indexes_the_input_once() {
+        const WIDTH: usize = 4096;
+        let input = Schema::new(
+            (0..WIDTH)
+                .map(|i| Field::new(format!("v{i}"), DataType::Int64, false))
+                .collect(),
+        );
+        let schema = input
+            .project(&(0..WIDTH).step_by(2).collect::<Vec<_>>())
+            .unwrap();
+        let projection = LogicalPlan::Project {
+            exprs: schema.fields.iter().map(crate::col_ref).collect(),
+            schema,
+            input: Box::new(LogicalPlan::Values {
+                schema: input,
+                rows: vec![(0..WIDTH as i64).map(ScalarValue::Int64).collect()],
+            }),
+        };
+        TEST_SLOT_FIELDS.set(0);
+        let props = LogicalProperties::derive(&projection);
+        assert_eq!(props.constants.len(), WIDTH / 2);
+        // One index build and at most three probes per retained field for
+        // constants, domains and equivalence classes.
+        let fields = TEST_SLOT_FIELDS.get();
+        assert!(
+            (WIDTH..=WIDTH + 3 * WIDTH / 2).contains(&fields),
+            "{fields} fields"
+        );
+    }
+
+    #[test]
+    fn cte_replay_remaps_only_unambiguous_typed_facts() {
+        let producer = integers(&["k", "n", "m"]);
+        let mut facts = LogicalProperties::derive(&LogicalPlan::Values {
+            schema: producer.clone(),
+            rows: [[7, 1, 1], [7, 2, 2]]
+                .map(|r| r.map(ScalarValue::Int64).to_vec())
+                .to_vec(),
+        });
+        facts.unique_keys = UniqueKeySet::one(vec![1]);
+        facts.equivalences = vec![vec![1, 2]];
+        facts.ordering = vec![OrderKey {
+            slot: 1,
+            ascending: true,
+            nulls_first: false,
+        }];
+        let mut consumer = producer.project(&[2, 0, 1]).unwrap();
+        consumer.fields[0].id = Some(crate::ColumnId(17));
+        let p = facts.for_cte_consumer(&consumer);
+        assert!(p.infallible && p.ordering.is_empty());
+        assert_eq!(p.constants.get(&1), Some(&ScalarValue::Int64(7)));
+        assert_eq!(p.non_null, BTreeSet::from([0, 1, 2]));
+        assert_eq!(p.equivalences, [vec![0, 2]]);
+        assert!(p.unique_on(&[2]) && !p.unique_on(&[1]));
+        bounds(&p, 0, 1, 2);
+        assert_eq!(p.schema.as_deref(), Some(&consumer));
+
+        for invalid in [
+            integers(&["n", "n"]),
+            integers(&["missing"]),
+            Schema::new(vec![Field::new("n", DataType::Utf8, false)]),
+        ] {
+            let p = facts.for_cte_consumer(&invalid);
+            assert!(!p.infallible && p.domains.is_empty() && !p.unique_on(&[0, 1]));
+        }
+        facts.schema = Some(Arc::new(integers(&["k", "n", "n"])));
+        assert!(!facts.for_cte_consumer(&integers(&["n"])).infallible);
+        facts.schema = None;
+        let unknown = facts.for_cte_consumer(&consumer);
+        assert_eq!((unknown.min_rows, unknown.max_rows), (2, Some(2)));
+        assert!(!unknown.infallible && unknown.constants.is_empty() && unknown.non_null.is_empty());
+        assert!(unknown.domains.is_empty() && unknown.equivalences.is_empty());
+        assert!(unknown.ordering.is_empty() && unknown.candidate_keys().next().is_none());
     }
 
     #[test]

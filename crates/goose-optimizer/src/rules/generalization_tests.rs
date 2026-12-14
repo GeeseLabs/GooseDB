@@ -371,15 +371,50 @@ fn anti_moves_through_computed_projection_to_owning_input_and_stabilizes() {
 #[test]
 fn right_outer_equivalence_propagates_only_from_preserved_side() {
     let l = filter(scan("a", &["a"]), col("a").gt(lit(9i64)));
-    let r = filter(scan("b", &["b"]), is_not_null(col("b")));
-    let tree = join(l, r, JoinType::Right, vec![(col("a"), col("b"))], None);
+    let r = filter(scan("b", &["b"]), col("b").lt(lit(100i64)));
+    let tree = join(
+        l.clone(),
+        r,
+        JoinType::Right,
+        vec![(col("a"), col("b"))],
+        None,
+    );
     let (out, changed) = EquivalencePropagation.optimize(tree).unwrap();
     assert!(changed);
     let LogicalPlan::Join { left, right, .. } = &out else {
         panic!("join")
     };
-    assert!(left.any_expr(&mut |e| e == &is_not_null(col("a"))));
+    assert!(left.any_expr(&mut |e| e == &col("a").lt(lit(100i64))));
     assert!(!right.any_expr(&mut |e| e == &col("b").gt(lit(9i64))));
+
+    // `b IS NOT NULL` propagates onto unfiltered `a`, but is skipped when `a > 9` already proves
+    // it.
+    let r_nn = filter(scan("b", &["b"]), is_not_null(col("b")));
+    let (out_unfiltered, changed_unfiltered) = EquivalencePropagation
+        .optimize(join(
+            scan("a", &["a"]),
+            r_nn.clone(),
+            JoinType::Right,
+            vec![(col("a"), col("b"))],
+            None,
+        ))
+        .unwrap();
+    assert!(changed_unfiltered);
+    let LogicalPlan::Join { left, .. } = &out_unfiltered else {
+        panic!("join")
+    };
+    assert!(left.any_expr(&mut |e| e == &is_not_null(col("a"))));
+
+    let (_, changed_redundant) = EquivalencePropagation
+        .optimize(join(
+            l,
+            r_nn,
+            JoinType::Right,
+            vec![(col("a"), col("b"))],
+            None,
+        ))
+        .unwrap();
+    assert!(!changed_redundant);
 }
 #[test]
 fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {

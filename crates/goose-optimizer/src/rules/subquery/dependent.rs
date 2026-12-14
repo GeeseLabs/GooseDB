@@ -35,6 +35,8 @@ use super::Pulled;
 use super::Rewrite;
 use super::conditional;
 use super::has_parent_reference;
+use crate::rules::bindings::resolved_col_ref;
+use crate::rules::bindings::same_physical_expr;
 use crate::rules::bindings::unalias;
 
 pub(super) struct DependentJoin {
@@ -53,7 +55,7 @@ fn collect_bindings(plan: &LogicalPlan, level: usize, out: &mut Vec<Expr>) {
                 if let Expr::OuterColumn { depth, .. } = &mut key {
                     *depth = 1;
                 }
-                if !out.contains(&key) {
+                if !out.iter().any(|e| same_physical_expr(e, &key)) {
                     out.push(key);
                 }
             }
@@ -150,7 +152,9 @@ impl DependentJoin {
                 // A LATERAL right input has its own binding at the same depth.
                 continue;
             };
-            let expr = col_ref(outer_schema.field(slot)).alias(rewrite.fresh());
+            let expr = resolved_col_ref(&outer_schema, slot)
+                .ok_or_else(|| IrError::invalid_plan("Ambiguous dependent join binding"))?
+                .alias(rewrite.fresh());
             let field = expr.to_field(&outer_schema)?.with_id(next_column_id());
             exprs.push(expr);
             bindings.push((reference, field));
@@ -203,7 +207,7 @@ impl DependentJoin {
                 let Some(field) = self
                     .bindings
                     .iter()
-                    .find_map(|(reference, f)| (reference == &node).then_some(f))
+                    .find_map(|(reference, f)| same_physical_expr(reference, &node).then_some(f))
                 else {
                     if let Expr::OuterColumn { depth, .. } = &mut node {
                         *depth = original_depth;
@@ -241,10 +245,11 @@ impl DependentJoin {
         let original = plan.schema();
         let mut references = Vec::new();
         collect_bindings(&plan, 1, &mut references);
-        if !references
-            .iter()
-            .any(|r| self.bindings.iter().any(|(binding, _)| binding == r))
-        {
+        if !references.iter().any(|r| {
+            self.bindings
+                .iter()
+                .any(|(binding, _)| same_physical_expr(binding, r))
+        }) {
             return Ok(LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(self.domain.clone()),

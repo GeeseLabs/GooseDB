@@ -194,6 +194,7 @@ impl Rewrite {
         outer: &mut LogicalPlan,
         inner: LogicalPlan,
         guard: Option<&Expr>,
+        outputs: Option<Vec<&Expr>>,
     ) -> Result<Pulled, IrError> {
         if super::dependent::DependentJoin::required(&inner, false) {
             self.share_outer(outer);
@@ -205,7 +206,7 @@ impl Rewrite {
         // row or group that no outer row selects from raising an error.
         let fallible = reads_rows_fallibly(&inner);
         if guard.is_none() && !fallible && !needs_domain(&inner, false) {
-            return self.pull(inner);
+            return self.pull(inner, outputs);
         }
         self.share_outer(outer);
         let previous = self.domain_source.replace(wrap_filter(
@@ -213,7 +214,7 @@ impl Rewrite {
             guard.cloned().into_iter().collect(),
         ));
         let was_guarded = std::mem::replace(&mut self.guarded_domain, guard.is_some() || fallible);
-        let result = self.pull(inner);
+        let result = self.pull(inner, outputs);
         self.guarded_domain = was_guarded;
         self.domain_source = previous;
         result
@@ -338,10 +339,23 @@ impl Rewrite {
             IrError::invalid_sql("Missing binding domain for non-equality correlation")
         })?;
         let schema = source.schema();
+        let outer_slot = |e: &Expr| {
+            let Expr::OuterColumn {
+                id,
+                qualifier,
+                name,
+                depth: 1,
+                ..
+            } = e
+            else {
+                return None;
+            };
+            schema.resolve_column(*id, qualifier.as_deref(), name)
+        };
         let mut bindings = Vec::new();
         for predicate in &pulled.predicates {
             predicate.any_expr(&mut |e| {
-                if matches!(e, Expr::OuterColumn { .. }) && !bindings.contains(e) {
+                if matches!(e, Expr::OuterColumn { .. }) {
                     bindings.push(e.clone());
                 }
                 false
@@ -352,26 +366,23 @@ impl Rewrite {
         let mut replacements = HashMap::new();
         let mut keys = Vec::new();
         for binding in bindings {
-            let Expr::OuterColumn {
-                id,
-                qualifier,
-                name,
-                depth: 1,
-                ..
-            } = &binding
-            else {
+            if !matches!(binding, Expr::OuterColumn { depth: 1, .. }) {
                 return Err(IrError::invalid_sql(
                     "Multiple lexical depths in correlated binding domain",
                 ));
-            };
-            let index = schema
-                .resolve_column(*id, qualifier.as_deref(), name)
+            }
+            let index = outer_slot(&binding)
                 .ok_or_else(|| IrError::invalid_plan("Unresolved correlated binding"))?;
+            if replacements.contains_key(&index) {
+                continue;
+            }
             let alias = self.fresh();
-            let expr = col_ref(schema.field(index)).alias(&alias);
+            let expr = crate::rules::bindings::resolved_col_ref(&schema, index)
+                .ok_or_else(|| IrError::invalid_plan("Ambiguous correlated binding"))?
+                .alias(&alias);
             let field = expr.to_field(&schema)?.with_id(next_column_id());
             let reference = col_ref(&field);
-            replacements.insert(binding.clone(), reference.clone());
+            replacements.insert(index, reference.clone());
             keys.push(binary(binding, BinaryOp::IsNotDistinctFrom, reference));
             exprs.push(expr);
             fields.push(field);
@@ -389,7 +400,7 @@ impl Rewrite {
             .into_iter()
             .map(|p| {
                 Ok(transform_expr_up(p, &mut |e| {
-                    Ok(match replacements.get(&e) {
+                    Ok(match outer_slot(&e).and_then(|i| replacements.get(&i)) {
                         Some(slot) => Transformed::yes(slot.clone()),
                         None => Transformed::no(e),
                     })

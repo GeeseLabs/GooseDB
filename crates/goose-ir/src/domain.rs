@@ -27,6 +27,7 @@ use crate::ScalarValue;
 use crate::Schema;
 use crate::UnaryOp;
 use crate::decimal;
+use crate::properties::SchemaSlotIndex;
 
 /// Proven value bound for a numeric expression and every intermediate inside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +39,7 @@ pub enum NumericBound {
 }
 
 /// A boundary immediately before or after a value, or at either limit of the type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DomainCut {
     Start,
     Before(ScalarValue),
@@ -99,7 +100,7 @@ fn invalid_endpoint(value: &ScalarValue) -> bool {
 }
 
 /// The ordinary values between two ordered cuts of the same type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ValueRange {
     start: DomainCut,
     end: DomainCut,
@@ -147,6 +148,40 @@ impl ValueRange {
             (DomainCut::Before(a), DomainCut::After(b)) if a == b => Some(a),
             _ => None,
         }
+    }
+
+    /// For discrete types, returns `true` iff this range contains at most `max_points`
+    /// values and every value satisfies `pred`.
+    pub fn all_discrete_points(
+        &self,
+        dt: &DataType,
+        max_points: usize,
+        mut pred: impl FnMut(&ScalarValue) -> bool,
+    ) -> bool {
+        if self.start.value().is_some_and(|v| v.data_type() != *dt)
+            || self.end.value().is_some_and(|v| v.data_type() != *dt)
+        {
+            return false;
+        }
+        if let Some(pt) = self.exact_point() {
+            return max_points > 0 && pred(pt);
+        }
+        if max_points == 0 {
+            return false;
+        }
+        let Some((min, max)) = discrete_limits(dt) else {
+            return false;
+        };
+        let Some((lo, hi)) = self.closed_ordinals(min, max) else {
+            return true;
+        };
+        let Some(span) = hi.checked_sub(lo).and_then(|d| u128::try_from(d).ok()) else {
+            return false;
+        };
+        if span >= max_points as u128 {
+            return false;
+        }
+        (lo..=hi).all(|ord| pred(&from_ordinal(dt, ord)))
     }
 
     fn closed_ordinals(&self, min: i128, max: i128) -> Option<(i128, i128)> {
@@ -392,7 +427,7 @@ fn normalize(dt: &DataType, mut ranges: Vec<ValueRange>) -> Vec<ValueRange> {
 }
 
 /// Sorted, disjoint ranges with separate membership for NULL and NaN.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ValueDomain {
     data_type: DataType,
     ranges: Vec<ValueRange>,
@@ -634,7 +669,7 @@ macro_rules! domain_operations {
 }
 
 /// A logical guarantee that can justify semantic rewrites and overflow proofs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProvenDomain(ValueDomain);
 
 impl ProvenDomain {
@@ -643,31 +678,37 @@ impl ProvenDomain {
     /// Resolve one column and the inputs for which the predicate evaluates to TRUE.
     /// Under NOT we request the FALSE set instead. UNKNOWN belongs to neither set.
     pub fn from_predicate(expr: &Expr, schema: &Schema) -> Option<(usize, Self)> {
-        Self::predicate(expr, schema, false)
+        Self::predicate(expr, schema, false, &|e| {
+            crate::properties::column_slot(e, schema)
+        })
+    }
+
+    /// Reuse the input binding index when deriving several restrictions.
+    pub fn from_predicate_with_index(
+        expr: &Expr,
+        index: &SchemaSlotIndex<'_>,
+    ) -> Option<(usize, Self)> {
+        Self::predicate(expr, index.schema(), false, &|e| index.unique_slot(e))
     }
 
     #[stacksafe]
-    fn predicate(term: &Expr, schema: &Schema, negate: bool) -> Option<(usize, Self)> {
+    fn predicate(
+        term: &Expr,
+        schema: &Schema,
+        negate: bool,
+        resolve: &impl Fn(&Expr) -> Option<usize>,
+    ) -> Option<(usize, Self)> {
         let column = |e: &Expr| {
-            let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = e
-            else {
-                return None;
-            };
-            let i = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+            let i = resolve(e)?;
             Some((i, &schema.field(i).data_type))
         };
         match term {
-            Expr::Alias { expr, .. } => Self::predicate(expr, schema, negate),
+            Expr::Alias { expr, .. } => Self::predicate(expr, schema, negate, resolve),
             Expr::UnaryExpr {
                 op: UnaryOp::Not,
                 expr,
                 ..
-            } => Self::predicate(expr, schema, !negate),
+            } => Self::predicate(expr, schema, !negate, resolve),
             Expr::IsNull(e) | Expr::IsNotNull(e) => {
                 let (i, dt) = column(e)?;
                 let null = Self::null_only(dt.clone());
@@ -683,19 +724,20 @@ impl ProvenDomain {
             Expr::BinaryExpr {
                 left, op, right, ..
             } if op.is_logical() => {
-                let (i, a) = Self::predicate(left, schema, negate)?;
-                let (j, b) = Self::predicate(right, schema, negate)?;
-                if i != j {
+                let (i, a) = Self::predicate(left, schema, negate, resolve)?;
+                let (j, b) = Self::predicate(right, schema, negate, resolve)?;
+                // Callers may replace a filter with its exact truth set. Decline
+                // fragmented logical chains instead of widening that truth set.
+                let limit = crate::properties::MAX_DOMAIN_RANGES;
+                if i != j || a.ranges().len() > limit || b.ranges().len() > limit {
                     return None;
                 }
-                Some((
-                    i,
-                    if (*op == BinaryOp::And) ^ negate {
-                        a.intersect(&b)
-                    } else {
-                        a.union(&b)
-                    },
-                ))
+                let combined = if (*op == BinaryOp::And) ^ negate {
+                    a.intersect(&b)
+                } else {
+                    a.union(&b)
+                };
+                (combined.ranges().len() <= limit).then_some((i, combined))
             }
             Expr::BinaryExpr {
                 left, op, right, ..

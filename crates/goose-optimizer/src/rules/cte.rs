@@ -13,15 +13,36 @@
 // limitations under the License.
 
 //! A single use stays inline so ordinary predicate and projection pushdown can cross it.
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use goose_function::expr_is_infallible;
 use goose_ir::CteDef;
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
+use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::domain::DomainCut;
+use goose_ir::domain::ProvenDomain;
+use goose_ir::domain::ValueDomain;
+use goose_ir::domain::ValueRange;
+use goose_ir::properties::LogicalProperties;
+use goose_ir::properties::SchemaSlotIndex;
+use goose_ir::properties::widen_domain;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_up;
 
+use super::bindings::ExprKey;
+use super::bindings::column_key;
+use super::bindings::count_slot_fields;
+use super::bindings::map_columns;
+use super::bindings::resolved_col_ref;
+use super::bindings::single_slot;
+use super::predicate_pushdown::MAX_PROJECTED_PREDICATE_BYTES;
+use super::predicate_pushdown::predicate_bytes;
 use crate::OptimizerRule;
 
 /// CTE rewrites can only change definitions attached to the relational tree.
@@ -167,16 +188,33 @@ pub(crate) fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
 }
 
 /// Repeated consumers of a scan can each push their own predicates and projections.
-fn is_inlineable_scan(mut plan: &LogicalPlan) -> bool {
+fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {
+    let safe_expr = |e: &Expr, schema: &goose_ir::Schema| {
+        if allow_registry {
+            expr_is_infallible(e, Some(schema))
+        } else {
+            e.is_infallible()
+        }
+    };
     loop {
         match plan {
             LogicalPlan::TableScan(scan) => {
-                return scan.limit.is_none() && scan.filters.iter().all(Expr::is_infallible);
+                return scan.limit.is_none()
+                    && scan.filters.iter().all(|e| safe_expr(e, &scan.schema));
             }
             LogicalPlan::SubqueryAlias { input, .. } => plan = input,
-            LogicalPlan::Filter { input, predicate } if predicate.is_infallible() => plan = input,
-            LogicalPlan::Project { input, exprs, .. } if exprs.iter().all(Expr::is_infallible) => {
+            LogicalPlan::Filter { input, predicate }
+                if safe_expr(predicate, &input.schema_ref()) =>
+            {
                 plan = input
+            }
+            LogicalPlan::Project { input, exprs, .. } => {
+                let source = input.schema_ref();
+                if exprs.iter().all(|e| safe_expr(e, &source)) {
+                    plan = input;
+                } else {
+                    return false;
+                }
             }
             _ => return false,
         }
@@ -213,8 +251,19 @@ fn replace_cte_refs(
         return Ok(Transformed::no(plan));
     }
     transform_plan_up(plan, &mut |node| {
-        if let LogicalPlan::CteRef { id, .. } = &node {
+        if let LogicalPlan::CteRef { id, schema } = &node {
             if let Some((definition, remaining)) = inlined.get_mut(id) {
+                // Direct substitution would discard the replay site's column bindings.
+                let source = definition.schema_ref();
+                if *source != *schema
+                    || source
+                        .fields
+                        .iter()
+                        .zip(&schema.fields)
+                        .any(|(a, b)| a.qualifier != b.qualifier)
+                {
+                    return Ok(Transformed::no(node));
+                }
                 *remaining -= 1;
                 let replacement = if *remaining == 0 {
                     inlined.remove(id).unwrap().0
@@ -239,6 +288,7 @@ impl OptimizerRule for InlineCte {
             return Ok((plan, false));
         }
 
+        let analysis = super::equivalence::CteBlockAnalysis::analyze(&plan);
         let mut uses = HashMap::new();
         visit_reachable(&plan, &mut uses, &mut |_| {});
 
@@ -246,6 +296,7 @@ impl OptimizerRule for InlineCte {
         let mut removed = std::collections::HashSet::new();
         let res = transform_plan_up(plan, &mut |mut node| match &mut node {
             LogicalPlan::WithCtes { ctes, body } => {
+                let with_ptr = ctes.as_ptr() as usize;
                 #[cfg(debug_assertions)]
                 removed.extend(ctes.iter().map(|cte| cte.id));
                 let mut changed = false;
@@ -267,7 +318,10 @@ impl OptimizerRule for InlineCte {
                         changed |= r.transformed;
                         cte_plan = r.data;
                     }
-                    if !cte.materialized && (count == 1 || is_inlineable_scan(&cte_plan)) {
+                    let allow_registry = !analysis.is_blocked(with_ptr, cte.id);
+                    if !cte.materialized
+                        && (count == 1 || is_inlineable_scan(&cte_plan, allow_registry))
+                    {
                         to_inline.insert(cte.id, (cte_plan, count));
                     } else {
                         kept.push((
@@ -337,6 +391,133 @@ impl OptimizerRule for InlineCte {
     }
 }
 
+// Bound the expression copied across each level of a shared producer graph.
+const MAX_CTE_DISJUNCTS: usize = 8;
+const MAX_CTE_PREDICATE_NODES: usize = 128;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CTE_DEDUP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_CTE_REBOUND_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_CTE_COLLECT_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_CTE_SITE_INTERVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn expr_node_count(e: &Expr) -> usize {
+    let mut count = 0;
+    e.any_expr(&mut |_| {
+        count += 1;
+        count > MAX_CTE_PREDICATE_NODES
+    });
+    count
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static TEST_REPLAY_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Equal layouts replay directly. All other consumers share the same first-match
+/// producer index when checking that a retained key stays at its position.
+pub(super) struct Replay<'a> {
+    producer: &'a Schema,
+    index: OnceCell<SchemaSlotIndex<'a>>,
+}
+
+impl<'a> Replay<'a> {
+    pub(super) fn new(producer: &'a Schema) -> Self {
+        Self {
+            producer,
+            index: OnceCell::new(),
+        }
+    }
+
+    fn index(&self) -> &SchemaSlotIndex<'a> {
+        self.index.get_or_init(|| {
+            count_slot_fields(self.producer.len());
+            #[cfg(test)]
+            TEST_REPLAY_FIELDS.set(TEST_REPLAY_FIELDS.get() + self.producer.len());
+            SchemaSlotIndex::new(self.producer)
+        })
+    }
+
+    pub(super) fn matches<'b>(&'b self, consumer: &'b Schema) -> impl Fn(usize) -> bool + 'b {
+        let producer = self.producer;
+        let index = (producer != consumer).then(|| self.index());
+        move |i| {
+            i < producer.len()
+                && index.is_none_or(|index| {
+                    #[cfg(test)]
+                    TEST_REPLAY_FIELDS.set(TEST_REPLAY_FIELDS.get() + 1);
+                    producer.len() == consumer.len()
+                        && producer.field(i).data_type == consumer.field(i).data_type
+                        && index.first_by_key(&consumer.field(i).key()) == Some(i)
+                })
+        }
+    }
+}
+
+// The totality check resolves operand types too. For a single-slot
+// restriction, give it just the field that the input index resolved.
+fn filter_restrictions(
+    input: &LogicalPlan,
+    predicate: &Expr,
+    restrictions: &mut Vec<Expr>,
+    split_truncated: &mut bool,
+    fallible_above: &mut bool,
+) -> bool {
+    let schema = input.schema_ref();
+    let parts = goose_ir::split_conjunction(predicate.clone());
+    let index = (parts.len() > 1).then(|| SchemaSlotIndex::new(&schema));
+    let total = |e: &Expr| {
+        if let Some(index) = &index
+            && let Some(i) = single_slot(e, |c| index.unique_slot(c))
+        {
+            return expr_is_infallible(e, Some(&Schema::new(vec![schema.field(i).clone()])));
+        }
+        expr_is_infallible(e, Some(&schema))
+    };
+    let safe_prefix = parts.iter().take_while(|e| total(e)).count();
+    let safe = if safe_prefix < parts.len() {
+        *split_truncated |= !restrictions.is_empty() || parts[safe_prefix + 1..].iter().any(total);
+        restrictions.clear();
+        *fallible_above = true;
+        false
+    } else {
+        // AND also requires boolean operands. Fall back to the full check for
+        // untyped terms whose types are only available through the schema.
+        parts.len() == 1
+            || parts
+                .iter()
+                .all(|e| !matches!(e, Expr::Column { .. }) && e.get_type() == DataType::Boolean)
+            || expr_is_infallible(predicate, Some(&schema))
+    };
+    restrictions.extend(parts.into_iter().take(safe_prefix));
+    safe
+}
+
+fn project_restrictions(restrictions: &[Expr], schema: &Schema, exprs: &[Expr]) -> Vec<Expr> {
+    let index = std::cell::LazyCell::new(|| SchemaSlotIndex::new(schema));
+    restrictions
+        .iter()
+        .filter_map(|p| {
+            map_columns(p, |c| {
+                let e = super::bindings::unalias(exprs.get(index.unique_slot(c)?)?);
+                matches!(e, Expr::Column { .. }).then(|| e.clone())
+            })
+        })
+        .collect()
+}
+
+fn alias_restrictions(restrictions: &[Expr], qualified: &Schema, source: &Schema) -> Vec<Expr> {
+    let output = std::cell::LazyCell::new(|| SchemaSlotIndex::new(qualified));
+    let input = std::cell::LazyCell::new(|| SchemaSlotIndex::new(source));
+    restrictions
+        .iter()
+        .filter_map(|p| map_columns(p, |c| input.resolved_col_ref(output.unique_slot(c)?)))
+        .collect()
+}
+
 /// PredicatePushdown moves consumer restrictions through ordinary aliases and projects first.
 pub struct SharedCteFilters;
 impl OptimizerRule for SharedCteFilters {
@@ -350,49 +531,74 @@ impl OptimizerRule for SharedCteFilters {
 
         use goose_ir::combine_conjunction;
         use goose_ir::split_conjunction;
+
+        struct Consumer {
+            schema: Arc<Schema>,
+            predicate: Option<Expr>,
+            truncated: bool,
+        }
+        type UseMap = HashMap<u64, Vec<Consumer>>;
+
+        #[stacksafe::stacksafe]
         fn collect(
             p: &LogicalPlan,
             mut restrictions: Vec<Expr>,
-            m: &mut HashMap<u64, Vec<Option<Expr>>>,
+            mut split_truncated: bool,
+            mut fallible_above: bool,
+            m: &mut UseMap,
         ) {
-            use super::bindings::map_columns;
-            use super::bindings::slot;
+            #[cfg(test)]
+            TEST_CTE_COLLECT_NODES.with(|c| c.set(c.get() + 1));
+            visit_direct_subqueries(p, &mut |sub| collect(sub, vec![], false, false, m));
             match p {
-                LogicalPlan::CteRef { id, .. } => {
-                    m.entry(*id)
-                        .or_default()
-                        .push(combine_conjunction(restrictions));
+                LogicalPlan::CteRef { id, schema } => {
+                    m.entry(*id).or_default().push(Consumer {
+                        schema: Arc::new(schema.clone()),
+                        predicate: combine_conjunction(restrictions),
+                        truncated: split_truncated || fallible_above,
+                    });
                 }
                 LogicalPlan::WithCtes { ctes, body } => {
-                    collect(body, restrictions, m);
+                    collect(body, restrictions, split_truncated, fallible_above, m);
                     for cte in ctes.iter().rev() {
-                        collect(&cte.plan, vec![], m);
+                        collect(&cte.plan, vec![], false, false, m);
                     }
                 }
                 LogicalPlan::Filter { input, predicate } => {
-                    let schema = input.schema();
-                    restrictions.extend(
-                        split_conjunction(predicate.clone())
-                            .into_iter()
-                            .filter(|e| goose_function::expr_is_infallible(e, Some(&schema))),
+                    filter_restrictions(
+                        input,
+                        predicate,
+                        &mut restrictions,
+                        &mut split_truncated,
+                        &mut fallible_above,
                     );
-                    collect(input, restrictions, m);
+                    collect(input, restrictions, split_truncated, fallible_above, m);
                 }
                 LogicalPlan::Project {
                     input,
                     exprs,
                     schema,
                 } => {
-                    let translated = restrictions
-                        .iter()
-                        .filter_map(|p| {
-                            map_columns(p, |c| {
-                                let e = super::bindings::unalias(exprs.get(slot(c, schema)?)?);
-                                matches!(e, Expr::Column { .. }).then(|| e.clone())
-                            })
-                        })
-                        .collect();
-                    collect(input, translated, m);
+                    let source = input.schema_ref();
+                    if !exprs.iter().all(|e| expr_is_infallible(e, Some(&source))) {
+                        return collect(
+                            input,
+                            vec![],
+                            split_truncated || !restrictions.is_empty(),
+                            true,
+                            m,
+                        );
+                    }
+                    let before_len = restrictions.len();
+                    let translated = project_restrictions(&restrictions, schema, exprs);
+                    let dropped = translated.len() < before_len;
+                    collect(
+                        input,
+                        translated,
+                        split_truncated || dropped,
+                        fallible_above,
+                        m,
+                    );
                 }
                 LogicalPlan::SubqueryAlias {
                     input,
@@ -401,88 +607,1385 @@ impl OptimizerRule for SharedCteFilters {
                 } => {
                     let qualified = schema.with_qualifier(alias);
                     let source = input.schema();
-                    let translated = restrictions
-                        .iter()
-                        .filter_map(|p| {
-                            map_columns(p, |c| {
-                                let i = slot(c, &qualified)?;
-                                let e = goose_ir::col_ref(source.fields.get(i)?);
-                                (slot(&e, &source) == Some(i)).then_some(e)
-                            })
-                        })
-                        .collect();
-                    collect(input, translated, m);
+                    let before_len = restrictions.len();
+                    let translated = alias_restrictions(&restrictions, &qualified, &source);
+                    let dropped = translated.len() < before_len;
+                    collect(
+                        input,
+                        translated,
+                        split_truncated || dropped,
+                        fallible_above,
+                        m,
+                    );
+                }
+                LogicalPlan::Window {
+                    input,
+                    window_exprs,
+                    ..
+                } => {
+                    let can_split = !window_exprs.is_empty()
+                        && window_exprs.iter().all(|w| !w.partition_by.is_empty());
+                    collect(
+                        input,
+                        vec![],
+                        split_truncated || (can_split && !restrictions.is_empty()),
+                        fallible_above,
+                        m,
+                    );
+                }
+                LogicalPlan::Distinct { input }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::Aggregate { input, .. }
+                | LogicalPlan::Expand { input, .. }
+                | LogicalPlan::Unnest { input, .. } => {
+                    collect(
+                        input,
+                        vec![],
+                        split_truncated || !restrictions.is_empty(),
+                        fallible_above,
+                        m,
+                    );
+                }
+                LogicalPlan::Union { inputs, .. } | LogicalPlan::SetOperation { inputs, .. } => {
+                    let child_split = split_truncated || !restrictions.is_empty();
+                    for c in inputs {
+                        collect(c, vec![], child_split, fallible_above, m);
+                    }
                 }
                 _ => {
-                    // Any expression subquery referencing a CTE has no consumer restriction we can
-                    // assume globally unless it's proven, so record `None` to stay sound.
-                    visit_direct_subqueries(p, &mut |sub| collect(sub, vec![], m));
+                    // Preserve `split_truncated` across joins while keeping `main`'s multi-use
+                    // CTE pushdown across outer ratio filters/projects above joins (required by
+                    // TPC-DS DS04/DS31/DS75 where `SharedCteFilters` already pushes `d_year`
+                    // bounds into shared `SUM` CTEs on `main`). All new PR #578 CTE pushdowns
+                    // (single-use, materialized, domain union, schema-aware range merge) remain
+                    // strictly gated on `producer_infallible`.
                     for c in p.children() {
-                        collect(c, vec![], m);
+                        collect(c, vec![], split_truncated, false, m);
                     }
                 }
             }
         }
-        let mut uses = HashMap::new();
-        collect(&plan, vec![], &mut uses);
-        let mut predicates = HashMap::new();
-        for (id, list) in uses {
-            if list.len() < 2 || list.iter().any(Option::is_none) {
-                continue;
+        #[stacksafe::stacksafe]
+        fn projected_node_count(mut plan: &LogicalPlan, pred: &Expr, bytes: &mut usize) -> usize {
+            // The node limit bounds each path. Every branch and expansion
+            // draws from the same byte budget, including nested unions.
+            let Some(remaining) = bytes.checked_sub(predicate_bytes(pred)) else {
+                return MAX_CTE_PREDICATE_NODES + 1;
+            };
+            *bytes = remaining;
+            use super::bindings::slot;
+            use super::bindings::unalias;
+            let add_parts = |a: usize, b: usize| {
+                if a > 0 && b > 0 {
+                    a.saturating_add(1).saturating_add(b)
+                } else {
+                    a.max(b)
+                }
+            };
+            let mut current = pred.clone();
+            let mut kept_above = 0usize;
+            let mut max_nodes = expr_node_count(&current);
+            if max_nodes > MAX_CTE_PREDICATE_NODES {
+                return max_nodes;
+            }
+            loop {
+                match plan {
+                    LogicalPlan::WithCtes { body, .. } => plan = body,
+                    LogicalPlan::SubqueryAlias {
+                        input,
+                        alias,
+                        schema,
+                    } => {
+                        let qualified = schema.with_qualifier(alias);
+                        let source = input.schema_ref();
+                        let Some(mapped) = map_columns(&current, |c| {
+                            resolved_col_ref(&source, slot(c, &qualified)?)
+                        }) else {
+                            return max_nodes;
+                        };
+                        current = mapped;
+                        plan = input;
+                    }
+                    LogicalPlan::Project {
+                        input,
+                        exprs,
+                        schema,
+                    } => {
+                        let replacement = |c: &Expr| exprs.get(slot(c, schema)?).map(unalias);
+                        let mut pushed = Vec::new();
+                        let mut kept = 0usize;
+                        for conj in split_conjunction(current.clone()) {
+                            let mut budget =
+                                super::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
+                            if let Some(mapped) = super::predicate_pushdown::substitute_columns(
+                                &conj,
+                                replacement,
+                                &mut budget,
+                                bytes,
+                            ) {
+                                pushed.push(mapped);
+                            } else if *bytes == 0 {
+                                return MAX_CTE_PREDICATE_NODES + 1;
+                            } else {
+                                kept = add_parts(kept, expr_node_count(&conj));
+                            }
+                        }
+                        let Some(next) = combine_conjunction(pushed) else {
+                            return max_nodes;
+                        };
+                        kept_above = add_parts(kept_above, kept);
+                        max_nodes = max_nodes.max(add_parts(kept_above, expr_node_count(&next)));
+                        if max_nodes > MAX_CTE_PREDICATE_NODES {
+                            return max_nodes;
+                        }
+                        current = next;
+                        plan = input;
+                    }
+                    LogicalPlan::Union { inputs, schema, .. }
+                    | LogicalPlan::SetOperation { inputs, schema, .. } => {
+                        if predicate_bytes(&current).saturating_mul(inputs.len()) > *bytes {
+                            return MAX_CTE_PREDICATE_NODES + 1;
+                        }
+                        for branch in inputs {
+                            let b_schema = branch.schema_ref();
+                            let Some(mapped) = map_columns(&current, |c| {
+                                resolved_col_ref(&b_schema, slot(c, schema)?)
+                            }) else {
+                                continue;
+                            };
+                            #[cfg(test)]
+                            super::predicate_pushdown::TEST_UNION_COPY_BYTES
+                                .with(|c| c.set(c.get() + predicate_bytes(&mapped)));
+                            let branch_nodes = projected_node_count(branch, &mapped, bytes);
+                            max_nodes = max_nodes.max(add_parts(kept_above, branch_nodes));
+                            if max_nodes > MAX_CTE_PREDICATE_NODES {
+                                return max_nodes;
+                            }
+                        }
+                        return max_nodes;
+                    }
+                    LogicalPlan::Aggregate {
+                        input,
+                        group_exprs,
+                        default_groups,
+                        schema,
+                        ..
+                    } if !group_exprs.is_empty() => {
+                        let conjuncts = split_conjunction(current.clone());
+                        let defaults_cleared = default_groups.is_empty() || {
+                            let rejects =
+                                super::predicate_pushdown::rejected_constants(&conjuncts, schema);
+                            default_groups.iter().all(|row| {
+                                row.iter()
+                                    .take(group_exprs.len())
+                                    .enumerate()
+                                    .any(|(i, v)| rejects(i, v))
+                            })
+                        };
+                        if !defaults_cleared {
+                            return max_nodes;
+                        }
+                        let replacement = |c: &Expr| group_exprs.get(slot(c, schema)?).map(unalias);
+                        let mut pushed = Vec::new();
+                        let mut kept = 0usize;
+                        for conj in conjuncts {
+                            let mut budget =
+                                super::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
+                            if let Some(mapped) = super::predicate_pushdown::substitute_columns(
+                                &conj,
+                                replacement,
+                                &mut budget,
+                                bytes,
+                            ) {
+                                pushed.push(mapped);
+                            } else if *bytes == 0 {
+                                return MAX_CTE_PREDICATE_NODES + 1;
+                            } else {
+                                kept = add_parts(kept, expr_node_count(&conj));
+                            }
+                        }
+                        let Some(next) = combine_conjunction(pushed) else {
+                            return max_nodes;
+                        };
+                        kept_above = add_parts(kept_above, kept);
+                        max_nodes = max_nodes.max(add_parts(kept_above, expr_node_count(&next)));
+                        if max_nodes > MAX_CTE_PREDICATE_NODES {
+                            return max_nodes;
+                        }
+                        current = next;
+                        plan = input;
+                    }
+                    LogicalPlan::Expand {
+                        input,
+                        projections,
+                        schema,
+                    } => {
+                        let source = input.schema_ref();
+                        let conjuncts = split_conjunction(current.clone());
+                        let live: Vec<&[Expr]> = {
+                            let rejects =
+                                super::predicate_pushdown::rejected_constants(&conjuncts, schema);
+                            projections
+                                .iter()
+                                .filter(|row| {
+                                    !row.iter().enumerate().any(|(i, e)| {
+                                        matches!(unalias(e), Expr::Literal(v) if rejects(i, v))
+                                    })
+                                })
+                                .map(Vec::as_slice)
+                                .collect()
+                        };
+                        let replacement = |c: &Expr| {
+                            let i = slot(c, schema)?;
+                            if live.is_empty() {
+                                super::predicate_pushdown::expand_invariant_slot(
+                                    projections,
+                                    i,
+                                    &source,
+                                )
+                            } else {
+                                super::predicate_pushdown::expand_invariant_slot(&live, i, &source)
+                            }
+                        };
+                        let mut pushed = Vec::new();
+                        let mut kept = 0usize;
+                        for conj in conjuncts {
+                            let mut budget =
+                                super::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
+                            if let Some(mapped) = super::predicate_pushdown::substitute_columns(
+                                &conj,
+                                replacement,
+                                &mut budget,
+                                bytes,
+                            ) {
+                                pushed.push(mapped);
+                            } else if *bytes == 0 {
+                                return MAX_CTE_PREDICATE_NODES + 1;
+                            } else {
+                                kept = add_parts(kept, expr_node_count(&conj));
+                            }
+                        }
+                        let Some(next) = combine_conjunction(pushed) else {
+                            return max_nodes;
+                        };
+                        kept_above = add_parts(kept_above, kept);
+                        max_nodes = max_nodes.max(add_parts(kept_above, expr_node_count(&next)));
+                        if max_nodes > MAX_CTE_PREDICATE_NODES {
+                            return max_nodes;
+                        }
+                        current = next;
+                        plan = input;
+                    }
+                    LogicalPlan::Join { left, right, .. }
+                    | LogicalPlan::AsofJoin { left, right, .. } => {
+                        let plan_schema = plan.schema_ref();
+                        let kind = match plan {
+                            LogicalPlan::Join { join_type, .. } => *join_type,
+                            LogicalPlan::AsofJoin { join_type, .. } => (*join_type).into(),
+                            _ => unreachable!(),
+                        };
+                        let columns = super::predicate_pushdown::JoinColumns::new(
+                            left,
+                            right,
+                            Some((&plan_schema, kind)),
+                        );
+                        let conjuncts = split_conjunction(current.clone());
+                        let mut retained = kept_above;
+                        let mut left_parts = Vec::new();
+                        let mut right_parts = Vec::new();
+                        for c in conjuncts {
+                            match columns.side(&c) {
+                                super::predicate_pushdown::JoinSide::Left => left_parts.push(c),
+                                super::predicate_pushdown::JoinSide::Right => right_parts.push(c),
+                                super::predicate_pushdown::JoinSide::Both => {
+                                    retained = add_parts(retained, expr_node_count(&c));
+                                    if matches!(
+                                        c,
+                                        Expr::BinaryExpr {
+                                            op: goose_ir::BinaryOp::Or,
+                                            ..
+                                        }
+                                    ) {
+                                        if let Some(p) = super::disjunction::side_predicate_by(
+                                            &c,
+                                            &plan_schema,
+                                            |e| {
+                                                columns.side(e)
+                                                    == super::predicate_pushdown::JoinSide::Left
+                                            },
+                                        ) {
+                                            left_parts.push(p);
+                                        }
+                                        if let Some(p) = super::disjunction::side_predicate_by(
+                                            &c,
+                                            &plan_schema,
+                                            |e| {
+                                                columns.side(e)
+                                                    == super::predicate_pushdown::JoinSide::Right
+                                            },
+                                        ) {
+                                            right_parts.push(p);
+                                        }
+                                    }
+                                }
+                                super::predicate_pushdown::JoinSide::Neither
+                                | super::predicate_pushdown::JoinSide::Unresolved => {
+                                    retained = add_parts(retained, expr_node_count(&c));
+                                }
+                            }
+                        }
+                        max_nodes = max_nodes.max(retained);
+                        if max_nodes > MAX_CTE_PREDICATE_NODES {
+                            return max_nodes;
+                        }
+                        for (child, parts) in
+                            [(left.as_ref(), left_parts), (right.as_ref(), right_parts)]
+                        {
+                            if let Some(sub) = combine_conjunction(parts) {
+                                let child_nodes = projected_node_count(child, &sub, bytes);
+                                max_nodes = max_nodes.max(add_parts(retained, child_nodes));
+                                if max_nodes > MAX_CTE_PREDICATE_NODES {
+                                    return max_nodes;
+                                }
+                            }
+                        }
+                        return max_nodes;
+                    }
+                    LogicalPlan::Filter { input, .. }
+                    | LogicalPlan::Distinct { input }
+                    | LogicalPlan::Sort { input, .. }
+                    | LogicalPlan::Window { input, .. }
+                    | LogicalPlan::Unnest { input, .. } => plan = input,
+                    _ => return max_nodes,
+                }
+            }
+        }
+        fn restriction(
+            plan: &LogicalPlan,
+            consumers: Vec<Consumer>,
+            scope: &mut HashMap<u64, LogicalProperties>,
+            props: &LogicalProperties,
+            producer_infallible: bool,
+        ) -> Option<Expr> {
+            let schema = plan.schema();
+            if !producer_infallible
+                && !super::predicate_pushdown::schema_has_unique_legacy_keys(&schema)
+            {
+                return None;
             }
             let mut unique = Vec::new();
-            for p in list.into_iter().flatten() {
-                if !unique.contains(&p) {
-                    unique.push(p);
+            let mut unique_keys = Vec::new();
+            let mut sites = Vec::with_capacity(consumers.len());
+            let replay = Replay::new(&schema);
+            let producer_index = replay.index();
+            for site in consumers {
+                if (!producer_infallible && site.truncated) || site.schema.len() != schema.len() {
+                    return None;
                 }
+                let agrees = replay.matches(&site.schema);
+                count_slot_fields(site.schema.len());
+                let consumer_index = SchemaSlotIndex::new(&site.schema);
+                let p = super::bindings::map_columns(&site.predicate?, |c| {
+                    #[cfg(test)]
+                    TEST_CTE_REBOUND_COLUMNS.with(|count| count.set(count.get() + 1));
+                    count_slot_fields(1);
+                    let i = consumer_index.unique_slot(c)?;
+                    if !agrees(i) {
+                        return None;
+                    }
+                    // Rebinding must not enable a new filter below a fallible producer.
+                    if !producer_infallible {
+                        let key = column_key(c)?;
+                        count_slot_fields(2);
+                        if producer_index.unique_slot(c) != Some(i)
+                            || producer_index.first_by_key(&key) != Some(i)
+                            || schema.field(i).key() != key
+                        {
+                            return None;
+                        }
+                    }
+                    count_slot_fields(1);
+                    producer_index.resolved_col_ref(i)
+                })?;
+                // One extra distinct predicate rules out building an OR. Domain
+                // union is idempotent, so it can still consume all sites below.
+                if unique.len() <= MAX_CTE_DISJUNCTS {
+                    let key = ExprKey::with_index(&p, producer_index)?;
+                    if !unique_keys.iter().any(|u| {
+                        #[cfg(test)]
+                        TEST_CTE_DEDUP_COMPARISONS.with(|c| c.set(c.get() + 1));
+                        u == &key
+                    }) {
+                        unique_keys.push(key);
+                        unique.push(p.clone());
+                    }
+                }
+                sites.push(p);
             }
-            unique.sort_by_cached_key(ToString::to_string);
-            if let Some(or) = unique.into_iter().reduce(Expr::or) {
-                let mut keys = std::collections::HashSet::new();
-                or.referenced_column_keys(&mut keys);
-                let mut keys: Vec<_> = keys.into_iter().collect();
-                keys.sort();
-                let mut conditions = vec![or.clone()];
-                for k in keys {
-                    if let Some(bound) = super::disjunction::side_predicate(
+            if unique.is_empty() {
+                return None;
+            }
+            if unique.len() <= MAX_CTE_DISJUNCTS {
+                unique.sort_by_cached_key(ToString::to_string);
+            }
+            fn is_implied(
+                plan: &LogicalPlan,
+                p: &Expr,
+                scope: &mut HashMap<u64, LogicalProperties>,
+                props: &LogicalProperties,
+                index: &SchemaSlotIndex<'_>,
+            ) -> bool {
+                super::equivalence::enforced(plan, p, scope) != super::equivalence::Enforced::No
+                    || ProvenDomain::from_predicate_with_index(p, index).is_some_and(|(i, d)| {
+                        props.domain(i).is_some_and(|old| old.is_subset_of(&d))
+                    })
+            }
+            let existing = super::predicate_pushdown::existing_filter_nodes(plan);
+            if existing >= MAX_CTE_PREDICATE_NODES {
+                return None;
+            }
+            let mut conditions = vec![];
+            let mut condition_keys = std::collections::HashSet::new();
+            let mut nodes = existing;
+            let mut bytes = MAX_PROJECTED_PREDICATE_BYTES;
+            let mut add = |bound: Expr, scope: &mut HashMap<u64, LogicalProperties>| -> bool {
+                // The original predicate is a lower bound on projected work.
+                // Skip rebinding oversized candidates even if a smaller one could fit.
+                let separator = usize::from(nodes != 0);
+                if nodes + separator + expr_node_count(&bound) > MAX_CTE_PREDICATE_NODES {
+                    return nodes < MAX_CTE_PREDICATE_NODES;
+                }
+                let mut remaining = bytes;
+                let size = projected_node_count(plan, &bound, &mut remaining) + separator;
+                if nodes + size <= MAX_CTE_PREDICATE_NODES
+                    && !is_implied(plan, &bound, scope, props, producer_index)
+                    && ExprKey::with_index(&bound, producer_index)
+                        .is_some_and(|k| condition_keys.insert(k))
+                {
+                    nodes += size;
+                    bytes = remaining;
+                    conditions.push(bound);
+                }
+                nodes < MAX_CTE_PREDICATE_NODES
+            };
+            if unique.len() == 1 {
+                for term in split_conjunction(unique.pop().unwrap()) {
+                    if !add(term, scope) {
+                        break;
+                    }
+                }
+                return combine_conjunction(conditions);
+            }
+            let common = if producer_infallible {
+                const MAX_CTE_DOMAIN_RANGES: usize = 8;
+                enum CteDomainAcc {
+                    Exact(ProvenDomain),
+                    Hull {
+                        dt: DataType,
+                        bounds: Option<(DomainCut, DomainCut)>,
+                        may_be_null: bool,
+                        may_be_nan: bool,
+                    },
+                }
+                impl CteDomainAcc {
+                    fn from_domain(d: ProvenDomain) -> Self {
+                        if d.ranges().len() <= MAX_CTE_DOMAIN_RANGES {
+                            Self::Exact(d)
+                        } else {
+                            let bounds = d
+                                .ranges()
+                                .first()
+                                .zip(d.ranges().last())
+                                .map(|(f, l)| (f.start().clone(), l.end().clone()));
+                            Self::Hull {
+                                dt: d.data_type().clone(),
+                                bounds,
+                                may_be_null: d.may_be_null(),
+                                may_be_nan: d.may_be_nan(),
+                            }
+                        }
+                    }
+
+                    fn merge(&mut self, other: &ProvenDomain) {
+                        if let Self::Exact(d) = self
+                            && other.ranges().len() <= MAX_CTE_DOMAIN_RANGES
+                        {
+                            let merged = d.union(other);
+                            if merged.ranges().len() <= MAX_CTE_DOMAIN_RANGES {
+                                *d = merged;
+                                return;
+                            }
+                            *self = Self::from_domain(merged);
+                            return;
+                        }
+                        if let Self::Exact(d) = self {
+                            let bounds = d
+                                .ranges()
+                                .first()
+                                .zip(d.ranges().last())
+                                .map(|(f, l)| (f.start().clone(), l.end().clone()));
+                            *self = Self::Hull {
+                                dt: d.data_type().clone(),
+                                bounds,
+                                may_be_null: d.may_be_null(),
+                                may_be_nan: d.may_be_nan(),
+                            };
+                        }
+                        if let Self::Hull {
+                            bounds,
+                            may_be_null,
+                            may_be_nan,
+                            ..
+                        } = self
+                        {
+                            *may_be_null |= other.may_be_null();
+                            *may_be_nan |= other.may_be_nan();
+                            if let (Some(first), Some(last)) =
+                                (other.ranges().first(), other.ranges().last())
+                            {
+                                match bounds {
+                                    Some((lo, hi)) => {
+                                        if first.start().cmp_cut(lo).is_lt() {
+                                            *lo = first.start().clone();
+                                        }
+                                        if last.end().cmp_cut(hi).is_gt() {
+                                            *hi = last.end().clone();
+                                        }
+                                    }
+                                    None => {
+                                        *bounds = Some((first.start().clone(), last.end().clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    fn finish(self) -> ProvenDomain {
+                        match self {
+                            Self::Exact(d) => d,
+                            Self::Hull {
+                                dt,
+                                bounds,
+                                may_be_null,
+                                may_be_nan,
+                            } => {
+                                let ranges = bounds
+                                    .and_then(|(lo, hi)| ValueRange::new(lo, hi))
+                                    .into_iter()
+                                    .collect();
+                                ValueDomain::try_from_parts(
+                                    dt.clone(),
+                                    ranges,
+                                    may_be_null,
+                                    may_be_nan,
+                                )
+                                .map(ProvenDomain::new)
+                                .unwrap_or_else(|_| ProvenDomain::all(dt))
+                            }
+                        }
+                    }
+                }
+                let mut domains = sites.into_iter().map(|site| {
+                    let mut site_domains = BTreeMap::<usize, ProvenDomain>::new();
+                    for term in split_conjunction(site) {
+                        if let Some((i, d)) =
+                            ProvenDomain::from_predicate_with_index(&term, producer_index)
+                        {
+                            let d = widen_domain(d, MAX_CTE_DOMAIN_RANGES);
+                            site_domains
+                                .entry(i)
+                                .and_modify(|old| {
+                                    #[cfg(test)]
+                                    TEST_CTE_SITE_INTERVALS.with(|c| {
+                                        c.set(c.get() + old.ranges().len() + d.ranges().len());
+                                    });
+                                    *old = widen_domain(old.intersect(&d), MAX_CTE_DOMAIN_RANGES);
+                                })
+                                .or_insert(d);
+                        }
+                    }
+                    site_domains
+                });
+                let mut common: BTreeMap<usize, CteDomainAcc> = domains
+                    .next()?
+                    .into_iter()
+                    .map(|(i, d)| (i, CteDomainAcc::from_domain(d)))
+                    .collect();
+                for site in domains {
+                    common.retain(|i, acc| {
+                        let Some(other) = site.get(i) else {
+                            return false;
+                        };
+                        acc.merge(other);
+                        true
+                    });
+                }
+                common
+                    .into_iter()
+                    .map(|(i, acc)| (i, acc.finish()))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            let mut has_budget = true;
+            if unique.len() <= MAX_CTE_DISJUNCTS
+                && let Some(or) = unique.into_iter().reduce(Expr::or)
+                // A large OR can still supply small per-column predicates. Avoid
+                // rebuilding its entire domain just to test the oversized OR.
+                && (expr_node_count(&or) > MAX_CTE_PREDICATE_NODES
+                    || !is_implied(plan, &or, scope, props, producer_index))
+            {
+                if expr_node_count(&or) <= MAX_CTE_PREDICATE_NODES {
+                    has_budget = add(or.clone(), scope);
+                }
+                if has_budget {
+                    for bound in super::disjunction::column_side_predicates(
                         &or,
-                        &[k].into_iter().collect(),
-                        &Default::default(),
-                        None,
-                    ) && !conditions.contains(&bound)
-                    {
-                        conditions.push(bound);
+                        &schema,
+                        producer_infallible,
+                        MAX_CTE_PREDICATE_NODES * MAX_CTE_DISJUNCTS,
+                    ) {
+                        has_budget = add(bound, scope);
+                        if !has_budget {
+                            break;
+                        }
                     }
                 }
-                predicates.insert(id, combine_conjunction(conditions).unwrap());
+            }
+            for (i, domain) in common {
+                if !has_budget {
+                    break;
+                }
+                count_slot_fields(1);
+                let Some(col) = producer_index.resolved_col_ref(i) else {
+                    continue;
+                };
+                for bound in super::equivalence::domain_bounds(col, &domain) {
+                    has_budget = add(bound, scope);
+                    if !has_budget {
+                        break;
+                    }
+                }
+            }
+            combine_conjunction(conditions)
+        }
+
+        struct PushSharedOut {
+            plan: Transformed<LogicalPlan>,
+            props: LogicalProperties,
+            safe: bool,
+            uses: UseMap,
+        }
+        fn merge_uses(dst: &mut UseMap, mut src: UseMap) {
+            if src.len() > dst.len() {
+                std::mem::swap(dst, &mut src);
+            }
+            for (id, mut list) in src {
+                match dst.entry(id) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(list);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let existing = o.get_mut();
+                        if list.len() > existing.len() {
+                            std::mem::swap(existing, &mut list);
+                        }
+                        existing.append(&mut list);
+                    }
+                }
             }
         }
-        if predicates.is_empty() {
-            return Ok((plan, false));
-        }
-        let next = transform_plan_up(plan, &mut |mut p| {
-            if let LogicalPlan::WithCtes { ctes, .. } = &mut p {
-                let mut changed = false;
-                for cte in ctes.iter_mut() {
-                    if let Some(pred) = predicates.get(&cte.id) {
-                        changed |=
-                            super::predicate_pushdown::push_implied(&mut cte.plan, pred.clone())?;
-                    }
-                }
-                return Ok(Transformed {
-                    data: p,
-                    transformed: changed,
+
+        #[stacksafe::stacksafe]
+        fn push_shared(
+            mut plan: LogicalPlan,
+            scope: &mut HashMap<u64, LogicalProperties>,
+            mut restrictions: Vec<Expr>,
+            mut split_truncated: bool,
+            mut fallible_above: bool,
+        ) -> Result<PushSharedOut, goose_ir::IrError> {
+            let mut sub_uses = UseMap::new();
+            visit_direct_subqueries(&plan, &mut |sub| {
+                collect(sub, vec![], false, false, &mut sub_uses);
+            });
+
+            if let LogicalPlan::CteRef { id, schema } = &plan {
+                let props = scope
+                    .get(id)
+                    .unwrap_or(&LogicalProperties::default())
+                    .for_cte_consumer(schema);
+                sub_uses.entry(*id).or_default().push(Consumer {
+                    schema: props.schema.clone().expect("consumer schema"),
+                    predicate: combine_conjunction(restrictions),
+                    truncated: split_truncated || fallible_above,
+                });
+                let safe = props.infallible;
+                return Ok(PushSharedOut {
+                    plan: Transformed::no(plan),
+                    props,
+                    safe,
+                    uses: sub_uses,
                 });
             }
-            Ok(Transformed::no(p))
-        })?;
-        Ok((next.data, next.transformed))
+
+            if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
+                let mut undo = Vec::with_capacity(ctes.len());
+                let res = (|| -> Result<_, goose_ir::IrError> {
+                    let mut changed = false;
+                    let mut safe = true;
+                    let mut per_cte_uses = Vec::with_capacity(ctes.len());
+                    for cte in ctes.iter_mut() {
+                        let prev = scope.remove(&cte.id);
+                        undo.push((cte.id, prev));
+                        let out = push_shared(cte.plan.take(), scope, vec![], false, false)?;
+                        cte.plan = out.plan.data;
+                        changed |= out.plan.transformed;
+                        safe &= out.safe;
+                        let mut props = out.props;
+                        props.infallible |= out.safe;
+                        scope.insert(cte.id, props);
+                        per_cte_uses.push(out.uses);
+                    }
+                    let body_out = push_shared(
+                        body.take(),
+                        scope,
+                        restrictions,
+                        split_truncated,
+                        fallible_above,
+                    )?;
+                    **body = body_out.plan.data;
+                    changed |= body_out.plan.transformed;
+                    let mut uses = body_out.uses;
+                    for (cte, cte_uses) in ctes.iter_mut().zip(per_cte_uses).rev() {
+                        let producer_props = scope.get(&cte.id).cloned().unwrap_or_default();
+                        let producer_infallible = producer_props.infallible;
+                        let mut cte_changed = false;
+                        if let Some(list) = uses.remove(&cte.id)
+                            && ((!cte.materialized && list.len() >= 2) || producer_infallible)
+                            && let Some(pred) = restriction(
+                                &cte.plan,
+                                list,
+                                scope,
+                                &producer_props,
+                                producer_infallible,
+                            )
+                            && expr_is_infallible(&pred, Some(&cte.plan.schema_ref()))
+                        {
+                            let mut candidate = cte.plan.clone();
+                            if super::predicate_pushdown::push_implied(&mut candidate, pred)?
+                                && super::predicate_pushdown::existing_filter_nodes(&candidate)
+                                    <= MAX_CTE_PREDICATE_NODES
+                            {
+                                cte.plan = candidate;
+                                changed = true;
+                                cte_changed = true;
+                            }
+                        }
+                        if cte_changed {
+                            collect(&cte.plan, vec![], false, false, &mut uses);
+                        } else {
+                            merge_uses(&mut uses, cte_uses);
+                        }
+                    }
+                    let mut body_props = body_out.props;
+                    body_props.infallible &= safe;
+                    Ok((changed, body_props, safe && body_out.safe, uses))
+                })();
+                for (id, prev) in undo.into_iter().rev() {
+                    match prev {
+                        Some(p) => {
+                            scope.insert(id, p);
+                        }
+                        None => {
+                            scope.remove(&id);
+                        }
+                    }
+                }
+                let (transformed, props, safe, mut uses) = res?;
+                merge_uses(&mut uses, sub_uses);
+                return Ok(PushSharedOut {
+                    plan: Transformed {
+                        data: plan,
+                        transformed,
+                    },
+                    props,
+                    safe,
+                    uses,
+                });
+            }
+
+            let mut filter_safe = None;
+            let (child_restrictions, child_split, child_fallible) = match &plan {
+                LogicalPlan::Filter { input, predicate } => {
+                    filter_safe = Some(filter_restrictions(
+                        input,
+                        predicate,
+                        &mut restrictions,
+                        &mut split_truncated,
+                        &mut fallible_above,
+                    ));
+                    (restrictions, split_truncated, fallible_above)
+                }
+                LogicalPlan::Project {
+                    input,
+                    exprs,
+                    schema,
+                } => {
+                    let source = input.schema_ref();
+                    if !exprs.iter().all(|e| expr_is_infallible(e, Some(&source))) {
+                        (vec![], split_truncated || !restrictions.is_empty(), true)
+                    } else {
+                        let before_len = restrictions.len();
+                        let translated = project_restrictions(&restrictions, schema, exprs);
+                        let dropped = translated.len() < before_len;
+                        (translated, split_truncated || dropped, fallible_above)
+                    }
+                }
+                LogicalPlan::SubqueryAlias {
+                    input,
+                    alias,
+                    schema,
+                } => {
+                    let qualified = schema.with_qualifier(alias);
+                    let source = input.schema();
+                    let before_len = restrictions.len();
+                    let translated = alias_restrictions(&restrictions, &qualified, &source);
+                    let dropped = translated.len() < before_len;
+                    (translated, split_truncated || dropped, fallible_above)
+                }
+                LogicalPlan::Window { window_exprs, .. } => {
+                    let can_split = !window_exprs.is_empty()
+                        && window_exprs.iter().all(|w| !w.partition_by.is_empty());
+                    (
+                        vec![],
+                        split_truncated || (can_split && !restrictions.is_empty()),
+                        fallible_above,
+                    )
+                }
+                LogicalPlan::Distinct { .. }
+                | LogicalPlan::Sort { .. }
+                | LogicalPlan::Limit { .. }
+                | LogicalPlan::Aggregate { .. }
+                | LogicalPlan::Expand { .. }
+                | LogicalPlan::Unnest { .. }
+                | LogicalPlan::Union { .. }
+                | LogicalPlan::SetOperation { .. } => (
+                    vec![],
+                    split_truncated || !restrictions.is_empty(),
+                    fallible_above,
+                ),
+                _ => (vec![], split_truncated, false),
+            };
+            let mut single_restrictions = Some(child_restrictions);
+            let mut child_props = Vec::new();
+            let mut children_safe = true;
+            let mut uses = sub_uses;
+            let children = goose_ir::map_plan_children(plan, |child| {
+                let r = single_restrictions.take().unwrap_or_default();
+                let out = push_shared(child, scope, r, child_split, child_fallible)?;
+                child_props.push(out.props);
+                children_safe &= out.safe;
+                merge_uses(&mut uses, out.uses);
+                Ok(out.plan)
+            })?;
+            let safe = children_safe
+                && filter_safe.unwrap_or_else(|| {
+                    super::equivalence::node_is_infallible(&children.data, scope)
+                });
+            let props = super::equivalence::derive_node_props(&children.data, scope, child_props);
+            Ok(PushSharedOut {
+                plan: children,
+                props,
+                safe,
+                uses,
+            })
+        }
+
+        let mut root_scope = HashMap::new();
+        let next = push_shared(plan, &mut root_scope, vec![], false, false)?;
+        Ok((next.plan.data, next.plan.transformed))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use goose_ir::Field;
+    use goose_ir::ScalarFunc;
+    use goose_ir::ScalarValue;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::scalar_fn;
+
     use super::*;
+    use crate::rules::bindings::TEST_SLOT_FIELDS;
+    use crate::test_utils::filter;
+    use crate::test_utils::project;
+    use crate::test_utils::scan;
+
+    #[test]
+    fn site_domains_bound_interval_work_and_keep_late_equalities() {
+        const N: usize = 4096;
+        let base = scan("t", &["k"]);
+        let schema = base.schema();
+        let site = |p| {
+            filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: schema.clone(),
+                },
+                p,
+            )
+        };
+        let exclusions = (1..=N as i64)
+            .map(|i| col("k").neq(lit(2 * i)))
+            .reduce(Expr::and)
+            .unwrap();
+        let five = col("k").eq(lit(5i64));
+        for (predicate, expected) in [
+            (exclusions.clone(), goose_ir::is_not_null(col("k"))),
+            (exclusions.and(five.clone()), five.clone()),
+        ] {
+            let plan = LogicalPlan::WithCtes {
+                ctes: vec![CteDef {
+                    id: 1,
+                    materialized: true,
+                    plan: base.clone(),
+                }],
+                body: Box::new(LogicalPlan::Union {
+                    inputs: vec![site(predicate), site(five.clone())],
+                    schema: schema.clone(),
+                    all: true,
+                }),
+            };
+            TEST_CTE_SITE_INTERVALS.with(|c| c.set(0));
+            let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+            assert!(changed);
+            let work = TEST_CTE_SITE_INTERVALS.with(std::cell::Cell::get);
+            assert!((N..=10 * N).contains(&work), "{work} input intervals");
+            let LogicalPlan::WithCtes { ctes, .. } = &out else {
+                panic!()
+            };
+            let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
+                panic!()
+            };
+            assert_eq!(predicate, &expected);
+        }
+    }
+
+    #[test]
+    fn fallible_producers_require_direct_key_and_slot_agreement() {
+        let producer = project(
+            scan("t", &["k", "s"]),
+            vec![
+                col("k"),
+                goose_ir::cast(col("s"), DataType::Int8).alias("n"),
+            ],
+        );
+        let original = producer.schema();
+        let mut renamed = original.clone();
+        renamed.fields[0].name = "q".into();
+        let mut swapped = original.clone();
+        swapped.fields.swap(0, 1);
+        for (schema, key, eligible) in [
+            (renamed, col("q"), false),
+            (swapped, col("k"), false),
+            (
+                original.clone(),
+                goose_ir::col_with_id(goose_ir::ColumnId(17), None, "k", DataType::Int64),
+                false,
+            ),
+            (original, col("k"), true),
+        ] {
+            let consumer = filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: schema.clone(),
+                },
+                key.eq(lit(1i64)),
+            );
+            let plan = LogicalPlan::WithCtes {
+                ctes: vec![CteDef {
+                    id: 1,
+                    materialized: false,
+                    plan: producer.clone(),
+                }],
+                body: Box::new(LogicalPlan::Union {
+                    inputs: vec![consumer.clone(), consumer],
+                    schema,
+                    all: true,
+                }),
+            };
+            TEST_CTE_REBOUND_COLUMNS.with(|c| c.set(0));
+            let (out, changed) = SharedCteFilters.optimize(plan.clone()).unwrap();
+            assert_eq!(changed, eligible);
+            assert_eq!(
+                TEST_CTE_REBOUND_COLUMNS.with(std::cell::Cell::get),
+                if eligible { 2 } else { 1 }
+            );
+            if !eligible {
+                assert_eq!(out, plan);
+            }
+        }
+    }
+
+    #[test]
+    fn swapped_consumer_keys_block_restriction_at_the_first_disagreement() {
+        let producer = scan("t", &["k", "n"]);
+        let schema = producer.schema().project(&[1, 0]).unwrap();
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: producer,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef { id: 1, schema },
+                col("n").eq(lit(1i64)).and(col("k").eq(lit(2i64))),
+            )),
+        };
+        TEST_CTE_REBOUND_COLUMNS.set(0);
+        assert_eq!(
+            SharedCteFilters.optimize(plan.clone()).unwrap(),
+            (plan, false)
+        );
+        assert_eq!(TEST_CTE_REBOUND_COLUMNS.get(), 1);
+    }
+
+    #[test]
+    fn consumer_restrictions_follow_replay_positions() {
+        let field = |q: &str| Field::new("x", DataType::Int64, false).with_qualifier(q);
+        let source = Schema::new(vec![field("l"), field("r")]);
+        let renamed = Schema::new(vec![field("r"), field("l")]);
+        let site = |schema| {
+            filter(
+                LogicalPlan::CteRef { id: 1, schema },
+                goose_ir::qualified_col("r", "x").eq(lit(1i64)),
+            )
+        };
+        let plan = |body| LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: LogicalPlan::Values {
+                    schema: source.clone(),
+                    rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(99)]],
+                },
+            }],
+            body: Box::new(body),
+        };
+        // The first producer column already satisfies the renamed consumer.
+        let single = plan(site(renamed.clone()));
+        assert_eq!(
+            SharedCteFilters.optimize(single.clone()).unwrap(),
+            (single, false)
+        );
+        // Equal spellings at two sites constrain different producer columns.
+        let body = LogicalPlan::Union {
+            inputs: vec![site(renamed.clone()), site(source.clone())],
+            schema: source.clone(),
+            all: true,
+        };
+        TEST_CTE_REBOUND_COLUMNS.with(|c| c.set(0));
+        let (out, changed) = SharedCteFilters.optimize(plan(body)).unwrap();
+        assert!(changed);
+        assert_eq!(TEST_CTE_REBOUND_COLUMNS.with(std::cell::Cell::get), 2);
+        let LogicalPlan::WithCtes { ctes, .. } = &out else {
+            panic!()
+        };
+        let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
+            panic!()
+        };
+        assert_eq!(
+            predicate,
+            &goose_ir::qualified_col("l", "x")
+                .eq(lit(1i64))
+                .or(goose_ir::qualified_col("r", "x").eq(lit(1i64)))
+        );
+
+        let mut incompatible = renamed.clone();
+        incompatible.fields[0].data_type = DataType::Int32;
+        for invalid in [incompatible, Schema::new(vec![field("r")])] {
+            let body = LogicalPlan::Union {
+                inputs: vec![site(renamed.clone()), site(invalid)],
+                schema: source.clone(),
+                all: true,
+            };
+            let original = plan(body);
+            assert_eq!(
+                SharedCteFilters.optimize(original.clone()).unwrap(),
+                (original, false)
+            );
+        }
+    }
+
+    #[test]
+    fn recollects_each_node_of_a_deep_restricted_producer_once() {
+        const DEPTH: usize = 4096;
+        let leaf = scan("t", &["k"]);
+        let schema = leaf.schema();
+        let mut producer = leaf.clone();
+        for _ in 0..DEPTH {
+            producer = LogicalPlan::Union {
+                inputs: vec![producer, leaf.clone()],
+                schema: schema.clone(),
+                all: true,
+            };
+        }
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: producer,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef { id: 1, schema },
+                col("k").eq(lit(5i64)),
+            )),
+        };
+        TEST_CTE_COLLECT_NODES.with(|c| c.set(0));
+        let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+        assert!(changed);
+        let LogicalPlan::WithCtes { ctes, .. } = &out else {
+            panic!()
+        };
+        // Each union has one new leaf. Each leaf receives a filter.
+        assert_eq!(
+            TEST_CTE_COLLECT_NODES.with(std::cell::Cell::get),
+            DEPTH + 2 * (DEPTH + 1)
+        );
+        let mut current = &ctes[0].plan;
+        while let LogicalPlan::Union { inputs, .. } = current {
+            current = &inputs[0];
+        }
+        assert!(
+            matches!(current, LogicalPlan::Filter { predicate, .. } if *predicate == col("k").eq(lit(5i64)))
+        );
+    }
+
+    #[test]
+    fn hundreds_of_consumers_keep_common_bounds_with_bounded_deduplication() {
+        let base = scan("t", &["x"]);
+        let schema = base.schema();
+        let inputs = (0..512i64)
+            .map(|i| {
+                filter(
+                    LogicalPlan::CteRef {
+                        id: 1,
+                        schema: schema.clone(),
+                    },
+                    col("x").eq(lit(i)),
+                )
+            })
+            .collect();
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: base,
+            }],
+            body: Box::new(LogicalPlan::Union {
+                inputs,
+                schema,
+                all: true,
+            }),
+        };
+        TEST_CTE_DEDUP_COMPARISONS.with(|c| c.set(0));
+        let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+        let comparisons = TEST_CTE_DEDUP_COMPARISONS.with(std::cell::Cell::get);
+        assert!(
+            changed && (1..=512 * 9).contains(&comparisons),
+            "{comparisons} comparisons"
+        );
+        let LogicalPlan::WithCtes { ctes, .. } = &out else {
+            panic!()
+        };
+        let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
+            panic!()
+        };
+        assert_eq!(
+            predicate,
+            &col("x").gte(lit(0i64)).and(col("x").lte(lit(511i64)))
+        );
+    }
+
+    #[test]
+    fn ambiguous_consumer_columns_do_not_restrict_a_producer() {
+        let field = goose_ir::Field::new("x", DataType::Int64, false).with_qualifier("q");
+        let schema = goose_ir::Schema::new(vec![field.clone(), field]);
+        let producer = LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", schema.clone()));
+        let inputs = [1i64, 3]
+            .into_iter()
+            .map(|n| {
+                filter(
+                    LogicalPlan::CteRef {
+                        id: 1,
+                        schema: schema.clone(),
+                    },
+                    goose_ir::qualified_col("q", "x").eq(lit(n)),
+                )
+            })
+            .collect();
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: producer,
+            }],
+            body: Box::new(LogicalPlan::Union {
+                inputs,
+                schema,
+                all: true,
+            }),
+        };
+        assert_eq!(
+            SharedCteFilters.optimize(plan.clone()).unwrap(),
+            (plan, false)
+        );
+    }
+
+    #[test]
+    fn materialized_diamonds_push_ranges_to_the_scan_in_one_pass() {
+        let base = scan("t", &["id"]);
+        let schema = base.schema();
+        let reference = |id| LogicalPlan::CteRef {
+            id,
+            schema: schema.clone(),
+        };
+        let union = |inputs| LogicalPlan::Union {
+            all: true,
+            inputs,
+            schema: schema.clone(),
+        };
+        let mut ctes = vec![CteDef {
+            id: 0,
+            plan: base,
+            materialized: true,
+        }];
+        for id in 1..=4 {
+            let prev = reference(id - 1);
+            ctes.push(CteDef {
+                id,
+                materialized: true,
+                plan: union(vec![prev.clone(), prev]),
+            });
+        }
+        let site = |lo: i64, hi: i64| {
+            filter(
+                reference(4),
+                Expr::Between {
+                    expr: Box::new(col("id")),
+                    low: Box::new(lit(lo)),
+                    high: Box::new(lit(hi)),
+                    negated: false,
+                },
+            )
+        };
+        for body in [site(1, 10), union(vec![site(1, 10), site(5, 20)])] {
+            let shared = matches!(body, LogicalPlan::Union { .. });
+            let plan = LogicalPlan::WithCtes {
+                ctes: ctes.clone(),
+                body: Box::new(body),
+            };
+            crate::assert_converges(&plan);
+            let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+            assert!(changed);
+            let LogicalPlan::WithCtes { ctes, .. } = &out else {
+                panic!()
+            };
+            let LogicalPlan::Filter { input, .. } = &ctes[0].plan else {
+                panic!()
+            };
+            let LogicalPlan::TableScan(s) = &**input else {
+                panic!()
+            };
+            assert!(s.filters.iter().any(|e| matches!(e, Expr::Between { .. })));
+            if shared {
+                assert!(s.filters.contains(&col("id").gte(lit(1i64))));
+                assert!(s.filters.contains(&col("id").lte(lit(20i64))));
+            }
+            assert_eq!(
+                SharedCteFilters.optimize(out.clone()).unwrap(),
+                (out, false)
+            );
+        }
+    }
+
+    #[test]
+    fn asymmetric_diamonds_bound_consumer_predicates() {
+        let base = project(scan("t", &["k"]), vec![lit(" keep ").alias("s")]);
+        let schema = base.schema();
+        let reference = |id| LogicalPlan::CteRef {
+            id,
+            schema: schema.clone(),
+        };
+        let mut ctes = vec![CteDef {
+            id: 0,
+            materialized: true,
+            plan: base,
+        }];
+        for id in 1..=20 {
+            let inputs = [ScalarFunc::Ltrim, ScalarFunc::Rtrim]
+                .into_iter()
+                .map(|func| {
+                    project(
+                        reference(id - 1),
+                        vec![scalar_fn(func, vec![goose_ir::col_ref(schema.field(0))]).alias("s")],
+                    )
+                })
+                .collect();
+            ctes.push(CteDef {
+                id,
+                materialized: true,
+                plan: LogicalPlan::Union {
+                    all: true,
+                    inputs,
+                    schema: schema.clone(),
+                },
+            });
+        }
+        let plan = LogicalPlan::WithCtes {
+            ctes,
+            body: Box::new(filter(reference(20), col("s").eq(lit("keep")))),
+        };
+        let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+        assert!(changed);
+        fn check(plan: &LogicalPlan) {
+            if let LogicalPlan::Filter { predicate, .. } = plan {
+                assert!(expr_node_count(predicate) <= MAX_CTE_PREDICATE_NODES);
+            }
+            for child in plan.children() {
+                check(child);
+            }
+        }
+        check(&out);
+    }
+
+    #[test]
+    fn total_scan_expressions_allow_repeated_inlining() {
+        let text = project(scan("t", &["id"]), vec![lit(" abc ").alias("s")]);
+        let trimmed = scalar_fn(ScalarFunc::Trim, vec![col("s")]);
+        let expr = scalar_fn(ScalarFunc::Coalesce, vec![trimmed, lit("")]);
+        let plan = project(text, vec![expr.alias("v")]);
+        let schema = plan.schema();
+        let r = LogicalPlan::CteRef {
+            id: 1,
+            schema: schema.clone(),
+        };
+        let p = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: false,
+                plan,
+            }],
+            body: Box::new(LogicalPlan::Union {
+                all: true,
+                inputs: vec![r.clone(), r],
+                schema,
+            }),
+        };
+        assert!(!contains_cte(&InlineCte.optimize(p).unwrap().0));
+    }
 
     #[test]
     fn inline_reaches_nested_expression_subqueries() {
@@ -613,5 +2116,880 @@ mod tests {
             },
         ]);
         assert_eq!(sorted.iter().map(|cte| cte.id).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn wide_union_bounds_cumulative_predicate_copies() {
+        use super::super::predicate_pushdown::TEST_UNION_COPY_BYTES;
+        let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+        let branch = LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", schema.clone()));
+        let union = LogicalPlan::Union {
+            inputs: vec![branch; 4096],
+            all: true,
+            schema: schema.clone(),
+        };
+        let predicate = col("s").eq(lit("a".repeat(1024 * 1024)));
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: union.clone(),
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef { id: 1, schema },
+                predicate.clone(),
+            )),
+        };
+        TEST_UNION_COPY_BYTES.set(0);
+        let (shared, changed) = SharedCteFilters.optimize(plan).unwrap();
+        assert!(!changed);
+        let (pushed, _) = crate::PredicatePushdown.optimize(shared).unwrap();
+        let LogicalPlan::WithCtes { ctes, .. } = &pushed else {
+            panic!()
+        };
+        assert_eq!(ctes[0].plan, union);
+        // Direct pushdown must also retain an executable filter at the union.
+        let direct = filter(union, predicate);
+        let (pushed, changed) = crate::PredicatePushdown.optimize(direct.clone()).unwrap();
+        assert!(!changed);
+        assert_eq!(pushed, direct);
+        assert!(TEST_UNION_COPY_BYTES.get() <= MAX_PROJECTED_PREDICATE_BYTES);
+    }
+
+    #[test]
+    fn projected_payload_is_charged_for_each_reference_before_substitution() {
+        use super::super::equivalence::Enforced;
+        use super::super::predicate_pushdown::TEST_SUBSTITUTED_BYTES;
+        let producer = project(
+            scan("t", &["k"]),
+            vec![lit("x".repeat(1024 * 1024)).alias("s")],
+        );
+        let schema = producer.schema();
+        let s = goose_ir::col_ref(schema.field(0));
+        let predicate = Expr::InList {
+            expr: Box::new(s.clone()),
+            list: vec![s; 126],
+            negated: false,
+        };
+        assert_eq!(expr_node_count(&predicate), MAX_CTE_PREDICATE_NODES);
+        TEST_SUBSTITUTED_BYTES.set(0);
+        assert_eq!(
+            super::super::equivalence::enforced(&producer, &predicate, &mut HashMap::new()),
+            Enforced::Exhausted
+        );
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: producer.clone(),
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef { id: 1, schema },
+                predicate.clone(),
+            )),
+        };
+        let (_, changed) = SharedCteFilters.optimize(plan).unwrap();
+        assert!(!changed);
+        let direct = filter(producer, predicate);
+        let (pushed, changed) = crate::PredicatePushdown.optimize(direct.clone()).unwrap();
+        assert!(!changed);
+        assert_eq!(pushed, direct);
+        assert_eq!(TEST_SUBSTITUTED_BYTES.get(), 0);
+    }
+
+    #[test]
+    fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
+        const WIDTH: usize = 4096;
+        let optimize = |plan| {
+            TEST_SLOT_FIELDS.set(0);
+            #[cfg(debug_assertions)]
+            goose_ir::properties::TEST_SLOT_FIELDS.set(0);
+            let result = SharedCteFilters.optimize(plan).unwrap();
+            let fields = TEST_SLOT_FIELDS.get();
+            #[cfg(debug_assertions)]
+            let fields = {
+                let ir_fields = goose_ir::properties::TEST_SLOT_FIELDS.get();
+                assert!(ir_fields >= WIDTH);
+                fields + ir_fields
+            };
+            // Rebinding is indexed. Remaining scans are limited by the installed filter size.
+            assert!(
+                (WIDTH..=4 * MAX_CTE_PREDICATE_NODES * WIDTH).contains(&fields),
+                "{fields} slot fields"
+            );
+            result
+        };
+        let cols: Vec<String> = (0..WIDTH).map(|i| format!("c{i}")).collect();
+        let col_refs: Vec<&str> = cols.iter().map(String::as_str).collect();
+        let base = crate::test_utils::scan("wide", &col_refs);
+        let schema = base.schema();
+        let c1_pred = cols
+            .iter()
+            .map(|c| col(c).eq(lit(1i64)))
+            .reduce(Expr::and)
+            .unwrap();
+        let c2_pred = cols
+            .iter()
+            .map(|c| col(c).eq(lit(2i64)))
+            .reduce(Expr::and)
+            .unwrap();
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: base,
+            }],
+            body: Box::new(LogicalPlan::Union {
+                inputs: vec![
+                    filter(
+                        LogicalPlan::CteRef {
+                            id: 1,
+                            schema: schema.clone(),
+                        },
+                        c1_pred,
+                    ),
+                    filter(
+                        LogicalPlan::CteRef {
+                            id: 1,
+                            schema: schema.clone(),
+                        },
+                        c2_pred,
+                    ),
+                ],
+                all: true,
+                schema,
+            }),
+        };
+        let (out, changed) = optimize(plan);
+        assert!(changed);
+        let LogicalPlan::WithCtes { ctes, .. } = &out else {
+            panic!("expected WithCtes")
+        };
+        let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
+            panic!("expected pushed filter on wide CTE")
+        };
+        assert!(expr_node_count(predicate) <= MAX_CTE_PREDICATE_NODES);
+        let mut current = out;
+        let mut converged = false;
+        for _ in 0..8 {
+            let (next, changed) = optimize(current);
+            let LogicalPlan::WithCtes {
+                ctes: next_ctes, ..
+            } = &next
+            else {
+                panic!("expected WithCtes")
+            };
+            let LogicalPlan::Filter {
+                predicate: next_pred,
+                ..
+            } = &next_ctes[0].plan
+            else {
+                panic!("expected pushed filter on wide CTE")
+            };
+            assert!(expr_node_count(next_pred) <= MAX_CTE_PREDICATE_NODES);
+            current = next;
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        assert!(
+            converged,
+            "wide CTE filter pushdown did not reach a bounded fixed point"
+        );
+
+        // Projected wide CTE producer also respects the cumulative 128-node budget.
+        let base = crate::test_utils::scan("wide", &col_refs);
+        let base_proj = LogicalPlan::Project {
+            schema: base.schema(),
+            input: Box::new(base),
+            exprs: cols.iter().map(col).collect(),
+        };
+        let proj_schema = base_proj.schema();
+        let proj_c1 = cols
+            .iter()
+            .map(|c| col(c).eq(lit(1i64)))
+            .reduce(Expr::and)
+            .unwrap();
+        let proj_c2 = cols
+            .iter()
+            .map(|c| col(c).eq(lit(2i64)))
+            .reduce(Expr::and)
+            .unwrap();
+        let consumer = || LogicalPlan::Project {
+            input: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: proj_schema.clone(),
+            }),
+            exprs: cols.iter().map(col).collect(),
+            schema: proj_schema.clone(),
+        };
+        let mut proj_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: base_proj,
+            }],
+            body: Box::new(LogicalPlan::Union {
+                inputs: vec![filter(consumer(), proj_c1), filter(consumer(), proj_c2)],
+                all: true,
+                schema: proj_schema,
+            }),
+        };
+        let mut proj_converged = false;
+        for _ in 0..8 {
+            let (next, changed) = optimize(proj_plan);
+            let LogicalPlan::WithCtes {
+                ctes: next_ctes, ..
+            } = &next
+            else {
+                panic!("expected WithCtes")
+            };
+            assert!(
+                super::super::predicate_pushdown::existing_filter_nodes(&next_ctes[0].plan)
+                    <= MAX_CTE_PREDICATE_NODES
+            );
+            proj_plan = next;
+            if !changed {
+                proj_converged = true;
+                break;
+            }
+        }
+        assert!(proj_converged);
+
+        // Computed projections expanding node count stay within the 128-node post-substitution
+        // budget.
+        let comp_cols: Vec<String> = (0..30).map(|i| format!("c{i}")).collect();
+        let comp_refs: Vec<&str> = comp_cols.iter().map(String::as_str).collect();
+        let comp_proj = project(
+            crate::test_utils::scan("comp", &comp_refs),
+            comp_cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                })
+                .collect(),
+        );
+        let comp_schema = comp_proj.schema();
+        let comp_pred = (0..30)
+            .map(|i| col(format!("x{i}")).eq(lit(1i64)))
+            .reduce(Expr::and)
+            .unwrap();
+        let mut comp_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: comp_proj,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: comp_schema,
+                },
+                comp_pred,
+            )),
+        };
+        let mut comp_converged = false;
+        for _ in 0..8 {
+            let (next, changed) = SharedCteFilters.optimize(comp_plan).unwrap();
+            let LogicalPlan::WithCtes {
+                ctes: next_ctes, ..
+            } = &next
+            else {
+                panic!("expected WithCtes")
+            };
+            assert!(
+                super::super::predicate_pushdown::existing_filter_nodes(&next_ctes[0].plan)
+                    <= MAX_CTE_PREDICATE_NODES
+            );
+            comp_plan = next;
+            if !changed {
+                comp_converged = true;
+                break;
+            }
+        }
+        assert!(comp_converged);
+
+        // Single oversized OR predicate expanding past 128 nodes (119 -> 179) must not bypass the
+        // 128-node CTE cap under PredicatePushdown's 256-node substitution limit.
+        let comp_or_proj = project(
+            crate::test_utils::scan("comp_or", &comp_refs),
+            comp_cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                })
+                .collect(),
+        );
+        let comp_or_schema = comp_or_proj.schema();
+        let comp_or_pred = (0..30)
+            .map(|i| col(format!("x{i}")).eq(lit(1i64)))
+            .reduce(Expr::or)
+            .unwrap();
+        let comp_or_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: comp_or_proj,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: comp_or_schema,
+                },
+                comp_or_pred,
+            )),
+        };
+        let comp_or_opt = crate::Optimizer::new().optimize(comp_or_plan).unwrap();
+        let LogicalPlan::WithCtes { ctes: or_ctes, .. } = &comp_or_opt else {
+            panic!("expected WithCtes")
+        };
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&or_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // Grouped Aggregate wrapping the 30-column COALESCE projection also respects the 128-node
+        // post-substitution CTE budget.
+        let agg_proj = project(
+            crate::test_utils::scan("comp_agg", &comp_refs),
+            comp_cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                })
+                .collect(),
+        );
+        let agg_schema = agg_proj.schema();
+        let agg_cte = LogicalPlan::Aggregate {
+            input: Box::new(agg_proj),
+            group_exprs: (0..30).map(|i| col(format!("x{i}"))).collect(),
+            aggr_exprs: vec![],
+            default_groups: vec![],
+            schema: agg_schema.clone(),
+        };
+        let agg_or_pred = (0..30)
+            .map(|i| col(format!("x{i}")).eq(lit(1i64)))
+            .reduce(Expr::or)
+            .unwrap();
+        let agg_or_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: agg_cte,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: agg_schema,
+                },
+                agg_or_pred,
+            )),
+        };
+        let agg_or_opt = crate::Optimizer::new().optimize(agg_or_plan).unwrap();
+        let LogicalPlan::WithCtes { ctes: agg_ctes, .. } = &agg_or_opt else {
+            panic!("expected WithCtes")
+        };
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&agg_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // Invariant Expand between grouped Aggregate and COALESCE Project must not bypass the
+        // post-substitution CTE budget.
+        let exp_proj = project(
+            crate::test_utils::scan("comp_exp", &comp_refs),
+            comp_cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                })
+                .collect(),
+        );
+        let exp_schema = exp_proj.schema();
+        let exp_row: Vec<Expr> = (0..30).map(|i| col(format!("x{i}"))).collect();
+        let exp_cte = LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::Expand {
+                input: Box::new(exp_proj),
+                projections: vec![exp_row.clone(), exp_row],
+                schema: exp_schema.clone(),
+            }),
+            group_exprs: (0..30).map(|i| col(format!("x{i}"))).collect(),
+            aggr_exprs: vec![],
+            default_groups: vec![],
+            schema: exp_schema.clone(),
+        };
+        let exp_or_pred = (0..30)
+            .map(|i| col(format!("x{i}")).eq(lit(1i64)))
+            .reduce(Expr::or)
+            .unwrap();
+        let exp_or_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: exp_cte,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: exp_schema,
+                },
+                exp_or_pred,
+            )),
+        };
+        let exp_or_opt = crate::Optimizer::new().optimize(exp_or_plan).unwrap();
+        let LogicalPlan::WithCtes { ctes: exp_ctes, .. } = &exp_or_opt else {
+            panic!("expected WithCtes")
+        };
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&exp_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // Join over COALESCE Project also enforces the post-substitution CTE budget.
+        let join_proj = project(
+            crate::test_utils::scan("comp_jl", &comp_refs),
+            comp_cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                })
+                .collect(),
+        );
+        let join_rhs = crate::test_utils::scan("comp_jr", &["rk"]);
+        let join_schema = join_proj.schema().merge(&join_rhs.schema());
+        let join_cte = LogicalPlan::Join {
+            left: Box::new(join_proj),
+            right: Box::new(join_rhs),
+            join_type: goose_ir::JoinType::Inner,
+            on: vec![(col("x0"), col("rk"))],
+            filter: None,
+            schema: join_schema.clone(),
+        };
+        let join_or_pred = (0..30)
+            .map(|i| col(format!("x{i}")).eq(lit(1i64)))
+            .reduce(Expr::or)
+            .unwrap();
+        let join_or_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: join_cte,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: join_schema,
+                },
+                join_or_pred,
+            )),
+        };
+        let join_or_opt = crate::Optimizer::new().optimize(join_or_plan).unwrap();
+        let LogicalPlan::WithCtes {
+            ctes: join_ctes, ..
+        } = &join_or_opt
+        else {
+            panic!("expected WithCtes")
+        };
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&join_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // Mixed-side OR over Join charges both the retained OR above the join and the pushed
+        // side predicates, and oversized multi-thousand-arm ORs short-circuit immediately.
+        let mixed_l_cols: Vec<String> = (0..12).map(|i| format!("l{i}")).collect();
+        let mixed_r_cols: Vec<String> = (0..12).map(|i| format!("r{i}")).collect();
+        let mixed_l_refs: Vec<&str> = mixed_l_cols.iter().map(String::as_str).collect();
+        let mixed_r_refs: Vec<&str> = mixed_r_cols.iter().map(String::as_str).collect();
+        let mixed_l = crate::test_utils::scan("ml", &mixed_l_refs);
+        let mixed_r = crate::test_utils::scan("mr", &mixed_r_refs);
+        let mixed_schema = mixed_l.schema().merge(&mixed_r.schema());
+        let mixed_cte = LogicalPlan::Join {
+            left: Box::new(mixed_l),
+            right: Box::new(mixed_r),
+            join_type: goose_ir::JoinType::Inner,
+            on: vec![(col("l0"), col("r0"))],
+            filter: None,
+            schema: mixed_schema.clone(),
+        };
+        let mixed_or = (0..12)
+            .map(|i| {
+                col(format!("l{i}"))
+                    .eq(lit(1i64))
+                    .and(col(format!("r{i}")).eq(lit(1i64)))
+            })
+            .reduce(Expr::or)
+            .unwrap();
+        let mixed_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: mixed_cte.clone(),
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: mixed_schema.clone(),
+                },
+                mixed_or,
+            )),
+        };
+        let mixed_opt = crate::Optimizer::new().optimize(mixed_plan).unwrap();
+        let LogicalPlan::WithCtes {
+            ctes: mixed_ctes, ..
+        } = &mixed_opt
+        else {
+            panic!("expected WithCtes")
+        };
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&mixed_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // Oversized 2,000-arm mixed-side OR short-circuits immediately in O(1) without quadratic
+        // side-predicate deduplication.
+        let huge_or = (0..2000_i64)
+            .map(|i| col("l0").eq(lit(i)).and(col("r0").eq(lit(i))))
+            .reduce(Expr::or)
+            .unwrap();
+        let huge_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: mixed_cte,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: mixed_schema,
+                },
+                huge_or,
+            )),
+        };
+        let (huge_out, _) = SharedCteFilters.optimize(huge_plan).unwrap();
+        let LogicalPlan::WithCtes {
+            ctes: huge_ctes, ..
+        } = &huge_out
+        else {
+            panic!("expected WithCtes")
+        };
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&huge_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // Prunable Expand `[(0, x0..x29), (1, NULL..NULL)]` over COALESCE Project enforces the
+        // 128-node cap even after `gid = 0` prunes the second alternative.
+        let prune_proj = project(
+            crate::test_utils::scan("comp_prune", &comp_refs),
+            comp_cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                })
+                .collect(),
+        );
+        let mut prune_fields = vec![goose_ir::Field::new(
+            "gid",
+            goose_ir::DataType::Int64,
+            false,
+        )];
+        prune_fields.extend(
+            prune_proj
+                .schema()
+                .fields
+                .iter()
+                .map(|f| goose_ir::Field::new(f.name.clone(), f.data_type.clone(), true)),
+        );
+        let prune_schema = goose_ir::Schema::new(prune_fields);
+        let mut alt0 = vec![lit(0i64)];
+        alt0.extend((0..30).map(|i| col(format!("x{i}"))));
+        let mut alt1 = vec![lit(1i64)];
+        alt1.extend((0..30).map(|_| lit(goose_ir::ScalarValue::Null(goose_ir::DataType::Int64))));
+        let prune_projections = vec![alt0, alt1];
+        assert!(
+            goose_ir::plan::validate_expand_schema(
+                &prune_proj.schema(),
+                &prune_projections,
+                &prune_schema
+            )
+            .is_ok()
+        );
+        let prune_cte = LogicalPlan::Expand {
+            input: Box::new(prune_proj.clone()),
+            projections: prune_projections.clone(),
+            schema: prune_schema.clone(),
+        };
+        let prune_or = (0..30)
+            .map(|i| col(format!("x{i}")).eq(lit(1i64)))
+            .reduce(Expr::or)
+            .unwrap();
+        let prune_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: prune_cte,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: prune_schema.clone(),
+                },
+                col("gid").eq(lit(0i64)).and(prune_or),
+            )),
+        };
+        let prune_opt = crate::Optimizer::new().optimize(prune_plan).unwrap();
+        let LogicalPlan::WithCtes {
+            ctes: prune_ctes, ..
+        } = &prune_opt
+        else {
+            panic!("expected WithCtes")
+        };
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&prune_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // Positive check: small predicate (`gid = 0 AND x0 = 1`) genuinely prunes the
+        // dead Expand alternative (2 -> 1) and pushes the surviving filter into Expand's child.
+        let small_prune_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: LogicalPlan::Expand {
+                    input: Box::new(prune_proj),
+                    projections: prune_projections,
+                    schema: prune_schema.clone(),
+                },
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: prune_schema,
+                },
+                col("gid").eq(lit(0i64)).and(col("x0").eq(lit(1i64))),
+            )),
+        };
+        let small_prune_opt = crate::Optimizer::new().optimize(small_prune_plan).unwrap();
+        let LogicalPlan::WithCtes {
+            ctes: small_ctes, ..
+        } = &small_prune_opt
+        else {
+            panic!("expected WithCtes")
+        };
+        let small_str = format!("{}", small_ctes[0].plan);
+        assert!(
+            small_str.contains("Expand: 1 grouping sets"),
+            "pruning should drop dead Expand alternative (2 -> 1): {small_str}"
+        );
+        assert!(
+            small_str.contains("filters=[(COALESCE(c0, 0) = 1)]"),
+            "surviving predicate should push below Expand into scan: {small_str}"
+        );
+
+        // Nested WithCtes inside a materialized CTE enforces the 128-node budget through body.
+        let nested_scan = LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+            "nested_t",
+            goose_ir::Schema::new(
+                (0..30)
+                    .map(|i| goose_ir::Field::new(format!("s{i}"), goose_ir::DataType::Utf8, true))
+                    .collect(),
+            ),
+        ));
+        let nested_scan_schema = nested_scan.schema();
+        let nested_proj = project(
+            LogicalPlan::CteRef {
+                id: 2,
+                schema: nested_scan_schema,
+            },
+            (0..30)
+                .map(|i| {
+                    goose_ir::try_cast(col(format!("s{i}")), goose_ir::DataType::Int64)
+                        .alias(format!("x{i}"))
+                })
+                .collect(),
+        );
+        let nested_schema = nested_proj.schema();
+        let nested_or = (0..30)
+            .map(|i| col(format!("x{i}")).eq(lit(1i64)))
+            .reduce(Expr::or)
+            .unwrap();
+        let nested_cte_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: LogicalPlan::WithCtes {
+                    ctes: vec![CteDef {
+                        id: 2,
+                        materialized: true,
+                        plan: nested_scan,
+                    }],
+                    body: Box::new(nested_proj),
+                },
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: nested_schema,
+                },
+                nested_or,
+            )),
+        };
+        let (nested_shared, _) = SharedCteFilters.optimize(nested_cte_plan.clone()).unwrap();
+        let LogicalPlan::WithCtes {
+            ctes: shared_ctes, ..
+        } = &nested_shared
+        else {
+            panic!("expected WithCtes")
+        };
+        let LogicalPlan::WithCtes {
+            body: shared_body, ..
+        } = &shared_ctes[0].plan
+        else {
+            panic!("expected nested WithCtes: {}", shared_ctes[0].plan)
+        };
+        assert_eq!(
+            super::super::predicate_pushdown::existing_filter_nodes(shared_body),
+            0,
+            "119->149 node expansion through nested WithCtes.body must be rejected"
+        );
+        let nested_opt = crate::Optimizer::new().optimize(nested_cte_plan).unwrap();
+        let LogicalPlan::WithCtes {
+            ctes: nested_ctes, ..
+        } = &nested_opt
+        else {
+            panic!("expected WithCtes")
+        };
+        let LogicalPlan::WithCtes {
+            body: inner_body, ..
+        } = &nested_ctes[0].plan
+        else {
+            panic!("expected nested WithCtes: {}", nested_ctes[0].plan)
+        };
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(inner_body)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&nested_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // Shared CTE over an inner join converges without duplicating ON/residual predicates.
+        let jl = LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+            "jl",
+            goose_ir::Schema::new(vec![
+                goose_ir::Field::new("a", goose_ir::DataType::Int64, true).with_qualifier("jl"),
+                goose_ir::Field::new("x", goose_ir::DataType::Int64, true).with_qualifier("jl"),
+            ]),
+        ));
+        let jr = LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+            "jr",
+            goose_ir::Schema::new(vec![
+                goose_ir::Field::new("b", goose_ir::DataType::Int64, true).with_qualifier("jr"),
+                goose_ir::Field::new("y", goose_ir::DataType::Int64, true).with_qualifier("jr"),
+            ]),
+        ));
+        let j_plan = crate::test_utils::inner_join(
+            jl,
+            jr,
+            vec![(
+                goose_ir::qualified_col("jl", "a"),
+                goose_ir::qualified_col("jr", "b"),
+            )],
+        );
+        let j_schema = j_plan.schema();
+        let j_cte_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: j_plan,
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: j_schema,
+                },
+                col("x").lt(col("y")).and(col("a").eq(col("b"))),
+            )),
+        };
+        crate::assert_converges(&j_cte_plan);
+        let j_opt = crate::Optimizer::new().optimize(j_cte_plan).unwrap();
+        let LogicalPlan::WithCtes { ctes: j_ctes, .. } = &j_opt else {
+            panic!("expected WithCtes")
+        };
+        let LogicalPlan::Join {
+            on,
+            filter: join_filter,
+            ..
+        } = &j_ctes[0].plan
+        else {
+            panic!("expected Join: {}", j_ctes[0].plan)
+        };
+        assert_eq!(on.len(), 1, "must not duplicate existing equijoin key");
+        let filt_conj = join_filter
+            .as_ref()
+            .map(|f| goose_ir::split_conjunction(f.clone()).len())
+            .unwrap_or(0);
+        assert_eq!(filt_conj, 1, "must not duplicate promoted join residual");
+        assert!(
+            super::super::predicate_pushdown::existing_filter_nodes(&j_ctes[0].plan)
+                <= MAX_CTE_PREDICATE_NODES
+        );
+
+        // UNION ALL CTE producer enforces the cumulative 128-node cap independently per branch.
+        let u_left = crate::test_utils::scan("u_left", &col_refs);
+        let u_right = crate::test_utils::scan("u_right", &col_refs);
+        let u_schema = u_left.schema();
+        let u_pred = cols
+            .iter()
+            .map(|c| col(c).eq(lit(1i64)))
+            .reduce(Expr::and)
+            .unwrap();
+        let mut union_plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: true,
+                plan: LogicalPlan::Union {
+                    inputs: vec![u_left, u_right],
+                    all: true,
+                    schema: u_schema.clone(),
+                },
+            }],
+            body: Box::new(filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: u_schema,
+                },
+                u_pred,
+            )),
+        };
+        let mut union_converged = false;
+        for _ in 0..8 {
+            let (next, changed) = SharedCteFilters.optimize(union_plan).unwrap();
+            let LogicalPlan::WithCtes {
+                ctes: next_ctes, ..
+            } = &next
+            else {
+                panic!("expected WithCtes")
+            };
+            assert!(
+                super::super::predicate_pushdown::existing_filter_nodes(&next_ctes[0].plan)
+                    <= MAX_CTE_PREDICATE_NODES
+            );
+            union_plan = next;
+            if !changed {
+                union_converged = true;
+                break;
+            }
+        }
+        assert!(union_converged);
     }
 }

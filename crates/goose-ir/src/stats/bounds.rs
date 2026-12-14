@@ -21,6 +21,8 @@ use crate::Expr;
 use crate::ScalarValue;
 use crate::Schema;
 use crate::domain::ProvenDomain;
+use crate::properties::MAX_DOMAIN_RANGES;
+use crate::properties::widen_domain;
 use crate::split_conjunction;
 
 #[stacksafe]
@@ -75,9 +77,10 @@ pub fn scan_bounds(expr: &Expr, schema: &Schema) -> Vec<Expr> {
                 };
             }
             if let Some((i, d)) = ProvenDomain::from_predicate(&term, schema) {
+                let d = widen_domain(d, MAX_DOMAIN_RANGES);
                 ranges
                     .entry(i)
-                    .and_modify(|a| *a = a.intersect(&d))
+                    .and_modify(|a| *a = widen_domain(a.intersect(&d), MAX_DOMAIN_RANGES))
                     .or_insert(d);
             }
         }
@@ -86,7 +89,7 @@ pub fn scan_bounds(expr: &Expr, schema: &Schema) -> Vec<Expr> {
                 let Some(b) = ranges.get(key) else {
                     return false;
                 };
-                *a = a.union(b);
+                *a = widen_domain(a.union(b), MAX_DOMAIN_RANGES);
                 true
             });
         } else {
@@ -102,7 +105,9 @@ pub fn scan_bounds(expr: &Expr, schema: &Schema) -> Vec<Expr> {
             continue;
         }
         let all = ProvenDomain::all(domain.data_type().clone());
-        let col = crate::col_ref(&schema.fields[idx]);
+        let Some(col) = crate::properties::resolved_col_ref(schema, idx) else {
+            continue;
+        };
         if let Some(v) = first.start().value()
             && first.start() != all.ranges()[0].start()
         {

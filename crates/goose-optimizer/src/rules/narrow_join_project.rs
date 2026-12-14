@@ -549,6 +549,7 @@ fn try_narrow_side(
     }
 
     let mut candidates: Vec<Candidate> = Vec::new();
+    let mut by_expr = HashMap::<_, usize>::new();
     for (proj_idx, expr) in exprs.iter().enumerate() {
         let (inner, alias_name) = unwrap_alias(expr);
         let is_non_trivial = !matches!(inner, Expr::Column { .. } | Expr::Literal(_));
@@ -572,11 +573,13 @@ fn try_narrow_side(
             None
         };
         if let Some(out_field) = out_field {
-            if let Some(existing) = candidates.iter_mut().find(|c| c.inner == *inner) {
-                existing
+            let key = super::bindings::ExprKey::new(inner, target_schema)?;
+            if let Some(&i) = by_expr.get(&key) {
+                candidates[i]
                     .proj_indices
                     .push((proj_idx, alias_name.map(str::to_string)));
             } else {
+                by_expr.insert(key, candidates.len());
                 candidates.push(Candidate {
                     inner: inner.clone(),
                     out_field,
@@ -661,7 +664,7 @@ fn try_narrow_side(
     let mut new_target_fields = Vec::with_capacity(new_target_exprs.capacity());
     for (slot, field) in target_schema.fields.iter().enumerate() {
         if !freed_slots.contains(&slot) {
-            new_target_exprs.push(col_ref(field));
+            new_target_exprs.push(super::bindings::resolved_col_ref(target_schema, slot)?);
             new_target_fields.push(field.clone());
         }
     }

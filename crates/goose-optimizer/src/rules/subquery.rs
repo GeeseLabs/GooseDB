@@ -22,6 +22,7 @@ mod lift;
 mod quantified;
 mod window;
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -36,6 +37,8 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
+use goose_ir::properties::SchemaSlotIndex;
+use goose_ir::properties::resolved_col_ref;
 use goose_ir::transform_expr_up;
 
 use super::bindings::substitute_by_key;
@@ -102,8 +105,8 @@ enum Kind {
 struct Pulled {
     plan: LogicalPlan,
     predicates: Vec<Expr>,
-    // Values a formerly global aggregate would have produced for an empty correlated group.
-    empty: Option<HashMap<ColumnKey, Expr>>,
+    // Empty-group values in plan output order, including hidden binding keys.
+    empty: Option<Vec<Expr>>,
     // A scalar aggregate produces one row per domain, even if HAVING rejects it.
     // Keep an existence flag to distinguish a rejected actual group from an absent group.
     valid: Option<Expr>,
@@ -185,20 +188,132 @@ fn substitute(expr: Expr, replacements: &HashMap<ColumnKey, Expr>) -> Result<Exp
     Ok(substitute_by_key(expr, replacements, true))
 }
 
+// A missing ID can resolve by qualifier to one of several same-named fields.
+// Keep the original input layout through both projection and substitution.
+struct InnerColumns<'a> {
+    source: SchemaSlotIndex<'a>,
+    replacements: HashMap<usize, Expr>,
+}
+
+impl<'a> InnerColumns<'a> {
+    fn new(schema: &'a Schema) -> Self {
+        Self {
+            source: SchemaSlotIndex::new(schema),
+            replacements: HashMap::new(),
+        }
+    }
+
+    fn slot(&self, e: &Expr) -> Option<usize> {
+        match e {
+            Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } => self.source.resolve_column(*id, qualifier.as_deref(), name),
+            _ => None,
+        }
+    }
+
+    fn required<'e>(
+        &self,
+        exprs: impl IntoIterator<Item = &'e Expr>,
+    ) -> Result<BTreeSet<usize>, IrError> {
+        let mut slots = BTreeSet::new();
+        for expr in exprs {
+            if expr.any_expr(&mut |e| {
+                if let Some(i) = self.slot(e) {
+                    slots.insert(i);
+                    false
+                } else {
+                    matches!(e, Expr::Column { .. })
+                }
+            }) {
+                return Err(IrError::invalid_plan("Missing inner subquery column"));
+            }
+        }
+        Ok(slots)
+    }
+
+    fn column(&self, i: usize) -> Result<Expr, IrError> {
+        self.source
+            .resolved_col_ref(i)
+            .ok_or_else(|| IrError::invalid_plan("Ambiguous inner subquery column"))
+    }
+
+    fn substitute(&self, expr: Expr) -> Result<Expr, IrError> {
+        self.rebind(expr, |i| self.replacements.get(&i).cloned())
+    }
+
+    fn on_empty(&self, expr: Expr, defaults: &[Expr]) -> Result<Expr, IrError> {
+        self.rebind(expr, |i| defaults.get(i).cloned())
+    }
+
+    fn project_defaults(
+        &self,
+        empty: &mut Option<Vec<Expr>>,
+        exprs: &[Expr],
+    ) -> Result<(), IrError> {
+        if let Some(defaults) = empty {
+            *defaults = exprs
+                .iter()
+                .map(|e| self.on_empty(e.clone(), defaults))
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(())
+    }
+
+    fn rebind(
+        &self,
+        expr: Expr,
+        replacement: impl Fn(usize) -> Option<Expr>,
+    ) -> Result<Expr, IrError> {
+        Ok(transform_expr_up(expr, &mut |e| {
+            if !matches!(e, Expr::Column { .. }) {
+                return Ok(Transformed::no(e));
+            }
+            let replacement = self
+                .slot(&e)
+                .and_then(&replacement)
+                .ok_or_else(|| IrError::invalid_plan("Missing inner subquery column"))?;
+            Ok(Transformed::yes(replacement))
+        })?
+        .data)
+    }
+}
+
 fn bind_outer(expr: Expr) -> Result<Expr, IrError> {
+    bind_outer_in(expr, None)
+}
+
+fn bind_outer_in(expr: Expr, outer: Option<&Schema>) -> Result<Expr, IrError> {
     Ok(transform_expr_up(expr, &mut |mut e| match &mut e {
         Expr::OuterColumn {
             id,
+            qualifier,
             name,
             data_type,
             depth: 1,
             ..
-        } => Ok(Transformed::yes(col_with_id(
-            *id,
-            None,
-            std::mem::take(name),
-            std::mem::replace(data_type, DataType::Null),
-        ))),
+        } => {
+            let column = if let Some(schema) = outer {
+                schema
+                    .resolve_column(*id, qualifier.as_deref(), name)
+                    .and_then(|i| resolved_col_ref(schema, i))
+                    .ok_or_else(|| {
+                        IrError::invalid_plan("Missing or ambiguous outer subquery column")
+                    })?
+            } else {
+                // Even a bound ID may need qualified fallback on an ID-less input.
+                col_with_id(
+                    *id,
+                    qualifier.take(),
+                    std::mem::take(name),
+                    std::mem::replace(data_type, DataType::Null),
+                )
+            };
+            Ok(Transformed::yes(column))
+        }
         Expr::OuterColumn { depth, .. } if *depth > 1 => {
             *depth -= 1;
             Ok(Transformed::yes(e))
@@ -232,14 +347,17 @@ fn correlation_key(e: &Expr) -> Option<(Expr, BinaryOp, Expr)> {
 
 type CorrelationPredicates = (Vec<(Expr, Expr)>, Vec<Expr>);
 
-fn split_correlation_predicates(predicates: Vec<Expr>) -> Result<CorrelationPredicates, IrError> {
+fn split_correlation_predicates_in(
+    predicates: Vec<Expr>,
+    schema: &Schema,
+) -> Result<CorrelationPredicates, IrError> {
     let mut keys = Vec::new();
     let mut residual = Vec::new();
     for pred in predicates {
         if let Some((outer, BinaryOp::Eq, inner)) = correlation_key(&pred) {
-            keys.push((bind_outer(outer)?, inner));
+            keys.push((bind_outer_in(outer, Some(schema))?, inner));
         } else {
-            residual.push(bind_outer(pred)?);
+            residual.push(bind_outer_in(pred, Some(schema))?);
         }
     }
     Ok((keys, residual))
