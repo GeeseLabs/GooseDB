@@ -465,11 +465,7 @@ impl CatalogCache {
         let (LocationReader::Local(file), Some(len)) = (reader, len) else {
             return reader.root(location, len).map(Into::into);
         };
-        let version = || {
-            file.metadata()
-                .ok()
-                .and_then(|m| crate::caching::metadata_version(&m).ok())
-        };
+        let version = || file.version().ok();
         let Some(key) = version().filter(|k| k.0 == len && len >= (ROOT_SLOTS * ROOT_BYTES) as u64)
         else {
             return read_local_root(file, len).map(Into::into);

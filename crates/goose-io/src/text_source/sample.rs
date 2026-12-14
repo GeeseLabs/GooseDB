@@ -78,7 +78,7 @@ pub(super) fn sample_file(
         Some(AdmittedFile::open(path).map_err(|e| crate::local_access_error(path, e))?)
     };
     let record_limit = options.sample_size.div_ceil(samples).max(1);
-    // Unix metadata_version includes device, inode, size, nanosecond mtime and ctime.
+    // Unix versions include device, inode, size, nanosecond mtime and ctime.
     // A fresh open on every use still enforces access and detects atomic path replacement.
     let cache_key = local
         .as_ref()
@@ -87,9 +87,7 @@ pub(super) fn sample_file(
                 && goose_vector::ContainerMemory::current().is_none()
                 && options_fit(&entry.key, options)
         })
-        .and_then(|file| file.metadata().ok())
-        .filter(|m| m.is_file())
-        .and_then(|m| crate::caching::metadata_version(&m).ok())
+        .and_then(AdmittedFile::regular_file_version)
         .map(|version| SampleKey {
             path: entry.key.clone(),
             version,
@@ -155,10 +153,7 @@ pub(super) fn sample_file(
         infer_schema_from_sample(format, &sample, options, record_limit, truncated, document)?;
     if let (Some(cache), Some(key)) = (cache, cache_key)
         && fields_fit(&fields)
-        && std::fs::metadata(path)
-            .ok()
-            .and_then(|m| crate::caching::metadata_version(&m).ok())
-            == Some(key.version)
+        && crate::caching::file_version(path).ok() == Some(key.version)
     {
         let mut entries = cache.0.lock();
         entries.retain(|(k, _)| k != &key);

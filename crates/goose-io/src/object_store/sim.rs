@@ -224,10 +224,7 @@ impl SimulatedObjectStoreInner {
             self.cache.write().retain(|(p, _, _, _), _| p != path);
         }
         let fd = std::fs::File::open(path).map_err(|e| IoError::transport(e.to_string()))?;
-        let (_, stamp) = crate::caching::metadata_version(
-            &fd.metadata()
-                .map_err(|e| IoError::transport(e.to_string()))?,
-        )?;
+        let (_, stamp) = crate::caching::file_handle_version(&fd)?;
         let opened = PreadFile::from_file(Arc::new(fd))?;
         files.insert(path.into(), (stamp, opened.clone()));
         Ok((stamp, opened))

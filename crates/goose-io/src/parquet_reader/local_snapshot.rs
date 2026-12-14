@@ -82,11 +82,8 @@ impl ParquetListing {
         self.files
             .iter()
             .map(|file| {
-                let meta =
-                    std::fs::metadata(crate::local_path_from_location(&file.uri).ok()?).ok()?;
-                meta.is_file()
-                    .then(|| crate::caching::metadata_version(&meta).ok())
-                    .flatten()
+                let path = crate::local_path_from_location(&file.uri).ok()?;
+                crate::caching::regular_file_version(&path)
             })
             .collect()
     }
@@ -156,13 +153,11 @@ impl ParquetListing {
             });
             if bytes <= max_metadata_bytes()
                 && source.files.len() == versions.len()
-                && source.files.iter().zip(&versions).all(|(file, v)| {
-                    file.pread
-                        .as_ref()
-                        .and_then(|p| p.metadata().ok())
-                        .and_then(|m| crate::caching::metadata_version(&m).ok())
-                        == Some(*v)
-                })
+                && source
+                    .files
+                    .iter()
+                    .zip(&versions)
+                    .all(|(file, v)| file.pread.as_ref().and_then(|p| p.version().ok()) == Some(*v))
             {
                 let Some(charge) = goose_vector::ContainerMemory::try_retain_buffer(
                     goose_vector::ContainerMemory::current(),
