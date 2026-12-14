@@ -127,7 +127,7 @@ pub(super) fn conjunction_fraction(
                 let field = schema.field(index);
                 let literal = super::literal_domain(&term, &field.name).is_some();
                 if let Some((dist, previous)) = columns.get_mut(&index) {
-                    if !dist.supports(&condition, literal) {
+                    if !dist.supports(&condition) {
                         return None;
                     }
                     *previous = previous.intersect(&condition);
@@ -136,7 +136,7 @@ pub(super) fn conjunction_fraction(
                     let (stats, rows) = column_stats(field)?;
                     let mut dist = ColumnDistribution::new(stats, rows, field);
                     dist.literal = literal;
-                    if !dist.supports(&condition, literal) {
+                    if !dist.supports(&condition) {
                         return None;
                     }
                     columns.insert(index, (dist, condition));
@@ -271,11 +271,8 @@ impl ColumnDistribution {
         }
     }
 
-    fn supports(&self, d: &ProvenDomain, literal: bool) -> bool {
+    fn supports(&self, d: &ProvenDomain) -> bool {
         self.bounds.is_some()
-            || ((self.literal || literal)
-                && self.distinct.is_some()
-                && d.ranges().iter().all(|r| r.exact_point().is_some()))
             || self.observed.ranges().is_empty()
             || d.ranges().is_empty()
             || d.ranges() == ProvenDomain::all(d.data_type().clone()).ranges()
