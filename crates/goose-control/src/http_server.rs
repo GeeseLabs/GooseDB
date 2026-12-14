@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod discovery;
 mod jobs;
 mod query;
 
@@ -70,13 +71,6 @@ struct ClusterResponse {
     cluster: crate::ClusterSnapshot,
     cache: serde_json::Value,
     sandbox: SandboxPosture,
-}
-
-#[derive(Serialize)]
-struct TableResponse {
-    table: crate::TableRecord,
-    #[serde(flatten)]
-    maintenance: crate::TableMaintenanceReport,
 }
 
 #[derive(Serialize)]
@@ -548,10 +542,7 @@ async fn route_authorized_request(
     let admin = principal.scopes.contains("cluster:admin");
     let notebook_route =
         req.path == "/api/v1/notebooks" || req.path.starts_with("/api/v1/notebooks/");
-    let maintenance_table = req
-        .path
-        .strip_prefix("/api/v1/tables/")
-        .filter(|name| !name.is_empty() && !name.contains('/'));
+    let discovery = discovery::Route::parse(&req);
     if validate_workspace {
         if !principal.scopes.contains("query:read")
             && !principal.scopes.contains("workspace:override")
@@ -582,9 +573,7 @@ async fn route_authorized_request(
                 "PUT" | "DELETE" => "notebook:write",
                 _ => "notebook:read",
             }
-        } else if req.method == "GET"
-            && (req.path == "/api/v1/tables" || maintenance_table.is_some())
-        {
+        } else if discovery.is_some() {
             "query:read"
         } else if matches!(
             req.path.as_str(),
@@ -593,8 +582,8 @@ async fn route_authorized_request(
                 | "/api/v1/cluster/autoscaler"
                 | "/api/v1/cluster/reload"
         ) || worker_id.is_some()
-            || maintenance_table.is_some()
             || req.path == "/api/v1/tables"
+            || req.path.starts_with("/api/v1/tables/")
         {
             "cluster:admin"
         } else {
@@ -656,6 +645,13 @@ async fn route_authorized_request(
         {
             return req.api_error(&ControlError::invalid_sql("Invalid limit"));
         }
+        if req
+            .query
+            .get("offset")
+            .is_some_and(|raw| raw.parse::<usize>().is_err())
+        {
+            return HttpOut::error(&ControlError::invalid_sql("Invalid offset"));
+        }
     }
 
     if control.is_draining()
@@ -688,6 +684,9 @@ async fn route_authorized_request(
         scoped.principal = std::sync::Arc::new(principal);
         scoped
     };
+    if let Some(route) = discovery {
+        return route.respond(&req, request_control()).await;
+    }
     match (req.method.as_str(), req.path.as_str()) {
         _ if notebook_route => {
             let scoped = request_control();
@@ -708,40 +707,6 @@ async fn route_authorized_request(
                 },
             )
             .await
-        }
-        ("GET", path) if path == "/api/v1/tables" || maintenance_table.is_some() => {
-            let ctrl = request_control();
-            let table = maintenance_table.map(str::to_owned);
-            let timeout = request_timeout_ms(&req, None);
-            match spawn_checked("Catalog inspection failed", move || {
-                let _context = ctrl.global.enter();
-                let _tenant = ctrl.enter_tenant();
-                let _limits = ctrl.enter_inspection_limits(timeout);
-                let check_time = || {
-                    if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
-                        Err(ControlError::timeout("Catalog inspection timed out"))
-                    } else {
-                        Ok(())
-                    }
-                };
-                check_time()?;
-                let response = match table {
-                    Some(name) => {
-                        let details = ctrl.describe_catalog_table(&name);
-                        check_time()?;
-                        let (table, maintenance) = details?;
-                        HttpOut::json(200, &TableResponse { table, maintenance })
-                    }
-                    None => HttpOut::json(200, &ctrl.catalog_view()),
-                };
-                check_time()?;
-                Ok(response)
-            })
-            .await
-            {
-                Ok(response) => response,
-                Err(error) => HttpOut::error(&error),
-            }
         }
         ("POST", "/api/v1/cluster/reload") => {
             if !req.body.is_empty()

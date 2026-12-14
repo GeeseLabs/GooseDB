@@ -976,6 +976,14 @@ impl FuncRegistry {
         self.aggregates.get(&func)
     }
 
+    pub fn aggregates(&self) -> impl Iterator<Item = &AggregateDescriptor> {
+        self.aggregates.values()
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = &WindowDescriptor> {
+        self.windows.values()
+    }
+
     pub fn window(&self, func: WindowFunc) -> Option<&WindowDescriptor> {
         self.windows.get(&func)
     }
