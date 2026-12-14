@@ -28,6 +28,10 @@
   <a href="https://goosedb.org/zh/">中文文档</a>
 </p>
 
+<p align="center">
+  <img src="docs/public/under-construction.jpg" alt="GooseDB is Building Fast — Under Ultra-Fast Construction, Not Production-Ready Yet" width="760">
+</p>
+
 > [!WARNING]
 > **Under Ultra-Fast Construction — Not Production-Ready Yet**
 > GooseDB is evolving at an extremely fast pace. APIs, configuration schemas, storage formats, and cluster protocols may change without notice, and edge-case bugs are still being actively ironed out. Please use GooseDB for evaluation, benchmarking, and experimentation only — **do not deploy it to production workloads yet**.
