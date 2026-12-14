@@ -1293,12 +1293,16 @@ mod tests {
 
     #[test]
     fn streaming_partial_driver_cap_scales_with_memory_capacity() {
-        for (capacity, cap) in [
+        let cases: &[(Option<usize>, usize)] = &[
             (Some(256 << 20), 32 << 20),
+            (Some(2 << 30), 32 << 20),
+            #[cfg(target_pointer_width = "64")]
             (Some(8 << 30), 128 << 20),
+            #[cfg(target_pointer_width = "64")]
             (Some(16 << 30), 256 << 20),
             (None, 64 << 20),
-        ] {
+        ];
+        for &(capacity, cap) in cases {
             let _guard = goose_ir::GlobalContext::isolated()
                 .cgroup_memory_limit_bytes(capacity)
                 .build()

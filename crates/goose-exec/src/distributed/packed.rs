@@ -1644,6 +1644,7 @@ mod tests {
             );
         }
         assert_eq!(adaptive_stage_limit(0, 16, BLOCK, &unbounded), 0);
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(
             adaptive_stage_limit(REQUESTED, 64, BLOCK, &MemoryPool::new(4 << 30)),
             512 << 20

@@ -310,8 +310,9 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                 };
             let tight_memory_budget = bounded
                 && ctx.memory_pool.as_ref().is_some_and(|pool| {
-                    (pool.limit_bytes() as u64)
-                        < super::union::union_parallel_extra_budget_cap() * 4
+                    let threshold =
+                        super::union::union_parallel_extra_budget_cap().min(64 << 20) * 4;
+                    (pool.limit_bytes() as u64) < threshold
                 });
             let parallel_sink_ok = !has_limit
                 && !tight_memory_budget

@@ -1010,12 +1010,16 @@ impl WorkerInbox {
 
 #[test]
 fn soft_hot_limit_scales_with_memory_capacity() {
-    for (capacity, cap) in [
+    let cases: &[(Option<usize>, usize)] = &[
         (Some(256 << 20), 64 << 20),
+        (Some(1 << 30), 128 << 20),
+        #[cfg(target_pointer_width = "64")]
         (Some(4 << 30), 512 << 20),
+        #[cfg(target_pointer_width = "64")]
         (Some(16 << 30), 1024 << 20),
         (None, 256 << 20),
-    ] {
+    ];
+    for &(capacity, cap) in cases {
         let _guard = goose_ir::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(capacity)
             .build()
