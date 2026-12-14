@@ -25,6 +25,7 @@ use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 use goose_ir::transform_plan_up;
 
+use super::bindings::total;
 use crate::OptimizerRule;
 
 /// Evaluates constant expressions via 1-row `FuncRegistry` evaluation and simplifies
@@ -138,15 +139,30 @@ fn fold_boolean_identity(
     }
     if matches!(left, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb)
         || (matches!(right, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb)
-            && goose_function::expr_is_infallible(left, Some(schema)))
+            && total(left, schema))
     {
         return Some(Expr::Literal(ScalarValue::Boolean(absorb)));
     }
     None
 }
 
-// Preserve left-to-right short circuiting through De Morgan's laws. BETWEEN
-// evaluates both comparisons and applies its negation to the combined result.
+// A filter can split AND and drop NULL rows before evaluating the right
+// operand. Check the whole logical subtree once before applying De Morgan.
+fn can_push_not(inner: &Expr, schema: &Schema) -> bool {
+    match inner {
+        Expr::BinaryExpr {
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        } => total(inner, schema),
+        Expr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => total(expr, schema),
+        _ => true,
+    }
+}
+
 #[stacksafe::stacksafe]
 fn push_not(inner: &mut Expr) -> Option<Expr> {
     use BinaryOp::*;
@@ -289,6 +305,7 @@ fn simplify(
                             ..
                         }
                     ))
+                    && can_push_not(expr, schema)
                     && let Some(result) = push_not(expr)
                 {
                     return Ok(Transformed::yes(result));
@@ -301,13 +318,24 @@ fn simplify(
                 else_expr,
                 data_type,
             } => {
-                let before = when_then.len();
-                when_then.retain(|(when, _)| {
+                // Exposing a fallible scalar AND can split it into filters
+                // that skip evaluation on NULL rows.
+                let reachable = |(when, _): &(Expr, Expr)| {
                     !matches!(
                         when,
                         Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_))
                     )
-                });
+                };
+                let survivor = match when_then.iter().find(|arm| reachable(arm)) {
+                    Some((Expr::Literal(ScalarValue::Boolean(true)), result)) => Some(result),
+                    None => else_expr.as_deref(),
+                    _ => None,
+                };
+                if survivor.is_some_and(|e| !total(e, schema)) {
+                    return Ok(Transformed::no(node));
+                }
+                let before = when_then.len();
+                when_then.retain(reachable);
                 if let Some(i) = when_then
                     .iter()
                     .position(|(when, _)| matches!(when, Expr::Literal(ScalarValue::Boolean(true))))
@@ -357,7 +385,10 @@ fn simplify(
                         data_type.clone(),
                     ))));
                 }
-                if args.len() == 1 && args[0].data_type(schema).is_ok_and(|t| t == *data_type) {
+                if args.len() == 1
+                    && total(&args[0], schema)
+                    && args[0].data_type(schema).is_ok_and(|t| t == *data_type)
+                {
                     return Ok(Transformed::yes(args[0].take()));
                 }
                 let changed = before != args.len();

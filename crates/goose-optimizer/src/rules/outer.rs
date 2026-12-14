@@ -185,7 +185,8 @@ fn safe_on_padding(expr: &Expr, schema: &Schema, side: &dyn Fn(&Expr) -> bool) -
                 (ScalarFunc::Lower | ScalarFunc::Upper, [_])
                     | (ScalarFunc::ConcatStrict | ScalarFunc::Like, [_, _])
             )
-            && strict(&args[0], side)
+            && (strict(&args[0], side)
+                || (*func == ScalarFunc::ConcatStrict && strict(&args[1], side)))
             && args.iter().all(|arg| total(arg, schema))
         {
             return Transformed::yes(Expr::Literal(ScalarValue::Null(data_type.clone())));

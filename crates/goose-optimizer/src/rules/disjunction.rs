@@ -126,20 +126,20 @@ fn fold_chain(left: &Expr, right: &Expr, schema: &Schema) -> Option<Expr> {
     let mut lists = HashMap::new();
     let mut output = Vec::with_capacity(arms.len());
     for arm in arms {
+        // Factoring a newly formed IN out of another arm could skip
+        // evaluation of that arm, even if no equality moved across it.
+        if !total(arm, schema) {
+            return None;
+        }
         if let Some((key, values)) = equality_terms(arm, schema) {
             let (i, initial) = *first.entry(key).or_insert((output.len(), values));
             if i < output.len() {
-                let (_, list) = lists.entry(i).or_insert_with(|| (key, initial.to_vec()));
-                for value in values {
-                    if !list.contains(value) {
-                        list.push(value.clone());
-                    }
-                }
+                let (_, list) = lists
+                    .entry(i)
+                    .or_insert_with(|| (key, initial.iter().collect::<Vec<_>>()));
+                list.extend(values);
                 continue;
             }
-        } else if !total(arm, schema) {
-            // A later TRUE cannot move ahead of an expression that might fail.
-            first.clear();
         }
         output.push(arm);
     }
@@ -151,6 +151,12 @@ fn fold_chain(left: &Expr, right: &Expr, schema: &Schema) -> Option<Expr> {
     let mut result = Vec::with_capacity(output.len());
     for (i, arm) in output.into_iter().enumerate() {
         if let Some((key, list)) = lists.remove(&i) {
+            let mut seen = HashSet::new();
+            let list = list
+                .into_iter()
+                .filter(|v| seen.insert(*v))
+                .cloned()
+                .collect();
             let candidate = Expr::InList {
                 expr: Box::new(key.clone()),
                 list,
@@ -330,14 +336,18 @@ mod tests {
         assert!(fold_chain(&list, &other, &schema).is_none());
         let fallible = goose_ir::cast(col("b"), DataType::Int8).eq(lit(1i64));
         assert!(fold_chain(&first.clone().or(fallible.clone()), &last, &schema).is_none());
-        assert_eq!(
+        assert!(
             fold_chain(
-                &fallible.clone(),
-                &first.or(other.clone()).or(last),
+                &fallible,
+                &first.clone().or(other).or(last.clone()),
                 &schema
             )
-            .unwrap(),
-            fallible.or(list).or(other)
+            .is_none()
+        );
+        assert!(fold_chain(&first.clone().or(last.clone()), &fallible, &schema).is_none());
+        assert_eq!(
+            fold_chain(&first, &last.or(first.clone()), &schema),
+            Some(list)
         );
     }
 }

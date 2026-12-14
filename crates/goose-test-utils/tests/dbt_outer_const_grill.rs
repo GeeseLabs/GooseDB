@@ -112,14 +112,44 @@ fn unmatched_row_still_evaluates_fallible_case_condition() {
     }
     let sql = "SELECT l.id FROM l LEFT JOIN r ON l.id = r.id
         WHERE CASE WHEN CAST(l.txt AS INTEGER) > 0 THEN r.id > 0 ELSE FALSE END";
+    assert_bad_cast(&ctx, sql);
+}
+
+#[test]
+fn boolean_rewrites_preserve_scalar_cast_errors() {
+    use ScalarValue::*;
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("txt", DataType::Utf8, false),
+        Field::new("x", DataType::Int64, false),
+    ]);
+    let batch = row_batch(
+        &schema,
+        &[
+            vec![Null(DataType::Boolean)],
+            vec![Utf8("bad".into())],
+            vec![Int64(3)],
+        ],
+    );
+    ctx.register_memory("t", schema, vec![batch]);
+    for predicate in [
+        "NOT (flag OR CAST(txt AS INTEGER) = 0)",
+        "CASE WHEN TRUE THEN flag AND CAST(txt AS INTEGER) = 0 ELSE FALSE END",
+        "COALESCE(NULL, flag AND CAST(txt AS INTEGER) = 0)",
+        "x = 1 OR (x = 2 OR (CAST(txt AS INTEGER) > 0 AND x IN (1, 2)))",
+    ] {
+        assert_bad_cast(&ctx, &format!("SELECT x FROM t WHERE {predicate}"));
+    }
+}
+
+fn assert_bad_cast(ctx: &SessionContext, sql: &str) {
     let query = ctx.fixture_query(sql).unwrap();
-    let error = query
-        .collect()
-        .expect_err("unmatched row must evaluate the cast");
+    let error = query.collect().expect_err(sql);
     let message = format!("{error:?}");
     assert!(
         message.contains("cast") && message.contains("bad"),
-        "{message}"
+        "{sql}: {message}"
     );
 }
 
@@ -157,6 +187,7 @@ fn shared_names_and_renamed_outputs_reject_only_null_extended_rows() {
         "COALESCE(s, NULL) = 'active'",
         "TRY_CAST(s AS BIGINT) = 42",
         "s || '!' = 'active!'",
+        "'prefix' || s = 'prefixactive'",
         "NOT (s = 'active')",
         "CASE WHEN s = 'active' THEN TRUE ELSE FALSE END",
     ] {

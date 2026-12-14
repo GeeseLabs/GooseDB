@@ -326,7 +326,13 @@ fn empty(schema: Schema) -> LogicalPlan {
 // surviving branch was originally a different input.
 fn align(input: &mut LogicalPlan, schema: &Schema) -> Option<LogicalPlan> {
     let source = input.schema();
-    if source == *schema {
+    if source.len() == schema.len()
+        && source
+            .fields
+            .iter()
+            .zip(&schema.fields)
+            .all(|(branch, output)| branch == output && branch.qualifier == output.qualifier)
+    {
         return Some(input.take());
     }
     if !schemas_type_compatible(&source, schema) {
@@ -1008,6 +1014,25 @@ mod tests {
             exprs: vec![goose_ir::lit(1i64) / goose_ir::lit(0i64)],
         };
         assert!(!is_empty(&run(Inner, zero, failing)));
+    }
+
+    #[test]
+    fn union_alignment_preserves_idless_output_qualifier() {
+        let branch = Schema::new(vec![
+            Field::new("x", DataType::Int64, true).with_qualifier("b"),
+        ]);
+        let schema = branch.with_qualifier("u");
+        let union = LogicalPlan::Union {
+            inputs: vec![
+                empty(schema.clone()),
+                LogicalPlan::TableScan(goose_ir::TableScanSpec::new("b", branch)),
+            ],
+            all: true,
+            schema,
+        };
+        let (plan, _) = RedundantElimination.optimize(union).unwrap();
+        assert!(matches!(plan, LogicalPlan::Project { .. }));
+        assert_eq!(plan.schema().field(0).qualifier.as_deref(), Some("u"));
     }
 
     #[test]
