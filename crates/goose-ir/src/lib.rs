@@ -18,6 +18,7 @@
 
 pub mod decimal;
 pub mod display;
+pub mod domain;
 pub mod error;
 pub mod expr;
 mod global;

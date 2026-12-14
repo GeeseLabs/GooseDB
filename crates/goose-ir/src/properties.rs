@@ -25,6 +25,7 @@ use crate::LogicalPlan;
 use crate::ScalarValue;
 use crate::Schema;
 use crate::SortExpr;
+pub use crate::domain::NumericBound;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OrderKey {
@@ -713,15 +714,6 @@ fn node_is_infallible(plan: &LogicalPlan) -> bool {
         }
         _ => false,
     }
-}
-
-/// Proven value bound for a numeric expression and every intermediate inside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NumericBound {
-    /// Closed integer interval `[lo, hi]` with `lo <= hi`.
-    Integer(i128, i128),
-    /// Maximum absolute decimal coefficient `|coeff| <= max_abs` at `scale`.
-    Decimal(i128, i8),
 }
 
 pub type ColBound<'a> = &'a dyn Fn(usize) -> Option<NumericBound>;
