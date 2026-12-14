@@ -2178,7 +2178,10 @@ impl TableSource for ParquetTableSource {
         filters: &[Expr],
     ) -> Option<u64> {
         let physical = &self.physical_schema;
-        let columns = projection.map_or_else(|| (0..physical.len()).collect(), <[usize]>::to_vec);
+        let columns = projection.map_or_else(
+            || (0..physical.len()).collect(),
+            |cols| requested_columns(physical, cols, filters, &[]),
+        );
         let mut bytes = 0u64;
         let file_count = self.files.len().max(self.lazy_files.len());
         let tests = self.partition_tests(filters, &[]);

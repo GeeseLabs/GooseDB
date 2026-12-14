@@ -148,6 +148,11 @@ pub fn eval_expr_range_with(
             list,
             negated,
         } => {
+            // Pruning skips evaluation of the probe and every list item.
+            let safe = |e: &Expr| crate::expr_is_infallible(e, Some(schema));
+            if !safe(expr) || !list.iter().all(safe) {
+                return None;
+            }
             let vr = eval_expr_range_with(expr, schema, column_range);
             if list.is_empty() {
                 // The matcher propagates a NULL probe before testing membership.
@@ -232,6 +237,7 @@ mod tests {
     use goose_ir::Field;
     use goose_ir::ScalarFunc;
     use goose_ir::ScalarValue;
+    use goose_ir::cast;
     use goose_ir::col;
     use goose_ir::lit;
     use goose_ir::scalar_fn;
@@ -261,6 +267,28 @@ mod tests {
             &try_cast(col("k"), DataType::Date32).gte(lit(ScalarValue::Date32(0))),
             dates
         ));
+    }
+
+    #[test]
+    fn membership_pruning_preserves_cast_errors() {
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, false),
+        ]);
+        let ranges = [Some(DataRange::Int32(NullRange::non_null((1, 2)))), None];
+        let bad_cast = cast(col("s"), DataType::Int32);
+        for negated in [true, false] {
+            let membership = |probe, list| Expr::InList {
+                expr: Box::new(probe),
+                list,
+                negated,
+            };
+            let null = lit(ScalarValue::Null(DataType::Int32));
+            let probe = membership(bad_cast.clone(), vec![lit(1), null]);
+            let item = membership(col("k"), vec![lit(1), lit(2), bad_cast.clone()]);
+            assert!(eval_expr_range(&probe, &schema, &ranges).is_none());
+            assert!(eval_expr_range(&item, &schema, &ranges).is_none());
+        }
     }
 
     #[test]

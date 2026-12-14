@@ -3250,6 +3250,51 @@ fn local_metadata_reader_matches_reference_across_single_and_prefix_tail_reads()
 }
 
 #[test]
+fn hive_scan_estimate_counts_unprojected_filter_columns_once() {
+    use std::sync::Arc;
+
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use goose_ir::ScalarFunc;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::scalar_fn;
+    use parquet::arrow::ArrowWriter;
+
+    use crate::ParquetTableSource;
+    use crate::TableSource;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("region=us");
+    std::fs::create_dir(&dir).unwrap();
+    let file = std::fs::File::create(dir.join("part.parquet")).unwrap();
+    let strings: arrow_array::ArrayRef = Arc::new(StringArray::from(vec!["Abc", "xyz"]));
+    let batch = RecordBatch::try_from_iter([("s", strings)]).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let table = ParquetTableSource::open_locations(
+        "hive_tbl",
+        vec![root.path().display().to_string()],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(table.partition_columns(), ["region"]);
+    let lower = |expr| scalar_fn(ScalarFunc::Lower, vec![expr]);
+    let filters = [scalar_fn(
+        ScalarFunc::Like,
+        vec![lower(col("s")), lower(lit("ab%"))],
+    )];
+    let estimate = |cols: &[usize]| {
+        table
+            .estimated_scan_input_bytes(Some(cols), &filters)
+            .unwrap()
+    };
+    assert!(estimate(&[]) > 0);
+    assert_eq!(estimate(&[]), estimate(&[0]));
+}
+
+#[test]
 fn hive_filters_run_before_file_reads_with_no_output_columns() {
     use std::sync::Arc;
 
