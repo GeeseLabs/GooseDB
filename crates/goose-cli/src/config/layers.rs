@@ -276,29 +276,45 @@ mod tests {
 
     #[test]
     fn relative_history_file_resolves_against_the_starting_directory() {
+        #[cfg(windows)]
+        let (home_dir, start_dir, etc_cfg, expected_start, expected_etc) = (
+            r"C:\home\test",
+            r"C:\work\start",
+            r"C:\etc\goose-test.toml",
+            r"C:\work\start\history.sql",
+            r"C:\etc\history.sql",
+        );
+        #[cfg(not(windows))]
+        let (home_dir, start_dir, etc_cfg, expected_start, expected_etc) = (
+            "/home/test",
+            "/work/start",
+            "/etc/goose-test.toml",
+            "/work/start/history.sql",
+            "/etc/history.sql",
+        );
         // A configuration file anchors relative paths at its own directory.
         for (env, config, expected) in [
-            (Some("history.sql"), None, "/work/start/history.sql"),
-            (None, Some("history.sql"), "/etc/history.sql"),
+            (Some("history.sql"), None, expected_start),
+            (None, Some("history.sql"), expected_etc),
         ] {
             let mut host = GlobalContext::isolated()
-                .home_dir("/home/test".into())
-                .working_dir("/work/start".into());
+                .home_dir(home_dir.into())
+                .working_dir(start_dir.into());
             for path in [
                 "/etc/goose/config.toml",
-                "/home/test/.config/goose/config.toml",
+                &format!("{home_dir}/.config/goose/config.toml"),
                 "goose.toml",
-                "/work/start/goose.toml",
+                &format!("{start_dir}/goose.toml"),
             ] {
                 host = host.host_file(path, Vec::new());
             }
             if let Some(config) = config {
                 host = host
                     .host_file(
-                        "/etc/goose-test.toml",
+                        etc_cfg,
                         format!("[repl]\nhistory_file = '{config}'").into_bytes(),
                     )
-                    .env("GOOSE_CONFIG", "/etc/goose-test.toml");
+                    .env("GOOSE_CONFIG", etc_cfg);
             }
             if let Some(env) = env {
                 host = host.env("GOOSE_HISTORY", env);
