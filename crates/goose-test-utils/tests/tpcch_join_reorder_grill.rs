@@ -12,12 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use goose_dataframe::SessionContext;
+use goose_exec::ExecutionConfig;
+use goose_exec::ExecutionMode;
+use goose_exec::PhysicalPlanner;
 use goose_io::IcebergTableWriter;
 use goose_io::MemoryTableSource;
+use goose_ir::BinaryOp;
 use goose_ir::ErrorCode;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::lit;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::collect_formatted;
+use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::normalize_rows;
 use goose_test_utils::sql_fixture::SqlFixture;
 
@@ -197,4 +210,142 @@ fn overflow_requires_a_matching_order_line() {
         .unwrap();
     let err = ctx.fixture_query(sql).unwrap().collect().unwrap_err();
     assert_eq!(err.code, ErrorCode::Overflow);
+}
+
+fn execute(
+    ctx: &SessionContext,
+    plan: &LogicalPlan,
+    workers: usize,
+) -> Result<Vec<Vec<ScalarValue>>, ErrorCode> {
+    let catalog = ctx.effective_catalog();
+    let physical = PhysicalPlanner::new(ctx.config(), &catalog)
+        .plan_for_workers(plan, workers)
+        .unwrap();
+    let (batches, _) = ctx.execute_physical(&physical).map_err(|e| e.code)?;
+    let mut rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap();
+    rows.sort();
+    Ok(rows)
+}
+
+#[test]
+fn four_workers_preserve_aliases_and_disconnected_multisets() {
+    let config = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let mut ctx = SessionContext::with_config(config);
+    ctx.execute_etl_sql(
+        "
+        CREATE TEMP TABLE t AS SELECT * FROM (VALUES (1,1),(1,2),(1,2),(2,5)) t(k,x);
+        CREATE TEMP TABLE s AS SELECT * FROM (VALUES (2),(3),(7)) s(x);
+        CREATE TEMP TABLE u AS SELECT * FROM (VALUES (4),(6)) u(x);
+    ",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT l.x, r.x, s.x FROM t l, s, t r WHERE l.k=r.k AND r.x<s.x",
+        "SELECT u.x, l.k, r.k, s.x, l.x, r.x FROM t l, s, u, t r
+         WHERE l.k=r.k AND r.x<s.x AND r.x<u.x",
+    ] {
+        let original = ctx.query_logical_plan(sql).unwrap();
+        let optimized = ctx.optimize_logical(&original).unwrap();
+        assert_eq!(optimized.schema(), original.schema());
+        let tree = optimized.display_tree();
+        assert!(
+            tree.contains("Join (Inner)") && tree.contains("Join (Cross)"),
+            "{tree}"
+        );
+        let rows = execute(&ctx, &original, 4).unwrap();
+        assert!(rows.windows(2).any(|p| p[0] == p[1]));
+        assert_eq!(execute(&ctx, &optimized, 4).unwrap(), rows, "{tree}");
+    }
+}
+
+#[test]
+fn only_root_residuals_can_follow_the_rebuilt_product() {
+    use goose_optimizer::Optimizer;
+
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(
+        "
+        CREATE TEMP TABLE a AS SELECT * FROM (VALUES (1),(2)) a(ak);
+        CREATE TEMP TABLE b AS SELECT * FROM (VALUES (1),(3)) b(bk);
+        CREATE TEMP TABLE c AS SELECT 2 AS ck;
+        CREATE TEMP TABLE unmatched AS SELECT 4 AS ck;
+    ",
+    )
+    .unwrap();
+    // Supply the precise join inputs at the search boundary. Normalization can
+    // otherwise fold the alias projection or relocate the lower predicate.
+    let optimizer = Optimizer::new();
+    for lower in [true, false] {
+        let mut ab = ctx
+            .query_logical_plan("SELECT bk AS y, ak AS x FROM a, b")
+            .unwrap();
+        let c = ctx
+            .query_logical_plan(if lower {
+                "SELECT ck FROM unmatched"
+            } else {
+                "SELECT ck FROM c"
+            })
+            .unwrap();
+        let LogicalPlan::Project { input, .. } = &mut ab else {
+            panic!()
+        };
+        let LogicalPlan::Join { filter, schema, .. } = input.as_mut() else {
+            panic!()
+        };
+        if lower {
+            let a = col_ref(schema.field(0));
+            let b = col_ref(schema.field(1));
+            *filter = Some(binary(lit(1_i64), BinaryOp::IntDiv, a - b).eq(lit(1_i64)));
+        }
+        let x = col_ref(ab.schema_ref().field(1));
+        let y = col_ref(ab.schema_ref().field(0));
+        let ck = col_ref(c.schema_ref().field(0));
+        let predicate = if lower {
+            y.lt(ck.clone())
+        } else {
+            binary(lit(1_i64), BinaryOp::IntDiv, x.clone() - y).eq(lit(1_i64))
+        };
+        let schema = ab.schema().merge(&c.schema_ref());
+        let original = LogicalPlan::Join {
+            left: Box::new(ab),
+            right: Box::new(c),
+            join_type: JoinType::Inner,
+            on: vec![(x, ck)],
+            filter: Some(predicate),
+            schema,
+        };
+        let mut prepared = optimizer
+            .optimize_pre_routing(original.clone(), None, true)
+            .unwrap();
+        prepared.plan = original.clone();
+        let result = optimizer
+            .finalize_for_topology(prepared, 1, 0, None)
+            .unwrap();
+        assert_eq!(original.schema(), result.plan.schema());
+        let expected = execute(&ctx, &original, 1);
+        if lower {
+            assert!(
+                result
+                    .join_trace
+                    .contains("abandoned reason=fallible join expression"),
+                "{}",
+                result.join_trace
+            );
+            assert_eq!(expected, Err(ErrorCode::DivisionByZero));
+        } else {
+            assert!(
+                result.join_trace.contains("path=cross components=2"),
+                "{}",
+                result.join_trace
+            );
+            assert_eq!(expected.as_ref().unwrap().len(), 1);
+        }
+        assert_eq!(
+            execute(&ctx, &result.plan, 1),
+            expected,
+            "{}",
+            result.plan.display_tree()
+        );
+    }
 }

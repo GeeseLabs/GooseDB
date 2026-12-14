@@ -15,6 +15,7 @@
 mod equivalent;
 mod partitioned;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -30,6 +31,7 @@ use goose_ir::combine_conjunction;
 use goose_ir::map_plan_children;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
+use goose_ir::properties::checked_integer_bound;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::split_conjunction;
 use goose_ir::stats::Estimate;
@@ -521,11 +523,17 @@ fn rewrite_with_map(expr: &Expr, remap: &HashMap<ColumnKey, Expr>) -> Expr {
     substitute_by_key(expr.clone(), remap, false)
 }
 
+struct Residual {
+    predicate: Expr,
+    from_root: bool,
+}
+
 fn collect_inner_component_refs<'a>(
     plan: &'a LogicalPlan,
     leaves: &mut Vec<&'a LogicalPlan>,
     raw_on: &mut Vec<(Expr, Expr)>,
-    raw_filters: &mut Vec<Expr>,
+    raw_filters: &mut Vec<Residual>,
+    from_root: bool,
 ) -> Option<HashMap<ColumnKey, Expr>> {
     match plan {
         LogicalPlan::Join {
@@ -537,10 +545,12 @@ fn collect_inner_component_refs<'a>(
             ..
         } => {
             let mut child = |p: &'a LogicalPlan| {
-                collect_inner_component_refs(p, leaves, raw_on, raw_filters).unwrap_or_else(|| {
-                    leaves.push(p);
-                    HashMap::new()
-                })
+                collect_inner_component_refs(p, leaves, raw_on, raw_filters, false).unwrap_or_else(
+                    || {
+                        leaves.push(p);
+                        HashMap::new()
+                    },
+                )
             };
             let mut remap = child(left);
             let right_map = child(right);
@@ -550,13 +560,19 @@ fn collect_inner_component_refs<'a>(
                     .map(|(l, r)| (rewrite_with_map(l, &remap), rewrite_with_map(r, &remap))),
             );
             if let Some(f) = filter {
-                raw_filters.push(rewrite_with_map(f, &remap));
+                raw_filters.push(Residual {
+                    predicate: rewrite_with_map(f, &remap),
+                    from_root,
+                });
             }
             Some(remap)
         }
         LogicalPlan::Filter { input, predicate } => {
-            let child = collect_inner_component_refs(input, leaves, raw_on, raw_filters)?;
-            raw_filters.push(rewrite_with_map(predicate, &child));
+            let child = collect_inner_component_refs(input, leaves, raw_on, raw_filters, false)?;
+            raw_filters.push(Residual {
+                predicate: rewrite_with_map(predicate, &child),
+                from_root: false,
+            });
             Some(child)
         }
         LogicalPlan::Project {
@@ -565,7 +581,7 @@ fn collect_inner_component_refs<'a>(
             schema,
         } => {
             let mapping = trivial_project_map(exprs, schema, &input.schema_ref())?;
-            let child = collect_inner_component_refs(input, leaves, raw_on, raw_filters)?;
+            let child = collect_inner_component_refs(input, leaves, raw_on, raw_filters, false)?;
             Some(
                 mapping
                     .into_iter()
@@ -616,41 +632,106 @@ fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec<EquiEdge>)
     result
 }
 
-/// Only facts below this leaf survive every possible split of the join graph.
-#[stacksafe::stacksafe]
-fn leaf_bound(
-    plan: &LogicalPlan,
-    slot: usize,
-    stats: Option<&dyn StatisticsProvider>,
-    ctes: &HashMap<u64, &LogicalPlan>,
-) -> Option<NumericBound> {
-    if let LogicalPlan::TableScan(scan) = plan {
-        let schema = scan.projected_schema();
-        let (lo, hi) = stats?.integer_bounds(&scan.table_name, &schema.fields.get(slot)?.name)?;
-        return Some(NumericBound::Integer(lo, hi));
-    }
-    if let Some(bound) = LogicalProperties::derive(plan)
-        .domain(slot)
-        .and_then(|d| d.to_numeric_bound())
-    {
-        return Some(bound);
-    }
-    match plan {
-        LogicalPlan::Project { input, exprs, .. } => {
-            expr_numeric_bound(exprs.get(slot)?, &input.schema_ref(), false, &|i| {
-                leaf_bound(input, i, stats, ctes)
-            })
+/// One immutable join region and CTE scope. Pointers are identity keys only.
+/// Bounds include misses so repeated operands never expand a projection twice.
+struct LeafBounds<'a> {
+    stats: Option<&'a dyn StatisticsProvider>,
+    ctes: &'a HashMap<u64, &'a LogicalPlan>,
+    slots: RefCell<HashMap<(*const LogicalPlan, usize), Option<NumericBound>>>,
+    properties: RefCell<HashMap<*const LogicalPlan, LogicalProperties>>,
+}
+
+impl<'a> LeafBounds<'a> {
+    fn new(
+        stats: Option<&'a dyn StatisticsProvider>,
+        ctes: &'a HashMap<u64, &'a LogicalPlan>,
+    ) -> Self {
+        Self {
+            stats,
+            ctes,
+            slots: RefCell::default(),
+            properties: RefCell::default(),
         }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => leaf_bound(input, slot, stats, ctes),
-        LogicalPlan::CteRef { id, .. } => {
-            let mut scope = ctes.clone();
-            leaf_bound(scope.remove(id)?, slot, stats, &scope)
-        }
-        _ => None,
     }
+
+    // Derive each unary wrapper from the cached input, so an N-deep projection
+    // chain needs N derivations even when no logical domain is available.
+    #[stacksafe::stacksafe]
+    fn prepare_properties(
+        plan: &LogicalPlan,
+        cache: &mut HashMap<*const LogicalPlan, LogicalProperties>,
+    ) {
+        let key = std::ptr::from_ref(plan);
+        if cache.contains_key(&key) {
+            return;
+        }
+        let facts = match plan {
+            LogicalPlan::Project { input, .. }
+            | LogicalPlan::Filter { input, .. }
+            | LogicalPlan::SubqueryAlias { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. } => {
+                Self::prepare_properties(input, cache);
+                LogicalProperties::from_children(
+                    plan,
+                    vec![cache[&std::ptr::from_ref(input.as_ref())].clone()],
+                )
+            }
+            _ => LogicalProperties::derive(plan),
+        };
+        cache.insert(key, facts);
+    }
+
+    fn column(&self, plan: &'a LogicalPlan, slot: usize) -> Option<NumericBound> {
+        let key = (std::ptr::from_ref(plan), slot);
+        if let Some(bound) = self.slots.borrow().get(&key) {
+            return *bound;
+        }
+        // Recursive references cannot prove their own bounds.
+        self.slots.borrow_mut().insert(key, None);
+        let bound = self.compute(plan, slot);
+        self.slots.borrow_mut().insert(key, bound);
+        bound
+    }
+
+    #[stacksafe::stacksafe]
+    fn compute(&self, plan: &'a LogicalPlan, slot: usize) -> Option<NumericBound> {
+        if let LogicalPlan::TableScan(scan) = plan {
+            let schema = scan.projected_schema();
+            let field = schema.fields.get(slot)?;
+            let (lo, hi) = self.stats?.integer_bounds(&scan.table_name, &field.name)?;
+            return checked_integer_bound(lo, hi, &field.data_type);
+        }
+        {
+            let mut cache = self.properties.borrow_mut();
+            Self::prepare_properties(plan, &mut cache);
+            if let Some(bound) = cache[&std::ptr::from_ref(plan)]
+                .domain(slot)
+                .and_then(|d| d.to_numeric_bound())
+            {
+                return Some(bound);
+            }
+        }
+        match plan {
+            LogicalPlan::Project { input, exprs, .. } => {
+                expr_numeric_bound(exprs.get(slot)?, &input.schema_ref(), false, &|i| {
+                    self.column(input, i)
+                })
+            }
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::SubqueryAlias { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. } => self.column(input, slot),
+            LogicalPlan::CteRef { id, .. } => self.column(self.ctes.get(id)?, slot),
+            _ => None,
+        }
+    }
+}
+
+fn covered_by(predicate: &Expr, schema: &Schema) -> bool {
+    let mut refs = HashSet::new();
+    predicate.referenced_column_keys(&mut refs);
+    refs.iter().all(|key| schema.index_of_key(key).is_some())
 }
 
 fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnKey, usize>) -> Option<usize> {
@@ -783,6 +864,7 @@ fn reorder_component(
         &mut leaf_refs,
         &mut raw_on,
         &mut raw_filter_refs,
+        true,
     )
     .expect("root is an inner or cross join");
     if cx.admission
@@ -804,6 +886,7 @@ fn reorder_component(
                 }
             }
         }
+        let bounds = LeafBounds::new(stats, cte_plans);
         let mut edges = Vec::with_capacity(raw_on.len());
         for (left_expr, right_expr) in raw_on {
             let pair = single_owner_leaf(&left_expr, &owners)
@@ -812,17 +895,16 @@ fn reorder_component(
             let Some((left_leaf, right_leaf)) = pair else {
                 return abandon(orig_plan, "key ownership");
             };
-            let safe = |expr: &Expr, leaf: &LogicalPlan| {
+            let safe = |expr: &Expr, owner: usize| {
+                let leaf = leaf_refs[owner];
                 expr.is_infallible()
                     || matches!(
-                        expr_numeric_bound(expr, &leaf.schema_ref(), false, &|slot| leaf_bound(
-                            leaf, slot, stats, cte_plans
-                        )),
+                        expr_numeric_bound(expr, &leaf.schema_ref(), false, &|slot| bounds
+                            .column(leaf, slot)),
                         Some(NumericBound::Integer(..))
                     )
             };
-            if !safe(&left_expr, leaf_refs[left_leaf]) || !safe(&right_expr, leaf_refs[right_leaf])
-            {
+            if !safe(&left_expr, left_leaf) || !safe(&right_expr, right_leaf) {
                 return abandon(orig_plan, "fallible join expression");
             }
             edges.push(EquiEdge {
@@ -864,30 +946,47 @@ fn reorder_component(
                         expr_numeric_bound(e, &schema, false, &|i| {
                             let key = schema.field(i).key();
                             let leaf = leaf_refs[*owners.get(&key)?];
-                            leaf_bound(
-                                leaf,
-                                leaf.schema_ref().index_of_key(&key)?,
-                                stats,
-                                cte_plans,
-                            )
+                            bounds.column(leaf, leaf.schema_ref().index_of_key(&key)?)
                         }),
                         Some(NumericBound::Integer(..))
                     )
                 })
         };
-        let root_has_filter = matches!(
-            &orig_plan,
-            LogicalPlan::Join {
-                filter: Some(_),
-                ..
+        let group_of = std::cell::LazyCell::new(|| {
+            let mut map = vec![0; leaf_refs.len()];
+            for (group, (indices, _)) in groups.iter().enumerate() {
+                for &leaf in indices {
+                    map[leaf] = group;
+                }
             }
-        );
-        let count = raw_filter_refs.len();
-        for (i, predicate) in raw_filter_refs.into_iter().enumerate() {
+            map
+        });
+        for Residual {
+            predicate,
+            from_root,
+        } in raw_filter_refs
+        {
             let parts = split_conjunction(predicate.clone());
             if parts.iter().all(safe_filter) {
+                // Completing a many-to-many component before a selective bridge
+                // can turn linear work into a Cartesian product. Keep the original
+                // split when a lower residual needs more than one component.
+                if !from_root
+                    && groups.len() > 1
+                    && parts.iter().any(|part| {
+                        let mut refs = HashSet::new();
+                        part.referenced_column_keys(&mut refs);
+                        let mut groups = refs
+                            .iter()
+                            .filter_map(|key| owners.get(key).map(|&i| group_of[i]));
+                        let first = groups.next();
+                        groups.any(|group| Some(group) != first)
+                    })
+                {
+                    return abandon(orig_plan, "early cross-component residual");
+                }
                 filters.extend(parts);
-            } else if groups.len() > 1 && root_has_filter && i + 1 == count {
+            } else if groups.len() > 1 && from_root {
                 // Preserve short circuiting and evaluate on exactly the original matches.
                 final_filter = Some(predicate);
             } else {
@@ -950,6 +1049,9 @@ fn reorder_component(
         return abandon(orig_plan, "unplaced residual");
     }
     if let Some(predicate) = final_filter {
+        if !covered_by(&predicate, &plan.schema_ref()) {
+            return abandon(orig_plan, "unplaced residual");
+        }
         plan = LogicalPlan::Filter {
             input: Box::new(plan),
             predicate,
@@ -1309,11 +1411,9 @@ fn join_inputs(
     filters: &mut Vec<Expr>,
 ) -> LogicalPlan {
     let schema = left.schema().merge(&right.schema_ref());
-    let (ready, remaining) = std::mem::take(filters).into_iter().partition(|f: &Expr| {
-        let mut refs = HashSet::new();
-        f.referenced_column_keys(&mut refs);
-        refs.iter().all(|c| schema.index_of_key(c).is_some())
-    });
+    let (ready, remaining) = std::mem::take(filters)
+        .into_iter()
+        .partition(|f| covered_by(f, &schema));
     *filters = remaining;
     let join = LogicalPlan::Join {
         left: Box::new(left),

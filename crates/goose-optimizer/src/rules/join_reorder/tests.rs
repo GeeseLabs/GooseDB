@@ -946,3 +946,195 @@ fn residual_bounds_use_only_leaf_domains() {
         assert_eq!(plan.display_tree().contains("Join (Cross)"), n == i64::MAX);
     }
 }
+
+#[test]
+fn repeated_projected_operands_visit_each_slot_once() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_ir::DataType;
+    use goose_ir::TableStatistics;
+    use goose_ir::lit;
+
+    use crate::test_utils::bound_field;
+    use crate::test_utils::bound_scan;
+    use crate::test_utils::project;
+
+    struct CountingStats {
+        interval: Option<(i128, i128)>,
+        calls: AtomicUsize,
+    }
+
+    impl StatisticsProvider for CountingStats {
+        fn table_stats(&self, _: &str) -> Option<TableStatistics> {
+            None
+        }
+        fn integer_bounds(&self, _: &str, _: &str) -> Option<(i128, i128)> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.interval
+        }
+    }
+
+    let x = bound_field("x", DataType::Int8);
+    let mut plan = bound_scan("t", &[&x], vec![]);
+    const DEPTH: usize = 30;
+    for level in 1..=DEPTH {
+        let input = col_ref(plan.schema_ref().field(0));
+        plan = project(
+            plan,
+            vec![(input.clone() * input).alias(format!("x{level}"))],
+        );
+    }
+    let ctes = HashMap::new();
+    for interval in [
+        Some((0, 1)),
+        None,
+        Some((-129, 0)),
+        Some((128, 129)),
+        Some((1, 0)),
+    ] {
+        let stats = CountingStats {
+            interval,
+            calls: AtomicUsize::new(0),
+        };
+        let bounds = LeafBounds::new(Some(&stats), &ctes);
+        let schema = plan.schema();
+        let key = col_ref(schema.field(0)) * lit(2_i8);
+        for _ in 0..2 {
+            let result =
+                expr_numeric_bound(&key, &schema, false, &|slot| bounds.column(&plan, slot));
+            assert_eq!(
+                result,
+                (interval == Some((0, 1))).then_some(NumericBound::Integer(0, 2))
+            );
+        }
+        assert_eq!(stats.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bounds.slots.borrow().len(), DEPTH + 1);
+        assert_eq!(bounds.properties.borrow().len(), DEPTH + 1);
+    }
+}
+
+#[test]
+fn selective_bridge_precedes_many_to_many_join() {
+    use goose_ir::DataType;
+
+    use crate::test_utils::MockStats;
+    use crate::test_utils::bound_field;
+    use crate::test_utils::bound_scan;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    let stats = MockStats::rows([("a", 10000), ("b", 10000), ("c", 1)]).with_ndvs(vec![
+        ("a", "k", 1),
+        ("b", "k", 1),
+        ("a", "x", 10000),
+        ("c", "x", 1),
+    ]);
+    let [ak, ax, bk, cx] = ["k", "x", "k", "x"].map(|name| bound_field(name, DataType::Int64));
+    let ac = join(
+        bound_scan("a", &[&ak, &ax], vec![]),
+        bound_scan("c", &[&cx], vec![]),
+        JoinType::Cross,
+        vec![],
+        Some(col_ref(&ax).lt(col_ref(&cx))),
+    );
+    let root = inner_join(
+        ac,
+        bound_scan("b", &[&bk], vec![]),
+        vec![(col_ref(&ak), col_ref(&bk))],
+    );
+    let (out, changed) = JoinReorder::LOCAL
+        .search(root.clone(), Some(&stats), None)
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(out, root);
+}
+
+#[test]
+fn deferred_root_filter_requires_every_referenced_key() {
+    use goose_ir::BinaryOp;
+    use goose_ir::binary;
+    use goose_ir::lit;
+
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+    let ab = join(
+        scan("a", &["a"]),
+        scan("b", &["b"]),
+        JoinType::Cross,
+        vec![],
+        None,
+    );
+    let missing = binary(lit(1_i64), BinaryOp::IntDiv, col("missing")).eq(lit(1_i64));
+    let root = join(
+        ab,
+        scan("c", &["c"]),
+        JoinType::Inner,
+        vec![(col("a"), col("c"))],
+        Some(missing),
+    );
+    let (out, changed) = JoinReorder::LOCAL.search(root.clone(), None, None).unwrap();
+    assert!(!changed);
+    assert_eq!(out, root);
+}
+
+#[test]
+fn only_the_root_join_can_defer_a_fallible_residual() {
+    use goose_ir::BinaryOp;
+    use goose_ir::DataType;
+    use goose_ir::binary;
+    use goose_ir::lit;
+
+    use crate::test_utils::bound_field;
+    use crate::test_utils::bound_scan;
+    use crate::test_utils::join;
+    let [a, b, c, x, y] = ["a", "b", "c", "x", "y"].map(|name| bound_field(name, DataType::Int64));
+    let reciprocal = |expr| binary(lit(1_i64), BinaryOp::IntDiv, expr).eq(lit(1_i64));
+    for lower in [true, false] {
+        let ab = join(
+            bound_scan("a", &[&a], vec![]),
+            bound_scan("b", &[&b], vec![]),
+            JoinType::Cross,
+            vec![],
+            lower.then(|| reciprocal(col_ref(&a) - col_ref(&a))),
+        );
+        let projected = LogicalPlan::Project {
+            input: Box::new(ab),
+            exprs: vec![col_ref(&b).alias("y"), col_ref(&a).alias("x")],
+            schema: Schema::new(vec![y.clone(), x.clone()]),
+        };
+        let predicate = if lower {
+            col_ref(&y).lt(col_ref(&c))
+        } else {
+            reciprocal(col_ref(&x) - col_ref(&y))
+        };
+        let root = join(
+            projected,
+            bound_scan("c", &[&c], vec![]),
+            JoinType::Inner,
+            vec![(col_ref(&x), col_ref(&c))],
+            Some(predicate),
+        );
+        let (out, changed) = JoinReorder::LOCAL.search(root.clone(), None, None).unwrap();
+        if lower {
+            assert!(!changed);
+            assert_eq!(out, root);
+            continue;
+        }
+        assert!(changed);
+        assert_eq!(out.schema(), root.schema());
+        let LogicalPlan::Project { input, .. } = &out else {
+            panic!("{}", out.display_tree())
+        };
+        let LogicalPlan::Filter { predicate, input } = input.as_ref() else {
+            panic!("{}", out.display_tree())
+        };
+        assert_eq!(*predicate, reciprocal(col_ref(&a) - col_ref(&b)));
+        assert!(matches!(
+            input.as_ref(),
+            LogicalPlan::Join {
+                join_type: JoinType::Cross,
+                ..
+            }
+        ));
+    }
+}

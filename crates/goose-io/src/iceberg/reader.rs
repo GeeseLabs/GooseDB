@@ -1538,26 +1538,38 @@ impl IcebergTableSource {
         }
         let field = self.ice_fields.get(index)?;
         let ty = &self.schema.field(index).data_type;
+        let decode = |bytes: &Vec<u8>| {
+            if let Some(bits) = ty.integer_bits()
+                && bytes.len() != (bits / 8) as usize
+            {
+                return None;
+            }
+            decode_iceberg_bound(bytes, ty)
+        };
         crate::stats::planning_stats(files.map(|file| {
+            let min = file.lower_bounds.get(&field.id).and_then(decode);
+            let max = file.upper_bounds.get(&field.id).and_then(decode);
+            let nulls = file.null_value_counts.get(&field.id).copied();
+            let nans = file.nan_value_counts.get(&field.id).copied();
+            // Reject inconsistent metrics before aggregation could hide a reversed
+            // pair or mistake an integer file for an all-NaN file.
+            if ty.is_integer()
+                && (min
+                    .as_ref()
+                    .zip(max.as_ref())
+                    .is_some_and(|(lo, hi)| lo > hi)
+                    || nulls.is_some_and(|n| !(0..=file.record_count).contains(&n))
+                    || nans.is_some_and(|n| n != 0))
+            {
+                return None;
+            }
             Some((
                 u64::try_from(file.record_count).ok()?,
                 ColumnStats {
-                    min: file
-                        .lower_bounds
-                        .get(&field.id)
-                        .and_then(|v| decode_iceberg_bound(v, ty)),
-                    max: file
-                        .upper_bounds
-                        .get(&field.id)
-                        .and_then(|v| decode_iceberg_bound(v, ty)),
-                    nan_count: file
-                        .nan_value_counts
-                        .get(&field.id)
-                        .and_then(|&n| u64::try_from(n).ok()),
-                    null_count: file
-                        .null_value_counts
-                        .get(&field.id)
-                        .and_then(|n| u64::try_from(*n).ok()),
+                    min,
+                    max,
+                    nan_count: nans.and_then(|n| u64::try_from(n).ok()),
+                    null_count: nulls.and_then(|n| u64::try_from(n).ok()),
                 },
             ))
         }))
@@ -1945,9 +1957,26 @@ impl TableSource for IcebergTableSource {
     }
 
     fn integer_bounds(&self, name: &str) -> Option<(i128, i128)> {
-        // Both the prepared single manifest and the complete file cache use
-        // planning_stats, which drops both endpoints on any missing non-null
-        // file bound. Deletes can only narrow the surviving range.
+        // Only full snapshot sources have a statistics handle. A staged scan
+        // may already have dropped entire manifests based on a pushed filter.
+        self.statistics.as_ref()?;
+        // Preparation covers a sole live data manifest. Otherwise only the cache
+        // populated by try_data_files covers every manifest. Both aggregate by
+        // field ID in a single schema. Position and equality deletes only remove rows.
+        let index = self.schema.index_of(name)?;
+        let field = self.ice_fields.get(index)?;
+        if !self.schema.field(index).data_type.is_integer()
+            || self.id_to_col_idx.get(&field.id) != Some(&index)
+            || self.id_to_col_idx.len() != self.ice_fields.len()
+            || self
+                .ice_fields
+                .iter()
+                .filter(|f| f.name == field.name)
+                .count()
+                != 1
+        {
+            return None;
+        }
         let stats = self.column_stats(name)?;
         let lo = stats.min_value?.as_integer()?;
         let hi = stats.max_value?.as_integer()?;

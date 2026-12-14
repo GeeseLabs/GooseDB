@@ -870,7 +870,7 @@ impl LogicalProperties {
     }
 
     /// Derive one node using facts in child order. CTE references are resolved by the caller.
-    fn from_children(plan: &LogicalPlan, children: Vec<Self>) -> Self {
+    pub fn from_children(plan: &LogicalPlan, children: Vec<Self>) -> Self {
         let safe = children.iter().all(|p| p.infallible) && node_is_infallible(plan);
         let mut facts = Self::from_inputs(plan, children.into_iter());
         facts.infallible = safe;
@@ -1217,7 +1217,8 @@ fn node_is_infallible(plan: &LogicalPlan) -> bool {
 
 pub type ColBound<'a> = &'a dyn Fn(usize) -> Option<NumericBound>;
 
-fn valid_int(lo: i128, hi: i128, ty: &DataType) -> Option<NumericBound> {
+/// Accept an inclusive interval only if both endpoints fit the declared integer type.
+pub fn checked_integer_bound(lo: i128, hi: i128, ty: &DataType) -> Option<NumericBound> {
     (lo <= hi
         && ScalarValue::from_integer(lo, ty).is_ok()
         && ScalarValue::from_integer(hi, ty).is_ok())
@@ -1234,7 +1235,7 @@ fn integer_arithmetic_bound(
         && ((b_lo..=b_hi).contains(&0)
             || (ty.is_signed_integer()
                 && (b_lo..=b_hi).contains(&-1)
-                && a_lo == -(1_i128 << (ty.integer_bits()? - 1))))
+                && (a_lo..=a_hi).contains(&-(1_i128 << (ty.integer_bits()? - 1)))))
     {
         return None;
     }
@@ -1263,7 +1264,7 @@ fn integer_arithmetic_bound(
         }
         _ => return None,
     };
-    valid_int(lo, hi, ty)
+    checked_integer_bound(lo, hi, ty)
 }
 
 /// Evaluate a numeric bound using only proven column domains.
@@ -1296,7 +1297,7 @@ pub fn expr_numeric_bound(
         Expr::Alias { expr, .. } => expr_numeric_bound(expr, schema, decimal_types, col_bound),
         Expr::Literal(v) => v
             .as_integer()
-            .and_then(|n| valid_int(n, n, &v.data_type()))
+            .and_then(|n| checked_integer_bound(n, n, &v.data_type()))
             .or_else(|| {
                 let (c, s) = decimal::coefficient(v)?;
                 Some(NumericBound::Decimal(c.checked_abs()?, s))
@@ -1305,7 +1306,9 @@ pub fn expr_numeric_bound(
             let slot = column_slot(expr, schema)?;
             let ty = &schema.field(slot).data_type;
             match col_bound(slot) {
-                Some(NumericBound::Integer(lo, hi)) if ty.is_integer() => valid_int(lo, hi, ty),
+                Some(NumericBound::Integer(lo, hi)) if ty.is_integer() => {
+                    checked_integer_bound(lo, hi, ty)
+                }
                 Some(b @ NumericBound::Decimal(m, s))
                     if m >= 0 && matches!(decimal::parts(ty), Some((_, ts)) if ts == s) =>
                 {
@@ -1319,7 +1322,7 @@ pub fn expr_numeric_bound(
         }
         Expr::Cast { expr, data_type } if data_type.is_integer() => {
             match expr_numeric_bound(expr, schema, decimal_types, col_bound)? {
-                NumericBound::Integer(lo, hi) => valid_int(lo, hi, data_type),
+                NumericBound::Integer(lo, hi) => checked_integer_bound(lo, hi, data_type),
                 NumericBound::Decimal(..) => None,
             }
         }
@@ -1337,7 +1340,7 @@ pub fn expr_numeric_bound(
             else {
                 return None;
             };
-            valid_int(hi.checked_neg()?, lo.checked_neg()?, &ty)
+            checked_integer_bound(hi.checked_neg()?, lo.checked_neg()?, &ty)
         }
         Expr::BinaryExpr {
             left,
@@ -1385,7 +1388,7 @@ pub fn sum_bound(input: &DataType, output: &DataType, max_rows: u64) -> Option<N
     match (input, output) {
         (_, DataType::Int64) if input.is_signed_integer() => {
             let half = 1_i128 << (input.integer_bits()? - 1);
-            valid_int(
+            checked_integer_bound(
                 rows.checked_mul(-half)?,
                 rows.checked_mul(half - 1)?,
                 output,
@@ -1393,7 +1396,7 @@ pub fn sum_bound(input: &DataType, output: &DataType, max_rows: u64) -> Option<N
         }
         (_, DataType::UInt64) if input.is_unsigned_integer() => {
             let max = (1_i128 << input.integer_bits()?) - 1;
-            valid_int(0, rows.checked_mul(max)?, output)
+            checked_integer_bound(0, rows.checked_mul(max)?, output)
         }
         (_, DataType::Decimal(out_p, out_s)) => {
             let (in_mag, scale) = match input {
@@ -1860,6 +1863,115 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn integer_intervals_respect_operand_widths() {
+        use BinaryOp::IntDiv;
+        use BinaryOp::Mod;
+        use BinaryOp::Mul;
+        use NumericBound::Integer;
+        for ty in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+        ] {
+            let min = -(1_i128 << (ty.integer_bits().unwrap() - 1));
+            let schema = Schema::new(vec![Field::new("a", ty.clone(), true)]);
+            let neg = crate::unary(UnaryOp::Neg, col("a"));
+            for lo in [min - 1, min] {
+                assert_eq!(
+                    expr_numeric_bound(&neg, &schema, false, &|_| Some(Integer(lo, 0))),
+                    None
+                );
+                for op in [IntDiv, Mod, Mul] {
+                    assert_eq!(integer_arithmetic_bound((lo, 0), op, (-2, -1), &ty), None);
+                    assert_eq!(integer_arithmetic_bound((lo, 0), op, (-1, -1), &ty), None);
+                }
+            }
+            assert_eq!(
+                integer_arithmetic_bound((min, -min - 1), IntDiv, (min, min), &ty),
+                Some(Integer(0, 1))
+            );
+            assert_eq!(
+                integer_arithmetic_bound((min, -min - 1), Mod, (min, min), &ty),
+                Some(Integer(min + 1, -min - 1))
+            );
+        }
+        for ty in [
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+        ] {
+            let max = (1_i128 << ty.integer_bits().unwrap()) - 1;
+            assert_eq!(integer_arithmetic_bound((0, max), Mul, (1, 2), &ty), None);
+            assert_eq!(
+                integer_arithmetic_bound((max, max), Mul, (max, max), &ty),
+                None
+            );
+            assert_eq!(
+                integer_arithmetic_bound((0, max), Mul, (1, 1), &ty),
+                Some(Integer(0, max))
+            );
+        }
+    }
+
+    #[test]
+    fn int8_interval_proofs_cover_every_checked_scalar_result() {
+        use BinaryOp::IntDiv;
+        use BinaryOp::Mod;
+        use BinaryOp::Mul;
+        use NumericBound::Integer;
+        let schema = Schema::new(vec![Field::new("a", DataType::Int8, true)]);
+        let neg = crate::unary(UnaryOp::Neg, col("a"));
+        // Cover every scalar pair and every pair inside blocks spanning both signs,
+        // zero and the signed endpoints.
+        let intervals = (i8::MIN..=i8::MAX)
+            .map(|v| (v, v))
+            .chain([
+                (i8::MIN, -1),
+                (-127, -2),
+                (-7, 9),
+                (0, 127),
+                (1, 127),
+                (i8::MIN, i8::MAX),
+            ])
+            .collect::<Vec<_>>();
+        let wide = |(l, h): (i8, i8)| (i128::from(l), i128::from(h));
+        for &a in &intervals {
+            let (lo, hi) = wide(a);
+            let bound = expr_numeric_bound(&neg, &schema, false, &|_| Some(Integer(lo, hi)));
+            if let Some(Integer(l, h)) = bound {
+                for x in a.0..=a.1 {
+                    assert!((l..=h).contains(&i128::from(x.checked_neg().unwrap())));
+                }
+            } else {
+                assert_eq!(a.0, i8::MIN);
+            }
+            for &b in &intervals {
+                for op in [Mul, IntDiv, Mod] {
+                    let bound = integer_arithmetic_bound(wide(a), op, wide(b), &DataType::Int8);
+                    let mut total = true;
+                    for x in a.0..=a.1 {
+                        for y in b.0..=b.1 {
+                            let value = match op {
+                                Mul => x.checked_mul(y),
+                                IntDiv => x.checked_div(y),
+                                Mod => x.checked_rem(y),
+                                _ => unreachable!(),
+                            };
+                            total &= value.is_some();
+                            if let Some(Integer(l, h)) = bound {
+                                assert!((l..=h).contains(&i128::from(value.unwrap())));
+                            }
+                        }
+                    }
+                    assert_eq!(bound.is_some(), total, "{a:?} {op:?} {b:?}");
+                }
+            }
+        }
     }
 
     #[test]
