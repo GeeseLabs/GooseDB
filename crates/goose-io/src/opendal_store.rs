@@ -33,6 +33,7 @@ use opendal::Operator;
 use opendal::layers::RetryLayer;
 use opendal::layers::TailCutLayer;
 use opendal::layers::TimeoutLayer;
+use opendal::raw::oio::ReadStream;
 use opendal_http_transport_reqwest::ReqwestTransport;
 use parking_lot::Mutex;
 use reqwest::Client;
@@ -52,6 +53,86 @@ use crate::object_store::ObjectStoreMetrics;
 use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
 use crate::object_store::validate_range_len;
+
+/// Service diagnostics can echo request headers, signing fields and credentials.
+/// Keep the diagnostic prefix only, since a value can span multiple lines.
+pub fn redact_storage_error(text: &str) -> String {
+    let safe = redact_uri_in_text(text);
+    let lower = safe.to_ascii_lowercase().replace(['\t', '\r', '\n'], " ");
+    let sensitive = [
+        "authorization",
+        "x-amz-security-token",
+        "x-amz-credential",
+        "x-amz-signature",
+        "accesskeyid",
+        "secretaccesskey",
+        "sessiontoken",
+        "aws4-hmac-sha256",
+        "bearer ",
+        "basic ",
+        "sig=",
+        "token=",
+    ];
+    match sensitive.iter().filter_map(|key| lower.find(key)).min() {
+        Some(i) => format!("{}[redacted]", &safe[..i]),
+        None => safe,
+    }
+}
+
+fn service_detail(text: &str) -> String {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, rename_all = "PascalCase")]
+    struct XmlError {
+        code: String,
+        message: String,
+    }
+
+    let text = text.trim();
+    let detail = if text.starts_with('<') {
+        let error = quick_xml::de::from_str::<XmlError>(text).unwrap_or_default();
+        format!("{} {}", error.code, error.message)
+    } else if text.starts_with('{') {
+        let value = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+        let fields = if value["error"].is_object() {
+            &value["error"]
+        } else {
+            &value
+        };
+        ["code", "message", "error"]
+            .iter()
+            .filter_map(|key| match &fields[*key] {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        text.to_owned()
+    };
+    goose_ir::error::truncate_utf8(&redact_storage_error(detail.trim()), 1024)
+}
+
+// Never display a partial body. A cut through URI userinfo can lose the '@'
+// that identifies the preceding text as credentials.
+async fn write_error_detail(mut body: opendal::HttpBody) -> String {
+    const MAX_BODY: usize = 64 * 1024;
+    tokio::time::timeout(Duration::from_millis(250), async {
+        let mut detail = Vec::new();
+        while let Ok(chunk) = body.read().await {
+            if chunk.is_empty() {
+                return service_detail(&String::from_utf8_lossy(&detail));
+            }
+            if chunk.len() > MAX_BODY - detail.len() {
+                break;
+            }
+            detail.extend_from_slice(&chunk.to_bytes());
+        }
+        String::new()
+    })
+    .await
+    .unwrap_or_default()
+}
 
 fn build_default_tail_cut_layer() -> TailCutLayer {
     build_tail_cut_layer(128, Duration::from_millis(1500))

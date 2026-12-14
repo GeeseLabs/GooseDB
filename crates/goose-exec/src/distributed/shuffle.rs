@@ -294,6 +294,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
     };
     let mut mux = Vec::new();
     if let Some(producers) = transport.mux_producers.filter(|_| !has_shuffle_store) {
+        let signal = Arc::default();
         let stream = super::protocol::ShuffleStreamId {
             job,
             exchange: exchange.exchange_id,
@@ -316,6 +317,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
                             })
                         }),
                         (transport.pool.limit_bytes() / n.max(1) / 8).clamp(64 << 10, 4 << 20),
+                        Arc::clone(&signal),
                     )
                 })
                 .transpose()?;
@@ -465,11 +467,12 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
                 };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
                     Ok(Ok(())) => {}
-                    Ok(Err(err)) => record_shuffle_error(error, failed, err),
+                    Ok(Err(err)) => record_shuffle_error(error, failed, &outbox, err),
                     Err(panic) => {
                         record_shuffle_error(
                             error,
                             failed,
+                            &outbox,
                             DistributedError::internal("Shuffle sender panicked"),
                         );
                         std::panic::resume_unwind(panic);
@@ -482,7 +485,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             goose_ir::task_path::Wait::ExchangeFinish,
         ));
         if let Err(e) = &r {
-            record_shuffle_error(error, failed, DistributedError::from_exec_value(e));
+            record_shuffle_error(error, failed, &outbox, DistributedError::from_exec_value(e));
         }
         let mut stats: Vec<BucketStat> = (0..num_buckets)
             .filter_map(|b| {
@@ -548,10 +551,14 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
 fn record_shuffle_error(
     slot: &Mutex<Option<DistributedError>>,
     failed: &AtomicBool,
+    outbox: &Outbox,
     err: DistributedError,
 ) {
     slot.lock().get_or_insert(err);
-    failed.store(true, Ordering::Release);
+    if !failed.swap(true, Ordering::AcqRel) {
+        // A failed sender will never return its credit. Wake producers and idle senders.
+        outbox.close();
+    }
 }
 
 impl StreamingShuffle<'_> {
@@ -676,9 +683,9 @@ impl StreamingShuffle<'_> {
 
     fn send_frame(&self, target: usize, frame: Frame) -> Result<(), DistributedError> {
         loop {
-            check_shuffle(self.cancelled, self.failed)?;
             let signal = self.credit_signal(target);
             let observed = signal.generation();
+            check_shuffle(self.cancelled, self.failed)?;
             if self.offer(target, &frame)? {
                 return Ok(());
             }

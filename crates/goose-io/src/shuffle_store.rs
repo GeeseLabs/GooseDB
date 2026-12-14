@@ -177,6 +177,7 @@ impl SegmentUpload {
         let upload_cancel = store.cancelled.clone().unwrap_or_default();
         drop(crate::object_store::spawn_io(async move {
             let mut open = true;
+            let mut failure: Option<IoError> = None;
             while let Ok(cmd) = cmd_rx.recv().await {
                 match cmd {
                     UploadCmd::Write {
@@ -186,6 +187,10 @@ impl SegmentUpload {
                         tenant,
                         reply,
                     } => {
+                        if let Some(error) = &failure {
+                            reply.send(Err(error.clone().into()));
+                            continue;
+                        }
                         let is_close = data.is_none();
                         let part_len = data.as_ref().map_or(0, Vec::len);
                         let res = tenant
@@ -217,11 +222,15 @@ impl SegmentUpload {
                                         }
                                     };
                                     outcome.map_err(|error| {
-                                        crate::opendal_store::map_opendal_error(
+                                        // Only a failed writer operation can leave a partial
+                                        // part. An admission timeout leaves the writer untouched.
+                                        let error = crate::opendal_store::map_opendal_error(
                                             error,
                                             "write shuffle segment",
                                             &data_uri,
-                                        )
+                                        );
+                                        failure = Some((*error).clone());
+                                        error
                                     })
                                 }),
                             ))
@@ -644,7 +653,11 @@ impl ShuffleStore for OpenDalShuffleStore {
         let uri = self.segment_uri(id, true);
         let this = self.clone();
         crate::run_io(async move {
-            this.while_active(this.store.publish_shuffle_manifest(&uri, manifest))
+            UPLOAD_CANCEL
+                .scope(
+                    this.cancelled.clone().unwrap_or_default(),
+                    this.while_active(this.store.publish_shuffle_manifest(&uri, manifest)),
+                )
                 .await
         })?;
         self.io

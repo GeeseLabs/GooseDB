@@ -42,7 +42,16 @@ struct Owner {
     host: Arc<goose_ir::GlobalContext>,
     tenant: goose_ir::TenantTag,
 }
+// One producer can wait on any destination. Publish a reset before advancing
+// the same generation that drivers sample before offering a frame.
+#[derive(Default)]
+pub(in crate::distributed) struct MuxSignal {
+    credit: Arc<crate::pool::DriverSignal>,
+    failure: std::sync::OnceLock<DistributedError>,
+}
+
 struct Flow {
+    signal: Arc<MuxSignal>,
     credit_blocked: Option<Instant>,
     producers: u16,
     owner: Owner,
@@ -65,7 +74,9 @@ struct Flow {
 }
 impl Flow {
     fn reset(&mut self, error: DistributedError) {
+        self.signal.failure.get_or_init(|| error.clone());
         self.error.get_or_insert(error);
+        self.signal.credit.notify();
         self.queue.clear();
         self.flight.clear();
         self.bytes = 0;
@@ -84,17 +95,16 @@ struct State {
 pub(super) struct Peer {
     state: Mutex<State>,
     wake: Condvar,
-    completed: Condvar,
-    credit: Arc<crate::pool::DriverSignal>,
 }
 
 pub(in crate::distributed) struct MuxStream {
     peer: Arc<Peer>,
+    signal: Arc<MuxSignal>,
     id: ShuffleStreamId,
 }
 impl MuxStream {
     pub(in crate::distributed) fn credit_signal(&self) -> &Arc<crate::pool::DriverSignal> {
-        &self.peer.credit
+        &self.signal.credit
     }
 
     #[cfg(test)]
@@ -104,7 +114,7 @@ impl MuxStream {
         producers: u16,
         limit: usize,
     ) -> Result<Self, DistributedError> {
-        Self::open_profiled(addr, id, producers, 0, None, limit)
+        Self::open_profiled(addr, id, producers, 0, None, limit, Arc::default())
     }
 
     pub(in crate::distributed) fn open_profiled(
@@ -114,6 +124,7 @@ impl MuxStream {
         receiver: u32,
         profile: Option<shuffle::PeerCounters>,
         limit: usize,
+        signal: Arc<MuxSignal>,
     ) -> Result<Self, DistributedError> {
         let pool = crate::ExecGlobalContext::current().rpc_pool();
         let owner = ConnectionScope::current(None);
@@ -164,6 +175,7 @@ impl MuxStream {
         state.streams.insert(
             id,
             Flow {
+                signal: signal.clone(),
                 producers,
                 credit_blocked: None,
                 owner: Owner {
@@ -193,13 +205,12 @@ impl MuxStream {
         state.ready.push_back(id);
         peer.wake.notify_one();
         drop(state);
-        Ok(Self { peer, id })
+        Ok(Self { peer, signal, id })
     }
     pub(in crate::distributed) fn offer(&self, frame: &Frame) -> Result<bool, DistributedError> {
         let mut state = self.peer.state.lock();
-        let peer_error = state.failed.clone();
         let flow = state.streams.get_mut(&self.id).expect("live stream");
-        if let Some(error) = flow.error.as_ref().or(peer_error.as_ref()) {
+        if let Some(error) = self.signal.failure.get() {
             return Err(error.clone());
         }
         if frame.bytes.len() > MAX_FRAME_BYTES - 33 {
@@ -241,13 +252,13 @@ impl MuxStream {
         &self,
         cancelled: &AtomicBool,
     ) -> Result<(), DistributedError> {
-        let mut state = self.peer.state.lock();
+        let signal = self.credit_signal();
         loop {
-            let flow = state.streams.get(&self.id).expect("live stream");
-            if let Some(error) = flow.error.as_ref().or(state.failed.as_ref()) {
+            let observed = signal.generation();
+            if let Some(error) = self.signal.failure.get() {
                 return Err(error.clone());
             }
-            if flow.done {
+            if self.peer.state.lock().streams[&self.id].done {
                 return Ok(());
             }
             if cancelled.load(Ordering::Acquire)
@@ -257,9 +268,8 @@ impl MuxStream {
                     "Shuffle cancelled while waiting for completion",
                 ));
             }
-            self.peer
-                .completed
-                .wait_for(&mut state, Duration::from_millis(5));
+            let ticket = crate::pool::DriverTicket::new(signal, observed);
+            crate::pool::DriverBlock::OutputCredit(Some(ticket)).wait_local();
         }
     }
 }
@@ -359,8 +369,6 @@ impl Peer {
         }
         state.failed.get_or_insert(err);
         drop(state);
-        self.credit.notify();
-        self.completed.notify_all();
         self.wake.notify_all();
     }
     fn run(
@@ -484,9 +492,6 @@ impl Peer {
                                 f.reset((*error).clone());
                                 state.abort.push_back(id);
                             }
-                            drop(state);
-                            self.credit.notify();
-                            self.completed.notify_all();
                         }
                     }
                 }
@@ -524,7 +529,6 @@ impl Peer {
                     }
                     drop(state);
                     if reset {
-                        self.credit.notify();
                         self.wake.notify_one();
                     }
                     continue;
@@ -532,7 +536,6 @@ impl Peer {
                 PollHeader::Frame(h) => h,
             };
             let msg = timeouts.read_body(socket, header)?;
-            let progress = !matches!(msg, WireMessage::MuxPong);
             let mut state = self.state.lock();
             match msg {
                 WireMessage::MuxGrantCredit {
@@ -594,6 +597,7 @@ impl Peer {
                             f.bytes -= frame.bytes.capacity();
                             f.acked += 1;
                         }
+                        f.signal.credit.notify();
                     }
                 }
                 WireMessage::MuxStreamFinishAck { stream } => {
@@ -608,13 +612,12 @@ impl Peer {
                         f.acked = f.sent;
                         f.done = true;
                         f.waiting_since = None;
-                        self.completed.notify_all();
+                        f.signal.credit.notify();
                     }
                 }
                 WireMessage::MuxStreamReset { stream, code } => {
                     if let Some(f) = state.streams.get_mut(&stream) {
                         f.reset(DistributedError::new(code, "Remote shuffle stream reset"));
-                        self.completed.notify_all();
                     }
                 }
                 WireMessage::MuxPong => {
@@ -625,9 +628,6 @@ impl Peer {
                 )),
             }
             drop(state);
-            if progress {
-                self.credit.notify();
-            }
             self.wake.notify_one();
         }
     }

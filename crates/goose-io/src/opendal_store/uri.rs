@@ -101,11 +101,7 @@ pub fn redact_uri(uri: &str) -> String {
             Some(slash) => (&rest[..slash], &rest[slash..]),
             None => (rest, ""),
         };
-        if let Some((userinfo, host)) = authority.split_once('@')
-            && (userinfo.contains(':')
-                || scheme.eq_ignore_ascii_case("http://")
-                || scheme.eq_ignore_ascii_case("https://"))
-        {
+        if let Some((_, host)) = authority.rsplit_once('@') {
             return format!("{scheme}{host}{path}");
         }
     }

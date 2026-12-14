@@ -276,6 +276,10 @@ pub struct FragmentAttemptDto {
     pub worker: String,
     pub replay: bool,
     pub committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_at_ms: Option<u64>,
     pub scanned_splits: u64,
     pub output_chunks: u64,
 }
@@ -290,6 +294,11 @@ impl From<goose_vector::FragmentAttempt> for FragmentAttemptDto {
             worker: v.worker,
             replay: v.replay,
             committed: v.committed,
+            error: v
+                .error
+                .as_deref()
+                .map(goose_io::opendal_store::redact_storage_error),
+            failed_at_ms: v.failed_at_ms,
             scanned_splits: v.scanned_splits,
             output_chunks: v.output_chunks,
         }
@@ -540,7 +549,8 @@ impl JobRecord {
             let report = goose_ir::ErrorReport::new(*code, message.clone());
             self.error_detail = Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
         }
-        self.error = error.map(|(_, message)| goose_io::redact_uri_in_text(&message));
+        self.error =
+            error.map(|(_, message)| goose_io::opendal_store::redact_storage_error(&message));
         let now = now_epoch_ms();
         self.finished_at_ms = Some(now);
         if state != JobState::Succeeded {

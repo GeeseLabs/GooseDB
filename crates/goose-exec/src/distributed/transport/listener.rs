@@ -15,7 +15,9 @@
 //! Worker TCP listener loops, bounded request queues, and stage/control lane dispatching.
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::io::{self};
+use std::net::Shutdown;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -136,7 +138,14 @@ fn authenticate_connection(
             "Worker RPC authentication required",
         )
     };
-    timeouts.write_frame(stream, &response).is_ok() && authenticated
+    if timeouts.write_frame(stream, &response).is_err() {
+        return false;
+    }
+    if !authenticated {
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+    authenticated
 }
 
 fn serve_connection(

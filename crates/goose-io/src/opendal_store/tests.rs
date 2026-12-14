@@ -28,6 +28,50 @@ use super::uri::parse_location;
 use crate::credentials::StorageCredentials;
 use crate::object_store::ObjectStore;
 
+#[test]
+fn service_errors_keep_diagnostics_without_echoed_credentials() {
+    use super::service_detail;
+
+    assert_eq!(
+        service_detail(
+            "<Error><Code>Denied</Code><Message>write failed</Message><AccessKeyId>private</AccessKeyId></Error>"
+        ),
+        "Denied write failed"
+    );
+    assert_eq!(
+        service_detail(
+            r#"{"error":{"code":500,"message":"write failed","SecretAccessKey":"private"}}"#
+        ),
+        "500 write failed"
+    );
+    assert_eq!(
+        service_detail(r#"{"error":"rejected","SessionToken":"private"}"#),
+        "rejected"
+    );
+    for field in [
+        "Authorization: private",
+        "X-Amz-Security-Token: private",
+        "X-Amz-Credential=private",
+        "x-amz-signature=private",
+        "<AccessKeyId>private</AccessKeyId>",
+        "SecretAccessKey: private",
+        r#""SessionToken":"private""#,
+        "Bearer private",
+        "Basic private",
+        "AWS4-HMAC-SHA256 Credential=private",
+        "sig=private",
+        "token=private",
+    ] {
+        let safe = service_detail(&format!("rejected {field}"));
+        assert!(safe.starts_with("rejected") && !safe.contains("private"));
+    }
+    let uri = format!("custom://{}@host/path", "private".repeat(200));
+    assert_eq!(
+        service_detail(&format!("denied {uri}")),
+        "denied custom://host/path"
+    );
+}
+
 fn read_headers(reader: &mut impl std::io::BufRead) -> String {
     let mut headers = String::new();
     while !headers.ends_with("\r\n\r\n") {
