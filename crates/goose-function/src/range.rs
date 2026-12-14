@@ -17,7 +17,6 @@
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_vector::DataRange;
@@ -149,10 +148,14 @@ pub fn eval_expr_range_with(
             list,
             negated,
         } => {
-            if list.is_empty() {
-                return Some(DataRange::from_scalar(&ScalarValue::Boolean(*negated)));
-            }
             let vr = eval_expr_range_with(expr, schema, column_range);
+            if list.is_empty() {
+                // The matcher propagates a NULL probe before testing membership.
+                return Some(DataRange::Boolean(NullRange::new(
+                    (*negated, *negated),
+                    vr.as_ref().is_none_or(DataRange::contains_null),
+                )));
+            }
             // IN with a NULL arm can be true or unknown, never false. Keep
             // both outcomes even when the probe has no usable statistics.
             if vr.is_none()
@@ -228,6 +231,7 @@ fn covers_integer_interval(range: &DataRange, list: &[Expr]) -> bool {
 mod tests {
     use goose_ir::Field;
     use goose_ir::ScalarFunc;
+    use goose_ir::ScalarValue;
     use goose_ir::col;
     use goose_ir::lit;
     use goose_ir::scalar_fn;
@@ -257,6 +261,21 @@ mod tests {
             &try_cast(col("k"), DataType::Date32).gte(lit(ScalarValue::Date32(0))),
             dates
         ));
+    }
+
+    #[test]
+    fn empty_membership_preserves_null_probes() {
+        for negated in [false, true] {
+            let membership = Expr::InList {
+                expr: Box::new(col("k")),
+                list: vec![],
+                negated,
+            };
+            let distinct = goose_ir::binary(membership, BinaryOp::IsDistinctFrom, lit(negated));
+            let interval = |nullable| DataRange::Int32(NullRange::new((1, 3), nullable));
+            assert!(!rejects(&distinct, interval(true)));
+            assert!(rejects(&distinct, interval(false)));
+        }
     }
 
     #[test]

@@ -278,17 +278,34 @@ pub fn column_predicate(schema: &Schema, mut expr: &Expr) -> Option<(usize, Colu
         } if !list.is_empty() => {
             let idx = slot(schema, expr)?;
             let dt = &schema.field(idx).data_type;
-            let mut values = Vec::with_capacity(list.len());
+            // Each distinct exclusion costs one comparison per row. Leave larger
+            // sets to the executor's compiled membership matcher.
+            const MAX_NOT_IN_VALUES: usize = 8;
+            let exclude = *negated ^ not;
+            let mut values = Vec::with_capacity(if exclude {
+                list.len().min(MAX_NOT_IN_VALUES)
+            } else {
+                list.len()
+            });
             let mut has_null = false;
             for item in list {
                 let Expr::Literal(v) = item else { return None };
                 if v.is_null() {
                     has_null = true;
                 } else {
-                    values.push(literal(v, dt)?);
+                    let value = literal(v, dt)?;
+                    if exclude {
+                        if values.contains(&value) {
+                            continue;
+                        }
+                        if values.len() == MAX_NOT_IN_VALUES {
+                            return None;
+                        }
+                    }
+                    values.push(value);
                 }
             }
-            let pred = if *negated ^ not {
+            let pred = if exclude {
                 if has_null {
                     Early(EarlyPredicate::InSet(Vec::new()))
                 } else {
@@ -380,6 +397,31 @@ mod tests {
 
     use super::*;
     use crate::filter::collect_table_early_predicates;
+
+    #[test]
+    fn not_in_expands_only_small_distinct_sets() {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
+        let exclude = |list| Expr::InList {
+            expr: Box::new(col("k")),
+            list,
+            negated: true,
+        };
+        let small = exclude(vec![lit(1), lit(2)]);
+        let tests = collect_table_early_predicates(&schema, &[], &[small]);
+        assert_eq!(tests[0].1.len(), 2);
+        assert!(tests[0].1.iter().all(|p| matches!(
+            p,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::NotEq,
+                ..
+            }
+        )));
+        let repeated = exclude((0..32).map(|i| lit(i % 8)).collect());
+        let tests = collect_table_early_predicates(&schema, &[], &[repeated]);
+        assert_eq!(tests[0].1.len(), 8);
+        let large = exclude((1..=32).map(lit).collect());
+        assert!(column_predicate(&schema, &large).is_none());
+    }
 
     #[test]
     fn exact_narrow_literals_are_stored_in_the_column_domain() {

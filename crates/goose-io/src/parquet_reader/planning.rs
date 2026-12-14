@@ -88,12 +88,17 @@ impl ParquetTableSource {
         drivers: usize,
         owned: Option<&[bool]>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let pre_pruned = if owned.is_some() {
+            0
+        } else {
+            self.pre_pruned_files
+        };
         if self.files.is_empty() && self.lazy_files.is_empty() {
             return Ok((
                 Vec::new(),
                 ScanPlanStats {
-                    total_files: self.pre_pruned_files,
-                    pruned_files: self.pre_pruned_files,
+                    total_files: pre_pruned,
+                    pruned_files: pre_pruned,
                     ..Default::default()
                 },
             ));
@@ -127,11 +132,6 @@ impl ParquetTableSource {
             .filter(|&(idx, _)| owned.is_none_or(|owned| owned[idx]))
             .map(|(_, cf)| cf)
             .collect();
-        let pre_pruned = if owned.is_some() {
-            0
-        } else {
-            self.pre_pruned_files
-        };
         let mut stats = ScanPlanStats {
             total_files: files.len() + pre_pruned,
             pruned_files: pre_pruned,
