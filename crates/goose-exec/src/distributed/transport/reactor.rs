@@ -29,6 +29,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 pub(super) const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(unix)]
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub(super) struct QueuedConn {
