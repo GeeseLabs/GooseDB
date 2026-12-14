@@ -65,15 +65,13 @@ fn push_in_scope(
         });
     }
     let children = map_plan_children(plan, |child| push_in_scope(child, scope))?;
-    let mut result = push_node(children.data, scope)?;
+    let mut result = push_node(children.data, scope);
     result.transformed |= children.transformed;
     Ok(result)
 }
 
-fn push_node(
-    mut node: LogicalPlan,
-    scope: &CteScope,
-) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+#[stacksafe::stacksafe]
+fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan> {
     let changed = match &mut node {
         LogicalPlan::TopN {
             input,
@@ -96,7 +94,7 @@ fn push_node(
                             .iter()
                             .all(|e| goose_function::expr_is_infallible(e, Some(&schema)))
                         {
-                            return Ok(Transformed::no(node));
+                            return Transformed::no(node);
                         }
                         child = input;
                     }
@@ -116,6 +114,16 @@ fn push_node(
                     input: source,
                     exprs,
                 } => {
+                    // An empty TopN skips the key evaluation performed by Sort.
+                    if bound == 0 {
+                        let schema = source.schema_ref();
+                        if !exprs
+                            .iter()
+                            .all(|s| goose_function::expr_is_infallible(&s.expr, Some(&schema)))
+                        {
+                            return Transformed::no(node);
+                        }
+                    }
                     push_order(source, exprs, bound, scope);
                     *child = LogicalPlan::TopN {
                         input: Box::new(source.take()),
@@ -123,7 +131,7 @@ fn push_node(
                         fetch: bound,
                     };
                     if *skip == 0 {
-                        return Ok(Transformed::yes(input.take()));
+                        return Transformed::yes(input.take());
                     }
                     true
                 }
@@ -135,10 +143,10 @@ fn push_node(
         }
         _ => false,
     };
-    Ok(Transformed {
+    Transformed {
         data: node,
         transformed: changed,
-    })
+    }
 }
 
 // Aliases and direct output slots can change both names and column IDs.
@@ -246,7 +254,7 @@ fn bound_branches(
             continue;
         }
         let input = Box::new(branch.take());
-        *branch = match order {
+        let bounded = match order {
             Some(exprs) => LogicalPlan::TopN {
                 input,
                 exprs,
@@ -258,6 +266,8 @@ fn bound_branches(
                 fetch: Some(fetch),
             },
         };
+        // The subtree was already visited. Only the new bound needs pushing.
+        *branch = push_node(bounded, scope).data;
         changed = true;
     }
     changed
@@ -369,6 +379,68 @@ mod tests {
     }
 
     #[test]
+    fn nested_union_bounds_reach_every_leaf_in_one_pass() {
+        const DEPTH: usize = 12;
+        let mut tree = LogicalPlan::Union {
+            inputs: vec![scan("a"), scan("b")],
+            schema: scan("v").schema(),
+            all: true,
+        };
+        for i in 1..DEPTH {
+            let schema = tree.schema();
+            let project = LogicalPlan::Project {
+                exprs: vec![col_ref(schema.field(0))],
+                input: Box::new(tree),
+                schema: schema.clone(),
+            };
+            tree = LogicalPlan::Union {
+                inputs: vec![
+                    LogicalPlan::SubqueryAlias {
+                        input: Box::new(project),
+                        alias: format!("u{i}"),
+                        schema: schema.clone(),
+                    },
+                    scan(&format!("leaf{i}")),
+                ],
+                schema,
+                all: true,
+            };
+        }
+        for ordered in [false, true] {
+            let input = if ordered {
+                LogicalPlan::Sort {
+                    input: Box::new(tree.clone()),
+                    exprs: vec![SortExpr::new(col("v"), true, false)],
+                }
+            } else {
+                tree.clone()
+            };
+            let root = page(input, 0);
+            let (once, changed) = LimitPushdown.optimize(root.clone()).unwrap();
+            assert!(changed);
+            let mut leaves = 0;
+            once.try_visit(&mut |p| {
+                match p {
+                    LogicalPlan::TopN {
+                        input, fetch: 3, ..
+                    } if ordered && matches!(input.as_ref(), LogicalPlan::TableScan(_)) => {
+                        leaves += 1
+                    }
+                    LogicalPlan::TableScan(s) if !ordered && s.limit == Some(3) => leaves += 1,
+                    _ => {}
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(leaves, DEPTH + 1, "{}", once.display_tree());
+            assert!(!LimitPushdown.optimize(once).unwrap().1);
+            let optimizer = crate::Optimizer::new();
+            let optimized = optimizer.optimize(root).unwrap();
+            assert_eq!(optimizer.optimize(optimized.clone()).unwrap(), optimized);
+        }
+    }
+
+    #[test]
     fn a_tighter_branch_limit_survives_offset_pushdown() {
         let union = LogicalPlan::Union {
             inputs: vec![page(scan("a"), 0), scan("b")],
@@ -376,7 +448,6 @@ mod tests {
             all: true,
         };
         let (plan, _) = LimitPushdown.optimize(page(union, 2)).unwrap();
-        let (plan, _) = LimitPushdown.optimize(plan).unwrap();
         let LogicalPlan::Limit { input, .. } = &plan else {
             panic!()
         };

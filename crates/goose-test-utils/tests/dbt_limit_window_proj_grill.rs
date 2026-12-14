@@ -23,6 +23,7 @@ use goose_exec::distributed::verify_plan_layouts;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -681,4 +682,107 @@ fn retained_total_expressions_agree_across_vector_encodings() {
         run(RowVector::new(flat.schema.clone(), dict).unwrap()),
         codes.map(|i| expected[i as usize].clone())
     );
+}
+
+#[test]
+fn zero_limit_preserves_sort_key_errors() {
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![Field::new("txt", DataType::Utf8, false)]);
+    let rows = row_batch(
+        &schema,
+        &[vec![
+            ScalarValue::Utf8("1".into()),
+            ScalarValue::Utf8("bad".into()),
+        ]],
+    );
+    ctx.register_memory("t", schema, vec![rows]);
+    let plan = compare_execution(
+        &ctx,
+        "SELECT txt FROM t ORDER BY CAST(txt AS BIGINT) LIMIT 0",
+        Some(ErrorCode::TypeMismatch),
+    );
+    assert!(
+        nodes(&plan)
+            .iter()
+            .any(|p| matches!(p, LogicalPlan::Sort { .. }))
+    );
+    let safe = compare_execution(&ctx, "SELECT txt FROM t ORDER BY txt LIMIT 0", None);
+    assert!(
+        nodes(&safe)
+            .iter()
+            .any(|p| matches!(p, LogicalPlan::TopN { fetch: 0, .. }))
+    );
+}
+
+#[test]
+fn shared_cte_mark_joins_append_markers_after_the_probe() {
+    use ScalarValue::*;
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("grp", DataType::Int64, false),
+        Field::new("unused", DataType::Int64, false),
+        Field::new("probe", DataType::Int64, true),
+        Field::new("member_key", DataType::Int64, true),
+    ]);
+    let null = Null(DataType::Int64);
+    let rows = row_batch(
+        &schema,
+        &[
+            (1..=5).map(Int64).collect(),
+            [1, 2, 3, 4, 4].map(Int64).to_vec(),
+            vec![Int64(99); 5],
+            vec![Int64(7), Int64(8), Int64(5), null.clone(), null.clone()],
+            vec![Int64(7), null, Int64(4), Int64(9), Int64(10)],
+        ],
+    );
+    let sql = "WITH c AS MATERIALIZED (SELECT * FROM keys_table)
+        SELECT p.id, EXISTS (SELECT 1 FROM c e WHERE e.grp = p.id) AS present,
+            p.probe IN (SELECT m.member_key FROM c m WHERE m.grp = p.id) AS hit
+        FROM c p ORDER BY p.id";
+    for workers in [1, 3] {
+        let mut ctx = fixture(workers);
+        ctx.register_memory("keys_table", schema.clone(), vec![rows.clone()]);
+        let bound = ctx.query_logical_plan(sql).unwrap();
+        let plan = ctx.physical_query_plan(&bound).unwrap();
+        if workers > 1 {
+            verify_plan_layouts(&plan, workers, ctx.catalog()).unwrap();
+        }
+        let mut marks = Vec::new();
+        let mut refs = Vec::new();
+        plan.visit(&mut |node| match node {
+            PhysicalPlan::CteRef { id, .. } => refs.push(*id),
+            PhysicalPlan::HashJoin {
+                left,
+                join_type,
+                schema,
+                output_projection,
+                ..
+            } if matches!(join_type, JoinType::LeftMark | JoinType::LeftMarkIn) => {
+                let probe = left.schema_ref();
+                assert!(output_projection.is_none());
+                assert_eq!(schema.len(), probe.len() + 1);
+                assert_eq!(&schema.fields[..probe.len()], probe.fields.as_slice());
+                let marker = schema.field(probe.len());
+                assert_eq!(marker.data_type, DataType::Boolean);
+                assert_eq!(marker.nullable, *join_type == JoinType::LeftMarkIn);
+                marks.push(*join_type);
+            }
+            _ => {}
+        });
+        assert_eq!(refs.len(), 3, "{}", plan.display_tree());
+        assert!(refs.iter().all(|id| *id == refs[0]));
+        assert!(marks.contains(&JoinType::LeftMark) && marks.contains(&JoinType::LeftMarkIn));
+        let (batches, _) = ctx.execute_physical(&plan).unwrap();
+        let actual = concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                vec![Int64(1), Boolean(true), Boolean(true)],
+                vec![Int64(2), Boolean(true), Null(DataType::Boolean)],
+                vec![Int64(3), Boolean(true), Boolean(false)],
+                vec![Int64(4), Boolean(true), Null(DataType::Boolean)],
+                vec![Int64(5), Boolean(false), Boolean(false)],
+            ]
+        );
+    }
 }
