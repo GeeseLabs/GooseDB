@@ -235,6 +235,9 @@ pub struct GlobalContext {
     cgroup_limit: Option<Option<usize>>,
     open_file_limit: Option<Option<usize>>,
     files: HashMap<PathBuf, Vec<u8>>,
+    cached_parallelism: OnceLock<usize>,
+    cached_cgroup_limit: OnceLock<Option<usize>>,
+    cached_memory_capacity: OnceLock<Option<usize>>,
     extensions: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -274,6 +277,9 @@ impl GlobalContext {
             cgroup_limit: self.cgroup_limit,
             open_file_limit: self.open_file_limit,
             files: self.files.clone(),
+            cached_parallelism: OnceLock::new(),
+            cached_cgroup_limit: OnceLock::new(),
+            cached_memory_capacity: OnceLock::new(),
             extensions: RwLock::default(),
         })
     }
@@ -408,14 +414,18 @@ impl GlobalContext {
     }
 
     pub fn available_parallelism(&self) -> usize {
-        self.parallelism
-            .unwrap_or_else(|| self.host.parallelism())
-            .max(1)
+        *self.cached_parallelism.get_or_init(|| {
+            self.parallelism
+                .unwrap_or_else(|| self.host.parallelism())
+                .max(1)
+        })
     }
 
     pub fn cgroup_memory_limit_bytes(&self) -> Option<usize> {
-        self.cgroup_limit
-            .unwrap_or_else(|| self.host.cgroup_memory_limit())
+        *self.cached_cgroup_limit.get_or_init(|| {
+            self.cgroup_limit
+                .unwrap_or_else(|| self.host.cgroup_memory_limit())
+        })
     }
 
     /// Process soft open-file descriptor limit (`RLIMIT_NOFILE`) when provided by this host.
@@ -436,6 +446,12 @@ impl GlobalContext {
 
     /// Usable machine capacity for sizing a worker when no container limit is supplied.
     pub fn memory_capacity_bytes(&self) -> Option<usize> {
+        *self
+            .cached_memory_capacity
+            .get_or_init(|| self.probe_memory_capacity_bytes())
+    }
+
+    fn probe_memory_capacity_bytes(&self) -> Option<usize> {
         if let Some(limit) = self.cgroup_memory_limit_bytes() {
             return Some(limit);
         }
@@ -687,6 +703,9 @@ impl GlobalContextBuilder {
             cgroup_limit: None,
             open_file_limit: None,
             files: HashMap::new(),
+            cached_parallelism: OnceLock::new(),
+            cached_cgroup_limit: OnceLock::new(),
+            cached_memory_capacity: OnceLock::new(),
             extensions: RwLock::new(HashMap::new()),
         })
     }
