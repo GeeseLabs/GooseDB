@@ -26,7 +26,6 @@ use crate::stats::CardinalityEstimate;
 use crate::stats::Estimate;
 use crate::stats::Provenance;
 use crate::stats::RowEstimate;
-use crate::stats::estimate_filter_selectivity;
 use crate::stats::estimate_predicate_selectivity;
 pub const DEFAULT_BASE_ROWS: f64 = 10_000.0;
 
@@ -94,6 +93,9 @@ pub fn key_range(
     }
     let column = stats.column_stats(origin.table, &origin.column)?;
     let (lo, hi) = (column.min_value?, column.max_value?);
+    if hi.data_type().is_float() && column.nan_count != Some(0) {
+        return None;
+    }
     lo.sql_partial_cmp(&hi)?.is_le().then_some((lo, hi))
 }
 
@@ -470,11 +472,20 @@ pub fn resolved_filter_selectivity(
     stats: &dyn StatisticsProvider,
     ctes: &HashMap<u64, &LogicalPlan>,
 ) -> Option<(f64, bool)> {
+    resolved_filter_evidence(cur, filters, stats, ctes).map(|(f, p)| (f, p.uses_default()))
+}
+
+fn resolved_filter_evidence(
+    cur: &LogicalPlan,
+    filters: &[Expr],
+    stats: &dyn StatisticsProvider,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<(f64, Provenance)> {
     let used_default = std::cell::Cell::new(false);
-    let sel = estimate_filter_selectivity(
+    let (sel, source) = super::range_selectivity::conjunction_fraction(
         filters,
         &cur.schema(),
-        |field| {
+        &|field| {
             let origin = resolve_column_origin(
                 cur,
                 field.column_id(),
@@ -495,16 +506,29 @@ pub fn resolved_filter_selectivity(
                         used_default.set(true);
                         DEFAULT_BASE_ROWS
                     },
-                    |n| n.costing_value() as f64,
+                    |n| {
+                        used_default.set(used_default.get() || n.source().uses_default());
+                        n.costing_value() as f64
+                    },
                 );
             Some((column, rows))
         },
+        &|_, _| None,
         |e| {
-            used_default.set(true);
-            estimate_predicate_selectivity(e)
+            (
+                estimate_predicate_selectivity(e),
+                Provenance::PredicateDefault,
+            )
         },
     )?;
-    Some((sel, used_default.get()))
+    Some((
+        sel,
+        if used_default.get() {
+            Provenance::MixedDefault
+        } else {
+            source
+        },
+    ))
 }
 
 /// Estimates grouped output rows from key domains.
@@ -704,6 +728,24 @@ fn estimate_node<'a>(
     ctes: &CteEstimates<'a>,
     assess: &mut impl FnMut(&'a LogicalPlan, &CteEstimates<'a>) -> RowEstimate,
 ) -> RowEstimate {
+    let definitions = std::cell::OnceCell::new();
+    let mut ndv_source = None;
+    let mut ndv = |input: &LogicalPlan, key: &Expr| {
+        let domain = stats.and_then(|s| {
+            key_domain(
+                input,
+                key,
+                definitions.get_or_init(|| cte_definitions(ctes)),
+                |t, c| s.distinct_estimate(t, c),
+            )
+        });
+        let source = match domain {
+            None | Some(Estimate::Upper { .. }) => Provenance::MixedDefault,
+            Some(value) => value.source(),
+        };
+        ndv_source = Some(source.combine(ndv_source));
+        domain.map(Estimate::costing_value)
+    };
     let mut used_default = false;
     let mut child_estimate = |p: &'a LogicalPlan, scope: &CteEstimates<'a>| {
         let child = assess(p, scope);
@@ -752,18 +794,18 @@ fn estimate_node<'a>(
                 if let LogicalPlan::TableScan(spec) = cur {
                     filters.extend_from_slice(&spec.filters);
                     return estimate_scan(spec, &filters, Some(stats));
-                } else if let Some((sel, filter_used_default)) =
-                    resolved_filter_selectivity(cur, &filters, stats, &cte_definitions(ctes))
+                } else if let Some((sel, source)) =
+                    resolved_filter_evidence(cur, &filters, stats, &cte_definitions(ctes))
                 {
                     let child = assess(cur, ctes);
                     return RowEstimate {
                         base: child.base,
                         output: Estimate::Point {
                             value: (child.output.costing_value() * sel).max(1.0),
-                            source: if filter_used_default || child.uses_default() {
+                            source: if child.uses_default() {
                                 Provenance::MixedDefault
                             } else {
-                                Provenance::Distribution
+                                source
                             },
                         },
                     };
@@ -800,15 +842,7 @@ fn estimate_node<'a>(
             let input_estimate = assess(input, ctes);
             used_default = input_estimate.uses_default();
             let child = input_estimate.cardinality();
-            let definitions = std::cell::OnceCell::new();
-            let est_rows = unary_rows(plan, child.est_rows, |key| {
-                key_ndv_expr_with_ctes(
-                    input,
-                    key,
-                    stats?,
-                    definitions.get_or_init(|| cte_definitions(ctes)),
-                )
-            });
+            let est_rows = unary_rows(plan, child.est_rows, |key| ndv(input, key));
             if let LogicalPlan::Limit {
                 fetch: Some(fetch), ..
             }
@@ -871,7 +905,7 @@ fn estimate_node<'a>(
                         point_source: if used_default {
                             Provenance::MixedDefault
                         } else {
-                            Provenance::Logical
+                            ndv_source.unwrap_or(Provenance::Logical)
                         },
                         limit,
                         limit_source: Provenance::GroupDomain,
@@ -904,15 +938,7 @@ fn estimate_node<'a>(
         }
         LogicalPlan::Join { left, right, .. } | LogicalPlan::AsofJoin { left, right, .. } => {
             let (l, r) = (child_estimate(left, ctes), child_estimate(right, ctes));
-            let definitions = std::cell::OnceCell::new();
-            join_rows(plan, l, r, |p, k| {
-                key_ndv_expr_with_ctes(
-                    p,
-                    k,
-                    stats?,
-                    definitions.get_or_init(|| cte_definitions(ctes)),
-                )
-            })
+            join_rows(plan, l, r, ndv)
         }
     };
     RowEstimate::modeled(
@@ -920,7 +946,7 @@ fn estimate_node<'a>(
         if used_default {
             Provenance::MixedDefault
         } else {
-            Provenance::Logical
+            ndv_source.unwrap_or(Provenance::Logical)
         },
     )
 }

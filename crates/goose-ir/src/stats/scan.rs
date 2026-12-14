@@ -89,60 +89,51 @@ fn filter_domains(
         .into_iter()
         .filter(|f| seen.insert(f.clone()))
         .collect();
-    // The same callbacks that price a predicate record the evidence they used.
-    let used_default = std::cell::Cell::new(false);
-    let used_ndv = std::cell::Cell::new(false);
-    let label = |range| match (range, used_default.get(), used_ndv.get()) {
-        (true, false, false) => Provenance::Distribution,
-        (false, false, true) => Provenance::LiteralOverNdv,
-        (false, _, false) => Provenance::PredicateDefault,
-        (_, true, _) => Provenance::MixedDefault,
-        _ => Provenance::Mixed,
-    };
     let fallback = |e: &Expr| {
         let mut columns = HashSet::new();
         e.referenced_columns(&mut columns);
-        let heuristic = || {
-            used_default.set(true);
-            estimate_predicate_selectivity(e)
-        };
-        if columns.len() != 1 {
-            return (None, heuristic());
-        }
-        let name = columns.into_iter().next().unwrap();
-        let fraction = literal_domain(e, &name)
-            .and_then(|n| {
+        let name = (columns.len() == 1).then(|| columns.into_iter().next().unwrap());
+        let rate = name
+            .as_ref()
+            .and_then(|name| {
+                let n = literal_domain(e, name)?;
                 let (spec, _) = scan?;
-                stats?
-                    .column_distinct_count(&spec.table_name, &name)
-                    .map(|d| {
-                        used_ndv.set(true);
-                        (n as f64 / d.max(1) as f64).min(1.0)
-                    })
+                let ndv = stats?.distinct_estimate(&spec.table_name, name)?;
+                let source = match ndv.source() {
+                    Provenance::Unspecified => Provenance::LiteralOverNdv,
+                    p => p,
+                };
+                Some(((n as f64 / ndv.point()?.max(1) as f64).min(1.0), source))
             })
-            .unwrap_or_else(heuristic);
-        (Some(name), fraction)
+            .unwrap_or_else(|| {
+                (
+                    estimate_predicate_selectivity(e),
+                    Provenance::PredicateDefault,
+                )
+            });
+        (name, rate)
     };
     if let Some((spec, base)) = scan
-        && let Some(sel) = super::range_selectivity::with_frequency(
+        && let Some(sel) = super::range_selectivity::conjunction_fraction(
             &terms,
             &spec.schema,
-            |field| Some((stats?.column_stats(&spec.table_name, &field.name)?, base)),
-            |field, literal| {
+            &|field| Some((stats?.column_stats(&spec.table_name, &field.name)?, base)),
+            &|field, literal| {
                 (base > 0.0).then_some(())?;
                 Some(stats?.equality_rows(&spec.table_name, &field.name, literal)? / base)
             },
             |e| fallback(e).1,
         )
     {
-        return (sel, label(true));
+        return sel;
     }
-    used_default.set(false);
-    used_ndv.set(false);
+    let mut source = None;
     let mut rates = HashMap::<String, f64>::new();
     let mut other = 1.0;
     for term in &terms {
-        match fallback(term) {
+        let (name, (rate, origin)) = fallback(term);
+        source = Some(origin.combine(source));
+        match (name, rate) {
             (Some(name), r) => {
                 rates.entry(name).and_modify(|x| *x = x.min(r)).or_insert(r);
             }
@@ -151,7 +142,7 @@ fn filter_domains(
     }
     (
         (other * rates.values().product::<f64>()).clamp(1e-5, 1.0),
-        label(false),
+        source.unwrap_or(Provenance::PredicateDefault),
     )
 }
 
@@ -296,6 +287,64 @@ mod tests {
     use crate::col_typed;
     use crate::lit;
 
+    #[test]
+    fn ndv_sources_survive_scan_costing() {
+        struct Counts(Option<Estimate<u64>>);
+        impl StatisticsProvider for Counts {
+            fn table_stats(&self, _: &str) -> Option<TableStatistics> {
+                Sampled(AtomicUsize::new(0)).table_stats("t")
+            }
+            fn column_stats(&self, _: &str, _: &str) -> Option<ColumnStatistics> {
+                Some(ColumnStatistics {
+                    distinct_count: self.0,
+                    ..Default::default()
+                })
+            }
+        }
+        let spec = TableScanSpec::new(
+            "t",
+            Schema::new(vec![Field::new("k", DataType::Int64, false)]),
+        );
+        let pred = crate::col("k").eq(lit(1i64));
+        let source = |n| {
+            scan_cardinality(
+                &spec,
+                std::slice::from_ref(&pred),
+                Some(&Counts(n)),
+                None,
+                None,
+            )
+            .unwrap()
+            .output
+            .source()
+        };
+        let footer = Provenance::ParquetFooter;
+        let theta = Provenance::IcebergTheta { snapshot: 7 };
+        assert_eq!(source(None), Provenance::PredicateDefault);
+        assert_eq!(
+            source(Some(Estimate::Upper {
+                limit: 8,
+                source: footer
+            })),
+            Provenance::PredicateDefault
+        );
+        assert_eq!(
+            source(Some(Estimate::Exact {
+                value: 8,
+                source: footer
+            })),
+            footer
+        );
+        assert_eq!(
+            source(Some(Estimate::Sketch {
+                point: 8,
+                interval: None,
+                source: theta
+            })),
+            theta
+        );
+    }
+
     /// Integer columns over `0..=99` whose joint predicates sample to 1%.
     struct Sampled(AtomicUsize);
 
@@ -315,6 +364,7 @@ mod tests {
                 min_value: Some(ScalarValue::Int64(0)),
                 max_value: Some(ScalarValue::Int64(99)),
                 null_count: Some(0),
+                nan_count: None,
                 distinct_count: None,
             })
         }

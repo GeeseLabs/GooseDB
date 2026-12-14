@@ -653,6 +653,7 @@ pub(super) fn to_io_column_stats(stats: goose_format::ColumnStats) -> crate::sta
         min: stats.min,
         max: stats.max,
         null_count: stats.null_count,
+        nan_count: None,
     }
 }
 

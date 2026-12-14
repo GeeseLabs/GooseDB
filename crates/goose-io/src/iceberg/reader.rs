@@ -1335,11 +1335,16 @@ impl IcebergTableSource {
                 .null_value_counts
                 .get(&field_id)
                 .map(|&c| c.max(0) as u64);
-            if min.is_some() || max.is_some() || null_count.is_some() {
+            let nan_count = df
+                .nan_value_counts
+                .get(&field_id)
+                .and_then(|&n| u64::try_from(n).ok());
+            if min.is_some() || max.is_some() || null_count.is_some() || nan_count.is_some() {
                 out[col_idx] = Some(ColumnStats {
                     min,
                     max,
                     null_count,
+                    nan_count,
                 });
             }
         }
@@ -1545,6 +1550,10 @@ impl IcebergTableSource {
                         .upper_bounds
                         .get(&field.id)
                         .and_then(|v| decode_iceberg_bound(v, ty)),
+                    nan_count: file
+                        .nan_value_counts
+                        .get(&field.id)
+                        .and_then(|&n| u64::try_from(n).ok()),
                     null_count: file
                         .null_value_counts
                         .get(&field.id)
@@ -1937,16 +1946,19 @@ impl TableSource for IcebergTableSource {
 
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.schema.index_of(name)?;
-        if let Some(stats) = self
-            .statistics
-            .as_ref()
-            .and_then(|s| s.get())
-            .and_then(|s| s.bounds.get(&index))
+        let prepared = self.statistics.as_ref().and_then(|s| s.get());
+        let mut column = prepared
+            .and_then(|s| s.bounds.get(&index).cloned())
+            .or_else(|| {
+                let files = self.all_data_files.read();
+                self.manifest_column_stats(index, files.as_ref()?.iter())
+            })?;
+        if let Some(ndv) =
+            prepared.and_then(|s| s.distinct_counts.get(&self.ice_fields.get(index)?.id))
         {
-            return Some(stats.clone());
+            column.distinct_count = Some(*ndv);
         }
-        let files = self.all_data_files.read();
-        self.manifest_column_stats(index, files.as_ref()?.iter())
+        Some(column)
     }
 
     fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {

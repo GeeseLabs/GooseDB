@@ -925,6 +925,7 @@ mod tests {
             min: Some(ScalarValue::Int32(lo)),
             max: Some(ScalarValue::Int32(hi)),
             null_count: Some(0),
+            nan_count: None,
         };
         let runtime = |rf: &RuntimeFilter| EarlyPredicate::Runtime(rf.clone());
         let range = RuntimeFilter::from_i32_range("k", 0, 100, 0.5);
@@ -1011,6 +1012,7 @@ mod tests {
             min: Some(ScalarValue::Int64(-(1 << 40))),
             max: Some(ScalarValue::Int64(1 << 40)),
             null_count: Some(0),
+            nan_count: None,
         };
         assert!(is_rg_tautology(
             &runtime(&wide),
@@ -1032,6 +1034,7 @@ mod tests {
             min: Some(ScalarValue::Decimal128(1_000, 10, 2)),
             max: Some(ScalarValue::Decimal128(9_000, 10, 2)),
             null_count: Some(0),
+            nan_count: None,
         };
         let scaled = RuntimeFilter::from_int_domain("k", &decimal, 0, 10_000, None, 0.5).unwrap();
         assert!(is_rg_tautology(

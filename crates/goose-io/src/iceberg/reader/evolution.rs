@@ -459,6 +459,7 @@ pub(super) fn adapted_rg_stats(
                     min: cs.min.and_then(|v| widen_scalar_stat(v, target_dt)),
                     max: cs.max.and_then(|v| widen_scalar_stat(v, target_dt)),
                     null_count: cs.null_count,
+                    nan_count: cs.nan_count,
                 }),
                 FileColumnSource::Lineage { .. } | FileColumnSource::Nested { .. } => None,
                 FileColumnSource::Constant(sv) => {
@@ -467,6 +468,7 @@ pub(super) fn adapted_rg_stats(
                             min: None,
                             max: None,
                             null_count: Some(rg_rows as u64),
+                            nan_count: None,
                         })
                     } else {
                         Some(ColumnStats::exact(sv.clone()))

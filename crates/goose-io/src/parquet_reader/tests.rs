@@ -108,6 +108,7 @@ fn byte_domain_accounts_for_mixed_lengths_across_row_groups() {
         min: Some(ScalarValue::Utf8(lo.into())),
         max: Some(ScalarValue::Utf8(hi.into())),
         null_count: Some(nulls),
+        nan_count: None,
     };
     let a = stats("svc-A", "svc-B", 1);
     let c = stats("svc-C", "svc-C", 0);
@@ -430,6 +431,7 @@ fn rg_stats_refine_range_rf_and_inequality_selectivity() {
         min: Some(ScalarValue::Int64(0)),
         max: Some(ScalarValue::Int64(999)),
         null_count: Some(0),
+        nan_count: None,
     };
     // Narrow theta-join range RF (0..99 out of 0..999) refines default 0.25 -> 0.10.
     let narrow_rf = RuntimeFilter::from_i64_range("qty", i64::MIN, 99, 0.25);
@@ -1019,6 +1021,7 @@ fn bounded_sparse_domains_reject_only_complete_signed_intervals() {
             min,
             max,
             null_count: None,
+            nan_count: None,
         })]
     };
     let interval = |lo, hi| stats(Some(ScalarValue::Int64(lo)), Some(ScalarValue::Int64(hi)));
@@ -1242,6 +1245,7 @@ fn parquet_distinct_counts_require_evidence_for_every_non_null_group() {
     assert_eq!(table.estimated_distinct_count("bounded"), Some(4));
     assert_eq!(table.estimated_distinct_count("sparse"), Some(6));
     assert_eq!(table.estimated_distinct_count("floats"), None);
+    assert_eq!(table.column_stats("floats").unwrap().nan_count, Some(2));
     assert_eq!(table.estimated_distinct_count("code"), Some(4));
     for (key, expected) in [
         ("constant", 1),

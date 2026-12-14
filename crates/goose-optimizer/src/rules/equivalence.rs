@@ -590,7 +590,7 @@ mod tests {
             .unwrap();
         fn verify(plan: &LogicalPlan) {
             if let LogicalPlan::TableScan(spec) = plan {
-                assert!(spec.filters.contains(&col(&spec.table_name).gt(lit(5i64))));
+                assert!(spec.filters.contains(&col(&spec.table_name).gte(lit(6i64))));
                 assert!(
                     spec.filters
                         .iter()

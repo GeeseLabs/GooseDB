@@ -24,6 +24,7 @@ pub struct ColumnStats {
     pub min: Option<ScalarValue>,
     pub max: Option<ScalarValue>,
     pub null_count: Option<u64>,
+    pub nan_count: Option<u64>,
 }
 
 impl ColumnStats {
@@ -32,6 +33,7 @@ impl ColumnStats {
             min: Some(val.clone()),
             max: Some(val),
             null_count: Some(0),
+            nan_count: None,
         }
     }
 
@@ -54,6 +56,10 @@ impl ColumnStats {
             min,
             max,
             null_count,
+            nan_count: self
+                .nan_count
+                .zip(other.nan_count)
+                .and_then(|(a, b)| a.checked_add(b)),
         }
     }
 
@@ -67,6 +73,7 @@ impl ColumnStats {
         // Parquet and Iceberg can omit NaNs from physical upper bounds. SQL orders
         // NaN last, so a finite maximum alone cannot exclude it during pruning.
         let max = match (data_type, self.max.as_ref()) {
+            (_, max) if self.nan_count == Some(0) => max,
             (DataType::Float32, Some(_)) => Some(&ScalarValue::Float32(f32::NAN)),
             (DataType::Float64, Some(_)) => Some(&ScalarValue::Float64(f64::NAN)),
             (_, max) => max,
@@ -92,6 +99,7 @@ pub fn planning_stats(
 ) -> Option<goose_ir::ColumnStatistics> {
     let mut rows = 0u64;
     let mut nulls = Some(0u64);
+    let mut nans = Some(0u64);
     let mut bounds: Option<(ScalarValue, ScalarValue)> = None;
     let mut complete = true;
     for unit in units {
@@ -100,7 +108,15 @@ pub fn planning_stats(
         nulls = nulls
             .zip(stats.null_count)
             .and_then(|(a, b)| a.checked_add(b));
-        if count == 0 || stats.null_count == Some(count) {
+        nans = nans
+            .zip(stats.nan_count)
+            .and_then(|(a, b)| a.checked_add(b));
+        if count == 0
+            || stats.null_count == Some(count)
+            || stats
+                .nan_count
+                .is_some_and(|n| n.checked_add(stats.null_count.unwrap_or(0)) == Some(count))
+        {
             continue;
         }
         match stats.min.zip(stats.max) {
@@ -132,6 +148,7 @@ pub fn planning_stats(
         min_value,
         max_value,
         null_count: nulls,
+        nan_count: nans,
         distinct_count: distinct_count.map(|limit| goose_ir::stats::Estimate::Upper {
             limit,
             source: goose_ir::stats::Provenance::ColumnRange,
@@ -163,4 +180,59 @@ pub fn can_prune_with_filters(
     col_stats: &[Option<ColumnStats>],
 ) -> bool {
     can_prune_with_stats(filters, schema, |index| col_stats.get(index)?.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::Field;
+    use goose_ir::col;
+    use goose_ir::domain::ObservedDomain;
+    use goose_ir::domain::ProvenDomain;
+    use goose_ir::lit;
+
+    use super::*;
+
+    #[test]
+    fn floating_row_groups_require_complete_nan_counts() {
+        let dt = DataType::Float64;
+        let schema = Schema::new(vec![Field::new("f", dt.clone(), true)]);
+        let group = |nan_count| ColumnStats {
+            min: Some(ScalarValue::Float64(-1.0)),
+            max: Some(ScalarValue::Float64(1.0)),
+            null_count: Some(0),
+            nan_count,
+        };
+        let plan = |a, b| planning_stats([Some((4, a)), Some((4, b))].into_iter()).unwrap();
+        let finite = group(Some(0));
+        for predicate in [col("f").gt(lit(1.0f64)), col("f").gte(lit(2.0f64))] {
+            let (_, d) = ProvenDomain::from_predicate(&predicate, &schema).unwrap();
+            let excluded = |s| {
+                ObservedDomain::from_stats(&dt, &s, 8)
+                    .intersect(&d.to_observed())
+                    .is_empty()
+            };
+            for n in [None, Some(2), Some(0)] {
+                let stats = plan(finite.clone(), group(n));
+                assert_eq!(stats.nan_count, n);
+                assert_eq!(excluded(stats), n == Some(0));
+                assert_eq!(
+                    can_prune_with_filters(
+                        std::slice::from_ref(&predicate),
+                        &schema,
+                        &[Some(group(n))]
+                    ),
+                    n == Some(0)
+                );
+            }
+            for n in [0, 4] {
+                let special = ColumnStats {
+                    min: None,
+                    max: None,
+                    null_count: Some(4 - n),
+                    nan_count: Some(n),
+                };
+                assert_eq!(excluded(plan(special.clone(), special)), n == 0);
+            }
+        }
+    }
 }

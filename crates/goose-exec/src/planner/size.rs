@@ -921,6 +921,7 @@ mod tests {
                 min_value: Some(ScalarValue::Int64(0)),
                 max_value: Some(ScalarValue::Int64(99)),
                 null_count: Some(100),
+                nan_count: None,
                 distinct_count: Some(goose_ir::stats::Estimate::Exact {
                     value: 100,
                     source: goose_ir::stats::Provenance::Catalog,

@@ -387,12 +387,14 @@ fn adapted_stripe_stats(
                     min: stats.min.and_then(|v| widen_scalar_stat(v, target)),
                     max: stats.max.and_then(|v| widen_scalar_stat(v, target)),
                     null_count: stats.null_count,
+                    nan_count: stats.nan_count,
                 })
             }
             FileColumnSource::Constant(value) if value.is_null() => Some(ColumnStats {
                 min: None,
                 max: None,
                 null_count: Some(rows),
+                nan_count: None,
             }),
             FileColumnSource::Constant(value) => Some(ColumnStats::exact(value.clone())),
             FileColumnSource::Lineage { .. } | FileColumnSource::Nested { .. } => None,

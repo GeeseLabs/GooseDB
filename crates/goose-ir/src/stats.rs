@@ -48,6 +48,8 @@ pub struct ColumnStatistics {
     pub min_value: Option<ScalarValue>,
     pub max_value: Option<ScalarValue>,
     pub null_count: Option<u64>,
+    /// Missing counts leave NaN membership unknown.
+    pub nan_count: Option<u64>,
     pub distinct_count: Option<Estimate<u64>>,
 }
 

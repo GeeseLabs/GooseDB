@@ -69,6 +69,7 @@ pub struct DataFileEntry {
     pub column_sizes: HashMap<i32, i64>,
     pub value_counts: HashMap<i32, i64>,
     pub null_value_counts: HashMap<i32, i64>,
+    pub nan_value_counts: HashMap<i32, i64>,
     pub lower_bounds: HashMap<i32, Vec<u8>>,
     pub upper_bounds: HashMap<i32, Vec<u8>>,
     pub split_offsets: Vec<i64>,
@@ -616,7 +617,7 @@ pub fn write_manifest_file_to_bytes(
         let col_sizes_val = encode_i64_map_opt(&entry.data_file.column_sizes);
         let value_counts_val = encode_i64_map_opt(&entry.data_file.value_counts);
         let null_counts_val = encode_i64_map_opt(&entry.data_file.null_value_counts);
-        let nan_counts_val = AvroValue::Union(0, Box::new(AvroValue::Null));
+        let nan_counts_val = encode_i64_map_opt(&entry.data_file.nan_value_counts);
         let lower_bounds_val = encode_bounds_array_opt(&entry.data_file.lower_bounds);
         let upper_bounds_val = encode_bounds_array_opt(&entry.data_file.upper_bounds);
         let split_offsets_val =
@@ -1008,6 +1009,7 @@ fn parse_manifest_file_reader<R: std::io::Read>(
                 column_sizes: decode_i64_map("column_sizes"),
                 value_counts: decode_i64_map("value_counts"),
                 null_value_counts: decode_i64_map("null_value_counts"),
+                nan_value_counts: decode_i64_map("nan_value_counts"),
                 lower_bounds: decode_bounds_map("lower_bounds"),
                 upper_bounds: decode_bounds_map("upper_bounds"),
                 split_offsets: df_map
@@ -1327,6 +1329,7 @@ mod lineage_tests {
             column_sizes: Default::default(),
             value_counts: Default::default(),
             null_value_counts: Default::default(),
+            nan_value_counts: Default::default(),
             lower_bounds: Default::default(),
             upper_bounds: Default::default(),
             split_offsets: vec![],

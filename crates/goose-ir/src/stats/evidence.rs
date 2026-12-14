@@ -54,6 +54,15 @@ pub enum Provenance {
 }
 
 impl Provenance {
+    pub(super) fn combine(self, previous: Option<Self>) -> Self {
+        match previous {
+            None => self,
+            Some(p) if p == self => self,
+            Some(p) if self.uses_default() || p.uses_default() => Self::MixedDefault,
+            Some(_) => Self::Mixed,
+        }
+    }
+
     pub fn uses_default(self) -> bool {
         matches!(
             self,

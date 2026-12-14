@@ -102,6 +102,7 @@ impl HivePartitionSpec {
                         min: None,
                         max: None,
                         null_count: Some(1),
+                        nan_count: None,
                     });
                 } else {
                     stats[col_idx] = Some(ColumnStats::exact(sv.clone()));

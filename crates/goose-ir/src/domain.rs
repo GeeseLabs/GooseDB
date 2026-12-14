@@ -16,9 +16,16 @@
 
 use std::cmp::Ordering;
 
+use stacksafe::stacksafe;
+
+use crate::BinaryOp;
+use crate::ColumnStatistics;
 use crate::DataType;
+use crate::Expr;
 use crate::IrError;
 use crate::ScalarValue;
+use crate::Schema;
+use crate::UnaryOp;
 use crate::decimal;
 
 /// Proven value bound for a numeric expression and every intermediate inside it.
@@ -40,7 +47,7 @@ pub enum DomainCut {
 }
 
 impl DomainCut {
-    fn value(&self) -> Option<&ScalarValue> {
+    pub(crate) fn value(&self) -> Option<&ScalarValue> {
         match self {
             Self::Before(v) | Self::After(v) => Some(v),
             Self::Start | Self::End => None,
@@ -60,10 +67,30 @@ impl DomainCut {
     }
 }
 
+fn predicate_literal(value: &ScalarValue, dt: &DataType) -> Option<ScalarValue> {
+    if *dt == DataType::Variant {
+        return None;
+    }
+    let from = value.data_type();
+    if from == *dt {
+        return Some(value.clone());
+    }
+    let exact = |t: &DataType| t.is_integer() || matches!(t, DataType::Decimal(..));
+    if !exact(dt) || !exact(&from) {
+        return None;
+    }
+    let cast = value.cast_to(dt).ok()?;
+    cast.sql_partial_cmp(value)?.is_eq().then_some(cast)
+}
+
+fn is_nan(value: &ScalarValue) -> bool {
+    matches!(value, ScalarValue::Float32(x) if x.is_nan())
+        || matches!(value, ScalarValue::Float64(x) if x.is_nan())
+}
+
 fn invalid_endpoint(value: &ScalarValue) -> bool {
     value.is_null()
-        || matches!(value, ScalarValue::Float32(x) if x.is_nan())
-        || matches!(value, ScalarValue::Float64(x) if x.is_nan())
+        || is_nan(value)
         || matches!(
             value,
             ScalarValue::Decimal128(coeff, p, s)
@@ -613,6 +640,163 @@ pub struct ProvenDomain(ValueDomain);
 impl ProvenDomain {
     domain_operations!();
 
+    /// Resolve one column and the inputs for which the predicate evaluates to TRUE.
+    /// Under NOT we request the FALSE set instead. UNKNOWN belongs to neither set.
+    pub fn from_predicate(expr: &Expr, schema: &Schema) -> Option<(usize, Self)> {
+        Self::predicate(expr, schema, false)
+    }
+
+    #[stacksafe]
+    fn predicate(term: &Expr, schema: &Schema, negate: bool) -> Option<(usize, Self)> {
+        let column = |e: &Expr| {
+            let Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = e
+            else {
+                return None;
+            };
+            let i = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+            Some((i, &schema.field(i).data_type))
+        };
+        match term {
+            Expr::Alias { expr, .. } => Self::predicate(expr, schema, negate),
+            Expr::UnaryExpr {
+                op: UnaryOp::Not,
+                expr,
+                ..
+            } => Self::predicate(expr, schema, !negate),
+            Expr::IsNull(e) | Expr::IsNotNull(e) => {
+                let (i, dt) = column(e)?;
+                let null = Self::null_only(dt.clone());
+                Some((
+                    i,
+                    if matches!(term, Expr::IsNull(_)) ^ negate {
+                        null
+                    } else {
+                        null.complement()
+                    },
+                ))
+            }
+            Expr::BinaryExpr {
+                left, op, right, ..
+            } if op.is_logical() => {
+                let (i, a) = Self::predicate(left, schema, negate)?;
+                let (j, b) = Self::predicate(right, schema, negate)?;
+                if i != j {
+                    return None;
+                }
+                Some((
+                    i,
+                    if (*op == BinaryOp::And) ^ negate {
+                        a.intersect(&b)
+                    } else {
+                        a.union(&b)
+                    },
+                ))
+            }
+            Expr::BinaryExpr {
+                left, op, right, ..
+            } if op.is_comparison() => {
+                let (col, op, lit) = if matches!(**left, Expr::Column { .. }) {
+                    (left, *op, right)
+                } else {
+                    (right, op.flip_comparison()?, left)
+                };
+                let (i, dt) = column(col)?;
+                Some((i, Self::from_comparison(dt, op, lit, negate)?))
+            }
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } if !list.is_empty() => {
+                let (i, dt) = column(expr)?;
+                Some((i, Self::from_in_list(dt, list, negate ^ negated)?))
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => {
+                let (i, dt) = column(expr)?;
+                Some((i, Self::from_between(dt, low, high, negate ^ negated)?))
+            }
+            _ => None,
+        }
+    }
+
+    fn from_between(dt: &DataType, low: &Expr, high: &Expr, negate: bool) -> Option<Self> {
+        let a = Self::from_comparison(dt, BinaryOp::GtEq, low, negate)?;
+        let b = Self::from_comparison(dt, BinaryOp::LtEq, high, negate)?;
+        Some(if negate { a.union(&b) } else { a.intersect(&b) })
+    }
+
+    fn from_in_list(dt: &DataType, list: &[Expr], negate: bool) -> Option<Self> {
+        let mut ranges = Vec::with_capacity(list.len());
+        let (mut null, mut nan) = (false, false);
+        for item in list {
+            let Expr::Literal(v) = item else { return None };
+            if v.is_null() {
+                null = true;
+                continue;
+            }
+            let value = predicate_literal(v, dt)?;
+            if is_nan(&value) {
+                nan = true;
+            } else {
+                ranges.push(ValueRange::point(value)?);
+            }
+        }
+        if negate && null {
+            return Some(Self::empty(dt.clone()));
+        }
+        Self::comparison_set(dt, ranges, nan, negate)
+    }
+
+    fn from_comparison(dt: &DataType, op: BinaryOp, lit: &Expr, negate: bool) -> Option<Self> {
+        use BinaryOp::*;
+        use DomainCut::*;
+        let Expr::Literal(v) = lit else { return None };
+        if v.is_null() {
+            return Some(Self::empty(dt.clone()));
+        }
+        let value = predicate_literal(v, dt)?;
+        // Build =, < and <=. The other comparisons invert membership on non-NULL values.
+        let invert = negate ^ matches!(op, NotEq | GtEq | Gt);
+        if is_nan(&value) {
+            let ordinary = matches!(op, Lt | GtEq | LtEq | Gt);
+            let nan = matches!(op, Eq | NotEq | LtEq | Gt);
+            return Self::comparison_set(
+                dt,
+                ordinary.then(ValueRange::all).into_iter().collect(),
+                nan,
+                invert,
+            );
+        }
+        let range = match op {
+            Eq | NotEq => ValueRange::point(value),
+            Lt | GtEq => ValueRange::new(Start, Before(value)),
+            LtEq | Gt => ValueRange::new(Start, After(value)),
+            _ => None,
+        }?;
+        Self::comparison_set(dt, vec![range], false, invert)
+    }
+
+    fn comparison_set(
+        dt: &DataType,
+        ranges: Vec<ValueRange>,
+        nan: bool,
+        invert: bool,
+    ) -> Option<Self> {
+        // Include NULL before complementing so the result always excludes NULL.
+        let domain = ValueDomain::try_from_parts(dt.clone(), ranges, invert, nan).ok()?;
+        Some(Self(if invert { domain.complement() } else { domain }))
+    }
+
     pub fn as_value_domain(&self) -> &ValueDomain {
         &self.0
     }
@@ -681,6 +865,38 @@ pub struct ObservedDomain(ValueDomain);
 
 impl ObservedDomain {
     domain_operations!();
+
+    /// Numeric bounds describe ordinary values only. Missing counts cannot exclude NaN.
+    pub fn from_stats(dt: &DataType, stats: &ColumnStatistics, rows: u64) -> Self {
+        let nulls = stats.null_count.unwrap_or(0);
+        let nans = if dt.is_float() {
+            stats.nan_count.unwrap_or(0)
+        } else {
+            0
+        };
+        let ordinary = if stats.min_value.is_none()
+            && stats.max_value.is_none()
+            && nulls.checked_add(nans) == Some(rows)
+        {
+            vec![]
+        } else {
+            let start = stats
+                .min_value
+                .clone()
+                .map_or(DomainCut::Start, DomainCut::Before);
+            let end = stats
+                .max_value
+                .clone()
+                .map_or(DomainCut::End, DomainCut::After);
+            vec![ValueRange::new(start, end).unwrap_or_else(ValueRange::all)]
+        };
+        let nullable = stats.null_count != Some(0) && nans < rows;
+        let nan = stats.nan_count != Some(0) && nulls < rows;
+        Self(
+            ValueDomain::try_from_parts(dt.clone(), ordinary, nullable, nan)
+                .unwrap_or_else(|_| ValueDomain::all(dt.clone())),
+        )
+    }
 
     pub fn from_proven(proven: &ProvenDomain) -> Self {
         Self(proven.as_value_domain().clone())

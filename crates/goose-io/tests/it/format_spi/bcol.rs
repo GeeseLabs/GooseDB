@@ -213,6 +213,7 @@ impl Column {
             min: Some(ScalarValue::Int64(self.min)),
             max: Some(ScalarValue::Int64(self.max)),
             null_count: Some(self.nulls as u64),
+            nan_count: None,
         })
     }
 }
