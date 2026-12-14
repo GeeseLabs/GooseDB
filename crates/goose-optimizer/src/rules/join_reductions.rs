@@ -28,7 +28,9 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::lit;
+use goose_ir::properties::direct_slot;
 use goose_ir::split_conjunction;
+use goose_ir::transform_plan_down_infallible;
 use goose_ir::transform_plan_up;
 
 use super::bindings::column_key;
@@ -66,9 +68,12 @@ impl OptimizerRule for JoinReductions {
             if let Some(q) = super::outer_aggregate::place(&p, stats) {
                 return Ok(Transformed::yes(q));
             }
-            Ok(super::outer::rewrite(p))
+            Ok(Transformed::no(p))
         })?;
-        Ok((res.data, res.transformed))
+        // Visit newly strengthened inner joins before their children so their
+        // keys can reject the next null extension in the same traversal.
+        let outer = transform_plan_down_infallible(res.data, &mut super::outer::rewrite);
+        Ok((outer.data, outer.transformed || res.transformed))
     }
 }
 
@@ -255,7 +260,8 @@ fn pull_scalar_cross_above_aggregate(
         schema: schema.clone(),
     })
 }
-fn reduce(join: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
+fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
+    let (join, slots) = super::outer::projected_join(input)?;
     let LogicalPlan::Join {
         left,
         right,
@@ -282,13 +288,25 @@ fn reduce(join: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
     }
     let mut predicates = split_conjunction(predicate.clone());
     let replacement = match join_type {
-        JoinType::Left => {
+        JoinType::Left if !on.is_empty() && schema.len() == ls.len() + rs.len() => {
+            let output = input.schema();
+            // Use the right input before this join pads it. JoinType::output_columns
+            // has already marked fields extended by nested outer joins nullable.
             let index = predicates.iter().position(|p| {
-                matches!(p, Expr::IsNull(e) if column_key(e).is_some_and(|k| {
-                    on.iter().any(|(_, r)| column_key(r).as_ref() == Some(&k))
-                        && rs.index_of_key(&k).is_some()
-                }))
+                let Expr::IsNull(e) = p else { return false };
+                direct_slot(e, &output)
+                    .and_then(|i| slots[i].checked_sub(ls.len()))
+                    .is_some_and(|i| {
+                        !rs.field(i).nullable
+                            || on.iter().any(|(_, key)| direct_slot(key, &rs) == Some(i))
+                    })
             })?;
+            if !predicates[..index]
+                .iter()
+                .all(|p| super::bindings::total(p, &output))
+            {
+                return None;
+            }
             predicates.remove(index);
             let anti = LogicalPlan::Join {
                 left: left.clone(),
@@ -298,12 +316,12 @@ fn reduce(join: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
                 filter: None,
                 schema: ls.clone(),
             };
-            let exprs = schema
-                .fields
+            let exprs = slots
                 .iter()
-                .map(|f| {
-                    if ls.index_of_key(&f.key()).is_some() {
-                        col_ref(f)
+                .zip(&output.fields)
+                .map(|(&i, f)| {
+                    if i < ls.len() {
+                        col_ref(ls.field(i))
                     } else {
                         lit(ScalarValue::Null(f.data_type.clone())).alias(&f.name)
                     }
@@ -312,10 +330,12 @@ fn reduce(join: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
             LogicalPlan::Project {
                 input: Box::new(anti),
                 exprs,
-                schema: schema.clone(),
+                schema: output,
             }
         }
-        JoinType::Single if on.is_empty() && rs.len() == 1 => {
+        JoinType::Single
+            if matches!(input, LogicalPlan::Join { .. }) && on.is_empty() && rs.len() == 1 =>
+        {
             let field = schema.fields.last()?;
             let field_key = field.key();
             let (i, key) = predicates.iter().enumerate().find_map(|(i, p)| {
@@ -474,5 +494,76 @@ mod tests {
             panic!("expected lifted CrossJoin above Aggregate");
         };
         assert!(matches!(left.as_ref(), LogicalPlan::Aggregate { .. }));
+    }
+
+    #[test]
+    fn anti_join_requires_a_non_null_match_even_inside_an_outer_join() {
+        let scan = |name: &str| {
+            LogicalPlan::TableScan(TableScanSpec::new(
+                name,
+                Schema::new(vec![Field::new(name, DataType::Int64, false)]),
+            ))
+        };
+        let left_join = |left: LogicalPlan, right: LogicalPlan, key: &str, other: &str| {
+            let schema = Schema::new(JoinType::Left.output_columns(
+                left.schema().fields,
+                right.schema().fields,
+                |f| f.nullable = true,
+            ));
+            LogicalPlan::Join {
+                schema,
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type: JoinType::Left,
+                on: vec![(col(key), col(other))],
+                filter: None,
+            }
+        };
+        let right = left_join(scan("r"), scan("payload"), "r", "payload");
+        let mut join = left_join(scan("l"), right, "l", "r");
+        let check = Expr::IsNull(Box::new(col("payload")));
+        assert!(reduce(&join, &check).is_none());
+        assert!(reduce(&join, &Expr::IsNull(Box::new(col("r")))).is_some());
+        if let LogicalPlan::Join { on, .. } = &mut join {
+            on.clear();
+        }
+        assert!(reduce(&join, &Expr::IsNull(Box::new(col("r")))).is_none());
+    }
+
+    #[test]
+    fn one_traversal_propagates_through_deep_chain() {
+        let scan = |i| {
+            let name = format!("k{i}");
+            LogicalPlan::TableScan(TableScanSpec::new(
+                &name,
+                Schema::new(vec![Field::new(&name, DataType::Int64, true)]),
+            ))
+        };
+        let mut node = scan(0);
+        for i in 1..=16 {
+            let next = scan(i);
+            node = LogicalPlan::Join {
+                schema: node.schema().merge(&next.schema()),
+                left: Box::new(node),
+                right: Box::new(next),
+                join_type: JoinType::Left,
+                on: vec![(col(format!("k{}", i - 1)), col(format!("k{i}")))],
+                filter: None,
+            };
+        }
+        let (out, changed) = JoinReductions
+            .optimize(LogicalPlan::Filter {
+                input: Box::new(node),
+                predicate: col("k16").gt(lit(0i64)),
+            })
+            .unwrap();
+        assert!(changed);
+        out.try_visit(&mut |p| {
+            if let LogicalPlan::Join { join_type, .. } = p {
+                assert_eq!(*join_type, JoinType::Inner);
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
     }
 }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
@@ -21,14 +22,18 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_ir::combine_conjunction;
 use goose_ir::split_conjunction;
+use goose_ir::stats::disjunction_arms;
 pub(crate) use goose_ir::stats::scan_bounds;
+
+use super::bindings::total;
+
 pub(super) fn side_predicate(
     expr: &Expr,
     side: &HashSet<ColumnKey>,
     other: &HashSet<ColumnKey>,
     schema: Option<&Schema>,
 ) -> Option<Expr> {
-    let branches = goose_ir::stats::disjunction_arms(expr);
+    let branches = disjunction_arms(expr);
     let mut projected = Vec::new();
     for arm in branches {
         let conjuncts = split_conjunction(arm.clone())
@@ -50,54 +55,80 @@ pub(super) fn side_predicate(
     projected.into_iter().reduce(Expr::or)
 }
 
-use goose_ir::stats::column_literal;
+fn equality_terms<'a>(arm: &'a Expr, schema: &Schema) -> Option<(&'a Expr, &'a [Expr])> {
+    let (key, values) = match arm {
+        Expr::BinaryExpr {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            ..
+        } => match (left.as_ref(), right.as_ref()) {
+            (key @ Expr::Column { .. }, value @ Expr::Literal(_))
+            | (value @ Expr::Literal(_), key @ Expr::Column { .. }) => {
+                (key, std::slice::from_ref(value))
+            }
+            _ => return None,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if !list.is_empty() && matches!(expr.as_ref(), Expr::Column { .. }) => {
+            (expr.as_ref(), list.as_slice())
+        }
+        _ => return None,
+    };
+    let target = key.data_type(schema).ok()?;
+    let compatible = values.iter().all(|item| {
+        let Expr::Literal(v) = item else { return false };
+        let ty = v.data_type();
+        v.is_null()
+            || ty == target
+            || (ty.is_integer() && target.is_integer())
+            || (matches!(ty, DataType::Decimal(..)) && matches!(target, DataType::Decimal(..)))
+    });
+    compatible.then_some((key, values))
+}
 
 pub(super) fn fold_equalities(left: &Expr, right: &Expr, schema: &Schema) -> Option<Expr> {
-    fn terms(expr: &Expr) -> Option<(&Expr, Vec<Expr>)> {
-        match expr {
-            Expr::BinaryExpr {
-                left,
-                op: BinaryOp::Eq,
-                right,
-                ..
-            } => {
-                let (key, val) =
-                    column_literal(left, right).or_else(|| column_literal(right, left))?;
-                Some((key, vec![Expr::Literal(val.clone())]))
+    let mut arms = disjunction_arms(left);
+    arms.extend(disjunction_arms(right));
+    let mut first = HashMap::new();
+    let mut lists = HashMap::new();
+    let mut output = Vec::with_capacity(arms.len());
+    for arm in arms {
+        if let Some((key, values)) = equality_terms(arm, schema) {
+            let (i, initial) = *first.entry(key).or_insert((output.len(), values));
+            if i < output.len() {
+                let (_, list) = lists.entry(i).or_insert_with(|| (key, initial.to_vec()));
+                for value in values {
+                    if !list.contains(value) {
+                        list.push(value.clone());
+                    }
+                }
+                continue;
             }
-            Expr::InList {
-                expr,
+        } else if !total(arm, schema) {
+            // A later TRUE cannot move ahead of an expression that might fail.
+            first.clear();
+        }
+        output.push(arm);
+    }
+    if lists.is_empty() {
+        return None;
+    }
+    output
+        .into_iter()
+        .enumerate()
+        .map(|(i, arm)| match lists.remove(&i) {
+            Some((key, list)) => Expr::InList {
+                expr: Box::new(key.clone()),
                 list,
                 negated: false,
-            } if matches!(expr.as_ref(), Expr::Column { .. })
-                && list.iter().all(|v| matches!(v, Expr::Literal(_))) =>
-            {
-                Some((expr, list.clone()))
-            }
-            _ => None,
-        }
-    }
-    let (key, mut list) = terms(left)?;
-    let (other, rhs) = terms(right)?;
-    if key != other {
-        return None;
-    }
-    for val in rhs {
-        if !list.contains(&val) {
-            list.push(val);
-        }
-    }
-    let target = key.data_type(schema).ok()?;
-    if !list.iter().all(|item| matches!(item, Expr::Literal(v) if v.is_null()
-            || v.data_type() == target || (v.data_type().is_integer() && target.is_integer())
-            || (matches!(v.data_type(), DataType::Decimal(..)) && matches!(target, DataType::Decimal(..))))) {
-        return None;
-    }
-    Some(Expr::InList {
-        expr: Box::new(key.clone()),
-        list,
-        negated: false,
-    })
+            },
+            None => arm.clone(),
+        })
+        .reduce(Expr::or)
 }
 
 #[cfg(test)]
@@ -225,6 +256,36 @@ mod tests {
         assert_eq!(
             scan_bounds(&col("i").lt(lit(4i64)).or(lit(7i64).gt(col("i"))), &schema),
             vec![col("i").lte(lit(7i32))]
+        );
+    }
+
+    #[test]
+    fn fold_separated_equalities_once_without_crossing_errors() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let first = col("a").eq(lit(1i64));
+        let last = lit(2i64).eq(col("a"));
+        let other = col("b").eq(lit(3i64));
+        let result = fold_equalities(&first.clone().or(other.clone()), &last, &schema).unwrap();
+        let list = Expr::InList {
+            expr: Box::new(col("a")),
+            list: vec![lit(1i64), lit(2i64)],
+            negated: false,
+        };
+        assert_eq!(result, list.clone().or(other.clone()));
+        assert!(fold_equalities(&list, &other, &schema).is_none());
+        let fallible = goose_ir::cast(col("b"), DataType::Int8).eq(lit(1i64));
+        assert!(fold_equalities(&first.clone().or(fallible.clone()), &last, &schema).is_none());
+        assert_eq!(
+            fold_equalities(
+                &fallible.clone(),
+                &first.or(other.clone()).or(last),
+                &schema
+            )
+            .unwrap(),
+            fallible.or(list).or(other)
         );
     }
 }

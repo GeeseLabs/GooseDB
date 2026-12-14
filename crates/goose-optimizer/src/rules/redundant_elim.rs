@@ -16,10 +16,12 @@ use std::collections::HashMap;
 
 use goose_ir::ColumnId;
 use goose_ir::Expr;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
+use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::direct_slot;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::properties::rewrite_with_properties;
@@ -303,6 +305,89 @@ fn identity_group(input: &LogicalPlan, groups: &[Expr], schema: &goose_ir::Schem
     })
 }
 
+fn is_empty(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::EmptyRelation {
+            produce_one_row: false,
+            ..
+        }
+    )
+}
+
+fn empty(schema: Schema) -> LogicalPlan {
+    LogicalPlan::EmptyRelation {
+        produce_one_row: false,
+        schema,
+    }
+}
+
+// UNION binds columns by position. Keep its output identity even when the
+// surviving branch was originally a different input.
+fn align(input: &mut LogicalPlan, schema: &Schema) -> Option<LogicalPlan> {
+    let source = input.schema();
+    if source == *schema {
+        return Some(input.take());
+    }
+    if !schemas_type_compatible(&source, schema) {
+        return None;
+    }
+    let exprs = source
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let expr = col_ref(field);
+            (slot(&expr, &source) == Some(i)).then_some(expr)
+        })
+        .collect::<Option<_>>()?;
+    Some(LogicalPlan::Project {
+        input: Box::new(input.take()),
+        exprs,
+        schema: schema.clone(),
+    })
+}
+
+fn reduce_empty_join(
+    plan: &mut LogicalPlan,
+    children: &[LogicalProperties],
+) -> Option<LogicalPlan> {
+    use JoinType::*;
+    let LogicalPlan::Join {
+        left,
+        right,
+        join_type,
+        on,
+        schema,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let (l, r) = (is_empty(left), is_empty(right));
+    if !(l || r) {
+        return None;
+    }
+    // Keys may still be evaluated on the nonempty input, even with no matches.
+    if on
+        .iter()
+        .any(|(a, b)| (!l && !a.is_infallible()) || (!r && !b.is_infallible()))
+    {
+        return None;
+    }
+    if *join_type == LeftAnti && r {
+        return align(left, schema);
+    }
+    let empty_result = match join_type {
+        Inner | Cross | LeftSemi | RightSemi => true,
+        Left | LeftAnti => l,
+        Right => r,
+        _ => false,
+    };
+    (empty_result && (l || children[0].infallible) && (r || children[1].infallible))
+        .then(|| empty(schema.clone()))
+}
+
 fn flatten_union(
     inputs: Vec<LogicalPlan>,
     all: bool,
@@ -342,8 +427,21 @@ fn flatten_union(
                 changed = true;
                 pending.push(input.take());
             }
+            LogicalPlan::EmptyRelation {
+                produce_one_row: false,
+                ..
+            } => changed = true,
             _ => out.push(node),
         }
+    }
+    if out.is_empty() {
+        return Transformed::yes(empty(schema));
+    }
+    if all
+        && let [only] = out.as_mut_slice()
+        && let Some(single) = align(only, &schema)
+    {
+        return Transformed::yes(single);
     }
     let plan = LogicalPlan::Union {
         inputs: out,
@@ -397,6 +495,27 @@ impl OptimizerRule for RedundantElimination {
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
         let res = rewrite_with_properties(plan, &mut |mut node, children| match &mut node {
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::TopN { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::Distinct { input }
+            | LogicalPlan::SubqueryAlias { input, .. }
+            | LogicalPlan::Window { input, .. }
+            | LogicalPlan::Unnest { input, .. }
+                if is_empty(input) =>
+            {
+                Ok(Transformed::yes(empty(node.schema())))
+            }
+            LogicalPlan::Project { input, exprs, .. }
+                if is_empty(input) && exprs.iter().all(|e| total(e, &input.schema_ref())) =>
+            {
+                Ok(Transformed::yes(empty(node.schema())))
+            }
+            LogicalPlan::Join { .. } => Ok(match reduce_empty_join(&mut node, children) {
+                Some(replacement) => Transformed::yes(replacement),
+                None => Transformed::no(node),
+            }),
             LogicalPlan::Limit {
                 input,
                 skip: 0,
@@ -436,15 +555,23 @@ impl OptimizerRule for RedundantElimination {
                 schema,
             } => {
                 let mut changed = false;
+                // Alias layers change bindings but preserve slot order. Resolve
+                // the outer expressions in the visible schema before substitution.
+                let visible = input.schema();
+                let mut child = input.as_mut();
+                while let LogicalPlan::SubqueryAlias { input, .. } = child {
+                    child = input;
+                }
                 if let LogicalPlan::Project {
                     input: inner_input,
                     exprs: inner_exprs,
                     schema: inner_schema,
-                } = input.as_mut()
+                } = child
+                    && schemas_type_compatible(inner_schema, &visible)
                 {
                     let base_schema = inner_input.schema();
                     if let Some(merged) =
-                        try_merge_projects(exprs, inner_exprs, inner_schema, &base_schema)
+                        try_merge_projects(exprs, inner_exprs, &visible, &base_schema)
                     {
                         let new_in = inner_input.take();
                         **input = new_in;
@@ -452,7 +579,7 @@ impl OptimizerRule for RedundantElimination {
                         changed = true;
                     }
                 }
-                let mut input_schema = input.schema();
+                let mut input_schema = if changed { input.schema() } else { visible };
                 if *schema != input_schema && rebase_project(input, &input_schema, exprs, schema) {
                     input_schema = input.schema();
                     changed = true;
@@ -787,5 +914,136 @@ mod tests {
             panic!("expected Project");
         };
         assert!(matches!(input.as_ref(), LogicalPlan::Project { .. }));
+    }
+
+    #[test]
+    fn empty_unary_chain_keeps_output_fields_and_one_row_sources() {
+        let src = Schema::new(vec![Field::new("x", DataType::Int64, true)]);
+        let mut node = LogicalPlan::Filter {
+            input: Box::new(empty(src.clone())),
+            predicate: goose_ir::lit(true),
+        };
+        node = LogicalPlan::Project {
+            input: Box::new(node),
+            exprs: vec![goose_ir::col("x")],
+            schema: src.clone(),
+        };
+        node = LogicalPlan::Sort {
+            input: Box::new(node),
+            exprs: vec![],
+        };
+        node = LogicalPlan::TopN {
+            input: Box::new(node),
+            exprs: vec![],
+            fetch: 1,
+        };
+        node = LogicalPlan::Limit {
+            input: Box::new(node),
+            skip: 1,
+            fetch: None,
+        };
+        node = LogicalPlan::Distinct {
+            input: Box::new(node),
+        };
+        node = LogicalPlan::Window {
+            input: Box::new(node),
+            window_exprs: vec![],
+            partition_limit: None,
+            schema: src.clone(),
+        };
+        node = LogicalPlan::SubqueryAlias {
+            input: Box::new(node),
+            alias: "q".into(),
+            schema: src,
+        };
+        node = LogicalPlan::Unnest {
+            input: Box::new(node),
+            outer_on: None,
+            exprs: vec![],
+            fields: vec![Field::new("item", DataType::Int32, true)],
+        };
+        let expected = empty(node.schema());
+        assert_eq!(RedundantElimination.optimize(node).unwrap().0, expected);
+        let one = LogicalPlan::EmptyRelation {
+            produce_one_row: true,
+            schema: Schema::empty(),
+        };
+        assert!(!is_empty(&one));
+    }
+
+    #[test]
+    fn empty_joins_preserve_errors_and_preserved_rows() {
+        use JoinType::*;
+        let scan = crate::test_utils::scan("t", &["x"]);
+        let zero = empty(Schema::empty());
+        let run = |join_type: JoinType, left: LogicalPlan, right: LogicalPlan| {
+            let schema = Schema::new(join_type.output_columns(
+                left.schema().fields,
+                right.schema().fields,
+                |f| f.nullable = true,
+            ));
+            RedundantElimination
+                .optimize(LogicalPlan::Join {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    on: vec![],
+                    filter: None,
+                    join_type,
+                    schema,
+                })
+                .unwrap()
+                .0
+        };
+        for jt in [Inner, Cross, LeftSemi, RightSemi, Left, Right, LeftAnti] {
+            assert_eq!(is_empty(&run(jt, zero.clone(), scan.clone())), jt != Right);
+            assert_eq!(
+                is_empty(&run(jt, scan.clone(), zero.clone())),
+                !matches!(jt, Left | LeftAnti)
+            );
+        }
+        assert_eq!(run(LeftAnti, scan.clone(), zero.clone()), scan);
+        let failing = LogicalPlan::Project {
+            schema: scan.schema(),
+            input: Box::new(scan),
+            exprs: vec![goose_ir::lit(1i64) / goose_ir::lit(0i64)],
+        };
+        assert!(!is_empty(&run(Inner, zero, failing)));
+    }
+
+    #[test]
+    fn union_alignment_and_alias_fusion_keep_visible_ids() {
+        let scan = crate::test_utils::scan("t", &["x"]);
+        let schema = scan.schema().with_global_ids();
+        let union = |inputs, all| LogicalPlan::Union {
+            inputs,
+            all,
+            schema: schema.clone(),
+        };
+        let zero = empty(schema.clone());
+        let optimize = |p| RedundantElimination.optimize(p).unwrap().0;
+        assert_eq!(
+            optimize(union(vec![zero.clone(), zero.clone()], true)),
+            zero
+        );
+        let single = optimize(union(vec![zero.clone(), scan.clone()], true));
+        assert_eq!(single.schema(), schema);
+        assert!(matches!(single, LogicalPlan::Project { .. }));
+        let distinct = optimize(union(vec![zero, scan], false));
+        assert!(matches!(distinct, LogicalPlan::Union { all: false, .. }));
+        let alias = LogicalPlan::SubqueryAlias {
+            input: Box::new(single),
+            schema: schema.with_global_ids(),
+            alias: "q".into(),
+        };
+        let output = schema.with_global_ids().with_qualifier("out");
+        let result = optimize(LogicalPlan::Project {
+            exprs: vec![col_ref(alias.schema().field(0))],
+            input: Box::new(alias),
+            schema: output.clone(),
+        });
+        assert_eq!(result.schema(), output);
+        assert!(
+            matches!(&result,LogicalPlan::Project {input,..} if matches!(input.as_ref(), LogicalPlan::TableScan(_)))
+        );
     }
 }
