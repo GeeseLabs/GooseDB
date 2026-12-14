@@ -15,7 +15,7 @@
 use super::*;
 
 #[test]
-fn fuzz_corrupted_flatbuffers_catalog_never_panics() {
+fn fuzz_corrupted_rkyv_catalog_never_panics() {
     let mut seed = 0xCAFE_BABE_1234_5678u64;
     let mut next_u64 = || -> u64 {
         seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -25,16 +25,16 @@ fn fuzz_corrupted_flatbuffers_catalog_never_panics() {
         z ^ (z >> 31)
     };
 
-    // Build one valid FlatBuffers catalog snapshot to mutate as well as pure random payloads.
+    // Build one valid rkyv catalog snapshot to mutate as well as pure random payloads.
     let (schema, data) = compat_corpus_schema_and_batch();
     let dir = tempfile::tempdir().unwrap();
     let seed_path = dir.path().join("seed.goose");
     GooseDb::append_batches(&seed_path, "compat", &schema, &[data]).unwrap();
     let db = inspect(&seed_path);
     let owned = db.catalog.materialize_owned().unwrap();
-    let valid_fb = encode_snapshot(&owned).unwrap();
+    let valid_catalog = encode_snapshot(&owned).unwrap();
 
-    // 1. Pure random byte slices with and without the "GSDB" file identifier.
+    // 1. Pure random byte slices with and without the "GSDB" catalog magic prefix.
     for i in 0..200usize {
         let len = (next_u64() as usize) % 512;
         let mut buf = vec![0u8; len];
@@ -49,10 +49,10 @@ fn fuzz_corrupted_flatbuffers_catalog_never_panics() {
         }
     }
 
-    // 2. Single- and multi-byte mutations + truncations of a valid FlatBuffers catalog, exercising
-    //    both `VerifiedSegment::new` and full `read_catalog` (never panics!).
+    // 2. Single- and multi-byte mutations + truncations of a valid rkyv catalog, exercising both
+    //    `VerifiedSegment::new` and full `read_catalog` (never panics!).
     for i in 0..300usize {
-        let mut mutated = valid_fb.clone();
+        let mut mutated = valid_catalog.clone();
         match i % 3 {
             0 => {
                 // Random truncation

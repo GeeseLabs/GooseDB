@@ -36,7 +36,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 
 **I/O-only crates.** The policy reserves these dependencies for `goose-io`. `goose-format` also uses `crc32fast`, `lz4_flex`, and `zstd` for native page codecs, and `goose-parquet` uses `snap` and `zstd` for compressed pages.
 
-- `apache-avro`, `arrow-ipc`
+- `arrow-ipc`
 - `cache2`, `crc32fast`
 - `flate2`, `lz4_flex`
 - `opendal`, `opendal-http-transport-reqwest`

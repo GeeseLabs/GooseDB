@@ -94,7 +94,7 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
         "file length must remain unchanged after failed open/append"
     );
 
-    // 2. A valid-CRC gen 2 commit with an unsupported/malformed FlatBuffers payload MUST NOT
+    // 2. A valid-CRC gen 2 commit with an unsupported/malformed rkyv catalog payload MUST NOT
     //    silently roll back to stale gen 1.
     let path_fatal = dir.path().join("catalog-fatal.goose");
     GooseDb::append_batches(
@@ -115,7 +115,7 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
     publish_local(
         &mut admitted,
         before2.root.generation + 1,
-        b"NOT_A_FLATBUFFER",
+        b"NOT_A_RKYV_CATALOG",
     )
     .unwrap();
     drop(admitted);
