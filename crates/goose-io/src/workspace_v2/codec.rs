@@ -1,0 +1,332 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::path::Path;
+
+use goose_ir::GlobalContext;
+use serde::Deserialize;
+use serde::Deserializer;
+use serde::de;
+use serde::de::Error;
+use serde_json::Map;
+use serde_json::Number;
+use serde_json::Value;
+use serde_json::json;
+
+use super::TableFormatSpec;
+use super::WorkspaceSpec;
+use crate::IoError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceFormat {
+    Toml,
+    Yaml,
+    Json,
+}
+
+impl WorkspaceFormat {
+    /// Only the extensionless Goosefile requires reading the file.
+    pub fn from_path(path: impl AsRef<Path>) -> exn::Result<Self, IoError> {
+        let path = path.as_ref();
+        if path.file_name().is_some_and(|name| name == "Goosefile") {
+            return Ok(Self::sniff(&read(path)?));
+        }
+        match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("json") => Ok(Self::Json),
+            Some("toml") => Ok(Self::Toml),
+            Some("yaml" | "yml") => Ok(Self::Yaml),
+            _ => exn::bail!(IoError::invalid_sql(
+                "Expected Goosefile or a .toml, .yaml, .yml or .json file"
+            )),
+        }
+    }
+
+    pub fn sniff(src: &str) -> Self {
+        let trimmed = src.trim_start_matches('\u{feff}');
+        let first = trimmed
+            .lines()
+            .map(str::trim_start)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .unwrap_or_default();
+        if first.starts_with('{') {
+            if serde_json::from_str::<de::IgnoredAny>(trimmed).is_ok() {
+                Self::Json
+            } else {
+                Self::Yaml
+            }
+        } else if first.starts_with('[')
+            || first
+                .find(['=', ':'])
+                .is_some_and(|i| first.as_bytes()[i] == b'=')
+        {
+            Self::Toml
+        } else {
+            Self::Yaml
+        }
+    }
+}
+
+fn read(path: &Path) -> exn::Result<String, IoError> {
+    GlobalContext::current()
+        .read_host_to_string(path)
+        .map_err(|err| crate::local_access_error(path, err).into())
+}
+
+pub(super) fn read_document(path: &Path) -> exn::Result<Value, IoError> {
+    let src = read(path)?;
+    let format = if path.file_name().is_some_and(|name| name == "Goosefile") {
+        WorkspaceFormat::sniff(&src)
+    } else {
+        WorkspaceFormat::from_path(path)?
+    };
+    document(&src, format)
+}
+
+struct CheckedValue(Value);
+
+impl<'de> Deserialize<'de> for CheckedValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CheckedVisitor;
+
+        impl<'de> de::Visitor<'de> for CheckedVisitor {
+            type Value = CheckedValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a valid Goosefile value")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(CheckedValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(CheckedValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(CheckedValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if !v.is_finite() {
+                    return Err(E::custom("Non-finite float is not supported in Goosefile"));
+                }
+                Number::from_f64(v)
+                    .map(|n| CheckedValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("Invalid floating-point number"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CheckedValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(CheckedValue(Value::String(v)))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CheckedValue(Value::Null))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CheckedValue(Value::Null))
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                CheckedValue::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(CheckedValue(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(CheckedValue(Value::Array(items)))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = Map::new();
+                while let Some((CheckedValue(key), CheckedValue(val))) =
+                    map.next_entry::<CheckedValue, CheckedValue>()?
+                {
+                    let Value::String(key) = key else {
+                        return Err(A::Error::custom("mapping keys must be strings"));
+                    };
+                    if out.contains_key(&key) {
+                        return Err(A::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    out.insert(key, val);
+                }
+                Ok(CheckedValue(Value::Object(out)))
+            }
+        }
+
+        deserializer.deserialize_any(CheckedVisitor)
+    }
+}
+
+fn stringify_large_byte_sizes_for_toml(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                stringify_large_byte_sizes_for_toml(item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if key == "max_scan_bytes"
+                    && let Some(u) = item.as_u64()
+                    && u > i64::MAX as u64
+                {
+                    *item = Value::String(u.to_string());
+                } else {
+                    stringify_large_byte_sizes_for_toml(item);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+// Keep decoder snippets and unexpected scalar values out of diagnostics.
+fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value, IoError> {
+    let src = src.trim_start_matches('\u{feff}');
+    let CheckedValue(value) = match format {
+        WorkspaceFormat::Toml => toml::from_str::<CheckedValue>(src).map_err(|e| {
+            IoError::invalid_sql(format!(
+                "Invalid TOML at byte {}",
+                e.span().map_or(0, |s| s.start)
+            ))
+        })?,
+        WorkspaceFormat::Json => serde_json::from_str::<CheckedValue>(src).map_err(|e| {
+            IoError::invalid_sql(format!(
+                "Invalid JSON at line {}, column {}",
+                e.line(),
+                e.column()
+            ))
+        })?,
+        WorkspaceFormat::Yaml => {
+            let mut options = serde_saphyr::Options::default();
+            options.reject_unsupported_tags = true;
+            options.strict_booleans = true;
+            options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
+            serde_saphyr::from_str_with_options::<CheckedValue>(src, options).map_err(|e| {
+                let pos = e
+                    .location()
+                    .map(|l| format!(" at line {}, column {}", l.line(), l.column()))
+                    .unwrap_or_default();
+                IoError::invalid_sql(format!("Invalid YAML{pos}"))
+            })?
+        }
+    };
+    if value.get("version").and_then(Value::as_u64) != Some(2) {
+        exn::bail!(IoError::invalid_sql(
+            "Missing or unsupported Goosefile version, expected version 2"
+        ));
+    }
+    Ok(value)
+}
+
+pub(super) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> exn::Result<T, IoError> {
+    serde_json::from_value(value).map_err(|error| {
+        let message = error.to_string();
+        let reason = if message.starts_with("unknown field")
+            || message.starts_with("missing field")
+            || message.starts_with("duplicate field")
+            || message.starts_with("Invalid max_scan_bytes")
+        {
+            &message
+        } else {
+            "invalid field type or variant"
+        };
+        IoError::invalid_sql(format!("Invalid Goosefile v2: {reason}")).into()
+    })
+}
+
+/// Decode one document. References may point into other files until composition.
+pub fn parse_str(src: &str, format: WorkspaceFormat) -> exn::Result<WorkspaceSpec, IoError> {
+    decode(document(src, format)?)
+}
+
+/// Renders credentials as supplied. Call redacted() first for diagnostic output.
+pub fn to_string(spec: &WorkspaceSpec, format: WorkspaceFormat) -> exn::Result<String, IoError> {
+    if spec.version != 2 {
+        exn::bail!(IoError::invalid_sql("Expected Goosefile version 2"));
+    }
+    // Route externally tagged secrets through maps in every encoding.
+    let mut value = serde_json::to_value(spec)
+        .map_err(|_| IoError::invalid_sql("Workspace paths must be UTF-8"))?;
+    let error = || IoError::invalid_sql(format!("Workspace cannot be represented in {format:?}"));
+    Ok(match format {
+        WorkspaceFormat::Json => serde_json::to_string_pretty(&value).map_err(|_| error())?,
+        WorkspaceFormat::Yaml => serde_saphyr::to_string(&value).map_err(|_| error())?,
+        WorkspaceFormat::Toml => {
+            stringify_large_byte_sizes_for_toml(&mut value);
+            toml::to_string_pretty(&value).map_err(|_| error())?
+        }
+    })
+}
+
+pub(super) fn version<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
+    match u32::deserialize(de)? {
+        2 => Ok(2),
+        _ => Err(D::Error::custom("Expected Goosefile version 2")),
+    }
+}
+
+pub(super) fn table_format<'de, D: Deserializer<'de>>(de: D) -> Result<TableFormatSpec, D::Error> {
+    let mut value = Value::deserialize(de)?;
+    if value.is_string() {
+        value = json!({"type":value});
+    }
+    if matches!(value["type"].as_str(), Some("auto" | "avro" | "goose"))
+        && value.as_object().is_some_and(|v| v.len() != 1)
+    {
+        return Err(D::Error::custom("Unexpected table format options"));
+    }
+    serde_json::from_value(value).map_err(D::Error::custom)
+}
+
+pub(super) fn byte_size<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    let bytes = value.as_u64().or_else(|| {
+        let text = value.as_str()?.trim();
+        let split = text
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len());
+        let n = text[..split].parse::<u64>().ok()?;
+        let factor = match text[split..].trim().to_ascii_lowercase().as_str() {
+            "" | "b" => 1,
+            "kb" | "kib" => 1 << 10,
+            "mb" | "mib" => 1 << 20,
+            "gb" | "gib" => 1 << 30,
+            "tb" | "tib" => 1 << 40,
+            _ => return None,
+        };
+        n.checked_mul(factor)
+    });
+    bytes.map(Some).ok_or_else(|| {
+        D::Error::custom("Invalid max_scan_bytes, expected bytes or a size such as 50 GiB")
+    })
+}

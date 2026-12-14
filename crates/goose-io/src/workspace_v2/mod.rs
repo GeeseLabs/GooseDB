@@ -1,0 +1,360 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Goosefile v2. Parsing and rendering never materialize credentials.
+//! Load a file under an explicit trust posture before using its resources.
+
+mod codec;
+mod composition;
+mod tooling;
+mod validate;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
+
+pub use self::codec::WorkspaceFormat;
+pub use self::codec::parse_str;
+pub use self::codec::to_string;
+pub use self::composition::LoadedWorkspace;
+pub use self::composition::ProfileOverlay;
+pub use self::composition::ResourcePatch;
+pub use self::composition::discover_in_dir;
+pub use self::composition::load_from_path;
+pub use self::tooling::Change;
+pub use self::tooling::ChangeKind;
+pub use self::tooling::WorkspaceDiff;
+pub use self::tooling::diff;
+pub use self::tooling::json_schema;
+pub use self::validate::LintWarning;
+pub use self::validate::TrustPosture;
+use crate::sample::SampleDataset;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSpec {
+    #[serde(deserialize_with = "codec::version")]
+    #[schemars(extend("const" = 2))]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<PathBuf>,
+    #[serde(default)]
+    pub defaults: WorkspaceDefaults,
+    #[serde(default)]
+    pub limits: WorkspaceLimits,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auth: BTreeMap<String, AuthSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub catalogs: BTreeMap<String, CatalogSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tables: BTreeMap<String, TableSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub views: BTreeMap<String, ViewSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ProfileOverlay>,
+}
+
+impl Default for WorkspaceSpec {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            include: Vec::new(),
+            defaults: WorkspaceDefaults::default(),
+            limits: WorkspaceLimits::default(),
+            auth: BTreeMap::new(),
+            catalogs: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            views: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceDefaults {
+    #[serde(rename = "use", alias = "database")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[schemars(extend("enum"=["auto","interactive","batch",null]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_execution_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceLimits {
+    #[schemars(range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(deserialize_with = "codec::byte_size")]
+    #[schemars(schema_with = "tooling::byte_size_schema")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_scan_bytes: Option<u64>,
+    #[schemars(range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_inflight_reads: Option<u32>,
+}
+
+pub type SourceLimits = WorkspaceLimits;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretValue {
+    Env(String),
+    File(PathBuf),
+    Literal(String),
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env(key) => f.debug_tuple("Env").field(key).finish(),
+            Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::Literal(_) => f.write_str("Literal(***)"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AuthSpec {
+    S3 {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url_style: Option<String>,
+        access_key_id: SecretValue,
+        secret_access_key: SecretValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_token: Option<SecretValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    AwsChain {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    OidcSts {
+        role_arn: String,
+        region: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sts_endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role_session_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_policy: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    Gcs {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        credential_file: Option<PathBuf>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<SecretValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    Azure {
+        account_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sas_token: Option<SecretValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        access_key: Option<SecretValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    Bearer {
+        token: SecretValue,
+    },
+    #[serde(rename = "oauth2")]
+    OAuth2 {
+        token_url: String,
+        client_id: SecretValue,
+        client_secret: SecretValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audience: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    Passthrough {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token_exchange_uri: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audience: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+}
+
+fn read_only_default() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CatalogSpec {
+    IcebergRest {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warehouse: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<SourceLimits>,
+    },
+    Directory {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<SourceLimits>,
+    },
+    Goose {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+    },
+    Sample {
+        #[schemars(schema_with = "tooling::dataset_schema")]
+        dataset: SampleDataset,
+        #[schemars(range(min = 0, max = 1000))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sf: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
+    },
+    Plugin {
+        driver: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(default)]
+        options: BTreeMap<String, Value>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum OneOrMany<T> {
+    One(T),
+    Many(#[schemars(length(min = 1))] Vec<T>),
+}
+
+impl<T> AsRef<[T]> for OneOrMany<T> {
+    fn as_ref(&self) -> &[T] {
+        match self {
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TableSpec {
+    pub uri: OneOrMany<String>,
+    #[serde(default, deserialize_with = "codec::table_format")]
+    #[schemars(schema_with = "tooling::format_schema")]
+    pub format: TableFormatSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    #[serde(default = "read_only_default")]
+    pub read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<SourceLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TableFormatSpec {
+    #[default]
+    Auto,
+    Parquet {
+        #[serde(default)]
+        hive_partitioning: bool,
+    },
+    Csv {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delimiter: Option<char>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        header: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compression: Option<String>,
+    },
+    Tsv {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        header: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compression: Option<String>,
+    },
+    Jsonl {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compression: Option<String>,
+    },
+    Avro,
+    Iceberg {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot_id: Option<i64>,
+    },
+    Goose,
+    Plugin {
+        driver: String,
+        #[serde(default)]
+        options: BTreeMap<String, Value>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewSpec {
+    pub sql: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
