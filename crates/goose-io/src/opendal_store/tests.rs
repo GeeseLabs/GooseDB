@@ -700,14 +700,22 @@ fn maps_opendal_error_kinds_to_typed_io_errors() {
 
 #[test]
 fn opendal_fs_round_trip_and_version_hash() {
+    fn file_uri(path: &std::path::Path) -> String {
+        #[cfg(windows)]
+        {
+            format!("file:///{}", path.display().to_string().replace('\\', "/"))
+        }
+        #[cfg(not(windows))]
+        {
+            format!("file://{}", path.display())
+        }
+    }
+
     let dir = std::env::temp_dir().join(format!("goose_opendal_fs_{}", crate::new_run_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("sample.bin");
     std::fs::write(&file, b"hello opendal world!").unwrap();
-    #[cfg(windows)]
-    let uri = format!("file:///{}", file.display().to_string().replace('\\', "/"));
-    #[cfg(not(windows))]
-    let uri = format!("file://{}", file.display());
+    let uri = file_uri(&file);
 
     let store = OpenDalObjectStore::new();
     let (len, ver) = {
@@ -733,7 +741,7 @@ fn opendal_fs_round_trip_and_version_hash() {
     assert_eq!(all.as_ref(), b"hello opendal world!");
 
     // Write, CAS write_if_not_exists, list_entries, and delete_object round-trip.
-    let nested_uri = format!("file://{}/sub/v1.metadata.json", dir.display());
+    let nested_uri = file_uri(&dir.join("sub").join("v1.metadata.json"));
     {
         let st = store.clone();
         let u = nested_uri.clone();
@@ -770,7 +778,7 @@ fn opendal_fs_round_trip_and_version_hash() {
         b"overwritten"
     );
 
-    let dir_uri = format!("file://{}", dir.display());
+    let dir_uri = file_uri(&dir);
     let shallow = {
         let st = store.clone();
         let u = dir_uri.clone();

@@ -54,9 +54,25 @@ impl TrustPosture {
     }
 }
 
+fn has_parent_dir_segment(path: &Path) -> bool {
+    if path.components().any(|part| part == Component::ParentDir) {
+        return true;
+    }
+    // Windows verbatim (`\\?\`) paths disable Rust's normal `..` and `/` component parsing,
+    // surfacing `sub/../data` inside `Component::Normal` before `std::path::absolute` collapses it.
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str()
+        && let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return true;
+    }
+    false
+}
+
 fn check_project_path(root: &Path, path: &Path) -> exn::Result<(), IoError> {
     let denied = || trust_required("Project paths must stay inside the project root");
-    if path.components().any(|part| part == Component::ParentDir) {
+    if has_parent_dir_segment(path) {
         exn::bail!(denied());
     }
     let root = LocalPathPolicy::resolve_path(root).map_err(|_| denied())?;
