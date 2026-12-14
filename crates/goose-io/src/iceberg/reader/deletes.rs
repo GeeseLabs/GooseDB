@@ -181,7 +181,7 @@ impl<'a> EqKeyValue<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CanonicalPartitionValue {
+pub(super) enum CanonicalPartitionValue {
     None,
     Int64(i64),
     Float64(u64),
@@ -201,9 +201,9 @@ impl CanonicalPartitionValue {
     }
 }
 
-type PartitionBucketKey = (i32, Vec<(String, CanonicalPartitionValue)>);
+pub(super) type PartitionBucketKey = (i32, Vec<(String, CanonicalPartitionValue)>);
 
-fn partition_bucket_key(
+pub(super) fn partition_bucket_key(
     spec_id: i32,
     partition: &HashMap<String, Option<ScalarValue>>,
 ) -> PartitionBucketKey {
