@@ -27,10 +27,10 @@ use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
-use goose_vector::Utf8Type;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 use goose_vector::bitmap::combine_nulls;
+use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::error::FunctionError;
 
@@ -40,7 +40,8 @@ pub(crate) fn eval_map(
     active: Option<&SelectivityVector>,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
-    let mut output = VariantVectorBuilder::with_capacity(len);
+    let mut output =
+        VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     let mut builder = VariantBuilder::new();
     let mut scratch = String::new();
     for row in 0..len {
@@ -61,6 +62,14 @@ pub(crate) fn eval_map(
                 "MAP key and value arrays must have the same length"
             ));
         }
+        output
+            .try_reserve_row(
+                VariantRef::Array(keys)
+                    .encoded_size_upper_bound()
+                    .saturating_add(VariantRef::Array(values).encoded_size_upper_bound()),
+                keys.len().saturating_mul(2),
+            )
+            .map_err(FunctionError::from_vector)?;
         builder.clear();
         builder.begin_object();
         for (key, value) in keys.iter().zip(values.iter()) {
@@ -85,7 +94,9 @@ pub(crate) fn eval_map(
             .try_append_builder(&mut builder)
             .map_err(FunctionError::from_vector)?;
     }
-    Ok(Vector::Flat(output.finish()))
+    Ok(Vector::Flat(
+        output.try_finish().map_err(FunctionError::from_vector)?,
+    ))
 }
 
 pub(crate) fn eval_make_array(
@@ -93,12 +104,20 @@ pub(crate) fn eval_make_array(
     active: Option<&SelectivityVector>,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
-    let mut out = VariantVectorBuilder::with_capacity(len);
+    let mut out =
+        VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     let mut builder = VariantBuilder::new();
     for row in 0..len {
         if active.is_some_and(|mask| !mask.is_selected(row)) {
             out.append_null();
             continue;
+        }
+        if goose_vector::eval_memory::is_active() {
+            let payload = args.iter().fold(0usize, |bytes, arg| {
+                bytes.saturating_add(arg.decoded_bytes_for(row..row + 1, None, 1))
+            });
+            out.try_reserve_row(payload, args.len())
+                .map_err(FunctionError::from_vector)?;
         }
         builder.clear();
         builder.begin_array();
@@ -127,7 +146,23 @@ pub(crate) fn eval_make_array(
         out.try_append_builder(&mut builder)
             .map_err(FunctionError::from_vector)?;
     }
-    Ok(Vector::Flat(out.finish()))
+    Ok(Vector::Flat(
+        out.try_finish().map_err(FunctionError::from_vector)?,
+    ))
+}
+
+fn text_at(v: &Vector, row: usize) -> exn::Result<Option<&str>, FunctionError> {
+    match v.decoded_row(row) {
+        None => Ok(None),
+        Some((Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), i)) => {
+            Ok(Some(views[i].as_str(buffers)))
+        }
+        Some((Vector::Constant(c), _)) => match &c.value {
+            ScalarValue::Utf8(s) => Ok(Some(s)),
+            _ => exn::bail!(FunctionError::type_mismatch("Expected UTF-8 string")),
+        },
+        _ => exn::bail!(FunctionError::type_mismatch("Expected UTF-8 string")),
+    }
 }
 
 pub(crate) fn eval_string_split(
@@ -142,38 +177,38 @@ pub(crate) fn eval_string_split(
     {
         return Ok(Vector::new_null(DataType::Variant, len));
     }
-    let strings = |v: &Vector| {
-        v.downcast::<Utf8Type>()
-            .ok_or_else(|| FunctionError::type_mismatch("STRING_SPLIT expects strings"))
-    };
-    let texts = strings(args[0])?;
-    let delimiters = strings(args[1])?;
-    let mut out = VariantVectorBuilder::with_capacity(len);
+    let mut out =
+        VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     let mut builder = VariantBuilder::new();
     for row in 0..len {
         if active.is_some_and(|m| !m.is_selected(row)) {
             out.append_null();
             continue;
         }
-        let Some((text, delimiter)) = texts.get(row).zip(delimiters.get(row)) else {
+        let Some((text, delimiter)) = text_at(args[0], row)?.zip(text_at(args[1], row)?) else {
             out.append_null();
             continue;
         };
+        // Check the complete encoded length before any per-row admission.
+        let (entries, payload) = if delimiter.is_empty() {
+            (text.chars().count(), text.len())
+        } else {
+            let count = text.split(delimiter).count();
+            (count, text.len() - (count - 1) * delimiter.len())
+        };
+        let encoded = 16usize
+            .saturating_add(payload)
+            .saturating_add(entries.saturating_mul(12));
+        if encoded > goose_vector::MAX_STRING_BYTES {
+            exn::bail!(FunctionError::overflow(
+                "STRING_SPLIT exceeds scalar array size limit"
+            ));
+        }
+        out.try_reserve_row(payload, entries)
+            .map_err(FunctionError::from_vector)?;
         builder.clear();
         builder.begin_array();
-        // Array trailer and root entry take sixteen bytes. Each string also needs
-        // its four-byte length and an eight-byte array entry.
-        let mut encoded = 16usize;
-        let mut push = |part: &str| -> exn::Result<(), FunctionError> {
-            encoded = encoded.saturating_add(12).saturating_add(part.len());
-            if encoded > goose_vector::MAX_STRING_BYTES {
-                exn::bail!(FunctionError::overflow(
-                    "STRING_SPLIT exceeds scalar array size limit"
-                ));
-            }
-            builder.add_string(part).map_err(FunctionError::from_ir)?;
-            Ok(())
-        };
+        let mut push = |part: &str| builder.add_string(part).map_err(FunctionError::from_ir);
         if delimiter.is_empty() {
             for ch in text.chars() {
                 push(ch.encode_utf8(&mut [0; 4]))?;
@@ -187,7 +222,9 @@ pub(crate) fn eval_string_split(
         out.try_append_builder(&mut builder)
             .map_err(FunctionError::from_vector)?;
     }
-    Ok(Vector::Flat(out.finish()))
+    Ok(Vector::Flat(
+        out.try_finish().map_err(FunctionError::from_vector)?,
+    ))
 }
 
 pub(crate) fn eval_series(
@@ -196,7 +233,8 @@ pub(crate) fn eval_series(
     len: usize,
     inclusive: bool,
 ) -> exn::Result<Vector, FunctionError> {
-    let mut out = VariantVectorBuilder::with_capacity(len);
+    let mut out =
+        VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     let mut builder = VariantBuilder::new();
     for row in 0..len {
         if active.is_some_and(|mask| !mask.is_selected(row))
@@ -230,6 +268,8 @@ pub(crate) fn eval_series(
                 "GENERATE_SERIES exceeds scalar array size limit"
             ));
         }
+        out.try_reserve_row(0, count as usize)
+            .map_err(FunctionError::from_vector)?;
         builder.clear();
         builder.begin_array();
         for k in 0..count {
@@ -242,7 +282,29 @@ pub(crate) fn eval_series(
         out.try_append_builder(&mut builder)
             .map_err(FunctionError::from_vector)?;
     }
-    Ok(Vector::Flat(out.finish()))
+    Ok(Vector::Flat(
+        out.try_finish().map_err(FunctionError::from_vector)?,
+    ))
+}
+
+// Count structural tokens outside strings even for malformed input. Numeric
+// arrays can need many more bytes of entries than their JSON text occupies.
+fn json_entries(s: &str) -> usize {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut entries = 1;
+    for byte in s.bytes() {
+        if escaped {
+            escaped = false;
+        } else if quoted && byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if !quoted && matches!(byte, b'[' | b'{' | b',' | b':') {
+            entries += 1;
+        }
+    }
+    entries
 }
 
 /// `PARSE_JSON(str)` (`strict = true`) and `TRY_PARSE_JSON(str)` (`strict = false`).
@@ -261,18 +323,31 @@ pub fn eval_parse_json(
     if arg.data_type() == DataType::Null {
         return Ok(Vector::new_null(DataType::Variant, len));
     }
-    if let Vector::Constant(c) = arg {
-        if c.value.is_null() {
+    if let Some(value) = arg.broadcast_value() {
+        if value.is_null() {
             return Ok(Vector::new_null(DataType::Variant, len));
         }
-        let ScalarValue::Utf8(s) = &c.value else {
+        let ScalarValue::Utf8(s) = value else {
             exn::bail!(FunctionError::type_mismatch(format!(
                 "PARSE_JSON expects Utf8, got {}",
-                c.value.data_type()
+                value.data_type()
             )));
         };
+        let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+        if goose_vector::eval_memory::is_active() {
+            scratch
+                .try_reserve_total(VariantVectorBuilder::row_workspace(
+                    s.len(),
+                    json_entries(s),
+                ))
+                .map_err(FunctionError::from_vector)?;
+        }
         return match parse_json(s) {
-            Ok(v) => Ok(Vector::new_constant(ScalarValue::Variant(v), len)),
+            Ok(v) => {
+                goose_vector::eval_memory::try_reserve_eval_bytes(v.as_bytes().len())
+                    .map_err(FunctionError::from_vector)?;
+                Ok(Vector::new_constant(ScalarValue::Variant(v), len))
+            }
             Err(e) if strict => Err(FunctionError::from_ir(e).into()),
             Err(_) => Ok(Vector::new_null(DataType::Variant, len)),
         };
@@ -290,7 +365,8 @@ pub fn eval_parse_json(
             flat.data_type()
         )));
     };
-    let mut out = VariantVectorBuilder::with_capacity(len);
+    let mut out =
+        VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     let mut scratch = String::new();
     let mut vb = VariantBuilder::new();
     for (i, view) in views.as_slice().iter().enumerate() {
@@ -300,6 +376,10 @@ pub fn eval_parse_json(
             continue;
         }
         let s = view.as_str(buffers);
+        if goose_vector::eval_memory::is_active() {
+            out.try_reserve_row(s.len(), json_entries(s))
+                .map_err(FunctionError::from_vector)?;
+        }
         vb.clear();
         match parse_json_paths_with_scratch(s, &mut vb, None, &mut scratch) {
             Ok(()) => out
@@ -312,7 +392,9 @@ pub fn eval_parse_json(
             }
         }
     }
-    Ok(Vector::Flat(out.finish()))
+    Ok(Vector::Flat(
+        out.try_finish().map_err(FunctionError::from_vector)?,
+    ))
 }
 
 /// `TO_JSON(variant_or_scalar)` -> UTF-8 JSON text (`JsonNull` -> `"null"`, SQL `NULL` -> SQL
@@ -328,59 +410,95 @@ pub fn eval_to_json(
     if arg.data_type() == DataType::Null {
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
+    let mut guard = EvalScratchGuard::default();
+    let mut scratch = String::new();
     if let Vector::Constant(c) = arg {
         if c.value.is_null() {
             return Ok(Vector::new_null(DataType::Utf8, len));
         }
-        let json = scalar_to_json_str(&c.value)?;
-        return Ok(Vector::new_constant(ScalarValue::Utf8(json), len));
+        write_scalar_json(&c.value, &mut scratch, &mut guard)?;
+        guard.transfer_to_scope();
+        return Ok(Vector::new_constant(ScalarValue::Utf8(scratch), len));
     }
-    let flat = arg.to_flat();
-    let mut out = StringViewBuilder::with_capacity(len);
-    if let FlatVector::Variant {
-        slices,
-        arena,
-        nulls,
-    } = &flat
-    {
-        let arena_s = arena.as_slice();
-        let mut scratch = String::new();
-        for (i, slice) in slices.as_slice().iter().enumerate() {
-            if active.is_some_and(|s| !s.is_selected(i))
-                || nulls.as_ref().is_some_and(|n| !n.is_set(i))
-            {
-                out.append_null();
-                continue;
-            }
-            scratch.clear();
-            goose_ir::variant::write_variant_json(slice.as_variant(arena_s), &mut scratch);
-            out.try_append_str(&scratch)
-                .map_err(FunctionError::from_vector)?;
+    let mut out = StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
+    for i in 0..len {
+        if active.is_some_and(|s| !s.is_selected(i)) {
+            out.append_null();
+            continue;
         }
-    } else {
-        for i in 0..len {
-            if active.is_some_and(|s| !s.is_selected(i)) || flat.is_null(i) {
-                out.append_null();
-                continue;
+        let Some((source, row)) = arg.decoded_row(i) else {
+            out.append_null();
+            continue;
+        };
+        match source {
+            Vector::Flat(FlatVector::Variant { slices, arena, .. }) => {
+                write_json(
+                    slices[row].as_variant(arena.as_slice()),
+                    &mut scratch,
+                    &mut guard,
+                )?;
             }
-            let s = scalar_to_json_str(&flat.get_scalar(i))?;
-            out.try_append_str(&s).map_err(FunctionError::from_vector)?;
+            Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
+                write_json(
+                    VariantRef::String(views[row].as_str(buffers)),
+                    &mut scratch,
+                    &mut guard,
+                )?;
+            }
+            Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {
+                write_json(
+                    VariantRef::Binary(views[row].0.as_bytes(buffers)),
+                    &mut scratch,
+                    &mut guard,
+                )?;
+            }
+            Vector::Constant(c) => write_scalar_json(&c.value, &mut scratch, &mut guard)?,
+            _ => write_scalar_json(&source.get_scalar(row), &mut scratch, &mut guard)?,
         }
+        out.try_append_str(&scratch)
+            .map_err(FunctionError::from_vector)?;
     }
     Ok(Vector::Flat(out.finish()))
 }
 
-fn scalar_to_json_str(sv: &ScalarValue) -> exn::Result<String, FunctionError> {
-    if let ScalarValue::Variant(v) = sv {
-        return Ok(v.to_json_string());
+fn write_scalar_json(
+    sv: &ScalarValue,
+    scratch: &mut String,
+    guard: &mut EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    let converted;
+    let value = match sv {
+        ScalarValue::Variant(v) => v.as_ref(),
+        ScalarValue::Utf8(s) => VariantRef::String(s),
+        ScalarValue::Binary(b) => VariantRef::Binary(b),
+        _ => {
+            converted = sv
+                .cast_to(&DataType::Variant)
+                .map_err(FunctionError::from_ir)?;
+            let ScalarValue::Variant(v) = &converted else {
+                unreachable!()
+            };
+            v.as_ref()
+        }
+    };
+    write_json(value, scratch, guard)
+}
+
+fn write_json(
+    value: VariantRef<'_>,
+    scratch: &mut String,
+    guard: &mut EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    scratch.clear();
+    if goose_vector::eval_memory::is_active() {
+        let bytes = json_bytes(value);
+        guard
+            .try_reserve_total(bytes)
+            .map_err(FunctionError::from_vector)?;
+        scratch.reserve_exact(bytes);
     }
-    let casted = sv
-        .cast_to(&DataType::Variant)
-        .map_err(FunctionError::from_ir)?;
-    match casted {
-        ScalarValue::Variant(v) => Ok(v.to_json_string()),
-        _ => unreachable!(),
-    }
+    goose_ir::variant::write_variant_json(value, scratch);
+    Ok(())
 }
 
 /// Numeric SQL subscripts are one-based. Negative bounds count back from the end.
@@ -397,7 +515,8 @@ pub(crate) fn eval_subscript(
     } else {
         args[0]
     };
-    let mut out = VariantVectorBuilder::with_capacity(len);
+    let mut out =
+        VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     let mut builder = VariantBuilder::new();
     for row in 0..len {
         if active.is_some_and(|mask| !mask.is_selected(row)) {
@@ -425,9 +544,22 @@ pub(crate) fn eval_subscript(
                 out.append_null();
                 continue;
             };
+            let range = (lo - 1).clamp(0, n)..hi.clamp(0, n);
+            if goose_vector::eval_memory::is_active() {
+                let payload = range.clone().fold(0usize, |bytes, index| {
+                    bytes.saturating_add(
+                        array
+                            .get(index as usize)
+                            .expect("bounded array index")
+                            .encoded_size_upper_bound(),
+                    )
+                });
+                out.try_reserve_row(payload, (range.end - range.start).max(0) as usize)
+                    .map_err(FunctionError::from_vector)?;
+            }
             builder.clear();
             builder.begin_array();
-            for index in (lo - 1).clamp(0, n)..hi.clamp(0, n) {
+            for index in range {
                 builder
                     .add_value(array.get(index as usize).expect("bounded array index"))
                     .map_err(FunctionError::from_ir)?;
@@ -436,6 +568,8 @@ pub(crate) fn eval_subscript(
             out.try_append_builder(&mut builder)
                 .map_err(FunctionError::from_vector)?;
         } else if let Some(value) = usize::try_from(lo - 1).ok().and_then(|i| array.get(i)) {
+            out.try_reserve_row(value.encoded_size_upper_bound(), 1)
+                .map_err(FunctionError::from_vector)?;
             builder.clear();
             builder.add_value(value).map_err(FunctionError::from_ir)?;
             out.try_append_builder(&mut builder)
@@ -444,7 +578,9 @@ pub(crate) fn eval_subscript(
             out.append_null();
         }
     }
-    Ok(Vector::Flat(out.finish()))
+    Ok(Vector::Flat(
+        out.try_finish().map_err(FunctionError::from_vector)?,
+    ))
 }
 
 enum LookupKey<'a> {
@@ -464,6 +600,79 @@ fn eval_path<'a>(mut cur: VariantRef<'a>, path: &VariantPath) -> Option<VariantR
     Some(cur)
 }
 
+fn path_workspace(path: &str) -> exn::Result<EvalScratchGuard, FunctionError> {
+    let mut guard = EvalScratchGuard::default();
+    if goose_vector::eval_memory::is_active() {
+        let mut segments = 1usize;
+        let mut quote = None;
+        let mut chars = path.bytes().peekable();
+        while let Some(byte) = chars.next() {
+            match quote {
+                Some(_) if byte == b'\\' => {
+                    chars.next();
+                }
+                Some(q) if byte == q => quote = None,
+                None if byte == b'[' => {
+                    segments += 1;
+                    quote = chars.next_if(|&b| matches!(b, b'\'' | b'"'));
+                }
+                None if byte == b'.' => segments += 1,
+                _ => {}
+            }
+        }
+        // Include Vec growth and owned (possibly escaped) field names.
+        guard
+            .try_reserve_total(
+                segments
+                    .max(2)
+                    .saturating_mul(2 * size_of::<PathSegment>())
+                    .saturating_add(path.len().saturating_mul(2)),
+            )
+            .map_err(FunctionError::from_vector)?;
+    }
+    Ok(guard)
+}
+
+// Use the serializer itself to include escaping and decimal expansion.
+fn json_bytes(value: VariantRef<'_>) -> usize {
+    struct Length(usize);
+    impl std::fmt::Write for Length {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(s.len());
+            Ok(())
+        }
+    }
+    let mut len = Length(0);
+    goose_ir::variant::json::write_variant_json_to(value, &mut len)
+        .expect("counting bytes cannot fail");
+    len.0
+}
+
+fn display_bytes(value: VariantRef<'_>) -> usize {
+    match value {
+        VariantRef::Binary(b) => b.len().saturating_mul(2),
+        VariantRef::String(s) => s.len(),
+        VariantRef::Object(_) | VariantRef::Array(_) => json_bytes(value),
+        _ => 352,
+    }
+}
+
+fn admit_format(
+    value: VariantRef<'_>,
+    scratch: &mut String,
+    guard: &mut EvalScratchGuard,
+) -> exn::Result<(), FunctionError> {
+    if goose_vector::eval_memory::is_active() && !matches!(value, VariantRef::String(_)) {
+        let bytes = display_bytes(value);
+        guard
+            .try_reserve_total(bytes)
+            .map_err(FunctionError::from_vector)?;
+        scratch.clear();
+        scratch.reserve_exact(bytes);
+    }
+    Ok(())
+}
+
 /// Reads scalar JSON text or Variant values using a strict rooted path.
 pub fn eval_json_extract_scalar(
     args: &[&Vector],
@@ -477,41 +686,44 @@ pub fn eval_json_extract_scalar(
     {
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
-    let paths = args[1]
-        .downcast::<Utf8Type>()
-        .ok_or_else(|| FunctionError::type_mismatch("JSON_EXTRACT_SCALAR expects a UTF-8 path"))?;
-    let texts = match args[0].data_type() {
-        DataType::Utf8 => Some(
-            args[0]
-                .downcast::<Utf8Type>()
-                .ok_or_else(|| FunctionError::type_mismatch("Expected UTF-8 JSON input"))?,
-        ),
-        DataType::Variant => None,
+    let mut parse_guard = goose_vector::eval_memory::EvalScratchGuard::default();
+    let parse_text = match args[0].data_type() {
+        DataType::Utf8 => true,
+        DataType::Variant => false,
         _ => exn::bail!(FunctionError::type_mismatch(
             "JSON_EXTRACT_SCALAR expects JSON text or Variant"
         )),
     };
-    let mut last_path = None::<(&str, VariantPath)>;
+    let mut last_path = None::<(&str, VariantPath, EvalScratchGuard)>;
+    let mut format_guard = EvalScratchGuard::default();
     let mut builder = VariantBuilder::new();
     let mut bytes = Vec::new();
     let mut scratch = String::new();
-    let constant = args.iter().all(|v| matches!(v, Vector::Constant(_)));
+    let constant = args.iter().all(|v| v.broadcast_value().is_some());
     let rows = if constant { 1 } else { len };
-    let mut out = StringViewBuilder::with_capacity(rows);
+    let mut out = StringViewBuilder::try_with_capacity(rows).map_err(FunctionError::from_vector)?;
     for row in 0..rows {
         if !constant && active.is_some_and(|s| !s.is_selected(row)) {
             out.append_null();
             continue;
         }
-        let Some(path) = paths.get(row) else {
+        let Some(path) = text_at(args[1], row)? else {
             out.append_null();
             continue;
         };
-        let value = if let Some(texts) = &texts {
-            let Some(text) = texts.get(row) else {
+        let value = if parse_text {
+            let Some(text) = text_at(args[0], row)? else {
                 out.append_null();
                 continue;
             };
+            if goose_vector::eval_memory::is_active() {
+                parse_guard
+                    .try_reserve_total(VariantVectorBuilder::row_workspace(
+                        text.len(),
+                        json_entries(text),
+                    ))
+                    .map_err(FunctionError::from_vector)?;
+            }
             builder.clear();
             bytes.clear();
             parse_json_paths_with_scratch(text, &mut builder, None, &mut scratch)
@@ -527,24 +739,33 @@ pub fn eval_json_extract_scalar(
             };
             value
         };
-        if last_path.as_ref().is_none_or(|(key, _)| *key != path) {
+        if last_path.as_ref().is_none_or(|(key, ..)| *key != path) {
+            drop(last_path.take());
+            let charge = path_workspace(path)?;
             last_path = Some((
                 path,
                 VariantPath::parse_strict_json_path(path).map_err(FunctionError::from_ir)?,
+                charge,
             ));
         }
-        let (_, parsed) = last_path.as_ref().expect("path cached");
+        let (_, parsed, _) = last_path.as_ref().expect("path cached");
         match eval_path(value, parsed) {
             None | Some(VariantRef::Object(_) | VariantRef::Array(_) | VariantRef::JsonNull) => {
                 out.append_null()
             }
-            Some(v) => out
-                .try_append_str(v.display_text(&mut scratch).expect("non-null scalar"))
-                .map_err(FunctionError::from_vector)?,
+            Some(v) => {
+                admit_format(v, &mut scratch, &mut format_guard)?;
+                out.try_append_str(v.display_text(&mut scratch).expect("non-null scalar"))
+                    .map_err(FunctionError::from_vector)?;
+            }
         }
     }
     let result = Vector::Flat(out.finish());
     if constant {
+        if let Some(text) = text_at(&result, 0)? {
+            goose_vector::eval_memory::try_reserve_eval_bytes(text.len())
+                .map_err(FunctionError::from_vector)?;
+        }
         return Vector::new_constant(result.get_scalar(0), len)
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .map_err(FunctionError::from_vector);
@@ -595,22 +816,24 @@ pub fn eval_variant_get(
     }
 
     // Pre-parse constant key/path once per batch.
-    enum ConstKey {
+    enum ConstKey<'a> {
         Null,
-        ExactField(String),
+        ExactField(&'a str),
         Index(i64),
         Path(Option<VariantPath>),
     }
 
-    let const_key = if let Vector::Constant(c) = key_vec {
-        Some(if c.value.is_null() {
+    let _path_charge;
+    let const_key = if let Some(key) = key_vec.broadcast_value() {
+        Some(if key.is_null() {
             ConstKey::Null
         } else {
-            match &c.value {
+            match key {
                 ScalarValue::Utf8(s) => {
                     if exact_field {
-                        ConstKey::ExactField(s.clone())
+                        ConstKey::ExactField(s)
                     } else {
+                        _path_charge = path_workspace(s)?;
                         ConstKey::Path(VariantPath::parse(s).ok())
                     }
                 }
@@ -634,11 +857,11 @@ pub fn eval_variant_get(
     }
 
     // Constant-source + constant-key fast path.
-    if let (Vector::Constant(sc), Some(ck)) = (src, &const_key) {
-        if sc.value.is_null() {
+    if let (Some(value), Some(ck)) = (src.broadcast_value(), &const_key) {
+        if value.is_null() {
             return Ok(Vector::new_null(out_dt, len));
         }
-        let ScalarValue::Variant(vv) = &sc.value else {
+        let ScalarValue::Variant(vv) = value else {
             unreachable!()
         };
         let found = match ck {
@@ -647,39 +870,49 @@ pub fn eval_variant_get(
             ConstKey::Index(i) => eval_lookup(vv.as_ref(), LookupKey::Index(*i)),
             ConstKey::Path(Some(p)) => eval_lookup(vv.as_ref(), LookupKey::ParsedPath(p)),
         };
-        return Ok(constant_lookup(found, as_str, len));
+        return constant_lookup(found, as_str, len);
     }
 
-    let src_flat = src.to_flat();
-    let FlatVector::Variant {
-        slices,
-        arena,
-        nulls: src_nulls,
-    } = &src_flat
-    else {
-        unreachable!()
-    };
-    let key_flat = const_key.is_none().then(|| key_vec.to_flat());
     let lookup = |i: usize| {
-        if active.is_some_and(|s| !s.is_selected(i))
-            || src_nulls.as_ref().is_some_and(|n| !n.is_set(i))
-        {
+        if active.is_some_and(|s| !s.is_selected(i)) {
             return Ok(None);
         }
-        let value = slices[i].as_variant(arena.as_slice());
+        let Some(value) = src.variant_at(i) else {
+            return Ok(None);
+        };
         Ok(match &const_key {
             Some(ConstKey::ExactField(k)) => eval_lookup(value, LookupKey::ExactField(k)),
             Some(ConstKey::Index(idx)) => eval_lookup(value, LookupKey::Index(*idx)),
             Some(ConstKey::Path(Some(p))) => eval_lookup(value, LookupKey::ParsedPath(p)),
             Some(ConstKey::Null | ConstKey::Path(None)) => None,
-            None => return lookup_dynamic(value, key_flat.as_ref().unwrap(), i, exact_field),
+            None => return lookup_dynamic(value, key_vec, i, exact_field),
         })
     };
 
-    collect_lookup(slices.len(), as_str, lookup)
+    collect_lookup(len, as_str, lookup)
 }
 
-fn constant_lookup(found: Option<VariantRef<'_>>, text: bool, len: usize) -> Vector {
+fn constant_lookup(
+    found: Option<VariantRef<'_>>,
+    text: bool,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if goose_vector::eval_memory::is_active()
+        && let Some(v) = found
+    {
+        let bytes = if text {
+            display_bytes(v)
+        } else {
+            v.encoded_size_upper_bound()
+        };
+        goose_vector::eval_memory::try_reserve_eval_bytes(bytes)
+            .map_err(FunctionError::from_vector)?;
+        if text && !matches!(v, VariantRef::String(_) | VariantRef::JsonNull) {
+            let mut output = String::with_capacity(bytes);
+            v.display_text(&mut output).expect("non-null display value");
+            return Ok(Vector::new_constant(ScalarValue::Utf8(output), len));
+        }
+    }
     let value = if text {
         found
             .and_then(|v| v.to_display_string())
@@ -690,7 +923,7 @@ fn constant_lookup(found: Option<VariantRef<'_>>, text: bool, len: usize) -> Vec
             .map(|v| ScalarValue::Variant(v.to_owned()))
             .unwrap_or(ScalarValue::Null(DataType::Variant))
     };
-    Vector::new_constant(value, len)
+    Ok(Vector::new_constant(value, len))
 }
 
 fn variant_input<'a>(
@@ -715,7 +948,7 @@ pub fn eval_variant_field_path(
 ) -> exn::Result<Vector, FunctionError> {
     let len = src.len();
     if len == 0 || active.is_some_and(|s| s.active_count() == 0) {
-        return Ok(constant_lookup(None, text, len));
+        return constant_lookup(None, text, len);
     }
     let src = variant_input(src, active)?;
     let src = src.as_ref();
@@ -726,8 +959,8 @@ pub fn eval_variant_field_path(
                 .try_fold(root, |v, key| v.get_field(key.as_ref()))
         })
     };
-    if matches!(src, Vector::Constant(_)) {
-        return Ok(constant_lookup(lookup(0), text, len));
+    if src.broadcast_value().is_some() {
+        return constant_lookup(lookup(0), text, len);
     }
     collect_lookup(len, text, |i| {
         Ok(if active.is_none_or(|s| s.is_selected(i)) {
@@ -744,10 +977,16 @@ fn collect_lookup<'a>(
     lookup: impl Fn(usize) -> exn::Result<Option<VariantRef<'a>>, FunctionError>,
 ) -> exn::Result<Vector, FunctionError> {
     if as_str {
-        let mut out = StringViewBuilder::with_capacity(len);
+        let mut out =
+            StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
         let mut scratch = String::new();
+        let mut guard = EvalScratchGuard::default();
         for i in 0..len {
-            match lookup(i)?.and_then(|v| v.display_text(&mut scratch)) {
+            let found = lookup(i)?;
+            if let Some(value) = found {
+                admit_format(value, &mut scratch, &mut guard)?;
+            }
+            match found.and_then(|v| v.display_text(&mut scratch)) {
                 Some(text) => out
                     .try_append_str(text)
                     .map_err(FunctionError::from_vector)?,
@@ -756,11 +995,14 @@ fn collect_lookup<'a>(
         }
         Ok(Vector::Flat(out.finish()))
     } else {
-        let mut out = VariantVectorBuilder::with_capacity(len);
+        let mut out =
+            VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
         let mut vb = VariantBuilder::new();
         for i in 0..len {
             match lookup(i)? {
                 Some(v) => {
+                    out.try_reserve_row(v.encoded_size_upper_bound(), 1)
+                        .map_err(FunctionError::from_vector)?;
                     vb.clear();
                     vb.add_value(v).map_err(FunctionError::from_ir)?;
                     out.try_append_builder(&mut vb)
@@ -769,35 +1011,40 @@ fn collect_lookup<'a>(
                 None => out.append_null(),
             }
         }
-        Ok(Vector::Flat(out.finish()))
+        Ok(Vector::Flat(
+            out.try_finish().map_err(FunctionError::from_vector)?,
+        ))
     }
 }
 
 fn lookup_dynamic<'a>(
     vref: VariantRef<'a>,
-    key_flat: &FlatVector,
+    key: &Vector,
     row: usize,
     exact_field: bool,
 ) -> exn::Result<Option<VariantRef<'a>>, FunctionError> {
-    if key_flat.is_null(row) {
+    if key.is_null(row) {
         return Ok(None);
     }
-    match key_flat {
-        FlatVector::Utf8 { views, buffers, .. } => {
-            let s = views[row].as_str(buffers);
+    match key.data_type() {
+        DataType::Utf8 => {
+            let Some(s) = text_at(key, row)? else {
+                return Ok(None);
+            };
             if exact_field {
                 Ok(eval_lookup(vref, LookupKey::ExactField(s)))
             } else {
+                let _charge = path_workspace(s)?;
                 Ok(eval_lookup(vref, LookupKey::DynamicPath(s)))
             }
         }
-        FlatVector::Int32 { values, .. } => {
-            Ok(eval_lookup(vref, LookupKey::Index(i64::from(values[row]))))
-        }
-        FlatVector::Int64 { values, .. } => Ok(eval_lookup(vref, LookupKey::Index(values[row]))),
+        DataType::Int32 | DataType::Int64 => Ok(match key.get_scalar(row) {
+            ScalarValue::Int32(i) => vref.get_index(i64::from(i)),
+            ScalarValue::Int64(i) => vref.get_index(i),
+            _ => None,
+        }),
         other => exn::bail!(FunctionError::type_mismatch(format!(
-            "Variant key must be Utf8 or integer, got {}",
-            other.data_type()
+            "Variant key must be Utf8 or integer, got {other}"
         ))),
     }
 }
@@ -820,14 +1067,14 @@ fn prepare_variant_unary<'a>(
     {
         return Ok(Err(Vector::new_null(out_dt.clone(), len)));
     }
-    if let Vector::Constant(c) = arg {
-        if c.value.is_null() {
+    if let Some(value) = arg.broadcast_value() {
+        if value.is_null() {
             return Ok(Err(Vector::new_null(out_dt.clone(), len)));
         }
-        let ScalarValue::Variant(v) = &c.value else {
+        let ScalarValue::Variant(v) = value else {
             exn::bail!(FunctionError::type_mismatch(format!(
                 "{fn_name} expects Variant, got {}",
-                c.value.data_type()
+                value.data_type()
             )));
         };
         return Ok(Ok(VariantSource::Const(v)));
@@ -863,7 +1110,8 @@ pub fn eval_variant_typeof(
             nulls,
         }) => {
             let arena_s = arena.as_slice();
-            let mut out = StringViewBuilder::with_capacity(len);
+            let mut out =
+                StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
             for (i, slice) in slices.as_slice().iter().enumerate() {
                 if active.is_some_and(|s| !s.is_selected(i))
                     || nulls.as_ref().is_some_and(|n| !n.is_set(i))
@@ -953,9 +1201,19 @@ pub fn eval_object_keys(
         VariantSource::Const(v) => {
             let scalar = match v.as_ref() {
                 VariantRef::Object(obj) => {
+                    let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+                    scratch
+                        .try_reserve_total(VariantVectorBuilder::row_workspace(
+                            obj.iter().map(|(k, _)| k.len()).sum(),
+                            obj.len(),
+                        ))
+                        .map_err(FunctionError::from_vector)?;
                     let mut vb = VariantBuilder::new();
                     build_object_keys_array(obj.iter().map(|(k, _)| k), &mut vb)?;
-                    ScalarValue::Variant(vb.finish().map_err(FunctionError::from_ir)?)
+                    let value = vb.finish().map_err(FunctionError::from_ir)?;
+                    goose_vector::eval_memory::try_reserve_eval_bytes(value.as_bytes().len())
+                        .map_err(FunctionError::from_vector)?;
+                    ScalarValue::Variant(value)
                 }
                 _ => ScalarValue::Null(DataType::Variant),
             };
@@ -967,7 +1225,8 @@ pub fn eval_object_keys(
             nulls,
         }) => {
             let arena_s = arena.as_slice();
-            let mut out = VariantVectorBuilder::with_capacity(len);
+            let mut out =
+                VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
             let mut vb = VariantBuilder::new();
             for (i, slice) in slices.as_slice().iter().enumerate() {
                 if active.is_some_and(|s| !s.is_selected(i))
@@ -975,6 +1234,10 @@ pub fn eval_object_keys(
                 {
                     out.append_null();
                 } else if let VariantRef::Object(obj) = slice.as_variant(arena_s) {
+                    if goose_vector::eval_memory::is_active() {
+                        out.try_reserve_row(obj.iter().map(|(k, _)| k.len()).sum(), obj.len())
+                            .map_err(FunctionError::from_vector)?;
+                    }
                     build_object_keys_array(obj.iter().map(|(k, _)| k), &mut vb)?;
                     out.try_append_builder(&mut vb)
                         .map_err(FunctionError::from_vector)?;
@@ -982,7 +1245,9 @@ pub fn eval_object_keys(
                     out.append_null();
                 }
             }
-            Ok(Vector::Flat(out.finish()))
+            Ok(Vector::Flat(
+                out.try_finish().map_err(FunctionError::from_vector)?,
+            ))
         }
         VariantSource::Flat(_) => unreachable!(),
     }

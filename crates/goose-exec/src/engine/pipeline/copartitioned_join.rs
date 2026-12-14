@@ -580,7 +580,7 @@ pub(super) fn build_copartitioned_agg_join<'plan>(
             right_iter
                 .next_charged_batch_checking(None, "CoPartSpillBuild", &|| ctx.check_cancelled())?
         {
-            build_writers.write_batch(batch)?;
+            build_writers.write_batch_checking(batch, &|| ctx.check_cancelled())?;
         }
         let build_readers = Arc::try_unwrap(build_writers)
             .map_err(|_| ExecError::internal("Grace build writers still referenced"))?
@@ -602,7 +602,7 @@ pub(super) fn build_copartitioned_agg_join<'plan>(
             left_iter
                 .next_charged_batch_checking(None, "CoPartSpillProbe", &|| ctx.check_cancelled())?
         {
-            probe_writers.write_batch(batch)?;
+            probe_writers.write_batch_checking(batch, &|| ctx.check_cancelled())?;
         }
         let probe_readers = Arc::try_unwrap(probe_writers)
             .map_err(|_| ExecError::internal("Grace probe writers still referenced"))?
@@ -634,8 +634,8 @@ pub(super) fn build_copartitioned_agg_join<'plan>(
             probe_schema: Arc::new(left_agg_schema),
             build_schema: Arc::new(right_agg_schema),
             output_schema: Arc::new(schema.clone()),
-            probe_keys,
-            build_keys,
+            probe_keys: probe_keys.into(),
+            build_keys: build_keys.into(),
             null_equals_null,
             residual_filter: None,
             output_projection: grace_proj,

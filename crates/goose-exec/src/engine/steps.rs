@@ -43,6 +43,7 @@ use crate::operators::filter::FilterOp;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::JoinKeys;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::operators::hash_join::ProbeSpec;
 use crate::operators::limit::LimitOp;
@@ -152,7 +153,7 @@ pub(super) enum StreamStep {
     },
     HashJoinProbe {
         table: Arc<HashJoinTable>,
-        probe_keys: Vec<Expr>,
+        probe_keys: JoinKeys,
         residual_filter: Option<Expr>,
         probe_schema: Schema,
         output_schema: Arc<Schema>,
@@ -355,26 +356,78 @@ pub(super) fn streams_row_numbers(plan: &PhysicalPlan) -> bool {
     plan.streams_row_numbers()
 }
 
+// The plan holds paired, borrowed expressions. Admit the split arrays before
+// cloning any subtree, including lists, literal payloads and the residual.
+pub(super) fn join_keys(
+    on: &[(Expr, Expr)],
+    left: &Schema,
+    right: &Schema,
+    filter: Option<&Expr>,
+    pool: Option<&Arc<crate::memory_pool::MemoryPool>>,
+) -> exn::Result<(JoinKeys, JoinKeys), ExecError> {
+    let admit = |exprs: &mut dyn Iterator<Item = &Expr>| -> exn::Result<_, ExecError> {
+        let mut charge = MemoryReservation::new(pool.cloned(), "Join keys");
+        if pool.is_some_and(|p| p.is_bounded()) {
+            let mut bytes = 0usize;
+            for expr in exprs {
+                expr.any_expr(&mut |node| {
+                    let payload = match node {
+                        Expr::Column {
+                            name, qualifier, ..
+                        } => name
+                            .len()
+                            .saturating_add(qualifier.as_ref().map_or(0, String::len)),
+                        Expr::Literal(goose_ir::ScalarValue::Utf8(s)) => s.len(),
+                        Expr::Literal(goose_ir::ScalarValue::Binary(b)) => b.len(),
+                        Expr::Literal(goose_ir::ScalarValue::Variant(v)) => v.as_bytes().len(),
+                        _ => 0,
+                    };
+                    bytes = bytes
+                        .saturating_add(size_of::<Expr>())
+                        .saturating_add(payload);
+                    false
+                });
+            }
+            charge.try_grow(bytes)?;
+        }
+        Ok(charge)
+    };
+    let mut probe = admit(&mut on.iter().map(|p| &p.0).chain(filter))?;
+    let mut build = admit(&mut on.iter().map(|p| &p.1))?;
+    let (l, r) = on
+        .iter()
+        .map(|(l, r)| coerce_join_key(l, left, r, right, &mut probe, &mut build))
+        .collect::<exn::Result<(Vec<_>, Vec<_>), ExecError>>()?;
+    Ok((
+        JoinKeys(Arc::new((l, probe))),
+        JoinKeys(Arc::new((r, build))),
+    ))
+}
+
 /// Widen only strictly lossless equijoin key pairs (`Int32 <-> Int64` and `Float32 <-> Float64`).
 /// Never casts `Int64 -> Float64` (precision loss above `2^53`), `Decimal` precision/scale
 /// (handled losslessly by normalized hashing + exact decimal compare in `Lookup`), or `Utf8 ->
 /// Date32`.
-pub(super) fn coerce_join_key(
+fn coerce_join_key(
     left: &Expr,
     left_schema: &Schema,
     right: &Expr,
     right_schema: &Schema,
-) -> (Expr, Expr) {
+    probe: &mut MemoryReservation,
+    build: &mut MemoryReservation,
+) -> exn::Result<(Expr, Expr), ExecError> {
     let (Ok(l_dt), Ok(r_dt)) = (left.data_type(left_schema), right.data_type(right_schema)) else {
-        return (left.clone(), right.clone());
+        return Ok((left.clone(), right.clone()));
     };
     let common_dt = match (&l_dt, &r_dt) {
         (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => DataType::Int64,
         (DataType::Float32, DataType::Float64) | (DataType::Float64, DataType::Float32) => {
             DataType::Float64
         }
-        _ => return (left.clone(), right.clone()),
+        _ => return Ok((left.clone(), right.clone())),
     };
+    // The narrower side retains one additional boxed expression.
+    if l_dt != common_dt { probe } else { build }.try_grow(size_of::<Expr>())?;
     let wrap = |expr: &Expr, dt: DataType| {
         if dt == common_dt {
             expr.clone()
@@ -385,7 +438,7 @@ pub(super) fn coerce_join_key(
             }
         }
     };
-    (wrap(left, l_dt), wrap(right, r_dt))
+    Ok((wrap(left, l_dt), wrap(right, r_dt)))
 }
 
 pub(super) fn pipeline_has_early_stop(steps: &[StreamStep]) -> bool {
@@ -890,7 +943,11 @@ pub(super) fn feed_sink_with_bytes(
         DriverSink::TopN(st, topn_m) => {
             topn_m.add_rows_in(batch.active_rows() as u64);
             topn_m.add_batches_in(1);
-            st.ingest(&batch)?;
+            st.ingest_with(
+                &batch,
+                ctx.cancelled.or(ctx.shared_cancelled.as_deref()),
+                ctx.parent_cancelled,
+            )?;
         }
         DriverSink::Sort(st) => {
             st.ingest(batch)?;
@@ -903,10 +960,11 @@ pub(super) fn feed_sink_with_bytes(
             c.push(batch)?;
         }
         DriverSink::GraceBuild(collector) => {
-            collector.ingest_batch(batch)?;
+            let overhead = donor.as_ref().map_or(0, |charge| charge.bytes());
+            collector.ingest_batch_checking(batch, overhead, &|| ctx.check_cancelled())?;
         }
         DriverSink::GracePartition(writers) => {
-            writers.write_batch(batch)?;
+            writers.write_batch_checking(batch, &|| ctx.check_cancelled())?;
         }
         DriverSink::TableSink(writer, sink_m) => {
             let t0 = Instant::now();

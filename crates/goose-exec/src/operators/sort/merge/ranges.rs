@@ -118,13 +118,6 @@ pub(super) fn prune_run_prefixes(runs: &mut Vec<Box<dyn SpillFileReader>>, skip:
     discarded
 }
 
-fn keys(batch: &RowVector, exprs: &[SortExpr]) -> exn::Result<Vec<FlatVector>, ExecError> {
-    exprs
-        .iter()
-        .map(|s| eval_expr(&s.expr, batch).map(|v| v.to_flat()))
-        .collect()
-}
-
 fn first_at_or_above(
     run: &dyn SpillFileReader,
     pivot: &[FlatVector],
@@ -139,11 +132,21 @@ fn first_at_or_above(
         if batch.num_rows == 0 || batch.selection.is_some() {
             return Ok(None);
         }
-        let cols = keys(&batch, spec.sort_exprs)?;
+        let _scope = spec
+            .pool
+            .as_ref()
+            .and_then(MemoryPool::enter_eval_memory_scope);
+        let cols = (0..spec.compiled.exprs.len())
+            .map(|i| {
+                spec.compiled
+                    .eval_one(i, &batch, false)
+                    .map(|v| v.to_flat())
+            })
+            .collect::<exn::Result<Vec<_>, _>>()?;
         let below = |row: usize| {
             cols.iter()
                 .zip(pivot)
-                .zip(spec.sort_exprs)
+                .zip(spec.compiled.exprs.iter())
                 .map(|((col, pivot), expr)| compare_flat_rows(col, row, pivot, 0, expr))
                 .find(|ord| !ord.is_eq())
                 .is_some_and(|o| o.is_lt())
@@ -169,20 +172,24 @@ fn first_at_or_above(
     Ok(Some(boundary))
 }
 
-pub(super) fn try_merge(
-    runs: &mut Vec<Box<dyn SpillFileReader>>,
+struct RangePlan {
+    boundaries: Vec<Vec<Position>>,
+    splits: usize,
+    working: usize,
+}
+
+fn plan_boundaries(
+    runs: &[Box<dyn SpillFileReader>],
     spec: &MergeGroupSpec<'_>,
     drivers: usize,
-    runtime: Option<Arc<dyn SpillRuntime>>,
-    metrics: &Arc<OperatorMetrics>,
-    spill_output: bool,
-) -> exn::Result<Option<BatchStream>, ExecError> {
+) -> exn::Result<Option<RangePlan>, ExecError> {
     if drivers < 2
         || runs.len() < 2
         || spec.skip != 0
         || spec.fetch.is_some()
         || !spec
-            .sort_exprs
+            .compiled
+            .exprs
             .iter()
             .all(|s| matches!(s.expr, goose_ir::Expr::Column { .. }))
     {
@@ -196,7 +203,7 @@ pub(super) fn try_merge(
     }
     let mut working = 0usize;
     let mut largest = 0usize;
-    for source in &*runs {
+    for source in runs {
         let Some(bytes) = spill_decode_scratch(source.as_ref()) else {
             return Ok(None);
         };
@@ -238,10 +245,14 @@ pub(super) fn try_merge(
         if batch.num_rows == 0 || batch.selection.is_some() {
             return Ok(None);
         }
-        let mut sample = Vec::with_capacity(spec.sort_exprs.len());
+        let mut sample = Vec::with_capacity(spec.compiled.exprs.len());
         let mut bytes = sample.capacity() * size_of::<FlatVector>();
-        for expr in spec.sort_exprs {
-            let col = eval_expr(&expr.expr, &batch)?;
+        for index in 0..spec.compiled.exprs.len() {
+            let _scope = spec
+                .pool
+                .as_ref()
+                .and_then(MemoryPool::enter_eval_memory_scope);
+            let col = spec.compiled.eval_one(index, &batch, false)?;
             let value = col.get_scalar(batch.num_rows / 2);
             let key = Vector::from_scalars(&col.data_type(), &[value])
                 .map_err(ExecError::from_vector)?
@@ -258,7 +269,8 @@ pub(super) fn try_merge(
         samples.push(sample);
     }
     samples.sort_unstable_by(|a, b| {
-        spec.sort_exprs
+        spec.compiled
+            .exprs
             .iter()
             .enumerate()
             .map(|(i, expr)| compare_flat_rows(&a[i], 0, &b[i], 0, expr))
@@ -275,8 +287,33 @@ pub(super) fn try_merge(
             bounds.push(boundary);
         }
     }
-    drop(samples);
-    drop(charge);
+    Ok(Some(RangePlan {
+        boundaries,
+        splits,
+        working,
+    }))
+}
+
+pub(super) fn try_merge(
+    runs: &mut Vec<Box<dyn SpillFileReader>>,
+    spec: &MergeGroupSpec<'_>,
+    drivers: usize,
+    runtime: Option<Arc<dyn SpillRuntime>>,
+    metrics: &Arc<OperatorMetrics>,
+    spill_output: bool,
+) -> exn::Result<Option<BatchStream>, ExecError> {
+    // Planning only borrows the runs. Release samples and fall back before
+    // transferring any readers to parallel merge cursors.
+    let RangePlan {
+        boundaries,
+        splits,
+        working,
+    } = match plan_boundaries(runs, spec, drivers) {
+        Ok(Some(bounds)) => bounds,
+        Ok(None) => return Ok(None),
+        Err(err) if err.code == ErrorCode::MemoryLimitExceeded => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let mut ranges = vec![Vec::new(); splits];
     for (source, mut bounds) in runs.drain(..).zip(boundaries) {
         bounds.push((source.num_batches(), 0));
@@ -373,6 +410,63 @@ mod tests {
     }
 
     #[test]
+    fn sampling_refusal_leaves_all_readers_for_sequential_merge() {
+        struct Run(RowVector);
+        impl SpillFileReader for Run {
+            fn num_batches(&self) -> usize {
+                8
+            }
+            fn decoded_batch_bytes(&self, _: usize) -> Option<usize> {
+                Some(32)
+            }
+            fn read_batch(&self, _: usize) -> exn::Result<RowVector, goose_vector::IoError> {
+                Ok(self.0.clone())
+            }
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![Arc::new(Vector::new_constant(
+                ScalarValue::Utf8("x".repeat(8192)),
+                1,
+            ))],
+        )
+        .unwrap();
+        let mut runs: Vec<Box<dyn SpillFileReader>> =
+            vec![Box::new(Run(batch.clone())), Box::new(Run(batch))];
+        let pool = MemoryPool::new(4096);
+        let spec = MergeGroupSpec {
+            compiled: SortPrograms::new(Arc::new(vec![SortExpr::new(
+                goose_ir::col("k"),
+                true,
+                false,
+            )])),
+            pool: Some(pool.clone()),
+            schema,
+            out_batch_size: 8,
+            skip: 0,
+            fetch: None,
+            cancelled: None,
+            parent_cancelled: None,
+        };
+        assert!(
+            try_merge(
+                &mut runs,
+                &spec,
+                2,
+                None,
+                &OperatorMetrics::new_arc(),
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(runs.len(), 2);
+        drop(spec);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn disjoint_parallel_ranges_preserve_ties_across_run_and_batch_boundaries() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
@@ -406,11 +500,14 @@ mod tests {
             }
             runs.push(writer.finish().unwrap());
         }
-        let exprs = [SortExpr::new(goose_ir::col("k"), true, false)];
         let spec = MergeGroupSpec {
+            compiled: SortPrograms::new(Arc::new(vec![SortExpr::new(
+                goose_ir::col("k"),
+                true,
+                false,
+            )])),
             pool: Some(MemoryPool::new(1 << 20)),
             schema,
-            sort_exprs: &exprs,
             out_batch_size: 8,
             skip: 0,
             fetch: None,

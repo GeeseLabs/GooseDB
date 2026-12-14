@@ -65,6 +65,8 @@ impl VariantSlice {
 pub struct VariantVectorBuilder {
     slices: MutableBuffer<VariantSlice>,
     arena: Vec<u8>,
+    scratch: Option<crate::eval_memory::EvalScratchGuard>,
+    row: crate::eval_memory::EvalScratchGuard,
     nulls: MutableBitmap,
     has_nulls: bool,
 }
@@ -80,13 +82,50 @@ impl VariantVectorBuilder {
         Self::with_capacity_and_bytes(num_items, num_items.saturating_mul(16))
     }
 
+    pub fn try_with_capacity(num_items: usize) -> exn::Result<Self, VectorError> {
+        if !crate::eval_memory::is_active() {
+            return Ok(Self::with_capacity(num_items));
+        }
+        crate::eval_memory::try_reserve_eval_bytes(
+            num_items
+                .saturating_mul(size_of::<VariantSlice>())
+                .saturating_add(num_items.div_ceil(64) * 8),
+        )?;
+        let mut builder = Self::with_capacity_and_bytes(num_items, 0);
+        builder.scratch = Some(Default::default());
+        Ok(builder)
+    }
+
     pub fn with_capacity_and_bytes(num_items: usize, arena_bytes: usize) -> Self {
         Self {
             slices: MutableBuffer::with_capacity(num_items),
             arena: Vec::with_capacity(arena_bytes),
+            scratch: None,
+            row: Default::default(),
             nulls: MutableBitmap::with_capacity(num_items),
             has_nulls: false,
         }
+    }
+
+    /// Admit reusable row workspace before populating a VariantBuilder. Allow
+    /// for geometric payload growth, container entries and object sorting.
+    pub fn try_reserve_row(
+        &mut self,
+        payload: usize,
+        entries: usize,
+    ) -> exn::Result<(), VectorError> {
+        if self.scratch.is_some() {
+            self.row
+                .try_reserve_total(Self::row_workspace(payload, entries))?;
+        }
+        Ok(())
+    }
+
+    pub fn row_workspace(payload: usize, entries: usize) -> usize {
+        payload
+            .saturating_mul(4)
+            .saturating_add(entries.saturating_mul(128))
+            .saturating_add(256)
     }
 
     pub fn append_variant_bytes(&mut self, bytes: &[u8]) {
@@ -100,9 +139,30 @@ impl VariantVectorBuilder {
         offset
             .checked_add(len)
             .ok_or_else(|| VectorError::overflow("Variant arena exceeds 32-bit size limit"))?;
-        self.arena
-            .try_reserve(bytes.len())
-            .map_err(|_| VectorError::overflow("Could not reserve Variant arena"))?;
+        if let Some(guard) = &mut self.scratch {
+            if self.slices.len() == self.slices.capacity() {
+                // MutableBuffer doubles its capacity on growth (minimum 16).
+                let old = self.slices.capacity();
+                let next = old.max(8).saturating_mul(2);
+                crate::eval_memory::try_reserve_eval_bytes(
+                    (next - old)
+                        .saturating_mul(size_of::<VariantSlice>())
+                        .saturating_add((next.div_ceil(64) - old.div_ceil(64)) * 8),
+                )?;
+            }
+            let needed = self.arena.len() + bytes.len();
+            if needed > self.arena.capacity() {
+                let target = needed.max(self.arena.capacity().saturating_mul(2));
+                guard.try_reserve_total(target)?;
+                self.arena
+                    .try_reserve_exact(target - self.arena.len())
+                    .map_err(|_| VectorError::overflow("Could not reserve Variant arena"))?;
+            }
+        } else {
+            self.arena
+                .try_reserve(bytes.len())
+                .map_err(|_| VectorError::overflow("Could not reserve Variant arena"))?;
+        }
         self.arena.extend_from_slice(bytes);
         self.slices.push(VariantSlice { offset, len });
         self.nulls.push(true);
@@ -115,6 +175,7 @@ impl VariantVectorBuilder {
     }
 
     pub fn try_append_variant(&mut self, value: VariantRef<'_>) -> exn::Result<(), VectorError> {
+        self.try_reserve_row(value.encoded_size_upper_bound(), 1)?;
         let mut builder = VariantBuilder::new();
         builder.add_value(value).map_err(VectorError::from)?;
         self.try_append_builder(&mut builder)
@@ -135,6 +196,17 @@ impl VariantVectorBuilder {
         builder: &mut VariantBuilder,
     ) -> exn::Result<(), VectorError> {
         let offset = checked_vector_u32(self.arena.len(), "Variant arena")?;
+        if self.scratch.is_some() {
+            // Admit a single finalized row before growing the shared arena.
+            self.row.try_reserve_total(
+                builder
+                    .allocated_bytes()
+                    .saturating_mul(2)
+                    .saturating_add(8),
+            )?;
+            let bytes = builder.finish_into_vec().map_err(VectorError::from)?;
+            return self.try_append_variant_bytes(&bytes);
+        }
         let initial = self.arena.len();
         let result = builder
             .finish_append_to(&mut self.arena)
@@ -175,6 +247,12 @@ impl VariantVectorBuilder {
         }
         self.slices.resize(len, VariantSlice::default());
         self.nulls.truncate(len);
+    }
+
+    pub fn try_finish(self) -> exn::Result<FlatVector, VectorError> {
+        // The temporary Vec stays charged until its aligned copy is complete.
+        crate::eval_memory::try_reserve_eval_bytes(self.arena.len())?;
+        Ok(self.finish())
     }
 
     pub fn finish(self) -> FlatVector {
@@ -235,6 +313,11 @@ impl DictionaryVector {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DICTIONARY_FLATTENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Column vector with flat, constant, or dictionary encoding.
 #[derive(Clone, Debug)]
 pub enum Vector {
@@ -244,6 +327,22 @@ pub enum Vector {
 }
 
 impl Vector {
+    /// Gathered broadcasts borrow the original constant through a dictionary.
+    /// Only unmasked layers preserve a single value for every logical row.
+    pub fn broadcast_value(&self) -> Option<&ScalarValue> {
+        let mut source = self;
+        while let Self::Dictionary(dict) = source {
+            if dict.nulls.is_some() {
+                return None;
+            }
+            source = &dict.values;
+        }
+        match source {
+            Self::Constant(c) => Some(&c.value),
+            _ => None,
+        }
+    }
+
     /// Resolve dictionary indices and validity without materializing the column.
     /// A non-null row points into the underlying flat or constant vector.
     pub fn decoded_row(&self, mut row: usize) -> Option<(&Vector, usize)> {
@@ -688,6 +787,38 @@ impl Vector {
         self.take_impl(indices, false)
     }
 
+    /// Gather expression inputs without copying the payload of a broadcast.
+    pub fn gather_with_indices(
+        self: &Arc<Self>,
+        rows: &[u32],
+        zeros: &mut Option<AlignedBuffer<u32>>,
+    ) -> exn::Result<Self, VectorError> {
+        let n = rows.len();
+        let width = match self.as_ref() {
+            Self::Constant(c) if c.value.data_type().is_variable_width() && !c.value.is_null() => {
+                if rows.iter().any(|&i| i as usize >= c.len) {
+                    exn::bail!(VectorError::internal("Constant gather index out of bounds"));
+                }
+                if zeros.as_ref().is_none_or(|buf| buf.len() != n) {
+                    crate::eval_memory::try_reserve_eval_bytes(n.saturating_mul(size_of::<u32>()))?;
+                    *zeros = Some(AlignedBuffer::new_filled(0, n));
+                }
+                return Ok(Self::Dictionary(DictionaryVector {
+                    values: self.clone(),
+                    indices: zeros.as_ref().expect("broadcast indices").clone(),
+                    nulls: None,
+                }));
+            }
+            Self::Constant(_) => return Ok(self.take_shared(rows)),
+            Self::Dictionary(_) => size_of::<u32>(),
+            Self::Flat(f) => f.data_type().nominal_byte_width(),
+        };
+        crate::eval_memory::try_reserve_eval_bytes(
+            n.saturating_mul(width).saturating_add(n.div_ceil(8)),
+        )?;
+        Ok(self.take_shared(rows))
+    }
+
     fn take_impl(&self, indices: &[u32], repack: bool) -> Self {
         match self {
             Vector::Flat(f) => Vector::Flat(f.take_impl(indices, repack)),
@@ -762,15 +893,62 @@ impl Vector {
         self.try_to_flat_impl(false)
     }
 
+    /// Row buffers for decoding a dictionary while sharing variable-width payloads.
+    /// Each recursive take keeps its composed codes and validity alive. A NULL
+    /// sentinel at any level can also require a sanitized copy of those codes.
+    /// `bits` is the caller's byte budget per row bitmap, including its rounding.
+    pub fn dictionary_decode_bytes(&self, bits: usize) -> usize {
+        let Self::Dictionary(_) = self else {
+            return 0;
+        };
+        let len = self.len();
+        let codes = len.saturating_mul(size_of::<u32>());
+        let mut bytes = match self.data_type() {
+            DataType::Boolean => bits,
+            DataType::Null | DataType::Utf8 | DataType::Binary => {
+                len.saturating_mul(size_of::<StringView>())
+            }
+            DataType::Variant => len.saturating_mul(size_of::<VariantSlice>()),
+            ty => len.saturating_mul(ty.nominal_byte_width()),
+        };
+        if self.may_have_nulls() {
+            bytes = bytes.saturating_add(bits);
+        }
+        let mut input = self;
+        while let Self::Dictionary(layer) = input {
+            if layer.nulls.is_some()
+                && layer
+                    .indices
+                    .iter()
+                    .any(|&code| code as usize >= layer.values.len())
+            {
+                bytes = bytes.saturating_add(codes);
+            }
+            if let Self::Dictionary(inner) = layer.values.as_ref() {
+                bytes = bytes.saturating_add(codes);
+                if inner.nulls.is_some() {
+                    bytes = bytes.saturating_add(bits);
+                }
+            }
+            input = &layer.values;
+        }
+        // flatten_constant copies one backing buffer, then repeats its view
+        // or Variant slice across all rows. Inline bytes live in the views.
+        if matches!(input, Self::Constant(_)) && !input.is_empty() {
+            bytes = bytes.saturating_add(input.out_of_line_bytes(0));
+        }
+        bytes
+    }
+
     fn try_to_flat_impl(&self, repack: bool) -> exn::Result<FlatVector, VectorError> {
-        let flat = match self {
-            Vector::Flat(f) => f.clone(),
-            Vector::Constant(c) => {
-                let len = c.len;
-                let dt = c.value.data_type();
-                if c.value.is_null() {
+        fn flatten_constant(
+            c: &ConstantVector,
+            len: usize,
+        ) -> exn::Result<FlatVector, VectorError> {
+            match &c.value {
+                ScalarValue::Null(dt) => {
                     let nulls = Some(Bitmap::new_all_unset(len));
-                    return Ok(macroweave::splice!(
+                    Ok(macroweave::splice!(
                         (Kind, Zero) in [
                             (Int32, 0i32),
                             (Int8, 0i8),
@@ -799,8 +977,8 @@ impl Vector {
                                 )*
                                 DataType::Decimal(precision, scale) => FlatVector::Decimal128 {
                                     values: AlignedBuffer::new_filled(0, len),
-                                    precision,
-                                    scale,
+                                    precision: *precision,
+                                    scale: *scale,
                                     nulls,
                                 },
                                 DataType::Utf8 | DataType::Null => FlatVector::Utf8 {
@@ -820,9 +998,9 @@ impl Vector {
                                 },
                             }
                         }
-                    ));
+                    ))
                 }
-                macroweave::splice!(
+                _ => Ok(macroweave::splice!(
                     Var in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Date32, TimestampMicros] {
                         match &c.value {
                             ScalarValue::Boolean(v) => FlatVector::Boolean {
@@ -892,21 +1070,44 @@ impl Vector {
                             ScalarValue::Null(_) => unreachable!(),
                         }
                     }
-                )
+                )),
             }
+        }
+
+        let flat = match self {
+            Vector::Flat(f) => f.clone(),
+            Vector::Constant(c) => flatten_constant(c, c.len)?,
             Vector::Dictionary(d) => {
+                #[cfg(test)]
+                DICTIONARY_FLATTENS.set(DICTIONARY_FLATTENS.get() + 1);
                 // Compose indices before materializing. A small selection from a
                 // nested dictionary need only flatten the values it references.
                 let len = d.indices.len();
-                if let Some(dict_nulls) = &d.nulls {
-                    if d.values.is_empty() {
-                        if dict_nulls.count_ones() != 0 {
+                if d.values.is_empty() {
+                    if d.nulls.as_ref().map_or(len, Bitmap::count_ones) != 0 {
+                        exn::bail!(VectorError::data_corruption(
+                            "Dictionary has non-null rows with empty values"
+                        ));
+                    }
+                    return Vector::new_null(d.values.data_type(), len).try_to_flat();
+                }
+                if let Vector::Constant(c) = d.values.as_ref() {
+                    for (row, &index) in d.indices.iter().enumerate() {
+                        if index as usize >= c.len && d.nulls.as_ref().is_none_or(|n| n.is_set(row))
+                        {
                             exn::bail!(VectorError::data_corruption(
-                                "Dictionary has non-null rows with empty values"
+                                "Dictionary index exceeds constant length"
                             ));
                         }
-                        return Vector::new_null(d.values.data_type(), len).try_to_flat();
                     }
+                    let flat = flatten_constant(c, len)?;
+                    return Ok(if c.value.is_null() {
+                        flat
+                    } else {
+                        flat.with_validity(d.nulls.clone())
+                    });
+                }
+                if let Some(dict_nulls) = &d.nulls {
                     let values_len = d.values.len();
                     let raw_indices = d.indices.as_slice();
                     let mut taken = if raw_indices.iter().all(|&idx| (idx as usize) < values_len) {
@@ -970,6 +1171,18 @@ impl Vector {
                 Self::Dictionary(dict)
             }
             Self::Constant(c) if c.value.is_null() => Self::Constant(c),
+            Self::Constant(ConstantVector {
+                value: ScalarValue::Boolean(value),
+                ..
+            }) => Self::Flat(FlatVector::Boolean {
+                values: if value {
+                    Bitmap::new_all_set(len)
+                } else {
+                    Bitmap::new_all_unset(len)
+                },
+                nulls: Some(mask.clone()),
+                len,
+            }),
             Self::Constant(c) => Self::Dictionary(DictionaryVector {
                 values: Arc::new(Self::new_constant(c.value, 1)),
                 indices: AlignedBuffer::new_filled(0, len),
@@ -993,6 +1206,95 @@ impl Vector {
         data_type: &DataType,
         scalars: &[ScalarValue],
     ) -> exn::Result<Self, VectorError> {
+        if crate::eval_memory::is_active() {
+            match data_type {
+                DataType::Utf8 => {
+                    let mut builder = crate::StringViewBuilder::try_with_capacity(scalars.len())?;
+                    for scalar in scalars {
+                        match scalar {
+                            ScalarValue::Null(_) => builder.append_null(),
+                            ScalarValue::Utf8(s) => builder.try_append_str(s)?,
+                            other => {
+                                return Err(VectorError::type_mismatch(format!(
+                                    "Expected Utf8 scalar, got {other:?}"
+                                ))
+                                .into());
+                            }
+                        }
+                    }
+                    return Ok(Vector::Flat(builder.finish()));
+                }
+                DataType::Binary => {
+                    let mut builder = crate::BinaryViewBuilder::try_with_capacity(scalars.len())?;
+                    for scalar in scalars {
+                        match scalar {
+                            ScalarValue::Null(_) => builder.append_null(),
+                            ScalarValue::Binary(b) => builder.try_append(b)?,
+                            other => {
+                                return Err(VectorError::type_mismatch(format!(
+                                    "Expected Binary scalar, got {other:?}"
+                                ))
+                                .into());
+                            }
+                        }
+                    }
+                    return Ok(Vector::Flat(builder.finish()));
+                }
+                DataType::Variant => {
+                    let mut bytes = 0usize;
+                    let mut has_nulls = false;
+                    for scalar in scalars {
+                        match scalar {
+                            ScalarValue::Null(_) => has_nulls = true,
+                            ScalarValue::Variant(v) => {
+                                bytes = bytes.saturating_add(v.as_bytes().len())
+                            }
+                            _ => exn::bail!(VectorError::type_mismatch("Expected Variant scalar")),
+                        }
+                    }
+                    checked_vector_u32(bytes, "Variant arena")?;
+                    let n = scalars.len();
+                    let null_bytes = if has_nulls { n.div_ceil(8) } else { 0 };
+                    crate::eval_memory::try_reserve_eval_bytes(
+                        n.saturating_mul(size_of::<VariantSlice>())
+                            .saturating_add(bytes)
+                            .saturating_add(null_bytes),
+                    )?;
+                    let mut arena = MutableBuffer::with_capacity(bytes);
+                    let mut nulls = has_nulls.then(|| MutableBitmap::new_all_unset(n));
+                    let slices = AlignedBuffer::from_fn(n, |i| {
+                        let ScalarValue::Variant(value) = &scalars[i] else {
+                            return VariantSlice::default();
+                        };
+                        if let Some(valid) = &mut nulls {
+                            valid.set(i);
+                        }
+                        let slice = VariantSlice {
+                            offset: arena.len() as u32,
+                            len: value.as_bytes().len() as u32,
+                        };
+                        arena.extend_from_slice(value.as_bytes());
+                        slice
+                    });
+                    return Ok(Vector::Flat(FlatVector::Variant {
+                        slices,
+                        arena: arena.freeze(),
+                        nulls: nulls.map(MutableBitmap::freeze),
+                    }));
+                }
+                _ => {
+                    let n = scalars.len();
+                    let values = match data_type {
+                        DataType::Null => n.saturating_mul(size_of::<StringView>()),
+                        DataType::Boolean => n.div_ceil(8),
+                        _ => n.saturating_mul(data_type.nominal_byte_width()),
+                    };
+                    crate::eval_memory::try_reserve_eval_bytes(
+                        values.saturating_add(n.div_ceil(8)),
+                    )?;
+                }
+            }
+        }
         // A materialized input already knows its payload length. Reserving these slabs
         // exactly avoids charging unused capacity to a subsequent bounded operator.
         let bytes = match data_type {
@@ -1266,7 +1568,7 @@ impl Vector {
                         views,
                         buffers,
                         nulls,
-                    } = v.to_flat()
+                    } = v.try_to_flat_shared()?
                     else {
                         exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
                     };
@@ -1301,7 +1603,7 @@ impl Vector {
                         views,
                         buffers,
                         nulls,
-                    } = v.try_to_flat()?
+                    } = v.try_to_flat_shared()?
                     else {
                         exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
                     };
@@ -1347,7 +1649,7 @@ impl Vector {
                         slices,
                         arena,
                         nulls,
-                    } = v.to_flat()
+                    } = v.try_to_flat_shared()?
                     else {
                         exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
                     };

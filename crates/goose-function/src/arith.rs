@@ -99,13 +99,21 @@ pub fn eval_binary_arith(
     {
         return vec_eval_binary(lhs, op, rhs).map_err(FunctionError::from_vector);
     }
+    if matches!(lhs, Vector::Constant(_)) && matches!(rhs, Vector::Constant(_)) && native_type() {
+        let scalar = vec_eval_binary(lhs, op, rhs).map_err(FunctionError::from_vector)?;
+        return mask_vector(&scalar, active);
+    }
 
     if matches!(op, BinaryOp::Div | BinaryOp::IntDiv)
         && goose_ir::decimal::parts(&lhs.data_type()).is_some()
         && goose_ir::decimal::parts(&rhs.data_type()).is_some()
     {
-        return vec_eval_binary(&mask_vector(lhs, active)?, op, rhs)
-            .map_err(FunctionError::from_vector);
+        let masked = if matches!(lhs, Vector::Constant(_)) && !matches!(rhs, Vector::Constant(_)) {
+            vec_eval_binary(lhs, op, &mask_vector(rhs, active)?)
+        } else {
+            vec_eval_binary(&mask_vector(lhs, active)?, op, rhs)
+        };
+        return masked.map_err(FunctionError::from_vector);
     }
     if let DataType::Decimal(p, s) = target_dt {
         // In a mostly selected batch the contiguous coefficient loop is cheaper
@@ -141,6 +149,11 @@ pub fn eval_binary_arith(
         &r_cast
     };
 
+    // Evaluate constant-pair arithmetic once as a scalar and mask only the result.
+    if matches!(l_ref, Vector::Constant(_)) && matches!(r_ref, Vector::Constant(_)) {
+        let scalar = vec_eval_binary(l_ref, op, r_ref).map_err(FunctionError::from_vector)?;
+        return mask_vector(&scalar, active);
+    }
     // One masked operand supplies the result validity for all primitive operations.
     // Preserve a constant right operand for the scalar-broadcast kernels.
     let masked = if matches!(l_ref, Vector::Constant(_)) && !matches!(r_ref, Vector::Constant(_)) {
@@ -199,6 +212,11 @@ pub fn eval_bit_not(
 ) -> exn::Result<Vector, FunctionError> {
     if active.is_some_and(SelectivityVector::is_empty_selection) {
         return Ok(Vector::new_null(arg.data_type(), arg.len()));
+    }
+    if matches!(arg, Vector::Constant(_)) {
+        let scalar =
+            goose_vector::kernels::eval_bit_not(arg).map_err(FunctionError::from_vector)?;
+        return mask_vector(&scalar, active);
     }
     goose_vector::kernels::eval_bit_not(&mask_vector(arg, active)?)
         .map_err(FunctionError::from_vector)
@@ -259,6 +277,10 @@ fn masked_signed_unary(
     }
     if active.is_none() {
         return eval(arg).map_err(FunctionError::from_vector);
+    }
+    if matches!(arg, Vector::Constant(_)) {
+        let scalar = eval(arg).map_err(FunctionError::from_vector)?;
+        return mask_vector(&scalar, active);
     }
     eval(&mask_vector(arg, active)?).map_err(FunctionError::from_vector)
 }

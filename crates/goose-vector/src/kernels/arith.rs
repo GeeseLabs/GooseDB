@@ -24,6 +24,7 @@ use crate::bitmap::combine_nulls;
 use crate::buffer::MutableBuffer;
 use crate::error::VectorError;
 use crate::kernels::cast::cast_vector;
+use crate::kernels::cmp::FloatValues;
 use crate::kernels::cmp::eval_comparison;
 use crate::kernels::cmp::eval_logical;
 use crate::vector::DictionaryVector;
@@ -173,16 +174,8 @@ fn decimal_coefficients<'a>(
 /// codes. An entry may be unreferenced. If any entry fails (for example a zero
 /// divisor or an overflow), returns `None` so the caller evaluates only the
 /// referenced rows and reports exactly the errors that those rows produce.
-fn eval_dictionary_broadcast(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> Option<Vector> {
-    if !matches!(
-        op,
-        BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::IntDiv
-            | BinaryOp::Mod
-    ) {
+pub fn eval_dictionary_broadcast(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> Option<Vector> {
+    if !op.is_arithmetic() {
         return None;
     }
     let (dict, constant, constant_left) = match (lhs, rhs) {
@@ -973,15 +966,18 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 };
                 return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
             }
-            let left = cast_vector(lhs, &dt)?.to_flat();
+            let left = cast_vector(lhs, &dt)?;
+            let left = flatten_dictionary(&left)?;
+            let Some(a) = FloatValues::new(&left) else {
+                return Ok(Vector::new_null(dt, len));
+            };
             let right = cast_vector(rhs, &dt)?.to_flat();
-            let (FlatVector::Float64 { values: a, .. }, FlatVector::Float64 { values: b, .. }) =
-                (&left, &right)
-            else {
+            let FlatVector::Float64 { values: b, .. } = &right else {
                 unreachable!()
             };
             let mut out = MutableBuffer::with_capacity(len);
-            for (i, (&x, &y)) in a.as_slice().iter().zip(b.as_slice()).enumerate() {
+            for (i, &y) in b.as_slice().iter().enumerate() {
+                let x = a.get(i);
                 let valid = nulls.as_ref().is_none_or(|n| n.is_set(i));
                 let v = if !valid {
                     0.0
@@ -1110,25 +1106,48 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         }};
     }
 
-    // Pick the constant or flat right-hand representation once, outside the typed loop.
+    // Dispatch broadcasts once and keep operand order for checked and
+    // noncommutative operations. Only the varying operand needs a slice.
     macro_rules! arithmetic_lanes {
         ($kind:ident, $ty:ty, $kernel:ident) => {{
-            let (left, left_nulls) = flat_prim_pair!($kind, lhs_cast);
-            let left = left.as_slice().iter().copied();
             let mut out = MutableBuffer::<$ty>::with_capacity(len);
-            let nulls = match &rhs_cast {
-                Vector::Constant(c) => {
+            let nulls = match (&lhs_cast, &rhs_cast) {
+                (Vector::Constant(c), _) => {
+                    let ScalarValue::$kind(left) = c.value else {
+                        return Ok(Vector::new_null(target_dt, len));
+                    };
+                    let (right, nulls) = flat_prim_pair!($kind, rhs_cast);
+                    $kernel!(
+                        std::iter::repeat(left).zip(right.as_slice().iter().copied()),
+                        nulls.as_ref(),
+                        out
+                    );
+                    nulls
+                }
+                (_, Vector::Constant(c)) => {
                     let ScalarValue::$kind(right) = c.value else {
                         return Ok(Vector::new_null(target_dt, len));
                     };
-                    $kernel!(left.zip(std::iter::repeat(right)), left_nulls.as_ref(), out);
-                    left_nulls
+                    let (left, nulls) = flat_prim_pair!($kind, lhs_cast);
+                    $kernel!(
+                        left.as_slice()
+                            .iter()
+                            .copied()
+                            .zip(std::iter::repeat(right)),
+                        nulls.as_ref(),
+                        out
+                    );
+                    nulls
                 }
                 _ => {
+                    let (left, left_nulls) = flat_prim_pair!($kind, lhs_cast);
                     let (right, right_nulls) = flat_prim_pair!($kind, rhs_cast);
                     let nulls = combine_nulls(left_nulls.as_ref(), right_nulls.as_ref());
                     $kernel!(
-                        left.zip(right.as_slice().iter().copied()),
+                        left.as_slice()
+                            .iter()
+                            .copied()
+                            .zip(right.as_slice().iter().copied()),
                         nulls.as_ref(),
                         out
                     );
@@ -1148,15 +1167,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 BinaryOp::Add => checked_pairs!($pairs, $nulls, $out, overflowing_add),
                 BinaryOp::Sub => checked_pairs!($pairs, $nulls, $out, overflowing_sub),
                 BinaryOp::Mul => checked_pairs!($pairs, $nulls, $out, overflowing_mul),
-                BinaryOp::IntDiv | BinaryOp::Mod => {
-                    for (i, (a, b)) in $pairs.enumerate() {
-                        $out.push(if $nulls.is_none_or(|valid| valid.is_set(i)) {
-                            checked_integer_op!(op, a, b)
-                        } else {
-                            0
-                        });
-                    }
-                }
+                BinaryOp::IntDiv | BinaryOp::Mod => checked_lanes!($pairs, $nulls, $out),
                 _ => unreachable!(),
             }
         }};
@@ -1184,35 +1195,27 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         }};
     }
 
-    macro_rules! checked_arith_loop {
-        ($variant:ident) => {{
-            let (left, ln) = flat_prim_pair!($variant, lhs_cast);
-            let (right, rn) = flat_prim_pair!($variant, rhs_cast);
-            let nulls = combine_nulls(ln.as_ref(), rn.as_ref());
-            let mut out = MutableBuffer::with_capacity(len);
-            for (i, (&a, &b)) in left.iter().zip(right.iter()).enumerate() {
-                out.push(if nulls.as_ref().is_none_or(|n| n.is_set(i)) {
+    macro_rules! checked_lanes {
+        ($pairs:expr, $nulls:expr, $out:expr) => {{
+            for (i, (a, b)) in $pairs.enumerate() {
+                $out.push(if $nulls.is_none_or(|n| n.is_set(i)) {
                     checked_integer_op!(op, a, b)
                 } else {
                     0
                 });
             }
-            Vector::Flat(FlatVector::$variant {
-                values: out.freeze(),
-                nulls,
-            })
         }};
     }
 
     let out = match target_dt {
-        DataType::Int8 => checked_arith_loop!(Int8),
-        DataType::Int16 => checked_arith_loop!(Int16),
-        DataType::UInt8 => checked_arith_loop!(UInt8),
-        DataType::UInt16 => checked_arith_loop!(UInt16),
-        DataType::UInt32 => checked_arith_loop!(UInt32),
-        DataType::UInt64 => checked_arith_loop!(UInt64),
-        DataType::Int32 if op.is_bitwise() => checked_arith_loop!(Int32),
-        DataType::Int64 if op.is_bitwise() => checked_arith_loop!(Int64),
+        DataType::Int8 => arithmetic_lanes!(Int8, i8, checked_lanes),
+        DataType::Int16 => arithmetic_lanes!(Int16, i16, checked_lanes),
+        DataType::UInt8 => arithmetic_lanes!(UInt8, u8, checked_lanes),
+        DataType::UInt16 => arithmetic_lanes!(UInt16, u16, checked_lanes),
+        DataType::UInt32 => arithmetic_lanes!(UInt32, u32, checked_lanes),
+        DataType::UInt64 => arithmetic_lanes!(UInt64, u64, checked_lanes),
+        DataType::Int32 if op.is_bitwise() => arithmetic_lanes!(Int32, i32, checked_lanes),
+        DataType::Int64 if op.is_bitwise() => arithmetic_lanes!(Int64, i64, checked_lanes),
         DataType::Int32 => arithmetic_lanes!(Int32, i32, integer_lanes),
         DataType::Int64 => arithmetic_lanes!(Int64, i64, integer_lanes),
         DataType::Float32 => arithmetic_lanes!(Float32, f32, float_lanes),
@@ -1300,6 +1303,40 @@ macro_rules! eval_signed_unary {
         let vec = $vec;
         let f32_fn = $f32_fn;
         let f64_fn = $f64_fn;
+        if let Vector::Constant(c) = vec {
+            if c.value.is_null() || c.len == 0 {
+                return Ok(vec.clone());
+            }
+            let v = match &c.value {
+                ScalarValue::Int8(x) => x
+                    .$int_fn()
+                    .map(ScalarValue::Int8)
+                    .ok_or_else(|| VectorError::overflow($int_overflow))?,
+                ScalarValue::Int16(x) => x
+                    .$int_fn()
+                    .map(ScalarValue::Int16)
+                    .ok_or_else(|| VectorError::overflow($int_overflow))?,
+                ScalarValue::Int32(x) => x
+                    .$int_fn()
+                    .map(ScalarValue::Int32)
+                    .ok_or_else(|| VectorError::overflow($int_overflow))?,
+                ScalarValue::Int64(x) => x
+                    .$int_fn()
+                    .map(ScalarValue::Int64)
+                    .ok_or_else(|| VectorError::overflow($int_overflow))?,
+                ScalarValue::Decimal128(x, p, s) => x
+                    .$int_fn()
+                    .map(|v| ScalarValue::Decimal128(v, *p, *s))
+                    .ok_or_else(|| VectorError::overflow($dec_overflow))?,
+                ScalarValue::Float32(x) => ScalarValue::Float32(f32_fn(*x)),
+                ScalarValue::Float64(x) => ScalarValue::Float64(f64_fn(*x)),
+                other => exn::bail!(VectorError::type_mismatch(format!(
+                    "{} not supported on {other}",
+                    $op_name
+                ))),
+            };
+            return Ok(Vector::new_constant(v, c.len));
+        }
         if matches!(vec.data_type(), DataType::Decimal(..)) {
             let FlatVector::Decimal128 {
                 values,
@@ -1322,36 +1359,6 @@ macro_rules! eval_signed_unary {
                 scale,
                 nulls,
             }));
-        }
-        if let Vector::Constant(c) = vec {
-            if c.value.is_null() || c.len == 0 {
-                return Ok(vec.clone());
-            }
-            let v = match &c.value {
-                ScalarValue::Int8(x) => x
-                    .$int_fn()
-                    .map(ScalarValue::Int8)
-                    .ok_or_else(|| VectorError::overflow($int_overflow))?,
-                ScalarValue::Int16(x) => x
-                    .$int_fn()
-                    .map(ScalarValue::Int16)
-                    .ok_or_else(|| VectorError::overflow($int_overflow))?,
-                ScalarValue::Int32(x) => x
-                    .$int_fn()
-                    .map(ScalarValue::Int32)
-                    .ok_or_else(|| VectorError::overflow($int_overflow))?,
-                ScalarValue::Int64(x) => x
-                    .$int_fn()
-                    .map(ScalarValue::Int64)
-                    .ok_or_else(|| VectorError::overflow($int_overflow))?,
-                ScalarValue::Float32(x) => ScalarValue::Float32(f32_fn(*x)),
-                ScalarValue::Float64(x) => ScalarValue::Float64(f64_fn(*x)),
-                other => exn::bail!(VectorError::type_mismatch(format!(
-                    "{} not supported on {other}",
-                    $op_name
-                ))),
-            };
-            return Ok(Vector::new_constant(v, c.len));
         }
         let out = match vec.to_flat() {
             FlatVector::Int8 { values, nulls } => FlatVector::Int8 {

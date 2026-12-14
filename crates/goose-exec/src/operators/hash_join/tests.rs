@@ -23,6 +23,294 @@ use goose_vector::Vector;
 use super::*;
 use crate::operators::tests::scalar_batch;
 
+fn bounded_inner(
+    batches: Vec<RowVector>,
+    key: Expr,
+    pool: &Arc<MemoryPool>,
+) -> exn::Result<HashJoinTable, ExecError> {
+    let schema = batches[0].schema.clone();
+    HashJoinTable::build_with_drivers_and_pool(
+        batches,
+        schema,
+        &[key],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        &[false],
+    )
+}
+
+#[test]
+fn computed_keys_admit_decoded_concat_and_share_input_slabs() {
+    use goose_ir::ScalarFunc;
+    use goose_ir::scalar_fn;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let batches = ["a", "b"].map(|c| {
+        let json = format!(r#""{}""#, c.repeat(128 << 10));
+        RowVector::new(
+            schema.clone(),
+            vec![Arc::new(Vector::new_constant(
+                ScalarValue::Utf8(json),
+                4096,
+            ))],
+        )
+        .unwrap()
+    });
+    let pool = MemoryPool::new(8 << 20);
+    let result = bounded_inner(
+        Vec::from(batches),
+        scalar_fn(ScalarFunc::ParseJson, vec![col("s")]),
+        &pool,
+    );
+    assert_eq!(
+        result.err().unwrap().code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    let pool = MemoryPool::new(1536 << 10);
+    let batch = scalar_batch(schema, &[&[ScalarValue::Utf8("a".repeat(1 << 20))]]);
+    let key = scalar_fn(ScalarFunc::NullIf, vec![col("s"), lit("")]);
+    let table = bounded_inner(vec![batch.clone()], key.clone(), &pool).unwrap();
+    assert!(table.retained_bytes() >= 1 << 20);
+    drop(table);
+    let mut loan = MemoryReservation::new(Some(pool.clone()), "Grace input");
+    loan.try_grow(crate::memory_pool::estimate_batches_bytes(
+        std::slice::from_ref(&batch),
+    ))
+    .unwrap();
+    let table = HashJoinTable::build_with_input_charge(
+        vec![batch.clone()],
+        batch.schema.clone(),
+        &[key],
+        JoinType::LeftSemi,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        Some(InputCharge {
+            reservation: &mut loan,
+            retained: true,
+        }),
+        &[false],
+    )
+    .unwrap();
+    assert!(table.retained_bytes() >= 1 << 20);
+    drop(table);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn constant_keys_admit_flat_descriptors_before_probe_and_build() {
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let batch = |n| {
+        RowVector::new(
+            schema.clone(),
+            vec![Arc::new(Vector::new_constant(
+                ScalarValue::Utf8("x".into()),
+                n,
+            ))],
+        )
+        .unwrap()
+    };
+    let pool = MemoryPool::new(1 << 20);
+    let table = bounded_inner(vec![batch(1)], col("s"), &pool).unwrap();
+    for residual in [None, Some(lit(true))] {
+        let result = table.probe(
+            &batch(262144),
+            &[col("s")],
+            residual.as_ref(),
+            &Arc::new(schema.merge(&schema)),
+            None,
+        );
+        assert_eq!(
+            result.unwrap_err().code,
+            goose_ir::ErrorCode::MemoryLimitExceeded
+        );
+    }
+    drop(table);
+    let result = bounded_inner(vec![batch(262144)], col("s"), &pool);
+    assert_eq!(
+        result.err().unwrap().code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn grace_fallback_keeps_dictionary_pinned_after_key_flattening() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let rows = 16384;
+    let dict = Vector::Dictionary(goose_vector::DictionaryVector {
+        indices: goose_vector::AlignedBuffer::new_filled(0, rows),
+        values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::new_filled(7, 131072),
+            nulls: None,
+        })),
+        nulls: None,
+    });
+    let batch = RowVector::new(schema.clone(), vec![Arc::new(dict)]).unwrap();
+    let input = crate::memory_pool::estimate_batches_bytes(std::slice::from_ref(&batch));
+    // Enough for flattening, but not for the duplicate links as well.
+    let pool = MemoryPool::new(input + rows * 8 + 32768);
+    let mut loan = MemoryReservation::new(Some(pool.clone()), "Grace input");
+    loan.try_grow(input).unwrap();
+    let result = HashJoinTable::build_with_input_charge(
+        vec![batch.clone()],
+        schema,
+        &[Expr::Try(Box::new(col("k")))],
+        JoinType::Inner,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        Some(InputCharge {
+            reservation: &mut loan,
+            retained: true,
+        }),
+        &[false],
+    );
+    assert_eq!(
+        result.err().unwrap().code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    assert_eq!(loan.bytes(), input);
+    drop(loan);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn bare_column_probe_succeeds_with_zero_pool_headroom() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap(),
+        )],
+    )
+    .unwrap();
+    let pool = MemoryPool::new(1 << 20);
+    let table = bounded_inner(vec![batch.clone()], col("k"), &pool).unwrap();
+    let probe = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let out_schema = Arc::new(probe.merge(&schema));
+    let fragmented = Arc::new(Vector::Flat(FlatVector::Utf8 {
+        views: goose_vector::AlignedBuffer::new_filled(goose_vector::StringView::default(), 1),
+        buffers: Arc::new(
+            (0..65536)
+                .map(|_| goose_vector::StringBuffer::from(vec![0; 16]))
+                .collect(),
+        ),
+        nulls: None,
+    }));
+    {
+        let _scope = pool.enter_eval_memory_scope();
+        let err = super::build::retained_key_bytes(&batch, std::slice::from_ref(&fragmented))
+            .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    }
+    let batch = RowVector::new(probe, vec![batch.columns[0].clone(), fragmented]).unwrap();
+    // Exercise the cold fallback and a primed cache with no headroom.
+    for prime in [false, true] {
+        if prime {
+            let first = table
+                .probe(&batch, &[col("k")], None, &out_schema, None)
+                .unwrap();
+            assert_eq!(first.iter().map(|b| b.num_rows).sum::<usize>(), 1);
+        }
+        let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");
+        peer.try_grow(pool.available_bytes()).unwrap();
+        assert_eq!(pool.available_bytes(), 0);
+        let output = table
+            .probe(&batch, &[col("k")], None, &out_schema, None)
+            .unwrap();
+        assert_eq!(output.iter().map(|b| b.num_rows).sum::<usize>(), 1);
+    }
+    drop(table);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn probe_callbacks_run_outside_key_and_residual_scopes() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = |rows| {
+        RowVector::new(
+            schema.clone(),
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), rows))],
+        )
+        .unwrap()
+    };
+    let pool = MemoryPool::new(1 << 20);
+    let table = bounded_inner(vec![batch(1000)], col("k"), &pool).unwrap();
+    let filter = lit(true);
+    for residual_filter in [None, Some(&filter)] {
+        let spec = ProbeSpec {
+            probe_keys: &[col("k")],
+            residual_filter,
+            output_schema: &Arc::new(schema.merge(&schema)),
+            output_projection: None,
+            batch_size: 1,
+        };
+        let mut rows = 0;
+        table
+            .probe_with_scratch(&batch(1), &spec, &mut JoinProbeScratch::default(), |out| {
+                assert!(!goose_vector::eval_memory::is_active());
+                goose_vector::eval_memory::try_reserve_eval_bytes(4096)
+                    .map_err(ExecError::from_vector)?;
+                rows += out.num_rows;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rows, 1000);
+    }
+}
+
+#[test]
+fn computed_probe_uses_query_headroom_and_optional_filter_can_decline() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let one = scalar_batch(schema.clone(), &[&[ScalarValue::Int64(1)]]);
+    let pool = MemoryPool::new(1 << 20);
+    let child = pool.child(100 << 10);
+    let mut table = bounded_inner(vec![one], col("k"), &child).unwrap();
+    table.set_probe_pool(Some(&pool));
+    let key = goose_ir::binary(col("k"), goose_ir::BinaryOp::Add, lit(1_i64));
+    let batch = |n| scalar_batch(schema.clone(), &[&vec![ScalarValue::Int64(0); n]]);
+    let out = table
+        .probe(
+            &batch(16384),
+            std::slice::from_ref(&key),
+            None,
+            &Arc::new(schema.merge(&schema)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.num_rows, 16384);
+    drop(table);
+    let mut input = MemoryReservation::new(Some(pool.clone()), "input");
+    input.try_grow(640 << 10).unwrap();
+    let batches: Vec<_> = (0..40).map(|_| batch(2048)).collect();
+    let mut charge = MemoryReservation::new(Some(pool.clone()), "filter");
+    let rf = HashJoinTable::try_build_reserved_exact_rf(
+        &batches,
+        &key,
+        JoinType::LeftSemi,
+        "p",
+        &DataType::Int64,
+        0.1,
+        &OperatorMetrics::new_arc(),
+        &mut charge,
+    )
+    .unwrap();
+    assert!(rf.is_none());
+    assert_eq!(pool.reserved_bytes(), input.bytes());
+}
+
 #[test]
 fn direct_index_budget_tracks_headroom() {
     let mib = 1024 * 1024;

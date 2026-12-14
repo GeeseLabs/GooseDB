@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::Schema;
-use goose_ir::SortExpr;
 use goose_vector::SinkDriverWriter;
 use parking_lot::Mutex;
 
@@ -34,20 +33,21 @@ use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
 use crate::operators::sort::LocalSortState;
 use crate::operators::sort::LocalTopNState;
+use crate::operators::sort::SortPrograms;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 pub(in crate::engine) fn topn_state(
     fetch: usize,
     schema: &Arc<Schema>,
-    exprs: &Arc<Vec<SortExpr>>,
+    programs: &Arc<SortPrograms>,
     metrics: &Arc<OperatorMetrics>,
     ctx: &ExecutionContext<'_>,
 ) -> LocalTopNState {
     let fallback = ctx.spill_runtime.as_ref().map(|runtime| {
-        LocalSortState::new(
+        LocalSortState::with_programs(
             Arc::clone(schema),
-            Arc::clone(exprs),
+            Arc::clone(programs),
             ctx.config.batch_size,
             ctx.memory_pool.clone(),
             Some(Arc::clone(runtime)),
@@ -55,7 +55,8 @@ pub(in crate::engine) fn topn_state(
         )
         .with_cancellation(ctx.shared_cancelled.clone())
     });
-    LocalTopNState::new_with_pool(fetch, Arc::clone(exprs), ctx.memory_pool.clone())
+    LocalTopNState::new_with_pool(fetch, Arc::clone(programs), ctx.memory_pool.clone())
+        .with_cancellation(ctx.shared_cancelled.clone())
         .with_fallback(fallback)
 }
 
@@ -110,15 +111,15 @@ pub(super) fn build_driver_sink<'a>(
         PipelineSinkKind::GroupedTopK(spec) => Ok(DriverSink::GroupedTopK(
             crate::engine::grouped_topk::Candidates::new(*spec, ctx),
         )),
-        PipelineSinkKind::TopN(fetch, schema, exprs, topn_metrics) => Ok(DriverSink::TopN(
-            topn_state(*fetch, schema, exprs, topn_metrics, ctx),
+        PipelineSinkKind::TopN(fetch, schema, programs, topn_metrics) => Ok(DriverSink::TopN(
+            topn_state(*fetch, schema, programs, topn_metrics, ctx),
             Arc::clone(topn_metrics),
         )),
 
-        PipelineSinkKind::Sort(schema, exprs, sort_metrics) => Ok(DriverSink::Sort(
-            LocalSortState::new(
+        PipelineSinkKind::Sort(schema, programs, sort_metrics) => Ok(DriverSink::Sort(
+            LocalSortState::with_programs(
                 Arc::clone(schema),
-                Arc::clone(exprs),
+                Arc::clone(programs),
                 ctx.config.batch_size,
                 ctx.memory_pool.clone(),
                 ctx.spill_runtime.clone(),

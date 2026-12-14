@@ -146,6 +146,208 @@ fn rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
 }
 
 #[test]
+fn spilled_value_windows_preserve_distinct_zero_bits() {
+    let (input, source) = batches();
+    let exprs =
+        [(WindowFunc::FirstValue, -0.0), (WindowFunc::LastValue, 0.0)].map(|(func, zero)| {
+            window(
+                func,
+                vec![lit(ScalarValue::Float64(zero))],
+                None,
+                None,
+                DataType::Float64,
+            )
+        });
+    let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+    let config = ExecutionConfig {
+        batch_size: 96,
+        num_drivers: 1,
+        ..Default::default()
+    };
+    let expected = execute_batches(&source, &input, &exprs, None, &schema, &config).unwrap();
+    let metrics = OperatorMetrics::new_arc();
+    let actual = execute_stream(
+        BatchStream::from_references(source),
+        input.clone(),
+        &exprs,
+        None,
+        schema,
+        &config,
+        Some(MemoryPool::new(192 * 1024)),
+        Some(Arc::new(goose_io::DiskSpillRuntime::new(
+            std::env::temp_dir(),
+        ))),
+        metrics.clone(),
+        None,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .into_batches()
+    .unwrap();
+    assert!(metrics.snapshot().spill_files > 0);
+    let bits = |batches: &[RowVector]| {
+        rows(batches)
+            .iter()
+            .map(|row| {
+                [input.len(), input.len() + 1].map(|i| {
+                    let ScalarValue::Float64(value) = &row[i] else {
+                        panic!("expected float")
+                    };
+                    value.to_bits()
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = bits(&expected);
+    assert_eq!(expected[0], [(-0.0_f64).to_bits(), 0.0_f64.to_bits()]);
+    assert_eq!(bits(&actual), expected);
+}
+
+#[test]
+fn spilled_window_retries_expanding_arguments_during_validation_and_replay() {
+    use goose_ir::ScalarFunc;
+    use goose_ir::scalar_fn;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let values = (0..256)
+        .map(|i| ScalarValue::Utf8(["x", "y"][i % 2].into()))
+        .collect::<Vec<_>>();
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
+        )],
+    )
+    .unwrap();
+    let arg = scalar_fn(
+        ScalarFunc::Length,
+        vec![scalar_fn(
+            ScalarFunc::Repeat,
+            vec![col("s"), lit(65536_i64)],
+        )],
+    );
+    let mut expr = window(
+        WindowFunc::FirstValue,
+        vec![arg.clone()],
+        None,
+        None,
+        DataType::Int32,
+    );
+    expr.partition_by.clear();
+    expr.order_by.clear();
+    let pool = MemoryPool::new(8 << 20);
+    let stage = WindowStage {
+        input_schema: schema.clone(),
+        exprs: &[expr],
+        limit: None,
+        schema,
+        config: &ExecutionConfig::default(),
+        pool: Some(pool.clone()),
+        runtime: Some(Arc::new(goose_io::DiskSpillRuntime::new(
+            std::env::temp_dir(),
+        ))),
+        metrics: OperatorMetrics::new_arc(),
+        post_filter: None,
+        cancelled: None,
+        parent_cancelled: None,
+        check_cancelled: &|| Ok(()),
+    };
+    let wide = RowVector::new(
+        Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("unused", DataType::Utf8, false),
+        ])),
+        vec![
+            batch.column(0).clone(),
+            Arc::new(Vector::new_constant(
+                ScalarValue::Utf8("z".repeat(16 << 20)),
+                256,
+            )),
+        ],
+    )
+    .unwrap();
+    let program = PreparedValue::default();
+    let lengths = stage
+        .eval_value(
+            &wide,
+            &arg,
+            None,
+            &mut stage.charge(),
+            &mut input_allocations(&wide),
+            |slice, active| {
+                if slice.num_rows < wide.num_rows {
+                    assert!(slice.column(1).is_null(0));
+                }
+                program.eval(&arg, slice, active)
+            },
+        )
+        .unwrap();
+    assert_eq!(lengths.get_scalar(255), ScalarValue::Int32(65536));
+    drop(program);
+    let mut writer = RunWriter::new(&stage, "adaptive").unwrap();
+    writer.write(&batch).unwrap();
+    let run = sort_spill_reader_streaming(&stage, writer.finish().unwrap(), vec![], 256).unwrap();
+    assert_eq!(run.ends, [256]);
+    assert!(pool.peak_bytes() > 4 << 20);
+    let mut cursor = ValueCursor::new(&stage, &run, Some((&arg, &run.programs[0].argument)), None);
+    for row in 0..256 {
+        assert_eq!(cursor.get(row).unwrap(), ScalarValue::Int32(65536));
+    }
+    drop(cursor);
+    drop(run);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn partition_writer_releases_each_expanded_key_before_the_next() {
+    use goose_ir::ScalarFunc;
+    use goose_ir::scalar_fn;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let values = (0..1024)
+        .map(|i| if i % 2 == 0 { "a".into() } else { "b".into() })
+        .collect::<Vec<ScalarValue>>();
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
+        )],
+    )
+    .unwrap();
+    let keys =
+        [1024_i64, 1025, 1026].map(|n| scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(n)]));
+    let pool = MemoryPool::new(2 << 20);
+    let stage = WindowStage {
+        input_schema: schema.clone(),
+        exprs: &[],
+        limit: None,
+        schema,
+        config: &ExecutionConfig {
+            batch_size: 1024,
+            num_drivers: 1,
+            ..Default::default()
+        },
+        pool: Some(pool.clone()),
+        runtime: Some(Arc::new(goose_io::DiskSpillRuntime::new(
+            std::env::temp_dir(),
+        ))),
+        metrics: OperatorMetrics::new_arc(),
+        post_filter: None,
+        cancelled: None,
+        parent_cancelled: None,
+        check_cancelled: &|| Ok(()),
+    };
+    let mut writers = WindowPartitionWriters::new(&stage);
+    writers.ingest(batch, &keys, 0).unwrap();
+    let (runs, mixed) = writers.finish().unwrap();
+    assert!(mixed);
+    assert_eq!(runs.iter().map(|run| run.rows).sum::<usize>(), 1024);
+    assert!(pool.peak_bytes() >= 1 << 20);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn compact_rank_restores_each_input_row_across_batches_and_null_peers() {
     let (input, batches) = batches();
     let mut exprs = [
@@ -182,6 +384,268 @@ fn compact_rank_restores_each_input_row_across_batches_and_null_peers() {
     assert!(pool.peak_bytes() <= pool.limit_bytes());
     drop(actual);
     drop(charge);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn guarded_partition_replay_releases_unrelated_spill_payloads() {
+    let input = Arc::new(Schema::new(vec![
+        Field::new("flag", DataType::Boolean, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("c", DataType::Utf8, false),
+        Field::new("d", DataType::Int64, false),
+    ]));
+    let batches = (0..32)
+        .map(|chunk| {
+            let mut payload =
+                goose_vector::StringViewBuilder::with_capacity_and_bytes(32, 32 * 4096);
+            let mut casts = goose_vector::StringViewBuilder::with_capacity_and_bytes(32, 32 * 20);
+            let mut flags = goose_vector::MutableBitmap::new_all_set(32);
+            flags.unset(0);
+            for row in 0..32 {
+                let id = chunk * 32 + row + 2;
+                payload.append_str(&format!("{id:04096}"));
+                casts.append_str(&format!("{id:020}"));
+            }
+            RowVector::new(
+                input.clone(),
+                vec![
+                    Arc::new(Vector::Flat(FlatVector::Boolean {
+                        values: flags.freeze(),
+                        nulls: None,
+                        len: 32,
+                    })),
+                    Arc::new(Vector::Flat(payload.finish())),
+                    Arc::new(Vector::Flat(casts.finish())),
+                    Arc::new(Vector::new_constant(1_i64.into(), 32)),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut expr = window(WindowFunc::RowNumber, vec![], None, None, DataType::Int64);
+    expr.order_by.clear();
+    expr.partition_by = vec![Expr::Case {
+        operand: None,
+        when_then: vec![(col("flag"), goose_ir::cast(col("c"), DataType::Int64))],
+        else_expr: Some(Box::new(goose_ir::binary(
+            lit(1_i64),
+            goose_ir::BinaryOp::IntDiv,
+            col("d"),
+        ))),
+        data_type: DataType::Int64,
+    }];
+    let exprs = [expr];
+    let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+    let config = ExecutionConfig {
+        batch_size: 32,
+        num_drivers: 1,
+        ..Default::default()
+    };
+    let pool = MemoryPool::new(1 << 20);
+    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+    let output = execute_stream(
+        BatchStream::from_references(batches),
+        input,
+        &exprs,
+        None,
+        schema,
+        &config,
+        Some(pool.clone()),
+        Some(runtime.clone()),
+        OperatorMetrics::new_arc(),
+        None,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap();
+    // Each cast key is unique. The first row of each input batch shares key 1.
+    let mut seen = TableSet::default();
+    while let Some(batch) = output.next_batch().unwrap() {
+        for row in 0..batch.num_rows {
+            let ScalarValue::Utf8(c) = batch.column(2).get_scalar(row) else {
+                panic!("expected cast input");
+            };
+            assert_eq!(c.len(), 20);
+            let id = c.parse::<i64>().unwrap();
+            assert!(seen.insert(id));
+            assert_eq!(
+                batch.column(1).get_scalar(row),
+                ScalarValue::Utf8(format!("{id:04096}"))
+            );
+            let rank = if (id - 2) % 32 == 0 {
+                (id - 2) / 32 + 1
+            } else {
+                1
+            };
+            assert_eq!(batch.column(4).get_scalar(row), ScalarValue::Int64(rank));
+        }
+    }
+    drop(output);
+    assert_eq!(seen.len(), 1024);
+    assert!(runtime.bytes_spilled() > 0);
+    assert_eq!(runtime.live_bytes(), 0);
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // Direct regression check: materializing a 32-row batch of 20-char out-of-line
+    // UTF-8 strings must size the buffer to the actual ~640B payload, never a 1 MiB chunk.
+    let small_schema = Arc::new(Schema::new(vec![Field::new("c", DataType::Utf8, false)]));
+    let mut small_builder = goose_vector::StringViewBuilder::with_capacity_and_bytes(32, 32 * 20);
+    for row in 0..32 {
+        small_builder.append_str(&format!("{row:020}"));
+    }
+    let small_batch = RowVector::new(
+        small_schema,
+        vec![Arc::new(Vector::Flat(small_builder.finish()))],
+    )
+    .unwrap();
+    let materialized = super::runs::materialize_slice(&small_batch).unwrap();
+    assert!(
+        materialized.approx_memory_bytes() < 4096,
+        "expected compact <4 KiB materialized slice, got {} bytes",
+        materialized.approx_memory_bytes()
+    );
+}
+
+#[test]
+fn spill_checks_partition_keys_across_the_batch_crossing_the_cap() {
+    let input = Arc::new(Schema::new(vec![
+        Field::new("c", DataType::Utf8, false),
+        Field::new("d", DataType::Int64, false),
+    ]));
+    let batch = |c: &str, d| {
+        RowVector::new(
+            input.clone(),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(&DataType::Utf8, &vec![ScalarValue::Utf8(c.into()); 256])
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(d); 256])
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+    for (batches, code) in [
+        (
+            vec![batch("1", 0), batch("bad", 1)],
+            ErrorCode::TypeMismatch,
+        ),
+        (
+            vec![batch("1", 0), batch("2", 1), batch("bad", 1)],
+            ErrorCode::TypeMismatch,
+        ),
+        (
+            vec![batch("1", 0), batch("2", 1), batch("3", 1)],
+            ErrorCode::DivisionByZero,
+        ),
+    ] {
+        let mut seen = TableSet::default();
+        let first = batch_unique_bytes(&batches[0], &mut seen);
+        let second = batch_unique_bytes(&batches[1], &mut seen);
+        let cap = first + second - 1;
+        let cast = goose_ir::cast(col("c"), DataType::Int64);
+        let div = goose_ir::binary(lit(1_i64), goose_ir::BinaryOp::IntDiv, col("d"));
+        let config = ExecutionConfig {
+            batch_size: 512,
+            num_drivers: 2,
+            ..Default::default()
+        };
+        for keys in [
+            vec![cast.clone(), div.clone()],
+            vec![goose_ir::binary(cast, goose_ir::BinaryOp::Add, div)],
+        ] {
+            let mut expr = window(WindowFunc::RowNumber, vec![], None, None, DataType::Int64);
+            expr.partition_by = keys;
+            expr.order_by.clear();
+            let exprs = [expr];
+            let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+            let expected =
+                execute_batches(&batches, &input, &exprs, None, &schema, &config).unwrap_err();
+            assert_eq!(expected.code, code);
+            let pool = MemoryPool::new(3 * cap);
+            let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+            let metrics = OperatorMetrics::new_arc();
+            let err = execute_stream(
+                BatchStream::from_references(batches.clone()),
+                input.clone(),
+                &exprs,
+                None,
+                schema,
+                &config,
+                Some(pool.clone()),
+                Some(runtime.clone()),
+                metrics.clone(),
+                None,
+                None,
+                &|| Ok(()),
+            )
+            .err()
+            .expect("partition validation must fail before routing");
+            assert_eq!(err.code, expected.code);
+            assert_eq!(metrics.snapshot().spill_files, 1);
+            assert!(runtime.bytes_spilled() > 0);
+            assert_eq!(runtime.live_bytes(), 0);
+            assert!(pool.peak_bytes() <= pool.limit_bytes());
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
+fn parallel_partition_errors_follow_key_order_across_lanes() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("c", DataType::Utf8, false),
+        Field::new("d", DataType::Int64, false),
+    ]));
+    let strings = (0..512)
+        .map(|i| ScalarValue::Utf8(if i < 256 { "1" } else { "bad" }.into()))
+        .collect::<Vec<_>>();
+    let divisors = (0..512)
+        .map(|i| ScalarValue::Int64(i64::from(i >= 256)))
+        .collect::<Vec<_>>();
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Utf8, &strings).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Int64, &divisors).unwrap()),
+        ],
+    )
+    .unwrap();
+    let keys = [
+        goose_ir::cast(col("c"), DataType::Int64),
+        goose_ir::binary(lit(1_i64), goose_ir::BinaryOp::IntDiv, col("d")),
+    ];
+    let config = ExecutionConfig {
+        batch_size: 512,
+        num_drivers: 2,
+        ..Default::default()
+    };
+    let pool = MemoryPool::new(16 << 20);
+    let stage = WindowStage {
+        input_schema: schema.clone(),
+        exprs: &[],
+        limit: None,
+        schema,
+        config: &config,
+        pool: Some(pool.clone()),
+        runtime: Some(Arc::new(goose_io::DiskSpillRuntime::new(
+            std::env::temp_dir(),
+        ))),
+        metrics: OperatorMetrics::new_arc(),
+        post_filter: None,
+        cancelled: None,
+        parent_cancelled: None,
+        check_cancelled: &|| Ok(()),
+    };
+    let mut writers = WindowPartitionWriters::new(&stage);
+    let err = writers.ingest(batch, &keys, 0).unwrap_err();
+    assert_eq!(err.code, ErrorCode::TypeMismatch);
+    drop(writers);
     assert_eq!(pool.reserved_bytes(), 0);
 }
 

@@ -21,6 +21,7 @@ pub use arith::decimal_magnitude_bound;
 pub use arith::eval_abs;
 pub use arith::eval_binary;
 pub use arith::eval_bit_not;
+pub use arith::eval_dictionary_broadcast;
 pub use arith::eval_unary_neg;
 pub use arith::try_adjusted_decimal_product;
 pub use arith::try_adjusted_decimal_product_selected;
@@ -41,6 +42,7 @@ pub use hash::hash_key_row;
 pub use hash::hash_vector;
 
 use crate::bitmap::Bitmap;
+use crate::bitmap::MutableBitmap;
 use crate::bitmap::combine_nulls;
 use crate::buffer::MutableBuffer;
 use crate::error::VectorError;
@@ -124,27 +126,68 @@ pub fn eval_extract_year(vec: &Vector) -> exn::Result<Vector, VectorError> {
     Ok(Vector::Flat(out))
 }
 
+fn reserve_string_scratch(
+    out: &mut String,
+    needed: usize,
+    guard: &mut crate::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), VectorError> {
+    if needed <= out.capacity() {
+        return Ok(());
+    }
+    let cap_limit = MAX_STRING_BYTES.max(needed);
+    let target = out.capacity().saturating_mul(2).max(needed).min(cap_limit);
+    let chosen = if guard.try_reserve_total(target).is_ok() {
+        target
+    } else {
+        guard.try_reserve_total(needed)?;
+        needed
+    };
+    out.try_reserve_exact(chosen.saturating_sub(out.len()))
+        .map_err(|_| VectorError::overflow("String result exceeds 16 MiB"))?;
+    let actual = out.capacity();
+    if actual > chosen {
+        let _ = guard.try_reserve_total(actual);
+    }
+    Ok(())
+}
+
 #[inline]
 pub fn write_string_case(
     input: &str,
     upper: bool,
     out: &mut String,
 ) -> exn::Result<(), VectorError> {
-    out.clear();
-    if input.is_ascii() {
-        return append_ascii_case(input, upper, out);
-    }
-    write_unicode_case(input, upper, out)
+    let mut guard = crate::eval_memory::EvalScratchGuard::default();
+    write_string_case_guarded(input, upper, out, &mut guard)
 }
 
 #[inline]
-fn append_ascii_case(input: &str, upper: bool, out: &mut String) -> exn::Result<(), VectorError> {
+fn write_string_case_guarded(
+    input: &str,
+    upper: bool,
+    out: &mut String,
+    guard: &mut crate::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), VectorError> {
+    out.clear();
+    if input.is_ascii() {
+        return append_ascii_case(input, upper, out, guard);
+    }
+    write_unicode_case(input, upper, out, guard)
+}
+
+#[inline]
+fn append_ascii_case(
+    input: &str,
+    upper: bool,
+    out: &mut String,
+    guard: &mut crate::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), VectorError> {
     let overflow = || VectorError::overflow("String result exceeds 16 MiB");
     let start = out.len();
     if input.len() > MAX_STRING_BYTES - start {
         exn::bail!(overflow());
     }
-    out.try_reserve(input.len()).map_err(|_| overflow())?;
+    reserve_string_scratch(out, start.saturating_add(input.len()), guard)?;
     out.push_str(input);
     if upper {
         out[start..].make_ascii_uppercase();
@@ -156,7 +199,12 @@ fn append_ascii_case(input: &str, upper: bool, out: &mut String) -> exn::Result<
 
 // Keep the Unicode loop out of the per-row ASCII path.
 #[inline(never)]
-fn write_unicode_case(input: &str, upper: bool, out: &mut String) -> exn::Result<(), VectorError> {
+fn write_unicode_case(
+    input: &str,
+    upper: bool,
+    out: &mut String,
+    guard: &mut crate::eval_memory::EvalScratchGuard,
+) -> exn::Result<(), VectorError> {
     let overflow = || VectorError::overflow("String result exceeds 16 MiB");
     if !upper && input.contains('Σ') {
         // The standard library handles contextual final sigma across case-ignorable characters.
@@ -168,8 +216,10 @@ fn write_unicode_case(input: &str, upper: bool, out: &mut String) -> exn::Result
         if bytes > MAX_STRING_BYTES {
             exn::bail!(overflow());
         }
+        let mut temp_guard = crate::eval_memory::EvalScratchGuard::default();
+        temp_guard.try_reserve_total(bytes)?;
         let lowercase = input.to_lowercase();
-        out.try_reserve(lowercase.len()).map_err(|_| overflow())?;
+        reserve_string_scratch(out, out.len().saturating_add(lowercase.len()), guard)?;
         out.push_str(&lowercase);
         return Ok(());
     }
@@ -184,14 +234,15 @@ fn write_unicode_case(input: &str, upper: bool, out: &mut String) -> exn::Result
             .take_while(|b| b.is_ascii())
             .count();
     if first != 0 {
-        append_ascii_case(&input[..first], upper, out)?;
+        append_ascii_case(&input[..first], upper, out, guard)?;
     }
     let middle = &input[first..end];
-    let mut append = |ch: char| {
-        if out.len() + ch.len_utf8() > MAX_STRING_BYTES {
-            return Err(overflow());
+    let mut append = |ch: char| -> exn::Result<(), VectorError> {
+        let needed = out.len().saturating_add(ch.len_utf8());
+        if needed > MAX_STRING_BYTES {
+            exn::bail!(overflow());
         }
-        out.try_reserve(ch.len_utf8()).map_err(|_| overflow())?;
+        reserve_string_scratch(out, needed, guard)?;
         out.push(ch);
         Ok(())
     };
@@ -207,7 +258,7 @@ fn write_unicode_case(input: &str, upper: bool, out: &mut String) -> exn::Result
             .try_for_each(&mut append)?;
     }
     if end < input.len() {
-        append_ascii_case(&input[end..], upper, out)?;
+        append_ascii_case(&input[end..], upper, out, guard)?;
     }
     Ok(())
 }
@@ -238,28 +289,43 @@ pub fn eval_string_upper_lower_with_active(
         let ScalarValue::Utf8(s) = &c.value else {
             exn::bail!(VectorError::type_mismatch("Expected Utf8"));
         };
-        let converted = convert_string_case(s, upper)?;
+        let mut converted = String::new();
+        let mut guard = crate::eval_memory::EvalScratchGuard::default();
+        write_string_case_guarded(s, upper, &mut converted, &mut guard)?;
+        guard.transfer_to_scope();
         let constant = Vector::new_constant(ScalarValue::Utf8(converted), len);
         return constant.with_active_rows(active);
     }
-    let FlatVector::Utf8 {
-        views,
-        buffers,
-        nulls,
-    } = vec.try_to_flat()?
-    else {
+    if vec.data_type() != DataType::Utf8 {
         exn::bail!(VectorError::type_mismatch("Expected Utf8"));
-    };
-    let valid = combine_nulls(nulls.as_ref(), active);
-    let mut builder = StringViewBuilder::with_capacity(len);
+    }
+    let mut builder = StringViewBuilder::try_with_capacity(len)?;
     let mut scratch = String::new();
-    for (i, view) in views.as_slice().iter().enumerate() {
-        if valid.as_ref().is_some_and(|valid| !valid.is_set(i)) {
+    let mut scratch_guard = crate::eval_memory::EvalScratchGuard::default();
+    for row in 0..len {
+        if active.is_some_and(|mask| !mask.is_set(row)) {
             builder.append_null();
-        } else if !builder.append_inline_ascii_case(*view, upper) {
-            write_string_case(view.try_as_str(&buffers)?, upper, &mut scratch)?;
-            builder.try_append_str(&scratch)?;
+            continue;
         }
+        let text = match vec.decoded_row(row) {
+            None => {
+                builder.append_null();
+                continue;
+            }
+            Some((Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), i)) => {
+                if builder.append_inline_ascii_case(views[i], upper) {
+                    continue;
+                }
+                views[i].try_as_str(buffers)?
+            }
+            Some((Vector::Constant(c), _)) => match &c.value {
+                ScalarValue::Utf8(text) => text,
+                _ => unreachable!("UTF-8 dictionary value"),
+            },
+            _ => unreachable!("decoded UTF-8 row"),
+        };
+        write_string_case_guarded(text, upper, &mut scratch, &mut scratch_guard)?;
+        builder.try_append_str(&scratch)?;
     }
     Ok(Vector::Flat(builder.finish()))
 }
@@ -317,7 +383,34 @@ fn eval_byte_length(
         let length = i32::try_from(length).map_err(|_| overflow())?;
         return Vector::new_constant(ScalarValue::Int32(length), len).with_active_rows(active);
     }
-    let flat = vec.try_to_flat()?;
+    let Vector::Flat(flat) = vec else {
+        // Preserve the flat Int32 result while borrowing encoded input bytes.
+        if vec.data_type() != DataType::Utf8 && !(octets && vec.data_type() == DataType::Binary) {
+            return Err(expected().into());
+        }
+        let mut out = MutableBuffer::zeroed(len);
+        let mut valid = None;
+        for (row, dst) in out.iter_mut().enumerate() {
+            if active.is_none_or(|mask| mask.is_set(row))
+                && let Some(bytes) = cmp::byte_lane(vec, row)
+            {
+                let n = if octets {
+                    bytes.len()
+                } else {
+                    char_count(bytes)
+                };
+                *dst = i32::try_from(n).map_err(|_| overflow())?;
+            } else {
+                valid
+                    .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+                    .unset(row);
+            }
+        }
+        return Ok(Vector::Flat(FlatVector::Int32 {
+            values: out.freeze(),
+            nulls: valid.map(MutableBitmap::freeze),
+        }));
+    };
     let nulls = combine_nulls(flat.nulls(), active);
     let mut out = MutableBuffer::with_capacity(len);
     macro_rules! write_lengths {
@@ -335,7 +428,7 @@ fn eval_byte_length(
         FlatVector::Utf8 { views, .. } if octets => write_lengths!(views, |view| view.len),
         FlatVector::Binary { views, .. } if octets => write_lengths!(views, |view| view.0.len),
         FlatVector::Utf8 { views, buffers, .. } => {
-            write_lengths!(views, |view| char_count(view.as_bytes(&buffers)))
+            write_lengths!(views, |view| char_count(view.as_bytes(buffers)))
         }
         _ => return Err(expected().into()),
     }

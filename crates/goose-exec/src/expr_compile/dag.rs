@@ -96,6 +96,7 @@ pub(super) enum Op {
     Binary(Binary),
     Cast(bool),
     IsNull(bool),
+    NullIfValidity(bool),
     Between {
         ge: Binary,
         le: Binary,
@@ -149,12 +150,110 @@ impl fmt::Debug for DagBlock {
 }
 
 impl DagBlock {
+    pub(super) fn schedule_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.nodes.capacity() * size_of::<DagNode>()
+            + (self.outputs.capacity()
+                + self.used_slots.capacity()
+                + self
+                    .nodes
+                    .iter()
+                    .map(|n| n.inputs.capacity())
+                    .sum::<usize>())
+                * size_of::<usize>()
+    }
+
+    #[stacksafe::stacksafe]
+    pub(super) fn approx_memory_bytes(&self, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
+        let mut bytes = self.schedule_bytes();
+        for node in &self.nodes {
+            if !seen.insert(Arc::as_ptr(&node.op) as usize) {
+                continue;
+            }
+            bytes += size_of::<Op>();
+            bytes += match node.op.as_ref() {
+                Op::Literal(ScalarValue::Utf8(s)) => s.capacity(),
+                Op::Literal(ScalarValue::Binary(b)) => b.capacity(),
+                Op::Literal(ScalarValue::Variant(v)) => v.as_bytes().len(),
+                Op::LiteralIn(set) => set.approx_memory_bytes(),
+                Op::ShortPrefixIn(set, fallback) => {
+                    set.approx_memory_bytes() + fallback.approx_memory_bytes(seen)
+                }
+                Op::CompiledLike(m) => m.approx_memory_bytes(),
+                Op::CompiledRegex(m) => m.approx_memory_bytes(),
+                Op::VariantFieldPath(path, _) => {
+                    path.capacity() * size_of::<String>()
+                        + path.iter().map(String::capacity).sum::<usize>()
+                }
+                Op::Guard(_, b) | Op::Try(b) => b.approx_memory_bytes(seen),
+                Op::Coalesce(_, rest) => {
+                    rest.capacity() * size_of::<Block>()
+                        + rest
+                            .iter()
+                            .map(|b| b.approx_memory_bytes(seen))
+                            .sum::<usize>()
+                }
+                Op::Case {
+                    operand,
+                    branches,
+                    otherwise,
+                    simple,
+                } => {
+                    branches.capacity() * size_of::<(Block, Block)>()
+                        + operand
+                            .iter()
+                            .chain(otherwise)
+                            .chain(branches.iter().flat_map(|(w, t)| [w, t]))
+                            .map(|b| b.approx_memory_bytes(seen))
+                            .sum::<usize>()
+                        + simple
+                            .as_ref()
+                            .map_or(0, CompiledFilter::approx_memory_bytes)
+                }
+                _ => 0,
+            };
+        }
+        bytes
+    }
+
+    #[stacksafe::stacksafe]
+    pub(super) fn has_matchers(&self) -> bool {
+        self.nodes.iter().any(|node| match node.op.as_ref() {
+            Op::LiteralIn(_)
+            | Op::ShortPrefixIn(_, _)
+            | Op::CompiledLike(_)
+            | Op::CompiledRegex(_) => true,
+            Op::Guard(_, b) | Op::Try(b) => b.has_matchers(),
+            Op::Coalesce(_, rest) => rest.iter().any(|b| b.has_matchers()),
+            Op::Case {
+                operand,
+                branches,
+                otherwise,
+                ..
+            } => operand
+                .iter()
+                .chain(otherwise)
+                .chain(branches.iter().flat_map(|(w, t)| [w, t]))
+                .any(|b| b.has_matchers()),
+            _ => false,
+        })
+    }
+
     pub fn compile(exprs: &[Expr], schema: &Schema) -> exn::Result<Block, ExecError> {
+        let mut patterns = TableMap::default();
+        Self::compile_with_patterns(exprs, schema, &mut patterns)
+    }
+
+    fn compile_with_patterns(
+        exprs: &[Expr],
+        schema: &Schema,
+        patterns: &mut TableMap<Kind, Option<Arc<Op>>>,
+    ) -> exn::Result<Block, ExecError> {
         let mut builder = Builder {
             schema,
             nodes: Vec::new(),
             ids: TableMap::default(),
-            patterns: TableMap::default(),
+            patterns,
         };
         let outputs = builder.many(exprs)?;
         Ok(Self::fuse_products(builder.nodes, outputs))
@@ -289,11 +388,11 @@ impl DagBlock {
     }
 }
 
-struct Builder<'a> {
+struct Builder<'a, 'b> {
     schema: &'a Schema,
     nodes: Vec<DagNode>,
     ids: TableMap<NodeKey, NodeId>,
-    patterns: TableMap<Kind, Option<Arc<Op>>>,
+    patterns: &'b mut TableMap<Kind, Option<Arc<Op>>>,
 }
 
 fn binary(op: BinaryOp) -> Binary {
@@ -353,7 +452,7 @@ fn pattern(func: ScalarFunc, args: &[Expr], lower: bool) -> Option<Op> {
     CompiledRegexMatcher::try_new(func, pattern, flags, extra).map(Op::CompiledRegex)
 }
 
-impl Builder<'_> {
+impl Builder<'_, '_> {
     fn slot(&self, expr: &Expr) -> Option<usize> {
         let Expr::Column {
             id,
@@ -371,8 +470,8 @@ impl Builder<'_> {
         exprs.iter().map(|e| self.lower(e)).collect()
     }
 
-    fn nested(&self, expr: &Expr) -> exn::Result<Block, ExecError> {
-        DagBlock::compile(std::slice::from_ref(expr), self.schema)
+    fn nested(&mut self, expr: &Expr) -> exn::Result<Block, ExecError> {
+        DagBlock::compile_with_patterns(std::slice::from_ref(expr), self.schema, self.patterns)
     }
 
     fn insert(
@@ -458,7 +557,22 @@ impl Builder<'_> {
             }
             Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
                 let neg = matches!(e, Expr::IsNotNull(_));
-                (Kind::IsNull(neg), vec![self.lower(expr)?], Op::IsNull(neg))
+                // A validity-only consumer can use the keep mask directly,
+                // without materializing masked broadcast values or codes.
+                if let Expr::ScalarFunction {
+                    func: ScalarFunc::NullIf,
+                    args,
+                    ..
+                } = expr.as_ref()
+                    && let [left, right] = args.as_slice()
+                    && left.get_type() == right.get_type()
+                    && left.get_type() == expr.get_type()
+                    && !matches!(expr.get_type(), DataType::Null | DataType::Variant)
+                {
+                    (Kind::IsNull(neg), self.many(args)?, Op::NullIfValidity(neg))
+                } else {
+                    (Kind::IsNull(neg), vec![self.lower(expr)?], Op::IsNull(neg))
+                }
             }
             Expr::UnaryExpr { op, expr, .. } => (
                 Kind::Unary(*op),
@@ -610,7 +724,8 @@ impl Builder<'_> {
                     && else_expr.as_deref().is_none_or(|v| {
                         matches!(v, Expr::Literal(_)) && v.get_type() == e.get_type()
                     })
-                    && e.get_type() != DataType::Null
+                    // Variant assembly needs decoded arena admission in assemble_case.
+                    && !matches!(e.get_type(), DataType::Null | DataType::Variant)
                 {
                     Some(CompiledFilter::compile(&branches[0].0))
                 } else {
@@ -663,7 +778,7 @@ impl Builder<'_> {
     }
 
     fn nested_in(
-        &self,
+        &mut self,
         input: &Expr,
         list: &[Expr],
         negated: bool,
@@ -673,7 +788,7 @@ impl Builder<'_> {
             schema: self.schema,
             nodes: Vec::new(),
             ids: TableMap::default(),
-            patterns: TableMap::default(),
+            patterns: self.patterns,
         };
         let output = builder.lower_in(input, list, negated, e)?;
         Ok(DagBlock::new(builder.nodes, vec![output]))

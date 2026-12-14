@@ -175,6 +175,17 @@ impl WindowStage<'_> {
         if input.num_rows() == 0 || self.limit == Some(0) {
             return Ok(BatchStream::default());
         }
+        let keys = &self
+            .exprs
+            .first()
+            .ok_or_else(|| ExecError::internal("Window stage has no functions"))?
+            .partition_by;
+        let competing = competing_partition_keys(keys, &self.input_schema);
+        let same_pool = |res: &MemoryReservation| {
+            res.pool()
+                .zip(self.pool.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        };
         let mut out = SpillableBatchBuffer::new(
             self.pool.clone(),
             self.runtime.clone(),
@@ -197,7 +208,8 @@ impl WindowStage<'_> {
             .limit
             .zip(WindowExpr::prefix_function(self.exprs))
             .filter(|_| {
-                self.pool.as_ref().is_some_and(|pool| pool.is_bounded())
+                !competing
+                    && self.pool.as_ref().is_some_and(|pool| pool.is_bounded())
                     && self.exprs.iter().all(|expr| expr.func.is_rank())
             });
         let stride = self
@@ -225,11 +237,7 @@ impl WindowStage<'_> {
                 .as_ref()
                 .map_or(0, |_| batch_unique_bytes(&batch, &mut seen_slabs));
             rows = rows.saturating_add(batch.active_rows());
-            let same_pool_charge = existing_charge.filter(|res| {
-                res.pool()
-                    .zip(self.pool.as_ref())
-                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-            });
+            let same_pool_charge = existing_charge.filter(same_pool);
             if self.runtime.is_some() && buffered_bytes.saturating_add(delta) > cap {
                 buffered.push(batch);
                 if let Some(res) = same_pool_charge {
@@ -321,47 +329,51 @@ impl WindowStage<'_> {
                 Err(err) => return Err(err),
             }
         }
-        let keys = &self
-            .exprs
-            .first()
-            .ok_or_else(|| ExecError::internal("Window stage has no functions"))?
-            .partition_by;
-        let mut writer = keys
-            .is_empty()
+        // Competing operations must see the entire stream before any
+        // partition is published, including rows beyond the buffering cap.
+        let mut writer = (keys.is_empty() || competing)
             .then(|| RunWriter::new(self, "window_input"))
             .transpose()?;
         let mut partitions = WindowPartitionWriters::new(self);
-        let mut write = |batch: &RowVector| {
-            if let Some(writer) = &mut writer {
-                self.write_input(writer, batch)
+        let mut write = |batch: RowVector, existing: Option<MemoryReservation>| {
+            self.check()?;
+            let _charge = match existing {
+                Some(charge) => charge,
+                None if competing => charge_batch(&batch, self.pool.clone(), "WindowExec", None)?,
+                None => self.hold_spill_input_charge(batch.approx_memory_bytes())?,
+            };
+            let result = if let Some(writer) = &mut writer {
+                self.write_input(writer, &batch)
             } else {
-                partitions.ingest_charged(batch, keys, 0)
-            }
+                partitions.ingest_validated(&batch, keys, 0)
+            };
+            drop(batch);
+            result
         };
         let mut charges = input_charges.into_iter();
         for batch in buffered {
-            let existing = charges.next();
-            let _spill_guard = if existing.is_none() {
-                Some(self.hold_spill_input_charge(batch.approx_memory_bytes())?)
-            } else {
-                None
-            };
-            write(&batch)?;
-            drop(batch);
-            drop(existing);
+            write(batch, charges.next())?;
         }
         drop(charges);
-        while let Some(batch) = input.next_batch()? {
-            let bytes = batch.approx_memory_bytes();
-            let _spill_guard = self.hold_spill_input_charge(bytes)?;
-            write(&batch)?;
+        while let Some((batch, charge)) = input.next_batch_preserving_charge(&|| self.check())? {
+            let existing = charge.filter(same_pool);
+            write(batch, existing)?;
         }
         if let Some(writer) = writer {
-            self.evaluate_partitions(vec![writer.finish()?], 0)
-        } else {
-            let (runs, _) = partitions.finish()?;
-            self.evaluate_partitions(runs, 1)
+            let run = writer.finish()?;
+            if keys.is_empty() {
+                return self.evaluate_partitions(vec![run], 0);
+            }
+            for key in keys {
+                run.validate_key(self, key)?;
+            }
+            for index in 0..run.reader.num_batches() {
+                let (batch, _charge) = run.read_charged(self, index)?;
+                partitions.ingest_validated(&batch, keys, 0)?;
+            }
         }
+        let (runs, _) = partitions.finish()?;
+        self.evaluate_partitions(runs, 1)
     }
 
     fn compact_prefix(

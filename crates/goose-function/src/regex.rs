@@ -30,6 +30,7 @@ use goose_vector::StringViewBuilder;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
 use goose_vector::concrete::BooleanBuilder;
+use goose_vector::eval_memory::EvalScratchGuard;
 use regex::CaptureLocations;
 use regex::Regex;
 use regex::RegexBuilder;
@@ -37,7 +38,7 @@ use regex::RegexBuilder;
 use crate::error::FunctionError;
 use crate::string::CompiledLikeMatcher;
 use crate::string::LiteralPattern;
-use crate::string::push_bounded;
+use crate::string::push_bounded_guarded;
 
 const MAX_PATTERN_BYTES: usize = 4096;
 const MAX_FLAG_BYTES: usize = 16;
@@ -68,10 +69,19 @@ struct Program {
     regex: Arc<Regex>,
     global: bool,
     locations: Option<CaptureLocations>,
+    _charge: goose_vector::eval_memory::EvalScratchGuard,
 }
 
 impl Program {
     fn compile(pattern: &str, flags: &str, replacement: bool) -> exn::Result<Self, FunctionError> {
+        Self::build(pattern, flags, replacement, false)
+    }
+
+    fn validate(
+        pattern: &str,
+        flags: &str,
+        replacement: bool,
+    ) -> exn::Result<(bool, bool), FunctionError> {
         if pattern.len() > MAX_PATTERN_BYTES || flags.len() > MAX_FLAG_BYTES {
             exn::bail!(FunctionError::invalid_sql(
                 "Regex pattern or flags exceed size limit"
@@ -87,6 +97,22 @@ impl Program {
                 _ => exn::bail!(FunctionError::invalid_sql("Unsupported regex flag")),
             }
         }
+        Ok((insensitive, global))
+    }
+
+    fn build(
+        pattern: &str,
+        flags: &str,
+        replacement: bool,
+        metered: bool,
+    ) -> exn::Result<Self, FunctionError> {
+        let (insensitive, global) = Self::validate(pattern, flags, replacement)?;
+        let mut charge = EvalScratchGuard::default();
+        if metered {
+            charge
+                .try_reserve_total(CompiledRegexMatcher::PROGRAM_BUDGET)
+                .map_err(FunctionError::from_vector)?;
+        }
         let regex = RegexBuilder::new(pattern)
             .case_insensitive(insensitive)
             .nest_limit(64)
@@ -98,7 +124,12 @@ impl Program {
             regex: Arc::new(regex),
             global,
             locations: None,
+            _charge: charge,
         })
+    }
+
+    fn dynamic(pattern: &str, flags: &str, replacement: bool) -> exn::Result<Self, FunctionError> {
+        Self::build(pattern, flags, replacement, true)
     }
 
     fn get<'a>(
@@ -109,7 +140,7 @@ impl Program {
     ) -> exn::Result<&'a mut Self, FunctionError> {
         Ok(match slot {
             Some(program) => program,
-            None => slot.insert(Self::compile(pattern, flags, replacement)?),
+            None => slot.insert(Self::dynamic(pattern, flags, replacement)?),
         })
     }
 
@@ -132,14 +163,39 @@ impl Program {
         replacement: &str,
         literal: bool,
         out: &mut String,
+        guard: &mut EvalScratchGuard,
     ) -> exn::Result<(), FunctionError> {
+        if goose_vector::eval_memory::is_active() {
+            // Recoverable overflow must precede scratch admission, including
+            // expansion of capture references and zero-length matches.
+            let mut bytes = 0usize;
+            self.visit_replacement(text, replacement, literal, |piece| {
+                bytes = bytes.saturating_add(piece.len());
+                if bytes > goose_vector::MAX_STRING_BYTES {
+                    exn::bail!(crate::string::string_overflow());
+                }
+                Ok(())
+            })?;
+        }
         out.clear();
+        self.visit_replacement(text, replacement, literal, |piece| {
+            push_bounded_guarded(out, piece, guard)
+        })
+    }
+
+    fn visit_replacement(
+        &mut self,
+        text: &str,
+        replacement: &str,
+        literal: bool,
+        mut emit: impl FnMut(&str) -> exn::Result<(), FunctionError>,
+    ) -> exn::Result<(), FunctionError> {
         let mut copied = 0;
         if literal {
             // Finding match boundaries needs no capture slots or expansion.
             for matched in self.regex.find_iter(text) {
-                push_bounded(out, &text[copied..matched.start()])?;
-                push_bounded(out, replacement)?;
+                emit(&text[copied..matched.start()])?;
+                emit(replacement)?;
                 copied = matched.end();
                 if !self.global {
                     break;
@@ -158,8 +214,8 @@ impl Program {
                     start += ch.len_utf8();
                     continue;
                 }
-                push_bounded(out, &text[copied..matched.start()])?;
-                append_replacement(out, replacement, |i| {
+                emit(&text[copied..matched.start()])?;
+                append_replacement(&mut emit, replacement, |i| {
                     ranges.get(i).map(|(a, b)| &text[a..b])
                 })?;
                 copied = matched.end();
@@ -170,37 +226,37 @@ impl Program {
                 start = copied;
             }
         }
-        push_bounded(out, &text[copied..])
+        emit(&text[copied..])
     }
 }
 
 fn append_replacement<'a>(
-    out: &mut String,
+    emit: &mut impl FnMut(&str) -> exn::Result<(), FunctionError>,
     mut replacement: &str,
     group: impl Fn(usize) -> Option<&'a str>,
 ) -> exn::Result<(), FunctionError> {
     while let Some(i) = replacement.find(['$', '\\']) {
-        push_bounded(out, &replacement[..i])?;
+        emit(&replacement[..i])?;
         replacement = &replacement[i..];
         let introducer = replacement.as_bytes()[0];
         match replacement.as_bytes().get(1) {
             Some(d @ b'0'..=b'9') => {
                 if let Some(value) = group(usize::from(*d - b'0')) {
-                    push_bounded(out, value)?;
+                    emit(value)?;
                 }
                 replacement = &replacement[2..];
             }
             Some(&escaped) if escaped == introducer => {
-                push_bounded(out, &replacement[..1])?;
+                emit(&replacement[..1])?;
                 replacement = &replacement[2..];
             }
             _ => {
-                push_bounded(out, &replacement[..1])?;
+                emit(&replacement[..1])?;
                 replacement = &replacement[1..];
             }
         }
     }
-    push_bounded(out, replacement)
+    emit(replacement)
 }
 
 enum TextOp<'a> {
@@ -232,6 +288,7 @@ impl<'a> TextOp<'a> {
         program: &mut Program,
         text: &'s str,
         scratch: &'s mut String,
+        guard: &mut EvalScratchGuard,
     ) -> exn::Result<&'s str, FunctionError> {
         Ok(match *self {
             Self::Extract(0) => program.regex.find(text).map_or("", |m| m.as_str()),
@@ -240,7 +297,7 @@ impl<'a> TextOp<'a> {
                 .and_then(|(_, locations)| locations.get(group))
                 .map_or("", |(a, b)| &text[a..b]),
             Self::Replace { value, literal } => {
-                program.replace_into(text, value, literal, scratch)?;
+                program.replace_into(text, value, literal, scratch, guard)?;
                 scratch
             }
         })
@@ -264,7 +321,17 @@ impl<'a> TextOp<'a> {
                 flags,
                 matches!(self, Self::Replace { .. }),
             )?;
-            let value = self.apply(program, text, &mut String::new())?.to_owned();
+            let mut guard = EvalScratchGuard::default();
+            let mut scratch = String::new();
+            let result = self.apply(program, text, &mut scratch, &mut guard)?;
+            let value = if matches!(self, Self::Replace { .. }) {
+                guard.transfer_to_scope();
+                scratch
+            } else {
+                goose_vector::eval_memory::try_reserve_eval_bytes(result.len())
+                    .map_err(FunctionError::from_vector)?;
+                result.to_owned()
+            };
             return Vector::new_constant(ScalarValue::Utf8(value), input.len())
                 .with_active_rows(active)
                 .map_err(FunctionError::from_vector);
@@ -292,8 +359,10 @@ impl<'a> TextOp<'a> {
         flags: &str,
         mut compiled: Option<Program>,
     ) -> exn::Result<Vector, FunctionError> {
-        let mut output = StringViewBuilder::with_capacity(source.len());
+        let mut output = StringViewBuilder::try_with_capacity(source.len())
+            .map_err(FunctionError::from_vector)?;
         let mut scratch = String::new();
+        let mut guard = EvalScratchGuard::default();
         let mut append = |value: Option<&str>| -> exn::Result<(), FunctionError> {
             let Some(value) = value else {
                 output.append_null();
@@ -306,7 +375,7 @@ impl<'a> TextOp<'a> {
                 matches!(self, Self::Replace { .. }),
             )?;
             output
-                .try_append_str(self.apply(program, value, &mut scratch)?)
+                .try_append_str(self.apply(program, value, &mut scratch, &mut guard)?)
                 .map_err(FunctionError::from_vector)
         };
         if let Vector::Flat(FlatVector::Utf8 {
@@ -341,7 +410,6 @@ impl<'a> TextOp<'a> {
 struct Programs<'a> {
     replacement: bool,
     entries: Vec<(&'a str, &'a str, Program)>,
-    next: usize,
 }
 
 impl<'a> Programs<'a> {
@@ -359,19 +427,23 @@ impl<'a> Programs<'a> {
         {
             return Ok(&mut self.entries[i].2);
         }
-        let i = self.next;
-        let entry = (
-            pattern,
-            flags,
-            Program::compile(pattern, flags, self.replacement)?,
-        );
-        if i == self.entries.len() {
-            self.entries.push(entry);
-        } else {
-            self.entries[i] = entry;
+        // The oldest entry gives up its lease before an admission retry.
+        if self.entries.len() == CAPACITY {
+            self.entries.remove(0);
         }
-        self.next = (i + 1) % CAPACITY;
-        Ok(&mut self.entries[i].2)
+        let program = loop {
+            match Program::dynamic(pattern, flags, self.replacement) {
+                Err(err)
+                    if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                        && !self.entries.is_empty() =>
+                {
+                    self.entries.remove(0);
+                }
+                other => break other?,
+            }
+        };
+        self.entries.push((pattern, flags, program));
+        Ok(&mut self.entries.last_mut().expect("inserted regex").2)
     }
 }
 
@@ -390,6 +462,34 @@ enum RegexPattern {
 }
 
 impl CompiledRegexMatcher {
+    // The regex crate exposes limits on the compiled automaton and lazy DFA
+    // cache, but no retained-size accessor.
+    pub const PROGRAM_BUDGET: usize = 2 * MAX_PROGRAM_BYTES;
+
+    pub fn compile_budget(func: ScalarFunc, pattern: &str, flags: &str) -> usize {
+        if Program::validate(pattern, flags, func == ScalarFunc::RegexpReplace).is_err() {
+            // Leave invalid literals to lazy evaluation (including TRY).
+            return 0;
+        }
+        if func == ScalarFunc::RegexpMatches && literal_regex(pattern, flags).is_some() {
+            pattern.len()
+        } else {
+            Self::PROGRAM_BUDGET
+        }
+    }
+
+    pub fn approx_memory_bytes(&self) -> usize {
+        let pattern = match &self.pattern {
+            RegexPattern::Literal(m) => m.approx_memory_bytes(),
+            RegexPattern::Regex(r, _) => Self::PROGRAM_BUDGET + r.as_str().len(),
+        };
+        pattern
+            + match &self.extra {
+                Some(ScalarValue::Utf8(s)) => s.capacity(),
+                _ => 0,
+            }
+    }
+
     pub fn try_new(
         func: ScalarFunc,
         pattern: &str,
@@ -453,6 +553,7 @@ impl CompiledRegexMatcher {
                 regex: regex.clone(),
                 global,
                 locations: None,
+                _charge: Default::default(),
             };
             return op.eval(input, active, "", "", Some(program));
         }
@@ -590,8 +691,9 @@ pub(crate) fn eval_regex(
             _ => TextOp::Extract(0),
         })
     };
-    let mut out = StringViewBuilder::with_capacity(len);
+    let mut out = StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     let mut scratch = String::new();
+    let mut guard = EvalScratchGuard::default();
     for row in 0..len {
         let Some((value, pattern, flags)) = operands(row) else {
             out.append_null();
@@ -601,9 +703,25 @@ pub(crate) fn eval_regex(
             out.append_null();
             continue;
         };
-        let program = programs.get(pattern, flags)?;
-        out.try_append_str(op.apply(program, value, &mut scratch)?)
-            .map_err(FunctionError::from_vector)?;
+        loop {
+            let program = programs.get(pattern, flags)?;
+            let result = op
+                .apply(program, value, &mut scratch, &mut guard)
+                .and_then(|text| out.try_append_str(text).map_err(FunctionError::from_vector));
+            match result {
+                Err(err)
+                    if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                        && programs.entries.len() > 1 =>
+                {
+                    // Failed admission hasn't appended a view. Keep the active
+                    // program and retry this row after dropping idle leases.
+                    programs
+                        .entries
+                        .retain(|&(p, f, _)| p == pattern && f == flags);
+                }
+                other => break other?,
+            }
+        }
     }
     Ok(Vector::Flat(out.finish()))
 }
@@ -655,19 +773,60 @@ mod tests {
                 for captures in program.regex.captures_iter(text) {
                     let matched = captures.get(0).unwrap();
                     expected.push_str(&text[copied..matched.start()]);
-                    append_replacement(&mut expected, r"<$0:$1:\2>", |i| {
-                        captures.get(i).map(|m| m.as_str())
-                    })
+                    append_replacement(
+                        &mut |piece| {
+                            expected.push_str(piece);
+                            Ok(())
+                        },
+                        r"<$0:$1:\2>",
+                        |i| captures.get(i).map(|m| m.as_str()),
+                    )
                     .unwrap();
                     copied = matched.end();
                 }
                 expected.push_str(&text[copied..]);
                 program
-                    .replace_into(text, r"<$0:$1:\2>", false, &mut out)
+                    .replace_into(
+                        text,
+                        r"<$0:$1:\2>",
+                        false,
+                        &mut out,
+                        &mut EvalScratchGuard::default(),
+                    )
                     .unwrap();
                 assert_eq!(out, expected, "{pattern:?} {text:?}");
             }
         }
+    }
+
+    #[test]
+    fn bounded_cache_compiles_alternating_patterns_only_twice() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use goose_vector::eval_memory::EvalMemoryScope;
+        use goose_vector::eval_memory::EvalMemoryTracker;
+        #[derive(Default)]
+        struct Counts(AtomicUsize, AtomicUsize);
+        impl EvalMemoryTracker for Counts {
+            fn try_reserve(&self, bytes: usize) -> exn::Result<(), goose_vector::VectorError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                self.1.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.1.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
+        let counts = Arc::new(Counts::default());
+        let _scope = EvalMemoryScope::enter(counts.clone());
+        let mut cache = Programs::default();
+        for i in 0..4096 {
+            cache.get(["[a-z]+", "[0-9]+"][i % 2], "").unwrap();
+        }
+        assert_eq!(counts.0.load(Ordering::Relaxed), 2);
+        drop(cache);
+        assert_eq!(counts.1.load(Ordering::Relaxed), 0);
     }
 
     #[test]

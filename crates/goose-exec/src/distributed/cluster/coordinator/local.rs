@@ -15,6 +15,8 @@
 //! In-process multi-worker stage executor sharing the distributed stage graph.
 
 use super::*;
+use crate::operators::exchange::CompiledPartitioning;
+use crate::spill_arbiter::CheckCancelled;
 
 /// Local and TCP stages consume the same graph, with local inboxes preserving
 /// each shared producer's worker ownership.
@@ -90,6 +92,13 @@ impl LocalStages<'_> {
                 split_policy.all_loopback = true;
             }
         }
+        let exchange = outgoing.as_ref().map(|(eid, part)| {
+            (
+                *eid,
+                part,
+                CompiledPartitioning::new(part).with_pool(Some(&self.state.coordinator_pool)),
+            )
+        });
         let run = |wid: usize| -> exn::Result<_, ExecError> {
             let started = Instant::now();
             let mut cfg = cfg.clone();
@@ -126,7 +135,7 @@ impl LocalStages<'_> {
                 &root,
                 profile.peak_memory_bytes,
             );
-            if let Some((eid, part)) = &outgoing {
+            if let Some((eid, part, compiled)) = &exchange {
                 if eid & SHARED_EXCHANGE != 0
                     && matches!(part, Partitioning::RoundRobin(_))
                     && n == self.workers
@@ -137,16 +146,14 @@ impl LocalStages<'_> {
                         .or_default()
                         .append(&mut batches);
                 } else {
-                    let rr = Default::default();
-                    for batch in batches.drain(..) {
-                        for (target, batch) in partition_batch(batch, part, self.workers, &rr)? {
-                            self.inboxes
-                                .lock()
-                                .entry((target, *eid))
-                                .or_default()
-                                .push(batch);
-                        }
-                    }
+                    route_batches(
+                        compiled,
+                        self.workers,
+                        *eid,
+                        &self.inboxes,
+                        batches.drain(..),
+                        &|| ctx.check_cancelled(),
+                    )?;
                 }
             }
             let outcomes = ctx
@@ -183,6 +190,27 @@ impl LocalStages<'_> {
     }
 }
 
+fn route_batches(
+    compiled: &CompiledPartitioning<'_>,
+    workers: usize,
+    exchange_id: u64,
+    inboxes: &StageInboxes,
+    batches: impl Iterator<Item = RowVector>,
+    check: CheckCancelled<'_>,
+) -> exn::Result<(), ExecError> {
+    let rr = Default::default();
+    for batch in batches {
+        for (target, batch) in compiled.partition_batch_compiled(batch, workers, &rr, check)? {
+            inboxes
+                .lock()
+                .entry((target, exchange_id))
+                .or_default()
+                .push(batch);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build_in_process_exchange_override(
     needed: &[u64],
     inboxes: &StageInboxes,
@@ -203,4 +231,62 @@ pub(super) fn build_in_process_exchange_override(
             None
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::Vector;
+
+    use super::*;
+    use crate::memory_pool::MemoryPool;
+
+    #[test]
+    fn in_process_hash_exchange_observes_parent_cancel_during_bucket_scan() {
+        let config = ExecutionConfig::default();
+        let catalog = HashMap::new();
+        let parent = AtomicBool::new(false);
+        let mut ctx = ExecutionContext::local(&config, &catalog);
+        ctx.parent_cancelled = Some(&parent);
+        let batch = RowVector::new(
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
+            vec![Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_fn(64_000, |i| i as i64),
+                nulls: None,
+            }))],
+        )
+        .unwrap();
+        let workers = 256;
+        let by = Partitioning::Hash(vec![goose_ir::col("k")], workers);
+        let pool = MemoryPool::new(512 << 10);
+        let compiled = CompiledPartitioning::new(&by).with_pool(Some(&pool));
+        let polls = Cell::new(0);
+        let inboxes = StageInboxes::default();
+        let error = route_batches(
+            &compiled,
+            workers,
+            1,
+            &inboxes,
+            std::iter::once(batch),
+            &|| {
+                polls.set(polls.get() + 1);
+                if polls.get() == 5 {
+                    parent.store(true, Ordering::Release);
+                }
+                ctx.check_cancelled()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert_eq!(polls.get(), 5);
+        assert!(inboxes.lock().is_empty());
+        drop(compiled);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }

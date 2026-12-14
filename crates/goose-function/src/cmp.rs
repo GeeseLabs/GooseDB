@@ -114,28 +114,80 @@ pub fn eval_distinct_selection(
         });
     }
 
-    let mut equal = goose_vector::eval_cmp_selection_with_active(lhs, BinaryOp::Eq, rhs, active)
+    let equal = goose_vector::eval_cmp_selection_with_active(lhs, BinaryOp::Eq, rhs, active)
         .map_err(FunctionError::from_vector)?;
-    let left_valid = lhs.null_bitmap();
-    let right_valid = rhs.null_bitmap();
-    if let (Some(left), Some(right)) = (&left_valid, &right_valid) {
-        let both_null = left.bitwise_or(right).bitwise_not();
-        equal = equal.union(&SelectivityVector::from_bitmap(both_null));
+    let both_nullable = lhs.may_have_nulls() && rhs.may_have_nulls();
+    if !both_nullable && !negated {
+        return Ok(equal);
     }
-    let result = if negated {
+    let active_bm = active.and_then(SelectivityVector::bitmap);
+    if !both_nullable && negated {
         if equal.is_all_selected() {
-            SelectivityVector::empty(len)
-        } else {
-            SelectivityVector::from_bitmap(equal.into_bitmap().bitwise_not())
+            return Ok(SelectivityVector::empty(len));
         }
-    } else {
-        equal
+        if equal.is_empty_selection() {
+            return Ok(active
+                .cloned()
+                .unwrap_or_else(|| SelectivityVector::all(len)));
+        }
+    }
+    let validity_word = |vec: &Vector, word_idx: usize| -> u64 {
+        match vec {
+            Vector::Flat(f) => f.nulls().map_or(u64::MAX, |bm| bm.get_word(word_idx)),
+            Vector::Constant(c) => {
+                if c.value.is_null() {
+                    0
+                } else {
+                    u64::MAX
+                }
+            }
+            Vector::Dictionary(_) => {
+                let start = word_idx * 64;
+                let end = (start + 64).min(len);
+                let mut w = 0u64;
+                for row in start..end {
+                    if vec.decoded_row(row).is_some() {
+                        w |= 1u64 << (row - start);
+                    }
+                }
+                w
+            }
+        }
     };
-    Ok(if let Some(act) = active {
-        result.intersect(act)
-    } else {
-        result
-    })
+    let eq_bm = equal.bitmap();
+    let eq_all = equal.is_all_selected();
+    let nw = len.div_ceil(64);
+    let mut words = goose_vector::MutableBuffer::<u64>::with_capacity(nw);
+    for w_idx in 0..nw {
+        let mut mask = active_bm.map_or(u64::MAX, |bm| bm.get_word(w_idx));
+        if w_idx + 1 == nw {
+            let rem = len % 64;
+            if rem != 0 {
+                mask &= (1u64 << rem) - 1;
+            }
+        }
+        if mask == 0 {
+            words.push(0);
+            continue;
+        }
+        let eq_word = match eq_bm {
+            Some(bm) => bm.get_word(w_idx),
+            None if eq_all => u64::MAX,
+            None => 0,
+        };
+        let both_null = if both_nullable {
+            !validity_word(lhs, w_idx) & !validity_word(rhs, w_idx)
+        } else {
+            0
+        };
+        let not_distinct = eq_word | both_null;
+        let out_word = if negated { !not_distinct } else { not_distinct };
+        words.push(out_word & mask);
+    }
+    drop(equal);
+    Ok(SelectivityVector::from_bitmap(
+        goose_vector::Bitmap::from_raw_words(words.freeze(), len),
+    ))
 }
 
 fn constant_not_distinct(
@@ -171,12 +223,22 @@ pub fn eval_distinct(
     let len = selected.len();
     let active = active.and_then(SelectivityVector::bitmap);
     if selected.is_all_selected() || selected.is_empty_selection() {
-        return Vector::new_constant(
-            goose_ir::ScalarValue::Boolean(selected.is_all_selected()),
+        let uniform = selected.is_all_selected();
+        if let Some(mask) = active {
+            return Ok(Vector::Flat(goose_vector::FlatVector::Boolean {
+                values: if uniform {
+                    goose_vector::Bitmap::new_all_set(len)
+                } else {
+                    goose_vector::Bitmap::new_all_unset(len)
+                },
+                nulls: Some(mask.clone()),
+                len,
+            }));
+        }
+        return Ok(Vector::new_constant(
+            goose_ir::ScalarValue::Boolean(uniform),
             len,
-        )
-        .with_active_rows(active)
-        .map_err(FunctionError::from_vector);
+        ));
     }
     Ok(Vector::Flat(goose_vector::FlatVector::Boolean {
         values: selected.into_bitmap(),

@@ -554,6 +554,15 @@ pub struct CompiledLikeMatcher {
 }
 
 impl CompiledLikeMatcher {
+    pub fn approx_memory_bytes(&self) -> usize {
+        self.pattern.capacity()
+            + self.substring.as_ref().map_or(0, |r| r.as_str().len())
+            + match &self.parsed {
+                OwnedPattern::Compiled(steps) => std::mem::size_of_val(steps.as_ref()),
+                _ => 0,
+            }
+    }
+
     pub fn try_new(pattern: &str, escape: Option<&str>, lowercase: bool) -> Option<Self> {
         let escape = escape.map(like_escape).transpose().ok()?.flatten();
         validate_escape(pattern, escape).ok()?;
@@ -569,8 +578,13 @@ impl CompiledLikeMatcher {
     }
 
     fn build(pattern: &str, parsed: Pattern<'_>, lowercase: bool) -> Self {
-        // Request both bounded tokenization and slab search regardless of batch size.
-        let matcher = LiteralLikeMatcher::build(parsed, usize::MAX);
+        // Tokenize, but skip the optional thread-local slab regex under a pool.
+        let rows = if goose_vector::eval_memory::is_active() {
+            2
+        } else {
+            usize::MAX
+        };
+        let matcher = LiteralLikeMatcher::build(parsed, rows);
         let parsed = match matcher.pattern {
             Pattern::Literal(lit) => {
                 let (s, make): (&str, fn(usize, usize) -> OwnedPattern) = match lit {

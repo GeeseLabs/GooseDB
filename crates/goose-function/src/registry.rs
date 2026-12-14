@@ -42,6 +42,7 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::cast_vector_with_active;
+use goose_vector::eval_memory::EvalScratchGuard;
 use stacksafe::stacksafe;
 
 use crate::aggr::AggregateDescriptor;
@@ -139,27 +140,56 @@ pub struct ScalarFuncEntry {
 }
 
 impl ScalarFuncEntry {
-    // Each eligible function maps a NULL first argument to NULL, and the
-    // remaining arguments must be constant. Predicates keep their bitmap
-    // output so filters can consume it directly. Cheap length kernels keep
-    // their flat output and avoid the extra pass over the codes.
-    fn eval_dictionary(
+    /// Each eligible function maps a NULL first argument to NULL, and the
+    /// remaining arguments must be constant. Predicates keep their bitmap
+    /// output so filters can consume it directly. Cheap length kernels keep
+    /// their flat output and avoid the extra pass over the codes.
+    pub fn eval_dictionary(
         &self,
         dict: &DictionaryVector,
         rest: &[&Vector],
         active: Option<&SelectivityVector>,
         out: &DataType,
-    ) -> Option<Vector> {
+    ) -> exn::Result<Option<Vector>, FunctionError> {
+        self.eval_dictionary_inner(dict, rest, active, out, true)
+    }
+
+    /// Evaluate directly on dictionary values whenever any entry is reused
+    /// (`count < rows`), independent of the half-density threshold. Used on
+    /// bounded-memory retry slices to prevent flattening amplification.
+    pub fn eval_dictionary_any_density(
+        &self,
+        dict: &DictionaryVector,
+        rest: &[&Vector],
+        active: Option<&SelectivityVector>,
+        out: &DataType,
+    ) -> exn::Result<Option<Vector>, FunctionError> {
+        self.eval_dictionary_inner(dict, rest, active, out, false)
+    }
+
+    fn eval_dictionary_inner(
+        &self,
+        dict: &DictionaryVector,
+        rest: &[&Vector],
+        active: Option<&SelectivityVector>,
+        out: &DataType,
+        require_half_density: bool,
+    ) -> exn::Result<Option<Vector>, FunctionError> {
         use ScalarFunc::*;
 
         let count = dict.values.len();
         let rows = active.map_or_else(|| dict.indices.len(), SelectivityVector::active_count);
-        // Require at least two rows per entry to amortize marking the used
-        // codes and reading the result through a level of indirection.
+        let too_dense = if require_half_density {
+            count > rows / 2
+        } else {
+            count >= rows
+        };
+        // Require at least two rows per entry by default to amortize marking the
+        // used codes and reading the result through a level of indirection.
         if count == 0
-            || count > rows / 2
+            || too_dense
             || !matches!(dict.values.as_ref(), Vector::Flat(_))
-            || !matches!(
+            || !(matches!(
                 self.func,
                 Upper
                     | Lower
@@ -199,32 +229,63 @@ impl ScalarFuncEntry {
                     | Strptime
                     | TryStrptime
                     | DateParse
-            )
+            ) || (self.func == Concat && dict.nulls.is_none()))
             || !rest
                 .iter()
                 .all(|v| matches!(v, Vector::Constant(c) if c.len >= count && !c.value.is_null()))
         {
-            return None;
+            return Ok(None);
         }
-        let (valid, used) = dict.active_codes(active.and_then(SelectivityVector::bitmap));
+        let mask = active.and_then(SelectivityVector::bitmap);
+        let bitmap_bytes = |n: usize| n.div_ceil(64) * size_of::<u64>();
+        let mut validity = EvalScratchGuard::default();
+        if dict.nulls.is_some() && mask.is_some() {
+            validity
+                .try_reserve_total(bitmap_bytes(dict.indices.len()))
+                .map_err(FunctionError::from_vector)?;
+        }
+        let mut codes = EvalScratchGuard::default();
+        codes
+            .try_reserve_total(bitmap_bytes(count))
+            .map_err(FunctionError::from_vector)?;
+        let (valid, used) = dict.active_codes(mask);
         let used = SelectivityVector::from_bitmap(used);
+        if used.is_all_selected() {
+            drop(codes);
+        }
         let selection = (!used.is_all_selected()).then_some(&used);
         let input = dict.values.as_ref();
-        // On error, let the ordinary evaluator report the first failing input
-        // row. Physical dictionary order need not match logical row order.
-        let values = if rest.is_empty() {
+        // On recoverable error, let the ordinary evaluator report the first failing input
+        // row (physical dictionary order need not match logical row order). Non-recoverable
+        // errors such as `MemoryLimitExceeded` propagate immediately without flattening.
+        let mark = goose_vector::eval_memory::held_bytes();
+        let eval_res = if rest.is_empty() {
             (self.eval)(&[input], selection, out, count)
+        } else if matches!(self.func, Concat | ConcatStrict | ConcatWs) {
+            // The density check above guarantees every broadcast has at least
+            // count rows. The concat kernel reads only those rows.
+            let args: Vec<_> = std::iter::once(input).chain(rest.iter().copied()).collect();
+            (self.eval)(&args, selection, out, count)
         } else {
             let constants: Vec<_> = rest.iter().map(|v| v.slice(0, count)).collect();
             let args: Vec<_> = std::iter::once(input).chain(&constants).collect();
             (self.eval)(&args, selection, out, count)
-        }
-        .ok()?;
-        Some(Vector::Dictionary(DictionaryVector {
+        };
+        let values = match eval_res {
+            Ok(v) => v,
+            Err(err) if !err.code.is_try_recoverable() => return Err(err),
+            Err(_) => {
+                let now = goose_vector::eval_memory::held_bytes();
+                goose_vector::eval_memory::release_eval_bytes(now.saturating_sub(mark));
+                return Ok(None);
+            }
+        };
+        validity.transfer_to_scope();
+        Ok(Some(Vector::Dictionary(DictionaryVector {
             indices: dict.indices.clone(),
             values: Arc::new(values),
             nulls: valid,
-        }))
+        })))
     }
 
     /// Preserve the SQL argument spans used by common-type and overload diagnostics.
@@ -1053,7 +1114,7 @@ impl FuncRegistry {
             )));
         }
         if let [Vector::Dictionary(dict), rest @ ..] = args
-            && let Some(result) = entry.eval_dictionary(dict, rest, active, out_type)
+            && let Some(result) = entry.eval_dictionary(dict, rest, active, out_type)?
         {
             return Ok(result);
         }
@@ -1474,6 +1535,22 @@ fn nullif_pair(
     }
 }
 
+/// Active rows on which same-type NULLIF preserves the left operand,
+/// including its existing validity. A NULL right operand never matches.
+pub fn nullif_keep(
+    left: &Vector,
+    right: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<SelectivityVector, FunctionError> {
+    let equal =
+        goose_vector::kernels::eval_cmp_selection_with_active(left, BinaryOp::Eq, right, active)
+            .map_err(FunctionError::from_vector)?;
+    Ok(active
+        .cloned()
+        .unwrap_or_else(|| SelectivityVector::all(left.len()))
+        .difference(&equal))
+}
+
 fn eval_nullif(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
@@ -1491,6 +1568,9 @@ fn eval_nullif(
     } else {
         args[0].data_type()
     };
+    if matches!(args[0], Vector::Constant(c) if c.value.is_null()) {
+        return Ok(Vector::new_null(target_dt, len));
+    }
     // Reuse the left payload and clear exactly the rows where equality is true.
     // A NULL right operand must leave the left value intact.
     if args[0].data_type() == target_dt
@@ -1498,17 +1578,22 @@ fn eval_nullif(
         && !matches!(target_dt, DataType::Null | DataType::Variant)
         && args.iter().any(|v| !matches!(v, Vector::Constant(_)))
     {
-        let equal = goose_vector::kernels::eval_cmp_selection_with_active(
-            args[0],
-            BinaryOp::Eq,
-            args[1],
-            active,
-        )
-        .map_err(FunctionError::from_vector)?;
-        let keep = active
-            .cloned()
-            .unwrap_or_else(|| SelectivityVector::all(len))
-            .difference(&equal);
+        let keep = nullif_keep(args[0], args[1], active)?;
+        if keep.is_empty_selection() {
+            return Ok(Vector::new_null(target_dt, len));
+        }
+        if let Vector::Constant(c) = args[0] {
+            // A masked Boolean owns a values bitmap and borrows the keep mask.
+            // Other non-null broadcasts store one copy and a code per row.
+            let payload = match &c.value {
+                ScalarValue::Utf8(s) => s.len(),
+                ScalarValue::Binary(b) => b.len(),
+                _ => 0,
+            };
+            let broadcast = args[0].cast_workspace(&target_dt, !keep.is_all_selected());
+            goose_vector::eval_memory::try_reserve_eval_bytes(payload.saturating_add(broadcast))
+                .map_err(FunctionError::from_vector)?;
+        }
         return args[0]
             .clone()
             .with_active_rows(keep.bitmap())

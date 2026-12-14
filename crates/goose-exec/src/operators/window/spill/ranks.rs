@@ -56,9 +56,11 @@ impl WindowStage<'_> {
             specs
                 .iter()
                 .map(|key| {
+                    let program = PreparedValue::default();
+                    let eval_scope = scratch.pool().and_then(MemoryPool::enter_eval_memory_scope);
                     let columns = batches
                         .iter()
-                        .map(|b| eval_expr(&key.expr, b))
+                        .map(|batch| program.eval(&key.expr, batch, batch.selection.as_ref()))
                         .collect::<exn::Result<Vec<_>, _>>()?;
                     let (decoded, largest) =
                         columns
@@ -77,7 +79,11 @@ impl WindowStage<'_> {
                     } else {
                         largest.saturating_mul(3)
                     };
-                    scratch.try_grow(decoded.saturating_add(transient))?;
+                    let target = scratch
+                        .bytes()
+                        .saturating_add(decoded)
+                        .saturating_add(transient);
+                    scratch.absorb_eval_scope_resize(eval_scope, target)?;
                     let refs = columns.iter().map(AsRef::as_ref).collect::<Vec<_>>();
                     let vector = Vector::concat(&columns[0].data_type(), &refs)
                         .and_then(|v| v.try_to_flat())

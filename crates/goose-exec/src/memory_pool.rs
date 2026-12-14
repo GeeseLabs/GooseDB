@@ -315,6 +315,17 @@ impl MemoryPool {
         }
     }
 
+    pub(crate) fn enter_eval_memory_scope(
+        self: &Arc<Self>,
+    ) -> Option<goose_vector::eval_memory::EvalMemoryScope> {
+        if !self.is_bounded() {
+            return None;
+        }
+        Some(goose_vector::eval_memory::EvalMemoryScope::enter(
+            Arc::clone(self) as Arc<dyn goose_vector::eval_memory::EvalMemoryTracker>,
+        ))
+    }
+
     /// Releases previously reserved bytes back to the pool.
     pub fn release(&self, bytes: usize) {
         if bytes == 0 {
@@ -467,6 +478,22 @@ impl Drop for MemoryPool {
     }
 }
 
+impl goose_vector::eval_memory::EvalMemoryTracker for MemoryPool {
+    fn try_reserve(&self, bytes: usize) -> exn::Result<(), goose_vector::VectorError> {
+        self.try_reserve(bytes, "Expression evaluation")
+            .map_err(|err| {
+                exn::Exn::new(goose_vector::VectorError::new(
+                    err.code,
+                    err.message.clone(),
+                ))
+            })
+    }
+
+    fn release(&self, bytes: usize) {
+        MemoryPool::release(self, bytes);
+    }
+}
+
 /// RAII memory reservation owned by a stateful operator or driver state.
 ///
 /// Automatically releases all held bytes to its [`MemoryPool`] on drop.
@@ -533,6 +560,47 @@ impl MemoryReservation {
 
     pub(crate) fn pool(&self) -> Option<&Arc<MemoryPool>> {
         self.pool.as_ref()
+    }
+
+    /// Atomically transfers bytes held by an `EvalMemoryScope` into `self` and resizes `self` to
+    /// `target_total` with zero release-before-reserve race window and zero double-charging.
+    pub(crate) fn absorb_eval_scope_resize(
+        &mut self,
+        scope: Option<goose_vector::eval_memory::EvalMemoryScope>,
+        target_total: usize,
+    ) -> exn::Result<(), ExecError> {
+        let held = scope.as_ref().map_or(0, |s| s.take_held_bytes());
+        let current_in_pool = self.bytes.saturating_add(held);
+        if target_total >= current_in_pool {
+            let delta = target_total - current_in_pool;
+            if let Err(err) = self.try_grow(delta) {
+                if held > 0
+                    && let Some(pool) = &self.pool
+                {
+                    pool.release(held);
+                }
+                return Err(err);
+            }
+            self.bytes = self.bytes.saturating_add(held);
+        } else {
+            let release = current_in_pool - target_total;
+            if let Some(pool) = &self.pool {
+                pool.release(release);
+            }
+            self.bytes = target_total;
+        }
+        Ok(())
+    }
+
+    /// Atomically transfers bytes held by an `EvalMemoryScope` into `self` and grows `self` by
+    /// `additional_retained` bytes.
+    pub(crate) fn absorb_eval_scope(
+        &mut self,
+        scope: Option<goose_vector::eval_memory::EvalMemoryScope>,
+        additional_retained: usize,
+    ) -> exn::Result<(), ExecError> {
+        let target = self.bytes.saturating_add(additional_retained);
+        self.absorb_eval_scope_resize(scope, target)
     }
 
     pub(crate) fn sync_shared_slabs(&mut self, next: SharedSlabs) -> exn::Result<(), ExecError> {

@@ -48,11 +48,13 @@ use super::filter::visit_int_chunk;
 use super::lookup::Lookup;
 use super::rf_memory_budget_from_pool;
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::estimate_batches_bytes;
 use crate::metrics::OperatorMetrics;
+use crate::operators::exchange::KeyPrograms;
+use crate::operators::exchange::PreparedFilter;
+use crate::operators::exchange::PreparedValue;
 use crate::pool::MorselThreadPool;
 
 type BuildKeyStats = exn::Result<Option<(Option<Arc<Vector>>, i64, i64, usize)>, ExecError>;
@@ -444,6 +446,13 @@ fn concat_column_fast(
     total_rows: usize,
     drivers: usize,
 ) -> exn::Result<Vector, ExecError> {
+    // Match the encoded concat paths used by the workspace estimate.
+    if dt == &DataType::Utf8
+        && (col_vecs.iter().all(|v| matches!(v, Vector::Constant(_)))
+            || col_vecs.iter().all(|v| matches!(v, Vector::Dictionary(_))))
+    {
+        return Vector::concat(dt, col_vecs).map_err(ExecError::from_vector);
+    }
     if col_vecs.len() >= 2 && MorselThreadPool::effective_workers(total_rows, 8, drivers) > 1 {
         if col_vecs.iter().any(|v| v.data_type() != *dt) {
             return Err(exn::Exn::new(ExecError::type_mismatch(
@@ -553,35 +562,8 @@ fn estimate_column_concat_bytes(
     if total_rows == 0 || col_vecs.is_empty() {
         return 0;
     }
-    let nulls = if col_vecs.iter().any(|v| v.may_have_nulls()) {
-        total_rows.div_ceil(8)
-    } else {
-        0
-    };
-    match dt {
-        DataType::Null => 0,
-        DataType::Boolean => total_rows.div_ceil(8).saturating_add(nulls),
-        // `concat_utf8_parallel` / `Vector::concat` reuse existing `Arc<StringBuffer>` slabs,
-        // so newly allocated memory is the descriptor array (`StringView` = 16 B) plus nulls.
-        DataType::Utf8 | DataType::Binary => total_rows
-            .saturating_mul(std::mem::size_of::<StringView>())
-            .saturating_add(nulls),
-        dt if !dt.is_variable_width() => total_rows
-            .saturating_mul(dt.nominal_byte_width())
-            .saturating_add(nulls),
-        _ => {
-            let mut seen = goose_ir::hash::TableSet::default();
-            let mut bytes = 0usize;
-            for v in col_vecs {
-                v.visit_allocations(&mut |id, len| {
-                    if seen.insert(id) {
-                        bytes = bytes.saturating_add(len);
-                    }
-                });
-            }
-            bytes.max(total_rows.saturating_mul(dt.nominal_byte_width()))
-        }
-    }
+    debug_assert_eq!(col_vecs[0].data_type(), *dt);
+    crate::operators::window::concat_workspace_bytes(col_vecs)
 }
 
 fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>>) -> usize {
@@ -790,6 +772,83 @@ fn build_pruned_right_batch(
     Ok((build_batch, right_col_map, total_rows))
 }
 
+// Track only non-borrowed outputs, so unrelated input slabs cannot grow
+// the bookkeeping. A sorted list has a known capacity before allocation.
+pub(super) fn retained_key_bytes(
+    batch: &RowVector,
+    keys: &[Arc<Vector>],
+) -> exn::Result<usize, ExecError> {
+    let owned = || {
+        keys.iter()
+            .filter(|key| !batch.columns.iter().any(|col| Arc::ptr_eq(col, key)))
+    };
+    let mut count = 0usize;
+    for key in owned() {
+        key.visit_allocations(&mut |_, _| count += 1);
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut guard = goose_vector::eval_memory::EvalScratchGuard::default();
+    guard
+        .try_reserve_total(count.saturating_mul(size_of::<(usize, usize)>()))
+        .map_err(ExecError::from_vector)?;
+    let mut allocations = Vec::with_capacity(count);
+    for key in owned() {
+        key.visit_allocations(&mut |id, bytes| allocations.push((id, bytes)));
+    }
+    allocations.sort_unstable_by_key(|a| a.0);
+    allocations.dedup_by_key(|a| a.0);
+    batch.visit_allocations(|id, _| {
+        if let Ok(i) = allocations.binary_search_by_key(&id, |a| a.0) {
+            allocations[i].1 = 0;
+        }
+    });
+    Ok(allocations.into_iter().map(|a| a.1).sum())
+}
+
+// Kernel scopes are thread-local. Transfer each worker's live output charge
+// to the key owner before returning the vector to the collecting thread.
+struct KeyMemory {
+    pool: Option<Arc<MemoryPool>>,
+    charge: Mutex<MemoryReservation>,
+}
+
+impl KeyMemory {
+    fn new(pool: Option<&Arc<MemoryPool>>) -> Self {
+        Self {
+            pool: pool.cloned(),
+            charge: Mutex::new(MemoryReservation::new(pool.cloned(), "HashJoin keys")),
+        }
+    }
+
+    fn eval(
+        &self,
+        batch: &RowVector,
+        f: impl FnOnce() -> exn::Result<Arc<Vector>, ExecError>,
+    ) -> exn::Result<Arc<Vector>, ExecError> {
+        let scope = self
+            .pool
+            .as_ref()
+            .and_then(MemoryPool::enter_eval_memory_scope);
+        let key = f()?;
+        if scope.is_some() {
+            let retained = retained_key_bytes(batch, std::slice::from_ref(&key))?;
+            self.charge.lock().absorb_eval_scope(scope, retained)?;
+        }
+        Ok(key)
+    }
+}
+
+fn optional_build<T>(
+    result: exn::Result<Option<T>, ExecError>,
+) -> exn::Result<Option<T>, ExecError> {
+    match result {
+        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(None),
+        other => other,
+    }
+}
+
 fn try_build_typed_exact_rf(
     batches: &[RowVector],
     build_key_expr: &Expr,
@@ -818,10 +877,19 @@ fn try_build_typed_exact_rf(
     {
         return Ok(None);
     }
+    let program = PreparedValue::new(charge.pool());
+    let memory = KeyMemory::new(charge.pool());
     let vectors = batches
         .iter()
         .filter(|b| b.active_rows() > 0)
-        .map(|b| eval_expr(build_key_expr, &b.compact()).map(|v| v.to_flat()))
+        .map(|b| {
+            let key = memory.eval(b, || program.eval(build_key_expr, &b.compact(), None))?;
+            memory
+                .charge
+                .lock()
+                .try_grow(crate::operators::window::flatten_workspace_bytes(&key))?;
+            key.try_to_flat_shared().map_err(ExecError::from_vector)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let Some(rf) = RuntimeFilter::from_key_vectors_with_budget(
         probe_col_name,
@@ -898,11 +966,13 @@ fn try_build_existence_int_bitset(
         return Ok(None);
     }
 
+    let program = PreparedValue::new(memory_pool.as_ref());
+    let memory = KeyMemory::new(memory_pool.as_ref());
     let eval_batch_minmax = |b: &RowVector| -> BuildKeyStats {
         if b.active_rows() == 0 {
             return Ok(Some((None, i64::MAX, i64::MIN, 0)));
         }
-        let kv = eval_expr(build_key_expr, b)?;
+        let kv = memory.eval(b, || program.eval(build_key_expr, b, b.selection.as_ref()))?;
         if kv.data_type() != key_dt {
             return Ok(None);
         }
@@ -966,6 +1036,9 @@ fn try_build_existence_int_bitset(
             build_batch: empty_batch,
             right_col_map: None,
             index: Some(Lookup::empty_existence(total_active)),
+            probe_programs: Default::default(),
+            probe_pool: memory_pool.clone(),
+            residual: PreparedFilter::new(memory_pool.as_ref()),
             rf_reservation: Mutex::new(MemoryReservation::new(
                 memory_pool.clone(),
                 "RuntimeFilter",
@@ -1019,6 +1092,9 @@ fn try_build_existence_int_bitset(
             Arc::new(words),
             total_active,
         )),
+        probe_programs: Default::default(),
+        probe_pool: memory_pool.clone(),
+        residual: PreparedFilter::new(memory_pool.as_ref()),
         rf_reservation: Mutex::new(MemoryReservation::new(memory_pool.clone(), "RuntimeFilter")),
         rf_pool: memory_pool.clone(),
         build_key_col: None,
@@ -1226,7 +1302,7 @@ impl HashJoinTable {
             && right_output_indices == Some(&[])
             && build_key_exprs.len() == 1
             && !null_equals_null.first().copied().unwrap_or(false)
-            && let Some(table) = try_build_existence_int_bitset(
+            && let Some(table) = optional_build(try_build_existence_int_bitset(
                 &batches,
                 &build_schema,
                 &build_key_exprs[0],
@@ -1240,7 +1316,7 @@ impl HashJoinTable {
                 &metrics,
                 &mut reservation,
                 t0,
-            )?
+            ))?
         {
             let final_bytes = table.index.as_ref().map_or(0, Lookup::approx_memory_bytes);
             drop(batches);
@@ -1284,6 +1360,26 @@ impl HashJoinTable {
         } else {
             0
         };
+        // Only original allocations can offset the Grace loan. Fresh computed
+        // buffers must not hide unrelated pinned input of the same size.
+        let mut pinned = TableMap::default();
+        if reservation.retains_input()
+            && (build_key_exprs
+                .iter()
+                .any(|e| !matches!(e, Expr::Column { .. }))
+                || batches.iter().any(|batch| {
+                    batch
+                        .columns
+                        .iter()
+                        .any(|v| !matches!(v.as_ref(), Vector::Flat(_)))
+                }))
+        {
+            for batch in &batches {
+                batch.visit_allocations(|id, bytes| {
+                    pinned.insert(id, bytes);
+                });
+            }
+        }
         let compacted = {
             let _phase = goose_ir::timeline::phase("compact input");
             compact_batches_fast(batches, drivers)
@@ -1332,24 +1428,73 @@ impl HashJoinTable {
             let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
             let pool = MorselThreadPool::global();
             let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
-            for (ki, ke) in build_key_exprs.iter().enumerate() {
-                if key_ordinals[ki].is_some() {
-                    continue;
-                }
-                let vec = if compacted.len() == 1 {
-                    eval_expr(ke, &compacted[0])?
+            let computed = key_ordinals
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| slot.is_none().then_some(i))
+                .collect::<Vec<_>>();
+            let mut seen = goose_ir::hash::TableSet::default();
+            for batch in &compacted {
+                batch.visit_allocations(|id, _| {
+                    seen.insert(id);
+                });
+            }
+            let keys =
+                KeyPrograms::new(build_key_exprs, &build_schema).with_pool(memory_pool.as_ref());
+            // With a pool, admit each concatenated key before evaluating the next.
+            let mut shared = if memory_pool.is_none()
+                && computed.len() == build_key_exprs.len()
+                && let Some(program) = keys.shared_for_batches(build_key_exprs, &compacted)?
+            {
+                Some(
+                    pool.map(compacted.len(), key_drivers, |i| {
+                        program
+                            .eval_checked_active(&compacted[i], None)
+                            .map(Vec::into_iter)
+                    })
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?,
+                )
+            } else {
+                None
+            };
+            for ki in computed {
+                let memory = KeyMemory::new(memory_pool.as_ref());
+                let mut parts = if let Some(rows) = &mut shared {
+                    rows.iter_mut()
+                        .map(|row| row.next().expect("one output per key"))
+                        .collect()
                 } else {
-                    let parts = pool
-                        .map(compacted.len(), key_drivers, |i| {
-                            eval_expr(ke, &compacted[i])
+                    pool.map(compacted.len(), key_drivers, |i| {
+                        memory.eval(&compacted[i], || {
+                            keys.eval_one(ki, &build_key_exprs[ki], &compacted[i])
                         })
-                        .into_iter()
-                        .collect::<Result<Vec<_>, _>>()?;
+                    })
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?
+                };
+                let vec = if parts.len() == 1 {
+                    parts.pop().unwrap()
+                } else {
                     let dt = parts[0].data_type();
+                    let workspace = estimate_column_concat_bytes(&dt, &parts, n);
+                    memory.charge.lock().try_grow(workspace)?;
                     let refs: Vec<&Vector> = parts.iter().map(|v| v.as_ref()).collect();
                     Arc::new(concat_column_fast(&dt, &refs, n, drivers)?)
                 };
-                pre_eval_bytes = pre_eval_bytes.saturating_add(deduplicated_vector_bytes([&vec]));
+                drop(parts);
+                let mut charge = memory.charge.into_inner();
+                let held = charge.bytes();
+                reservation
+                    .reservation
+                    .as_mut()
+                    .expect("build charge")
+                    .take_charge(&mut charge, held)?;
+                vec.visit_allocations(&mut |id, bytes| {
+                    if seen.insert(id) {
+                        pre_eval_bytes = pre_eval_bytes.saturating_add(bytes);
+                    }
+                });
                 reservation.resize(
                     input_bytes
                         .saturating_add(compacted_extra_bytes)
@@ -1501,13 +1646,33 @@ impl HashJoinTable {
         let payload_bytes = build_batch
             .approx_memory_bytes()
             .saturating_add(matched_bytes);
-        let extra_key_bytes =
-            deduplicated_vector_bytes(extra_key_map.values().chain(pre_eval_keys.iter().flatten()));
+        let mut payload_ids = goose_ir::hash::TableSet::default();
+        let computed_keys = pre_eval_keys.iter().any(Option::is_some);
+        if computed_keys || !pinned.is_empty() {
+            build_batch.visit_allocations(|id, _| {
+                payload_ids.insert(id);
+            });
+        }
+        let mut seen = payload_ids.clone();
+        let mut extra_key_bytes = 0usize;
+        for key in extra_key_map.values().chain(pre_eval_keys.iter().flatten()) {
+            key.visit_allocations(&mut |id, bytes| {
+                if seen.insert(id) {
+                    extra_key_bytes = extra_key_bytes.saturating_add(bytes);
+                }
+            });
+        }
         // When the caller retains `batches` for Grace-spill fallback, input buffers not shared
         // with `build_batch` / `extra_key_map` remain pinned in RAM through
         // `Lookup::build_reserved`.
-        let pinned_input_bytes = if !reservation.retains_input() {
+        let mut pinned_input_bytes = if !reservation.retains_input() {
             0
+        } else if !pinned.is_empty() {
+            pinned
+                .iter()
+                .filter(|(id, _)| !seen.contains(*id))
+                .map(|(_, bytes)| *bytes)
+                .sum()
         } else if num_batches == 1 && !needs_compact {
             let reused =
                 deduplicated_vector_bytes(build_batch.columns.iter().chain(extra_key_map.values()));
@@ -1541,6 +1706,9 @@ impl HashJoinTable {
                 build_batch,
                 right_col_map,
                 index: None,
+                probe_programs: Default::default(),
+                probe_pool: memory_pool.clone(),
+                residual: PreparedFilter::new(memory_pool.as_ref()),
                 rf_reservation: Mutex::new(MemoryReservation::new(
                     memory_pool.clone(),
                     "RuntimeFilter",
@@ -1575,10 +1743,40 @@ impl HashJoinTable {
             }
         }
         drop(extra_key_map);
+        let mut shared = 0usize;
         let lookup = {
             let _phase = goose_ir::timeline::phase("construct lookup");
+            let mut live = pinned_input_bytes
+                .saturating_add(payload_bytes)
+                .saturating_add(extra_key_bytes);
+            let mut keys = Vec::with_capacity(build_keys.len());
+            for key in build_keys {
+                live = live.saturating_add(crate::operators::window::flatten_workspace_bytes(&key));
+                reservation.resize(live)?;
+                keys.push(key.try_to_flat_shared().map_err(ExecError::from_vector)?);
+            }
+            // Flattening can discard the key's dictionary while the caller
+            // still holds it for Grace fallback. Only final allocations offset the loan.
+            if !pinned.is_empty() {
+                pinned.retain(|id, _| !payload_ids.contains(id));
+                for key in &keys {
+                    key.visit_allocations(&mut |id, _| {
+                        pinned.remove(&id);
+                    });
+                }
+                pinned_input_bytes = pinned.values().sum();
+            }
+            if computed_keys {
+                for key in &keys {
+                    key.visit_allocations(&mut |id, bytes| {
+                        if payload_ids.remove(&id) {
+                            shared = shared.saturating_add(bytes);
+                        }
+                    });
+                }
+            }
             Lookup::build_reserved(
-                build_keys.into_iter().map(|v| v.to_flat()).collect(),
+                keys,
                 n,
                 drivers,
                 max_direct_bytes,
@@ -1587,7 +1785,7 @@ impl HashJoinTable {
                     reservation.resize(
                         pinned_input_bytes
                             .saturating_add(payload_bytes)
-                            .saturating_add(bytes),
+                            .saturating_add(bytes.saturating_sub(shared)),
                     )
                 },
             )?
@@ -1599,7 +1797,11 @@ impl HashJoinTable {
         let total_table_bytes = build_batch
             .approx_memory_bytes()
             .saturating_add(matched_bytes)
-            .saturating_add(index.as_ref().map_or(0, Lookup::approx_memory_bytes));
+            .saturating_add(
+                index
+                    .as_ref()
+                    .map_or(0, |i| i.approx_memory_bytes().saturating_sub(shared)),
+            );
         let reservation = reservation.finish(total_table_bytes)?;
         if flow_build_bytes != 0 {
             metrics.add_bytes_in(flow_build_bytes);
@@ -1609,6 +1811,9 @@ impl HashJoinTable {
         Ok(Self {
             build_batch,
             right_col_map,
+            probe_programs: Default::default(),
+            probe_pool: memory_pool.clone(),
+            residual: PreparedFilter::new(memory_pool.as_ref()),
             rf_reservation: Mutex::new(MemoryReservation::new(
                 memory_pool.clone(),
                 "RuntimeFilter",
@@ -1718,7 +1923,7 @@ impl HashJoinTable {
                 DataType::TimestampMicros | DataType::Decimal(..)
             )
         {
-            return try_build_typed_exact_rf(
+            let result = optional_build(try_build_typed_exact_rf(
                 batches,
                 build_key_expr,
                 join_type,
@@ -1726,7 +1931,11 @@ impl HashJoinTable {
                 estimated_selectivity,
                 metrics,
                 charge,
-            );
+            ))?;
+            if result.is_none() {
+                charge.clear();
+            }
+            return Ok(result);
         }
         if !matches!(join_type, JoinType::Inner | JoinType::LeftSemi)
             || !matches!(
@@ -1748,11 +1957,13 @@ impl HashJoinTable {
         let probe_is_i32 = matches!(probe_col_type, DataType::Int32 | DataType::Date32);
         let check_unique = join_type == JoinType::Inner;
 
+        let program = PreparedValue::new(charge.pool());
+        let memory = KeyMemory::new(charge.pool());
         let eval_batch_minmax = |b: &RowVector| -> BuildKeyStats {
             if b.active_rows() == 0 {
                 return Ok(Some((None, i64::MAX, i64::MIN, 0)));
             }
-            let kv = eval_expr(build_key_expr, b)?;
+            let kv = memory.eval(b, || program.eval(build_key_expr, b, b.selection.as_ref()))?;
             if (kv.data_type() == DataType::Date32) != (*probe_col_type == DataType::Date32)
                 || !matches!(
                     kv.data_type(),
@@ -1801,7 +2012,7 @@ impl HashJoinTable {
         let mut max_k = i64::MIN;
         let mut valid_cnt = 0usize;
         for (bi, stat) in batch_stats.into_iter().enumerate() {
-            let Some((kv, lo, hi, cnt)) = stat? else {
+            let Some((kv, lo, hi, cnt)) = optional_build(stat)? else {
                 return Ok(None);
             };
             if cnt > 0 {
@@ -1999,6 +2210,39 @@ mod tests {
     use goose_vector::StringViewBuilder;
 
     use super::*;
+
+    #[test]
+    fn concat_budget_distinguishes_owned_broadcasts_and_shared_codes() {
+        let values = Arc::new(Vector::new_constant(
+            ScalarValue::Variant(goose_ir::VariantValue::string(&"v".repeat(1 << 20)).unwrap()),
+            1,
+        ));
+        for value in [
+            values.clone(),
+            Arc::new(Vector::new_constant(
+                ScalarValue::Utf8("s".repeat(1 << 20)),
+                1,
+            )),
+            Arc::new(Vector::new_constant(
+                ScalarValue::Binary(vec![0; 1 << 20]),
+                1,
+            )),
+        ] {
+            let bytes = estimate_column_concat_bytes(
+                &value.data_type(),
+                &[value.clone(), value.clone()],
+                2,
+            );
+            assert!(bytes >= 1 << 20);
+        }
+        let dict = Arc::new(Vector::Dictionary(DictionaryVector {
+            values,
+            indices: AlignedBuffer::new_filled(0, 4096),
+            nulls: None,
+        }));
+        let bytes = estimate_column_concat_bytes(&DataType::Variant, &[dict.clone(), dict], 8192);
+        assert!((32768..=33792).contains(&bytes));
+    }
 
     fn assert_vectors_bit_identical(actual: &Vector, expected: &Vector) {
         assert_eq!(actual.len(), expected.len());

@@ -356,7 +356,7 @@ pub(super) fn rank_complete_groups(
         let GlobalSinkResult::AggStates(parts) = pipe.sink_result else {
             unreachable!()
         };
-        let order = Arc::new(sorts.to_vec());
+        let order = crate::operators::sort::SortPrograms::new(Arc::new(sorts.to_vec()));
         let make_heap = || super::pipeline::topn_state(fetch, &output, &order, &metrics, ctx);
         let heaps = parking_lot::Mutex::new(vec![make_heap()]);
         // Completed radix partitions are independent. The union of their

@@ -83,6 +83,8 @@ pub(super) fn build(
                 continue;
             }
             let mut values = Vec::with_capacity(probe.num_batches());
+            let key_program =
+                crate::operators::exchange::PreparedValue::new(ctx.memory_pool.as_ref());
             let evaluated = probe.visit_batches(ctx.memory_pool.as_ref(), |batch| {
                 ctx.check_cancelled()?;
                 let key = if let Some(slot) = slot {
@@ -94,7 +96,7 @@ pub(super) fn build(
                         _ => column.to_flat(),
                     }
                 } else {
-                    crate::expr_eval::eval_expr(l, &batch.compact())?.to_flat()
+                    key_program.eval(l, &batch.compact(), None)?.to_flat()
                 };
                 values.push(key);
                 Ok(())

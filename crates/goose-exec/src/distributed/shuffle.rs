@@ -124,6 +124,7 @@ pub(crate) struct StreamingShuffle<'a> {
     outbox: &'a Outbox,
     pool: &'a Arc<MemoryPool>,
     remote: Vec<usize>,
+    partitioning: crate::operators::exchange::CompiledPartitioning<'a>,
     round_robin: AtomicUsize,
     bucket_digest: Vec<AtomicU64>,
     bucket_rows: Vec<AtomicU64>,
@@ -447,6 +448,10 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             cancelled,
             failed,
             error,
+            partitioning: crate::operators::exchange::CompiledPartitioning::new(
+                &exchange.partitioning,
+            )
+            .with_pool(Some(transport.pool)),
             round_robin: 0.into(),
             bucket_digest: (0..num_buckets).map(|_| AtomicU64::new(0)).collect(),
             bucket_rows,

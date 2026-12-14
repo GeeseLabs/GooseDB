@@ -39,13 +39,14 @@ use crate::engine::execute_node;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::steps::coerce_join_key;
+use crate::engine::steps::join_keys;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::SharedSlabs;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::JoinKeys;
 use crate::operators::hash_join::spill::GraceBuildCollector;
 use crate::operators::hash_join::spill::GraceBuildOutcome;
 use crate::operators::hash_join::spill::GracePartitionWriters;
@@ -59,6 +60,7 @@ use crate::pool::MorselThreadPool;
 pub(super) enum BuiltJoin {
     Full {
         table: Arc<HashJoinTable>,
+        probe_keys: JoinKeys,
         right_profile: ExecutionProfileNode,
         filters: Vec<RuntimeFilter>,
         independent_build: bool,
@@ -77,8 +79,8 @@ pub(super) struct GraceSpilledJoin {
     build_readers: Vec<Option<Box<dyn SpillFileReader>>>,
     metrics: Arc<OperatorMetrics>,
     right_profile: ExecutionProfileNode,
-    probe_keys: Vec<Expr>,
-    build_keys: Vec<Expr>,
+    probe_keys: JoinKeys,
+    build_keys: JoinKeys,
 }
 
 pub(super) enum GraceProbeInput<'a> {
@@ -160,10 +162,13 @@ pub(super) fn build_one_join(
     }
     let left_schema = left.schema();
     let right_schema = right.schema();
-    let (probe_keys, build_keys): (Vec<Expr>, Vec<Expr>) = on
-        .iter()
-        .map(|(l, r)| coerce_join_key(l, &left_schema, r, &right_schema))
-        .unzip();
+    let (probe_keys, build_keys) = join_keys(
+        on,
+        &left_schema,
+        &right_schema,
+        filter.as_ref(),
+        ctx.memory_pool.as_ref(),
+    )?;
     let right_output_indices = if filter.is_none() {
         if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
             Some(&[][..])
@@ -321,10 +326,11 @@ pub(super) fn build_one_join(
                     batches,
                     writers,
                     reservation,
+                    scratch,
                 } => (
                     batches,
                     right_pipe.profile,
-                    Some(writers),
+                    Some((writers, scratch)),
                     Some(reservation),
                 ),
             }
@@ -398,6 +404,7 @@ pub(super) fn build_one_join(
         Ok(table) => {
             drop(build_batches);
             drop(input_charge);
+            drop(grace_writers);
             table
         }
         Err(err)
@@ -405,36 +412,22 @@ pub(super) fn build_one_join(
                 && grace_writers.is_some()
                 && retain_for_grace =>
         {
-            let writers = grace_writers.expect("grace writers present");
-            let mut donor = input_charge.take().expect("charged Grace build");
-            // Convert the collector's deduplicated charge to per-batch leases before
-            // any worker drops a batch. Shared slabs stay charged through their last use.
-            let mut pending = Vec::with_capacity(build_batches.len());
-            for batch in build_batches {
-                let mut slabs = SharedSlabs::default();
-                batch.visit_allocations(|id, bytes| {
-                    slabs.insert((id, bytes), bytes);
-                });
-                let mut lease = MemoryReservation::new(donor.pool().cloned(), "GraceBuildDrain");
-                let private = size_of::<RowVector>()
-                    + batch.columns.capacity() * size_of::<Arc<goose_vector::Vector>>();
-                lease.charge_batch(private, slabs, Some(&mut donor))?;
-                pending.push(Mutex::new(Some((batch, lease))));
-            }
-            drop(donor);
-            MorselThreadPool::global()
-                .map(pending.len(), ctx.config.num_drivers, |i| {
-                    ctx.check_cancelled()?;
-                    let (batch, _lease) = pending[i].lock().take().expect("batch claimed once");
-                    writers.write_batch(batch)
-                })
-                .into_iter()
-                .collect::<exn::Result<(), _>>()?;
+            let (writers, scratch) = grace_writers.expect("grace writers present");
+            writers.validate_batches(build_batches.iter(), &|| ctx.check_cancelled())?;
+            drain_grace_build(
+                &writers,
+                build_batches,
+                input_charge.take().expect("charged Grace build"),
+                scratch,
+                ctx.config.num_drivers,
+                &|| ctx.check_cancelled(),
+            )?;
             let build_readers = writers.finish()?;
             return finish_spill(build_readers, right_prof);
         }
         Err(err) => return Err(err),
     };
+    ht.set_probe_pool(ctx.memory_pool.as_ref());
     let filters = {
         let _flow_op = crate::flow::enter_op(&join_metrics);
         collect_join_advisory_filters(&ht, right, on.len() > 1, spec, scan_proj_schema, ctx)
@@ -451,24 +444,84 @@ pub(super) fn build_one_join(
     }
     Ok(BuiltJoin::Full {
         table: Arc::new(ht),
+        probe_keys,
         right_profile: right_prof,
         filters,
         independent_build,
     })
 }
 
+fn drain_grace_build(
+    writers: &GracePartitionWriters,
+    build_batches: Vec<RowVector>,
+    mut donor: MemoryReservation,
+    scratch: MemoryReservation,
+    drivers: usize,
+    check: &(dyn Fn() -> exn::Result<(), ExecError> + Sync),
+) -> exn::Result<(), ExecError> {
+    // Convert the collector's deduplicated charge to per-batch leases before
+    // any worker drops a batch. Shared slabs stay charged through their last use.
+    let mut pending = Vec::with_capacity(build_batches.len());
+    for batch in build_batches {
+        let mut slabs = SharedSlabs::default();
+        batch.visit_allocations(|id, bytes| {
+            slabs.insert((id, bytes), bytes);
+        });
+        let mut lease = MemoryReservation::new(donor.pool().cloned(), "GraceBuildDrain");
+        let private = size_of::<RowVector>()
+            + batch.columns.capacity() * size_of::<Arc<goose_vector::Vector>>();
+        lease.charge_batch(private, slabs, Some(&mut donor))?;
+        pending.push(Mutex::new(Some((batch, lease))));
+    }
+    let drain_pool = donor.pool().cloned();
+    drop(donor);
+    // Driver zero inherits the collector's permit. Each additional
+    // driver must own its minimum workspace before anyone starts.
+    let mut permits = vec![Mutex::new(scratch)];
+    // A permit covers partitioning. The data-dependent peak of a computed
+    // key cannot be prepaid for multiple drivers sharing a bounded pool.
+    let drain_drivers =
+        if writers.computed_keys() && drain_pool.as_ref().is_some_and(|pool| pool.is_bounded()) {
+            1
+        } else {
+            drivers.min(pending.len())
+        };
+    for _ in 1..drain_drivers {
+        let mut permit = MemoryReservation::new(drain_pool.clone(), "Grace partition scratch");
+        match permit.try_grow(writers.min_slice_scratch()) {
+            Ok(()) => permits.push(Mutex::new(permit)),
+            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => break,
+            Err(err) => return Err(err),
+        }
+    }
+    let drivers = permits.len();
+    MorselThreadPool::global()
+        .map(drivers, drivers, |driver| {
+            let mut permit = permits[driver].lock();
+            for slot in pending.iter().skip(driver).step_by(drivers) {
+                check()?;
+                let (batch, _lease) = slot.lock().take().expect("batch claimed once");
+                writers.write_batch_with_budget(batch, check, &mut permit)?;
+            }
+            Ok(())
+        })
+        .into_iter()
+        .collect::<exn::Result<(), ExecError>>()?;
+    drop(permits);
+    Ok(())
+}
+
 pub(super) fn full_join_step(
     node: &PhysicalPlan,
     table: Arc<HashJoinTable>,
+    probe_keys: JoinKeys,
     right_profile: ExecutionProfileNode,
     ctx: &ExecutionContext<'_>,
     filtered: Option<bool>,
 ) -> StreamStep {
     let PhysicalPlan::HashJoin {
         left,
-        right,
         join_type,
-        on,
         filter,
         schema,
         output_projection,
@@ -478,11 +531,6 @@ pub(super) fn full_join_step(
         unreachable!()
     };
     let left_schema = left.schema();
-    let right_schema = right.schema();
-    let probe_keys: Vec<Expr> = on
-        .iter()
-        .map(|(l, r)| coerce_join_key(l, &left_schema, r, &right_schema).0)
-        .collect();
     StreamStep::HashJoinProbe {
         table,
         probe_keys,
@@ -531,11 +579,19 @@ pub(super) fn attach_built_join<'plan>(
     match built {
         BuiltJoin::Full {
             table,
+            probe_keys,
             right_profile,
             ..
         } => Ok((
             source,
-            Some(full_join_step(node, table, right_profile, ctx, filtered)),
+            Some(full_join_step(
+                node,
+                table,
+                probe_keys,
+                right_profile,
+                ctx,
+                filtered,
+            )),
         )),
         BuiltJoin::GraceSpilled(spilled) => {
             let probe = GraceProbeInput::Decomposed(Box::new(source), std::mem::take(probe_steps));
@@ -580,7 +636,8 @@ pub(super) fn execute_grace_join_step(
             0,
             spilled.build_readers.len(),
         )
-        .with_memory_pool(ctx.memory_pool.clone()),
+        .with_memory_pool(ctx.memory_pool.clone())
+        .with_drivers(ctx.config.num_drivers),
     );
     let left_pipe = match probe_input {
         GraceProbeInput::Plan(plan, mut filters) => {
@@ -653,6 +710,50 @@ mod tests {
     use crate::operators::hash_agg::HashAggExec;
     use crate::operators::hash_agg::HashAggMode;
     use crate::operators::hash_agg::spill::AggSpillCoordinator;
+
+    #[test]
+    fn computed_grace_drain_leaves_room_for_repeat_output() {
+        let pool = MemoryPool::new(1 << 20);
+        let collector = GraceBuildCollector::new(
+            vec![goose_ir::scalar_fn(
+                goose_ir::ScalarFunc::Repeat,
+                vec![col("s"), goose_ir::lit(409600_i64)],
+            )],
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+            OperatorMetrics::new_arc(),
+            Some(pool.clone()),
+            2,
+            2,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        for s in ["a", "b"] {
+            let input =
+                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(s.into())]).unwrap();
+            collector
+                .ingest_batch(RowVector::new(schema.clone(), vec![Arc::new(input)]).unwrap())
+                .unwrap();
+        }
+        let GraceBuildOutcome::InMemory {
+            batches,
+            writers,
+            reservation,
+            scratch,
+        } = collector.into_outcome().unwrap()
+        else {
+            panic!("expected two buffered batches");
+        };
+        assert_eq!(batches.len(), 2);
+        drain_grace_build(&writers, batches, reservation, scratch, 2, &|| Ok(())).unwrap();
+        let mut rows = 0;
+        for reader in writers.finish().unwrap().into_iter().flatten() {
+            for index in 0..reader.num_batches() {
+                rows += reader.read_batch(index).unwrap().num_rows;
+            }
+        }
+        assert_eq!(rows, 2);
+        assert!(pool.peak_bytes() <= pool.limit_bytes());
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 
     #[test]
     fn aggregate_sink_flush_releases_partition_staging() {

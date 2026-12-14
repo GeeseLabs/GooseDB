@@ -16,6 +16,9 @@
 
 use super::*;
 
+// Hash, permutation and optional selection index per staged row.
+const SCATTER_ROW_BYTES: usize = size_of::<u64>() + 2 * size_of::<u32>();
+
 pub(super) fn check_shuffle(
     cancelled: &AtomicBool,
     failed: &AtomicBool,
@@ -141,7 +144,7 @@ impl DriverShuffleWriter<'_> {
             let standalone_decoded = batch.decoded_bytes();
             let standalone_workspace = standalone_decoded
                 .saturating_mul(3)
-                .saturating_add(rows.saturating_mul(16));
+                .saturating_add(rows.saturating_mul(SCATTER_ROW_BYTES));
             let standalone_bytes = approx_mem.saturating_add(standalone_workspace);
             if standalone_bytes > limit.min(4 * COMMITTED_CHUNK_TARGET_BYTES)
                 && standalone_workspace < limit
@@ -241,7 +244,7 @@ impl DriverShuffleWriter<'_> {
             }
             let next_workspace = effective_decoded
                 .saturating_mul(3)
-                .saturating_add(next_rows.saturating_mul(16));
+                .saturating_add(next_rows.saturating_mul(SCATTER_ROW_BYTES));
             let next_private = scatter_private.saturating_add(batch_priv);
             let next_charge_private = next_private.saturating_add(next_workspace);
             let mut next_slabs = scatter_slabs.clone();
@@ -438,17 +441,25 @@ impl DriverShuffleWriter<'_> {
             // A shared CTE without explicit repartitioning preserves its producer partition.
             self.push_bucket(s.producer_worker_id % s.num_buckets, b.into_compact())?;
         } else {
-            crate::operators::exchange::scatter_batch(
-                b,
-                &s.exchange.partitioning,
-                s.num_buckets,
-                &s.round_robin,
-                |bucket, rows| {
-                    self.push_bucket(bucket, rows)
-                        .map_err(|e| ExecError::from(e).into())
-                },
-            )
-            .map_err(|e| DistributedError::from_exec_value(&e))?;
+            // flush_scatter keeps the staged 16 bytes per row live through
+            // push_inner. Direct batches have no prepaid scatter workspace.
+            let prepaid = self
+                .scatter_charge
+                .bytes()
+                .min(b.active_rows().saturating_mul(SCATTER_ROW_BYTES));
+            s.partitioning
+                .scatter_batch_compiled(
+                    b,
+                    s.num_buckets,
+                    &s.round_robin,
+                    prepaid,
+                    &|| check_shuffle(s.cancelled, s.failed).map_err(|e| ExecError::from(e).into()),
+                    |bucket, rows| {
+                        self.push_bucket(bucket, rows)
+                            .map_err(|e| ExecError::from(e).into())
+                    },
+                )
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
         }
         Ok(())
     }

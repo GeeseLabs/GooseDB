@@ -194,6 +194,23 @@ impl RowVector {
         self.gather(indices, Vector::take_shared)
     }
 
+    /// Project and gather a recovery batch with one shared broadcast index buffer.
+    pub fn gather_selected(
+        &self,
+        columns: &[usize],
+        rows: &[u32],
+    ) -> exn::Result<Self, VectorError> {
+        let schema = self.schema.project(columns).map_err(VectorError::from)?;
+        let mut zeros = None;
+        let mut values = Vec::with_capacity(columns.len());
+        for &i in columns {
+            values.push(Arc::new(
+                self.column(i).gather_with_indices(rows, &mut zeros)?,
+            ));
+        }
+        Self::new_with_rows(Arc::new(schema), values, rows.len())
+    }
+
     fn gather(&self, indices: &[u32], take: fn(&Vector, &[u32]) -> Vector) -> Self {
         let columns = self
             .columns

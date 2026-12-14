@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use goose_function::BinaryOpEntry;
 use goose_function::ScalarFuncEntry;
 use goose_vector::AlignedBuffer;
@@ -21,6 +25,7 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::QueryDeadline;
 use goose_vector::StringViewBuilder;
+use goose_vector::eval_memory::EvalScratchGuard;
 use goose_vector::select_boolean;
 
 use super::dag::Block;
@@ -35,6 +40,7 @@ type Mask<'a> = Option<&'a SelectivityVector>;
 pub(super) struct Frame<'a> {
     pub(super) batch: &'a RowVector,
     pub(super) slots: Option<&'a [usize]>,
+    pub(super) preserve_dictionaries: bool,
 }
 
 impl<'a> Frame<'a> {
@@ -48,12 +54,16 @@ impl<'a> Frame<'a> {
     }
 }
 
-fn column(input: &Value, ty: &DataType) -> Value {
+fn column(input: &Value, ty: &DataType) -> exn::Result<Value, ExecError> {
     let DataType::Decimal(precision, scale) = *ty else {
-        return input.clone();
+        return Ok(input.clone());
     };
-    match input.as_ref() {
+    Ok(match input.as_ref() {
         Vector::Flat(FlatVector::Int64 { values, nulls }) => {
+            goose_vector::eval_memory::try_reserve_eval_bytes(
+                values.len().saturating_mul(size_of::<i128>()),
+            )
+            .map_err(ExecError::from_vector)?;
             Arc::new(Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_fn(values.len(), |i| i128::from(values[i])),
                 precision,
@@ -72,12 +82,24 @@ fn column(input: &Value, ty: &DataType) -> Value {
         Vector::Dictionary(d) if d.values.data_type() == DataType::Int64 => {
             Arc::new(Vector::Dictionary(DictionaryVector {
                 indices: d.indices.clone(),
-                values: column(&d.values, ty),
+                values: column(&d.values, ty)?,
                 nulls: d.nulls.clone(),
             }))
         }
         _ => input.clone(),
+    })
+}
+
+pub(super) fn bitmap_bytes(len: usize) -> usize {
+    len.div_ceil(64) * size_of::<u64>()
+}
+
+pub(super) fn selection_alloc(sel: &SelectivityVector) -> Option<(usize, usize)> {
+    let mut info = None;
+    if let Some(bm) = sel.bitmap() {
+        bm.visit_allocation(&mut |ptr, n| info = Some((ptr, n)));
     }
+    info
 }
 
 fn binary(
@@ -90,26 +112,269 @@ fn binary(
     (entry.eval)(entry.op, l, r, active, ty).map_err(ExecError::from_function)
 }
 
+fn logical_decode_bytes(v: &Vector, bits: usize) -> usize {
+    match v {
+        Vector::Constant(c) => bits * (1 + usize::from(c.value.is_null())),
+        _ => v.dictionary_decode_bytes(bits),
+    }
+}
+
 fn scalar(
     entry: &ScalarFuncEntry,
     args: &[Value],
     active: Mask<'_>,
     ty: &DataType,
     n: usize,
+    preserve_dictionaries: bool,
 ) -> exn::Result<Vector, ExecError> {
     let refs: Vec<_> = args.iter().map(Arc::as_ref).collect();
-    let out = (entry.eval)(&refs, active, ty, n).map_err(ExecError::from_function)?;
-    if matches!(&out, Vector::Constant(c) if !c.value.is_null()) {
-        return out
+    if let [Vector::Dictionary(dict), rest @ ..] = refs.as_slice()
+        && let Some(out) = if preserve_dictionaries {
+            entry.eval_dictionary_any_density(dict, rest, active, ty)
+        } else {
+            entry.eval_dictionary(dict, rest, active, ty)
+        }
+        .map_err(ExecError::from_function)?
+    {
+        return Ok(out);
+    }
+    // Only kernels which materialize dictionary lanes need decode scratch.
+    // LENGTH and case conversion read the original lanes even on dense fallback.
+    let mut decoded = EvalScratchGuard::default();
+    if goose_vector::eval_memory::is_active()
+        && !active.is_some_and(SelectivityVector::is_empty_selection)
+    {
+        use ScalarFunc::*;
+        let flatten = match entry.func {
+            Hex | Round => true,
+            Abs => !ty.is_unsigned_integer(),
+            ExtractYear => active.is_none() && refs[0].data_type() == DataType::Date32,
+            ParseJson | TryParseJson => {
+                refs[0].data_type() == DataType::Utf8 && refs[0].broadcast_value().is_none()
+            }
+            VariantTypeof | ArrayLength | ObjectKeys | IsNullValue => {
+                refs[0].broadcast_value().is_none()
+            }
+            _ => false,
+        };
+        if flatten {
+            for input in &refs {
+                decoded
+                    .try_reserve_additional(input.dictionary_decode_bytes(bitmap_bytes(n)))
+                    .map_err(ExecError::from_vector)?;
+            }
+        }
+    }
+    // String kernels can apply a selection internally. Defer that step for
+    // broadcasts until the scalar result tells us whether codes are needed.
+    let variable_mask = ty.is_variable_width()
+        && entry.func != ScalarFunc::NullIf
+        && active.is_some_and(|m| !m.is_all_selected() && !m.is_empty_selection());
+    let defer_mask = variable_mask
+        && *ty != DataType::Variant
+        && refs.iter().all(|v| matches!(v, Vector::Constant(_)));
+    let kernel_active = if defer_mask { None } else { active };
+    let mut out = (entry.eval)(&refs, kernel_active, ty, n).map_err(ExecError::from_function)?;
+    let apply_mask = match &out {
+        Vector::Constant(c) => !c.value.is_null(),
+        _ => defer_mask,
+    };
+    if apply_mask {
+        if variable_mask {
+            goose_vector::eval_memory::try_reserve_eval_bytes(out.cast_workspace(ty, true))
+                .map_err(ExecError::from_vector)?;
+        }
+        out = out
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
-            .map_err(ExecError::from_vector);
+            .map_err(ExecError::from_vector)?;
     }
     Ok(out)
+}
+
+struct RunRollback {
+    mark: usize,
+    armed: bool,
+}
+
+impl RunRollback {
+    fn enter() -> Self {
+        Self {
+            mark: goose_vector::eval_memory::held_bytes(),
+            armed: goose_vector::eval_memory::is_active(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RunRollback {
+    fn drop(&mut self) {
+        if self.armed {
+            let now = goose_vector::eval_memory::held_bytes();
+            goose_vector::eval_memory::release_eval_bytes(now.saturating_sub(self.mark));
+        }
+    }
+}
+
+#[derive(Default)]
+struct SlotCharge {
+    allocs: Vec<usize>,
+    orphan: usize,
+    scratch: EvalScratchGuard,
+}
+
+struct LiveAllocations {
+    external: HashSet<usize>,
+    // Allocation id -> (number of live slots, share of the original charge).
+    live: HashMap<usize, (usize, usize)>,
+    scratch: EvalScratchGuard,
+}
+
+impl LiveAllocations {
+    // Include hash table control bytes, load factor and power-of-two rounding.
+    fn table_bytes<T>(entries: usize) -> usize {
+        if entries == 0 {
+            return 0;
+        }
+        let buckets = (entries * 8).div_ceil(7).max(4).next_power_of_two();
+        buckets * (size_of::<T>() + 1) + 16
+    }
+
+    fn new(
+        frame: Frame<'_>,
+        used_slots: &[usize],
+        active: Mask<'_>,
+    ) -> exn::Result<Self, ExecError> {
+        let mask = active.and_then(SelectivityVector::bitmap);
+        let mut count = usize::from(mask.is_some());
+        for &slot in used_slots {
+            frame.column(slot).visit_allocations(&mut |_, _| count += 1);
+        }
+        let mut scratch = EvalScratchGuard::default();
+        scratch
+            .try_reserve_total(Self::table_bytes::<usize>(count))
+            .map_err(ExecError::from_vector)?;
+        let mut external = HashSet::with_capacity(count);
+        if let Some(mask) = mask {
+            mask.visit_allocation(&mut |id, _| {
+                external.insert(id);
+            });
+        }
+        for &slot in used_slots {
+            frame.column(slot).visit_allocations(&mut |id, _| {
+                external.insert(id);
+            });
+        }
+        Ok(Self {
+            external,
+            live: HashMap::new(),
+            scratch,
+        })
+    }
+
+    fn retain(
+        &mut self,
+        value: &Vector,
+        mut delta: usize,
+        fixed: Option<EvalScratchGuard>,
+    ) -> exn::Result<SlotCharge, ExecError> {
+        let mut charge = SlotCharge::default();
+        let outer = std::ptr::from_ref(value) as usize;
+        if self.external.contains(&outer) {
+            charge.orphan = delta;
+            return Ok(charge);
+        }
+        let mut count = 0;
+        value.visit_allocations(&mut |id, _| {
+            if id != outer && !self.external.contains(&id) {
+                count += 1;
+            }
+        });
+        let mut temp = EvalScratchGuard::default();
+        temp.try_reserve_total(
+            Self::table_bytes::<usize>(count) + count * size_of::<(usize, usize)>(),
+        )
+        .map_err(ExecError::from_vector)?;
+        charge
+            .scratch
+            .try_reserve_total(count * size_of::<usize>())
+            .map_err(ExecError::from_vector)?;
+        charge.allocs.reserve_exact(count);
+        let mut new = Vec::with_capacity(count);
+        let mut seen = HashSet::with_capacity(count);
+        value.visit_allocations(&mut |id, bytes| {
+            if id == outer || self.external.contains(&id) || !seen.insert(id) {
+                return;
+            }
+            charge.allocs.push(id);
+            if let Some((refs, _)) = self.live.get_mut(&id) {
+                *refs += 1;
+            } else {
+                new.push((id, bytes));
+            }
+        });
+        // Only transfer the portion of the fixed-width workspace that became
+        // new storage. Aliases and buffers metered by their builders already
+        // have an owner.
+        if let Some(mut fixed) = fixed {
+            let bytes = new
+                .iter()
+                .fold(0usize, |sum, (_, n)| sum.saturating_add(*n));
+            fixed
+                .try_resize(bytes.saturating_sub(delta))
+                .map_err(ExecError::from_vector)?;
+            fixed.transfer_to_scope();
+            delta = delta.max(bytes);
+        }
+        // Assign rounding residue to the largest buffer, never to a tiny shared index.
+        if let Some(&(largest, _)) = new.iter().max_by_key(|(_, bytes)| *bytes) {
+            let capacity = self.live.len() + new.len();
+            if capacity > self.live.capacity() {
+                self.scratch
+                    .try_reserve_total(
+                        Self::table_bytes::<usize>(self.external.capacity())
+                            + Self::table_bytes::<(usize, usize, usize)>(capacity),
+                    )
+                    .map_err(ExecError::from_vector)?;
+                self.live.reserve(new.len());
+            }
+            let total = new
+                .iter()
+                .map(|&(_, bytes)| bytes as u128)
+                .sum::<u128>()
+                .max(1);
+            let mut remaining = delta;
+            for (id, bytes) in new {
+                let share = (delta as u128 * bytes as u128 / total) as usize;
+                remaining -= share;
+                self.live.insert(id, (1, share));
+            }
+            self.live.get_mut(&largest).unwrap().1 += remaining;
+        } else {
+            charge.orphan = delta;
+        }
+        Ok(charge)
+    }
+
+    fn release(&mut self, charge: SlotCharge) -> usize {
+        let mut freed = charge.orphan;
+        for id in charge.allocs {
+            let (refs, _) = self.live.get_mut(&id).unwrap();
+            *refs -= 1;
+            if *refs == 0 {
+                freed += self.live.remove(&id).unwrap().1;
+            }
+        }
+        freed
+    }
 }
 
 struct Slot {
     remaining: u32,
     value: Option<Value>,
+    charge: SlotCharge,
 }
 
 impl Slot {
@@ -128,12 +393,47 @@ impl DagBlock {
         &self,
         batch: &RowVector,
         active: Mask<'_>,
+        preserve_dictionaries: bool,
     ) -> exn::Result<Vec<Value>, ExecError> {
-        self.run(Frame { batch, slots: None }, active)
+        let effective = resolve_active(batch, active)?;
+        let result = self.run(
+            Frame {
+                batch,
+                slots: None,
+                preserve_dictionaries,
+            },
+            effective.as_deref(),
+        );
+        // Slots borrow the resolved mask. An intersection is owned by this
+        // invocation and survives only if an output shares its validity.
+        if goose_vector::eval_memory::is_active()
+            && let Some(Cow::Owned(mask)) = effective
+            && let Some((ptr, bytes)) = selection_alloc(&mask)
+        {
+            let mut retained = false;
+            if let Ok(columns) = &result {
+                for column in columns {
+                    column.visit_allocations(&mut |id, _| retained |= id == ptr);
+                }
+            }
+            if !retained {
+                drop(mask);
+                goose_vector::eval_memory::release_eval_bytes(bytes);
+            }
+        }
+        result
     }
 
-    pub(super) fn one(&self, batch: &RowVector, active: Mask<'_>) -> exn::Result<Value, ExecError> {
-        self.value(Frame { batch, slots: None }, active)
+    pub(super) fn one(
+        &self,
+        batch: &RowVector,
+        active: Mask<'_>,
+        preserve_dictionaries: bool,
+    ) -> exn::Result<Value, ExecError> {
+        Ok(self
+            .eval(batch, active, preserve_dictionaries)?
+            .pop()
+            .expect("single expression block"))
     }
 
     pub(super) fn value(
@@ -153,18 +453,75 @@ impl DagBlock {
         frame: Frame<'_>,
         active: Mask<'_>,
     ) -> exn::Result<Vec<Value>, ExecError> {
+        // Declared before `slots`/`args` so on any error return, `slots` and `args` drop
+        // first and `rollback` releases all bytes reserved by this failed invocation.
+        let mut rollback = RunRollback::enter();
         let mut slots: Vec<Slot> = Vec::with_capacity(self.nodes.len());
         let mut args = Vec::new();
+        // Leaf-only blocks whose every node feeds an output never retire an
+        // intermediate slot, so tracking live allocations would only charge
+        // scratch overhead without ever freeing bytes mid-run.
+        let needs_live_tracking = rollback.armed
+            && self.nodes.iter().any(|n| {
+                !n.inputs.is_empty()
+                    || n.uses == 0
+                    || matches!(n.op.as_ref(), Op::ShortPrefixIn(..))
+            });
+        let mut allocations = needs_live_tracking
+            .then(|| LiveAllocations::new(frame, &self.used_slots, active))
+            .transpose()?;
         for node in &self.nodes {
-            args.extend(node.inputs.iter().map(|&id| slots[id].consume()));
-            let value = node.eval(frame, active, &mut args)?;
-            args.clear();
-            slots.push(Slot {
+            for &id in &node.inputs {
+                args.push(slots[id].consume());
+            }
+            let before = goose_vector::eval_memory::held_bytes();
+            let mut fixed = EvalScratchGuard::default();
+            let value = if allocations.is_some() {
+                node.eval_admitted(frame, active, &mut args, &mut fixed)?
+            } else {
+                node.eval(frame, active, &mut args)?
+            };
+            let mut slot = Slot {
                 remaining: node.uses,
                 value: Some(value),
-            });
+                charge: SlotCharge::default(),
+            };
+            if let Some(allocations) = &mut allocations {
+                // Register aliases before retiring inputs, even if a later node
+                // still has a use of the original slot.
+                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(before);
+                // NULLIF can retain a new validity bitmap on a borrowed string.
+                let metered = !node.output_type.is_variable_width()
+                    || node.is_nullif()
+                    || matches!(node.op.as_ref(), Op::Cast(_));
+                slot.charge = allocations.retain(
+                    slot.value.as_deref().unwrap(),
+                    delta,
+                    metered.then_some(fixed),
+                )?;
+                let mut freed = 0;
+                for (&id, arg) in node.inputs.iter().zip(args.drain(..)) {
+                    if slots[id].remaining == 0 {
+                        let mut charge = std::mem::take(&mut slots[id].charge);
+                        if Arc::strong_count(&arg) > 1 {
+                            slot.charge.orphan += std::mem::take(&mut charge.orphan);
+                        }
+                        freed += allocations.release(charge);
+                    }
+                }
+                if node.uses == 0 {
+                    slot.value = None;
+                    freed += allocations.release(std::mem::take(&mut slot.charge));
+                }
+                goose_vector::eval_memory::release_eval_bytes(freed);
+            } else {
+                args.clear();
+            }
+            slots.push(slot);
         }
-        Ok(self.outputs.iter().map(|&id| slots[id].consume()).collect())
+        let outputs = self.outputs.iter().map(|&id| slots[id].consume()).collect();
+        rollback.disarm();
+        Ok(outputs)
     }
 
     pub(super) fn on_rows(&self, frame: Frame<'_>, rows: &[u32]) -> exn::Result<Value, ExecError> {
@@ -172,25 +529,15 @@ impl DagBlock {
             return self.value(frame, None);
         }
         let indices: Vec<_> = self.used_slots.iter().map(|&i| frame.index(i)).collect();
-        let batch = RowVector::new_with_rows(
-            Arc::new(
-                frame
-                    .batch
-                    .schema
-                    .project(&indices)
-                    .map_err(ExecError::from)?,
-            ),
-            indices
-                .iter()
-                .map(|&i| Arc::new(frame.batch.column(i).take(rows)))
-                .collect(),
-            rows.len(),
-        )
-        .map_err(ExecError::from_vector)?;
+        let batch = frame
+            .batch
+            .gather_selected(&indices, rows)
+            .map_err(ExecError::from_vector)?;
         self.value(
             Frame {
                 batch: &batch,
                 slots: Some(&self.used_slots),
+                preserve_dictionaries: frame.preserve_dictionaries,
             },
             None,
         )
@@ -210,12 +557,21 @@ impl DagBlock {
             Err(err) if err.code.is_try_recoverable() => {}
             other => return other,
         }
+        let active_len = active.map_or(n, SelectivityVector::active_count);
+        let mut out_guard = goose_vector::eval_memory::EvalScratchGuard::default();
+        let workspace = active_len
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(n.saturating_mul(std::mem::size_of::<ScalarValue>()));
+        out_guard
+            .try_reserve_total(workspace)
+            .map_err(ExecError::from_vector)?;
         let rows = active.unwrap_or(&SelectivityVector::all(n)).to_indices();
         let mut out = vec![ScalarValue::Null(ty.clone()); n];
         self.recover(
             frame,
             &rows,
             &mut out,
+            &mut out_guard,
             QueryDeadline::current(),
             rows.len() == n,
         )?;
@@ -229,6 +585,7 @@ impl DagBlock {
         frame: Frame<'_>,
         rows: &[u32],
         out: &mut [ScalarValue],
+        out_guard: &mut goose_vector::eval_memory::EvalScratchGuard,
         deadline: QueryDeadline,
         known_failed: bool,
     ) -> exn::Result<(), ExecError> {
@@ -236,27 +593,296 @@ impl DagBlock {
             exn::bail!(ExecError::cancelled("Query deadline exceeded"));
         }
         if !known_failed {
+            let mark = goose_vector::eval_memory::held_bytes();
             match self.on_rows(frame, rows) {
                 Ok(values) => {
-                    for (i, &row) in rows.iter().enumerate() {
-                        out[row as usize] = values.get_scalar(i);
-                    }
+                    expr_eval::copy_try_rows(&values, rows, out, out_guard)?;
+                    drop(values);
+                    let now = goose_vector::eval_memory::held_bytes();
+                    goose_vector::eval_memory::release_eval_bytes(now.saturating_sub(mark));
                     return Ok(());
                 }
-                Err(err) if err.code.is_try_recoverable() => {}
+                Err(err) if err.code.is_try_recoverable() => {
+                    let now = goose_vector::eval_memory::held_bytes();
+                    goose_vector::eval_memory::release_eval_bytes(now.saturating_sub(mark));
+                }
                 Err(err) => return Err(err),
             }
         }
         if rows.len() > 1 {
             let (left, right) = rows.split_at(rows.len() / 2);
-            self.recover(frame, left, out, deadline, false)?;
-            self.recover(frame, right, out, deadline, false)?;
+            self.recover(frame, left, out, out_guard, deadline, false)?;
+            self.recover(frame, right, out, out_guard, deadline, false)?;
         }
         Ok(())
     }
 }
 
 impl DagNode {
+    fn is_nullif(&self) -> bool {
+        matches!(self.op.as_ref(), Op::ScalarFn(entry) if entry.func == ScalarFunc::NullIf)
+    }
+
+    fn eval_admitted(
+        &self,
+        frame: Frame<'_>,
+        active: Mask<'_>,
+        args: &mut Vec<Value>,
+        fixed: &mut EvalScratchGuard,
+    ) -> exn::Result<Value, ExecError> {
+        // Dictionary-vs-constant native arithmetic can evaluate on entries and reuse
+        // the existing codes, applying any partial active mask only to dictionary validity.
+        if let Op::Binary(entry) = self.op.as_ref()
+            && entry.op.is_arithmetic()
+            && let (Vector::Dictionary(dict), Vector::Constant(_))
+            | (Vector::Constant(_), Vector::Dictionary(dict)) =
+                (args[0].as_ref(), args[1].as_ref())
+            && matches!(dict.values.as_ref(), Vector::Flat(_))
+            && dict.values.len() < dict.indices.len()
+            && goose_ir::decimal::arithmetic_type(
+                &args[0].data_type(),
+                entry.op,
+                &args[1].data_type(),
+            )
+            .as_ref()
+                == Some(&self.output_type)
+        {
+            let entries = dict.values.len();
+            let bytes = entries
+                .saturating_mul(self.output_type.nominal_byte_width())
+                .saturating_add(bitmap_bytes(entries));
+            // Broadcasts stay scalar. A widening cast of the varying operand
+            // can coexist with the result. Fixed-point and integer division
+            // read native coefficients without a cast buffer.
+            let cast_entries = dict.values.data_type() != self.output_type
+                && !matches!(self.output_type, DataType::Decimal(..))
+                && !(entry.op == BinaryOp::Div && args.iter().all(|v| v.data_type().is_integer()));
+            let partial_mask_bytes =
+                if dict.nulls.is_some() && active.is_some_and(|m| !m.is_all_selected()) {
+                    bitmap_bytes(frame.batch.num_rows)
+                } else {
+                    0
+                };
+            let workspace = if cast_entries {
+                bytes.saturating_mul(2)
+            } else {
+                bytes
+            }
+            .saturating_add(partial_mask_bytes);
+            fixed
+                .try_resize(workspace)
+                .map_err(ExecError::from_vector)?;
+            if let Some(value) =
+                goose_vector::kernels::eval_dictionary_broadcast(&args[0], entry.op, &args[1])
+            {
+                let masked = if let Some(mask) = active
+                    .filter(|m| !m.is_all_selected())
+                    .and_then(SelectivityVector::bitmap)
+                {
+                    value
+                        .with_active_rows(Some(mask))
+                        .map_err(ExecError::from_vector)?
+                } else {
+                    value
+                };
+                return Ok(Arc::new(masked));
+            }
+            // An unused or inactive entry may fail. Admit dense evaluation before
+            // retrying on referenced rows, preserving their error order.
+        }
+        fixed
+            .try_resize(self.fixed_workspace(frame, active, args))
+            .map_err(ExecError::from_vector)?;
+        self.eval(frame, active, args)
+    }
+
+    // Dense primitive kernels allocate their data and validity directly.
+    // Nested blocks, gathers and variable-width builders admit their own
+    // storage. A borrowed column needs no workspace.
+    fn fixed_workspace(&self, frame: Frame<'_>, active: Mask<'_>, args: &[Value]) -> usize {
+        let ty = &self.output_type;
+        let n = frame.batch.num_rows;
+        let bits = bitmap_bytes(n);
+        let partial_active = active.is_some_and(|m| !m.is_all_selected());
+        if let Op::Cast(_) = self.op.as_ref() {
+            return if active.is_some_and(SelectivityVector::is_empty_selection) {
+                0
+            } else {
+                args[0].cast_workspace(ty, partial_active)
+            };
+        }
+        if ty.is_variable_width() && !self.is_nullif() {
+            return 0;
+        }
+        let all_constants = || {
+            args.iter()
+                .all(|v| matches!(v.as_ref(), Vector::Constant(_)))
+        };
+        match self.op.as_ref() {
+            Op::Literal(_) | Op::Column(_) | Op::Case { .. } | Op::Try(_) => return 0,
+            Op::NullIfValidity(_) if all_constants() => {
+                return bits * usize::from(partial_active);
+            }
+            Op::NullIfValidity(_) => return 3 * bits,
+            Op::Binary(entry) if entry.op.is_distinct_comparison() && all_constants() => {
+                return if partial_active { 2 * bits } else { 0 };
+            }
+            Op::IsNull(negated) => {
+                if !args[0].may_have_nulls() {
+                    return 0;
+                }
+                let borrowed = matches!(args[0].as_ref(), Vector::Flat(_));
+                return bits * (usize::from(!borrowed) + usize::from(!*negated));
+            }
+            // Lower and upper comparisons plus their conjunction, each
+            // with values and validity. A guard needs two selection masks.
+            Op::Between { .. } => return 6 * bits,
+            Op::Guard(..) => return 4 * bits,
+            Op::AdjustedDecimalProduct(_) => {
+                return n.saturating_mul(size_of::<i128>()).saturating_add(bits);
+            }
+            Op::LiteralIn(set) => return set.projection_workspace(&args[0], active),
+            Op::Coalesce(..) if !args[0].may_have_nulls() => {
+                return args[0].cast_workspace(ty, partial_active);
+            }
+            Op::InList(_) | Op::ShortPrefixIn(..) => return 2 * bits,
+            _ => {}
+        }
+        if self.is_nullif() && matches!(args[0].as_ref(), Vector::Constant(c) if c.value.is_null())
+        {
+            return 0;
+        }
+        if all_constants() {
+            return if !partial_active {
+                0
+            } else if *ty == DataType::Boolean {
+                bits
+            } else {
+                n.saturating_mul(size_of::<u32>())
+            };
+        }
+        if self.is_nullif() {
+            // Equality overlaps the keep mask. Nullable comparisons can
+            // also materialize validity before intersecting the two.
+            return bits * (2 + usize::from(args.iter().any(|v| v.may_have_nulls())));
+        }
+        let borrows_decimal_dictionary = |v: &Vector| -> bool {
+            match v {
+                Vector::Dictionary(d)
+                    if d.indices
+                        .as_slice()
+                        .iter()
+                        .all(|&idx| (idx as usize) < d.values.len()) =>
+                {
+                    match d.values.as_ref() {
+                        Vector::Flat(FlatVector::Decimal128 { .. }) => true,
+                        Vector::Flat(FlatVector::Int64 { .. }) => !partial_active,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        };
+        let data = if *ty == DataType::Boolean {
+            bits
+        } else {
+            n.saturating_mul(ty.nominal_byte_width())
+        };
+        let (out_nulls, decoded_operands) = match self.op.as_ref() {
+            Op::Binary(entry) if entry.op.is_arithmetic() || entry.op.is_bitwise() => {
+                let decimal = matches!(ty, DataType::Decimal(..));
+                // True division reads native integer coefficients. Integer DIV
+                // and the ordinary primitive kernels first cast to a common type.
+                let integer_division =
+                    entry.op == BinaryOp::Div && args.iter().all(|v| v.data_type().is_integer());
+                let native_division = matches!(entry.op, BinaryOp::IntDiv | BinaryOp::Div)
+                    && args
+                        .iter()
+                        .all(|v| goose_ir::decimal::parts(&v.data_type()).is_some());
+                let masked_cast = partial_active && !native_division;
+                // Sparse decimal evaluation converts integer inputs before
+                // running the fixed-point loop. Dense native kernels read
+                // coefficients directly, including integer division.
+                let decimal_cast = decimal
+                    && !native_division
+                    && (goose_ir::decimal::arithmetic_type(
+                        &args[0].data_type(),
+                        entry.op,
+                        &args[1].data_type(),
+                    )
+                    .as_ref()
+                        != Some(ty)
+                        || partial_active
+                            && (args
+                                .iter()
+                                .any(|v| matches!(v.as_ref(), Vector::Dictionary(_)))
+                                || active.is_some_and(|m| m.active_count() < n.div_ceil(2))));
+                let fused_div = entry.op == BinaryOp::Div
+                    && (!partial_active || native_division)
+                    && matches!(args[1].as_ref(), Vector::Constant(_))
+                    && matches!(args[0].as_ref(), Vector::Flat(FlatVector::Decimal128 { values, .. })
+                        if goose_vector::kernels::decimal_magnitude_bound(values.as_slice()) <= i64::MAX as u128);
+                let decoded = args
+                    .iter()
+                    .map(|v| {
+                        if decimal_cast && v.data_type().is_integer() {
+                            return if matches!(v.as_ref(), Vector::Constant(_)) {
+                                v.cast_workspace(ty, partial_active)
+                            } else {
+                                data.saturating_add(bits)
+                            };
+                        }
+                        if fused_div || (decimal && borrows_decimal_dictionary(v)) {
+                            return 0;
+                        }
+                        if decimal || integer_division || v.data_type() == *ty {
+                            return v.dictionary_decode_bytes(bits);
+                        }
+                        if matches!(v.as_ref(), Vector::Constant(_)) && !masked_cast {
+                            return 0;
+                        }
+                        let cast = v.cast_workspace(ty, masked_cast);
+                        // A cast that preserves codes must still be decoded at the
+                        // promoted width for the primitive slice loop.
+                        if matches!(v.as_ref(), Vector::Dictionary(d) if d.values.len() < n)
+                            || matches!(v.as_ref(), Vector::Constant(_))
+                        {
+                            cast.saturating_add(data).saturating_add(bits)
+                        } else {
+                            cast
+                        }
+                    })
+                    .fold(0usize, usize::saturating_add);
+                (bits, decoded)
+            }
+            Op::Binary(entry) if matches!(entry.op, BinaryOp::And | BinaryOp::Or) => {
+                let out_nulls = if partial_active || args.iter().any(|v| v.may_have_nulls()) {
+                    bits
+                } else {
+                    0
+                };
+                let decoded = args
+                    .iter()
+                    .map(|v| logical_decode_bytes(v, bits))
+                    .fold(0usize, usize::saturating_add);
+                (out_nulls, decoded)
+            }
+            Op::Unary(_) => {
+                let out_nulls =
+                    if *ty == DataType::Boolean && !partial_active && !args[0].may_have_nulls() {
+                        0
+                    } else {
+                        bits
+                    };
+                let decoded = args[0].dictionary_decode_bytes(bits);
+                (out_nulls, decoded)
+            }
+            _ => (bits, 0),
+        };
+        data.saturating_add(out_nulls)
+            .saturating_add(decoded_operands)
+    }
+
     fn eval(
         &self,
         frame: Frame<'_>,
@@ -267,8 +893,8 @@ impl DagNode {
         let ty = &self.output_type;
         let bitmap = active.and_then(SelectivityVector::bitmap);
         let result = match self.op.as_ref() {
-            Op::Column(i) => return Ok(column(frame.column(*i), ty)),
-            Op::Literal(v) => Vector::new_constant(v.clone(), n),
+            Op::Column(i) => return column(frame.column(*i), ty),
+            Op::Literal(v) => expr_eval::literal_vector(v, n)?,
             Op::Cast(try_cast) => {
                 let cast = if *try_cast {
                     goose_function::cast::eval_try_cast
@@ -282,6 +908,39 @@ impl DagNode {
             }
             Op::Binary(entry) => binary(entry, &args[0], &args[1], active, ty)?,
             Op::IsNull(negated) => goose_vector::eval_is_null(&args[0], *negated),
+            Op::NullIfValidity(negated) => {
+                let valid = if let (Vector::Constant(left), Vector::Constant(right)) =
+                    (args[0].as_ref(), args[1].as_ref())
+                {
+                    // Inactive rows are NULL. A non-null constant result
+                    // therefore has exactly the active mask as its validity.
+                    let is_null = left.value.is_null()
+                        || left
+                            .value
+                            .sql_partial_cmp(&right.value)
+                            .is_some_and(|o| o.is_eq());
+                    let Some(mask) = bitmap.filter(|_| !is_null) else {
+                        return Ok(Arc::new(Vector::new_constant(
+                            ScalarValue::Boolean(is_null != *negated),
+                            n,
+                        )));
+                    };
+                    mask.clone()
+                } else {
+                    let mut keep =
+                        goose_function::registry::nullif_keep(&args[0], &args[1], active)
+                            .map_err(ExecError::from_function)?;
+                    if let Some(valid) = args[0].null_bitmap() {
+                        keep = keep.intersect(&SelectivityVector::from_bitmap(valid));
+                    }
+                    keep.into_bitmap()
+                };
+                Vector::Flat(FlatVector::Boolean {
+                    values: if *negated { valid } else { valid.bitwise_not() },
+                    nulls: None,
+                    len: n,
+                })
+            }
             Op::Between { ge, le, and, not } => {
                 let lower = binary(ge, &args[0], &args[1], active, ty)?;
                 let upper = binary(le, &args[0], &args[2], active, ty)?;
@@ -292,7 +951,7 @@ impl DagNode {
                     out
                 }
             }
-            Op::ScalarFn(entry) => scalar(entry, args, active, ty, n)?,
+            Op::ScalarFn(entry) => scalar(entry, args, active, ty, n, frame.preserve_dictionaries)?,
             Op::VariantFieldPath(fields, text) => {
                 goose_function::variant::eval_variant_field_path(&args[0], fields, *text, active)
                     .map_err(ExecError::from_function)?
@@ -317,6 +976,17 @@ impl DagNode {
                 } else {
                     (input.as_ref(), &literal)
                 };
+                // The unfused adjustment stays live until multiplication finishes.
+                let mut intermediate = EvalScratchGuard::default();
+                let bytes = if matches!(input.as_ref(), Vector::Constant(_)) {
+                    input.cast_workspace(&a.inner_type, bitmap.is_some())
+                } else {
+                    n.saturating_mul(a.inner_type.nominal_byte_width())
+                        .saturating_add(bitmap_bytes(n))
+                };
+                intermediate
+                    .try_reserve_total(bytes)
+                    .map_err(ExecError::from_vector)?;
                 let adjusted = binary(a.inner, l, r, active, &a.inner_type)?;
                 let (l, r) = if a.factor_first {
                     (factor.as_ref(), &adjusted)
@@ -350,11 +1020,30 @@ impl DagNode {
                 let remaining = active
                     .unwrap_or(&SelectivityVector::all(n))
                     .difference(&settled);
+                drop(settled);
                 if remaining.is_empty_selection() {
-                    let nulls = Vector::new_null(DataType::Boolean, n);
-                    return binary(entry, &args[0], &nulls, active, ty).map(Arc::new);
+                    return Vector::new_constant(ScalarValue::Boolean(entry.op == BinaryOp::Or), n)
+                        .with_active_rows(bitmap)
+                        .map(Arc::new)
+                        .map_err(ExecError::from_vector);
                 }
+                // The logical kernel builds fresh result words, so no RHS
+                // storage survives the combination.
+                let _rhs_memory = RunRollback::enter();
                 let rhs = right.value(frame, Some(&remaining))?;
+                let mut decoded = EvalScratchGuard::default();
+                if !matches!(
+                    (args[0].as_ref(), rhs.as_ref()),
+                    (Vector::Constant(_), Vector::Constant(_))
+                ) {
+                    let bits = bitmap_bytes(n);
+                    decoded
+                        .try_reserve_total(
+                            logical_decode_bytes(&args[0], bits)
+                                .saturating_add(logical_decode_bytes(&rhs, bits)),
+                        )
+                        .map_err(ExecError::from_vector)?;
+                }
                 binary(entry, &args[0], &rhs, active, ty)?
             }
             Op::Coalesce(entry, rest) => {
@@ -369,7 +1058,7 @@ impl DagNode {
                     }
                     args.push(arg.value(frame, Some(&remaining))?);
                 }
-                scalar(entry, args, active, ty, n)?
+                scalar(entry, args, active, ty, n, frame.preserve_dictionaries)?
             }
             Op::Try(block) => return block.try_eval(frame, active, ty),
             Op::Case {
@@ -442,6 +1131,10 @@ fn simple_case(
     };
     let mask = active.and_then(SelectivityVector::bitmap);
     if selected.is_empty_selection() {
+        if mask.is_some_and(|m| m.any_set() && !m.all_set()) {
+            goose_vector::eval_memory::try_reserve_eval_bytes(other.cast_workspace(ty, true))
+                .map_err(ExecError::from_vector)?;
+        }
         return other
             .as_ref()
             .clone()
@@ -450,6 +1143,8 @@ fn simple_case(
             .map_err(ExecError::from_vector);
     }
     if other.is_null(0) {
+        let bytes = value.cast_workspace(ty, true);
+        goose_vector::eval_memory::try_reserve_eval_bytes(bytes).map_err(ExecError::from_vector)?;
         return value
             .as_ref()
             .clone()
@@ -459,12 +1154,33 @@ fn simple_case(
     }
     let mask = selected.into_bitmap();
     let active = active.and_then(SelectivityVector::bitmap);
-    let mut result = value.to_flat();
+    let mut scratch = EvalScratchGuard::default();
+    let bits = bitmap_bytes(n);
+    let validity_bytes = if value.may_have_nulls() { bits } else { 0 };
+    let data = match ty {
+        DataType::Boolean => bits,
+        _ if ty.is_variable_width() => 0, // The view builder admits its own output.
+        _ => n.saturating_mul(ty.nominal_byte_width()),
+    };
+    goose_vector::eval_memory::try_reserve_eval_bytes(data.saturating_add(validity_bytes))
+        .map_err(ExecError::from_vector)?;
+    // Flattening and transient bitmap complements coexist with the output.
+    scratch
+        .try_reserve_total(
+            crate::operators::window::flatten_workspace_bytes(&value).saturating_add(
+                if validity_bytes != 0 || *ty == DataType::Boolean {
+                    bits
+                } else {
+                    0
+                },
+            ),
+        )
+        .map_err(ExecError::from_vector)?;
+    let mut result = value.try_to_flat_shared().map_err(ExecError::from_vector)?;
     let validity = result.nulls().map(|n| n.bitwise_or(&mask.bitwise_not()));
     let validity = goose_vector::bitmap::combine_nulls(validity.as_ref(), active);
     let len = n;
-    let other_vector = other;
-    let other = other_vector.get_scalar(0);
+    let other = other.get_scalar(0);
     macro_rules! select_values {
         ($values:expr, $fallback:expr) => {{
             let mut out = MutableBuffer::with_capacity(len);
@@ -488,22 +1204,25 @@ fn simple_case(
                 };
             }
             (FlatVector::Utf8 { views, buffers, .. }, ScalarValue::Utf8(v)) => {
-                let mut out = StringViewBuilder::with_capacity(len);
+                let mut out =
+                    StringViewBuilder::try_with_capacity(len).map_err(ExecError::from_vector)?;
                 for r in 0..len {
                     if validity.as_ref().is_some_and(|n| !n.is_set(r)) {
                         out.append_null();
                     } else {
-                        out.append_str(if mask.is_set(r) {
+                        out.try_append_str(if mask.is_set(r) {
                             views[r].as_str(buffers)
                         } else {
                             &v
-                        });
+                        })
+                        .map_err(ExecError::from_vector)?;
                     }
                 }
                 return Ok(Arc::new(Vector::Flat(out.finish())));
             }
             (FlatVector::Binary { views, buffers, .. }, ScalarValue::Binary(v)) => {
-                let mut out = goose_vector::BinaryViewBuilder::with_capacity(len);
+                let mut out = goose_vector::BinaryViewBuilder::try_with_capacity(len)
+                    .map_err(ExecError::from_vector)?;
                 for r in 0..len {
                     if validity.as_ref().is_some_and(|n| !n.is_set(r)) {
                         out.append_null();
@@ -518,11 +1237,7 @@ fn simple_case(
                 }
                 return Ok(Arc::new(Vector::Flat(out.finish())));
             }
-            _ => {
-                let order:Vec<_>=(0..len).map(|i|if mask.is_set(i){i as u32}else{len as u32}).collect();
-                let joined=Vector::concat(ty,&[&value,&other_vector.slice(0,1)]).map_err(ExecError::from_vector)?;
-                return joined.take(&order).with_active_rows(active).map(Arc::new).map_err(ExecError::from_vector);
-            }
+            _ => exn::bail!(ExecError::internal("Unexpected simple CASE branch type")),
         }
     );
     Ok(Arc::new(Vector::Flat(result.with_validity(validity))))
@@ -537,14 +1252,38 @@ fn case(
     active: Mask<'_>,
 ) -> exn::Result<Value, ExecError> {
     let n = frame.batch.num_rows;
+    // The final permutation, pending and matched indices, and (for simple
+    // operands) remaining base indices coexist with the selection bitmaps.
+    let mut scratch = EvalScratchGuard::default();
+    let index_lists = 3 + usize::from(operand.is_some());
+    scratch
+        .try_reserve_total(
+            n.saturating_mul(index_lists * size_of::<u32>())
+                .saturating_add(bitmap_bytes(n).saturating_mul(4)),
+        )
+        .map_err(ExecError::from_vector)?;
     let mut remaining = active
         .cloned()
         .map_or_else(|| Bitmap::new_all_set(n), SelectivityVector::into_bitmap);
     let eval = |block: &Block, rows: &[u32]| block.on_rows(frame, rows);
-    let indices = |bits: &Bitmap| bits.iter_set_bits().map(|r| r as u32).collect::<Vec<_>>();
+    let indices = |bits: &Bitmap| {
+        let mut rows = Vec::with_capacity(bits.count_ones());
+        rows.extend(bits.iter_set_bits().map(|r| r as u32));
+        rows
+    };
+    let operand_mark = goose_vector::eval_memory::held_bytes();
     let mut base = match operand {
         Some(e) if remaining.any_set() => Some(eval(e, &indices(&remaining))?),
         _ => None,
+    };
+    // A gathered dictionary may still borrow the original operand's values,
+    // and gathered views share its slabs. Keep that charge until the last use.
+    let mut operand_bytes = goose_vector::eval_memory::held_bytes().saturating_sub(operand_mark);
+    let mut replacement_bytes = if matches!(base.as_deref(), Some(Vector::Flat(f)) if !f.data_type().is_variable_width())
+    {
+        std::mem::take(&mut operand_bytes)
+    } else {
+        0
     };
     let mut order = vec![u32::MAX; n];
     let mut parts = Vec::new();
@@ -571,10 +1310,11 @@ fn case(
             break;
         }
         let pending = indices(&remaining);
+        let mark = goose_vector::eval_memory::held_bytes();
         let value = eval(when, &pending)?;
-        let mut matched = Vec::new();
+        let mut matched = Vec::with_capacity(pending.len());
         let mut rest = MutableBitmap::new_all_unset(n);
-        let mut base_rest = Vec::new();
+        let mut base_rest = Vec::with_capacity(if base.is_some() { pending.len() } else { 0 });
         let comparison = base
             .as_ref()
             .and_then(|v| {
@@ -613,15 +1353,30 @@ fn case(
                 base_rest.push(i as u32);
             }
         }
+        drop((comparison, bools, value));
+        goose_vector::eval_memory::release_eval_bytes(
+            goose_vector::eval_memory::held_bytes().saturating_sub(mark),
+        );
         assign(then, &matched)?;
         remaining = rest.freeze();
         if let Some(v) = &mut base
             && !matched.is_empty()
             && !base_rest.is_empty()
         {
-            *v = Arc::new(v.take(&base_rest));
+            // Each gather owns just its fresh row buffers. The next gather
+            // composes indices or copies views, so none of those buffers survive.
+            let mark = goose_vector::eval_memory::held_bytes();
+            *v = Arc::new(
+                v.gather_with_indices(&base_rest, &mut None)
+                    .map_err(ExecError::from_vector)?,
+            );
+            let bytes = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
+            goose_vector::eval_memory::release_eval_bytes(replacement_bytes);
+            replacement_bytes = bytes;
         }
     }
+    drop(base);
+    goose_vector::eval_memory::release_eval_bytes(operand_bytes.saturating_add(replacement_bytes));
     if let Some(value) = otherwise {
         assign(value, &indices(&remaining))?;
     }
@@ -639,10 +1394,5 @@ fn case(
             }
         }
     }
-    let vectors: Vec<_> = parts.iter().map(Arc::as_ref).collect();
-    Ok(Arc::new(
-        Vector::concat(target, &vectors)
-            .map_err(ExecError::from_vector)?
-            .take(&order),
-    ))
+    crate::expr_eval::assemble_case(target, &parts, &order)
 }
