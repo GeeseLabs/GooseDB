@@ -264,6 +264,7 @@ fn streaming_bounded_rank_prefilter(
                 let compare = comparator(&ordering, &first.order_by);
                 let mut peers = Vec::new();
                 let mut kept = Vec::new();
+                let mut no_scratch = MemoryReservation::new(None, "WindowExec prefilter");
                 for part in offsets.windows(2) {
                     let group = &mut rows[part[0]..part[1]];
                     let count = order_partition(
@@ -272,8 +273,10 @@ fn streaming_bounded_rank_prefilter(
                         Some(bound_func),
                         Some(k),
                         &compare,
+                        None,
                         &mut peers,
                         1,
+                        &mut no_scratch,
                     );
                     kept.extend_from_slice(&group[..count]);
                 }
@@ -839,111 +842,149 @@ fn execute_charged(
         }
     });
     let schema = Arc::new(schema.clone());
-    // Share the driver budget between active shards and work within each shard.
-    let partition_workers = workers.div_ceil(nshards);
-    let results = pool
-        .map(nshards, workers, |i| -> exn::Result<_, ExecError> {
-            let rows: Vec<u32> = if keys.is_empty() {
-                (0..n as u32).collect()
-            } else {
-                scatter
-                    .iter()
-                    .flat_map(|(ends, rows)| rows[ends[i]..ends[i + 1]].iter().copied())
-                    .collect()
-            };
-            let mut output_charge = MemoryReservation::new(memory_pool.clone(), "WindowExec");
-            if rows.is_empty() {
-                return Ok((Vec::new(), output_charge, 0u64, 0u64));
-            }
-            let (mut rows, offsets) = keys::groups(rows, &hashes, &keys);
-            let mut cols = fields
+    let packed = PackedOrder::try_new(&ordering, &first.order_by);
+    let process_shard = |i: usize, shard_workers: usize| -> exn::Result<_, ExecError> {
+        let rows: Vec<u32> = if keys.is_empty() {
+            (0..n as u32).collect()
+        } else {
+            scatter
                 .iter()
-                .zip(&prepared)
-                .map(|(f, w)| {
-                    frames::Column::new(&f.data_type, w.expr, memory_pool.clone(), rows.len())
-                })
-                .collect::<Vec<_>>();
-            let mut bounded_survivors = limit
-                .is_some()
-                .then(|| Vec::with_capacity(rows.len().min(4096)));
-            let mut peers = Vec::new();
-            for span in offsets.windows(2) {
-                check_cancelled()?;
-                let group = &mut rows[span[0]..span[1]];
-                let len = order_partition(
-                    group,
-                    first,
-                    bound_func,
-                    limit,
-                    &compare,
-                    &mut peers,
-                    partition_workers,
+                .flat_map(|(ends, rows)| rows[ends[i]..ends[i + 1]].iter().copied())
+                .collect()
+        };
+        let mut output_charge = MemoryReservation::new(memory_pool.clone(), "WindowExec");
+        if rows.is_empty() {
+            return Ok((Vec::new(), output_charge, 0u64, 0u64));
+        }
+        let (mut rows, offsets) = keys::groups(rows, &hashes, &keys);
+        let mut cols = fields
+            .iter()
+            .zip(&prepared)
+            .map(|(f, w)| {
+                frames::Column::new(&f.data_type, w.expr, memory_pool.clone(), rows.len())
+            })
+            .collect::<Vec<_>>();
+        let mut bounded_survivors = limit
+            .is_some()
+            .then(|| Vec::with_capacity(rows.len().min(4096)));
+        let mut peers = Vec::new();
+        let mut packed_scratch =
+            MemoryReservation::new(memory_pool.clone(), "WindowExec packed order");
+        for span in offsets.windows(2) {
+            check_cancelled()?;
+            let group = &mut rows[span[0]..span[1]];
+            let len = order_partition(
+                group,
+                first,
+                bound_func,
+                limit,
+                &compare,
+                packed.as_ref(),
+                &mut peers,
+                shard_workers,
+                &mut packed_scratch,
+            );
+            let kept = &group[..len];
+            for (w, col) in prepared.iter().zip(&mut cols) {
+                frames::compute(w, &batch, kept, &peers, col)?;
+            }
+            if let Some(surv) = &mut bounded_survivors {
+                surv.extend_from_slice(kept);
+            }
+        }
+        drop(packed_scratch);
+        drop(offsets);
+        drop(peers);
+        let survivors = match bounded_survivors {
+            Some(surv) => {
+                drop(rows);
+                surv
+            }
+            None => rows,
+        };
+        let columns = cols
+            .into_iter()
+            .zip(&prepared)
+            .map(|(c, w)| {
+                let (vector, mut charge) = c.finish(w.values.as_ref())?;
+                let bytes = charge.bytes();
+                output_charge.take_charge(&mut charge, bytes)?;
+                Ok(vector)
+            })
+            .collect::<exn::Result<Vec<_>, ExecError>>()?;
+        let size = config.batch_size.max(1);
+        let num_chunks = survivors.len().div_ceil(size);
+        let chunk_results = pool
+            .map(num_chunks, shard_workers, |j| {
+                let kept = &survivors[j * size..((j + 1) * size).min(survivors.len())];
+                let mut out = if let Some(source) = &deferred {
+                    source.gather(kept)?
+                } else {
+                    batch.take(kept)
+                };
+                out.columns.extend(
+                    columns
+                        .iter()
+                        .map(|v| Arc::new(v.slice(j * size, kept.len()))),
                 );
-                let kept = &group[..len];
-                for (w, col) in prepared.iter().zip(&mut cols) {
-                    frames::compute(w, &batch, kept, &peers, col)?;
-                }
-                if let Some(surv) = &mut bounded_survivors {
-                    surv.extend_from_slice(kept);
-                }
+                out.schema = schema.clone();
+                let pre_rows = out.active_rows() as u64;
+                let filtered = match post_filter {
+                    Some(filter) => filter.process(out)?,
+                    None => Some(out),
+                };
+                Ok((filtered, pre_rows))
+            })
+            .into_iter()
+            .collect::<exn::Result<Vec<_>, ExecError>>()?;
+        let mut batches = Vec::with_capacity(chunk_results.len());
+        let mut pre_rows = 0u64;
+        let pre_batches = chunk_results.len() as u64;
+        for (batch_opt, r) in chunk_results {
+            pre_rows += r;
+            if let Some(b) = batch_opt {
+                batches.push(b);
             }
-            drop(offsets);
-            drop(peers);
-            let survivors = match bounded_survivors {
-                Some(surv) => {
-                    drop(rows);
-                    surv
-                }
-                None => rows,
-            };
-            let columns = cols
-                .into_iter()
-                .zip(&prepared)
-                .map(|(c, w)| {
-                    let (vector, mut charge) = c.finish(w.values.as_ref())?;
-                    let bytes = charge.bytes();
-                    output_charge.take_charge(&mut charge, bytes)?;
-                    Ok(vector)
-                })
-                .collect::<exn::Result<Vec<_>, ExecError>>()?;
-            let size = config.batch_size.max(1);
-            let num_chunks = survivors.len().div_ceil(size);
-            let chunk_results = pool
-                .map(num_chunks, partition_workers, |j| {
-                    let kept = &survivors[j * size..((j + 1) * size).min(survivors.len())];
-                    let mut out = if let Some(source) = &deferred {
-                        source.gather(kept)?
-                    } else {
-                        batch.take(kept)
-                    };
-                    out.columns.extend(
-                        columns
-                            .iter()
-                            .map(|v| Arc::new(v.slice(j * size, kept.len()))),
-                    );
-                    out.schema = schema.clone();
-                    let pre_rows = out.active_rows() as u64;
-                    let filtered = match post_filter {
-                        Some(filter) => filter.process(out)?,
-                        None => Some(out),
-                    };
-                    Ok((filtered, pre_rows))
-                })
-                .into_iter()
-                .collect::<exn::Result<Vec<_>, ExecError>>()?;
-            let mut batches = Vec::with_capacity(chunk_results.len());
-            let mut pre_rows = 0u64;
-            let pre_batches = chunk_results.len() as u64;
-            for (batch_opt, r) in chunk_results {
-                pre_rows += r;
-                if let Some(b) = batch_opt {
-                    batches.push(b);
-                }
+        }
+        Ok((batches, output_charge, pre_rows, pre_batches))
+    };
+
+    // Under skewed partition distributions (e.g. Zipf), a single shard can carry a large
+    // fraction of all rows. Run light shards in parallel across workers first, then run any
+    // heavy shard sequentially with full intra-shard parallelism (zero nested pool contention).
+    let mut light_shards = Vec::with_capacity(nshards);
+    let mut heavy_shards = Vec::new();
+    if nshards > 1 && workers > 1 {
+        for i in 0..nshards {
+            let shard_len: usize = scatter.iter().map(|(ends, _)| ends[i + 1] - ends[i]).sum();
+            if shard_len >= 8192 && shard_len.saturating_mul(workers) >= n {
+                heavy_shards.push(i);
+            } else {
+                light_shards.push(i);
             }
-            Ok((batches, output_charge, pre_rows, pre_batches))
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
+        }
+    } else {
+        light_shards.extend(0..nshards);
+    }
+
+    let light_workers = workers.div_ceil(light_shards.len().max(1));
+    let mut ordered_results: Vec<Option<_>> = (0..nshards).map(|_| None).collect();
+    if !light_shards.is_empty() {
+        let light_out = pool
+            .map(light_shards.len(), workers, |idx| {
+                let shard_idx = light_shards[idx];
+                Ok::<_, exn::Exn<ExecError>>((shard_idx, process_shard(shard_idx, light_workers)?))
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        for (shard_idx, res) in light_out {
+            ordered_results[shard_idx] = Some(res);
+        }
+    }
+    for shard_idx in heavy_shards {
+        ordered_results[shard_idx] = Some(process_shard(shard_idx, workers)?);
+    }
+    let results = ordered_results.into_iter().flatten();
     let mut output = Vec::new();
     let mut pre_filter_rows = 0u64;
     let mut pre_filter_batches = 0u64;
@@ -961,15 +1002,204 @@ fn execute_charged(
     })
 }
 
+/// Order-preserving fixed-width column encoder for cache-local window partition sorting.
+/// Only constructed for non-null fixed-width columns so each row encodes directly into a `u64`
+/// matching the exact canonical SQL ordering (`OrderedF32`/`OrderedF64` for floats).
+enum PackedCol<'a> {
+    Int8(&'a [i8], bool),
+    Int16(&'a [i16], bool),
+    Int32(&'a [i32], bool),
+    Int64(&'a [i64], bool),
+    UInt8(&'a [u8], bool),
+    UInt16(&'a [u16], bool),
+    UInt32(&'a [u32], bool),
+    UInt64(&'a [u64], bool),
+    Float32(&'a [f32], bool),
+    Float64(&'a [f64], bool),
+}
+
+impl<'a> PackedCol<'a> {
+    fn from_flat(v: &'a FlatVector, asc: bool) -> Option<Self> {
+        if v.nulls().is_some() {
+            return None;
+        }
+        Some(match v {
+            FlatVector::Int8 { values, .. } => Self::Int8(values.as_slice(), asc),
+            FlatVector::Int16 { values, .. } => Self::Int16(values.as_slice(), asc),
+            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                Self::Int32(values.as_slice(), asc)
+            }
+            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+                Self::Int64(values.as_slice(), asc)
+            }
+            FlatVector::UInt8 { values, .. } => Self::UInt8(values.as_slice(), asc),
+            FlatVector::UInt16 { values, .. } => Self::UInt16(values.as_slice(), asc),
+            FlatVector::UInt32 { values, .. } => Self::UInt32(values.as_slice(), asc),
+            FlatVector::UInt64 { values, .. } => Self::UInt64(values.as_slice(), asc),
+            FlatVector::Float32 { values, .. } => Self::Float32(values.as_slice(), asc),
+            FlatVector::Float64 { values, .. } => Self::Float64(values.as_slice(), asc),
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    fn key(&self, row: usize) -> u64 {
+        let (k, asc) = match *self {
+            Self::Int8(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
+            Self::Int16(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
+            Self::Int32(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
+            Self::Int64(s, asc) => ((s[row] as u64) ^ (1u64 << 63), asc),
+            Self::UInt8(s, asc) => (s[row] as u64, asc),
+            Self::UInt16(s, asc) => (s[row] as u64, asc),
+            Self::UInt32(s, asc) => (s[row] as u64, asc),
+            Self::UInt64(s, asc) => (s[row], asc),
+            Self::Float32(s, asc) => {
+                let bits = goose_ir::types::canonical_f32_bits(s[row]);
+                let ord = if (bits >> 31) != 0 {
+                    !bits
+                } else {
+                    bits ^ (1u32 << 31)
+                };
+                (ord as u64, asc)
+            }
+            Self::Float64(s, asc) => {
+                let bits = goose_ir::types::canonical_f64_bits(s[row]);
+                let ord = if (bits >> 63) != 0 {
+                    !bits
+                } else {
+                    bits ^ (1u64 << 63)
+                };
+                (ord, asc)
+            }
+        };
+        if asc { k } else { !k }
+    }
+}
+
+enum PackedOrder<'a> {
+    One(PackedCol<'a>),
+    Two(PackedCol<'a>, PackedCol<'a>),
+}
+
+impl<'a> PackedOrder<'a> {
+    fn try_new(keys: &'a [FlatVector], specs: &[goose_ir::SortExpr]) -> Option<Self> {
+        match (keys, specs) {
+            ([v0], [s0]) => Some(Self::One(PackedCol::from_flat(v0, s0.asc)?)),
+            ([v0, v1], [s0, s1]) => Some(Self::Two(
+                PackedCol::from_flat(v0, s0.asc)?,
+                PackedCol::from_flat(v1, s1.asc)?,
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn order_partition_packed<K: Copy + Ord + Send + Sync>(
+    rows: &mut [u32],
+    mut packed: Vec<(K, u32)>,
+    bound_func: Option<WindowFunc>,
+    limit: Option<usize>,
+    peers: &mut Vec<std::ops::Range<usize>>,
+    workers: usize,
+) -> usize {
+    let mut len = packed.len();
+    if let Some(k) = limit.filter(|k| *k > 0 && *k < packed.len())
+        && matches!(bound_func, Some(WindowFunc::Rank | WindowFunc::RowNumber))
+    {
+        let (_, boundary, _) = packed.select_nth_unstable(k - 1);
+        let boundary_key = boundary.0;
+        if bound_func == Some(WindowFunc::RowNumber) {
+            len = k;
+        } else {
+            let mut kept = 0;
+            for pos in 0..packed.len() {
+                if packed[pos].0 <= boundary_key {
+                    packed.swap(kept, pos);
+                    kept += 1;
+                }
+            }
+            len = kept;
+        }
+    }
+    let slice = &mut packed[..len];
+    super::ordering::sort_row_indices(slice, workers, |a, b| a.cmp(b));
+    peers.clear();
+    let mut pos = 0;
+    while pos < slice.len() {
+        if bound_func == Some(WindowFunc::DenseRank) && limit.is_some_and(|k| peers.len() >= k) {
+            len = pos;
+            break;
+        }
+        let start = pos;
+        let key = slice[start].0;
+        pos += 1;
+        while pos < slice.len() && slice[pos].0 == key {
+            pos += 1;
+        }
+        peers.push(start..pos);
+    }
+    for (dst, &(_, row)) in rows[..len].iter_mut().zip(&slice[..len]) {
+        *dst = row;
+    }
+    len
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal partition ordering helper threads limit, comparators, pool, and worker count"
+)]
 fn order_partition(
     rows: &mut [u32],
     first: &WindowExpr,
     bound_func: Option<WindowFunc>,
     limit: Option<usize>,
     compare: &(impl Fn(usize, usize) -> Ordering + Sync),
+    packed: Option<&PackedOrder<'_>>,
     peers: &mut Vec<std::ops::Range<usize>>,
     workers: usize,
+    packed_scratch: &mut MemoryReservation,
 ) -> usize {
+    let tiny_bounded_topk = limit.is_some_and(|k| {
+        matches!(bound_func, Some(WindowFunc::RowNumber | WindowFunc::Rank))
+            && k > 0
+            && k.saturating_mul(4) < rows.len()
+    });
+    if rows.len() >= 512
+        && !tiny_bounded_topk
+        && !first.order_by.is_empty()
+        && let Some(order) = packed
+    {
+        let scratch_factor = if workers > 1 { 2 } else { 1 };
+        match order {
+            PackedOrder::One(c0) => {
+                let bytes = rows
+                    .len()
+                    .saturating_mul(size_of::<(u64, u32)>())
+                    .saturating_mul(scratch_factor);
+                if packed_scratch.try_resize(bytes).is_ok() {
+                    let mut buf = Vec::with_capacity(rows.len());
+                    for &r in rows.iter() {
+                        buf.push((c0.key(r as usize), r));
+                    }
+                    return order_partition_packed(rows, buf, bound_func, limit, peers, workers);
+                }
+            }
+            PackedOrder::Two(c0, c1) => {
+                let bytes = rows
+                    .len()
+                    .saturating_mul(size_of::<((u64, u64), u32)>())
+                    .saturating_mul(scratch_factor);
+                if packed_scratch.try_resize(bytes).is_ok() {
+                    let mut buf = Vec::with_capacity(rows.len());
+                    for &r in rows.iter() {
+                        let ru = r as usize;
+                        buf.push(((c0.key(ru), c1.key(ru)), r));
+                    }
+                    return order_partition_packed(rows, buf, bound_func, limit, peers, workers);
+                }
+            }
+        }
+    }
     let mut len = rows.len();
     let total_order = |a: &u32, b: &u32| compare(*a as usize, *b as usize).then_with(|| a.cmp(b));
     // The Kth row bounds RANK as well as ROW_NUMBER. RANK retains every peer
@@ -1474,5 +1704,241 @@ mod prefilter_tests {
                 assert_eq!(rows_sum, rsum, "mismatch for p={p:?} o={o:?}");
             }
         }
+    }
+
+    #[test]
+    fn packed_order_key_matches_canonical_comparator_across_types_and_directions() {
+        use goose_ir::SortExpr;
+
+        let f64_vals = [
+            f64::NEG_INFINITY,
+            -1e100,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            1e100,
+            f64::INFINITY,
+            f64::from_bits(0xfff8_0000_0000_0001),
+            f64::from_bits(0x7ff8_0000_0000_0002),
+        ];
+        let f64_flat = Vector::from_scalars(
+            &DataType::Float64,
+            &f64_vals
+                .iter()
+                .map(|&v| ScalarValue::Float64(v))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .to_flat();
+        let i64_vals = [i64::MIN, -100, -1, 0, 1, 100, i64::MAX];
+        let i64_flat = Vector::from_scalars(
+            &DataType::Int64,
+            &i64_vals
+                .iter()
+                .map(|&v| ScalarValue::Int64(v))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .to_flat();
+        let u64_vals = [0u64, 1, 1u64 << 63, u64::MAX];
+        let u64_flat = Vector::from_scalars(
+            &DataType::UInt64,
+            &u64_vals
+                .iter()
+                .map(|&v| ScalarValue::UInt64(v))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .to_flat();
+
+        for (flat, len) in [
+            (&f64_flat, f64_vals.len()),
+            (&i64_flat, i64_vals.len()),
+            (&u64_flat, u64_vals.len()),
+        ] {
+            for asc in [true, false] {
+                let spec = SortExpr {
+                    expr: goose_ir::col("x"),
+                    asc,
+                    nulls_first: false,
+                };
+                let cmp = comparator(std::slice::from_ref(flat), &[spec]);
+                let packed = PackedCol::from_flat(flat, asc).unwrap();
+                for a in 0..len {
+                    for b in 0..len {
+                        assert_eq!(
+                            packed.key(a).cmp(&packed.key(b)),
+                            cmp(a, b),
+                            "order mismatch asc={asc} a={a} b={b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skewed_giant_partition_window_matches_single_threaded_reference() {
+        use goose_ir::Field;
+        use goose_ir::SortExpr;
+
+        // 20,000 rows where partition 0 carries 12,000 rows (> 50%, triggering heavy-shard
+        // intra-shard parallelism and packed 2-key sorting).
+        let n = 20_000usize;
+        let mut p_vals = Vec::with_capacity(n);
+        let mut o1_vals = Vec::with_capacity(n);
+        let mut o2_vals = Vec::with_capacity(n);
+        let mut amt_vals = Vec::with_capacity(n);
+        for i in 0..n {
+            let p = if i < 12_000 {
+                0
+            } else {
+                ((i - 12_000) % 63 + 1) as i64
+            };
+            // Deterministic scrambled timestamps with deliberate ties on o1.
+            let o1 = ((i.wrapping_mul(2654435761) >> 16) % 500) as i64;
+            let o2 = (n - i) as i64;
+            let amt = ((i % 97) as f64) * 1.25 - 40.0;
+            p_vals.push(ScalarValue::Int64(p));
+            o1_vals.push(ScalarValue::Int64(o1));
+            o2_vals.push(ScalarValue::Int64(o2));
+            amt_vals.push(ScalarValue::Float64(amt));
+        }
+        let input_schema = Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("o1", DataType::Int64, false),
+            Field::new("o2", DataType::Int64, false),
+            Field::new("amt", DataType::Float64, false),
+        ]);
+        let batch = RowVector::new(
+            Arc::new(input_schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &p_vals).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &o1_vals).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &o2_vals).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Float64, &amt_vals).unwrap()),
+            ],
+        )
+        .unwrap();
+        let part = vec![goose_ir::col("p")];
+        let ord = vec![
+            SortExpr {
+                expr: goose_ir::col("o1"),
+                asc: true,
+                nulls_first: false,
+            },
+            SortExpr {
+                expr: goose_ir::col("o2"),
+                asc: false,
+                nulls_first: false,
+            },
+        ];
+        let exprs = vec![
+            WindowExpr {
+                func: WindowFunc::RowNumber,
+                args: vec![],
+                partition_by: part.clone(),
+                order_by: ord.clone(),
+                frame: None,
+                filter: None,
+                output_name: "rn".to_string(),
+                data_type: DataType::Int64,
+            },
+            WindowExpr {
+                func: WindowFunc::Rank,
+                args: vec![],
+                partition_by: part.clone(),
+                order_by: ord.clone(),
+                frame: None,
+                filter: None,
+                output_name: "rk".to_string(),
+                data_type: DataType::Int64,
+            },
+            WindowExpr {
+                func: WindowFunc::Sum,
+                args: vec![goose_ir::col("amt")],
+                partition_by: part,
+                order_by: ord,
+                frame: Some(goose_ir::WindowFrame {
+                    units: goose_ir::WindowFrameUnits::Rows,
+                    start: Bound::UnboundedPreceding,
+                    end: Bound::CurrentRow,
+                }),
+                filter: None,
+                output_name: "rsum".to_string(),
+                data_type: DataType::Float64,
+            },
+        ];
+        let mut out_fields = input_schema.fields.clone();
+        out_fields.push(Field::new("rn", DataType::Int64, false));
+        out_fields.push(Field::new("rk", DataType::Int64, false));
+        out_fields.push(Field::new("rsum", DataType::Float64, true));
+        let out_schema = Schema::new(out_fields);
+
+        let cfg1 = ExecutionConfig {
+            num_drivers: 1,
+            ..ExecutionConfig::default()
+        };
+        let cfg4 = ExecutionConfig {
+            num_drivers: 4,
+            ..ExecutionConfig::default()
+        };
+
+        let collect_rows = |batches: Vec<RowVector>| {
+            let mut rows = Vec::with_capacity(n);
+            for b in batches {
+                for r in 0..b.num_rows {
+                    let ScalarValue::Int64(p) = b.columns[0].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    let ScalarValue::Int64(o1) = b.columns[1].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    let ScalarValue::Int64(o2) = b.columns[2].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    let ScalarValue::Int64(rn) = b.columns[4].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    let ScalarValue::Int64(rk) = b.columns[5].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    let ScalarValue::Float64(rsum) = b.columns[6].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    rows.push((p, o1, o2, rn, rk, rsum.to_bits()));
+                }
+            }
+            rows.sort_unstable();
+            rows
+        };
+
+        let ref_rows = collect_rows(
+            execute_batches_with_pool(
+                std::slice::from_ref(&batch),
+                &input_schema,
+                &exprs,
+                None,
+                &out_schema,
+                &cfg1,
+                None,
+            )
+            .unwrap(),
+        );
+        let par_rows = collect_rows(
+            execute_batches_with_pool(
+                std::slice::from_ref(&batch),
+                &input_schema,
+                &exprs,
+                None,
+                &out_schema,
+                &cfg4,
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(ref_rows.len(), n);
+        assert_eq!(par_rows, ref_rows);
     }
 }
