@@ -20,6 +20,7 @@ pub mod config;
 pub mod distributed;
 pub mod engine;
 pub mod error;
+pub mod expr_compile;
 pub(crate) mod expr_eval;
 pub mod flow;
 mod global;
