@@ -243,6 +243,11 @@ impl AdmittedFile {
         let _permit = self.device.acquire(bytes).map_err(|e| (*e).clone())?;
         operation(&mut self.file)
     }
+
+    pub(crate) fn regular_file_version(&self) -> Option<(u64, u64)> {
+        crate::caching::regular_file_handle_version(&self.file)
+    }
+
     pub(crate) fn metadata(&self) -> io::Result<Metadata> {
         self.file.metadata()
     }

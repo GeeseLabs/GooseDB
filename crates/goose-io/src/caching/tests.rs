@@ -269,6 +269,31 @@ fn local_store_checks_credential_policy_before_metadata_access() {
 
 use super::refill::MAX_REFILL_BATCHES;
 use super::*;
+
+#[cfg(any(unix, windows))]
+#[test]
+fn path_and_handle_versions_agree_across_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original");
+    let replacement = dir.path().join("replacement");
+    std::fs::write(&path, b"abc").unwrap();
+    std::fs::write(&replacement, b"def").unwrap();
+    let check = || {
+        let version = file_version(&path).unwrap();
+        let handle = File::open(&path).unwrap();
+        assert_eq!(file_handle_version(&handle).unwrap(), version);
+        assert_eq!(regular_file_version(&path), Some(version));
+        assert_eq!(regular_file_handle_version(&handle), Some(version));
+        assert_eq!(
+            crate::PreadFile::open(&path).unwrap().version().unwrap(),
+            version
+        );
+        version
+    };
+    let original = check();
+    replace_with_matching_times(&path, &replacement);
+    assert_ne!(original, check());
+}
 #[tokio::test]
 async fn oversized_local_prefetch_uses_fresh_authorized_ranges() {
     let dir = std::env::temp_dir().join(crate::new_run_id());

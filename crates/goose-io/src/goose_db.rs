@@ -172,7 +172,7 @@ fn cached_local_catalog_bytes() -> u64 {
 }
 
 /// What identifies the committed state of an open local file: its length, timestamps and
-/// identity ([`crate::caching::metadata_version`]) and both root slots. A commit appends and
+/// identity ([`crate::caching::file_handle_version`]) and both root slots. A commit appends and
 /// republishes a slot, so it changes the length or the slots; a replacement changes the
 /// identity. A slot rewrite of equal length can share both timestamps with the prior write
 /// on a coarse filesystem, which the slot bytes still distinguish.
@@ -185,7 +185,7 @@ struct LocalFileState {
 impl LocalFileState {
     fn read(reader: &LocationReader, len: u64) -> Option<Self> {
         let file = reader.as_local()?;
-        let version = crate::caching::metadata_version(&file.metadata().ok()?).ok()?;
+        let version = file.version().ok()?;
         if version.0 != len || len < DATA_START {
             return None;
         }
@@ -231,8 +231,7 @@ impl LocalCatalogs {
             entry.last_use = entries.clock;
             (entry.resolved.clone(), entry.parsed.clone())
         };
-        let named = std::fs::metadata(&resolved).ok()?;
-        (crate::caching::metadata_version(&named).ok()? == state.version)
+        (crate::caching::file_version(Path::new(&resolved)).ok()? == state.version)
             .then_some((resolved, parsed))
     }
 
@@ -875,7 +874,7 @@ mod local_catalog_tests {
         file.seek(SeekFrom::Start(latest.root.slot())).unwrap();
         file.write_all(&[0; ROOT_BYTES]).unwrap();
         // Model a filesystem where the slot write landed in the same timestamp tick.
-        let version = crate::caching::metadata_version(&file.metadata().unwrap()).unwrap();
+        let version = crate::caching::file_handle_version(&file).unwrap();
         let catalogs = context.extension_or_init(|_| LocalCatalogs::default());
         for entry in catalogs.0.lock().by_location.values_mut() {
             entry.state.version = version;

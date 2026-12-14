@@ -317,11 +317,94 @@ impl LocalFileStore {
         Ok(pread)
     }
 }
+
 pub fn file_version(path: &Path) -> exn::Result<(u64, u64), IoError> {
-    let m = std::fs::metadata(path).map_err(|e| crate::local_access_error(path, e))?;
-    metadata_version(&m)
+    #[cfg(windows)]
+    {
+        let file = crate::windows_file::open_metadata_handle(path)
+            .map_err(|e| crate::local_access_error(path, e))?;
+        file_handle_version_for_path(path, &file)
+    }
+    #[cfg(not(windows))]
+    {
+        let m = std::fs::metadata(path).map_err(|e| crate::local_access_error(path, e))?;
+        metadata_version(&m)
+    }
 }
-pub(crate) fn metadata_version(m: &std::fs::Metadata) -> exn::Result<(u64, u64), IoError> {
+
+pub(crate) fn file_handle_version_for_path(
+    path: &Path,
+    file: &File,
+) -> exn::Result<(u64, u64), IoError> {
+    let m = file
+        .metadata()
+        .map_err(|e| crate::local_access_error(path, e))?;
+    metadata_version_inner(
+        &m,
+        #[cfg(windows)]
+        file,
+        #[cfg(windows)]
+        Some(path),
+    )
+}
+
+pub(crate) fn file_handle_version(file: &File) -> exn::Result<(u64, u64), IoError> {
+    let m = file
+        .metadata()
+        .map_err(|e| IoError::transport(e.to_string()))?;
+    metadata_version_inner(
+        &m,
+        #[cfg(windows)]
+        file,
+        #[cfg(windows)]
+        None,
+    )
+}
+
+// Keep the regular-file check and the Unix snapshot on the same stat.
+pub(crate) fn regular_file_version(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        regular_file_handle_version(&crate::windows_file::open_metadata_handle(path).ok()?)
+    }
+    #[cfg(not(windows))]
+    {
+        let m = std::fs::metadata(path).ok()?;
+        m.is_file().then(|| metadata_version(&m).ok()).flatten()
+    }
+}
+
+pub(crate) fn regular_file_handle_version(file: &File) -> Option<(u64, u64)> {
+    let m = file.metadata().ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    metadata_version(
+        &m,
+        #[cfg(windows)]
+        file,
+    )
+    .ok()
+}
+
+pub(crate) fn metadata_version(
+    m: &std::fs::Metadata,
+    #[cfg(windows)] file: &File,
+) -> exn::Result<(u64, u64), IoError> {
+    metadata_version_inner(
+        m,
+        #[cfg(windows)]
+        file,
+        #[cfg(windows)]
+        None,
+    )
+}
+
+fn metadata_version_inner(
+    m: &std::fs::Metadata,
+    #[cfg(windows)] file: &File,
+    #[cfg(windows)] path: Option<&Path>,
+) -> exn::Result<(u64, u64), IoError> {
     let mut hash = goose_ir::hash::Xxh3_64::new();
     hash.update(&m.len().to_le_bytes());
     let modified = m
@@ -340,8 +423,20 @@ pub(crate) fn metadata_version(m: &std::fs::Metadata) -> exn::Result<(u64, u64),
         hash.update(&m.ctime().to_le_bytes());
         hash.update(&m.ctime_nsec().to_le_bytes());
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let id = crate::windows_file::file_handle_identity(file).map_err(|e| match path {
+            Some(path) => crate::local_access_error(path, e),
+            None => IoError::transport(e.to_string()),
+        })?;
+        hash.update(&m.creation_time().to_le_bytes());
+        hash.update(&m.last_write_time().to_le_bytes());
+        id.update_hash(&mut hash);
+    }
     Ok((m.len(), hash.digest()))
 }
+
 impl ObjectStore for LocalFileStore {
     fn schedules_reads(&self) -> bool {
         true
@@ -432,12 +527,7 @@ impl ObjectStore for LocalFileStore {
                 }
                 result => result?,
             };
-            let fd_metadata = || {
-                let metadata = pread
-                    .metadata()
-                    .map_err(|error| crate::local_access_error(&path, error))?;
-                metadata_version(&metadata).map(as_metadata)
-            };
+            let fd_metadata = || pread.version().map(as_metadata);
             verify_pinned_metadata(fd_metadata(), expected)?;
             let Some(plan) = prepare_coalesced_requests(ranges, opts, Some(&self.metrics), true)?
             else {
@@ -1880,6 +1970,29 @@ impl Read for MetadataReader {
         self.pos += n as u64;
         Ok(n)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn replace_with_matching_times(path: &Path, replacement: &Path) {
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+
+    let original = std::fs::metadata(path).unwrap();
+    let times = std::fs::FileTimes::new().set_modified(original.modified().unwrap());
+    #[cfg(windows)]
+    let times = times.set_created(original.created().unwrap());
+    File::options()
+        .write(true)
+        .open(replacement)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    std::fs::rename(replacement, path).unwrap();
+    let current = std::fs::metadata(path).unwrap();
+    assert_eq!(current.len(), original.len());
+    assert_eq!(current.modified().unwrap(), original.modified().unwrap());
+    #[cfg(windows)]
+    assert_eq!(current.created().unwrap(), original.created().unwrap());
 }
 
 #[cfg(test)]

@@ -32,6 +32,10 @@ use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 
 use crate::error::IoError;
+#[cfg(windows)]
+use crate::windows_file::WindowsFileId;
+#[cfg(windows)]
+use crate::windows_file::file_handle_identity;
 
 const MAX_POOLED_CHUNKS_PER_THREAD: usize = 12;
 const MAX_POOLED_CHUNK_BYTES: usize = 16 * 1024 * 1024;
@@ -286,11 +290,40 @@ where
 struct FileIdentity {
     #[cfg(unix)]
     dev_ino: (u64, u64),
+    #[cfg(windows)]
+    file_id: WindowsFileId,
+    #[cfg(windows)]
+    creation_time: u64,
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
 
 impl FileIdentity {
+    #[cfg(windows)]
+    fn from_file(file: &File, meta: &std::fs::Metadata) -> io::Result<Self> {
+        Self::from_file_with(file, meta, file_handle_identity)
+    }
+
+    #[cfg(windows)]
+    fn from_file_with<F>(file: &File, meta: &std::fs::Metadata, fetch_id: F) -> io::Result<Self>
+    where
+        F: FnOnce(&File) -> io::Result<WindowsFileId>,
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(Self {
+            file_id: fetch_id(file)?,
+            creation_time: meta.creation_time(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn from_file(_file: &File, meta: &std::fs::Metadata) -> io::Result<Self> {
+        Ok(Self::from_metadata(meta))
+    }
+
+    #[cfg(not(windows))]
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let dev_ino = {
@@ -303,11 +336,6 @@ impl FileIdentity {
             len: meta.len(),
             modified: meta.modified().ok(),
         }
-    }
-
-    fn matches(&self, meta: &std::fs::Metadata) -> bool {
-        let other = Self::from_metadata(meta);
-        *self == other
     }
 }
 
@@ -377,18 +405,7 @@ impl PooledFileSlot {
             return Ok(file);
         }
         let file = open_with_pool_retry(&self.pool, || File::open(&self.path))?;
-        let meta = file.metadata()?;
-        if !self.identity.matches(&meta) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "File {} changed identity while open (expected {:?}, got {:?})",
-                    self.path.display(),
-                    self.identity,
-                    FileIdentity::from_metadata(&meta),
-                ),
-            ));
-        }
+        self.verify_identity(FileIdentity::from_file(&file, &file.metadata()?)?)?;
         let file_arc = Arc::new(file);
         let live_file = Arc::downgrade(&file_arc);
         let cached = Arc::new(CachedFd {
@@ -403,23 +420,36 @@ impl PooledFileSlot {
         Ok(file_arc)
     }
 
-    fn metadata(&self) -> io::Result<std::fs::Metadata> {
-        if let Some(file) = self.slot.read().fast_upgrade() {
-            return file.metadata();
+    fn verify_identity(&self, actual: FileIdentity) -> io::Result<()> {
+        if self.identity != actual {
+            let message = format!(
+                "File {} changed identity while open (expected {:?}, got {:?})",
+                self.path.display(),
+                self.identity,
+                actual,
+            );
+            #[cfg(windows)]
+            let message = IoError::cas_conflict(message);
+            return Err(io::Error::new(io::ErrorKind::NotFound, message));
         }
-        let meta = std::fs::metadata(&self.path)?;
-        if !self.identity.matches(&meta) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "File {} changed identity while open (expected {:?}, got {:?})",
-                    self.path.display(),
-                    self.identity,
-                    FileIdentity::from_metadata(&meta),
-                ),
-            ));
-        }
-        Ok(meta)
+        Ok(())
+    }
+
+    fn version(&self) -> exn::Result<(u64, u64), IoError> {
+        #[cfg(windows)]
+        let file = self
+            .acquire()
+            .map_err(|e| crate::local_access_error(&self.path, e))?;
+        #[cfg(not(windows))]
+        let Some(file) = self.slot.read().fast_upgrade() else {
+            // An evicted Unix descriptor can be checked with a single stat.
+            let meta = std::fs::metadata(&self.path)
+                .map_err(|e| crate::local_access_error(&self.path, e))?;
+            self.verify_identity(FileIdentity::from_metadata(&meta))
+                .map_err(|e| crate::local_access_error(&self.path, e))?;
+            return crate::caching::metadata_version(&meta);
+        };
+        crate::caching::file_handle_version_for_path(&self.path, &file)
     }
 }
 
@@ -485,7 +515,7 @@ impl DirectFileState {
             self.rejected.store(true, Ordering::Relaxed);
             return Err(DirectOpenError::Rejected);
         };
-        if !self.identity.matches(&meta) {
+        if self.identity != FileIdentity::from_metadata(&meta) {
             self.rejected.store(true, Ordering::Relaxed);
             return Err(DirectOpenError::Rejected);
         }
@@ -537,10 +567,10 @@ pub struct PreadFile {
 }
 
 impl PreadFile {
-    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+    pub(crate) fn version(&self) -> exn::Result<(u64, u64), IoError> {
         match &self.inner.backing {
-            FdBacking::Pinned(file) => file.metadata(),
-            FdBacking::Pooled(slot) => slot.metadata(),
+            FdBacking::Pinned(file) => crate::caching::file_handle_version(file),
+            FdBacking::Pooled(slot) => slot.version(),
         }
     }
 
@@ -559,7 +589,8 @@ impl PreadFile {
         let metadata = file
             .metadata()
             .map_err(|e| crate::local_access_error(path, e))?;
-        let identity = FileIdentity::from_metadata(&metadata);
+        let identity = FileIdentity::from_file(&file, &metadata)
+            .map_err(|e| crate::local_access_error(path, e))?;
         #[cfg(target_os = "linux")]
         let direct = Some(DirectFileState {
             path: path.to_path_buf(),
@@ -618,6 +649,15 @@ impl PreadFile {
             FdBacking::Pinned(file) => Ok(Arc::clone(file)),
             FdBacking::Pooled(slot) => slot.acquire(),
         }
+    }
+
+    fn parquet_handle(&self) -> ParquetResult<Arc<File>> {
+        self.buffered_handle().map_err(|error| {
+            if let Some(cause) = error.get_ref().and_then(|e| e.downcast_ref::<IoError>()) {
+                return ParquetError::External(Box::new(cause.clone()));
+            }
+            error.into()
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -692,6 +732,9 @@ impl PreadFile {
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         let _permit = self.inner.device.acquire(dst.len())?;
         let file = self.buffered_handle().map_err(|e| {
+            if let Some(cause) = e.get_ref().and_then(|e| e.downcast_ref::<IoError>()) {
+                return exn::Exn::new(cause.clone());
+            }
             exn::Exn::new(IoError::transport(format!(
                 "Failed to acquire file handle for positional read at [{start}..{end}): {e}"
             )))
@@ -800,7 +843,7 @@ impl ChunkReader for PreadFile {
                 self.inner.len
             )));
         }
-        let file = self.buffered_handle()?;
+        let file = self.parquet_handle()?;
         Ok(BufReader::with_capacity(
             512,
             PreadStream {
@@ -833,7 +876,7 @@ impl ChunkReader for PreadFile {
             .device
             .acquire(length)
             .map_err(|e| ParquetError::External(Box::new((*e).clone())))?;
-        let file = self.buffered_handle()?;
+        let file = self.parquet_handle()?;
         let mut pooled = PooledChunkBuf::acquire(length);
         #[cfg(unix)]
         std::os::unix::fs::FileExt::read_exact_at(file.as_ref(), pooled.as_mut_slice(), start)?;
@@ -928,7 +971,7 @@ mod tests {
         assert!(pool.lock().entries.len() <= 4);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn bounded_fd_pool_detects_replaced_file_after_eviction() {
         let dir = tempfile::tempdir().unwrap();
@@ -946,24 +989,54 @@ mod tests {
         }
         drop(siblings);
 
-        // Replace `target.bin` with a brand-new inode at the same path.
+        // Only the file identity distinguishes these versions on Windows.
         let replacement = dir.path().join("replacement.bin");
         std::fs::write(&replacement, b"replaced-contents").unwrap();
-        std::fs::rename(&replacement, &target_path).unwrap();
+        crate::caching::replace_with_matching_times(&target_path, &replacement);
 
         let mut buf = [0u8; 8];
         let err = target
             .read_exact_at(0, &mut buf)
-            .expect_err("reopening a replaced inode must fail");
+            .expect_err("reopening a replaced file must fail");
         assert!(
             err.message.contains("changed identity"),
             "unexpected error: {}",
             err.message
         );
-        let meta_err = target
-            .metadata()
-            .expect_err("metadata() after eviction must also reject replaced file");
-        assert_eq!(meta_err.kind(), io::ErrorKind::NotFound);
+        let version_err = target
+            .version()
+            .expect_err("version() after eviction must also reject replaced file");
+        #[cfg(unix)]
+        assert_eq!(version_err.code, ErrorCode::TableNotFound);
+        #[cfg(windows)]
+        {
+            assert_eq!(version_err.code, ErrorCode::CasConflict);
+            assert_eq!(err.code, ErrorCode::CasConflict);
+            assert_eq!(
+                target.read_bytes_at(0, 8).unwrap_err().code,
+                ErrorCode::CasConflict
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_identity_propagates_original_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_err.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+
+        let err = super::FileIdentity::from_file_with(&file, &meta, |_| {
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .expect_err("non-fallback OS error must propagate");
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(
+            crate::local_access_error(&path, err).code,
+            ErrorCode::AuthRequired
+        );
     }
 
     #[test]

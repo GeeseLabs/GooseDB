@@ -144,41 +144,12 @@ fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
 
 #[cfg(windows)]
 fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    #[derive(Default, PartialEq, Eq)]
-    struct FileId {
-        volume: u64,
-        id: [u8; 16],
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandleEx(
-            file: std::os::windows::io::RawHandle,
-            class: i32,
-            output: *mut FileId,
-            size: u32,
-        ) -> i32;
-    }
-
-    fn identity(file: &File) -> std::io::Result<FileId> {
-        const FILE_ID_INFO: i32 = 18;
-        let mut id = FileId::default();
-        // SAFETY: The handle remains open and id is writable FILE_ID_INFO storage.
-        if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ID_INFO, &mut id, 24) }
-            == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(id)
-    }
+    use crate::windows_file::file_handle_identity;
 
     if !path.symlink_metadata()?.is_file() {
         return Ok(false);
     }
-    Ok(identity(file)? == identity(&File::open(path)?)?)
+    Ok(file_handle_identity(file)? == file_handle_identity(&File::open(path)?)?)
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -75,6 +75,8 @@ pub mod table_source;
 pub mod text_source;
 mod text_stream;
 mod uring;
+#[cfg(any(windows, test))]
+mod windows_file;
 pub mod workspace;
 pub mod workspace_v2;
 pub mod ws;

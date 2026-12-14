@@ -292,8 +292,7 @@ fn torn_tail_slot_fallback_and_append_recovery() {
     file.write_all(&[0; ROOT_BYTES]).unwrap();
     // Model a filesystem where both writes landed in the same timestamp tick.
     let cache = context.extension_or_init(|_| CatalogCache::default());
-    cache.0.lock().as_mut().unwrap().version =
-        crate::caching::metadata_version(&file.metadata().unwrap()).unwrap();
+    cache.0.lock().as_mut().unwrap().version = crate::caching::file_handle_version(&file).unwrap();
     assert_eq!(inspect(&path).root, before);
     let replacement = ints(&[9]);
     GooseDb::append_batches(

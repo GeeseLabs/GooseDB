@@ -486,7 +486,7 @@ fn streams_and_chunks_reject_same_length_local_replacements() {
     stream.consume(2);
     assert_eq!(chunk.get_bytes(0, 2).unwrap(), "ab");
     std::fs::write(&replacement, b"123456").unwrap();
-    std::fs::rename(replacement, &file).unwrap();
+    crate::caching::replace_with_matching_times(&file, &replacement);
     let stream_failure = stream.fill_buf().unwrap_err();
     let ParquetError::External(chunk_failure) = chunk.get_bytes(2, 2).unwrap_err() else {
         panic!("expected a typed chunk error");
