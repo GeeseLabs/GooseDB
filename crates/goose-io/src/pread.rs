@@ -234,7 +234,7 @@ fn default_fd_pool_capacity() -> usize {
     // shuffle sockets, and stdio.
     goose_ir::GlobalContext::current()
         .open_file_limit()
-        .map_or(128, |limit| (limit / 4).clamp(32, 512))
+        .map_or(128, |limit| (limit / 4).clamp(8, 512))
 }
 
 fn global_fd_pool() -> &'static Arc<parking_lot::Mutex<FdPool>> {

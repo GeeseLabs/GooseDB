@@ -353,7 +353,12 @@ impl SpillFile {
                 return Ok(existing);
             }
             let limit = read_cache_fd_limit();
-            let evicted = (entries.len() >= limit).then(|| entries.remove(0));
+            let excess = entries.len().saturating_add(1).saturating_sub(limit);
+            let evicted: Vec<_> = if excess > 0 {
+                entries.drain(..excess).collect()
+            } else {
+                Vec::new()
+            };
             entries.push((self.path.clone(), reader.clone()));
             evicted
         };

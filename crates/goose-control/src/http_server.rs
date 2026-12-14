@@ -48,7 +48,7 @@ const DEFAULT_MAX_INTERNAL_CONNECTIONS: usize = 256;
 fn default_http_connection_limits() -> (usize, usize) {
     match goose_ir::GlobalContext::current().open_file_limit() {
         Some(limit) => {
-            let per_lane = (limit / 8).clamp(32, 512);
+            let per_lane = (limit / 8).clamp(8, 512);
             (per_lane, per_lane)
         }
         None => (

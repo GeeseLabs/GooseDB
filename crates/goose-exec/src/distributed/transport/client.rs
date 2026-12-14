@@ -214,7 +214,7 @@ pub(super) const MAX_IDLE_CONNECTIONS: usize = 256;
 fn max_idle_connections() -> usize {
     goose_ir::GlobalContext::current()
         .open_file_limit()
-        .map_or(MAX_IDLE_CONNECTIONS, |limit| (limit / 4).clamp(64, 1024))
+        .map_or(MAX_IDLE_CONNECTIONS, |limit| (limit / 4).clamp(16, 1024))
 }
 /// An idle socket older than this is closed rather than reused.
 pub(super) const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(30);
@@ -258,8 +258,11 @@ pub(super) fn retain_idle<T>(
         } else {
             return false;
         }
-    } else if idle.len() >= 64 && idle.len() >= max_idle_connections() {
-        idle.remove(0);
+    } else if idle.len() >= 16 {
+        let limit = max_idle_connections();
+        while idle.len() >= limit {
+            idle.remove(0);
+        }
     }
     idle.push((addr.to_owned(), scope, now, conn));
     true
