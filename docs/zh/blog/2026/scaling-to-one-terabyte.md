@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "Shuffle 压缩这笔账"
   link: /zh/blog/2026/shuffle-compression
+next:
+  text: "动手复现一个山寨版：用纯 Python 和 DuckDB 2.0.1 搭出 duckdb-scales-zero"
+  link: /zh/blog/2026/duckdb-scales-zero
 ---
 
 在[单机性能 Part 1](/zh/blog/2026/single-node-performance) 里，一台 16 核机器用 93.8 秒跑完了 SF100 的 121 道题。现在把规模推上 SF1000——1 TB，大约是所谓“大数据”的底线。这个体量单机依然扛得动，只是普通笔记本已经装不下了，得换一台 32 核高配工作站；或者干脆把文件原样留在对象存储上，拉几台无状态机器直接算。

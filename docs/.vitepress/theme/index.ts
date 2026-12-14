@@ -21,6 +21,9 @@ import BenchNoiseWidget from './components/blog/BenchNoiseWidget.vue'
 import CardJoinOrderWidget from './components/blog/CardJoinOrderWidget.vue'
 import CardQ05Widget from './components/blog/CardQ05Widget.vue'
 import CardQErrorWidget from './components/blog/CardQErrorWidget.vue'
+import DdzRfAblationWidget from './components/blog/DdzRfAblationWidget.vue'
+import DdzRfArchWidget from './components/blog/DdzRfArchWidget.vue'
+import DdzRfCompareWidget from './components/blog/DdzRfCompareWidget.vue'
 import HeartCounterWidget from './components/blog/HeartCounterWidget.vue'
 import HeartQ9ReplayWidget from './components/blog/HeartQ9ReplayWidget.vue'
 import PerfMemoryWidget from './components/blog/PerfMemoryWidget.vue'
@@ -71,5 +74,8 @@ export default {
     app.component('ShuffleQuerySplitWidget', ShuffleQuerySplitWidget)
     app.component('ScaleSingleNodeWidget', ScaleSingleNodeWidget)
     app.component('ScaleClusterCurveWidget', ScaleClusterCurveWidget)
+    app.component('DdzRfArchWidget', DdzRfArchWidget)
+    app.component('DdzRfAblationWidget', DdzRfAblationWidget)
+    app.component('DdzRfCompareWidget', DdzRfCompareWidget)
   },
 } satisfies Theme
