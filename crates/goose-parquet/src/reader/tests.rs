@@ -326,3 +326,111 @@ fn shredded_variant_reads_typed_and_binary_values() {
         );
     }
 }
+
+#[test]
+fn typed_struct_filters_match_full_variant_reads() {
+    use arrow_array::BooleanArray;
+    use arrow_array::Float64Array;
+    use goose_ir::ScalarFunc;
+    use goose_ir::cast;
+    use goose_ir::scalar_fn;
+    use goose_ir::try_cast;
+
+    let fields: Vec<(&str, ArrayRef)> = vec![
+        (
+            "n",
+            Arc::new(Int64Array::from(vec![Some(150), None, Some(42)])),
+        ),
+        (
+            "ratio",
+            Arc::new(Float64Array::from(vec![Some(-0.0), Some(1.5), None])),
+        ),
+        (
+            "flag",
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+        ),
+        (
+            "mixed",
+            Arc::new(StringArray::from(vec![Some("bad"), Some("151"), None])),
+        ),
+    ];
+    let payload = StructArray::from(
+        fields
+            .into_iter()
+            .map(|(name, array)| {
+                (
+                    Arc::new(Field::new(name, array.data_type().clone(), true)),
+                    array,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+        ("payload", Arc::new(payload) as ArrayRef),
+    ])
+    .unwrap();
+    let reader = ParquetReader::from_bytes(encode(batch, Default::default())).unwrap();
+    let full = reader.read(&Default::default()).unwrap();
+    let path = |key: &str| scalar_fn(ScalarFunc::VariantGetField, vec![col("payload"), lit(key)]);
+    for (key, bound, expected) in [
+        ("n", ScalarValue::Int64(100), vec![1]),
+        ("ratio", ScalarValue::Float64(0.0), vec![2]),
+        ("flag", ScalarValue::Boolean(false), vec![1]),
+        ("mixed", ScalarValue::Int64(100), vec![2]),
+        ("absent", ScalarValue::Int64(100), vec![]),
+    ] {
+        let dt = bound.data_type();
+        let value = goose_function::variant::eval_variant_field_path(
+            &full[0].columns[1],
+            &[key],
+            false,
+            None,
+        )
+        .unwrap();
+        let typed = goose_vector::try_cast_vector(&value, &dt).unwrap();
+        let reference = (0..3)
+            .filter(|&i| {
+                typed
+                    .get_scalar(i)
+                    .sql_partial_cmp(&bound)
+                    .is_some_and(|c| c.is_gt())
+            })
+            .map(|i| i as i64 + 1)
+            .collect::<Vec<_>>();
+        assert_eq!(reference, expected);
+        let expr = if matches!(key, "mixed" | "absent") {
+            try_cast(path(key), dt)
+        } else {
+            cast(path(key), dt)
+        };
+        let output = reader
+            .read(&ParquetReadOptions {
+                projection: Some(vec![0]),
+                filters: vec![lit(bound).lt(expr)],
+                batch_size: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let rows = output
+            .iter()
+            .flat_map(|batch| batch.active_indices().map(|i| batch.get_row(i)[0].clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            reference
+                .into_iter()
+                .map(ScalarValue::Int64)
+                .collect::<Vec<_>>(),
+            "{key}"
+        );
+    }
+    assert!(
+        reader
+            .read(&ParquetReadOptions {
+                filters: vec![cast(path("mixed"), DataType::Int64).gt(lit(100_i64))],
+                ..Default::default()
+            })
+            .is_err()
+    );
+}

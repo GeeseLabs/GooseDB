@@ -25,6 +25,7 @@ use goose_vector::NullRange;
 use stacksafe::stacksafe;
 
 use crate::interval::eval_range_and;
+use crate::interval::eval_range_distinct;
 use crate::interval::eval_range_or;
 use crate::registry::FuncRegistry;
 
@@ -60,7 +61,8 @@ pub fn eval_expr_range_with(
             column_range(idx)
         }
         Expr::Alias { expr, .. } => eval_expr_range_with(expr, schema, column_range),
-        Expr::Cast { expr, data_type } => {
+        Expr::Cast { expr, data_type } | Expr::TryCast { expr, data_type } => {
+            // Only monotone casts with two successfully converted endpoints produce bounds.
             let inner = eval_expr_range_with(expr, schema, column_range)?;
             reg.eval_range_cast(&inner, data_type)
         }
@@ -100,7 +102,11 @@ pub fn eval_expr_range_with(
         } => {
             let lr = eval_expr_range_with(left, schema, column_range)?;
             let rr = eval_expr_range_with(right, schema, column_range)?;
-            reg.eval_range_binary(*op, &lr, &rr, data_type)
+            if op.is_distinct_comparison() {
+                eval_range_distinct(*op, &lr, &rr)
+            } else {
+                reg.eval_range_binary(*op, &lr, &rr, data_type)
+            }
         }
         Expr::IsNull(inner) => {
             let r = eval_expr_range_with(inner, schema, column_range)?;
@@ -146,9 +152,25 @@ pub fn eval_expr_range_with(
             if list.is_empty() {
                 return Some(DataRange::from_scalar(&ScalarValue::Boolean(*negated)));
             }
-            let vr = eval_expr_range_with(expr, schema, column_range)?;
-            if *negated {
-                return None;
+            let vr = eval_expr_range_with(expr, schema, column_range);
+            // IN with a NULL arm can be true or unknown, never false. Keep
+            // both outcomes even when the probe has no usable statistics.
+            if vr.is_none()
+                && list
+                    .iter()
+                    .any(|item| matches!(item, Expr::Literal(v) if v.is_null()))
+            {
+                return Some(DataRange::Boolean(NullRange::new(
+                    (!*negated, !*negated),
+                    true,
+                )));
+            }
+            let vr = vr?;
+            if vr.data_type().is_integer() && covers_integer_interval(&vr, list) {
+                return Some(DataRange::Boolean(NullRange::new(
+                    (!*negated, !*negated),
+                    vr.contains_null(),
+                )));
             }
             let mut acc: Option<DataRange> = None;
             for item in list {
@@ -159,7 +181,11 @@ pub fn eval_expr_range_with(
                     Some(prev) => eval_range_or(Some(&prev), Some(&eq)),
                 };
             }
-            acc
+            if *negated {
+                reg.eval_range_unary(UnaryOp::Not, &acc?, &DataType::Boolean)
+            } else {
+                acc
+            }
         }
         Expr::ScalarFunction {
             func,
@@ -174,5 +200,130 @@ pub fn eval_expr_range_with(
             reg.eval_range_scalar(*func, &refs, data_type)
         }
         _ => None,
+    }
+}
+
+/// Count distinct keys inside the interval, without enumerating its domain.
+fn covers_integer_interval(range: &DataRange, list: &[Expr]) -> bool {
+    let (Some(lo), Some(hi), _) = range.to_min_max() else {
+        return false;
+    };
+    let (Some(lo), Some(hi)) = (lo.as_integer(), hi.as_integer()) else {
+        return false;
+    };
+    if hi <= lo || hi - lo >= list.len() as i128 {
+        return false;
+    }
+    let keys = list
+        .iter()
+        .filter_map(|item| match item {
+            Expr::Literal(v) => v.as_integer().filter(|n| (lo..=hi).contains(n)),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    keys.len() as i128 == hi - lo + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::Field;
+    use goose_ir::ScalarFunc;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::scalar_fn;
+    use goose_ir::try_cast;
+    use goose_ir::unary;
+
+    use super::*;
+
+    fn rejects(expr: &Expr, range: DataRange) -> bool {
+        let schema = Schema::new(vec![Field::new("k", range.data_type(), true)]);
+        eval_expr_range(expr, &schema, &[Some(range)]).is_some_and(|r| r.is_always_false_or_null())
+    }
+
+    #[test]
+    fn try_cast_propagates_only_bounded_conversions() {
+        let range = DataRange::Int32(NullRange::new((1, 300), true));
+        assert!(rejects(
+            &try_cast(col("k"), DataType::Int64).gt(lit(300i64)),
+            range.clone()
+        ));
+        assert!(!rejects(
+            &Expr::IsNull(Box::new(try_cast(col("k"), DataType::Int8))),
+            range
+        ));
+        let dates = DataRange::TimestampMicros(NullRange::non_null((-86_400_000_000, -1)));
+        assert!(rejects(
+            &try_cast(col("k"), DataType::Date32).gte(lit(ScalarValue::Date32(0))),
+            dates
+        ));
+    }
+
+    #[test]
+    fn membership_preserves_unknown_and_checks_every_distinct_integer() {
+        let membership = |list, negated| Expr::InList {
+            expr: Box::new(col("k")),
+            list,
+            negated,
+        };
+        let interval = DataRange::Int32(NullRange::new((2, 4), true));
+        let all = vec![lit(4i32), lit(2i32), lit(3i32)];
+        assert!(rejects(&membership(all.clone(), true), interval.clone()));
+        assert!(rejects(
+            &unary(UnaryOp::Not, membership(all, false)),
+            interval.clone()
+        ));
+        assert!(!rejects(
+            &membership(vec![lit(2i32), lit(4i32), lit(4i32)], true),
+            interval.clone()
+        ));
+        let with_null = vec![lit(2i32), lit(ScalarValue::Null(DataType::Int32))];
+        assert!(rejects(
+            &membership(with_null.clone(), true),
+            interval.clone()
+        ));
+        assert!(!rejects(&membership(with_null.clone(), false), interval));
+        assert!(rejects(
+            &unary(UnaryOp::Not, membership(with_null, false)),
+            DataRange::from_scalar(&ScalarValue::Int32(1))
+        ));
+        assert!(rejects(
+            &membership(vec![lit(2i32)], true),
+            DataRange::from_scalar(&ScalarValue::Int32(2))
+        ));
+    }
+
+    #[test]
+    fn null_safe_comparisons_cover_nullable_singletons() {
+        let value = |nullable| DataRange::Int32(NullRange::new((7, 7), nullable));
+        let distinct = goose_ir::binary(col("k"), BinaryOp::IsDistinctFrom, lit(7i32));
+        assert!(rejects(&distinct, value(false)));
+        assert!(!rejects(&distinct, value(true)));
+        let eq = goose_ir::binary(col("k"), BinaryOp::IsNotDistinctFrom, lit(8i32));
+        assert!(rejects(&eq, value(true)));
+        let null = goose_ir::binary(
+            col("k"),
+            BinaryOp::IsNotDistinctFrom,
+            lit(ScalarValue::Null(DataType::Int32)),
+        );
+        assert!(rejects(&null, value(false)));
+        assert!(!rejects(&null, value(true)));
+    }
+
+    #[test]
+    fn prefix_ranges_and_float_negation_keep_possible_matches() {
+        let starts = scalar_fn(ScalarFunc::StartsWith, vec![col("k"), lit("É")]);
+        let text = |a: &str, b: &str| DataRange::Utf8(NullRange::new((a.into(), b.into()), true));
+        assert!(rejects(&starts, text("a", "z")));
+        assert!(!rejects(&starts, text("Éclair", "ê")));
+        assert!(rejects(&unary(UnaryOp::Not, starts), text("É", "Éz")));
+        let floats = DataRange::from_scalar(&ScalarValue::Float64(2.0));
+        for expr in [
+            col("k").gt(lit(1.0_f64)),
+            col("k").eq(lit(2.0_f64)),
+            col("k").lt(lit(5.0_f64)),
+        ] {
+            assert!(!rejects(&unary(UnaryOp::Not, expr), floats.clone()));
+        }
     }
 }

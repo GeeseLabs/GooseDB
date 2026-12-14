@@ -528,6 +528,15 @@ fn bounds_may_match(
             min.sql_partial_cmp(lit) != Some(Ordering::Greater)
                 && max.sql_partial_cmp(lit) != Some(Ordering::Less)
         }),
+        EarlyPredicate::Like(pattern) => {
+            let (ScalarValue::Utf8(lo), ScalarValue::Utf8(hi)) = (min, max) else {
+                return true;
+            };
+            // All matches must start with the bytes before the first wildcard.
+            // Testing the lower endpoint this way also handles maximal prefixes.
+            let prefix = &pattern[..pattern.find(['%', '_']).unwrap_or(pattern.len())];
+            hi.as_str() >= prefix && (lo.as_str() <= prefix || lo.starts_with(prefix))
+        }
         EarlyPredicate::Runtime(filter) => {
             if let Some(keys) = filter.sorted_integer_keys(dt) {
                 return !crate::filter::sparse_keys_exclude(keys, min, max);

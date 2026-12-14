@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -36,6 +37,8 @@ use crate::decoder::EarlyPredicate;
 pub(super) struct StructFilter {
     pub(super) root: usize,
     fields: Vec<String>,
+    text: bool,
+    cast: Option<(DataType, bool)>,
     op: BinaryOp,
     literal: ScalarValue,
 }
@@ -53,9 +56,16 @@ impl StructFilter {
         let value = goose_function::variant::eval_variant_field_path(
             &batch.columns[position],
             &self.fields,
-            true,
+            self.text,
             Some(&active),
         )
+        .and_then(|value| match &self.cast {
+            Some((target, true)) => {
+                goose_function::cast::eval_try_cast(&value, Some(&active), target)
+            }
+            Some((target, false)) => goose_function::cast::eval_cast(&value, Some(&active), target),
+            None => Ok(value),
+        })
         .map_err(|error| {
             let cause = IoError::new(error.code, error.message.clone());
             error.raise(cause)
@@ -116,28 +126,81 @@ fn parse_filter(expr: &Expr, schema: &Schema, roots: &[TypePtr]) -> Option<Struc
         return None;
     };
     let (path, op, literal) = match (left.as_ref(), right.as_ref()) {
-        (left, Expr::Literal(literal @ ScalarValue::Utf8(_))) => (left, *op, literal),
-        (Expr::Literal(literal @ ScalarValue::Utf8(_)), right) => {
-            (right, op.flip_comparison()?, literal)
-        }
+        (left, Expr::Literal(literal)) => (left, *op, literal),
+        (Expr::Literal(literal), right) => (right, op.flip_comparison()?, literal),
         _ => return None,
     };
     if !op.is_comparison() {
         return None;
     }
-    let (column, fields, true) = path.exact_variant_path()? else {
-        return None;
+    let (path, cast) = match path {
+        Expr::Cast { expr, data_type } | Expr::TryCast { expr, data_type }
+            if matches!(
+                data_type,
+                DataType::Int32 | DataType::Int64 | DataType::Float64 | DataType::Boolean
+            ) && literal.data_type() == *data_type
+                && !literal.is_null() =>
+        {
+            (
+                expr.as_ref(),
+                Some((data_type.clone(), matches!(path, Expr::TryCast { .. }))),
+            )
+        }
+        _ if matches!(literal, ScalarValue::Utf8(_)) => (path, None),
+        _ => return None,
     };
+    let (column, fields, text) = path.exact_variant_path()?;
+    if cast.is_none() && !text {
+        return None;
+    }
     let root = goose_ir::properties::direct_slot(column, schema)?;
     if fields.is_empty() || !roots.get(root).is_some_and(|root| root.is_group()) {
+        return None;
+    }
+    // An ordinary cast must be total even on rows an earlier residual might
+    // exclude. TRY_CAST uses the regular conversion kernel for mismatches.
+    if let Some((target, false)) = &cast
+        && (text || !total_leaf_cast(&roots[root], &fields, target))
+    {
         return None;
     }
     Some(StructFilter {
         root,
         fields,
+        text,
+        cast,
         op,
         literal: literal.clone(),
     })
+}
+
+fn total_leaf_cast(mut node: &Type, path: &[String], target: &DataType) -> bool {
+    use parquet::basic::Type as Physical;
+    for key in path {
+        if !is_plain_struct(node) {
+            return false;
+        }
+        let mut fields = node.get_fields().iter().filter(|f| f.name() == key);
+        let Some(field) = fields.next() else {
+            return false;
+        };
+        if fields.next().is_some() {
+            return false;
+        }
+        node = field;
+    }
+    let info = node.get_basic_info();
+    node.is_primitive()
+        && info.repetition() != Repetition::REPEATED
+        && info.logical_type_ref().is_none()
+        && info.converted_type() == ConvertedType::NONE
+        && matches!(
+            (node.get_physical_type(), target),
+            (Physical::INT32, DataType::Int32 | DataType::Int64)
+                | (Physical::INT64, DataType::Int64)
+                | (Physical::FLOAT | Physical::DOUBLE, DataType::Float64)
+                | (Physical::BOOLEAN, DataType::Boolean)
+        )
 }
 
 pub(super) fn project_leaves(
@@ -301,6 +364,26 @@ mod tests {
         assert_eq!(
             projected_paths(&meta, 0, &["name"], &StructFilters::default()),
             ["profile.name"]
+        );
+    }
+
+    #[test]
+    fn typed_filter_adds_only_the_required_sibling() {
+        use goose_ir::Field;
+        use goose_ir::ScalarFunc;
+        use goose_ir::cast;
+        use goose_ir::col;
+        use goose_ir::lit;
+        use goose_ir::scalar_fn;
+
+        let meta = metadata(parse_message_type("message root { OPTIONAL GROUP payload { OPTIONAL INT32 n; OPTIONAL BOOLEAN flag; OPTIONAL DOUBLE ratio; } }").unwrap());
+        let schema = Schema::new(vec![Field::new("payload", DataType::Variant, true)]);
+        let path = scalar_fn(ScalarFunc::VariantGetField, vec![col("payload"), lit("n")]);
+        let expr = cast(path, DataType::Int32).gt(lit(100i32));
+        let filters = static_filters(&meta, &schema, &[expr]);
+        assert_eq!(
+            projected_paths(&meta, 0, &["flag"], &filters),
+            ["payload.n", "payload.flag"]
         );
     }
 

@@ -176,6 +176,28 @@ pub(crate) fn eval_range_cmp(op: BinaryOp, lhs: &DataRange, rhs: &DataRange) -> 
     Some(bool_range(can_false, can_true, contains_null))
 }
 
+/// NULL-safe equality has two additional cases beyond ordinary equality.
+/// Two NULLs match, while one NULL paired with a value cannot match.
+pub(crate) fn eval_range_distinct(
+    op: BinaryOp,
+    lhs: &DataRange,
+    rhs: &DataRange,
+) -> Option<DataRange> {
+    let DataRange::Boolean(eq) = eval_range_cmp(BinaryOp::Eq, lhs, rhs)? else {
+        return None;
+    };
+    let (different, equal) = bool_bounds(&eq);
+    let equal = equal || (lhs.contains_null() && rhs.contains_null());
+    let different = different
+        || (lhs.contains_null() && rhs.to_min_max().0.is_some())
+        || (rhs.contains_null() && lhs.to_min_max().0.is_some());
+    Some(if op == BinaryOp::IsDistinctFrom {
+        bool_range(equal, different, false)
+    } else {
+        bool_range(different, equal, false)
+    })
+}
+
 /// Sound interval arithmetic for monotonic arithmetic ops (`+`, `-`, `*`).
 pub(crate) fn eval_range_arith(
     op: BinaryOp,

@@ -3248,3 +3248,161 @@ fn local_metadata_reader_matches_reference_across_single_and_prefix_tail_reads()
         );
     }
 }
+
+#[test]
+fn hive_filters_run_before_file_reads_with_no_output_columns() {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    use crate::ParquetTableSource;
+    use crate::TableSource;
+
+    let root = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "amount",
+        DataType::Int64,
+        false,
+    )]));
+    for (ds, region) in [
+        ("2026-01-01", "us"),
+        ("2026-01-01", "eu"),
+        ("2026-01-02", "eu"),
+        ("__HIVE_DEFAULT_PARTITION__", "us"),
+    ] {
+        let dir = root.path().join(format!("ds={ds}/region={region}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = RowVector::new(
+            schema.clone(),
+            vec![Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[ScalarValue::Int64(50), ScalarValue::Int64(150)],
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+        crate::write_parquet_file(&dir.join("part.parquet"), &schema, &[rows], 8).unwrap();
+    }
+    let table = ParquetTableSource::open_locations(
+        "hive_tbl",
+        vec![root.path().display().to_string()],
+        Default::default(),
+    )
+    .unwrap();
+    assert!(table.supports_unprojected_filters());
+    let ds = goose_ir::parse_date32("2026-01-01").unwrap();
+    let filters = [
+        col("ds").eq(lit(ScalarValue::Date32(ds))),
+        col("amount").gt(lit(100i64)),
+    ];
+    assert!(filters.iter().all(|f| table.supports_exact_filter(f)));
+    let (splits, stats) = table.plan_morsels(Some(&[]), &filters, 8).unwrap();
+    assert_eq!(
+        (
+            stats.total_files,
+            stats.pruned_files,
+            stats.total_row_groups
+        ),
+        (4, 2, 2)
+    );
+    assert_eq!(splits.len(), 2);
+    for split in splits {
+        let batches = table.read_morsel(&split, 8).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].active_rows(), 1);
+        assert!(batches[0].columns.is_empty());
+    }
+    let rf = RuntimeFilter::from_i32_keys("ds", &[ds, ds + 2]);
+    assert!(table.supports_exact_runtime_filter(&rf));
+    let (splits, stats) = table
+        .plan_morsels_with_runtime_filters(Some(&[]), &[], &[rf], 8)
+        .unwrap();
+    assert_eq!((splits.len(), stats.pruned_files), (2, 2));
+}
+
+#[test]
+fn narrow_bloom_and_prefix_page_index_skip_scan_work() {
+    use std::sync::Arc;
+
+    use arrow_array::ArrayRef;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use arrow_array::UInt16Array;
+    use goose_ir::ScalarFunc;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::scalar_fn;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+
+    use crate::ParquetTableSource;
+    use crate::TableSource;
+
+    let batch = RecordBatch::try_from_iter([
+        (
+            "k",
+            Arc::new(UInt16Array::from_iter_values(
+                (0..512u16).map(|i| (i % 256) * 2 + i / 256),
+            )) as ArrayRef,
+        ),
+        (
+            "s",
+            Arc::new(StringArray::from_iter_values(
+                (0..512).map(|i| format!("p{i:03}")),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(256))
+        .set_dictionary_enabled(false)
+        .set_bloom_filter_enabled(true)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(32)
+        .set_write_batch_size(32)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let table = ParquetTableSource::from_bytes("t", writer.into_inner().unwrap().into()).unwrap();
+    // TRY_CAST is only a zone-map predicate. Its bounds exclude the first
+    // group before any page index is loaded or decoder predicate is built.
+    let above = goose_ir::try_cast(col("k"), goose_ir::DataType::Int64).gt(lit(510_i64));
+    let (_, stats) = table.plan_morsels(Some(&[0]), &[above], 256).unwrap();
+    assert_eq!((stats.total_row_groups, stats.pruned_row_groups), (2, 1));
+    assert!(table.files()[0].index_cache.is_empty());
+    let eq = binary(col("k"), BinaryOp::IsNotDistinctFrom, lit(111i64));
+    assert!(table.supports_exact_filter(&eq));
+    let (splits, stats) = table.plan_morsels(Some(&[1]), &[eq], 32).unwrap();
+    // Both groups span the key. Only the second group stores odd values.
+    assert_eq!((stats.total_row_groups, stats.pruned_row_groups), (2, 1));
+    assert_eq!(splits.len(), 1);
+    assert_eq!(
+        table.read_morsel(&splits[0], 32).unwrap()[0].get_row(0),
+        [ScalarValue::Utf8("p311".into())]
+    );
+    let prefix = scalar_fn(ScalarFunc::StartsWith, vec![col("s"), lit("p10")]);
+    let (splits, stats) = table.plan_morsels(Some(&[]), &[prefix], 32).unwrap();
+    assert_eq!((stats.total_row_groups, stats.pruned_row_groups), (2, 1));
+    // Of eight pages in the surviving group only [96,128) gets a morsel.
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].estimated_rows(), 32);
+    assert_eq!(
+        table
+            .read_morsel(&splits[0], 32)
+            .unwrap()
+            .iter()
+            .map(|b| b.active_rows())
+            .sum::<usize>(),
+        10
+    );
+}
