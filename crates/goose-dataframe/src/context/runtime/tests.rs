@@ -117,7 +117,7 @@ fn directory_catalog_scans_the_registered_iceberg_revision() {
     reader
         .edit_workspace(&format!(
             r#"mount lake iceberg "{}"; use lake.sales"#,
-            root.display()
+            root.to_string_lossy().replace('\\', "\\\\")
         ))
         .unwrap();
     let register = |path: &std::path::Path| {
@@ -199,7 +199,7 @@ fn mounted_goose_names_and_writes_survive_use_and_compaction() {
     session
         .edit_workspace(&format!(
             r#"mount report goose "{}"; use report.main"#,
-            path.display()
+            path.to_string_lossy().replace('\\', "\\\\")
         ))
         .unwrap();
     session

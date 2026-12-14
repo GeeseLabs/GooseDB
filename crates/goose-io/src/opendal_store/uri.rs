@@ -129,9 +129,26 @@ pub fn local_path_from_location(location: &str) -> exn::Result<PathBuf, IoError>
                 redact_uri(location)
             )));
         }
-        return Ok(PathBuf::from(percent_decode_path(path)?));
+        let decoded = percent_decode_path(path)?;
+        #[cfg(windows)]
+        let decoded = strip_windows_file_uri_leading_slash(decoded);
+        return Ok(PathBuf::from(decoded));
     }
     Ok(PathBuf::from(location))
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_file_uri_leading_slash(decoded: String) -> String {
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        if bytes.len() == 3 {
+            return format!("{}/", &decoded[1..]);
+        }
+        if bytes[3] == b'/' || bytes[3] == b'\\' {
+            return decoded[1..].to_owned();
+        }
+    }
+    decoded
 }
 
 fn decode_cloud_rel_key(raw_rel: &str, full_uri: &str) -> exn::Result<String, IoError> {
@@ -466,4 +483,25 @@ pub(crate) fn percent_encode_uri_path(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_windows_file_uri_leading_slash;
+
+    #[test]
+    fn windows_file_uri_leading_slash_strips_drive_prefix_only() {
+        assert_eq!(
+            strip_windows_file_uri_leading_slash("/C:/Users/test/events".to_owned()),
+            "C:/Users/test/events"
+        );
+        assert_eq!(
+            strip_windows_file_uri_leading_slash("/d:".to_owned()),
+            "d:/"
+        );
+        assert_eq!(
+            strip_windows_file_uri_leading_slash("/tmp/events".to_owned()),
+            "/tmp/events"
+        );
+    }
 }
