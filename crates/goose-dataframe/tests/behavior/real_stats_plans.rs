@@ -135,6 +135,7 @@ impl StatsTable {
                     min_value: bound("min"),
                     max_value: bound("max"),
                     null_count: Some(count(col, "null_count")),
+                    nan_count: (!ty.is_float()).then_some(0),
                     distinct_count: Some(Estimate::Exact {
                         value: count(col, "distinct_count"),
                         source: Provenance::ParquetFooter,
@@ -200,9 +201,6 @@ impl TableSource for StatsTable {
     }
     fn integer_bounds(&self, column: &str) -> Option<(i128, i128)> {
         let stats = self.columns.get(column)?;
-        if stats.null_count != Some(0) {
-            return None;
-        }
         Some((
             stats.min_value.as_ref()?.as_integer()?,
             stats.max_value.as_ref()?.as_integer()?,
@@ -328,10 +326,9 @@ impl RealStatsCatalog {
                     !tree.contains("ShuffleExchangeExec:"),
                     "{id} local exchange\n{tree}"
                 );
-            } else {
-                verify_plan_layouts(&plan, workers, &self.sources)
-                    .unwrap_or_else(|e| panic!("{id} w={workers} layout: {e}\n{tree}"));
             }
+            verify_plan_layouts(&plan, workers, &self.sources)
+                .unwrap_or_else(|e| panic!("{id} w={workers} layout: {e}\n{tree}"));
 
             writeln!(out, "=== {id} w={workers} ===").unwrap();
             // Derived expressions can refer to process-global column IDs. Keep the
