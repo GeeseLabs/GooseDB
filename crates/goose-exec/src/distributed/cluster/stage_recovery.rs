@@ -21,8 +21,12 @@ use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use fastant::Instant;
 use goose_ir::ErrorCode;
+use goose_ir::GlobalContext;
+use goose_vector::QueryDeadline;
 use parking_lot::Mutex;
 
 use super::StageMembership;
@@ -37,9 +41,15 @@ use crate::distributed::transport::probe_worker;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::spawn_rpc;
 
+// Allow two replacements. Only recovery, never the initial scan, spends this budget.
+const MAX_FRAGMENT_ATTEMPTS: usize = 3;
+const FRAGMENT_RETRY_WINDOW: Duration = Duration::from_secs(3);
+
 struct Members {
     pinned_ring: Option<Vec<String>>,
     opened: Vec<String>,
+    // Stale acknowledgements still need cleanup, but cannot authorize placement.
+    cleanup_only: HashSet<String>,
     instances: HashMap<String, u64>,
     affinity: HashMap<String, u64>,
     lost: HashSet<String>,
@@ -51,6 +61,40 @@ impl Members {
             .get(addr)
             .copied()
             .unwrap_or_else(|| crate::engine::affinity::path_hash(addr))
+    }
+}
+
+#[derive(Default)]
+struct FragmentFailures {
+    write: Option<DistributedError>,
+    transport: Option<DistributedError>,
+}
+
+fn is_exchange_write_error(error: &DistributedError) -> bool {
+    let msg = error.message.as_str();
+    msg.contains("OpenDAL write")
+        || msg.contains("OpenDAL open shuffle writer")
+        || msg.contains("Shuffle upload")
+}
+
+impl FragmentFailures {
+    fn record(&mut self, error: DistributedError, object_write: bool) -> bool {
+        let reported = object_write
+            && error
+                .report
+                .as_ref()
+                .is_some_and(|r| r.context.worker_id.is_some())
+            && is_exchange_write_error(&error);
+        if reported {
+            self.write = Some(error);
+        } else {
+            self.transport = Some(error);
+        }
+        reported
+    }
+
+    fn take(&mut self) -> Option<DistributedError> {
+        self.write.take().or_else(|| self.transport.take())
     }
 }
 
@@ -119,6 +163,7 @@ impl<'a> StageRoster<'a> {
             members: Mutex::new(Members {
                 pinned_ring: None,
                 opened: initial.to_vec(),
+                cleanup_only: HashSet::new(),
                 instances: HashMap::new(),
                 affinity: HashMap::new(),
                 lost: HashSet::new(),
@@ -165,7 +210,8 @@ impl<'a> StageRoster<'a> {
         self.membership.is_some()
     }
     pub(super) fn opened(&self) -> Vec<String> {
-        self.members.lock().opened.clone()
+        let m = self.members.lock();
+        m.opened.iter().chain(&m.cleanup_only).cloned().collect()
     }
 
     pub(super) fn pin_inboxes(&self, ring: &[String]) -> bool {
@@ -225,7 +271,7 @@ impl<'a> StageRoster<'a> {
         };
         let candidates = (membership.discover)();
         let capacity = membership.capacity;
-        let mut available = Vec::new();
+        let mut available: Vec<(String, u64)> = Vec::new();
         for (addr, instance, identity) in candidates {
             if available.len() == capacity {
                 break;
@@ -235,11 +281,29 @@ impl<'a> StageRoster<'a> {
                 continue;
             }
             if replacement || !m.opened.contains(&addr) {
-                match send_rpc_typed(
-                    &addr,
-                    &super::scan_credit::CreditJob::open_message(job, credit_job, &addr)?,
-                ) {
+                let previous = m.instances.get(&addr).copied();
+                let open = super::scan_credit::CreditJob::open_message(job, credit_job, &addr)?;
+                let reply =
+                    parking_lot::MutexGuard::unlocked(&mut m, || send_rpc_typed(&addr, &open));
+                match reply {
                     Ok(WireMessage::Ack) => {
+                        // Another fragment may have pinned or replaced the owner during OpenJob.
+                        let current = m.instances.get(&addr).copied();
+                        if m.pinned_ring.is_some()
+                            || (current != previous && current != Some(instance))
+                            || (current == Some(instance) && m.lost.contains(&addr))
+                            || !(membership.discover)()
+                                .iter()
+                                .any(|(a, id, _)| a == &addr && *id == instance)
+                        {
+                            if !m.opened.contains(&addr) {
+                                m.cleanup_only.insert(addr.clone());
+                            }
+                            return Err(DistributedError::transport(
+                                "Stage worker changed during admission",
+                            ));
+                        }
+                        m.cleanup_only.remove(&addr);
                         if !m.opened.contains(&addr) {
                             m.opened.push(addr.clone());
                         }
@@ -257,8 +321,22 @@ impl<'a> StageRoster<'a> {
             m.affinity
                 .insert(addr.clone(), crate::engine::affinity::path_hash(&identity));
             m.instances.insert(addr.clone(), instance);
-            available.push(addr);
+            available.push((addr, instance));
         }
+        // Revalidate every selected worker after any unlocked admission RPCs so a
+        // worker marked lost or replaced mid-loop is never returned in a stale roster.
+        if m.pinned_ring.is_some() {
+            return Err(DistributedError::transport(
+                "Stage worker changed during admission",
+            ));
+        }
+        let available: Vec<String> = available
+            .into_iter()
+            .filter(|(addr, instance)| {
+                m.instances.get(addr) == Some(instance) && !m.lost.contains(addr)
+            })
+            .map(|(addr, _)| addr)
+            .collect();
         if available.is_empty() {
             return Err(DistributedError::transport(
                 "No eligible worker for the distributed stage",
@@ -434,17 +512,29 @@ impl<'a> StageRoster<'a> {
                 "Lost the committed output of a live exchange pair",
             ));
         }
+        let object_write = matches!(template, WireMessage::RunStage { outgoing: Some(out), .. }
+            if out.object_store.is_some());
         let mut tried = HashSet::new();
-        let mut last = None;
+        let mut failures = FragmentFailures::default();
+        let _query = env.config.query_deadline.enter();
+        let mut recovery = None;
+        let expired = |start: Instant| {
+            start.elapsed() >= FRAGMENT_RETRY_WINDOW
+                || QueryDeadline::current().remaining_ms() == Some(0)
+        };
         let mut read_views = HashSet::new();
-        loop {
+        for number in 1..=MAX_FRAGMENT_ATTEMPTS {
             env.stages.check_aborted()?;
+            if recovery.as_ref().is_some_and(|&(start, _)| expired(start)) {
+                break;
+            }
             // A prepared stage can only use the generation that owns its live inbox.
             // Rediscovery could reopen the job on a replacement at the same address.
             let mut workers = if pinned.is_some() {
                 vec![preferred.to_owned()]
             } else {
-                self.workers(env.job_id, env.credit_job)?
+                self.workers(env.job_id, env.credit_job)
+                    .map_err(|e| failures.take().unwrap_or(e))?
             };
             workers.sort_by_key(|w| w != preferred);
             let mut message = template.clone();
@@ -454,6 +544,7 @@ impl<'a> StageRoster<'a> {
                 num_workers,
                 incoming_exchanges,
                 split_policy,
+                deadline,
                 ..
             } = &mut message
             else {
@@ -462,10 +553,21 @@ impl<'a> StageRoster<'a> {
                 ));
             };
             if pinned.is_none() {
-                self.refresh_inputs(env, incoming_exchanges)?;
+                self.refresh_inputs(env, incoming_exchanges)
+                    .map_err(|e| failures.write.take().unwrap_or(e))?;
+            }
+            if let Some((start, _)) = &recovery {
+                if expired(*start) {
+                    break;
+                }
+                *deadline = QueryDeadline::current();
+            }
+            // A live worker can retry a transient store failure once alternatives run out.
+            if object_write && workers.iter().all(|a| tried.contains(a)) {
+                tried.clear();
             }
             let Some(addr) = workers.into_iter().find(|a| !tried.contains(a)) else {
-                return Err(last.unwrap_or_else(|| {
+                return Err(failures.take().unwrap_or_else(|| {
                     DistributedError::transport("No worker can complete this fragment")
                 }));
             };
@@ -502,12 +604,12 @@ impl<'a> StageRoster<'a> {
                 };
             }
             let (shard, width) = (*worker_id, *num_workers);
-            let response = send_tracked_stage(
+            let mut response = send_tracked_stage(
                 env,
                 &addr,
                 &message,
                 Some(attempt),
-                replay || last.is_some(),
+                replay || recovery.is_some(),
             );
             let (committed, scanned_splits, output_chunks) = match &response {
                 Ok(WireMessage::StageResult {
@@ -525,6 +627,16 @@ impl<'a> StageRoster<'a> {
                 ),
                 _ => (false, 0, 0),
             };
+            let failed_at_ms = response.as_mut().err().map(|error| {
+                let time = GlobalContext::current().now_unix_millis().max(0) as u64;
+                if object_write {
+                    error.message = format!(
+                        "{} (attempt {attempt} failed at {time} ms since epoch)",
+                        error.message
+                    );
+                }
+                time
+            });
             goose_vector::ScanByteBudget::current().record_fragment(
                 goose_vector::FragmentAttempt {
                     stage,
@@ -532,14 +644,26 @@ impl<'a> StageRoster<'a> {
                     width,
                     attempt,
                     worker: addr.clone(),
-                    replay: replay || last.is_some(),
+                    replay: replay || recovery.is_some(),
                     committed,
+                    error: response
+                        .as_ref()
+                        .err()
+                        .map(|e| goose_ir::error::truncate_utf8(&e.message, 2048)),
+                    failed_at_ms,
                     scanned_splits,
                     output_chunks,
                 },
             );
             match response {
                 Ok(response) => return Ok((addr, instance, response)),
+                Err(e)
+                    if e.code == ErrorCode::Cancelled
+                        && recovery.is_some()
+                        && (object_write || QueryDeadline::current().remaining_ms() == Some(0)) =>
+                {
+                    break;
+                }
                 Err(e) if e.code == ErrorCode::Transport && !live_input && pinned.is_none() => {
                     if matches!(
                         template,
@@ -553,7 +677,20 @@ impl<'a> StageRoster<'a> {
                     {
                         return Err(e);
                     }
-                    last = Some(e);
+                    let reported_write = failures.record(e, object_write);
+                    if number == MAX_FRAGMENT_ATTEMPTS {
+                        break;
+                    }
+                    // Share the deadline across probes, input repairs and replacement RPCs.
+                    recovery.get_or_insert_with(|| {
+                        let limit =
+                            QueryDeadline::after_ms(Some(FRAGMENT_RETRY_WINDOW.as_millis() as u64));
+                        (Instant::now(), limit.enter())
+                    });
+                    if reported_write {
+                        tried.insert(addr);
+                        continue;
+                    }
                     let lost_input = match &message {
                         WireMessage::RunStage {
                             incoming_exchanges, ..
@@ -572,9 +709,13 @@ impl<'a> StageRoster<'a> {
                         tried.insert(addr);
                     }
                 }
+                Err(e) if e.code == ErrorCode::Timeout => return Err(failures.write.unwrap_or(e)),
                 Err(e) => return Err(e),
             }
         }
+        Err(failures
+            .take()
+            .expect("only a failed fragment enters recovery"))
     }
 
     pub(super) fn run_fragment(
@@ -619,6 +760,78 @@ mod tests {
     use super::StageRoster;
     use crate::ExecutionConfig;
     use crate::distributed::cluster::WorkerNode;
+
+    #[test]
+    fn replacement_disconnect_preserves_the_latest_worker_write_failure() {
+        use super::DistributedError;
+        use super::FragmentFailures;
+
+        let mut failures = FragmentFailures::default();
+        for time in [1, 2] {
+            let error = DistributedError::transport(format!(
+                "OpenDAL write shuffle segment failed for 's3://b/seg': HTTP 500 rejected at {time}"
+            ))
+            .with_context(goose_ir::ErrorContext {
+                worker_id: Some("writer".into()),
+                ..Default::default()
+            });
+            assert!(failures.record(error, true));
+        }
+        assert!(!failures.record(DistributedError::transport("connection lost"), true));
+        assert_eq!(
+            failures.take().unwrap().message,
+            "OpenDAL write shuffle segment failed for 's3://b/seg': HTTP 500 rejected at 2"
+        );
+    }
+
+    #[test]
+    fn stalled_admission_does_not_block_cancellation_or_install_a_stale_generation() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use crate::distributed::protocol::WireMessage;
+        use crate::distributed::transport::read_frame;
+        use crate::distributed::transport::write_frame;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let generation = AtomicU64::new(1);
+        let discover = || {
+            vec![(
+                addr.clone(),
+                generation.load(Ordering::Acquire),
+                addr.clone(),
+            )]
+        };
+        let roster = StageRoster::new(
+            &[],
+            Some(StageMembership {
+                capacity: 1,
+                discover: &discover,
+            }),
+        );
+        std::thread::scope(|scope| {
+            let admission = scope.spawn(|| roster.workers(1, None));
+            let (mut conn, _) = listener.accept().unwrap();
+            assert!(matches!(
+                read_frame(&mut conn).unwrap(),
+                WireMessage::OpenJob { .. }
+            ));
+            assert!(
+                roster
+                    .members
+                    .try_lock_for(Duration::from_secs(1))
+                    .is_some()
+            );
+            assert!(roster.opened().is_empty());
+            generation.store(2, Ordering::Release);
+            write_frame(&mut conn, &WireMessage::Ack).unwrap();
+            assert!(admission.join().unwrap().is_err());
+            assert!(roster.members.lock().instances.is_empty());
+        });
+    }
 
     #[test]
     fn health_check_contacts_every_member_before_waiting_for_replies() {
@@ -1114,5 +1327,31 @@ mod tests {
         workers[0].stop();
         roster.check_members();
         assert_eq!(roster.workers(1, None).unwrap(), addrs[1..]);
+    }
+
+    #[test]
+    fn worker_read_error_does_not_overwrite_prior_exchange_write_error() {
+        let with_worker = |msg: &str| {
+            let mut err = super::DistributedError::transport(msg);
+            let mut report = goose_ir::ErrorReport::new(goose_ir::ErrorCode::Transport, msg);
+            report.context.worker_id = Some("worker-1".into());
+            err.report = Some(Box::new(report));
+            err
+        };
+        let mut failures = super::FragmentFailures::default();
+        assert!(failures.record(
+            with_worker("OpenDAL write failed for 's3://b/m': HTTP 500 Internal"),
+            true,
+        ));
+        assert!(!failures.record(
+            with_worker("OpenDAL read_range failed for 's3://b/input.parquet': reset"),
+            true,
+        ));
+        let final_err = failures.take().unwrap();
+        assert!(
+            final_err.message.contains("HTTP 500"),
+            "expected preserved exchange write error, got: {}",
+            final_err.message
+        );
     }
 }

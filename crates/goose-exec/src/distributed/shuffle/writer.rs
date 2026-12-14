@@ -80,7 +80,8 @@ impl DriverShuffleWriter<'_> {
 
     fn map_shuffle_err(&self, err: DistributedError) -> exn::Exn<ExecError> {
         let exec_err = ExecError::from(err.clone());
-        record_shuffle_error(self.shuffle.error, self.shuffle.failed, err);
+        let s = self.shuffle;
+        record_shuffle_error(s.error, s.failed, s.outbox, err);
         exn::Exn::new(exec_err)
     }
 

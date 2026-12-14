@@ -40,6 +40,9 @@ pub struct MockS3Server {
     pub get_requests: AtomicUsize,
     pub head_requests: AtomicUsize,
     pub put_requests: AtomicUsize,
+    /// Matching PUTs consume responses in order. None stalls until the client cancels.
+    pub put_errors: Mutex<Vec<(&'static str, Option<&'static str>)>>,
+    pub sibling: Mutex<Option<Arc<StalledPut>>>,
     pub delete_requests: AtomicUsize,
     pub bytes_served: AtomicU64,
     pub signed_with_session_token: AtomicUsize,
@@ -51,6 +54,15 @@ pub struct MockS3Server {
     pub get_ranges: RwLock<Vec<(String, Option<String>)>>,
     pub data_get_delay: RwLock<Duration>,
     gate: Mutex<Option<Arc<RequestGate>>>,
+}
+
+#[derive(Default)]
+pub struct StalledPut {
+    entered: ManualResetEvent,
+    pub rejection_started: std::sync::atomic::AtomicBool,
+    pub closed_before_rejection: std::sync::atomic::AtomicBool,
+    pub rejected: ManualResetEvent,
+    pub cancelled: ManualResetEvent,
 }
 
 pub struct RequestGate {
@@ -333,6 +345,64 @@ async fn handle_s3_conn(
 
         if method == "PUT" {
             state.put_requests.fetch_add(1, Ordering::Relaxed);
+            let failure = {
+                let mut errors = state.put_errors.lock();
+                errors
+                    .iter()
+                    .position(|(suffix, _)| obj_key.ends_with(suffix))
+                    .map(|i| {
+                        (
+                            errors.remove(i).1,
+                            errors.iter().filter(|(_, s)| s.is_some()).count(),
+                        )
+                    })
+            };
+            if let Some((status, remaining)) = failure {
+                let sibling = state.sibling.lock().clone();
+                let Some(status) = status else {
+                    if let Some(stall) = &sibling {
+                        stall.entered.set();
+                    }
+                    let closed = sock.read(&mut tmp).await;
+                    if let Some(stall) = sibling {
+                        assert!(!matches!(closed, Ok(n) if n > 0));
+                        if !stall
+                            .rejection_started
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            stall
+                                .closed_before_rejection
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        stall.cancelled.set();
+                    }
+                    return;
+                };
+                if let Some(stall) = &sibling {
+                    tokio::time::timeout(Duration::from_secs(10), stall.entered.wait())
+                        .await
+                        .expect("sibling PUT never started");
+                    stall
+                        .rejection_started
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                let body = format!("exchange write rejected {remaining}");
+                let hint = if status.starts_with("503") {
+                    "Retry-After: 600\r\n"
+                } else {
+                    ""
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\n{hint}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if sock.write_all(reply.as_bytes()).await.is_ok()
+                    && let Some(stall) = sibling
+                {
+                    stall.rejected.set();
+                }
+                return;
+            }
             let if_none_match = headers
                 .get("if-none-match")
                 .is_some_and(|v| v.trim() == "*");

@@ -71,6 +71,9 @@ pub struct FragmentAttempt {
     pub worker: String,
     pub replay: bool,
     pub committed: bool,
+    pub error: Option<String>,
+    /// Coordinator time in Unix milliseconds, absent on success.
+    pub failed_at_ms: Option<u64>,
     pub scanned_splits: u64,
     pub output_chunks: u64,
 }
@@ -168,7 +171,14 @@ impl ScanByteBudget {
         if let Some(progress) = &self.1 {
             let mut entries = progress.attempts.lock().expect("fragment accounting lock");
             if entries.len() == 1024 {
-                entries.pop_front();
+                // A successful replacement must not evict the failure it repaired.
+                if let Some(index) = entries.iter().position(|a| a.committed) {
+                    entries.remove(index);
+                } else if attempt.committed {
+                    return;
+                } else {
+                    entries.pop_front();
+                }
             }
             entries.push_back(attempt);
         }
@@ -432,8 +442,14 @@ impl ScanByteBudget {
         }
         if let Some(progress) = &self.1 {
             *progress.work.lock().expect("query scan work") = checkpoint.work.checkpoint();
-            *progress.attempts.lock().expect("fragment accounting lock") =
-                checkpoint.attempts.iter().cloned().collect();
+            // Roll back committed work, but keep diagnostics from the abandoned execution.
+            progress
+                .attempts
+                .lock()
+                .expect("fragment accounting lock")
+                .retain(|a| {
+                    !a.committed || checkpoint.attempts.iter().any(|p| p.attempt == a.attempt)
+                });
             for (counter, value) in progress.counters().into_iter().zip(checkpoint.counters) {
                 counter.store(value, Ordering::Relaxed);
             }

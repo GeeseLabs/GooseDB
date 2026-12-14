@@ -86,7 +86,7 @@ async fn call(base: &str, method: &str, path: &str, v: Option<Value>) -> (u16, V
     (r.status, serde_json::from_slice(&r.body).unwrap())
 }
 async fn terminal(base: &str, id: &str) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let (_, r) = call(base, "GET", &format!("/api/v1/jobs/{id}"), None).await;
             if ["SUCCEEDED", "FAILED", "CANCELLED"].contains(&r["state"].as_str().unwrap()) {
@@ -1253,6 +1253,124 @@ async fn memory_limit_applies_only_to_materialized_results() {
 }
 
 const JOB_BUCKET: &str = "jobs";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_exchange_write_failures_survive_replay_and_cleanup() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let root = format!("s3://{JOB_BUCKET}");
+    let credentials = s3_credentials(addr, &root);
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        scale_out_threshold_bytes: 0,
+        num_threads: 2,
+        default_storage_credentials: credentials.clone(),
+        shuffle_mode: goose_exec::ShuffleMode::ObjectStore,
+        shuffle_uri: Some(format!("{root}/shuffle")),
+        ..Default::default()
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(8)), JobOptions::default())
+    .unwrap();
+    let paths = (0..4)
+        .map(|i| {
+            let key = format!("sales/{i}.parquet");
+            data.insert(&key, crate::common::sales::encode_sales_parquet(&[i], &[1]));
+            format!("{root}/{key}")
+        })
+        .collect();
+    control
+        .catalog
+        .register_parquet_locations("sales", paths, credentials)
+        .unwrap();
+    let workers = ["left", "right"].map(|id| crate::common::registered_worker(&control, id, None));
+    let server = TestHttpServer::start(control).await;
+    let url = server.url();
+    let transient = "500 Internal Server Error";
+    let manifest = "-00000000.idx";
+    for (suffix, status, count, stall, expected) in [
+        (".seg", transient, 1, None, "SUCCEEDED"),
+        (manifest, transient, 3, None, "FAILED"),
+        (manifest, "503 Service Unavailable", 1, None, "FAILED"),
+        // Stall the replacement, then a sibling, with the full job deadline still available.
+        (manifest, transient, 1, Some(manifest), "FAILED"),
+        (
+            manifest,
+            "507 Insufficient Storage",
+            1,
+            Some("-00000001.idx"),
+            "FAILED",
+        ),
+    ] {
+        let mut faults = vec![(suffix, Some(status)); count];
+        if let Some(key) = stall {
+            faults.push((key, None));
+        }
+        let sibling = stall
+            .filter(|key| *key != manifest)
+            .map(|_| Arc::new(mock_s3::StalledPut::default()));
+        *data.sibling.lock() = sibling.clone();
+        *data.put_errors.lock() = faults;
+        let request = json!({
+            "sql": "SELECT id % 2, SUM(amount) FROM sales GROUP BY id % 2 ORDER BY 1",
+            "stage_execution_mode": "batch", "wait_ms": 0, "limits": {"timeout_ms": 600000}
+        });
+        let (_, job) = call(&url, "POST", "/api/v1/jobs", Some(request)).await;
+        if let Some(stall) = sibling {
+            tokio::time::timeout(Duration::from_secs(15), stall.rejected.wait())
+                .await
+                .expect("expected rejection after the sibling PUT started");
+            tokio::time::timeout(Duration::from_secs(2), stall.cancelled.wait())
+                .await
+                .expect("terminal rejection must close the sibling PUT");
+            assert!(
+                !stall
+                    .closed_before_rejection
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "sibling PUT must stay active until rejection begins"
+            );
+        }
+        let job = terminal(&url, job["job_id"].as_str().expect("submitted job")).await;
+        assert_eq!(job["state"], expected, "{job}");
+        let attempts = job["progress"]["fragment_attempts"].as_array().unwrap();
+        let failed: Vec<_> = attempts
+            .iter()
+            .filter(|a| a["error"].as_str().is_some_and(|s| s.contains(status)))
+            .collect();
+        assert_eq!(failed.len(), count, "{attempts:?}");
+        if expected == "FAILED" {
+            let writes = attempts.iter().filter(|a| a["shard"] == 0).count();
+            assert_eq!(writes, count + usize::from(stall == Some(manifest)));
+        }
+        for (i, attempt) in failed.iter().enumerate() {
+            let error = attempt["error"].as_str().unwrap();
+            assert_eq!(attempt["committed"], false);
+            assert!(error.contains(&format!("exchange write rejected {}", count - i - 1)));
+            assert_eq!(attempt["replay"], i > 0);
+            let time = attempt["failed_at_ms"].as_u64().unwrap();
+            assert!(time >= job["submitted_at_ms"].as_u64().unwrap());
+            assert!(time <= job["finished_at_ms"].as_u64().unwrap());
+        }
+        if expected == "SUCCEEDED" {
+            assert!(attempts.iter().any(|a| a["committed"] == true
+                && a["replay"] == true
+                && a["worker"] != failed[0]["worker"]
+                && a["shard"] == failed[0]["shard"]
+                && a["stage"] == failed[0]["stage"]));
+        } else {
+            let error = job["error"].as_str().unwrap();
+            assert!(error.contains(&failed.last().unwrap()["failed_at_ms"].to_string()));
+            assert!(
+                error.contains(status) && error.contains("exchange write rejected 0"),
+                "{error}"
+            );
+        }
+        assert!(workers.iter().all(|worker| worker.active_tasks() == 0));
+        assert!(data.keys_with_prefix("shuffle/").is_empty());
+    }
+    server.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
 
 async fn durable_server(addr: std::net::SocketAddr) -> TestHttpServer {
     let root = format!("s3://{JOB_BUCKET}/state");

@@ -76,7 +76,9 @@ fn a_stalled_mux_stream_leaves_other_jobs_and_control_requests_runnable() {
         inbox.open(job);
     }
     inbox.open_stream_exchange(41, 19, 1, 1).unwrap();
-    let blocked = MuxStream::open(&addr, key(41), 1, 1 << 20).unwrap();
+    let signal = Arc::default();
+    let blocked =
+        MuxStream::open_profiled(&addr, key(41), 1, 0, None, 1 << 20, Arc::clone(&signal)).unwrap();
     for _ in 0..3 {
         assert!(blocked.offer(&frame).unwrap());
     }
@@ -93,6 +95,20 @@ fn a_stalled_mux_stream_leaves_other_jobs_and_control_requests_runnable() {
             .all(|(b, v)| *b == 0 && v == frame.bytes.as_ref())
     );
     assert!(blocked.outstanding().unwrap());
+    // Fill this peer's queue, then reset the same exchange on a different peer.
+    while blocked.offer(&frame).unwrap() {}
+    let other = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let observed = blocked.credit_signal().generation();
+    let rejected =
+        MuxStream::open_profiled(&other.addr(), key(41), 1, 1, None, 1 << 20, signal).unwrap();
+    until(|| rejected.outstanding().is_err());
+    let reset = rejected.outstanding().unwrap_err();
+    assert_ne!(blocked.credit_signal().generation(), observed);
+    assert_eq!(blocked.offer(&frame), Err(reset.clone()));
+    {
+        let _deadline = goose_vector::QueryDeadline::after_ms(Some(1000)).enter();
+        assert_eq!(blocked.wait_finished(&AtomicBool::new(false)), Err(reset));
+    }
     assert!(matches!(
         send_rpc_typed(&addr, &WireMessage::ping()).unwrap(),
         WireMessage::Pong { .. }

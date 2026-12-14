@@ -1876,12 +1876,9 @@ impl Coordinator {
             });
             Ok((batches, stats, outcome, profile, sample))
         };
-        let responses = run_workers(
-            &env.stages.failure,
-            env.job_id,
-            env.worker_addrs,
-            active_workers,
-            run,
+        let responses = env.run_tasks(
+            env.worker_addrs.iter().take(active_workers).enumerate(),
+            |(wid, addr)| run(wid, addr),
         )?;
 
         let collect_t0 = outgoing.is_none().then(Instant::now);

@@ -153,7 +153,7 @@ pub(super) fn send_stage_rpc(
             );
             if first_failure {
                 broadcast_job_control(
-                    env.worker_addrs,
+                    &env.roster.opened(),
                     &WireMessage::CancelJob { job_id: env.job_id },
                 );
             }
@@ -163,7 +163,13 @@ pub(super) fn send_stage_rpc(
     };
     let resp = match response {
         Ok(reply) => reply,
-        Err(error) if error.code == goose_ir::ErrorCode::Transport => {
+        Err(error)
+            if error.code == goose_ir::ErrorCode::Transport
+                && error
+                    .report
+                    .as_ref()
+                    .is_none_or(|r| r.context.worker_id.is_none()) =>
+        {
             // A producer can lose its reply after sealing the attempt. Read back that
             // exact completion record before the scheduler fences or replays its inputs.
             let (out, fragment) = match msg {
@@ -592,8 +598,9 @@ pub(in super::super) fn run_workers<T: Send>(
 ) -> Result<Vec<T>, DistributedError> {
     run_tasks(
         first,
-        job,
-        addrs,
+        || {
+            broadcast_job_control(addrs, &WireMessage::CancelJob { job_id: job });
+        },
         addrs.iter().take(n).enumerate(),
         |(i, addr)| run(i, addr),
     )
@@ -607,8 +614,15 @@ impl TcpExecEnv<'_> {
     ) -> Result<Vec<T>, DistributedError> {
         run_tasks(
             &self.stages.failure,
-            self.job_id,
-            self.worker_addrs,
+            || {
+                self.stages.cancelled.store(true, Ordering::Release);
+                broadcast_job_control(
+                    &self.roster.opened(),
+                    &WireMessage::CancelJob {
+                        job_id: self.job_id,
+                    },
+                );
+            },
             tasks,
             run,
         )
@@ -638,8 +652,7 @@ pub(super) fn map_workers<I: Send, T: Send>(
 
 fn run_tasks<I: Send, T: Send>(
     first: &Mutex<Option<DistributedError>>,
-    job: u64,
-    addrs: &[String],
+    abort: impl Fn() + Sync,
     tasks: impl IntoIterator<Item = I>,
     run: impl Fn(I) -> Result<T, DistributedError> + Sync,
 ) -> Result<Vec<T>, DistributedError> {
@@ -656,7 +669,7 @@ fn run_tasks<I: Send, T: Send>(
                 }
             };
             if notify {
-                broadcast_job_control(addrs, &WireMessage::CancelJob { job_id: job });
+                abort();
             }
             None
         }
