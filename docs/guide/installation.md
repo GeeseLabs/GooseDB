@@ -7,7 +7,7 @@ description: Installation options for pygoose wheels on PyPI, building the goose
 
 Install the `pygoose` wheel for in-process SQL or an HTTP client. To start a coordinator or run SQL from a terminal, build the `goose` CLI or use Docker Compose. The Python wheel does not install the CLI.
 
-For catalog routing and job recovery in the development version, [build the CLI and Python bindings together](/guide/local-to-cluster).
+For catalog routing and job recovery in the development version, [build the CLI and Python bindings together](./local-to-cluster.md).
 
 ## Installation options
 
@@ -103,4 +103,4 @@ Until tagged package releases begin on npm and Go module proxies, reference the 
 - **TypeScript (`sdks/typescript`)**: Import `connect` from `./sdks/typescript/goose.ts` on Node.js `24+`.
 - **Go (`sdks/go`)**: Map `github.com/GeeseLabs/GooseDB/sdks/go` to your local `sdks/go` directory with `go mod edit -replace`.
 
-See [TypeScript & Go Clients](/guide/embed/sdks) for connection, parameter binding, and streaming examples.
+See [TypeScript & Go Clients](./embed/sdks.md) for connection, parameter binding, and streaming examples.

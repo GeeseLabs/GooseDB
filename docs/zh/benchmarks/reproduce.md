@@ -6,7 +6,7 @@ source: /benchmarks/reproduce
 
 # 复现基准测试
 
-复现 [SF100 对比图表](/zh/benchmarks/)（GooseDB 对比 DuckDB `2.0.1`）所需的全部脚本均位于仓库的 `scripts/bench/` 目录下，无需任何外部服务即可在本地运行。
+复现 [SF100 对比图表](./index.md)（GooseDB 对比 DuckDB `2.0.1`）所需的全部脚本均位于仓库的 `scripts/bench/` 目录下，无需任何外部服务即可在本地运行。
 
 ## 1. 检出实测版本并安装两个引擎
 

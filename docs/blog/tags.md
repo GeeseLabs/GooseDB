@@ -31,7 +31,7 @@ const grouped = computed(() => {
 
 # Tags
 
-[← Back to Blog](/blog/)
+[← Back to Blog](./index.md)
 
 <p v-if="grouped.length === 0">No published posts yet.</p>
 

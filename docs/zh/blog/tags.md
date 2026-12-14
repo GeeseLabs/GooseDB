@@ -31,7 +31,7 @@ const grouped = computed(() => {
 
 # 标签
 
-[← 返回博客](/zh/blog/)
+[← 返回博客](./index.md)
 
 <p v-if="grouped.length === 0">暂未发布文章。</p>
 

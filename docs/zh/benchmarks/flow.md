@@ -22,7 +22,7 @@ GOOSE_FLOW_SAMPLE_MS=20 \
   goose sql "CALL tpch(9)"
 ```
 
-将任意 `goose-flow-v0` `.jsonl` 轨迹直接拖入上方画布或点击「加载 .jsonl」即可回放，详见[性能剖析与可观测性](/zh/guide/profiling)。
+将任意 `goose-flow-v0` `.jsonl` 轨迹直接拖入上方画布或点击「加载 .jsonl」即可回放，详见[性能剖析与可观测性](../guide/profiling.md)。
 
 - **算子 DAG**：主探测流水线自左向右，虚线为 Build 侧输入；点击算子展开明细。
 - **CPU 热度与时间轴**：点击或拖动定位，悬停单元格查看线程与算子。

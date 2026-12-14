@@ -5,7 +5,7 @@ description: Run SQL in Python or the CLI, read and write Parquet and Iceberg, a
 
 # Quickstart
 
-Choose Python or the CLI to query built-in samples and local files in an empty directory. To send a query to another process, go straight to [From local to cluster](/guide/local-to-cluster). The optional Docker Compose example at the end requires a repository checkout.
+Choose Python or the CLI to query built-in samples and local files in an empty directory. To send a query to another process, go straight to [From local to cluster](./local-to-cluster.md). The optional Docker Compose example at the end requires a repository checkout.
 
 ::: tip Using a coding agent?
 Paste this prompt into Claude Code, Codex, Cursor, or any AI agent:
@@ -17,7 +17,7 @@ The hosted [Agent Skill (`skill.md`)](https://goosedb.org/skill.md) installs `py
 
 ## 1. Query five regions in Python
 
-Use Python 3.10+ on a [supported platform](/guide/installation). The wheel includes the engine. Skip the first two lines if you already have a virtual environment.
+Use Python 3.10+ on a [supported platform](./installation.md). The wheel includes the engine. Skip the first two lines if you already have a virtual environment.
 
 ```sh
 python3 -m venv .venv
@@ -106,7 +106,7 @@ print(polars_df)
 
 ## 2. `goose` CLI Workflow
 
-Install the prebuilt binary on Linux (`x86_64`/`aarch64`, `glibc >= 2.28`) or macOS Apple Silicon with one command (or build from source with Rust `1.98.0+`, see [Installation & Platforms](/guide/installation)):
+Install the prebuilt binary on Linux (`x86_64`/`aarch64`, `glibc >= 2.28`) or macOS Apple Silicon with one command (or build from source with Rust `1.98.0+`, see [Installation & Platforms](./installation.md)):
 
 ```sh
 curl -fsSL https://goosedb.org/install.sh | sh
@@ -144,7 +144,7 @@ goose (local:memory/default)> .quit
 
 ## 3. Connect to a local cluster
 
-To try remote execution with just two processes, follow [From local to cluster](/guide/local-to-cluster). To start a coordinator with two workers, return to the repository root on a machine with Docker Compose.
+To try remote execution with just two processes, follow [From local to cluster](./local-to-cluster.md). To start a coordinator with two workers, return to the repository root on a machine with Docker Compose.
 
 ```sh
 docker compose -f deploy/compose.yaml up --build -d --wait
@@ -163,7 +163,7 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 goose sql --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
 ```
 
-The coordinator may handle a small query itself. Compose starts two workers up front. [Check whether a query used both](/guide/cluster/operations-runbook). For a cold start and idle drain, try the [local scaling test](/guide/cluster/coordinator-and-workers).
+The coordinator may handle a small query itself. Compose starts two workers up front. [Check whether a query used both](./cluster/operations-runbook.md). For a cold start and idle drain, try the [local scaling test](./cluster/coordinator-and-workers.md).
 
 Stop the cluster from the repository root when finished.
 
@@ -173,7 +173,7 @@ docker compose -f deploy/compose.yaml down
 
 ## Next Steps
 
-- [Installation & Platforms](/guide/installation) — Pre-release wheel matrix, source builds, C11 headers, and SDK setup.
-- [Parquet, Iceberg & Cloud Storage](/guide/data-sources) — Query S3, R2, GCS, Azure, OSS, and Iceberg REST catalogs with scoped `Goosefile` credentials.
-- [CLI & Interactive REPL](/guide/cli-and-repl) — Subcommands, dot-commands, output modes, and background jobs.
-- [Python (`pygoose`)](/guide/embed/python) · [Coordinator & Workers](/guide/cluster/coordinator-and-workers)
+- [Installation & Platforms](./installation.md) — Pre-release wheel matrix, source builds, C11 headers, and SDK setup.
+- [Parquet, Iceberg & Cloud Storage](./data-sources.md) — Query S3, R2, GCS, Azure, OSS, and Iceberg REST catalogs with scoped `Goosefile` credentials.
+- [CLI & Interactive REPL](./cli-and-repl.md) — Subcommands, dot-commands, output modes, and background jobs.
+- [Python (`pygoose`)](./embed/python.md) · [Coordinator & Workers](./cluster/coordinator-and-workers.md)

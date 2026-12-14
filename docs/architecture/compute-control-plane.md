@@ -5,7 +5,7 @@ description: How a process-local Flock starts a coordinator, scales workers and 
 
 # Flock compute control plane
 
-A [Flock](/reference/glossary) is a shared, managed compute pool. Pool operations are separated from client sessions: any CLI, Python, or Goosefile client can join a named Flock and leave at any time without owning pool lifecycle. Job references remain valid while the original coordinator retains the result.
+A [Flock](../reference/glossary.md) is a shared, managed compute pool. Pool operations are separated from client sessions: any CLI, Python, or Goosefile client can join a named Flock and leave at any time without owning pool lifecycle. Job references remain valid while the original coordinator retains the result.
 
 Operators configure only physical per-node limits (`threads`, `memory_limit`, or a recommended `profile`) and elasticity (`min_workers`, `max_workers`, `idle_secs`). Clients never specify sizing. Across compute infrastructures (local processes, Compose, Kubernetes, Cloud VMs/Spot, or serverless containers), the coordinator stays infra-agnostic and exposes `GET /api/v1/cluster/autoscaler` (including per-worker `releasable` readiness) so thin external controllers can scale and safely release workers.
 
@@ -13,7 +13,7 @@ Operators configure only physical per-node limits (`threads`, `memory_limit`, or
 
 ## Choose where SQL runs
 
-Choose an embedded connection for catalog routing, or a Flock session to send every statement to one binding. Both paths use the same [compute provider](/guide/cluster/provisioning).
+Choose an embedded connection for catalog routing, or a Flock session to send every statement to one binding. Both paths use the same [compute provider](../guide/cluster/provisioning.md).
 
 | Statement | Embedded with a remote catalog | Explicit Flock session |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ The local provider serializes first use. It starts a loopback coordinator on an 
 | Running to suspended | The coordinator exits after its idle interval or the process ends. The provider releases its worker processes and temporary files. |
 | Any state to closed | The anonymous connection closes or the owner exits the named Flock context. Borrowed sessions leave the group alive. |
 
-The worker controller reads the absolute desired count from the [coordinator](/architecture/coordinator). It tracks starting and stopping processes and releases draining workers only once the plan permits it. Polling the plan or autoscaler metrics leaves the coordinator's idle timer unchanged. Active jobs and distributed queries block idle exit.
+The worker controller reads the absolute desired count from the [coordinator](./coordinator.md). It tracks starting and stopping processes and releases draining workers only once the plan permits it. Polling the plan or autoscaler metrics leaves the coordinator's idle timer unchanged. Active jobs and distributed queries block idle exit.
 
 ## Keep credentials and results scoped
 

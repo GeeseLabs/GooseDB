@@ -6,7 +6,7 @@ source: /reference/workspace-dsl
 
 # 声明式 Workspace DSL（`Goosefile`）
 
-GooseDB 将目录挂载、作用域凭据、默认命名空间与会话执行参数统一放在 SQL 之外，通过 `Goosefile`、交互式 REPL 命令或 HTTP 作业 JSON 进行声明，从而保持 SQL 语句纯粹无副作用。如需查询 Parquet、Iceberg 与对象存储的日常快速配方，可先阅读 [Parquet、Iceberg 与对象存储指南](/zh/guide/data-sources)。
+GooseDB 将目录挂载、作用域凭据、默认命名空间与会话执行参数统一放在 SQL 之外，通过 `Goosefile`、交互式 REPL 命令或 HTTP 作业 JSON 进行声明，从而保持 SQL 语句纯粹无副作用。如需查询 Parquet、Iceberg 与对象存储的日常快速配方，可先阅读 [Parquet、Iceberg 与对象存储指南](../guide/data-sources.md)。
 
 ## 校验、预览与格式化 `Goosefile`
 
@@ -68,7 +68,7 @@ SELECT * FROM files.customers LIMIT 5;
 - CLI 要求显式选择工作区（`-w`、`GOOSE_WORKSPACE` 或受信任配置中的 `client.workspace`）。连接来自用户、系统配置或 `--config`。自动发现的项目文件无法独立启用远程执行。
 - 同一条只读语句可以引用同一连接上的多个目录。`use prod` 也适用于未限定表名，已注册的会话表优先。混合本地和远程数据源、跨连接查询、向远端表写入都会报错。路径和表函数按本地数据源处理。
 - 客户端发送 SQL、绑定参数、适用的默认命名空间和内置设置。本地挂载声明、存储凭据和 `custom.*` 设置留在客户端。远程作业工作区拒绝 `remote` 声明。远端不可用时查询报错。
-- 使用 `goose sql --config client.toml -w Goosefile --detach -c 'SELECT * FROM prod.region'` 提交后台任务。CLI 只输出数字任务号，编号仅在原 Coordinator 的生命周期内有效。用 `goose job --config client.toml --connection sg result <id>` 向原 Coordinator 取回结果。参阅 [Python 示例](/zh/guide/embed/python)。
+- 使用 `goose sql --config client.toml -w Goosefile --detach -c 'SELECT * FROM prod.region'` 提交后台任务。CLI 只输出数字任务号，编号仅在原 Coordinator 的生命周期内有效。用 `goose job --config client.toml --connection sg result <id>` 向原 Coordinator 取回结果。参阅 [Python 示例](../guide/embed/python.md)。
 
 ## `Goosefile` 完整示例
 
@@ -241,7 +241,7 @@ mount events directory "s3://analytics/events" {
 }
 ```
 
-省略 `token_exchange_uri` 时直接向 REST Catalog 透传调用方 JWT；安全边界详见 [安全与多租户部署](/zh/guide/cluster/security-and-deployment)。
+省略 `token_exchange_uri` 时直接向 REST Catalog 透传调用方 JWT；安全边界详见 [安全与多租户部署](../guide/cluster/security-and-deployment.md)。
 
 ## 文件模式、CLI 自动发现与 `SIGHUP` 热更新
 

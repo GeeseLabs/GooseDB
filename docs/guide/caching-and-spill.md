@@ -85,4 +85,4 @@ GooseDB splits cached remote objects into two sparse files so large table scans 
 - **Distributed OOM retry**: On `goose serve`, a read-only distributed query that hits `MemoryLimitExceeded` automatically retries once with `2×` workers (up to `--max-workers`).
 - **Decompressed scan ceiling**: Set `--default-max-scan <SIZE>` on `goose serve` or `limits.max_scan_bytes` on `/api/v1/jobs` to cap total decompressed scan volume per query.
 
-See [Memory and Spilling Architecture](/architecture/memory) for reservation internals and [CLI Subcommands, Flags & TOML](/reference/cli) for all byte-size flags.
+See [Memory and Spilling Architecture](../architecture/memory.md) for reservation internals and [CLI Subcommands, Flags & TOML](../reference/cli.md) for all byte-size flags.

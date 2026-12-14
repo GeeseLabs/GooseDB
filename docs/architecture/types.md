@@ -22,7 +22,7 @@ Integer arithmetic is checked, so overflow is an error rather than a wrapped val
 - `OCTET_LENGTH`;
 - `HEX` and `UNHEX`.
 
-See also the user-facing [data types](/reference/sql/data-types) and [SQL type rules](/reference/sql/type-rules) pages.
+See also the user-facing [data types](../reference/sql/data-types.md) and [SQL type rules](../reference/sql/type-rules.md) pages.
 
 ## Vectors and buffers
 

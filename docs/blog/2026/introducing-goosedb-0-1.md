@@ -49,7 +49,7 @@ On **2026-12-07**, we compared GooseDB revision `bb209dd6` (`pygoose`) against D
 
 GooseDB is not faster on every query: **18 of 121 queries were slower** than DuckDB 2.0.1, and 8 of those were slower by more than 10% and more than 100 ms (`DS75`, `Q01`, `DS04`, `DS74`, `DS02`, `DS11`, `DS47`, `DS39`).
 
-See [SF100 Benchmarks](/benchmarks/) for the interactive per-query breakdown and [Reproduce Benchmarks](/benchmarks/reproduce) for the exact `scripts/bench/paired_cold.py` commands.
+See [SF100 Benchmarks](../../benchmarks/index.md) for the interactive per-query breakdown and [Reproduce Benchmarks](../../benchmarks/reproduce.md) for the exact `scripts/bench/paired_cold.py` commands.
 
 ## What is not in 0.1 yet
 
@@ -78,4 +78,4 @@ cargo build --locked --release -p goose-cli
 ./target/release/goose "CALL tpch(6)"
 ```
 
-Continue with the [Quickstart](/guide/quickstart), browse the [Reference](/reference/), or read the [Architecture](/architecture/) docs.
+Continue with the [Quickstart](../../guide/quickstart.md), browse the [Reference](../../reference/index.md), or read the [Architecture](../../architecture/index.md) docs.

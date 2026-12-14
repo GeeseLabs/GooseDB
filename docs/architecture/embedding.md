@@ -1,6 +1,6 @@
 # Embedding API
 
-`goose-dataframe` is the API for running GooseDB inside another program. The Rust API, the C library, the Python package and the `goose` CLI are all built on it. It connects the engine core to `goose-io`, which is why it is the one crate that depends on both. User guides: [C ABI and Rust](/guide/embed/c-abi-and-rust), [Python](/guide/embed/python), [SDKs](/guide/embed/sdks).
+`goose-dataframe` is the API for running GooseDB inside another program. The Rust API, the C library, the Python package and the `goose` CLI are all built on it. It connects the engine core to `goose-io`, which is why it is the one crate that depends on both. User guides: [C ABI and Rust](../guide/embed/c-abi-and-rust.md), [Python](../guide/embed/python.md), [SDKs](../guide/embed/sdks.md).
 
 ## Database and Session
 

@@ -15,7 +15,7 @@ An embedded client needs a coordinator only when it reads a remote catalog. The 
 
 ## Run a local Flock
 
-A [Flock](/architecture/compute-control-plane) is a shared, managed compute pool. Pool operations (starting, sizing, scaling workers, and idle shutdown) are separated from user sessions: any Goose CLI or Python client can join a Flock, run queries or inspect retained jobs, and leave while the pool manages its own lifecycle.
+A [Flock](../../architecture/compute-control-plane.md) is a shared, managed compute pool. Pool operations (starting, sizing, scaling workers, and idle shutdown) are separated from user sessions: any Goose CLI or Python client can join a Flock, run queries or inspect retained jobs, and leave while the pool manages its own lifecycle.
 
 For local development or single-host isolation, manage a shared local Flock with `goose flock`:
 
@@ -88,9 +88,9 @@ with OnDemandCompute(open_reader) as pool:
 
 To run a temporary coordinator, replace `open_reader` with a context manager that starts the process, waits for readiness, yields a query session and stops the process on exit. Concurrent first reads share one startup. Closing an embedded database leaves the provider open. Keep its context alive until you finish reading results.
 
-The provider owns one instance in this process. For discovery across processes, implement the [two provider methods](/reference/clients/python#catalog-placement) against your service. A reference contains only the job and coordinator IDs. It expires when the original coordinator restarts or evicts the result.
+The provider owns one instance in this process. For discovery across processes, implement the [two provider methods](../../reference/clients/python.md#catalog-placement) against your service. A reference contains only the job and coordinator IDs. It expires when the original coordinator restarts or evicts the result.
 
-Use a [scoped token](/guide/cluster/security-and-deployment) with `query:read` for fully qualified reads of server catalogs. Workspace overrides such as `use prod` require `workspace:override`. The token callback runs before each HTTP request so you can rotate credentials for the same identity. Keep infrastructure credentials and worker registration secrets out of client sessions.
+Use a [scoped token](./security-and-deployment.md) with `query:read` for fully qualified reads of server catalogs. Workspace overrides such as `use prod` require `workspace:override`. The token callback runs before each HTTP request so you can rotate credentials for the same identity. Keep infrastructure credentials and worker registration secrets out of client sessions.
 
 ## Try a local controller
 
@@ -143,7 +143,7 @@ The controller waits for the coordinator to confirm that a worker has drained, t
 
 | Backend operation | Integration |
 | --- | --- |
-| Set a replica count | Use `desired_workers` from the [provisioning plan](/reference/api/protocols-and-console) as the absolute target. Verify that the platform can drain workers before terminating them. |
+| Set a replica count | Use `desired_workers` from the [provisioning plan](../../reference/api/protocols-and-console.md) as the absolute target. Verify that the platform can drain workers before terminating them. |
 | Start and stop individual instances | Read `GET /api/v1/cluster/autoscaler`. Run one worker per instance and implement the three operations below. |
 | Receive webhooks | Treat a notification as a wake-up and fetch a fresh plan. Keep polling because leases can end or launches can fail without changing the target. |
 
@@ -171,4 +171,4 @@ def run_controller(admin, provider, stopping):
 
 The controller counts starting resources and registrations once by worker ID. Workers supplied by other operators contribute capacity but stay outside its release authority. Terminating resources still occupy capacity. Only `releasable=true` confirms that a draining registration has no tasks, query leases or maintenance leases.
 
-A production adapter must track accepted requests until the backend lists them, handle failed or stalled boots and recover inventory across restarts. Retry ambiguous requests with the same key. Start each pass with a fresh plan and a complete inventory. See the [Python contract](/reference/clients/python) and [routing decisions](/guide/cluster/coordinator-and-workers).
+A production adapter must track accepted requests until the backend lists them, handle failed or stalled boots and recover inventory across restarts. Retry ambiguous requests with the same key. Start each pass with a fresh plan and a complete inventory. See the [Python contract](../../reference/clients/python.md) and [routing decisions](./coordinator-and-workers.md).

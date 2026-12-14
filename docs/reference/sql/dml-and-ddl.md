@@ -52,7 +52,7 @@ A column declaration accepts at most one nullability constraint (`NULL` or `NOT 
 | `target_column_chunk_bytes` | — | Target column chunk byte size (`> 0`) |
 | `max_file_bytes` | `max_file_size_bytes` | Maximum output file size (`> 0`) |
 | `row_group_rows` | `stripe_rows` | Row cap per row group or stripe (`.goose`: `1..=1_048_576`) |
-| `'encoding.<col>'` | `encoding.<col>` | Per-column encoding for `.goose`, Parquet, and Iceberg (disallowed on `CSV`, `JSONL`, `TEMP`; bare `encoding` rejected; see [Native `.goose`](/reference/formats/goose-format) & [Open Formats](/reference/formats/open-formats)) |
+| `'encoding.<col>'` | `encoding.<col>` | Per-column encoding for `.goose`, Parquet, and Iceberg (disallowed on `CSV`, `JSONL`, `TEMP`; bare `encoding` rejected; see [Native `.goose`](../formats/goose-format.md) & [Open Formats](../formats/open-formats.md)) |
 | `'compression.<col>'` | `compression.<col>` | Per-column compression override for `.goose`, Parquet, and Iceberg |
 | `compression` | — | Parquet/Iceberg: `auto`, `UNCOMPRESSED`/`NONE`, `SNAPPY`, `ZSTD[(1..=22)]`, `GZIP`, `LZ4`/`LZ4_RAW`; `.goose`: `auto`, `uncompressed`/`none`, `lz4`, `snappy`, `zstd[(1..=22)]` |
 | `format_version` | `iceberg_format_version`, `iceberg_version` | Iceberg version: `2` or `3` (default `3`) |
@@ -67,7 +67,7 @@ Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate inline column and
 REGISTER TABLE <catalog>.<namespace>.<table> USING ICEBERG LOCATION '<uri_or_metadata_json>';
 ```
 
-When the active [Workspace DSL](/reference/workspace-dsl) sets `use <catalog>.<namespace>`, `<table_name>` may omit the prefix:
+When the active [Workspace DSL](../workspace-dsl.md) sets `use <catalog>.<namespace>`, `<table_name>` may omit the prefix:
 
 ```sql
 REGISTER TABLE analytics.sales.events USING ICEBERG LOCATION 's3://warehouse/sales/events';

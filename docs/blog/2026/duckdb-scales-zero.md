@@ -82,4 +82,4 @@ The reason is straightforward. Inside a single DuckDB process, a join pushes key
 
 That sets up a fun follow-up question: **without touching a single line of DuckDB C++, how far can pure SQL take cross-stage runtime filtering on `duckdb-scales-zero`—and once shuffle volume is fixed, how close does it get to a native distributed engine?**
 
-Continue to part 2: [Zero C++ changed: building a three-tier cross-stage runtime filter in pure SQL on duckdb-scales-zero](/blog/2026/pure-sql-runtime-filter).
+Continue to part 2: [Zero C++ changed: building a three-tier cross-stage runtime filter in pure SQL on duckdb-scales-zero](./pure-sql-runtime-filter.md).

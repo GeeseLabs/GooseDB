@@ -32,7 +32,7 @@ Passing a non-`NULL` struct whose `struct_size` is smaller than the library's `v
 | `memory_limit_bytes` | `uint64_t` | `0` (unbounded / cgroup default) | Database-wide execution memory pool limit in bytes. |
 | `num_threads` | `size_t` | `0` (host CPU count) | Morsel worker thread count. |
 | `scratch_dir` | `const char*` | `NULL` (zero disk writes) | UTF-8 directory path enabling `<dir>/spill` and `<dir>/cache`. |
-| `workspace_dsl` | `const char*` | `NULL` | Initial [Workspace DSL](/reference/workspace-dsl) text applied at open time. |
+| `workspace_dsl` | `const char*` | `NULL` | Initial [Workspace DSL](../workspace-dsl.md) text applied at open time. |
 | `allow_local_paths` | `int` | `0` (disabled) | Non-zero permits ad-hoc local filesystem paths in SQL and workspace mounts. |
 
 ### `GooseSessionOptions`
@@ -68,7 +68,7 @@ All string arguments must be valid NUL-terminated UTF-8 (or `NULL` where optiona
 | `void goose_db_close(GooseDatabase* db)` | `void` | Releases `db` (`NULL` is a no-op). Child sessions and open Arrow streams retain internal references safely. |
 | `GooseSession* goose_session_open(GooseDatabase* db, const GooseSessionOptions* options, const char** out_error)` | `GooseSession*` or `NULL` | Opens a session on `db` (`NULL` `db` creates a private in-memory database retained by the session and its streams). |
 | `void goose_session_close(GooseSession* session)` | `void` | Releases `session` (`NULL` is a no-op). Call only after all concurrent operations on `session` have returned. |
-| `int goose_session_apply_workspace(GooseSession* session, const char* dsl_text)` | `0` or `-1` | Parses and applies [Workspace DSL](/reference/workspace-dsl) statements to `session`. |
+| `int goose_session_apply_workspace(GooseSession* session, const char* dsl_text)` | `0` or `-1` | Parses and applies [Workspace DSL](../workspace-dsl.md) statements to `session`. |
 | `int goose_session_import_arrow_stream(GooseSession* session, const char* table_name, struct ArrowArrayStream* stream)` | `0` or `-1` | Imports `stream` as `table_name`. **Consumes ownership of `stream` on both success and failure.** |
 | `int goose_session_query_arrow_stream(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, struct ArrowArrayStream* out_stream)` | `0` or `-1` | Executes `sql` with optional bound parameters and writes an owned `ArrowArrayStream` into `*out_stream`. |
 | `int goose_session_cancel(GooseSession* session)` | `0` or `-1` | Requests lock-free cancellation of the active query on `session` (`-1` only if `session` is `NULL`). |

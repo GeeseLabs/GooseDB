@@ -28,6 +28,10 @@
   <a href="https://goosedb.org/zh/">中文文档</a>
 </p>
 
+> [!WARNING]
+> **Under Ultra-Fast Construction — Not Production-Ready Yet**
+> GooseDB is evolving at an extremely fast pace. APIs, configuration schemas, storage formats, and cluster protocols may change without notice, and edge-case bugs are still being actively ironed out. Please use GooseDB for evaluation, benchmarking, and experimentation only — **do not deploy it to production workloads yet**.
+
 GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV inside a Python, C, or Rust process — or scale the exact same SQL and execution operators across an elastic cluster over TCP or object storage.
 
 ## Quick Start

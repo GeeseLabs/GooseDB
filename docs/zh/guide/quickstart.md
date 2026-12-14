@@ -5,7 +5,7 @@ description: 用 Python 或命令行查询内置样例，读写 Parquet 和 Iceb
 
 # 快速上手
 
-选择 Python 或命令行，在空目录里查询内置样例，再读写本地文件。要把查询交给另一个进程，可以直接看[从本地到集群](/zh/guide/local-to-cluster)。本文末尾的 Docker Compose 示例需要仓库源码。
+选择 Python 或命令行，在空目录里查询内置样例，再读写本地文件。要把查询交给另一个进程，可以直接看[从本地到集群](./local-to-cluster.md)。本文末尾的 Docker Compose 示例需要仓库源码。
 
 ::: tip 使用编程 Agent？
 直接把下面这句话发给 Claude Code、Codex、Cursor 或任意 AI Agent：
@@ -17,7 +17,7 @@ description: 用 Python 或命令行查询内置样例，读写 Parquet 和 Iceb
 
 ## 1. 用 Python 查询五个地区
 
-在空目录中使用 Python 3.10+ 安装[适合当前平台的预编译包](/zh/guide/installation)。原生引擎已随包提供。已有虚拟环境时可跳过前两行。
+在空目录中使用 Python 3.10+ 安装[适合当前平台的预编译包](./installation.md)。原生引擎已随包提供。已有虚拟环境时可跳过前两行。
 
 ```sh
 python3 -m venv .venv
@@ -85,11 +85,11 @@ with pygoose.connect() as db:
     polars_df = db.sql("SELECT * FROM sample.tpch.orders LIMIT 100").to_polars()
 ```
 
-更多参数绑定、内存限额与 DataFrame 互操作用法请参阅 [Python 嵌入（`pygoose`）](/zh/guide/embed/python)。
+更多参数绑定、内存限额与 DataFrame 互操作用法请参阅 [Python 嵌入（`pygoose`）](./embed/python.md)。
 
 ## 2. 命令行与 REPL 快速上手（`goose`）
 
-`goose` 单体可执行文件集成了非交互式 SQL 执行、终端 REPL 与集群服务功能。在 Linux（`x86_64`/`aarch64`，`glibc >= 2.28`）或 macOS Apple Silicon 上可用一条命令安装预编译二进制（也可参考[安装与构建](/zh/guide/installation)从源码编译）：
+`goose` 单体可执行文件集成了非交互式 SQL 执行、终端 REPL 与集群服务功能。在 Linux（`x86_64`/`aarch64`，`glibc >= 2.28`）或 macOS Apple Silicon 上可用一条命令安装预编译二进制（也可参考[安装与构建](./installation.md)从源码编译）：
 
 ```sh
 curl -fsSL https://goosedb.org/install.sh | sh
@@ -127,11 +127,11 @@ goose (local:memory/default)> CALL tpch(6);
 goose (local:memory/default)> .quit
 ```
 
-完整的子命令、输出模式与点命令说明请参阅 [CLI 与交互式 REPL](/zh/guide/cli-and-repl)。
+完整的子命令、输出模式与点命令说明请参阅 [CLI 与交互式 REPL](./cli-and-repl.md)。
 
 ## 3. 连接本机集群
 
-如果只想切换查询位置，先试[两个终端的示例](/zh/guide/local-to-cluster)。如果还想看到两台已注册的 Worker，请在装有 Docker Compose 的机器上回到仓库根目录运行下面的命令。
+如果只想切换查询位置，先试[两个终端的示例](./local-to-cluster.md)。如果还想看到两台已注册的 Worker，请在装有 Docker Compose 的机器上回到仓库根目录运行下面的命令。
 
 ```sh
 docker compose -f deploy/compose.yaml up --build -d --wait
@@ -150,7 +150,7 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 goose sql --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
 ```
 
-小查询可能完全在 Coordinator 内执行。Compose 默认启动两个 Worker。你可以[检查一次查询用了几个 Worker](/zh/guide/cluster/operations-runbook)。要观察从零开始的扩容和空闲回收，请看[本机扩缩容测试](/zh/guide/cluster/coordinator-and-workers)。
+小查询可能完全在 Coordinator 内执行。Compose 默认启动两个 Worker。你可以[检查一次查询用了几个 Worker](./cluster/operations-runbook.md)。要观察从零开始的扩容和空闲回收，请看[本机扩缩容测试](./cluster/coordinator-and-workers.md)。
 
 用完后，在仓库根目录停止集群。
 
@@ -160,7 +160,7 @@ docker compose -f deploy/compose.yaml down
 
 ## 下一步
 
-- [安装与构建](/zh/guide/installation) · [数据源、Iceberg 与云对象存储](/zh/guide/data-sources) · [内置示例数据集](/zh/guide/sample-datasets)
-- [CLI 与交互式 REPL](/zh/guide/cli-and-repl) · [缓存、内存预算与外部落盘](/zh/guide/caching-and-spill) · [查询剖析与执行流回放](/zh/guide/profiling)
-- [Python 嵌入（`pygoose`）](/zh/guide/embed/python) · [C ABI 与 Rust 嵌入](/zh/guide/embed/c-abi-and-rust) · [TypeScript 与 Go 客户端](/zh/guide/embed/sdks)
-- [Coordinator 与 Worker 集群](/zh/guide/cluster/coordinator-and-workers) · [Workspace DSL（`Goosefile`）](/zh/reference/workspace-dsl)
+- [安装与构建](./installation.md) · [数据源、Iceberg 与云对象存储](./data-sources.md) · [内置示例数据集](./sample-datasets.md)
+- [CLI 与交互式 REPL](./cli-and-repl.md) · [缓存、内存预算与外部落盘](./caching-and-spill.md) · [查询剖析与执行流回放](./profiling.md)
+- [Python 嵌入（`pygoose`）](./embed/python.md) · [C ABI 与 Rust 嵌入](./embed/c-abi-and-rust.md) · [TypeScript 与 Go 客户端](./embed/sdks.md)
+- [Coordinator 与 Worker 集群](./cluster/coordinator-and-workers.md) · [Workspace DSL（`Goosefile`）](../reference/workspace-dsl.md)

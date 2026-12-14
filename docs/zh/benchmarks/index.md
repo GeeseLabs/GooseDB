@@ -53,11 +53,11 @@ import BenchmarkTable from '../../.vitepress/theme/components/BenchmarkTable.vue
 - **主机与资源上限**：单台 AWS `i8g.4xlarge` 实例（AWS Graviton4 / Neoverse-V2，16 个物理核心、每核 1 线程、128 GiB 内存、AWS Nitro Gen3 本地 NVMe + XFS、Ubuntu 24.04 Linux 7.0、关闭 swap）。两个引擎均配置 16 线程与 96 GiB 内存上限，全部 121 条查询均以 **0 字节落盘** 完成。
 - **冷启动配对协议**：由 `scripts/bench/paired_cold.py` 驱动。每条查询在独立新建的隔离进程中跑 3 组交替冷启动配对（`goose → duck`、`duck → goose`、`goose → duck`）。每次执行前通过 `scripts/bench/cache_state.py` 调用 `posix_fadvise(POSIX_FADV_DONTNEED)` 驱逐全部输入 Parquet 页缓存，并用 `mincore()` 断言 `resident_input_bytes = 0`。`DS67` 与 `DS97` 跑了 5 组配对而非 3 组（共 `367` 组配对）。单条查询耗时取该查询全部配对的中位数；总耗时为各查询中位数之和。
 - **结果逐行校验**：全部 121 条查询经 `scripts/bench/check.py` 逐行核对输出一致（两个引擎均 `367/367` 组配对通过）。
-- **测试边界**：仅覆盖单机本地 Zstandard Parquet；1 TB（SF1000）单机对标与 4 → 8 → 16 节点 S3 扩展实测详见[《性能系列 Part 2》](/zh/blog/2026/scaling-to-one-terabyte)。
+- **测试边界**：仅覆盖单机本地 Zstandard Parquet；1 TB（SF1000）单机对标与 4 → 8 → 16 节点 S3 扩展实测详见[《性能系列 Part 2》](../blog/2026/scaling-to-one-terabyte.md)。
 
 当前活跃的三次运行（`2928c9eb`、`3e6885b8` 与 `3ed2aecf`）使用完全一致的 `i8g.4xlarge` 硬件、资源上限与 `367/367` 配对协议。此前在 Intel Xeon Platinum 8369B 上测得的五次历史运行（`a80c653d` 至 `259eb758`）完整归档在 `docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/`。
 
-如需查看真实 20 ms SF100 采样下的算子吞吐率与逐线程 CPU 时间轴，请打开交互式 [执行数据流回放](/zh/benchmarks/flow)（[TPC-H Q9](/zh/benchmarks/flow?query=q9) · [TPC-H Q1](/zh/benchmarks/flow?query=q1)）。如需使用完全一致的脚本复现，并把结果加入 `docs/.vitepress/data/sf100-history/`，请参阅 [复现指南](/zh/benchmarks/reproduce)。
+如需查看真实 20 ms SF100 采样下的算子吞吐率与逐线程 CPU 时间轴，请打开交互式 [执行数据流回放](./flow.md)（[TPC-H Q9](./flow.md?query=q9) · [TPC-H Q1](./flow.md?query=q1)）。如需使用完全一致的脚本复现，并把结果加入 `docs/.vitepress/data/sf100-history/`，请参阅 [复现指南](./reproduce.md)。
 
 ## 全部 121 条查询
 

@@ -42,7 +42,7 @@ next:
 | 峰值 RSS 不高于 DuckDB 的题数 | 117 / 121 | | |
 | 结果一致 | 367 / 367 次 | | |
 
-逐题的比值从 0.07×（TPC-DS Q88，0.26 秒对 3.47 秒）一直到 0.97×（TPC-H Q16，0.41 秒对 0.43 秒）。完整的逐题表格、历次运行和趋势小图都在 [Benchmarks 页面](/zh/benchmarks/)上。
+逐题的比值从 0.07×（TPC-DS Q88，0.26 秒对 3.47 秒）一直到 0.97×（TPC-H Q16，0.41 秒对 0.43 秒）。完整的逐题表格、历次运行和趋势小图都在 [Benchmarks 页面](../../benchmarks/index.md)上。
 
 <PerfRatioWidget>
 
@@ -55,7 +55,7 @@ next:
 
 ## 怎么测的
 
-测法本身已经有[单独一篇](/zh/blog/2026/benchmark-faster)讲得很细了，这里只列要点：
+测法本身已经有[单独一篇](./benchmark-faster.md)讲得很细了，这里只列要点：
 
 - **机器**：AWS `i8g.4xlarge`（AWS Graviton4 / Neoverse-V2，16 个物理核、每核 1 线程、128 GiB 内存、AWS Nitro Gen3 本地 NVMe + XFS，Ubuntu 24.04 Linux 7.0，不开 swap）
 - **配置**：两边都是 16 线程、96 GiB 内存上限，零环境变量覆盖（默认 `GOOSE_LOCAL_IO=auto`）。DuckDB 通过 `read_parquet` 建 view 读 Parquet，关掉 temp directory。所有题两边都没有 spill 过一个字节
@@ -65,7 +65,7 @@ next:
 - **计时口径**：从提交 SQL 到最后一行回到 Python，两边一致
 - **结果比对**：每次运行的输出都和另一个引擎逐行比对（绝对误差 1e-9，相对误差 1e-10），367 对全部一致
 
-版本：GooseDB `3ed2aecf`，DuckDB `2.0.1`（PyPI）。测试脚本就在仓库里，[复现指南](/zh/benchmarks/reproduce)里有完整步骤。
+版本：GooseDB `3ed2aecf`，DuckDB `2.0.1`（PyPI）。测试脚本就在仓库里，[复现指南](../../benchmarks/reproduce.md)里有完整步骤。
 
 ## 少干了活，现在 I/O 并发也追上来了
 
@@ -415,7 +415,7 @@ Q01 是最老实的一道。扫 `lineitem`，按一个日期过滤，4 个分组
 
 起作用的改动在 Parquet 解码器和聚合里。解码这边，字典编码的 run 按批 gather，`Decimal128` 在一个融合的循环里解码，不再经过中间 vector。聚合这边，像 `SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax))` 这种分组很少的表达式，直接在 64 位整数上一遍算完。128 位的路径还在，快速循环一边算一边检查数值范围；遇到太宽的值、NULL 或者不认识的编码，就不动累加器，整批退回通用路径。
 
-结果：**1.46 秒对 1.92 秒**，21.0 对 26.6 核·秒——在 `3e6885b8` 上还是 1.76 秒，换上 Linux `io_uring` + `O_DIRECT` 消除 page cache 预读阻塞后又快了 17%（见 [prefetch 那篇的 2026-12-10 后续更新](/zh/blog/2026/prefetch)）。
+结果：**1.46 秒对 1.92 秒**，21.0 对 26.6 核·秒——在 `3e6885b8` 上还是 1.76 秒，换上 Linux `io_uring` + `O_DIRECT` 消除 page cache 预读阻塞后又快了 17%（见 [prefetch 那篇的 2026-12-10 后续更新](./prefetch.md)）。
 
 ### TPC-DS Q67：大 join 上的 rollup
 
@@ -473,7 +473,7 @@ LIMIT 100;
 
 Q67 是 8 个分组列上的 `ROLLUP`，上面再套一个 `rank()` 窗口。它是 DuckDB 在整套题里最慢的一道，也是两边最吃内存的一道。
 
-这里改了两件事。部分 rollup 现在按字典编码分组，而不是拿完整字符串当 key，多列 key 打包成定长整数。窗口算子缓存输入时只留一份拷贝，不再存重复的，峰值内存跟着降下来。更早之前我们还去掉了一把大部分 worker 线程都在等的锁（找这种问题，[线程热力图](/zh/blog/2026/thread-heat)就是干这个的）。
+这里改了两件事。部分 rollup 现在按字典编码分组，而不是拿完整字符串当 key，多列 key 打包成定长整数。窗口算子缓存输入时只留一份拷贝，不再存重复的，峰值内存跟着降下来。更早之前我们还去掉了一把大部分 worker 线程都在等的锁（找这种问题，[线程热力图](./thread-heat.md)就是干这个的）。
 
 结果：**3.24 秒对 6.81 秒**，36.9 对 97.7 核·秒，峰值内存 7.33 GiB 对 19.66 GiB。
 

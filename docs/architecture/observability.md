@@ -143,7 +143,7 @@ with a reason. Older captures without a graph retain their fragment statistics.
 
 ## Execution flow sampling
 
-The `goose-flow-v0` trace sampler records periodic JSON Lines snapshots of live operator-edge throughput, memory reservations, and per-thread CPU activity for the [Execution flow replay](/benchmarks/flow) (see the [Profiling guide](/guide/profiling)). Sampling activates only when both `GOOSE_FLOW_SAMPLE_MS` (`> 0` interval in milliseconds) and `GOOSE_FLOW_SAMPLE_OUT` (output file path) are set in `GlobalContext`; when disabled, hot operator paths check one relaxed atomic counter (`ACTIVE_SAMPLERS`) without allocating or spawning a thread.
+The `goose-flow-v0` trace sampler records periodic JSON Lines snapshots of live operator-edge throughput, memory reservations, and per-thread CPU activity for the [Execution flow replay](../benchmarks/flow.md) (see the [Profiling guide](../guide/profiling.md)). Sampling activates only when both `GOOSE_FLOW_SAMPLE_MS` (`> 0` interval in milliseconds) and `GOOSE_FLOW_SAMPLE_OUT` (output file path) are set in `GlobalContext`; when disabled, hot operator paths check one relaxed atomic counter (`ACTIVE_SAMPLERS`) without allocating or spawning a thread.
 
 At query start, the sampler writes a header line with the physical plan DAG and an FNV-1a `query_hash` (omitting raw SQL text). Each subsequent frame emits cumulative operator counters (`rows_in`, `rows_out`, `bytes_in`, `bytes_out`) plus worker resource rows (`mem_bytes` reserved in `MemoryPool`, live spill `disk_bytes`, `s3_bytes_read`, `prefetch_bytes`, and `cpu_busy`), augmented on 64-bit Linux and macOS local runs with a per-thread `threads` breakdown (`id`, `cpu_busy`, and active plan node `op`).
 

@@ -2,9 +2,9 @@
 
 `.goose` is GooseDB's single-file, multi-table columnar container format with atomic dual-root commits, page-aligned stripes, and encoded-domain predicate pushdown. Use `.goose` files for self-contained local working sets, immutable analytical snapshots, and single-object remote datasets that open in one tail range read.
 
-> **Unstable / Excluded from v1.0**: The `.goose` format is **unstable (experimental)** and excluded from GooseDB `v1.0` stability guarantees. Its on-disk layout and write options may change before stabilization in a later release; for durable cross-version storage in `1.x`, use [Apache Iceberg or Parquet](/reference/formats/open-formats). See [v1.0 Stability & Interface Contracts](/reference/stability).
+> **Unstable / Excluded from v1.0**: The `.goose` format is **unstable (experimental)** and excluded from GooseDB `v1.0` stability guarantees. Its on-disk layout and write options may change before stabilization in a later release; for durable cross-version storage in `1.x`, use [Apache Iceberg or Parquet](./open-formats.md). See [v1.0 Stability & Interface Contracts](../stability.md).
 >
-> **Binary wire specification**: For the v2 byte layout, 80-byte root slots, `rkyv` metadata, `PGI1` page headers, skip-index bitmaps, and compatibility fixtures, see [`.goose` v2 Wire Specification](/architecture/goose-format-spec).
+> **Binary wire specification**: For the v2 byte layout, 80-byte root slots, `rkyv` metadata, `PGI1` page headers, skip-index bitmaps, and compatibility fixtures, see [`.goose` v2 Wire Specification](../../architecture/goose-format-spec.md).
 
 ## When to Use `.goose`
 
@@ -12,7 +12,7 @@
 - **Crash-safe atomic commits**: Appends, overwrites, and `DROP TABLE` publish new generations via alternating root slots (`sync_data` locally, conditional `If-Match` / `If-None-Match` writes on object stores).
 - **Sub-stripe selective scans**: Row-aligned pages across columns, stripe Bloom filters, page dictionary bitmaps, and FSST compressed string matching prune non-matching stripes and pages before decompression.
 
-For open multi-engine lakehouse tables with partition evolution and concurrent external writers, prefer [Apache Iceberg or Parquet](/reference/formats/open-formats).
+For open multi-engine lakehouse tables with partition evolution and concurrent external writers, prefer [Apache Iceberg or Parquet](./open-formats.md).
 
 ## Supported SQL Types
 
@@ -30,7 +30,7 @@ For open multi-engine lakehouse tables with partition evolution and concurrent e
 
 ## Reading & Writing `.goose` Files
 
-Mount a `.goose` container as a catalog in a [Workspace `Goosefile`](/reference/workspace-dsl) (`mount work goose "./app.goose"`), pass it directly to `goose ./app.goose`, scan a specific table with `read_goose('./app.goose', table = 'orders')`, or export query results with `CREATE TABLE` and `COPY ... TO`:
+Mount a `.goose` container as a catalog in a [Workspace `Goosefile`](../workspace-dsl.md) (`mount work goose "./app.goose"`), pass it directly to `goose ./app.goose`, scan a specific table with `read_goose('./app.goose', table = 'orders')`, or export query results with `CREATE TABLE` and `COPY ... TO`:
 
 ```sql
 CREATE TABLE work.metrics (

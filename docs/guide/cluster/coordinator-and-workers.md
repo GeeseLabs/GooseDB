@@ -5,7 +5,7 @@ description: Start a coordinator, keep a fixed worker pool or verify a cold star
 
 # Coordinator & Workers
 
-The client chooses a coordinator. That coordinator plans the query and decides whether to run it itself or lease workers. Try [the same SQL locally and remotely](/guide/local-to-cluster) to check the first decision, then use this page to inspect the second.
+The client chooses a coordinator. That coordinator plans the query and decides whether to run it itself or lease workers. Try [the same SQL locally and remotely](../local-to-cluster.md) to check the first decision, then use this page to inspect the second.
 
 Coordinators plan against mounted catalogs and dispatch stage fragments with scoped storage grants over TCP. Workers keep no persistent catalog. The coordinator tracks jobs in memory, so follow-up requests must return to the original instance.
 
@@ -23,7 +23,7 @@ goose worker --join http://127.0.0.1:8080
 
 `--min-workers` sets the warm capacity to keep. With the default `manual` provisioner, you or an external controller manage processes. For a fixed pool, start that many workers and leave worker idle exit disabled.
 
-For two warm workers, use [Docker Compose](/guide/cluster/operations-runbook) from the repository root. For a shared deployment, configure [authentication and shared storage](/guide/cluster/security-and-deployment). The next example assumes the workspace and token files already exist. Run the commands in separate terminals with a controller that can replace idle workers.
+For two warm workers, use [Docker Compose](./operations-runbook.md) from the repository root. For a shared deployment, configure [authentication and shared storage](./security-and-deployment.md). The next example assumes the workspace and token files already exist. Run the commands in separate terminals with a controller that can replace idle workers.
 
 ```sh
 goose serve -w /etc/goose/Goosefile --http 127.0.0.1:8080 \
@@ -69,7 +69,7 @@ Storage roles stay strictly separated: `--scratch-dir` is **node-local** ephemer
 
 To isolate operator storage from user SQL in shared or public Flocks, mark infrastructure secrets in the server `Goosefile` with `internal = true` (available only to coordinator-managed shuffle and explicit trusted server `mount ... { auth = secret.<name> }`, never to ad-hoc user queries or untrusted client workspaces), and start `goose serve --read-only` (`GOOSE_READ_ONLY=true`) when serving read-only sandboxes.
 
-Multi-tenant workloads share CPU, remote object-store range permits, and worker slots proportionally by `tenant_id` and `weight` (`1..=10,000`, default `100`). See [Distributed Execution](/architecture/distributed) for adaptive query execution (broadcast switching, partition coalescing, skew splitting) and three-layer fair-scheduling internals.
+Multi-tenant workloads share CPU, remote object-store range permits, and worker slots proportionally by `tenant_id` and `weight` (`1..=10,000`, default `100`). See [Distributed Execution](../../architecture/distributed.md) for adaptive query execution (broadcast switching, partition coalescing, skew splitting) and three-layer fair-scheduling internals.
 
 ## Protect a small coordinator
 
@@ -101,11 +101,11 @@ goose job wait "$job_id"
 curl -fsS "$GOOSE_ENDPOINT/api/v1/cluster"
 ```
 
-The job's `needed_workers` describes that query. The cluster response field `autoscaler.desired_workers` gives the target total. During prewarming, the first can be zero while the second is positive. The [job timings](/reference/api/protocols-and-console) include `provisioning_ms` within `pool_wait_ms`.
+The job's `needed_workers` describes that query. The cluster response field `autoscaler.desired_workers` gives the target total. During prewarming, the first can be zero while the second is positive. The [job timings](../../reference/api/protocols-and-console.md) include `provisioning_ms` within `pool_wait_ms`.
 
 The `manual` provisioner exposes demand on `GET /api/v1/cluster/autoscaler` and `webhook` pushes the same `ProvisioningPlan` payload (including `coordinator_id`, `desired_workers`, and per-worker `generation` / `releasable`) to an external service. Controllers should reconcile against `desired_workers` and terminate only workers marked `releasable: true`. Idle expiry marks excess workers for drain. Check the process manager or container runtime to confirm they exited.
 
-To run a local controller or write an adapter, see [Connect a compute provider](/guide/cluster/provisioning).
+To run a local controller or write an adapter, see [Connect a compute provider](./provisioning.md).
 
 ## Autoscaling & Pool Flags
 
@@ -153,4 +153,4 @@ idle_ttl_secs = 120
 - **Atomic `Goosefile` reload**: Sending `SIGHUP` to `goose serve` on Unix re-validates `-w` / `workspace` and swaps mounts and secrets atomically for new jobs while in-flight queries finish undisturbed.
 - **Multi-coordinator sticky routing**: Because coordinators keep job state in memory without peer gossip, configure your load balancer for session affinity or route `/api/v1/jobs/{id}*` using the `X-Goose-Coordinator-Id` response header (handled automatically by `pygoose`, TypeScript, and Go SDKs).
 
-Continue to [Security & Deployment](/guide/cluster/security-and-deployment) and [Operations Runbook](/guide/cluster/operations-runbook) for authentication, Kubernetes manifests, and production monitoring.
+Continue to [Security & Deployment](./security-and-deployment.md) and [Operations Runbook](./operations-runbook.md) for authentication, Kubernetes manifests, and production monitoring.

@@ -1,6 +1,6 @@
 # Functions Reference
 
-GooseDB provides vectorized scalar, aggregate, window, and table functions across numeric, string, temporal, binary, and semi-structured `Variant` columns. See [SQL Type Rules](/reference/sql/type-rules) for overload resolution and implicit widening, and [Query Syntax](/reference/sql/queries) for clause grammar.
+GooseDB provides vectorized scalar, aggregate, window, and table functions across numeric, string, temporal, binary, and semi-structured `Variant` columns. See [SQL Type Rules](./type-rules.md) for overload resolution and implicit widening, and [Query Syntax](./queries.md) for clause grammar.
 
 ## Numeric & Math
 
@@ -93,7 +93,7 @@ All temporal types and functions operate in UTC. Arithmetic accepts compound int
 
 ## Conditional, Null, Type & Encoding
 
-Conditional expressions unify branch types according to [SQL Type Rules](/reference/sql/type-rules). `TRY(expr)` catches per-row evaluation errors while preserving query cancellation and memory limits.
+Conditional expressions unify branch types according to [SQL Type Rules](./type-rules.md). `TRY(expr)` catches per-row evaluation errors while preserving query cancellation and memory limits.
 
 | Function / Expression | Return Type | Description |
 | --- | --- | --- |
@@ -188,7 +188,7 @@ Supported frame clauses:
 
 ## Table Functions
 
-Table functions appear in `FROM` clauses and joins. File readers accept local paths, globs (`*`, `?`, `**`), `-` (`stdin` for CSV/TSV/JSONL), and remote object-store URIs; see [Open Table & File Formats](/reference/formats/open-formats) for CSV/JSON option details.
+Table functions appear in `FROM` clauses and joins. File readers accept local paths, globs (`*`, `?`, `**`), `-` (`stdin` for CSV/TSV/JSONL), and remote object-store URIs; see [Open Table & File Formats](../formats/open-formats.md) for CSV/JSON option details.
 
 | Table Function | Arguments & Options | Description |
 | --- | --- | --- |

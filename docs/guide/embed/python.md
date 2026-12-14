@@ -15,15 +15,15 @@ Install the prebuilt wheel from PyPI (bundles `libgoose_dataframe` on Linux `x86
 python3 -m pip install pygoose
 ```
 
-For source builds, custom `GOOSE_LIB_PATH` overrides, or remote-only environments (`GOOSE_NO_BUNDLE_LIB=1`), see [Installation & Platforms](/guide/installation).
+For source builds, custom `GOOSE_LIB_PATH` overrides, or remote-only environments (`GOOSE_NO_BUNDLE_LIB=1`), see [Installation & Platforms](../installation.md).
 
-For named compute connections and job recovery, [build from the same checkout as the coordinator](/guide/local-to-cluster).
+For named compute connections and job recovery, [build from the same checkout as the coordinator](../local-to-cluster.md).
 
 ## In-Process Queries, `Goosefile` & Concurrent Sessions
 
 Open an in-memory database with an inline workspace or pass a `Goosefile` path to mount local and cloud data. Child sessions share the object cache and scheduler while keeping their own settings.
 
-Passing a file path to `connect` or `apply_workspace` resolves local mounts and credential files relative to the Goosefile directory. Inline DSL uses the working directory. A file follows the [workspace declaration rules](/reference/workspace-dsl) even when applied to an open session.
+Passing a file path to `connect` or `apply_workspace` resolves local mounts and credential files relative to the Goosefile directory. Inline DSL uses the working directory. A file follows the [workspace declaration rules](../../reference/workspace-dsl.md) even when applied to an open session.
 
 ```python
 import pygoose
@@ -64,9 +64,9 @@ with pygoose.connect(
 
 ## Run local and remote queries in one connection
 
-For a complete example with two local processes, follow [From local to cluster](/guide/local-to-cluster). These features use the current checkout of the bindings, native library and coordinator.
+For a complete example with two local processes, follow [From local to cluster](../local-to-cluster.md). These features use the current checkout of the bindings, native library and coordinator.
 
-For a shared cluster, replace the example URL with your own HTTPS endpoint and set `SG_TOKEN`. The coordinator needs a `prod` catalog. Use `mount prod sample "tpch"` on the server for the example counts. The inline client workspace below can also live in a [Goosefile](/reference/workspace-dsl).
+For a shared cluster, replace the example URL with your own HTTPS endpoint and set `SG_TOKEN`. The coordinator needs a `prod` catalog. Use `mount prod sample "tpch"` on the server for the example counts. The inline client workspace below can also live in a [Goosefile](../../reference/workspace-dsl.md).
 
 ```python
 import os
@@ -153,4 +153,4 @@ with pygoose.connect(
 
 ## Complete API Reference
 
-See [Python API (`pygoose`)](/reference/clients/python) for the complete specification of `connect`, `Database`, `Session`, `RemoteSession`, `Job`, `QueryResult`, `Cursor`, `SchemaField`, and `GooseError`.
+See [Python API (`pygoose`)](../../reference/clients/python.md) for the complete specification of `connect`, `Database`, `Session`, `RemoteSession`, `Job`, `QueryResult`, `Cursor`, `SchemaField`, and `GooseError`.

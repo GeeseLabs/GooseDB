@@ -36,7 +36,7 @@ with pygoose.connect("http://127.0.0.1:8080", token=token) as db:
 PY
 ```
 
-总和应为 `(577999983000000,)`。若第一行是 `DistributedCluster warm_lease 2`，说明这次查询复用了两个 Worker。若看到 `LocalScaleUp`，请根据[调度原因](/zh/guide/cluster/coordinator-and-workers)检查预热进度或成本判断。
+总和应为 `(577999983000000,)`。若第一行是 `DistributedCluster warm_lease 2`，说明这次查询复用了两个 Worker。若看到 `LocalScaleUp`，请根据[调度原因](./coordinator-and-workers.md)检查预热进度或成本判断。
 
 ### 调整容量和停止服务
 

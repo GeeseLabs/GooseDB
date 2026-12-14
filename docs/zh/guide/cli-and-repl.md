@@ -73,7 +73,7 @@ endpoint = "https://goosedb.example.com"
 token_file = "prod.token"
 ```
 
-默认情况下，`goose sql` 不向本地磁盘写入任何缓存或落盘文件。启用 `--cache-dir <DIR>`（或通过 `--scratch-dir <DIR>` 自动派生 `<DIR>/cache`）后，`goose sql` 默认使用 **`sql` 作用域**，将元数据缓存与列块缓存隔离存放在 `<DIR>/sql/` 子目录（包含 `metadata.cache` 与 `blocks.cache`）下，避免与同机运行的 Worker 或嵌入式数据库实例互相驱逐缓存。内存配额与双层缓存细节详见 [缓存、内存预算与外部落盘](/zh/guide/caching-and-spill)。
+默认情况下，`goose sql` 不向本地磁盘写入任何缓存或落盘文件。启用 `--cache-dir <DIR>`（或通过 `--scratch-dir <DIR>` 自动派生 `<DIR>/cache`）后，`goose sql` 默认使用 **`sql` 作用域**，将元数据缓存与列块缓存隔离存放在 `<DIR>/sql/` 子目录（包含 `metadata.cache` 与 `blocks.cache`）下，避免与同机运行的 Worker 或嵌入式数据库实例互相驱逐缓存。内存配额与双层缓存细节详见 [缓存、内存预算与外部落盘](./caching-and-spill.md)。
 
 ## 交互式 REPL
 
@@ -93,5 +93,5 @@ REPL 历史默认以 `0600` 权限保存在 `~/.goose_history`（可通过 `GOOS
 
 ## 延伸阅读
 
-- [CLI 完整参数参考 (EN)](/reference/cli) — `goose sql`、`goose serve`、`goose worker` 等全部子命令的完整参数、环境变量与 `config.toml` 键名对照表。
-- [查询剖析与执行流回放](/zh/guide/profiling) — 使用 `EXPLAIN ANALYZE`、`goose profile` 与执行流采样定位性能瓶颈。
+- [CLI 完整参数参考 (EN)](../../reference/cli.md) — `goose sql`、`goose serve`、`goose worker` 等全部子命令的完整参数、环境变量与 `config.toml` 键名对照表。
+- [查询剖析与执行流回放](./profiling.md) — 使用 `EXPLAIN ANALYZE`、`goose profile` 与执行流采样定位性能瓶颈。

@@ -11,47 +11,47 @@ Technical specifications for GooseDB's SQL dialect, built-in functions, `goose` 
 
 | Page | Covers |
 | --- | --- |
-| [v1.0 Stability & Interface Contracts](/reference/stability) | Five product invariants, Tier 1/2/3 SemVer commitments, `bsize` unit rules, C11 `struct_size` evolution, and public `GOOSE_*` env allowlist |
+| [v1.0 Stability & Interface Contracts](./stability.md) | Five product invariants, Tier 1/2/3 SemVer commitments, `bsize` unit rules, C11 `struct_size` evolution, and public `GOOSE_*` env allowlist |
 
 ## SQL
 
 | Page | Covers |
 | --- | --- |
-| [Data Types & Expressions](/reference/sql/data-types) | Type matrix, literals, checked overflow, casts, `TRY`, bitwise operators, and semi-structured `Variant` |
-| [SQL Type Rules](/reference/sql/type-rules) | Implicit widening, variadic common types, `DIV` vs `/`, function overload resolution, and `NOT IN` semantics |
-| [Query Syntax](/reference/sql/queries) | `SELECT`, leading `FROM`, wildcard modifiers, subscripting, `JOIN` / `ASOF JOIN`, `GROUP BY`, `WINDOW`, `QUALIFY`, `PIVOT` / `UNPIVOT`, CTEs, and subqueries |
-| [Functions Reference](/reference/sql/functions) | Built-in numeric, string/regex, temporal, conditional, `Variant`, aggregate, window, and table functions |
-| [DDL, DML & Maintenance](/reference/sql/dml-and-ddl) | `CREATE TABLE`, `INSERT [OVERWRITE]`, `COPY TO`, `REGISTER TABLE`, `DROP TABLE`, `OPTIMIZE`, and catalog introspection |
+| [Data Types & Expressions](./sql/data-types.md) | Type matrix, literals, checked overflow, casts, `TRY`, bitwise operators, and semi-structured `Variant` |
+| [SQL Type Rules](./sql/type-rules.md) | Implicit widening, variadic common types, `DIV` vs `/`, function overload resolution, and `NOT IN` semantics |
+| [Query Syntax](./sql/queries.md) | `SELECT`, leading `FROM`, wildcard modifiers, subscripting, `JOIN` / `ASOF JOIN`, `GROUP BY`, `WINDOW`, `QUALIFY`, `PIVOT` / `UNPIVOT`, CTEs, and subqueries |
+| [Functions Reference](./sql/functions.md) | Built-in numeric, string/regex, temporal, conditional, `Variant`, aggregate, window, and table functions |
+| [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `CREATE TABLE`, `INSERT [OVERWRITE]`, `COPY TO`, `REGISTER TABLE`, `DROP TABLE`, `OPTIMIZE`, and catalog introspection |
 
 ## CLI & Workspaces
 
 | Page | Covers |
 | --- | --- |
-| [CLI Reference (`goose`)](/reference/cli) | All 8 subcommands (`sql`, `serve`, `worker`, `profile`, `config`, `job`, `flock`, `workspace`), flags, `goose.toml`, output modes, exit codes, and REPL dot-commands |
-| [Workspace DSL (`Goosefile`)](/reference/workspace-dsl) | Declarative mounts, scoped secrets, session settings, and `TrustedHost` vs `RemoteUntrusted` security boundaries |
+| [CLI Reference (`goose`)](./cli.md) | All 8 subcommands (`sql`, `serve`, `worker`, `profile`, `config`, `job`, `flock`, `workspace`), flags, `goose.toml`, output modes, exit codes, and REPL dot-commands |
+| [Workspace DSL (`Goosefile`)](./workspace-dsl.md) | Declarative mounts, scoped secrets, session settings, and `TrustedHost` vs `RemoteUntrusted` security boundaries |
 
 ## Client SDKs & Embedded ABI
 
 | Page | Covers |
 | --- | --- |
-| [Python API (`pygoose`)](/reference/clients/python) | `connect`, `Database`, `Session`, `Cursor`, `QueryResult`, `RemoteSession`, `Job`, and zero-copy Arrow / DataFrame interop |
-| [C11 ABI (`goose.h`)](/reference/clients/c-abi) | All 12 `GOOSE_API` functions, `struct_size` ABI compatibility, structured JSON error reports, and Arrow C Stream ownership contracts |
+| [Python API (`pygoose`)](./clients/python.md) | `connect`, `Database`, `Session`, `Cursor`, `QueryResult`, `RemoteSession`, `Job`, and zero-copy Arrow / DataFrame interop |
+| [C11 ABI (`goose.h`)](./clients/c-abi.md) | All 12 `GOOSE_API` functions, `struct_size` ABI compatibility, structured JSON error reports, and Arrow C Stream ownership contracts |
 
 ## Storage & File Formats
 
 | Page | Covers |
 | --- | --- |
-| [Open Table & File Formats](/reference/formats/open-formats) | Parquet, Apache Iceberg (v1–v3), CSV/TSV, JSONL/NDJSON, and remote object storage URI schemes |
-| [Native `.goose` Format](/reference/formats/goose-format) | Single-file multi-table storage, supported SQL types, encodings, codecs, write profiles, and `OPTIMIZE` compaction |
+| [Open Table & File Formats](./formats/open-formats.md) | Parquet, Apache Iceberg (v1–v3), CSV/TSV, JSONL/NDJSON, and remote object storage URI schemes |
+| [Native `.goose` Format](./formats/goose-format.md) | Single-file multi-table storage, supported SQL types, encodings, codecs, write profiles, and `OPTIMIZE` compaction |
 
 ## HTTP API, Metrics & Web Console
 
 | Page | Covers |
 | --- | --- |
-| [Protocols, Metrics & Web Console](/reference/api/protocols-and-console) | `/api/v1/jobs` control and data planes, notebook storage endpoints, Prometheus `/metrics`, and the embedded Web Console |
+| [Protocols, Metrics & Web Console](./api/protocols-and-console.md) | `/api/v1/jobs` control and data planes, notebook storage endpoints, Prometheus `/metrics`, and the embedded Web Console |
 
 ## Terminology
 
 | Page | Covers |
 | --- | --- |
-| [Glossary](/reference/glossary) | Short definitions of terms used across the Guide, Reference, and Architecture docs |
+| [Glossary](./glossary.md) | Short definitions of terms used across the Guide, Reference, and Architecture docs |

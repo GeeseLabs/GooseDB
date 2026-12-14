@@ -78,6 +78,6 @@ Each `goose-flow-v0` trace records:
 - **Periodic operator rows**: Cumulative `rows_in`, `rows_out`, `bytes_in`, and `bytes_out` per plan node at each `sample_ms` tick.
 - **Worker resource rows**: Live `MemoryPool` reservations (`mem_bytes`), active on-disk spill (`disk_bytes`), cumulative remote `GET` volume (`s3_bytes_read`), buffered column prefetch (`prefetch_bytes`), `cpu_busy` utilization, and per-thread active operator IDs where supported.
 
-Open [`/benchmarks/flow`](/benchmarks/flow) in your browser and drag `trace.jsonl` onto the canvas to scrub through live operator throughput, memory pressure, and thread heat over time.
+Open [`/benchmarks/flow`](../benchmarks/flow.md) in your browser and drag `trace.jsonl` onto the canvas to scrub through live operator throughput, memory pressure, and thread heat over time.
 
-See [Observability Architecture](/architecture/observability) for trace invariants and [Operations Runbook](/guide/cluster/operations-runbook) for Prometheus `/metrics` and JSON execution logs.
+See [Observability Architecture](../architecture/observability.md) for trace invariants and [Operations Runbook](./cluster/operations-runbook.md) for Prometheus `/metrics` and JSON execution logs.
