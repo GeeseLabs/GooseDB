@@ -36,7 +36,7 @@ python3 -c 'import pygoose; print("pygoose", pygoose.version()); pygoose.sql("SE
 
 ### B. Standalone CLI (`goose`) — shell queries, local server, background jobs, profiling
 
-Installs the prebuilt SHA-256-verified binary to `~/.local/bin/goose` (override with `GOOSE_INSTALL_DIR` or pin a tag with `GOOSE_VERSION`):
+Installs the prebuilt SHA-256-verified binary to `~/.local/bin/goose` on Linux (`glibc` or auto-detected static `musl`; override with `GOOSE_LIBC=musl`) and macOS (override directory with `GOOSE_INSTALL_DIR` or pin a tag with `GOOSE_VERSION`):
 
 ```sh
 curl -fsSL https://goosedb.org/install.sh | sh

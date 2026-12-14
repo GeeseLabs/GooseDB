@@ -16,7 +16,7 @@
 # Install the prebuilt GooseDB CLI (`goose`) from GitHub Releases.
 # Usage:
 #   curl -fsSL https://goosedb.org/install.sh | sh
-#   GOOSE_VERSION=v0.1.0 GOOSE_INSTALL_DIR=/usr/local/bin sh install.sh
+#   GOOSE_VERSION=v0.1.0 GOOSE_INSTALL_DIR=/usr/local/bin GOOSE_LIBC=musl sh install.sh
 
 set -eu
 
@@ -36,15 +36,57 @@ need_cmd() {
     command -v "$1" >/dev/null 2>&1 || err "required command not found: $1"
 }
 
+detect_linux_libc() {
+    if [ -n "${GOOSE_LIBC:-}" ]; then
+        case "$GOOSE_LIBC" in
+            gnu | musl)
+                printf '%s\n' "$GOOSE_LIBC"
+                return
+                ;;
+            *)
+                err "unsupported GOOSE_LIBC='${GOOSE_LIBC}' (expected 'gnu' or 'musl')"
+                ;;
+        esac
+    fi
+
+    if [ -f /etc/alpine-release ]; then
+        printf '%s\n' "musl"
+        return
+    fi
+
+    if command -v ldd >/dev/null 2>&1; then
+        ldd_out="$(ldd --version 2>&1 || true)"
+        if printf '%s\n' "$ldd_out" | grep -qi musl; then
+            printf '%s\n' "musl"
+            return
+        fi
+        if printf '%s\n' "$ldd_out" | grep -Eqi 'glibc|gnu libc'; then
+            printf '%s\n' "gnu"
+            return
+        fi
+    fi
+
+    for loader in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+        if [ -e "$loader" ]; then
+            printf '%s\n' "musl"
+            return
+        fi
+    done
+
+    printf '%s\n' "gnu"
+}
+
 detect_target() {
     os="$(uname -s)"
     arch="$(uname -m)"
     case "${os}:${arch}" in
         Linux:x86_64 | Linux:amd64)
-            printf '%s\n' "x86_64-unknown-linux-gnu"
+            libc="$(detect_linux_libc)"
+            printf 'x86_64-unknown-linux-%s\n' "$libc"
             ;;
         Linux:aarch64 | Linux:arm64)
-            printf '%s\n' "aarch64-unknown-linux-gnu"
+            libc="$(detect_linux_libc)"
+            printf 'aarch64-unknown-linux-%s\n' "$libc"
             ;;
         Darwin:arm64 | Darwin:aarch64)
             printf '%s\n' "aarch64-apple-darwin"

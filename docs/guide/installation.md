@@ -14,7 +14,7 @@ For catalog routing and job recovery in the development version, [build the CLI 
 | Component | Distribution | Supported Platforms & Requirements | Install / Build Command |
 | --- | --- | --- | --- |
 | **Python (`pygoose`)** | PyPI prebuilt wheels | Python `3.10+`, zero Python dependencies; Linux `x86_64` & `aarch64` (`glibc >= 2.28`), macOS `14+` Apple silicon (`arm64`) | `pip install pygoose` |
-| **CLI (`goose`)** | GitHub Releases tarballs or source build (`goose-cli`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28`), macOS `14+` `arm64`; source requires Rust `1.98.0+` | Download `goose-<tag>-<target>.tar.gz` or `cargo build --locked --release -p goose-cli` |
+| **CLI (`goose`)** | GitHub Releases tarballs or source build (`goose-cli`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28` or static `musl`), macOS `14+` `arm64`; source requires Rust `1.98.0+` | `curl -fsSL https://goosedb.org/install.sh \| sh` or download `goose-<tag>-<target>.tar.gz` |
 | **Coordinator & Worker Cluster** | GHCR multi-arch image or Docker Compose (`deploy/compose.yaml`) | Linux `amd64`/`arm64` containers; Docker Engine with Compose plugin | `docker pull ghcr.io/geeselabs/goosedb:<tag>` or `docker compose -f deploy/compose.yaml up --build` |
 | **Rust & C11 ABI (`goose.h`)** | GitHub Releases C SDK tarballs or source build (`goose-dataframe`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28`), macOS `14+` `arm64`; source requires Rust `1.98.0+` or Docker | Download `libgoose_dataframe-<tag>-<target>.tar.gz` or `cargo build --locked --release -p goose-dataframe` |
 | **TypeScript HTTP Client** | In-repository module (`sdks/typescript`) | Node.js `24+` (zero npm runtime dependencies) | Import `sdks/typescript/goose.ts` from checkout |
@@ -37,7 +37,17 @@ On platforms without a prebuilt native wheel, `pygoose` can still connect to rem
 
 ## 2. `goose` CLI (Prebuilt Binaries or Source)
 
-Tagged releases publish prebuilt `goose-<tag>-<target>.tar.gz` archives with `SHA256SUMS` on [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) for `x86_64-unknown-linux-gnu` (`glibc >= 2.28`), `aarch64-unknown-linux-gnu` (`glibc >= 2.28`), and `aarch64-apple-darwin` (macOS 14+). Extract `goose` onto your `PATH` and verify with `goose --version`.
+Tagged releases publish prebuilt `goose-<tag>-<target>.tar.gz` archives with `SHA256SUMS` on [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) for:
+
+- Linux `glibc >= 2.28`: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
+- Linux static `musl` (zero shared library dependencies, for Alpine/containers/older distros): `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`
+- macOS 14+ Apple silicon: `aarch64-apple-darwin`
+
+Install the SHA-256-verified binary into `~/.local/bin` (auto-detecting `musl` on Alpine, or forcing it with `GOOSE_LIBC=musl`):
+
+```sh
+curl -fsSL https://goosedb.org/install.sh | sh
+```
 
 To build the `goose` binary from source (requires **Rust 1.98.0 or newer**):
 

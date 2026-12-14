@@ -10,8 +10,8 @@ description: GooseDB 安装与源码构建指南，涵盖 pygoose Python 包、g
 | 目标组件 | 获取方式 | 环境要求 |
 | --- | --- | --- |
 | **Python（`pygoose`）** | `pip install pygoose`（PyPI 预编译 Wheel） | `Python 3.10+`，零第三方 Python 依赖 |
-| **`goose` CLI** | [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 预编译包或源码 `cargo build --locked --release -p goose-cli` | Linux `x86_64`/`aarch64`（`glibc >= 2.28`）、macOS `14+` `arm64`；源码构建需 `Rust 1.98.0+` |
-| **C11 库与头文件（`goose.h`）** | GitHub Releases C SDK 预编译包、源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | 预编译包同上；源码构建需 `Rust 1.98.0+` 或 Docker |
+| **`goose` CLI** | 一键安装脚本、[GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 预编译包或源码 `cargo build --locked --release -p goose-cli` | Linux `x86_64`/`aarch64`（`glibc >= 2.28` 或静态 `musl`）、macOS `14+` `arm64`；源码构建需 `Rust 1.98.0+` |
+| **C11 库与头文件（`goose.h`）** | GitHub Releases C SDK 预编译包、源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | Linux `glibc`、macOS `arm64`；源码构建需 `Rust 1.98.0+` 或 Docker |
 | **容器镜像与本地集群** | `ghcr.io/geeselabs/goosedb:<tag>` 多架构镜像或 `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose（`linux/amd64`, `linux/arm64`） |
 | **TypeScript 与 Go 远程客户端** | 从源码仓库 `sdks/typescript` 与 `sdks/go` 引用 | `Node.js 24+` 或 `Go 1.22+` |
 
@@ -37,10 +37,19 @@ python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)"
 
 ## `goose` CLI 与 C11 库（预编译包或源码编译）
 
-每个正式版本都会在 [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 发布预编译压缩包与 `SHA256SUMS`（覆盖 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（`glibc >= 2.28`）与 `aarch64-apple-darwin`（macOS 14+））：
+每个正式版本都会在 [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 发布预编译压缩包与 `SHA256SUMS`：
 
-- CLI 二进制包：`goose-<tag>-<target>.tar.gz`（解压后将 `goose` 放入 `PATH` 即可）
-- C11 SDK 包：`libgoose_dataframe-<tag>-<target>.tar.gz`（包含 `lib/libgoose_dataframe.{so,dylib}`、`lib/libgoose_dataframe.a` 与 `include/goose.h`）
+- CLI 二进制包：
+  - Linux `glibc >= 2.28`：`goose-<tag>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz`
+  - Linux 静态 `musl`（零动态库依赖，适配 Alpine / 极简容器 / 旧版 Linux）：`goose-<tag>-{x86_64,aarch64}-unknown-linux-musl.tar.gz`
+  - macOS 14+ Apple Silicon：`goose-<tag>-aarch64-apple-darwin.tar.gz`
+- C11 SDK 包：`libgoose_dataframe-<tag>-<target>.tar.gz`（含 `lib/libgoose_dataframe.{so,dylib}`、`lib/libgoose_dataframe.a` 与 `include/goose.h`）
+
+在 Linux 和 macOS 上可直接运行安装脚本（自动识别 Alpine `musl`，也可通过 `GOOSE_LIBC=musl` 强制拉取静态版）：
+
+```sh
+curl -fsSL https://goosedb.org/install.sh | sh
+```
 
 如需从源码编译，GooseDB 工作区要求 **`Rust 1.98.0+`**（Rust 2024 Edition）。编译生成的 `goose` 可执行文件没有外部运行时依赖。
 
