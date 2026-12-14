@@ -556,6 +556,190 @@ fn estimate_sources() -> (tempfile::TempDir, ParquetTableSource, IcebergTableSou
 }
 
 #[test]
+fn parquet_replay_follows_storage_and_column_statistics() {
+    use crate::object_store::request_log::RequestLogStore;
+
+    let (_dir, _, local) = estimate_sources();
+    let open = |store| {
+        IcebergTableSource::open_with_store(
+            "t",
+            local.metadata_location.as_deref().unwrap(),
+            None,
+            store,
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let replay = open(Arc::new(crate::LocalFileStore::default()));
+    let remote = open(Arc::new(RequestLogStore::wrapping(Arc::new(
+        crate::LocalFileStore::default(),
+    ))));
+    for (source, local) in [(&local, true), (&replay, true), (&remote, false)] {
+        assert_eq!(source.host_page_cache(), local);
+        let (splits, _) = source.plan_morsels(Some(&[2, 0, 1]), &[], 1024).unwrap();
+        let first = &splits[0];
+        assert_eq!(source.replayable_integer_bounds(first, 0), None);
+        assert_eq!(
+            source.replayable_integer_bounds(first, 1),
+            local.then_some((0, 3))
+        );
+        assert_eq!(source.replayable_integer_bounds(first, 2), None);
+        assert_eq!(source.replayable_integer_bounds(first, 3), None);
+        assert_eq!(source.scan_tail_rows(first), 0);
+    }
+}
+
+#[test]
+fn parquet_tail_preserves_unread_rows_bounds_and_deletes() {
+    use parquet::data_type::Int32Type;
+    use parquet::data_type::Int64Type;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    use super::deletes::EqKeyValue;
+    use super::deletes::EqualityDeleteSet;
+    use super::deletes::bind_equality_deletes;
+    use crate::table_source::IoMorsel;
+
+    for evolved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fields = vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("key", DataType::Int64, false),
+        ];
+        if evolved {
+            fields.push(Field::new("added", DataType::Int64, true));
+        }
+        let schema = Schema::new(fields);
+        let values = (0..128).map(ScalarValue::Int64).collect::<Vec<_>>();
+        let ids = Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap());
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![ids; schema.len()]).unwrap();
+        IcebergTableWriter::write_table(
+            dir.path(),
+            &schema,
+            &[batch],
+            None,
+            64,
+            &[(0, vec![95, 96])],
+        )
+        .unwrap();
+
+        // Keep the field IDs, but give the older file a different order, name and width.
+        let physical = if evolved {
+            "message r { REQUIRED INT64 old_key = 2; REQUIRED INT32 old_id = 1; }"
+        } else {
+            "message r { REQUIRED INT64 id = 1; REQUIRED INT64 old_key = 2; }"
+        };
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(8)
+            .set_write_batch_size(8)
+            .build();
+        let mut writer = SerializedFileWriter::new(
+            std::fs::File::create(dir.path().join("data/part-00000.parquet")).unwrap(),
+            Arc::new(parse_message_type(physical).unwrap()),
+            Arc::new(props),
+        )
+        .unwrap();
+        for start in [0, 64] {
+            let mut group = writer.next_row_group().unwrap();
+            let ids = (start..start + 64).collect::<Vec<i32>>();
+            for column in 0..2 {
+                let mut col = group.next_column().unwrap().unwrap();
+                if evolved && column == 1 {
+                    col.typed::<Int32Type>()
+                        .write_batch(&ids, None, None)
+                        .unwrap();
+                } else {
+                    let offset = if evolved || column == 1 { 1000 } else { 0 };
+                    let data = ids
+                        .iter()
+                        .map(|&i| i64::from(i) + offset)
+                        .collect::<Vec<_>>();
+                    col.typed::<Int64Type>()
+                        .write_batch(&data, None, None)
+                        .unwrap();
+                }
+                col.close().unwrap();
+            }
+            group.close().unwrap();
+        }
+        writer.close().unwrap();
+        let source = IcebergTableSource::open("t", dir.path(), None).unwrap();
+        let (keys, _) = source.plan_morsels(Some(&[1]), &[], 64).unwrap();
+        assert_eq!(
+            source.replayable_integer_bounds(&keys[1], 0),
+            Some((1064, 1127))
+        );
+        let projection = if evolved { &[2, 0][..] } else { &[0][..] };
+        let (splits, _) = source.plan_morsels(Some(projection), &[], 23).unwrap();
+        // The second range of the second group starts 23 rows into that group.
+        let mut split = splits[4].clone();
+        if evolved {
+            let mut adapted = split
+                .downcast_custom::<super::IcebergAdaptedMorsel>()
+                .unwrap()
+                .clone();
+            let deletes = Arc::new(vec![Arc::new(EqualityDeleteSet {
+                equality_ids: vec![2],
+                deleted_keys: [1090, 1100]
+                    .map(|k| vec![EqKeyValue::Int64(k)])
+                    .into_iter()
+                    .collect(),
+            })]);
+            adapted.eq_deletes =
+                Arc::new(bind_equality_deletes(&source, Some(&deletes)).unwrap().2);
+            split = IoMorsel::custom(adapted);
+            assert_eq!(source.replayable_integer_bounds(&split, 0), None);
+        } else {
+            assert!(split.downcast_custom::<crate::ParquetMorsel>().is_some());
+        }
+        let id = projection.len() - 1;
+        assert_eq!(
+            source.replayable_integer_bounds(&split, id),
+            Some((64, 127))
+        );
+        assert_eq!(source.scan_tail_rows(&split), 23);
+        assert!(source.split_scan_tail(&split, 10).unwrap().is_none());
+        let (left, right) = source.split_scan_tail(&split, 8).unwrap().unwrap();
+        assert_eq!((left.estimated_rows(), right.estimated_rows()), (9, 14));
+        // Split children (including fast-path PlannedParquetMorsel) retain replay bounds
+        // and recursive tail splitting.
+        assert_eq!(
+            source.replayable_integer_bounds(&right, id),
+            Some((64, 127))
+        );
+        assert_eq!(source.scan_tail_rows(&right), 14);
+        let (r_left, r_right) = source.split_scan_tail(&right, 4).unwrap().unwrap();
+        assert_eq!(
+            r_left.estimated_rows() + r_right.estimated_rows(),
+            right.estimated_rows()
+        );
+        let read = |m: &IoMorsel| {
+            source
+                .read_morsel(m, 3)
+                .unwrap()
+                .into_iter()
+                .flat_map(|b| b.active_indices().map(|r| b.get_row(r)).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let mut rows = read(&left);
+        rows.extend(read(&r_left));
+        rows.extend(read(&r_right));
+        assert_eq!(rows, read(&split));
+        assert_eq!(
+            rows.iter().map(|row| row[id].clone()).collect::<Vec<_>>(),
+            (87..110)
+                .filter(|i| !matches!(i, 95 | 96))
+                .filter(|i| !evolved || !matches!(i, 90 | 100))
+                .map(ScalarValue::Int64)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn same_file_row_and_column_estimates() {
     use ScalarValue::Int64;
     use ScalarValue::Utf8;
