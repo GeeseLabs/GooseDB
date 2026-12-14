@@ -1776,7 +1776,7 @@ fn opaque_retry_can_hide_the_only_equality() {
 }
 
 #[test]
-fn nested_bridges_are_priced_inside_out() {
+fn nested_bridges_are_priced_independently() {
     use crate::test_utils::MockStats;
     use crate::test_utils::filter;
     use crate::test_utils::inner_join;
@@ -1825,7 +1825,7 @@ fn nested_bridges_are_priced_inside_out() {
         );
         assert_eq!(
             report.matches("opaque bridge baseline").count(),
-            2,
+            3,
             "{report}"
         );
         assert_subtree(&out, &filter(cross(db.clone(), left), predicate.clone()));
@@ -1913,4 +1913,196 @@ fn admission_cannot_use_a_delay_without_a_baseline() {
     let report = trace.into_inner().text;
     assert!(out.is_none(), "{report}");
     assert!(report.contains("missing bridge baseline"), "{report}");
+}
+
+/// Model a search by protection mask. Addresses only identify the three
+/// synthetic bridge nodes, and the input order must never affect prices.
+fn bridge_table(initial: (u32, u8), mut trial: impl FnMut(u8) -> Option<(u32, u8)>) -> Option<f64> {
+    let nodes = ["a", "b", "c"].map(|name| crate::test_utils::scan(name, &[name]));
+    let candidate = |mask: u8| Candidate {
+        plan: nodes[0].clone(),
+        guard_cost: true,
+        delayed: nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, node)| std::ptr::from_ref(node))
+            .collect(),
+        unknown: PlanNodes::new(),
+    };
+    let mut seen = HashSet::new();
+    select_bridges(candidate(initial.1), f64::from(initial.0), |protected| {
+        let mut mask = 0;
+        for (i, node) in nodes.iter().enumerate() {
+            if protected.contains(&std::ptr::from_ref(node)) {
+                mask |= 1 << i;
+            }
+        }
+        assert!(seen.insert(mask), "duplicate protection mask {mask}");
+        Ok(trial(mask).map(|(cost, delays)| (candidate(delays), f64::from(cost))))
+    })
+    .unwrap()
+    .map(|(_, cost)| cost)
+}
+
+#[test]
+fn reintroduced_delay_requires_a_baseline_for_the_new_winner() {
+    let mut visited = Vec::new();
+    let result = bridge_table((100, 0b111), |mask| {
+        visited.push(mask);
+        match mask {
+            0b001 => Some((90, 0b100)),
+            0b101 => Some((80, 0b010)),
+            _ => None,
+        }
+    });
+    assert!(visited.contains(&0b101));
+    assert!(result.is_none());
+}
+
+#[test]
+fn sibling_protection_can_win_only_in_combination() {
+    for initial in [100, 120] {
+        assert_eq!(
+            bridge_table((initial, 0b11), |mask| match mask {
+                0b01 => Some((110, 0b10)),
+                0b10 => Some((80, 0b01)),
+                0b11 => Some((60, 0)),
+                _ => unreachable!(),
+            }),
+            Some(60.)
+        );
+    }
+}
+
+#[test]
+fn cheaper_sibling_reopens_an_earlier_protection() {
+    // A alone loses. After B wins, A+B beats both B and full protection.
+    assert_eq!(
+        bridge_table((100, 0b111), |mask| match mask {
+            0b001 => Some((110, 0b110)),
+            0b010 => Some((80, 0b101)),
+            0b011 => Some((60, 0b100)),
+            0b111 => Some((90, 0)),
+            _ => None,
+        }),
+        Some(60.)
+    );
+}
+
+#[test]
+fn sibling_bridges_keep_both_selective_products() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::filter;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+    let n = 10_000;
+    let stats = MockStats::rows([("a", n), ("b", n), ("c", 1), ("d", 1)])
+        .with_ndvs([("a", "ak", 1), ("b", "bk", 1)]);
+    let ac = filter(
+        join(
+            scan("a", &["ak", "ax"]),
+            scan("c", &["ct"]),
+            JoinType::Cross,
+            vec![],
+            None,
+        ),
+        col("ax").lt(col("ct")),
+    );
+    let bd = filter(
+        join(
+            scan("b", &["bk", "bx"]),
+            scan("d", &["dt"]),
+            JoinType::Cross,
+            vec![],
+            None,
+        ),
+        col("bx").lt(col("dt")),
+    );
+    let root = inner_join(ac.clone(), bd.clone(), vec![(col("ak"), col("bk"))]);
+    let trace = RefCell::new(JoinTrace::default());
+    let (out, _) = JoinReorder::LOCAL
+        .search(root.clone(), Some(&stats), Some(&trace))
+        .unwrap();
+    let report = trace.into_inner().text;
+    assert_eq!(out.schema(), root.schema());
+    assert_subtree(&out, &ac);
+    assert_subtree(&out, &bd);
+    assert_eq!(
+        report.matches("opaque bridge baseline nodes=2").count(),
+        1,
+        "{report}"
+    );
+}
+
+#[test]
+fn rejected_products_visit_each_projected_input_once() {
+    use goose_ir::lit;
+
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::project;
+    use crate::test_utils::scan;
+
+    struct Visits(AtomicUsize);
+    impl StatisticsProvider for Visits {
+        fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+            assert!(self.0.fetch_add(1, Ordering::Relaxed) < 5000);
+            Some(TableStatistics {
+                num_rows: Some(Estimate::Exact {
+                    value: if table == "x" { 100 } else { 1 },
+                    source: Provenance::Catalog,
+                }),
+                ..Default::default()
+            })
+        }
+
+        fn column_distinct_count(&self, _: &str, _: &str) -> Option<u64> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+    let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
+    let optimize = |depth: usize, change: bool| {
+        let mut plan = scan("x", &["x"]);
+        let pr = inner_join(
+            scan("p", &["p"]),
+            scan("r", &["r"]),
+            vec![(col("p"), col("r"))],
+        );
+        if change {
+            plan = inner_join(
+                cross(scan("p", &["p"]), plan),
+                scan("r", &["r"]),
+                vec![(col("p"), col("r"))],
+            );
+        }
+        for i in 0..depth {
+            let ab = inner_join(
+                scan(&format!("a{i}"), &["ak"]),
+                scan(&format!("b{i}"), &["bk"]),
+                vec![(col("ak"), col("bk"))],
+            );
+            plan = cross(ab, project(plan, vec![lit(1_i64).alias("dummy")]));
+        }
+        let stats = Visits(AtomicUsize::new(0));
+        let trace = RefCell::new(JoinTrace::default());
+        let (out, changed) = JoinReorder::LOCAL
+            .search(plan.clone(), Some(&stats), Some(&trace))
+            .unwrap();
+        assert_eq!(out.schema(), plan.schema());
+        assert_eq!(changed, change);
+        if change {
+            assert_subtree(&out, &pr);
+        }
+        let report = trace.into_inner().text;
+        assert_eq!(report.matches("accepted=false").count(), depth, "{report}");
+        stats.0.load(Ordering::Relaxed)
+    };
+    for change in [false, true] {
+        let short = optimize(10, change);
+        let long = optimize(20, change);
+        assert!(long <= 2 * short, "{short} -> {long} statistics lookups");
+    }
 }

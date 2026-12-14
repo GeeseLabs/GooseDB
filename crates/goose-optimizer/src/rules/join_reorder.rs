@@ -19,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
@@ -45,6 +46,7 @@ use goose_ir::stats::cardinality::foreign_key_overlap;
 use goose_ir::stats::cardinality::key_domain;
 use goose_ir::stats::cardinality::key_range;
 use goose_ir::stats::cardinality::price_join_uncertainty;
+use goose_ir::stats::cardinality::source_column;
 use goose_ir::stats::cardinality::uncertain_join;
 use goose_ir::stats::estimate_join_cardinality_with_ndvs;
 use goose_ir::stats::estimate_predicate_selectivity;
@@ -138,6 +140,105 @@ impl JoinReorder {
     }
 }
 
+/// Costing a parent walks the joins inside its opaque inputs again. Share
+/// source metadata for one search, including negative answers. The two kinds
+/// of distinct estimates can differ for nullable join keys.
+struct PricingStats<'a> {
+    source: &'a dyn StatisticsProvider,
+    tables: HashMap<String, TableEstimates>,
+}
+
+#[derive(Default)]
+struct TableEstimates {
+    stats: OnceLock<Option<goose_ir::TableStatistics>>,
+    keys: HashMap<String, KeyEstimates>,
+}
+
+#[derive(Default)]
+struct KeyEstimates {
+    distinct: OnceLock<Option<Estimate<u64>>>,
+    matching: OnceLock<Option<Estimate<u64>>>,
+}
+
+impl<'a> PricingStats<'a> {
+    fn new(source: &'a dyn StatisticsProvider, plan: &LogicalPlan) -> Self {
+        // Reserve only join keys. Discovering a key must never read the source.
+        let mut tables = HashMap::<String, TableEstimates>::new();
+        let Ok(()) = plan.try_visit(&mut |node| {
+            if let LogicalPlan::Join {
+                left, right, on, ..
+            } = node
+            {
+                for (l, r) in on {
+                    for (input, key) in [(left, l), (right, r)] {
+                        if let Some((table, col)) = source_column(input, key) {
+                            tables
+                                .entry(table.to_owned())
+                                .or_default()
+                                .keys
+                                .entry(col)
+                                .or_default();
+                        }
+                    }
+                }
+            } else if let LogicalPlan::TableScan(scan) = node {
+                tables.entry(scan.table_name.clone()).or_default();
+            }
+            Ok::<_, std::convert::Infallible>(())
+        });
+        Self { source, tables }
+    }
+
+    fn key(&self, table: &str, col: &str) -> Option<&KeyEstimates> {
+        self.tables.get(table)?.keys.get(col)
+    }
+}
+
+impl StatisticsProvider for PricingStats<'_> {
+    fn table_stats(&self, table: &str) -> Option<goose_ir::TableStatistics> {
+        let read = || self.source.table_stats(table);
+        self.tables
+            .get(table)
+            .map_or_else(read, |t| t.stats.get_or_init(read).clone())
+    }
+
+    fn distinct_estimate(&self, table: &str, col: &str) -> Option<Estimate<u64>> {
+        let read = || self.source.distinct_estimate(table, col);
+        self.key(table, col)
+            .map_or_else(read, |k| *k.distinct.get_or_init(read))
+    }
+
+    fn equi_join_distinct_estimate(&self, table: &str, col: &str) -> Option<Estimate<u64>> {
+        let read = || self.source.equi_join_distinct_estimate(table, col);
+        self.key(table, col)
+            .map_or_else(read, |k| *k.matching.get_or_init(read))
+    }
+
+    fn column_stats(&self, table: &str, col: &str) -> Option<goose_ir::ColumnStatistics> {
+        self.source.column_stats(table, col)
+    }
+
+    fn column_distinct_count(&self, table: &str, col: &str) -> Option<u64> {
+        self.source.column_distinct_count(table, col)
+    }
+
+    fn integer_bounds(&self, table: &str, col: &str) -> Option<(i128, i128)> {
+        self.source.integer_bounds(table, col)
+    }
+
+    fn equality_rows(&self, table: &str, col: &str, value: &goose_ir::ScalarValue) -> Option<f64> {
+        self.source.equality_rows(table, col, value)
+    }
+
+    fn sampled_selectivity(&self, table: &str, filters: &[Expr]) -> Option<f64> {
+        self.source.sampled_selectivity(table, filters)
+    }
+
+    fn ignored_statistics(&self, table: &str) -> Vec<&'static str> {
+        self.source.ignored_statistics(table)
+    }
+}
+
 impl JoinReorder {
     pub(crate) const NAME: &'static str = "JoinReorder";
 
@@ -147,10 +248,11 @@ impl JoinReorder {
         stats: Option<&dyn StatisticsProvider>,
         trace: Option<&std::cell::RefCell<JoinTrace>>,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let cached = stats.map(|source| PricingStats::new(source, &plan));
         let result = reorder(
             plan,
             Context {
-                stats,
+                stats: cached.as_ref().map(|s| s as &dyn StatisticsProvider),
                 pool: *self,
                 admission: false,
                 trace,
@@ -414,7 +516,14 @@ fn reorder(
         LogicalPlan::Join {
             join_type: JoinType::Inner | JoinType::Cross,
             ..
-        } => reorder_component(plan, cx, cte_plans, cte_ests, desired),
+        } => reorder_component(
+            plan,
+            cx,
+            cte_plans,
+            cte_ests,
+            desired,
+            &mut VisitedLeaves::new(),
+        ),
         LogicalPlan::Join {
             left,
             right,
@@ -1061,17 +1170,93 @@ struct Candidate {
     unknown: PlanNodes,
 }
 
-type OptimizedLeaves = HashMap<*const LogicalPlan, LogicalPlan>;
+/// Each winner must justify all its delays against its own alternatives.
+/// Protection only grows, so an adopted trial can never be requested again.
+fn select_bridges(
+    mut best: Candidate,
+    mut work: f64,
+    mut search: impl FnMut(&PlanNodes) -> Result<Option<(Candidate, f64)>, goose_ir::IrError>,
+) -> Result<Option<(Candidate, f64)>, goose_ir::IrError> {
+    let mut protected = PlanNodes::new();
+    let mut memo = HashMap::new();
+    while !best.delayed.is_empty() {
+        // Unknown delays are also in delayed. Price their joint protection as
+        // well when it differs from the individual and fully protected trials.
+        let mut trials = best.delayed.iter().map(|&b| vec![b]).collect::<Vec<_>>();
+        if best.unknown.len() > 1 && best.unknown.len() < best.delayed.len() {
+            trials.push(best.unknown.iter().copied().collect());
+        }
+        if best.delayed.len() > 1 {
+            trials.push(best.delayed.clone());
+        }
+        let mut missing = false;
+        let mut winner = None;
+        // An unmeasured delay is never a valid winner. Resolve it before
+        // comparing work, then prefer more protection on an exact cost tie.
+        let mut rank = (
+            best.unknown.len(),
+            work,
+            std::cmp::Reverse(protected.len()),
+            best.delayed.len(),
+        );
+        for mut key in trials {
+            let individual = key.len() == 1;
+            key.extend(&protected);
+            key.sort_unstable();
+            debug_assert!(key.len() > protected.len() && key.is_sorted_by(|a, b| a < b));
+            let trial = match memo.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(search(&key.iter().copied().collect())?)
+                }
+            };
+            let Some((candidate, cost)) = trial else {
+                missing |= individual;
+                continue;
+            };
+            if !candidate.unknown.is_empty()
+                && (!candidate.unknown.is_subset(&best.unknown)
+                    || candidate.unknown.len() >= best.unknown.len())
+            {
+                missing |= individual;
+                continue;
+            }
+            let next = (
+                candidate.unknown.len(),
+                *cost,
+                std::cmp::Reverse(key.len()),
+                candidate.delayed.len(),
+            );
+            if next < rank {
+                rank = next;
+                winner = Some(key);
+            }
+        }
+        let Some(key) = winner else {
+            if missing || !best.unknown.is_empty() {
+                return Ok(None);
+            }
+            break;
+        };
+        (best, work) = memo.remove(&key).flatten().expect("priced bridge trial");
+        protected = key.into_iter().collect();
+    }
+    debug_assert!(best.unknown.is_empty());
+    Ok(Some((best, work)))
+}
+
+/// None records a visited, unchanged leaf. Its original tree remains available.
+type VisitedLeaves = HashMap<*const LogicalPlan, Option<LogicalPlan>>;
 
 /// A protected join can contain several independently optimized inputs.
 /// Match against the borrowed tree before cloning any of its children.
 #[stacksafe::stacksafe]
 fn graft_optimized_leaves(
     plan: &LogicalPlan,
-    optimized: &OptimizedLeaves,
+    optimized: &VisitedLeaves,
 ) -> Result<LogicalPlan, goose_ir::IrError> {
     if let Some(replacement) = optimized.get(&std::ptr::from_ref(plan)) {
-        return Ok(replacement.clone());
+        return Ok(replacement.as_ref().unwrap_or(plan).clone());
     }
     if optimized.is_empty()
         || !matches!(
@@ -1089,114 +1274,100 @@ fn graft_optimized_leaves(
     )
 }
 
+/// Check each boxed child before taking it out of its original allocation.
+/// Intermediate joins still get their own search with the same leaf cache.
+#[stacksafe::stacksafe]
+fn abandon(
+    mut plan: LogicalPlan,
+    cx: Context,
+    cte_plans: &HashMap<u64, &LogicalPlan>,
+    cte_ests: &HashMap<u64, RowEstimate>,
+    visited: &mut VisitedLeaves,
+) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    if cx.admission {
+        return Ok(Transformed::no(plan));
+    }
+    let mut transformed = false;
+    plan.try_for_each_child_mut(|child| {
+        if let Some(cached) = visited.remove(&std::ptr::from_ref(child)) {
+            if let Some(replacement) = cached {
+                *child = replacement;
+                transformed = true;
+            }
+        } else {
+            let result = match child {
+                LogicalPlan::Join {
+                    join_type: JoinType::Inner | JoinType::Cross,
+                    ..
+                } => reorder_component(child.take(), cx, cte_plans, cte_ests, &[], visited)?,
+                LogicalPlan::Filter { .. } | LogicalPlan::Project { .. } => {
+                    abandon(child.take(), cx, cte_plans, cte_ests, visited)?
+                }
+                _ => reorder(child.take(), cx, cte_plans, cte_ests, &[])?,
+            };
+            transformed |= result.transformed;
+            *child = result.data;
+        }
+        Ok::<_, goose_ir::IrError>(())
+    })?;
+    Ok(Transformed {
+        data: plan,
+        transformed,
+    })
+}
+
 fn reorder_component(
     orig_plan: LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
     desired: &[ColumnKey],
+    visited: &mut VisitedLeaves,
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
     use std::fmt::Write;
-    let abandon = |plan| {
-        if cx.admission {
-            return Ok(Transformed::no(plan));
-        }
-        map_plan_children(plan, |child| reorder(child, cx, cte_plans, cte_ests, &[]))
+    let mut search = |opaque: &PlanNodes| {
+        region_candidate(
+            &orig_plan, cx, cte_plans, cte_ests, desired, opaque, visited,
+        )
     };
-    let mut optimized = OptimizedLeaves::new();
-    let search = |opaque: &PlanNodes, leaves: &mut OptimizedLeaves| {
-        region_candidate(&orig_plan, cx, cte_plans, cte_ests, desired, opaque, leaves)
-    };
-    let Some(mut best) = search(&PlanNodes::new(), &mut optimized)? else {
-        return abandon(orig_plan);
+    let Some(mut best) = search(&PlanNodes::new())? else {
+        return abandon(orig_plan, cx, cte_plans, cte_ests, visited);
     };
     if best.guard_cost {
         let work = |p: &LogicalPlan| join_plan_cost(p, cx.stats, cte_plans, cte_ests).work;
-        let original = if optimized.is_empty() {
-            work(&orig_plan)
-        } else {
-            work(&graft_optimized_leaves(&orig_plan, &optimized)?)
-        };
-        let delayed = best.delayed.clone();
-        let mut protected = std::mem::take(&mut best.unknown);
-        let mut retry = |nodes: &PlanNodes| {
+        let flat = work(&best.plan);
+        let flat_delays = best.delayed.clone();
+        let Some((selected, candidate)) = select_bridges(best, flat, |nodes| {
             cx.report(|out| writeln!(out, "opaque bridge baseline nodes={}", nodes.len()).unwrap());
-            let trial = search(nodes, &mut optimized)?;
-            // Other original delays are priced separately. A new delay has
-            // no baseline, and an unmeasured one cannot be justified by cost.
-            Ok::<_, goose_ir::IrError>(
-                trial.filter(|c| {
-                    c.unknown.is_empty() && c.delayed.iter().all(|b| delayed.contains(b))
-                }),
-            )
+            Ok(search(nodes)?.map(|trial| {
+                let cost = work(&trial.plan);
+                (trial, cost)
+            }))
+        })?
+        else {
+            cx.report(|out| writeln!(out, "join retained reason=missing bridge baseline").unwrap());
+            return abandon(orig_plan, cx, cte_plans, cte_ests, visited);
         };
-
-        // For unknown fanout, retain at least those bridges. Also price the
-        // fully protected alternative once, even if the partial retry fails.
-        let mixed = !protected.is_empty() && protected.len() < delayed.len();
-        let mut all = None;
-        if !protected.is_empty() {
-            let partial = retry(&protected)?;
-            if mixed {
-                all = retry(&delayed.iter().copied().collect())?;
-            }
-            if let Some(valid) = partial {
-                best = valid;
-            } else if let Some(full) = all.take() {
-                best = full;
-                protected.extend(&delayed);
-            } else {
-                return abandon(orig_plan);
-            }
-        }
-        let mut candidate = work(&best.plan);
-        // Postorder gives each inner bridge its own comparison before its
-        // parent can hide it. Keep successful protections for later trials.
-        for &node in &delayed {
-            if !protected.insert(node) {
-                continue;
-            }
-            let trial = if mixed && protected.len() == delayed.len() {
-                all.take()
-            } else {
-                retry(&protected)?
-            };
-            let Some(trial) = trial else {
-                if best.delayed.contains(&node) {
-                    cx.report(|out| {
-                        writeln!(out, "join retained reason=missing bridge baseline").unwrap()
-                    });
-                    return abandon(orig_plan);
-                }
-                protected.remove(&node);
-                continue;
-            };
-            let baseline = work(&trial.plan);
-            let prefer_opaque = baseline <= candidate;
-            cx.report(|out| {
-                let winner = if prefer_opaque { "opaque" } else { "flattened" };
-                writeln!(
-                    out,
-                    "bridge work flattened={candidate} opaque={baseline} preferred={winner}"
-                )
-                .unwrap()
-            });
-            if prefer_opaque {
-                best = trial;
-                candidate = baseline;
-            } else {
-                protected.remove(&node);
-            }
-        }
-        if let Some(full) = all {
-            let baseline = work(&full.plan);
-            if baseline <= candidate {
-                best = full;
-                candidate = baseline;
-            }
-        }
+        best = selected;
+        let original = if visited.values().any(Option::is_some) {
+            work(&graft_optimized_leaves(&orig_plan, visited)?)
+        } else {
+            work(&orig_plan)
+        };
         let accepted = candidate < original;
         cx.report(|out| {
+            if !flat_delays.is_empty() {
+                let winner = if best.delayed == flat_delays {
+                    "flattened"
+                } else {
+                    "opaque"
+                };
+                writeln!(
+                    out,
+                    "bridge work flattened={flat} selected={candidate} preferred={winner}"
+                )
+                .unwrap();
+            }
             writeln!(
                 out,
                 "join work original={original} candidate={candidate} accepted={accepted}"
@@ -1204,7 +1375,7 @@ fn reorder_component(
             .unwrap()
         });
         if !accepted {
-            return abandon(orig_plan);
+            return abandon(orig_plan, cx, cte_plans, cte_ests, visited);
         }
     }
     Ok(Transformed {
@@ -1220,7 +1391,7 @@ fn region_candidate(
     cte_ests: &HashMap<u64, RowEstimate>,
     desired: &[ColumnKey],
     opaque: &PlanNodes,
-    optimized: &mut OptimizedLeaves,
+    optimized: &mut VisitedLeaves,
 ) -> Result<Option<Candidate>, goose_ir::IrError> {
     use std::fmt::Write;
     let stats = cx.stats;
@@ -1453,15 +1624,13 @@ fn region_candidate(
             .map(|&i| {
                 let leaf = leaf_refs[i];
                 let node = std::ptr::from_ref(leaf);
-                if !opaque.is_empty() {
-                    // Never re-enter reorder on a protected subtree. Reuse
-                    // independent child improvements from the first search.
+                // Both a protected subtree and an independently retried
+                // child can include leaves from an earlier search.
+                if !opaque.is_empty() || optimized.contains_key(&node) {
                     return graft_optimized_leaves(leaf, optimized);
                 }
                 let child = reorder(leaf.clone(), cx, cte_plans, cte_ests, &[])?;
-                if child.transformed && guard_cost {
-                    optimized.insert(node, child.data.clone());
-                }
+                optimized.insert(node, child.transformed.then(|| child.data.clone()));
                 Ok::<_, goose_ir::IrError>(child.data)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1492,7 +1661,7 @@ fn region_candidate(
             .collect::<Vec<_>>();
         let plan = tree.build(&mut available, &edges, &mut filters).0;
         let rows = if disconnected {
-            estimate_with_evidence(&plan, stats, cte_ests, |id| cte_plans.get(&id).copied())
+            estimate_with_evidence(&plan, cx.stats, cte_ests, |id| cte_plans.get(&id).copied())
                 .cardinality()
                 .est_rows
         } else {
