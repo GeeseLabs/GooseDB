@@ -28,6 +28,9 @@ extend-exclude = [
   "/crates/goose-control/tests/it/auth_vectors.json",
   # Benchmark SQL kept byte-identical to what ran (TPC-DS spells `asceding`, state code `ND`).
   "/docs/.vitepress/theme/components/blog/data/perfSql.ts",
+  # Extracted TPC-H/TPC-DS Parquet column stats and SQL/plan snapshots contain upstream benchmark strings.
+  "/tests/optimizer/real_stats/*.json",
+  "/tests/optimizer/real_stats/*.snap",
 ]
 ignore-hidden = false
 
