@@ -878,7 +878,7 @@ fn grouped_extrema_handle_nulls_ties_and_projection() {
     assert_eq!(maxes, [Some(8), Some(8), Some(0)]);
     let top_keys: std::collections::HashSet<_> =
         rows[..2].iter().map(|r| r[1].as_integer()).collect();
-    assert_eq!(top_keys, [Some(1), None].into_iter().collect());
+    assert_eq!(top_keys, std::collections::HashSet::from([Some(1), None]));
     assert!(matches!(rows[2][1].as_integer(), Some(2 | 3)));
     for order in [
         "m DESC NULLS FIRST",
