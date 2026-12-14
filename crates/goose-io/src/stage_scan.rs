@@ -325,6 +325,8 @@ pub(crate) struct WireDataFileEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) null_value_counts: Vec<(i32, i64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) nan_value_counts: Vec<(i32, i64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) lower_bounds: Vec<(i32, Vec<u8>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) upper_bounds: Vec<(i32, Vec<u8>)>,
@@ -357,6 +359,9 @@ impl From<&DataFileEntry> for WireDataFileEntry {
         let mut null_value_counts: Vec<(i32, i64)> =
             df.null_value_counts.iter().map(|(&k, &v)| (k, v)).collect();
         null_value_counts.sort_by_key(|(k, _)| *k);
+        let mut nan_value_counts: Vec<_> =
+            df.nan_value_counts.iter().map(|(&k, &v)| (k, v)).collect();
+        nan_value_counts.sort_unstable();
         let mut lower_bounds: Vec<(i32, Vec<u8>)> = df
             .lower_bounds
             .iter()
@@ -379,6 +384,7 @@ impl From<&DataFileEntry> for WireDataFileEntry {
             column_sizes,
             value_counts,
             null_value_counts,
+            nan_value_counts,
             lower_bounds,
             upper_bounds,
             split_offsets: df.split_offsets.clone(),
@@ -410,6 +416,7 @@ impl WireDataFileEntry {
             column_sizes: self.column_sizes.into_iter().collect(),
             value_counts: self.value_counts.into_iter().collect(),
             null_value_counts: self.null_value_counts.into_iter().collect(),
+            nan_value_counts: self.nan_value_counts.into_iter().collect(),
             lower_bounds: self.lower_bounds.into_iter().collect(),
             upper_bounds: self.upper_bounds.into_iter().collect(),
             split_offsets: self.split_offsets,
@@ -885,6 +892,7 @@ mod tests {
             column_sizes: vec![],
             value_counts: vec![],
             null_value_counts: vec![],
+            nan_value_counts: vec![],
             lower_bounds: vec![(1, vec![0, 1])],
             upper_bounds: vec![],
             split_offsets: vec![],

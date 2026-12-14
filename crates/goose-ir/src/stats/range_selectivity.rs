@@ -16,16 +16,18 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
-use stacksafe::stacksafe;
-
 use super::ColumnStatistics;
+use super::Estimate;
+use super::Provenance;
 use crate::BinaryOp;
 use crate::DataType;
 use crate::Expr;
 use crate::Field;
 use crate::ScalarValue;
 use crate::Schema;
-use crate::UnaryOp;
+use crate::domain::DomainCut as Cut;
+use crate::domain::ObservedDomain;
+use crate::domain::ProvenDomain;
 
 /// Estimates conjunctions using column statistics and a fallback for terms without usable
 /// statistics. Returns `None` when the caller can use its existing estimate for all terms.
@@ -38,14 +40,17 @@ pub fn estimate_filter_selectivity(
     with_frequency(filters, schema, column_stats, |_, _| None, fallback)
 }
 
-pub(super) fn with_frequency(
+fn with_frequency(
     filters: &[Expr],
     schema: &Schema,
     column_stats: impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
     frequency: impl Fn(&Field, &ScalarValue) -> Option<f64>,
     fallback: impl Fn(&Expr) -> f64,
 ) -> Option<f64> {
-    conjunction_fraction(filters, schema, &column_stats, &frequency, fallback)
+    conjunction_fraction(filters, schema, &column_stats, &frequency, |e| {
+        (fallback(e), Provenance::PredicateDefault)
+    })
+    .map(|x| x.0)
 }
 
 /// Add branch estimates only when a common column equals a different non-NULL
@@ -56,7 +61,7 @@ fn disjoint_branch_fraction(
     schema: &Schema,
     column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
     frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
-) -> Option<f64> {
+) -> Option<(f64, Provenance)> {
     let arms = super::bounds::disjunction_arms(term);
     if arms.len() < 2 {
         return None;
@@ -65,15 +70,10 @@ fn disjoint_branch_fraction(
     for (i, arm) in arms.iter().enumerate() {
         let mut points = BTreeMap::new();
         for term in crate::split_conjunction((*arm).clone()) {
-            let mut index = None;
-            let Some(cond) = parse_condition(&term, schema, &mut index) else {
-                continue;
-            };
-            if let Some((col_idx, value)) = index
-                .filter(|&c| !schema.field(c).data_type.is_float())
-                .zip(cond.exact_point())
+            if let Some((i, d)) = ProvenDomain::from_predicate(&term, schema)
+                && let Some(value) = d.singleton_literal()
             {
-                points.insert(col_idx, value.clone());
+                points.insert(i, value);
             }
         }
         if i == 0 {
@@ -86,58 +86,63 @@ fn disjoint_branch_fraction(
         }
     }
     let mut sum = 0.0;
+    let mut source = None;
     for arm in arms {
         let mut missing = false;
-        sum += conjunction_fraction(
+        let (fraction, origin) = conjunction_fraction(
             std::slice::from_ref(arm),
             schema,
             column_stats,
             frequency,
             |_| {
                 missing = true;
-                1.0
+                (1.0, Provenance::PredicateDefault)
             },
         )?;
+        sum += fraction;
+        source = Some(origin.combine(source));
         if missing {
             return None;
         }
     }
-    Some(sum.min(1.0))
+    Some((sum.min(1.0), source?))
 }
 
-fn conjunction_fraction(
+pub(super) fn conjunction_fraction(
     filters: &[Expr],
     schema: &Schema,
     column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
     frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
-    mut fallback: impl FnMut(&Expr) -> f64,
-) -> Option<f64> {
+    mut fallback: impl FnMut(&Expr) -> (f64, Provenance),
+) -> Option<(f64, Provenance)> {
     let mut seen = HashSet::new();
-    let mut columns = BTreeMap::<usize, (ColumnDistribution, Condition)>::new();
+    let mut columns = BTreeMap::<usize, (ColumnDistribution, ProvenDomain)>::new();
     let mut remaining = Vec::new();
     for term in filters.iter().cloned().flat_map(crate::split_conjunction) {
         if !seen.insert(term.clone()) {
             continue;
         }
-        let mut column = None;
-        let parsed = parse_condition(&term, schema, &mut column);
-        let estimated = parsed.zip(column).and_then(|(condition, index)| {
-            if let Some((dist, previous)) = columns.get_mut(&index) {
-                if condition.uses_bounds() && dist.bounds.is_none() {
-                    return None;
-                }
-                *previous = previous.and(&condition);
-            } else {
+        let estimated =
+            ProvenDomain::from_predicate(&term, schema).and_then(|(index, condition)| {
                 let field = schema.field(index);
-                let (stats, rows) = column_stats(field)?;
-                let dist = ColumnDistribution::new(stats, rows, field);
-                if condition.uses_bounds() && dist.bounds.is_none() {
-                    return None;
+                let literal = super::literal_domain(&term, &field.name).is_some();
+                if let Some((dist, previous)) = columns.get_mut(&index) {
+                    if !dist.supports(&condition) {
+                        return None;
+                    }
+                    *previous = previous.intersect(&condition);
+                    dist.literal |= literal;
+                } else {
+                    let (stats, rows) = column_stats(field)?;
+                    let mut dist = ColumnDistribution::new(stats, rows, field);
+                    dist.literal = literal;
+                    if !dist.supports(&condition) {
+                        return None;
+                    }
+                    columns.insert(index, (dist, condition));
                 }
-                columns.insert(index, (dist, condition));
-            }
-            Some(())
-        });
+                Some(())
+            });
         if estimated.is_none() {
             remaining.push(term);
         }
@@ -145,327 +150,34 @@ fn conjunction_fraction(
     let mut covered: HashSet<_> = columns.keys().map(|&idx| schema.field(idx).key()).collect();
     let mut used_stats = !columns.is_empty();
     let mut other = 1.0;
+    let mut source = None;
     for term in &remaining {
         let mut refs = HashSet::new();
         term.referenced_keys_in(schema, &mut refs);
-        if let Some(fraction) = refs
+        if let Some((fraction, origin)) = refs
             .is_disjoint(&covered)
             .then(|| disjoint_branch_fraction(term, schema, column_stats, frequency))
             .flatten()
         {
             covered.extend(refs);
+            source = Some(origin.combine(source));
             other *= fraction;
             used_stats = true;
         } else {
-            other *= fallback(term);
+            let (rate, origin) = fallback(term);
+            source = Some(origin.combine(source));
+            other *= rate;
         }
     }
     if !used_stats {
         return None;
     }
-    Some(
-        columns
-            .into_iter()
-            .fold(other, |selectivity, (index, (dist, condition))| {
-                selectivity
-                    * dist.selectivity(&condition, |value| frequency(schema.field(index), value))
-            })
-            .clamp(0.0, 1.0),
-    )
-}
-
-#[derive(Clone, Debug)]
-enum Cut {
-    Start,
-    Before(ScalarValue),
-    After(ScalarValue),
-    End,
-}
-
-impl Cut {
-    fn cmp(&self, other: &Self) -> Ordering {
-        use Cut::*;
-        match (self, other) {
-            (Start, Start) | (End, End) => Ordering::Equal,
-            (Start, _) | (_, End) => Ordering::Less,
-            (End, _) | (_, Start) => Ordering::Greater,
-            (Before(a) | After(a), Before(b) | After(b)) => {
-                // The parser has restricted each range to one SQL comparison domain.
-                a.sql_partial_cmp(b)
-                    .unwrap_or_else(|| a.cmp(b))
-                    .then_with(|| matches!(self, After(_)).cmp(&matches!(other, After(_))))
-            }
-        }
+    for (index, (dist, condition)) in columns {
+        let (rate, origin) = dist.selectivity(&condition, |v| frequency(schema.field(index), v));
+        other *= rate;
+        source = Some(origin.combine(source));
     }
-}
-
-type Ranges = Vec<(Cut, Cut)>;
-
-fn range(start: Cut, end: Cut) -> Ranges {
-    vec![(start, end)]
-}
-
-fn intersection(a: &Ranges, b: &Ranges) -> Ranges {
-    let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
-    while let (Some((start_a, end_a)), Some((start_b, end_b))) = (a.get(i), b.get(j)) {
-        let start = std::cmp::max_by(start_a, start_b, |a, b| a.cmp(b));
-        let end = std::cmp::min_by(end_a, end_b, |a, b| a.cmp(b));
-        if start.cmp(end).is_lt() {
-            out.push((start.clone(), end.clone()));
-        }
-        match end_a.cmp(end_b) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal => {
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out
-}
-
-fn complement(ranges: &Ranges) -> Ranges {
-    let mut out = Vec::new();
-    let mut previous = &Cut::Start;
-    for (start, end) in ranges {
-        if previous.cmp(start).is_lt() {
-            out.push((previous.clone(), start.clone()));
-        }
-        previous = end;
-    }
-    if previous.cmp(&Cut::End).is_lt() {
-        out.push((previous.clone(), Cut::End));
-    }
-    out
-}
-
-fn union(a: &Ranges, b: &Ranges) -> Ranges {
-    complement(&intersection(&complement(a), &complement(b)))
-}
-
-/// SQL conditions carry a separate false domain because an unknown remains unknown under NOT.
-struct Condition {
-    yes: Ranges,
-    no: Ranges,
-    null: Option<bool>,
-}
-
-impl Condition {
-    fn and(&self, other: &Self) -> Self {
-        let null = match (self.null, other.null) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), Some(true)) => Some(true),
-            _ => None,
-        };
-        Self {
-            yes: intersection(&self.yes, &other.yes),
-            no: union(&self.no, &other.no),
-            null,
-        }
-    }
-
-    fn not(self) -> Self {
-        Self {
-            yes: self.no,
-            no: self.yes,
-            null: self.null.map(|b| !b),
-        }
-    }
-
-    fn is_null() -> Self {
-        Self {
-            yes: Vec::new(),
-            no: range(Cut::Start, Cut::End),
-            null: Some(true),
-        }
-    }
-
-    fn uses_bounds(&self) -> bool {
-        self.yes
-            .iter()
-            .chain(&self.no)
-            .any(|(start, end)| !matches!((start, end), (Cut::Start, Cut::End)))
-    }
-
-    fn exact_point(&self) -> Option<&ScalarValue> {
-        match (self.null, self.yes.as_slice()) {
-            (Some(true), _) => None,
-            (_, [(Cut::Before(a), Cut::After(b))]) if a == b => Some(a),
-            _ => None,
-        }
-    }
-}
-
-fn column_field<'a>(
-    expr: &Expr,
-    schema: &'a Schema,
-    column: &mut Option<usize>,
-) -> Option<&'a Field> {
-    let Expr::Column {
-        id,
-        qualifier,
-        name,
-        ..
-    } = expr
-    else {
-        return None;
-    };
-    let index = schema.resolve_column(*id, qualifier.as_deref(), name)?;
-    if column.is_some_and(|previous| previous != index) {
-        return None;
-    }
-    *column = Some(index);
-    Some(schema.field(index))
-}
-
-fn comparison_literal(value: &ScalarValue, target: &DataType) -> Option<ScalarValue> {
-    let cast = value.cast_to(target).ok()?;
-    cast.sql_partial_cmp(value)
-        .is_some_and(Ordering::is_eq)
-        .then_some(cast)
-}
-
-fn compare(op: BinaryOp, value: &Expr, target: &DataType) -> Option<Condition> {
-    let Expr::Literal(value) = value else {
-        return None;
-    };
-    if !matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-    ) {
-        return None;
-    }
-    if value.is_null() {
-        return Some(Condition {
-            yes: Vec::new(),
-            no: Vec::new(),
-            null: None,
-        });
-    }
-    let cast = comparison_literal(value, target)?;
-    let yes = match op {
-        BinaryOp::Eq | BinaryOp::NotEq => range(Cut::Before(cast.clone()), Cut::After(cast)),
-        BinaryOp::Lt => range(Cut::Start, Cut::Before(cast)),
-        BinaryOp::LtEq => range(Cut::Start, Cut::After(cast)),
-        BinaryOp::Gt => range(Cut::After(cast), Cut::End),
-        BinaryOp::GtEq => range(Cut::Before(cast), Cut::End),
-        _ => return None,
-    };
-    let no = complement(&yes);
-    let condition = Condition {
-        yes,
-        no,
-        null: None,
-    };
-    Some(if op == BinaryOp::NotEq {
-        condition.not()
-    } else {
-        condition
-    })
-}
-
-#[stacksafe]
-fn parse_condition(term: &Expr, schema: &Schema, column: &mut Option<usize>) -> Option<Condition> {
-    match term {
-        Expr::Alias { expr, .. } => parse_condition(expr, schema, column),
-        Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            column_field(expr, schema, column)?;
-            let condition = Condition::is_null();
-            Some(if matches!(term, Expr::IsNotNull(_)) {
-                condition.not()
-            } else {
-                condition
-            })
-        }
-        Expr::UnaryExpr {
-            op: UnaryOp::Not,
-            expr,
-            ..
-        } => Some(parse_condition(expr, schema, column)?.not()),
-        Expr::BinaryExpr {
-            left, op, right, ..
-        } => {
-            if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                let a = parse_condition(left, schema, column)?;
-                let b = parse_condition(right, schema, column)?;
-                return Some(if *op == BinaryOp::And {
-                    a.and(&b)
-                } else {
-                    a.not().and(&b.not()).not()
-                });
-            }
-            if let Some(field) = column_field(left, schema, column) {
-                compare(*op, right, &field.data_type)
-            } else {
-                let field = column_field(right, schema, column)?;
-                let flipped = match op {
-                    BinaryOp::Lt => BinaryOp::Gt,
-                    BinaryOp::LtEq => BinaryOp::GtEq,
-                    BinaryOp::Gt => BinaryOp::Lt,
-                    BinaryOp::GtEq => BinaryOp::LtEq,
-                    op => *op,
-                };
-                compare(flipped, left, &field.data_type)
-            }
-        }
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } if !list.is_empty() => {
-            let field = column_field(expr, schema, column)?;
-            if field.data_type.is_float() {
-                return None;
-            }
-            let mut values = std::collections::BTreeSet::new();
-            let mut has_null = false;
-            for item in list {
-                let Expr::Literal(value) = item else {
-                    return None;
-                };
-                if value.is_null() {
-                    has_null = true;
-                } else {
-                    values.insert(comparison_literal(value, &field.data_type)?);
-                }
-            }
-            let yes = values
-                .into_iter()
-                .map(|v| (Cut::Before(v.clone()), Cut::After(v)))
-                .collect();
-            let no = if has_null {
-                Vec::new()
-            } else {
-                complement(&yes)
-            };
-            let condition = Condition {
-                yes,
-                no,
-                null: None,
-            };
-            Some(if *negated { condition.not() } else { condition })
-        }
-        Expr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => {
-            let field = column_field(expr, schema, column)?;
-            let lo = compare(BinaryOp::GtEq, low, &field.data_type)?;
-            let hi = compare(BinaryOp::LtEq, high, &field.data_type)?;
-            let condition = lo.and(&hi);
-            Some(if *negated { condition.not() } else { condition })
-        }
-        _ => None,
-    }
+    Some((other.clamp(0.0, 1.0), source?))
 }
 
 /// Fold a union of two overlapping closed numeric intervals using the same
@@ -474,8 +186,7 @@ pub fn merge_closed_ranges(left: &Expr, right: &Expr, schema: &Schema) -> Option
     fn exact_number(dt: &DataType) -> bool {
         dt.is_integer() || matches!(dt, DataType::Decimal(..))
     }
-    let mut index = None;
-    let mut arm = |expr: &Expr| {
+    let arm = |expr: &Expr| {
         let comparison = |e: &Expr| matches!(e, Expr::BinaryExpr { op, .. } if op.is_comparison());
         match expr {
             Expr::Between { negated: false, .. } => {}
@@ -487,19 +198,22 @@ pub fn merge_closed_ranges(left: &Expr, right: &Expr, schema: &Schema) -> Option
             } if comparison(left) && comparison(right) => {}
             _ => return None,
         }
-        let domain = parse_condition(expr, schema, &mut index)?;
+        let domain = ProvenDomain::from_predicate(expr, schema)?;
         // A successful parse here proves that every operand is a column or literal.
         // Non-null exact numbers make the predicate two-valued away from a null key.
         let mut unsupported = |e: &Expr| matches!(e, Expr::Literal(v) if v.is_null() || !exact_number(&v.data_type()));
-        (!expr.any_expr(&mut unsupported)).then_some(domain.yes)
+        (!expr.any_expr(&mut unsupported)).then_some(domain)
     };
-    let (a, b) = (arm(left)?, arm(right)?);
-    let field = schema.field(index?);
-    if !exact_number(&field.data_type) {
+    let ((i, a), (j, b)) = (arm(left)?, arm(right)?);
+    let field = schema.field(i);
+    if i != j || a.intersect(&b).is_empty() || !exact_number(&field.data_type) {
         return None;
     }
-    let ranges = union(&a, &b);
-    let [(Cut::Before(lo), Cut::After(hi))] = ranges.as_slice() else {
+    let ranges = a.union(&b);
+    let [range] = ranges.ranges() else {
+        return None;
+    };
+    let (Cut::Before(lo), Cut::After(hi)) = (range.start(), range.end()) else {
         return None;
     };
     Some(Expr::Between {
@@ -517,12 +231,17 @@ pub fn merge_closed_ranges(left: &Expr, right: &Expr, schema: &Schema) -> Option
 
 struct ColumnDistribution {
     bounds: Option<(ScalarValue, ScalarValue)>,
-    distinct: Option<u64>,
+    observed: ObservedDomain,
+    distinct: Option<Estimate<u64>>,
+    nan_fraction: Option<f64>,
+    default_nulls: bool,
+    literal: bool,
     null_fraction: f64,
 }
 
 impl ColumnDistribution {
     fn new(stats: ColumnStatistics, rows: f64, field: &Field) -> Self {
+        let observed = ObservedDomain::from_stats(&field.data_type, &stats, rows as u64);
         let bounds = stats.min_value.zip(stats.max_value).filter(|(lo, hi)| {
             lo.data_type() == field.data_type
                 && hi.data_type() == field.data_type
@@ -541,60 +260,43 @@ impl ColumnDistribution {
         };
         Self {
             bounds,
-            distinct: stats.distinct_count.map(super::Estimate::costing_value),
+            observed,
+            nan_fraction: stats
+                .nan_count
+                .map(|n| (n as f64 / rows.max(1.0)).min(1.0 - null_fraction)),
+            distinct: stats.distinct_count.filter(|n| n.point().is_some()),
+            default_nulls: field.nullable && stats.null_count.is_none(),
+            literal: false,
             null_fraction,
         }
+    }
+
+    fn supports(&self, d: &ProvenDomain) -> bool {
+        self.bounds.is_some()
+            || self.observed.ranges().is_empty()
+            || d.ranges().is_empty()
+            || d.ranges() == ProvenDomain::all(d.data_type().clone()).ranges()
     }
 
     fn point_mass(&self, lo: &ScalarValue, hi: &ScalarValue) -> f64 {
         if lo.sql_partial_cmp(hi).is_some_and(Ordering::is_eq) {
             return 1.0;
         }
-        self.distinct.map_or(0.05, |n| 1.0 / n.max(2) as f64)
+        self.distinct
+            .map_or(0.05, |n| 1.0 / n.costing_value().max(2) as f64)
     }
 
     fn range_mass(&self, start: &Cut, end: &Cut) -> f64 {
-        if matches!((start, end), (Cut::Start, Cut::End)) {
-            return 1.0;
-        }
+        // The observed domain has already clipped both endpoints.
         let Some((lo, hi)) = &self.bounds else {
-            return 0.0;
+            return 1.0;
         };
-        // Count discrete spans in their integer domain to retain the mass of
-        // a few values even near the end of a very wide domain.
+        let start = start.value().unwrap_or(lo);
+        let end = end.value().unwrap_or(hi);
         if let Some((min, max)) = discrete(lo).zip(discrete(hi)) {
-            let first = match start {
-                Cut::Start => Some(min),
-                Cut::Before(v) => discrete(v),
-                Cut::After(v) => discrete(v).and_then(|n| n.checked_add(1)),
-                Cut::End => None,
-            };
-            let last = match end {
-                Cut::End => Some(max),
-                Cut::After(v) => discrete(v),
-                Cut::Before(v) => discrete(v).and_then(|n| n.checked_sub(1)),
-                Cut::Start => None,
-            };
-            return match first.zip(last) {
-                Some((first, last)) if first.max(min) <= last.min(max) => {
-                    let distance = first.max(min).abs_diff(last.min(max));
-                    (distance as f64 + 1.0) / (min.abs_diff(max) as f64 + 1.0)
-                }
-                _ => 0.0,
-            };
+            let span = discrete(start).unwrap().abs_diff(discrete(end).unwrap());
+            return (span as f64 + 1.0) / (min.abs_diff(max) as f64 + 1.0);
         }
-        let first = Cut::Before(lo.clone());
-        let last = Cut::After(hi.clone());
-        let start = std::cmp::max_by(start, &first, |a, b| a.cmp(b));
-        let end = std::cmp::min_by(end, &last, |a, b| a.cmp(b));
-        if !start.cmp(end).is_lt() {
-            return 0.0;
-        }
-        let (Cut::Before(start) | Cut::After(start), Cut::Before(end) | Cut::After(end)) =
-            (start, end)
-        else {
-            return 0.0;
-        };
         if start.sql_partial_cmp(end).is_some_and(Ordering::is_eq) {
             return self.point_mass(lo, hi);
         }
@@ -615,35 +317,74 @@ impl ColumnDistribution {
 
     fn selectivity(
         &self,
-        condition: &Condition,
+        condition: &ProvenDomain,
         frequency: impl Fn(&ScalarValue) -> Option<f64>,
-    ) -> f64 {
-        let nulls = if condition.null == Some(true) {
+    ) -> (f64, Provenance) {
+        let selected = self.observed.intersect(&condition.to_observed());
+        let nulls = if selected.may_be_null() {
             self.null_fraction
         } else {
             0.0
         };
-        // Conditions are disjoint intervals after AND/OR/NOT and coercion. A
-        // singleton can use the source frequency including its NULL denominator.
-        if !condition.yes.is_empty() {
-            let points = condition
-                .yes
-                .iter()
-                .try_fold(0.0, |sum, (lo, hi)| match (lo, hi) {
-                    (Cut::Before(a), Cut::After(b)) if a == b => Some(sum + frequency(a)?),
-                    _ => None,
-                });
-            if let Some(points) = points {
-                return (points.min(1.0 - self.null_fraction) + nulls).clamp(0.0, 1.0);
+        let mut source: Option<Provenance> = None;
+        let mut mass = 0.0;
+        let ordinary_fraction =
+            (1.0 - self.null_fraction - self.nan_fraction.unwrap_or(0.0)).max(0.0);
+        for r in selected.ranges() {
+            if let Some(v) = r.exact_point()
+                && let Some(f) = frequency(v)
+            {
+                source = Some(Provenance::Distribution.combine(source));
+                mass += f;
+                continue;
             }
+            if self.literal
+                && r.exact_point().is_some()
+                && let Some(ndv) = self.distinct
+            {
+                let has_known_nan = self.nan_fraction.is_some_and(|f| f > 0.0);
+                let ordinary_ndv = if has_known_nan {
+                    ndv.costing_value().saturating_sub(1).max(1)
+                } else {
+                    ndv.costing_value().max(1)
+                };
+                source = Some(ndv.source().combine(source));
+                mass += ordinary_fraction / ordinary_ndv as f64;
+                continue;
+            }
+            let range_source = if r.exact_point().is_some()
+                && self
+                    .bounds
+                    .as_ref()
+                    .is_some_and(|(lo, hi)| lo != hi && discrete(lo).is_none())
+            {
+                self.distinct
+                    .map_or(Provenance::MixedDefault, Estimate::source)
+            } else {
+                Provenance::Distribution
+            };
+            source = Some(range_source.combine(source));
+            mass += self.range_mass(r.start(), r.end()) * ordinary_fraction;
         }
-        let nonnull = condition
-            .yes
-            .iter()
-            .map(|(lo, hi)| self.range_mass(lo, hi))
-            .sum::<f64>()
-            .min(1.0);
-        nonnull * (1.0 - self.null_fraction) + nulls
+        let mut source = source.unwrap_or(Provenance::Distribution);
+        if selected.may_be_nan() {
+            // With no count, retain a possible match above the numeric maximum.
+            mass += self.nan_fraction.unwrap_or_else(|| {
+                if mass == 0.0 {
+                    source = Provenance::MixedDefault;
+                    0.05
+                } else {
+                    0.0
+                }
+            });
+        }
+        if self.default_nulls && !selected.is_empty() {
+            source = Provenance::MixedDefault;
+        }
+        (
+            (mass.min(1.0 - self.null_fraction) + nulls).clamp(0.0, 1.0),
+            source,
+        )
     }
 }
 
@@ -725,6 +466,7 @@ mod tests {
                         min_value: Some(lo.clone()),
                         max_value: Some(hi.clone()),
                         null_count: Some(null_count),
+                        nan_count: None,
                         distinct_count: Some(crate::stats::Estimate::Exact {
                             value: 100,
                             source: crate::stats::Provenance::Catalog,
@@ -753,12 +495,14 @@ mod tests {
                     max_value: Some(ScalarValue::Int64(10)),
                     distinct_count: None,
                     null_count: Some(0),
+                    nan_count: None,
                 },
                 100.0,
             ))
         };
         let frequencies = |_: &Field, _: &ScalarValue| Some(0.1);
-        let fraction = disjoint_branch_fraction(&expr(2), &schema, &column, &frequencies).unwrap();
+        let (fraction, _) =
+            disjoint_branch_fraction(&expr(2), &schema, &column, &frequencies).unwrap();
         assert!((fraction - 0.11).abs() < 1e-12);
         assert_eq!(
             disjoint_branch_fraction(&expr(1), &schema, &column, &frequencies),
@@ -845,6 +589,7 @@ mod tests {
                             max_value: Some(ScalarValue::Int64(9)),
                             distinct_count: None,
                             null_count: Some(20),
+                            nan_count: None,
                         },
                         100.0,
                     ))
@@ -987,6 +732,26 @@ mod tests {
         assert!((est - 0.48).abs() < 1e-12);
     }
 
+    fn distribution(
+        lo: &ScalarValue,
+        hi: &ScalarValue,
+        distinct: Option<u64>,
+    ) -> ColumnDistribution {
+        ColumnDistribution::new(
+            ColumnStatistics {
+                min_value: Some(lo.clone()),
+                max_value: Some(hi.clone()),
+                distinct_count: distinct.map(|value| Estimate::Exact {
+                    value,
+                    source: Provenance::Catalog,
+                }),
+                ..Default::default()
+            },
+            100.,
+            &Field::new("k", lo.data_type(), false),
+        )
+    }
+
     #[test]
     fn open_continuous_intervals_keep_their_mass_at_any_point_estimate() {
         let number = ScalarValue::Float64;
@@ -996,11 +761,7 @@ mod tests {
             (text("a"), text("z"), text("m"), text("n")),
         ] {
             for distinct in [None, Some(2)] {
-                let distribution = ColumnDistribution {
-                    bounds: Some((lo.clone(), hi.clone())),
-                    distinct,
-                    null_fraction: 0.0,
-                };
+                let distribution = distribution(&lo, &hi, distinct);
                 let a_before = Cut::Before(a.clone());
                 let a_after = Cut::After(a.clone());
                 let b_before = Cut::Before(b.clone());
@@ -1023,11 +784,7 @@ mod tests {
     fn full_string_range_has_unit_mass_when_endpoint_keys_share_interpolation_bytes() {
         let lo = ScalarValue::Utf8("a".into());
         let hi = ScalarValue::Utf8("a\0".into());
-        let distribution = ColumnDistribution {
-            bounds: Some((lo.clone(), hi.clone())),
-            distinct: Some(2),
-            null_fraction: 0.0,
-        };
+        let distribution = distribution(&lo, &hi, Some(2));
         assert_eq!(
             distribution.range_mass(&Cut::Before(lo), &Cut::After(hi)),
             1.0

@@ -271,6 +271,7 @@ pub fn extract_rg_col_stats_with_order(
         min,
         max,
         null_count,
+        nan_count: stats.nan_count_opt(),
     })
 }
 

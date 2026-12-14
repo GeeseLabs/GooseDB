@@ -41,6 +41,8 @@ pub struct ParquetFooterStats {
     pub(crate) column_sizes: HashMap<i32, i64>,
     pub(crate) value_counts: HashMap<i32, i64>,
     pub(crate) null_value_counts: HashMap<i32, i64>,
+    #[serde(default)]
+    pub(crate) nan_value_counts: HashMap<i32, i64>,
     pub(crate) lower_bounds: HashMap<i32, Vec<u8>>,
     pub(crate) upper_bounds: HashMap<i32, Vec<u8>>,
     pub(crate) split_offsets: Vec<i64>,
@@ -57,6 +59,7 @@ pub(crate) fn validate_precomputed_footer_stats(
         .keys()
         .chain(stats.value_counts.keys())
         .chain(stats.null_value_counts.keys())
+        .chain(stats.nan_value_counts.keys())
         .chain(stats.lower_bounds.keys())
         .chain(stats.upper_bounds.keys())
     {
@@ -106,6 +109,7 @@ fn compute_parquet_footer_stats_from_metadata(
 
     let mut mins: Vec<Option<ScalarValue>> = vec![None; schema.len()];
     let mut maxs: Vec<Option<ScalarValue>> = vec![None; schema.len()];
+    let mut nans = vec![Some(0i64); schema.len()];
     let mut nulls: Vec<i64> = vec![0; schema.len()];
     // A file-level bound or null count is only valid when every RowGroup reports it.
     // Merging the RowGroups that do would narrow the bounds and prune matching rows.
@@ -130,13 +134,17 @@ fn compute_parquet_footer_stats_from_metadata(
             let col_meta = rg.column(file_idx);
             col_sizes[col_idx] += col_meta.compressed_size();
             val_counts[col_idx] += col_meta.num_values();
-            let (min, max, null_count) = extract_rg_col_stats_with_order(
+            let column = extract_rg_col_stats_with_order(
                 rg,
                 file_idx,
                 &schema.fields[col_idx].data_type,
                 Some(meta.file_metadata().column_order(file_idx)),
-            )
-            .map_or((None, None, None), |cs| (cs.min, cs.max, cs.null_count));
+            );
+            let nan_count = column.as_ref().and_then(|cs| cs.nan_count);
+            nans[col_idx] =
+                nans[col_idx].and_then(|n| n.checked_add(i64::try_from(nan_count?).ok()?));
+            let (min, max, null_count) =
+                column.map_or((None, None, None), |cs| (cs.min, cs.max, cs.null_count));
             let null_count = null_count.and_then(|nc| i64::try_from(nc).ok());
             match null_count {
                 Some(nc) => nulls[col_idx] = nulls[col_idx].saturating_add(nc),
@@ -172,12 +180,18 @@ fn compute_parquet_footer_stats_from_metadata(
     let mut lower = HashMap::new();
     let mut upper = HashMap::new();
     let mut null_map = HashMap::new();
+    let mut nan_value_counts = HashMap::new();
 
     for (col_idx, ice_field) in ice_schema.fields.iter().enumerate() {
         let fid = ice_field.id;
         if col_idx < schema.len() {
             column_sizes.insert(fid, col_sizes[col_idx]);
             value_counts.insert(fid, val_counts[col_idx]);
+            if schema.field(col_idx).data_type.is_float()
+                && let Some(n) = nans[col_idx]
+            {
+                nan_value_counts.insert(fid, n);
+            }
             if !nulls_incomplete[col_idx] {
                 null_map.insert(fid, nulls[col_idx]);
             }
@@ -196,6 +210,7 @@ fn compute_parquet_footer_stats_from_metadata(
         column_sizes,
         value_counts,
         null_value_counts: null_map,
+        nan_value_counts,
         lower_bounds: lower,
         upper_bounds: upper,
         split_offsets,
@@ -262,6 +277,7 @@ pub(crate) fn goose_file_stats(
         column_sizes: HashMap::new(),
         value_counts: HashMap::new(),
         null_value_counts: HashMap::new(),
+        nan_value_counts: HashMap::new(),
         lower_bounds: HashMap::new(),
         upper_bounds: HashMap::new(),
         split_offsets: Vec::new(),
@@ -414,12 +430,14 @@ pub(super) type ColumnBounds = (
     HashMap<i32, Vec<u8>>,
     HashMap<i32, Vec<u8>>,
     HashMap<i32, i64>,
+    HashMap<i32, i64>,
 );
 
 pub(super) fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> ColumnBounds {
     let mut lower = HashMap::new();
     let mut upper = HashMap::new();
     let mut nulls = HashMap::new();
+    let mut nans = HashMap::new();
 
     for col_idx in 0..schema.len() {
         let field_id = (col_idx + 1) as i32;
@@ -427,11 +445,14 @@ pub(super) fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> Column
         let mut min_v: Option<ScalarValue> = None;
         let mut max_v: Option<ScalarValue> = None;
         let mut null_cnt = 0i64;
+        let mut nan_cnt = 0i64;
         for r in 0..batch.num_rows {
             let sv = col.get_scalar(r);
             if sv.is_null() {
                 null_cnt += 1;
-            } else if !is_nan_scalar(&sv) {
+            } else if is_nan_scalar(&sv) {
+                nan_cnt += 1;
+            } else {
                 min_v = Some(match min_v {
                     Some(prev) if prev <= sv => prev,
                     _ => sv.clone(),
@@ -443,6 +464,9 @@ pub(super) fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> Column
             }
         }
         nulls.insert(field_id, null_cnt);
+        if schema.field(col_idx).data_type.is_float() {
+            nans.insert(field_id, nan_cnt);
+        }
         if let Some(mn) = min_v.and_then(|v| encode_iceberg_bound(&v)) {
             lower.insert(field_id, mn);
         }
@@ -451,5 +475,5 @@ pub(super) fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> Column
         }
     }
 
-    (lower, upper, nulls)
+    (lower, upper, nulls, nans)
 }

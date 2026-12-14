@@ -196,6 +196,7 @@ fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
                 min_value: Some(ScalarValue::Int64(0)),
                 max_value: Some(ScalarValue::Int64(99)),
                 null_count: Some(0),
+                nan_count: None,
                 distinct_count: Some(goose_ir::stats::Estimate::Exact {
                     value: 100,
                     source: goose_ir::stats::Provenance::Catalog,

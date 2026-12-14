@@ -222,7 +222,7 @@ impl IcebergTableWriter {
             let file_len = local_file_len(&abs_path)?;
             let file_uri = child_uri(&table_uri, &rel_path);
 
-            let (lower_bounds, upper_bounds, null_value_counts) =
+            let (lower_bounds, upper_bounds, null_value_counts, nan_value_counts) =
                 if footer_stats.lower_bounds.is_empty() && sub_batch.num_rows > 0 {
                     compute_batch_bounds(schema, &sub_batch)
                 } else {
@@ -230,6 +230,7 @@ impl IcebergTableWriter {
                         footer_stats.lower_bounds,
                         footer_stats.upper_bounds,
                         footer_stats.null_value_counts,
+                        footer_stats.nan_value_counts,
                     )
                 };
 
@@ -253,6 +254,7 @@ impl IcebergTableWriter {
                 footer_stats.column_sizes,
                 footer_stats.value_counts,
                 null_value_counts,
+                nan_value_counts,
                 lower_bounds,
                 upper_bounds,
                 footer_stats.split_offsets,
@@ -598,6 +600,7 @@ fn delete_entry(params: DeleteEntryParams<'_>) -> ManifestEntry {
             column_sizes: HashMap::new(),
             value_counts: HashMap::new(),
             null_value_counts: HashMap::new(),
+            nan_value_counts: HashMap::new(),
             lower_bounds: HashMap::new(),
             upper_bounds: HashMap::new(),
             split_offsets: Vec::new(),

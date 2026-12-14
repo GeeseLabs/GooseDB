@@ -186,6 +186,7 @@ impl TableSource for GooseTableSource {
                         min: sum.min.clone(),
                         max: sum.max.clone(),
                         null_count: Some(sum.null_count),
+                        nan_count: None,
                     },
                 ))))?;
                 stats.distinct_count = self.cached_ndv(index).map(|n| n.including_null);

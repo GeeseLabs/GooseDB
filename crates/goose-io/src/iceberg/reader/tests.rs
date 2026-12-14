@@ -39,6 +39,27 @@ use crate::sink::staging_dir_for;
 use crate::table_source::TableSource;
 
 #[test]
+fn manifest_nan_counts_preserve_matching_files() {
+    let dt = DataType::Float64;
+    let schema = Schema::new(vec![Field::new("x", dt.clone(), false)]);
+    for (last, n) in [(2.0, 0), (f64::NAN, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let values = [1.0, 2.0, 1.0, last].map(ScalarValue::Float64);
+        let column = Vector::from_scalars(&dt, &values).unwrap();
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+        IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 2, &[]).unwrap();
+        let table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+        let files = table.try_data_files().unwrap();
+        assert_eq!(files[0].nan_value_counts[&1], n);
+        let (parts, stats) = table
+            .plan_morsels(None, &[col("x").gt(lit(2.0f64))], 1024)
+            .unwrap();
+        assert_eq!(parts.is_empty(), n == 0);
+        assert_eq!(stats.pruned_files, usize::from(n == 0));
+    }
+}
+
+#[test]
 fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     let dir = std::env::temp_dir().join(format!("goose_ice_scale_{}", crate::new_run_id()));
     let schema = Schema::new(vec![
@@ -791,6 +812,7 @@ fn same_file_row_and_column_estimates() {
                     min_value: Some(min),
                     max_value: Some(max),
                     null_count: Some(nulls),
+                    nan_count: None,
                     distinct_count: distinct,
                 }),
                 "{name}"

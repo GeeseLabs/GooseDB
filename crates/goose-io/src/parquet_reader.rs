@@ -2046,6 +2046,7 @@ impl TableSource for ParquetTableSource {
                                     min: None,
                                     max: None,
                                     null_count: Some(rows),
+                                    nan_count: None,
                                 }
                             } else {
                                 col_stats?.get(rg_idx)?.clone()?

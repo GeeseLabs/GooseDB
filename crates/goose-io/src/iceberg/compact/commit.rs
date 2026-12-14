@@ -364,6 +364,7 @@ fn commit_data_compaction_with_backend(
                         column_sizes: footer_stats.column_sizes,
                         value_counts: footer_stats.value_counts,
                         null_value_counts: footer_stats.null_value_counts,
+                        nan_value_counts: footer_stats.nan_value_counts,
                         lower_bounds: footer_stats.lower_bounds,
                         upper_bounds: footer_stats.upper_bounds,
                         split_offsets: footer_stats.split_offsets,
