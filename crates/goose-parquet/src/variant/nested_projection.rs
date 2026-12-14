@@ -18,6 +18,7 @@ use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_vector::IoError;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -30,8 +31,7 @@ use parquet::schema::types::SchemaDescriptor;
 use parquet::schema::types::Type;
 use parquet::schema::types::TypePtr;
 
-use crate::error::IoError;
-use crate::parquet_decoder::EarlyPredicate;
+use crate::decoder::EarlyPredicate;
 
 pub(super) struct StructFilter {
     pub(super) root: usize,
@@ -66,7 +66,7 @@ impl StructFilter {
             &Vector::new_constant(self.literal.clone(), batch.num_rows),
             Some(&active),
         )
-        .map_err(crate::error::from_vector)?;
+        .map_err(crate::from_vector)?;
         Ok(active)
     }
 }
@@ -293,6 +293,15 @@ mod tests {
             .filter(|(leaf, _)| mask.leaf_included(*leaf))
             .map(|(_, column)| column.path().string())
             .collect()
+    }
+
+    #[test]
+    fn projecting_one_struct_child_omits_its_siblings() {
+        let meta=metadata(parse_message_type("message root { REQUIRED GROUP profile { REQUIRED INT64 id; OPTIONAL BINARY name (UTF8); REQUIRED BOOLEAN active; } }").unwrap());
+        assert_eq!(
+            projected_paths(&meta, 0, &["name"], &StructFilters::default()),
+            ["profile.name"]
+        );
     }
 
     #[test]

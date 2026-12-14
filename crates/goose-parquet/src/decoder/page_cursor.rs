@@ -112,17 +112,13 @@ impl DictionaryValues<'_> {
             for &id in ids {
                 let text = std::str::from_utf8(bytes(id)?)
                     .map_err(|_| IoError::data_corruption("Invalid Parquet dictionary UTF-8"))?;
-                builder
-                    .try_append_str(text)
-                    .map_err(crate::error::from_vector)?;
+                builder.try_append_str(text).map_err(crate::from_vector)?;
             }
             Ok(Vector::Flat(builder.finish()))
         } else {
             let mut builder = BinaryViewBuilder::with_capacity(ids.len());
             for &id in ids {
-                builder
-                    .try_append(bytes(id)?)
-                    .map_err(crate::error::from_vector)?;
+                builder.try_append(bytes(id)?).map_err(crate::from_vector)?;
             }
             Ok(Vector::Flat(builder.finish()))
         }

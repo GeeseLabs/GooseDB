@@ -19,13 +19,13 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::hash::hash_bytes;
+use goose_vector::IoError;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
+use goose_vector::runtime_filter::BloomFilter;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 
 use super::EarlyPredicate;
-use crate::error::IoError;
-use crate::runtime_filter::BloomFilter;
-use crate::runtime_filter::RuntimeFilterKind;
 
 enum BytePredicate<'a> {
     Compare(BinaryOp, &'a [u8]),

@@ -1051,6 +1051,7 @@ dependencies = [
  "futures-core",
  "goose-function",
  "goose-ir",
+ "goose-parquet",
  "goose-vector",
  "http",
  "icu_normalizer",
@@ -1091,6 +1092,24 @@ dependencies = [
  "goose-ir",
  "goose-vector",
  "stacksafe",
+]
+
+[[package]]
+name = "goose-parquet"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
+ "exn",
+ "goose-function",
+ "goose-ir",
+ "goose-vector",
+ "parking_lot 0.13.0",
+ "parquet",
+ "serde_json",
+ "snap",
+ "zstd",
 ]
 
 [[package]]

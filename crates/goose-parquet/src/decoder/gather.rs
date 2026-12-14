@@ -734,7 +734,7 @@ fn gather_plain_page_typed(
 /// Gathers ONLY the surviving `active_rows` (or dense `0..morsel_rows` when `active_rows == None`)
 /// from a column chunk using a single pooled `pread` and page skipping.
 pub fn gather_payload_column(
-    pread: &PreadFile,
+    pread: &impl ChunkRangeReader,
     rg_meta: &RowGroupMetaData,
     col_idx: usize,
     dt: &DataType,
@@ -754,8 +754,7 @@ pub fn gather_payload_column(
 }
 
 /// Gathers ONLY the surviving `active_rows` (or dense `0..morsel_rows` when `active_rows == None`)
-/// from a column chunk provided by `load_chunk` (local `PreadFile`, prefetched `ColumnChunkSlice`,
-/// or `ObjectStore`).
+/// from a column chunk provided by `load_chunk`.
 pub fn gather_payload_column_with_loader<F>(
     rg_meta: &RowGroupMetaData,
     col_idx: usize,
@@ -980,7 +979,7 @@ fn gather_payload_column_from_chunk(
     };
     let compression = cursor.compression();
     let expected_out = active_rows.map_or(morsel_rows, |a| a.len());
-    let is_fixed = crate::parquet_reader::is_direct_fixed_storage(col_meta.column_descr(), dt);
+    let is_fixed = crate::schema::is_direct_fixed_storage(col_meta.column_descr(), dt);
 
     let mut scratch_guard = ScratchGuard::acquire();
     let scratch = &mut scratch_guard.0;

@@ -16,12 +16,9 @@
 //! Arrow-to-Goose `FlatVector::Variant` decoding.
 
 mod binary_variant;
-mod iceberg_evolution;
 mod legacy;
 mod nested_projection;
 
-#[cfg(test)]
-use std::fs::File;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -60,14 +57,17 @@ use arrow_array::types::UInt64Type;
 use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::TimeUnit;
 use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_ir::VariantValue;
 use goose_ir::variant::VariantBuilder;
 use goose_ir::variant::parse_json_into;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
+use goose_vector::IoError;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
@@ -75,6 +75,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -88,69 +89,57 @@ use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 use parquet::schema::types::Type as ParquetType;
 
-use crate::error::IoError;
-use crate::parquet_reader::checked_timestamp_millis;
-use crate::parquet_reader::map_parquet_type;
-use crate::parquet_reader::uuid_text;
-use crate::table_source::ParquetMorsel;
+use crate::schema::checked_timestamp_millis;
+use crate::schema::map_parquet_type;
+use crate::schema::uuid_text;
 
-#[derive(Debug, Default, Clone)]
-pub(crate) struct ArrowScanCache {
-    metadata: OnceLock<ArrowReaderMetadata>,
-    iceberg_fields: std::collections::HashMap<usize, Arc<EvolvedField>>,
+/// Output shape of a projected root, with children in logical field order.
+#[derive(Debug)]
+pub enum Layout {
+    Value,
+    Struct(Vec<(String, Child)>),
+    Element(Box<Layout>),
 }
 
+/// A physical child ordinal in the projected array or a supplied default.
 #[derive(Debug)]
-struct EvolvedField {
-    logical: crate::iceberg::metadata::IcebergField,
-    names: Arc<std::collections::HashMap<String, i32>>,
-    leaf_start: usize,
-    physical: (iceberg_evolution::Layout, Vec<usize>),
+pub enum Child {
+    Present(usize, Layout),
+    Missing(VariantValue),
+}
+
+impl Layout {
+    fn element(&self) -> Option<&Self> {
+        if let Self::Element(layout) = self {
+            Some(layout)
+        } else {
+            None
+        }
+    }
+}
+
+/// Cache one file’s physical schema and optional logical projections.
+#[derive(Debug, Default, Clone)]
+pub struct ArrowScanCache {
+    metadata: OnceLock<ArrowReaderMetadata>,
+    projections: std::collections::HashMap<usize, Arc<(Layout, Vec<usize>)>>,
 }
 
 impl ArrowScanCache {
-    pub(crate) fn select_iceberg_children(
-        &mut self,
+    pub fn schema(
+        &self,
         metadata: &ParquetMetaData,
-        root: usize,
-        leaf_start: usize,
-        selected: &crate::iceberg::metadata::IcebergField,
-        names: &Arc<std::collections::HashMap<String, i32>>,
-    ) -> exn::Result<Vec<usize>, IoError> {
-        let metadata = arrow_metadata(metadata, Some(self))?;
-        let (layout, mut leaves) =
-            iceberg_evolution::Layout::plan(metadata.schema().field(root), selected, names)?;
-        for leaf in &mut leaves {
-            *leaf += leaf_start;
-        }
-        self.iceberg_fields.insert(
-            root,
-            Arc::new(EvolvedField {
-                logical: selected.clone(),
-                names: Arc::clone(names),
-                leaf_start,
-                physical: (layout, leaves.clone()),
-            }),
-        );
-        Ok(leaves)
+    ) -> exn::Result<arrow_schema::SchemaRef, IoError> {
+        Ok(Arc::clone(arrow_metadata(metadata, Some(self))?.schema()))
     }
 
-    pub(crate) fn projected_iceberg(
-        &self,
-        meta: &ParquetMetaData,
-        paths: &[(usize, Arc<[Vec<String>]>)],
-    ) -> Option<Self> {
-        let mut cache = self.clone();
-        for (root, paths) in paths {
-            let source = self.iceberg_fields.get(root)?;
-            let mut field = source.logical.clone();
-            let paths = paths.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            iceberg_evolution::project_struct(&mut field.field_type, &paths);
-            cache
-                .select_iceberg_children(meta, *root, source.leaf_start, &field, &source.names)
-                .ok()?;
-        }
-        Some(cache)
+    /// Bind the output layout to the physical leaves selected for a root.
+    pub fn set_projection(&mut self, root: usize, layout: Layout, leaves: Vec<usize>) {
+        self.projections.insert(root, Arc::new((layout, leaves)));
+    }
+
+    pub fn projection(&self, root: usize) -> Option<&(Layout, Vec<usize>)> {
+        self.projections.get(&root).map(Arc::as_ref)
     }
 }
 
@@ -168,18 +157,24 @@ fn arrow_metadata(
         Arc::new(metadata.clone()),
         ArrowReaderOptions::new().with_skip_arrow_metadata(true),
     )
-    .map_err(crate::object_store::parquet_error_to_io)?;
+    .map_err(crate::parquet_error_to_io)?;
     if let Some(cache) = cache {
         let _ = cache.metadata.set(metadata.clone());
     }
     Ok(metadata)
 }
 
+pub(crate) fn supports_struct_filter(meta: &ParquetMetaData, schema: &Schema, expr: &Expr) -> bool {
+    !nested_projection::static_filters(meta, schema, std::slice::from_ref(expr))
+        .pushdown
+        .is_empty()
+}
+
 fn nested_field(field: &ParquetType) -> bool {
     field.is_group() || field.get_basic_info().repetition() == Repetition::REPEATED
 }
 
-pub(crate) fn has_nested_parquet_fields(meta: &ParquetMetaData) -> bool {
+pub fn has_nested_parquet_fields(meta: &ParquetMetaData) -> bool {
     meta.file_metadata()
         .schema_descr()
         .root_schema()
@@ -190,21 +185,20 @@ pub(crate) fn has_nested_parquet_fields(meta: &ParquetMetaData) -> bool {
 
 /// The native decoder addresses physical leaf columns. Convert scalar roots to leaf indices
 /// when nested columns exist elsewhere in the file.
-pub(crate) fn native_scalar_layout(
+pub fn native_scalar_layout(
     meta: &ParquetMetaData,
-    morsel: &ParquetMorsel,
+    full_schema: &Schema,
+    runtime_filters: &[RuntimeFilter],
+    scan_filters: &[Expr],
     projection: &[usize],
-) -> Option<(ParquetMorsel, Vec<usize>)> {
+) -> Option<(Schema, Vec<usize>)> {
     let roots = meta
         .file_metadata()
         .schema_descr()
         .root_schema()
         .get_fields();
-    let filters = crate::parquet_reader::collect_table_early_predicates(
-        &morsel.full_schema,
-        &morsel.runtime_filters,
-        &morsel.scan_filters,
-    );
+    let filters =
+        crate::filter::collect_table_early_predicates(full_schema, runtime_filters, scan_filters);
     if projection
         .iter()
         .copied()
@@ -214,7 +208,7 @@ pub(crate) fn native_scalar_layout(
         return None;
     }
 
-    if !nested_projection::static_filters(meta, &morsel.full_schema, &morsel.scan_filters)
+    if !nested_projection::static_filters(meta, full_schema, scan_filters)
         .pushdown
         .is_empty()
     {
@@ -229,22 +223,14 @@ pub(crate) fn native_scalar_layout(
                 Field::new(format!("\0unused_leaf_{root}_{leaf}"), DataType::Null, true)
             }));
         } else {
-            fields.push(morsel.full_schema.fields.get(root)?.clone());
+            fields.push(full_schema.fields.get(root)?.clone());
         }
     }
     let native_projection = projection
         .iter()
         .map(|&index| root_to_leaf[index])
         .collect();
-    let mut native = morsel.clone();
-    native.full_schema = Arc::new(Schema::new(fields));
-    if let Some(context) = native.object_store.as_mut() {
-        // Prefetch was planned in the original top-level column index space.
-        if let Some(ticket) = context.prefetch_ticket.take() {
-            ticket.release();
-        }
-    }
-    Some((native, native_projection))
+    Some((Schema::new(fields), native_projection))
 }
 
 fn is_arrow_variant_extension(field: &arrow_schema::Field) -> bool {
@@ -261,7 +247,7 @@ fn is_arrow_variant_extension(field: &arrow_schema::Field) -> bool {
 
 /// Maps top-level Parquet fields (both flat primitives and nested `STRUCT`/`LIST`/`MAP`/`JSON`)
 /// to a Goose IR [`Schema`].
-pub(crate) fn top_level_parquet_schema_lenient(
+pub fn top_level_parquet_schema_lenient(
     meta: &ParquetMetaData,
 ) -> exn::Result<(Schema, Vec<Option<IoError>>), IoError> {
     let parquet_schema = meta.file_metadata().schema_descr();
@@ -320,7 +306,7 @@ pub(crate) fn top_level_parquet_schema_lenient(
 }
 
 /// Leaf spans for top-level fields, including every leaf of a nested root.
-pub(crate) fn root_leaf_ranges(meta: &ParquetMetaData) -> Vec<std::ops::Range<usize>> {
+pub fn root_leaf_ranges(meta: &ParquetMetaData) -> Vec<std::ops::Range<usize>> {
     let mut start = 0;
     meta.file_metadata()
         .schema_descr()
@@ -345,29 +331,28 @@ fn count_parquet_leaves(t: &ParquetType) -> usize {
     }
 }
 
-/// Decodes a Parquet morsel containing nested (`STRUCT`/`LIST`/`MAP`) columns via
-/// `ParquetRecordBatchReaderBuilder`, converting nested Arrow arrays into `FlatVector::Variant`.
-pub(crate) fn read_nested_parquet_morsel(
-    morsel: &ParquetMorsel,
-    metadata: &ParquetMetaData,
-    cache: Option<&ArrowScanCache>,
-    proj_indices: &[usize],
-    proj_schema: &Arc<Schema>,
-    batch_size: usize,
-) -> exn::Result<Vec<RowVector>, IoError> {
-    read_arrow_rows(
-        morsel,
-        metadata,
-        cache,
-        proj_indices,
-        proj_schema,
-        batch_size,
-        None,
-    )
+/// Logical inputs for decoding a window within one row group.
+pub struct ArrowRows<'a> {
+    pub row_group_idx: usize,
+    pub start_row_in_rg: usize,
+    pub num_rows: usize,
+    pub rg_file_row_offset: u64,
+    pub full_schema: &'a Schema,
+    pub runtime_filters: &'a [RuntimeFilter],
+    pub scan_filters: &'a [Expr],
+    pub struct_leaf_paths: Option<&'a std::collections::HashMap<usize, Vec<Vec<String>>>>,
+    pub delete_positions: Option<&'a dyn Fn(u64) -> bool>,
 }
 
-pub(crate) fn read_arrow_rows(
-    morsel: &ParquetMorsel,
+/// Decodes a Parquet morsel containing nested (`STRUCT`/`LIST`/`MAP`) columns via
+/// `ParquetRecordBatchReaderBuilder`, converting nested Arrow arrays into `FlatVector::Variant`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The source, metadata and cache are independent of output and selection"
+)]
+pub fn read_arrow_rows<T: parquet::file::reader::ChunkReader + Clone + 'static>(
+    source: T,
+    morsel: &ArrowRows<'_>,
     metadata: &ParquetMetaData,
     cache: Option<&ArrowScanCache>,
     proj_indices: &[usize],
@@ -379,58 +364,26 @@ pub(crate) fn read_arrow_rows(
         metadata: arrow_metadata(metadata, cache)?,
         morsel,
         cache,
-        predicates: crate::parquet_reader::collect_table_early_predicates(
-            &morsel.full_schema,
-            &morsel.runtime_filters,
-            &morsel.scan_filters,
+        predicates: crate::filter::collect_table_early_predicates(
+            morsel.full_schema,
+            morsel.runtime_filters,
+            morsel.scan_filters,
         ),
         struct_filters: nested_projection::static_filters(
             metadata,
-            &morsel.full_schema,
-            &morsel.scan_filters,
+            morsel.full_schema,
+            morsel.scan_filters,
         ),
         batch_size,
     };
-    if let Some(os_ctx) = morsel.object_store.as_deref() {
-        if let Some(t) = os_ctx.prefetch_ticket.as_ref() {
-            t.release();
-        }
-        let chunk_reader = crate::object_store::ObjectStoreChunkReader::new(
-            Arc::clone(&os_ctx.store),
-            &*morsel.file_key,
-            os_ctx.file_len,
-        )
-        .with_small_chunks(
-            scan.metadata
-                .metadata()
-                .row_group(morsel.row_group_idx)
-                .columns()
-                .iter()
-                .filter_map(|col| {
-                    let start = u64::try_from(
-                        col.dictionary_page_offset()
-                            .unwrap_or(col.data_page_offset()),
-                    )
-                    .ok()?;
-                    let len = usize::try_from(col.compressed_size()).ok()?;
-                    Some(crate::ByteRange::new(start, len))
-                }),
-        );
-        return scan.read(chunk_reader, proj_indices, proj_schema, selected);
-    }
-
-    let pread = match &morsel.pread_file {
-        Some(pread) => pread.clone(),
-        None => crate::pread::PreadFile::open(&crate::local_path_from_location(&morsel.file_key)?)?,
-    };
-    scan.read(pread, proj_indices, proj_schema, selected)
+    scan.read(source, proj_indices, proj_schema, selected)
 }
 
 struct ArrowScan<'a> {
     metadata: ArrowReaderMetadata,
-    morsel: &'a ParquetMorsel,
+    morsel: &'a ArrowRows<'a>,
     cache: Option<&'a ArrowScanCache>,
-    predicates: Vec<(usize, Vec<crate::parquet_decoder::EarlyPredicate>)>,
+    predicates: Vec<(usize, Vec<crate::decoder::EarlyPredicate>)>,
     struct_filters: nested_projection::StructFilters,
     batch_size: usize,
 }
@@ -547,16 +500,12 @@ impl ArrowScan<'_> {
             proj_indices,
             predicates,
             struct_filters,
-            morsel.struct_leaf_paths.as_deref(),
+            morsel.struct_leaf_paths,
         );
         // Each evolved root has its own projected physical children and logical layout.
         let evolution = decoded_indices
             .iter()
-            .map(|root| {
-                self.cache
-                    .and_then(|c| c.iceberg_fields.get(root))
-                    .map(|f| &f.physical)
-            })
+            .map(|root| self.cache.and_then(|c| c.projection(*root)))
             .collect::<Vec<_>>();
         let mask = if evolution.iter().any(Option::is_some) {
             let mut leaves = Vec::new();
@@ -584,11 +533,10 @@ impl ArrowScan<'_> {
             })
             .collect::<Vec<_>>();
         let legacy = if legacy_leaves.iter().any(Option::is_some) || !nested_legacy.is_empty() {
-            let physical = SerializedFileReader::new(source)
-                .map_err(crate::object_store::parquet_error_to_io)?;
+            let physical = SerializedFileReader::new(source).map_err(crate::parquet_error_to_io)?;
             let row_group = physical
                 .get_row_group(morsel.row_group_idx)
-                .map_err(crate::object_store::parquet_error_to_io)?;
+                .map_err(crate::parquet_error_to_io)?;
             legacy::validate_selected(
                 row_group.as_ref(),
                 builder.schema(),
@@ -601,7 +549,7 @@ impl ArrowScan<'_> {
                 .map(|index| {
                     index
                         .map(|index| {
-                            crate::parquet_reader::decode_rg_column_slice(
+                            crate::decoder::fallback::decode_rg_column_slice(
                                 row_group.as_ref(),
                                 index,
                                 &DataType::TimestampMicros,
@@ -663,14 +611,13 @@ impl ArrowScan<'_> {
             .with_projection(mask)
             .with_batch_size(self.batch_size.max(1))
             .build()
-            .map_err(crate::object_store::parquet_error_to_io)?;
+            .map_err(crate::parquet_error_to_io)?;
 
         let uuid_roots = UuidLayout::project(reader.schema().fields(), &uuid_leaves)?;
         let mut offset = 0;
         for rb in reader {
-            let rb = rb.map_err(|error| {
-                crate::object_store::decode_error_to_io("Parquet arrow batch read", &error)
-            })?;
+            let rb =
+                rb.map_err(|error| crate::decode_error_to_io("Parquet arrow batch read", &error))?;
             let rv = record_batch_to_row_vector(
                 &rb,
                 &decoded_schema,
@@ -687,12 +634,12 @@ impl ArrowScan<'_> {
                         morsel.rg_file_row_offset + (morsel.start_row_in_rg + offset) as u64;
                     let mut bits = MutableBitmap::with_capacity(rv.num_rows);
                     for row in 0..rv.num_rows {
-                        bits.push(!deleted.contains(batch_file_start + row as u64));
+                        bits.push(!deleted(batch_file_start + row as u64));
                     }
                     active = SelectivityVector::from_bitmap(bits.freeze());
                 }
                 for (index, predicates) in predicates {
-                    active = crate::parquet_decoder::eval_early_predicates(
+                    active = crate::decoder::eval_early_predicates(
                         predicates,
                         &rv.columns[position(*index)],
                         Some(&active),
@@ -721,7 +668,7 @@ fn record_batch_to_row_vector(
     legacy: &[Option<Vector>],
     uuid_roots: &[Option<UuidLayout>],
     variant_roots: &[bool],
-    evolution: &[Option<&(iceberg_evolution::Layout, Vec<usize>)>],
+    evolution: &[Option<&(Layout, Vec<usize>)>],
     offset: usize,
 ) -> exn::Result<RowVector, IoError> {
     let num_rows = rb.num_rows();
@@ -761,7 +708,7 @@ fn arrow_nulls_to_bitmap(arr: &dyn Array) -> Option<Bitmap> {
     Some(bm.freeze())
 }
 
-pub(crate) fn ipc_array_to_vector(arr: &ArrayRef, dt: &DataType) -> exn::Result<Vector, IoError> {
+pub fn ipc_array_to_vector(arr: &ArrayRef, dt: &DataType) -> exn::Result<Vector, IoError> {
     arrow_array_to_vector(arr, dt, *dt == DataType::Variant, None)
 }
 
@@ -863,7 +810,7 @@ fn arrow_array_to_vector(
                     ArrowDataType::FixedSizeBinary(_) => arr.as_fixed_size_binary().value(row),
                     _ => exn::bail!(IoError::data_corruption("Expected Arrow binary column")),
                 };
-                out.try_append(value).map_err(crate::error::from_vector)?;
+                out.try_append(value).map_err(crate::from_vector)?;
             }
             Ok(Vector::Flat(out.finish()))
         }
@@ -1000,7 +947,7 @@ fn arrow_array_to_vector(
                     let a = arr.as_string_view();
                     for value in a.iter() {
                         if let Some(v) = value {
-                            b.try_append_str(v).map_err(crate::error::from_vector)?;
+                            b.try_append_str(v).map_err(crate::from_vector)?;
                         } else {
                             b.append_null();
                         }
@@ -1010,8 +957,7 @@ fn arrow_array_to_vector(
                     let a = arr.as_string::<i32>();
                     for i in 0..len {
                         if a.is_valid(i) {
-                            b.try_append_str(a.value(i))
-                                .map_err(crate::error::from_vector)?;
+                            b.try_append_str(a.value(i)).map_err(crate::from_vector)?;
                         } else {
                             b.append_null();
                         }
@@ -1021,8 +967,7 @@ fn arrow_array_to_vector(
                     let a = arr.as_string::<i64>();
                     for i in 0..len {
                         if a.is_valid(i) {
-                            b.try_append_str(a.value(i))
-                                .map_err(crate::error::from_vector)?;
+                            b.try_append_str(a.value(i)).map_err(crate::from_vector)?;
                         } else {
                             b.append_null();
                         }
@@ -1034,7 +979,7 @@ fn arrow_array_to_vector(
                         if a.is_valid(i) {
                             let uuid = uuid_text(a.value(i))?;
                             b.try_append_str(std::str::from_utf8(&uuid).expect("hex is ASCII"))
-                                .map_err(crate::error::from_vector)?;
+                                .map_err(crate::from_vector)?;
                         } else {
                             b.append_null();
                         }
@@ -1073,7 +1018,7 @@ fn arrow_array_to_variant_selected(
     arr: &dyn Array,
     parse_json_strings: bool,
     uuid: Option<&UuidLayout>,
-    layout: Option<&iceberg_evolution::Layout>,
+    layout: Option<&Layout>,
 ) -> exn::Result<Vector, IoError> {
     let len = arr.len();
     let mut out = VariantVectorBuilder::with_capacity(len);
@@ -1096,13 +1041,13 @@ fn arrow_array_to_variant_selected(
                     IoError::data_corruption(format!("Invalid JSON in Parquet VARIANT: {e}"))
                 })?;
                 out.try_append_builder(&mut vb)
-                    .map_err(crate::error::from_vector)?;
+                    .map_err(crate::from_vector)?;
                 continue;
             }
         }
         encode_selected_row(arr, row, &mut vb, uuid, layout)?;
         out.try_append_builder(&mut vb)
-            .map_err(crate::error::from_vector)?;
+            .map_err(crate::from_vector)?;
     }
     Ok(Vector::Flat(out.finish()))
 }
@@ -1235,7 +1180,7 @@ fn encode_selected_row(
     row: usize,
     vb: &mut VariantBuilder,
     uuid: Option<&UuidLayout>,
-    layout: Option<&iceberg_evolution::Layout>,
+    layout: Option<&Layout>,
 ) -> exn::Result<(), IoError> {
     if arr.is_null(row) {
         vb.add_json_null();
@@ -1300,18 +1245,18 @@ fn encode_selected_row(
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow StructArray"))?;
             vb.begin_object();
-            if let Some(iceberg_evolution::Layout::Struct(children)) = layout {
+            if let Some(Layout::Struct(children)) = layout {
                 for (name, choice) in children {
                     vb.add_string(name).map_err(IoError::from)?;
                     match choice {
-                        iceberg_evolution::Child::Present(index, nested) => encode_selected_row(
+                        Child::Present(index, nested) => encode_selected_row(
                             sa.column(*index).as_ref(),
                             row,
                             vb,
                             UuidLayout::child(uuid, *index),
                             Some(nested),
                         )?,
-                        iceberg_evolution::Child::Missing(value) => {
+                        Child::Missing(value) => {
                             vb.add_value(value.as_ref()).map_err(IoError::from)?
                         }
                     }
@@ -1341,7 +1286,7 @@ fn encode_selected_row(
                     i,
                     vb,
                     uuid,
-                    layout.and_then(iceberg_evolution::Layout::element),
+                    layout.and_then(Layout::element),
                 )?;
             }
             vb.end_array().map_err(IoError::from)?;
@@ -1363,7 +1308,7 @@ fn encode_selected_row(
                     i,
                     vb,
                     uuid,
-                    layout.and_then(iceberg_evolution::Layout::element),
+                    layout.and_then(Layout::element),
                 )?;
             }
             vb.end_array().map_err(IoError::from)?;
@@ -1384,7 +1329,7 @@ fn encode_selected_row(
                     i,
                     vb,
                     uuid,
-                    layout.and_then(iceberg_evolution::Layout::element),
+                    layout.and_then(Layout::element),
                 )?;
             }
             vb.end_array().map_err(IoError::from)?;
@@ -1411,7 +1356,7 @@ fn encode_selected_row(
                     i,
                     vb,
                     value_uuid,
-                    layout.and_then(iceberg_evolution::Layout::element),
+                    layout.and_then(Layout::element),
                 )?;
             }
             vb.end_object().map_err(IoError::from)?;
@@ -1514,155 +1459,9 @@ fn encode_serde_json(
     Ok(())
 }
 
-/// Writes a nested Parquet fixture containing `STRUCT`, `LIST`, and `MAP` columns for
-/// end-to-end integration tests.
-#[cfg(test)]
-fn write_nested_parquet_fixture(path: &std::path::Path) -> exn::Result<(), IoError> {
-    use arrow_array::BooleanArray;
-    use arrow_array::Int64Array;
-    use arrow_array::StringArray;
-    use arrow_array::builder::Int64Builder;
-    use arrow_array::builder::ListBuilder;
-    use arrow_array::builder::MapBuilder;
-    use arrow_array::builder::StringBuilder;
-    use arrow_schema::Field as ArrowField;
-    use arrow_schema::Fields as ArrowFields;
-    use arrow_schema::Schema as ArrowSchema;
-    use parquet::arrow::ArrowWriter;
-
-    let id_col: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
-
-    // profile: STRUCT<id: INT64, name: UTF8, active: BOOLEAN>
-    let prof_fields = ArrowFields::from(vec![
-        ArrowField::new("id", ArrowDataType::Int64, false),
-        ArrowField::new("name", ArrowDataType::Utf8, true),
-        ArrowField::new("active", ArrowDataType::Boolean, false),
-    ]);
-    let prof_struct = StructArray::try_new(
-        prof_fields.clone(),
-        vec![
-            Arc::new(Int64Array::from(vec![101, 102, 103])) as ArrayRef,
-            Arc::new(StringArray::from(vec![Some("alice"), Some("bob"), None])) as ArrayRef,
-            Arc::new(BooleanArray::from(vec![true, false, true])) as ArrayRef,
-        ],
-        None,
-    )
-    .map_err(|e| IoError::internal(format!("StructArray build error: {e}")))?;
-
-    // tags: LIST<UTF8>
-    let mut list_builder = ListBuilder::new(StringBuilder::new());
-    list_builder.values().append_value("rust");
-    list_builder.values().append_value("olap");
-    list_builder.append(true);
-    list_builder.values().append_value("sql");
-    list_builder.append(true);
-    list_builder.append(false); // SQL NULL row
-    let tags_col: ArrayRef = Arc::new(list_builder.finish());
-
-    // attrs: MAP<UTF8, INT64>
-    let mut map_builder = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
-    map_builder.keys().append_value("tier");
-    map_builder.values().append_value(1);
-    map_builder.keys().append_value("score");
-    map_builder.values().append_value(95);
-    map_builder
-        .append(true)
-        .map_err(|e| IoError::internal(e.to_string()))?;
-
-    map_builder.keys().append_value("tier");
-    map_builder.values().append_value(2);
-    map_builder
-        .append(true)
-        .map_err(|e| IoError::internal(e.to_string()))?;
-
-    map_builder.keys().append_value("tier");
-    map_builder.values().append_value(3);
-    map_builder
-        .append(true)
-        .map_err(|e| IoError::internal(e.to_string()))?;
-    let attrs_col: ArrayRef = Arc::new(map_builder.finish());
-
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", ArrowDataType::Int64, false),
-        ArrowField::new("profile", ArrowDataType::Struct(prof_fields), true),
-        ArrowField::new("tags", tags_col.data_type().clone(), true),
-        ArrowField::new("attrs", attrs_col.data_type().clone(), true),
-    ]));
-
-    let rb = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![id_col, Arc::new(prof_struct), tags_col, attrs_col],
-    )
-    .map_err(|e| IoError::internal(format!("RecordBatch build error: {e}")))?;
-
-    let file = File::create(path).map_err(|e| {
-        IoError::internal(format!(
-            "Failed to create nested parquet fixture {}: {e}",
-            path.display()
-        ))
-    })?;
-    let mut writer = ArrowWriter::try_new(file, schema, None)
-        .map_err(|e| IoError::internal(format!("ArrowWriter error: {e}")))?;
-    writer
-        .write(&rb)
-        .map_err(|e| IoError::internal(format!("ArrowWriter write error: {e}")))?;
-    writer
-        .close()
-        .map_err(|e| IoError::internal(format!("ArrowWriter close error: {e}")))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TableSource;
-
-    #[test]
-    fn iceberg_path_projection_rebinds_renames_defaults_and_physical_ordinals() {
-        let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
-        write_nested_parquet_fixture(&path).unwrap();
-        let reader = SerializedFileReader::new(File::open(&path).unwrap()).unwrap();
-        let meta = reader.metadata();
-        let field = serde_json::from_value(serde_json::json!({
-            "id":10, "name":"profile","required":false,"type":{"type":"struct","fields":[
-                {"id":11,"name":"renamed_id","type":"long","required":true},
-                {"id":12,"name":"label","type":"string","required":false},
-                {"id":13,"name":"new_flag","type":"boolean","required":false,"initial-default":true}
-            ]}
-        }))
-        .unwrap();
-        let names = [("id", 11), ("name", 12)]
-            .into_iter()
-            .map(|(name, id)| (crate::iceberg::metadata::child_mapping_key(10, name), id))
-            .collect();
-        let mut cache = ArrowScanCache::default();
-        let full = cache
-            .select_iceberg_children(meta, 1, 1, &field, &Arc::new(names))
-            .unwrap();
-        assert_eq!(full, [1, 2]);
-        let projected = cache
-            .projected_iceberg(
-                meta,
-                &[(
-                    1,
-                    vec![vec!["label".into()], vec!["new_flag".into()]].into(),
-                )],
-            )
-            .unwrap();
-        let (layout, leaves) = &projected.iceberg_fields[&1].physical;
-        assert_eq!(leaves, &[2]);
-        let iceberg_evolution::Layout::Struct(children) = layout else {
-            panic!("expected struct")
-        };
-        assert!(
-            matches!(&children[0],(key,iceberg_evolution::Child::Present(0,_)) if key=="label")
-        );
-        assert!(
-            matches!(&children[1],(key,iceberg_evolution::Child::Missing(v)) if key=="new_flag" && v.as_ref() == goose_ir::variant::VariantRef::Boolean(true))
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
     #[test]
     fn numeric_map_keys_preserve_their_display_value() {
         let decimal = arrow_array::Decimal128Array::from(vec![12345])
@@ -1677,258 +1476,5 @@ mod tests {
         ] {
             assert_eq!(arrow_map_key_to_string(array, 0, None).unwrap(), expected);
         }
-    }
-
-    #[test]
-    fn nested_parquet_fixture_contains_variant_columns() {
-        let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
-        write_nested_parquet_fixture(&path).unwrap();
-        let source = crate::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
-        assert_eq!(source.schema().len(), 4);
-        assert!(
-            source.schema().fields()[1..]
-                .iter()
-                .all(|field| field.data_type == goose_ir::DataType::Variant)
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn nested_parquet_distinguishes_fixed_binary_from_uuid_annotations() {
-        use goose_ir::variant::VariantRef;
-        use parquet::data_type::FixedLenByteArray;
-        use parquet::data_type::FixedLenByteArrayType;
-        use parquet::file::properties::WriterProperties;
-        use parquet::file::writer::SerializedFileWriter;
-        use parquet::schema::parser::parse_message_type;
-
-        let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
-        let schema = Arc::new(
-            parse_message_type(
-                "message root {
-                    REQUIRED GROUP nested {
-                        REQUIRED FIXED_LEN_BYTE_ARRAY(16) plain;
-                        REQUIRED FIXED_LEN_BYTE_ARRAY(16) uuid (UUID);
-                        REQUIRED GROUP items (LIST) {
-                            REPEATED GROUP list {
-                                REQUIRED GROUP element {
-                                    REQUIRED FIXED_LEN_BYTE_ARRAY(16) plain;
-                                    REQUIRED FIXED_LEN_BYTE_ARRAY(16) uuid (UUID);
-                                }
-                            }
-                        }
-                        REQUIRED GROUP lookup (MAP) {
-                            REPEATED GROUP key_value {
-                                REQUIRED FIXED_LEN_BYTE_ARRAY(16) key (UUID);
-                                REQUIRED GROUP value {
-                                    REQUIRED FIXED_LEN_BYTE_ARRAY(16) plain;
-                                    REQUIRED FIXED_LEN_BYTE_ARRAY(16) uuid (UUID);
-                                }
-                            }
-                        }
-                    }
-                }",
-            )
-            .unwrap(),
-        );
-        let mut writer = SerializedFileWriter::new(
-            File::create(&path).unwrap(),
-            schema,
-            Arc::new(WriterProperties::builder().build()),
-        )
-        .unwrap();
-        let bytes: Vec<u8> = (0..16).collect();
-        let value = FixedLenByteArray::from(bytes.clone());
-        let mut group = writer.next_row_group().unwrap();
-        for index in 0..7 {
-            let mut column = group.next_column().unwrap().unwrap();
-            let (def_levels, rep_levels) = if index < 2 {
-                (None, None)
-            } else {
-                (Some(&[1][..]), Some(&[0][..]))
-            };
-            column
-                .typed::<FixedLenByteArrayType>()
-                .write_batch(std::slice::from_ref(&value), def_levels, rep_levels)
-                .unwrap();
-            column.close().unwrap();
-        }
-        group.close().unwrap();
-        writer.close().unwrap();
-
-        let source = crate::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
-        let (morsels, _) = source.plan_morsels(None, &[], 1).unwrap();
-        let first = source.read_morsel(&morsels[0], 1).unwrap()[0].get_row(0);
-        let goose_ir::ScalarValue::Variant(nested) = &first[0] else {
-            panic!("missing struct")
-        };
-        let nested = nested.as_ref();
-        let uuid = "00010203-0405-0607-0809-0a0b0c0d0e0f";
-        let list_item = nested.get_field("items").unwrap().get_index(0).unwrap();
-        let map_value = nested.get_field("lookup").unwrap().get_field(uuid).unwrap();
-        for object in [nested, list_item, map_value] {
-            assert!(matches!(object.get_field("plain"), Some(VariantRef::Binary(v)) if v == bytes));
-            assert!(matches!(object.get_field("uuid"), Some(VariantRef::String(s)) if s == uuid));
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn scan_field_hints_respect_output_order_predicates_and_duplicate_roots() {
-        let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
-        write_nested_parquet_fixture(&path).unwrap();
-        let source = crate::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
-        let predicate = goose_ir::Expr::ScalarFunction {
-            func: goose_ir::ScalarFunc::VariantGetFieldStr,
-            args: vec![goose_ir::col("profile"), goose_ir::lit("name")],
-            data_type: DataType::Utf8,
-        }
-        .eq(goose_ir::lit("bob"));
-
-        for (projection, profile_output, reset, whole_root) in [
-            (Some(&[1, 0][..]), 0, false, false),
-            (Some(&[1, 0, 1][..]), 0, false, true),
-            (None, 1, false, false),
-            (None, 1, true, true),
-        ] {
-            let (mut splits, _) = source
-                .plan_morsels(projection, std::slice::from_ref(&predicate), 8)
-                .unwrap();
-            let mut rows = Vec::new();
-            for split in &mut splits {
-                let crate::IoMorsel::Custom(inner) = split else {
-                    panic!("expected a Parquet split");
-                };
-                let hint = Arc::get_mut(inner).unwrap();
-                hint.project_variant_fields(&[(profile_output, Arc::from(["id".to_owned()]))]);
-                if reset {
-                    hint.project_variant_fields(&[]);
-                }
-                for batch in source.read_morsel(split, 8).unwrap() {
-                    let batch = batch.compact();
-                    rows.extend((0..batch.num_rows).map(|row| batch.get_row(row)));
-                }
-            }
-            assert_eq!(rows.len(), 1);
-            let goose_ir::ScalarValue::Variant(profile) = &rows[0][profile_output] else {
-                panic!("expected the projected profile");
-            };
-            let profile = profile.as_ref();
-            assert!(matches!(
-                profile.get_field("id"),
-                Some(goose_ir::variant::VariantRef::Int(102))
-            ));
-            assert!(profile.get_field("name").is_some());
-            assert_eq!(profile.get_field("active").is_some(), whole_root);
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn sparse_struct_filter_does_not_drop_fields_from_projected_variant() {
-        let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
-        write_nested_parquet_fixture(&path).unwrap();
-        let source = crate::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
-        let predicate = goose_ir::Expr::ScalarFunction {
-            func: goose_ir::ScalarFunc::VariantGetFieldStr,
-            args: vec![goose_ir::col("profile"), goose_ir::lit("name")],
-            data_type: DataType::Utf8,
-        }
-        .eq(goose_ir::lit("bob"));
-        let reader = SerializedFileReader::new(File::open(&path).unwrap()).unwrap();
-        let meta = reader.metadata();
-        let parquet = meta.file_metadata().schema_descr();
-        let hints = [(1usize, vec![vec!["name".into()]])].into();
-        let projection = nested_projection::project_leaves(
-            parquet,
-            meta.row_group(0),
-            &[1],
-            &[1],
-            &[],
-            &nested_projection::StructFilters::default(),
-            Some(&hints),
-        );
-        let leaves = parquet
-            .columns()
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| projection.leaf_included(*index))
-            .map(|(_, col)| col.name())
-            .collect::<Vec<_>>();
-        assert_eq!(leaves, ["name"]);
-        let read = |projection: &[usize]| {
-            let (morsels, _) = source
-                .plan_morsels(Some(projection), std::slice::from_ref(&predicate), 1)
-                .unwrap();
-            morsels
-                .iter()
-                .flat_map(|morsel| source.read_morsel(morsel, 1).unwrap())
-                .map(|batch| batch.compact().get_row(0))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(read(&[0]), [vec![goose_ir::ScalarValue::Int64(2)]]);
-        let projected = read(&[1]);
-        assert_eq!(projected.len(), 1);
-        let goose_ir::ScalarValue::Variant(profile) = &projected[0][0] else {
-            panic!("missing profile")
-        };
-        assert!(matches!(
-            profile.as_ref().get_field("id"),
-            Some(goose_ir::variant::VariantRef::Int(102))
-        ));
-        assert!(matches!(
-            profile.as_ref().get_field("active"),
-            Some(goose_ir::variant::VariantRef::Boolean(false))
-        ));
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn nested_legacy_timestamps_reject_arrow_nanosecond_overflow() {
-        use parquet::column::writer::ColumnWriter;
-        use parquet::data_type::Int96;
-        use parquet::file::properties::WriterProperties;
-        use parquet::file::writer::SerializedFileWriter;
-        use parquet::schema::parser::parse_message_type;
-
-        let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
-        let schema = Arc::new(
-            parse_message_type("message root { REQUIRED GROUP nested { REQUIRED INT96 legacy; } }")
-                .unwrap(),
-        );
-        let mut writer = SerializedFileWriter::new(
-            File::create(&path).unwrap(),
-            schema,
-            Arc::new(WriterProperties::builder().build()),
-        )
-        .unwrap();
-        let mut rg = writer.next_row_group().unwrap();
-        let mut column = rg.next_column().unwrap().unwrap();
-        let ColumnWriter::Int96ColumnWriter(values) = column.untyped() else {
-            unreachable!()
-        };
-        let mut valid = Int96::new();
-        valid.set_data(10_500, 0, 2_440_588);
-        let mut overflow = Int96::new();
-        overflow.set_data(0, 0, 2_600_000);
-        values.write_batch(&[valid, overflow], None, None).unwrap();
-        column.close().unwrap();
-        rg.close().unwrap();
-        writer.close().unwrap();
-
-        let source = crate::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
-        let (morsels, _) = source.plan_morsels(None, &[], 1).unwrap();
-        let (ok, bad) = (&morsels[0], &morsels[1]);
-        let first = source.read_morsel(ok, 1).unwrap()[0].get_row(0);
-        let goose_ir::ScalarValue::Variant(value) = &first[0] else {
-            panic!("missing struct")
-        };
-        assert!(matches!(
-            value.as_ref().get_field("legacy"),
-            Some(goose_ir::variant::VariantRef::TimestampMicros(10))
-        ));
-        let error = source.read_morsel(bad, 1).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::Overflow);
-        std::fs::remove_file(path).unwrap();
     }
 }

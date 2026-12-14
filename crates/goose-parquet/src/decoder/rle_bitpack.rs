@@ -1141,7 +1141,7 @@ pub(super) fn decode_plain_values(
     dt: &DataType,
     col_meta: &ColumnChunkMetaData,
 ) -> exn::Result<Vector, IoError> {
-    if let Some(encoding) = crate::parquet_reader::scalar_encoding(col_meta.column_descr())? {
+    if let Some(encoding) = crate::schema::scalar_encoding(col_meta.column_descr())? {
         let width = encoding.width();
         let len = count
             .checked_mul(width)
@@ -1149,14 +1149,12 @@ pub(super) fn decode_plain_values(
         let bytes = buf
             .get(..len)
             .ok_or_else(|| IoError::data_corruption("Truncated converted Parquet PLAIN page"))?;
-        if matches!(encoding, crate::parquet_reader::ScalarEncoding::Uuid) {
+        if matches!(encoding, crate::schema::ScalarEncoding::Uuid) {
             let mut strings = StringViewBuilder::with_capacity(count);
             for value in bytes.chunks_exact(width) {
-                let uuid = crate::parquet_reader::uuid_text(value)?;
+                let uuid = crate::schema::uuid_text(value)?;
                 let text = std::str::from_utf8(&uuid).expect("hex is ASCII");
-                strings
-                    .try_append_str(text)
-                    .map_err(crate::error::from_vector)?;
+                strings.try_append_str(text).map_err(crate::from_vector)?;
             }
             return Ok(Vector::Flat(strings.finish()));
         }
@@ -1164,7 +1162,7 @@ pub(super) fn decode_plain_values(
             .chunks_exact(width)
             .map(|v| encoding.decode(v))
             .collect::<exn::Result<Vec<_>, IoError>>()?;
-        return Vector::from_scalars(dt, &values).map_err(crate::error::from_vector);
+        return Vector::from_scalars(dt, &values).map_err(crate::from_vector);
     }
     if let Some(storage) = parquet_integer_storage(dt) {
         return decode_parquet_integer(decode_plain_values(buf, count, &storage, col_meta)?, dt);
@@ -1217,7 +1215,7 @@ pub(super) fn decode_plain_values(
                     IoError::data_corruption("Truncated fixed-length binary page")
                 })?;
                 for value in data.chunks_exact(width) {
-                    out.try_append(value).map_err(crate::error::from_vector)?;
+                    out.try_append(value).map_err(crate::from_vector)?;
                 }
             } else {
                 let mut pos = 0;
@@ -1229,7 +1227,7 @@ pub(super) fn decode_plain_values(
                         "Truncated binary payload",
                     )?;
                     out.try_append(&buf[start..end])
-                        .map_err(crate::error::from_vector)?;
+                        .map_err(crate::from_vector)?;
                 }
             }
             Ok(Vector::Flat(out.finish()))
@@ -1252,8 +1250,7 @@ pub(super) fn gather_plain_utf8(
     let mut out = StringViewBuilder::with_capacity(targets.len());
     visit_plain_utf8(buf, rows, valid, targets, |value| {
         if let Some((_, text)) = value {
-            out.try_append_str(text)
-                .map_err(crate::error::from_vector)?;
+            out.try_append_str(text).map_err(crate::from_vector)?;
         } else {
             out.append_null();
         }
@@ -1359,7 +1356,7 @@ pub(super) fn plain_text_views(
                     IoError::data_corruption("Parquet string offset exceeds 32 bits")
                 })?;
                 StringView::try_new_out_of_line(text.as_bytes(), 0, offset)
-                    .map_err(crate::error::from_vector)?
+                    .map_err(crate::from_vector)?
             }
             None => StringView::default(),
         };

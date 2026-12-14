@@ -15,10 +15,9 @@
 use arrow_schema::DataType;
 use arrow_schema::SchemaRef;
 use arrow_schema::TimeUnit;
+use goose_vector::IoError;
 use parquet::column::reader::ColumnReader;
 use parquet::file::reader::RowGroupReader;
-
-use crate::error::IoError;
 
 /// The Arrow structural decoder uses a wrapping INT96-to-nanos conversion. Validate
 /// the selected physical values before reading them through that decoder.
@@ -50,7 +49,7 @@ pub(super) fn validate_selected(
         let meta = row_group.metadata().column(index).column_descr();
         let column = row_group
             .get_column_reader(index)
-            .map_err(crate::object_store::parquet_error_to_io)?;
+            .map_err(crate::parquet_error_to_io)?;
         let ColumnReader::Int96ColumnReader(mut column) = column else {
             exn::bail!(IoError::data_corruption(
                 "Invalid nested Parquet INT96 column storage"
@@ -59,7 +58,7 @@ pub(super) fn validate_selected(
         if start != 0
             && column
                 .skip_records(start)
-                .map_err(crate::object_store::parquet_error_to_io)?
+                .map_err(crate::parquet_error_to_io)?
                 != start
         {
             exn::bail!(IoError::data_corruption(
@@ -81,7 +80,7 @@ pub(super) fn validate_selected(
                     (meta.max_rep_level() > 0).then_some(&mut repetitions),
                     &mut values,
                 )
-                .map_err(crate::object_store::parquet_error_to_io)?;
+                .map_err(crate::parquet_error_to_io)?;
             if records == 0 {
                 exn::bail!(IoError::data_corruption(
                     "Truncated nested Parquet INT96 column"

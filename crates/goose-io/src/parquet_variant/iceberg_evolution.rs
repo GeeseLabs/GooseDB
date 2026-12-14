@@ -18,25 +18,14 @@ use std::collections::HashMap;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use goose_ir::VariantValue;
+pub(super) use goose_parquet::variant::Child;
+pub(super) use goose_parquet::variant::Layout;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::Value;
 
 use crate::IoError;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::child_mapping_key;
-
-#[derive(Debug)]
-pub(super) enum Layout {
-    Value,
-    Struct(Vec<(String, Child)>),
-    Element(Box<Layout>),
-}
-
-#[derive(Debug)]
-pub(super) enum Child {
-    Present(usize, Layout),
-    Missing(VariantValue),
-}
 
 type Names = HashMap<String, i32>;
 
@@ -95,27 +84,15 @@ pub(super) fn project_struct(ty: &mut Value, paths: &[&[String]]) {
     }
 }
 
-impl Layout {
-    pub(super) fn element(&self) -> Option<&Self> {
-        if let Self::Element(layout) = self {
-            Some(layout)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn plan(
-        root: &Field,
-        selected: &IcebergField,
-        names: &Names,
-    ) -> exn::Result<(Self, Vec<usize>), IoError> {
+impl super::EvolvedField {
+    pub(super) fn plan(&self, root: &Field) -> exn::Result<(Layout, Vec<usize>), IoError> {
         let mut leaves = Vec::new();
         let layout = Self::build(
             root,
-            selected.id,
-            &selected.field_type,
-            names,
-            0,
+            self.logical.id,
+            &self.logical.field_type,
+            &self.names,
+            self.leaf_start,
             &mut leaves,
         )?;
         Ok((layout, leaves))
@@ -128,11 +105,11 @@ impl Layout {
         names: &Names,
         start: usize,
         leaves: &mut Vec<usize>,
-    ) -> exn::Result<Self, IoError> {
+    ) -> exn::Result<Layout, IoError> {
         let physical = field.data_type();
         if ty.is_string() {
             leaves.extend(start..start + leaf_count(physical));
-            return Ok(Self::Value);
+            return Ok(Layout::Value);
         }
         match (ty["type"].as_str(), physical) {
             (Some("struct"), DataType::Struct(fields)) => {
@@ -215,7 +192,7 @@ impl Layout {
                         *index = positions[*index];
                     }
                 }
-                Ok(Self::Struct(children))
+                Ok(Layout::Struct(children))
             }
             (
                 Some("list"),
@@ -229,7 +206,7 @@ impl Layout {
                         "Iceberg list element field ID mismatch"
                     ));
                 }
-                Ok(Self::Element(Box::new(Self::build(
+                Ok(Layout::Element(Box::new(Self::build(
                     element,
                     selected,
                     &ty["element"],
@@ -254,7 +231,7 @@ impl Layout {
                 }
                 let value_start = start + leaf_count(fields[0].data_type());
                 leaves.extend(start..value_start);
-                Ok(Self::Element(Box::new(Self::build(
+                Ok(Layout::Element(Box::new(Self::build(
                     &fields[1],
                     value_id,
                     &ty["value"],

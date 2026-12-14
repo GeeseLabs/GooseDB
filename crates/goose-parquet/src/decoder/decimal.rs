@@ -14,8 +14,9 @@
 
 //! A Parquet integer decimal stores an unscaled signed coefficient. Reuse the native
 //! integer page kernels for dictionary selection and sparse gathering before widening.
+use goose_vector::IoError;
+
 use super::*;
-use crate::error::IoError;
 
 pub(super) fn storage(meta: &ColumnChunkMetaData) -> Option<DataType> {
     match meta.column_type() {

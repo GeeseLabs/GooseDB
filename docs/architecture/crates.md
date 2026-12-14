@@ -1,6 +1,6 @@
 # Crate boundaries
 
-GooseDB is a Cargo workspace of 13 crates plus the `xtask` build helper. The split keeps the engine core free of I/O, so the same engine can run embedded or distributed and stays deterministic in tests. This page lists what each crate may depend on and which rules enforce it. For what each crate owns, see the [Architecture overview](/architecture/#crates-and-why-the-boundaries-are-where-they-are) and [ARCHITECTURE.md](https://github.com/GeeseLabs/GooseDB/blob/main/ARCHITECTURE.md#crates-and-why-the-boundaries-are-where-they-are).
+GooseDB is a Cargo workspace of 14 crates plus the `xtask` build helper. The split keeps the engine core free of I/O, so the same engine can run embedded or distributed and stays deterministic in tests. This page lists what each crate may depend on and which rules enforce it. For what each crate owns, see the [Architecture overview](/architecture/#crates-and-why-the-boundaries-are-where-they-are) and [ARCHITECTURE.md](https://github.com/GeeseLabs/GooseDB/blob/main/ARCHITECTURE.md#crates-and-why-the-boundaries-are-where-they-are).
 
 The minimum supported Rust version is 1.98 (`rust-version` in the workspace `Cargo.toml`).
 
@@ -24,6 +24,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 | `goose-exec` | `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` | Exact |
 | `goose-dataframe` | `goose-exec`, `goose-function`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `exn`, `parking_lot`, `tikv-jemallocator` | Exact |
 | `goose-control` | `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` | Exact |
+| `goose-parquet` | Synchronous Parquet and Arrow decoding, core data crates and page codecs | Forbidden list |
 | `goose-io` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
 | `goose-cli` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
 | `goose-test-utils` | Workspace crates plus `exn`, `stacksafe` and `tempfile` | Not checked |
@@ -32,7 +33,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 
 ## Forbidden dependencies
 
-**I/O-only crates.** Eleven crates may be used only by `goose-io`. The list is `IO_ONLY` in the policy file:
+**I/O-only crates.** The policy reserves these dependencies for `goose-io`. The Parquet reader also uses `snap` and `zstd` for compressed pages.
 
 - `apache-avro`, `arrow-ipc`
 - `cache2`, `crc32fast`
@@ -43,10 +44,12 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 
 **Core crates.** The core is the five crates that do no I/O: the first four rows of the table and `goose-exec`. Besides the I/O-only crates, the core may not depend on:
 
-- `goose-io`;
+- `goose-io`, `goose-parquet`
 - `tokio`, `serde`;
 - `arrow-array`, `arrow-buffer`;
 - `arrow-schema`, `parquet`.
+
+**`goose-parquet`** excludes storage and network clients, async runtimes, Iceberg and the higher engine crates listed below.
 
 **`goose-io`.** It may use the core data crates, which are the first three rows of the table. It may not depend on the SQL front end, the optimizer, the executor or anything above them:
 
@@ -61,7 +64,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 - `goose-cli` may not depend on Arrow or Parquet crates:
   - `arrow-array`, `arrow-buffer`;
   - `arrow-ipc`, `arrow-schema`;
-  - `parquet`.
+  - `parquet`, `goose-parquet`.
 
 ## Host access
 

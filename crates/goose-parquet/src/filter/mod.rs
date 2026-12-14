@@ -12,29 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod feedback;
 mod shifted;
 
 use std::collections::HashMap;
 
+pub use feedback::AdaptiveFilterFeedback;
+pub use feedback::ColumnFilterFeedback;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::split_conjunction;
+use goose_vector::runtime_filter::RuntimeFilter;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 
 use super::metadata::extract_rg_col_stats_with_order;
-use crate::parquet_decoder::EarlyPredicate;
-use crate::runtime_filter::RuntimeFilter;
-use crate::runtime_filter::RuntimeFilterKind;
+use crate::decoder::EarlyPredicate;
 use crate::stats::ColumnStats;
-use crate::table_source::AdaptiveFilterFeedback;
 
 /// Metadata bounds were normalized to the table schema when the footer was cached.
 /// Missing, incompatible or reversed bounds cannot exclude a row group.
-pub(super) fn sparse_keys_exclude(keys: &[i64], low: &ScalarValue, high: &ScalarValue) -> bool {
+pub(crate) fn sparse_keys_exclude(keys: &[i64], low: &ScalarValue, high: &ScalarValue) -> bool {
     let (low, high) = match (low, high) {
         (ScalarValue::Int32(a), ScalarValue::Int32(b)) => (i64::from(*a), i64::from(*b)),
         (ScalarValue::Int64(a), ScalarValue::Int64(b)) => (*a, *b),
@@ -46,10 +48,10 @@ pub(super) fn sparse_keys_exclude(keys: &[i64], low: &ScalarValue, high: &Scalar
             .is_none_or(|k| *k > high)
 }
 
-pub(super) struct SparseRowGroups<'a>(Vec<(usize, &'a [i64])>);
+pub struct SparseRowGroups<'a>(Vec<(usize, &'a [i64])>);
 
 impl<'a> SparseRowGroups<'a> {
-    pub(super) fn new(schema: &Schema, filters: &'a [RuntimeFilter]) -> Self {
+    pub fn new(schema: &Schema, filters: &'a [RuntimeFilter]) -> Self {
         Self(
             filters
                 .iter()
@@ -62,10 +64,7 @@ impl<'a> SparseRowGroups<'a> {
         )
     }
 
-    pub(super) fn excludes_by<'b>(
-        &self,
-        col_stats: impl Fn(usize) -> Option<&'b ColumnStats>,
-    ) -> bool {
+    pub fn excludes_by<'b>(&self, col_stats: impl Fn(usize) -> Option<&'b ColumnStats>) -> bool {
         self.0.iter().any(|&(index, keys)| {
             col_stats(index).is_some_and(|stats| {
                 stats
@@ -77,21 +76,20 @@ impl<'a> SparseRowGroups<'a> {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn excludes(&self, columns: &[Option<ColumnStats>]) -> bool {
+    pub fn excludes(&self, columns: &[Option<ColumnStats>]) -> bool {
         self.excludes_by(|index| columns.get(index).and_then(Option::as_ref))
     }
 }
 
-pub(super) struct FilterStage {
-    pub(super) col_idx: usize,
-    pub(super) output_pos: Option<usize>,
-    pub(super) est_selectivity: f64,
-    pub(super) compressed_bytes: i64,
-    pub(super) preds: Vec<EarlyPredicate>,
+pub struct FilterStage {
+    pub col_idx: usize,
+    pub output_pos: Option<usize>,
+    pub est_selectivity: f64,
+    pub compressed_bytes: i64,
+    pub preds: Vec<EarlyPredicate>,
 }
 
-pub(super) fn expr_only_uses_schema(expr: &Expr, schema: &Schema) -> bool {
+pub fn expr_only_uses_schema(expr: &Expr, schema: &Schema) -> bool {
     let mut cols = std::collections::HashSet::new();
     expr.referenced_columns(&mut cols);
     cols.iter().all(|name| schema.index_of(name).is_some())
@@ -246,7 +244,7 @@ fn literal_like(
     }
 }
 
-pub(crate) fn parquet_supports_exact_filter(schema: &Schema, expr: &Expr) -> bool {
+pub fn parquet_supports_exact_filter(schema: &Schema, expr: &Expr) -> bool {
     if let Expr::BinaryExpr {
         op: BinaryOp::And,
         left,
@@ -274,7 +272,7 @@ pub(crate) fn parquet_supports_exact_filter(schema: &Schema, expr: &Expr) -> boo
     }
 }
 
-pub(crate) fn parquet_supports_exact_runtime_filter(schema: &Schema, rf: &RuntimeFilter) -> bool {
+pub fn parquet_supports_exact_runtime_filter(schema: &Schema, rf: &RuntimeFilter) -> bool {
     if !rf.is_exact() {
         return false;
     }
@@ -315,7 +313,7 @@ pub(crate) fn parquet_supports_exact_runtime_filter(schema: &Schema, rf: &Runtim
 /// runtime filters (which a downstream join re-verifies), so it is safe to skip dynamically
 /// if online feedback shows poor pruning selectivity.
 #[inline]
-pub(super) fn is_unprojected_advisory_stage(stage: &FilterStage) -> bool {
+pub fn is_unprojected_advisory_stage(stage: &FilterStage) -> bool {
     stage.output_pos.is_none()
         && !stage.preds.is_empty()
         && stage
@@ -327,7 +325,7 @@ pub(super) fn is_unprojected_advisory_stage(stage: &FilterStage) -> bool {
 /// Reorders filter stages online using empirical nanoseconds spent per eliminated row once
 /// every stage has passed warmup, while always keeping zero-match (`est_selectivity == 0.0`) stages
 /// first.
-pub(super) fn reorder_stages_with_feedback(
+pub fn reorder_stages_with_feedback(
     stages: &mut [FilterStage],
     feedback: Option<&AdaptiveFilterFeedback>,
 ) {
@@ -351,14 +349,14 @@ pub(super) fn reorder_stages_with_feedback(
 }
 
 /// Only a filter checked again by a retained join may be deferred.
-pub(super) fn defer_sparse_stage(stage: &FilterStage, survivors: Option<&[u32]>) -> bool {
+pub fn defer_sparse_stage(stage: &FilterStage, survivors: Option<&[u32]>) -> bool {
     is_unprojected_advisory_stage(stage)
         // A retained hash join reads a bucket and a candidate key (two cache lines).
         // Compare its remaining probe traffic with the compressed chunk to decode.
         && survivors.is_some_and(|s| stage.compressed_bytes.max(0) as u64 > (s.len() as u64).saturating_mul(128))
 }
 
-pub(super) fn scan_runtime_filters(filters: &[RuntimeFilter]) -> Vec<&RuntimeFilter> {
+pub fn scan_runtime_filters(filters: &[RuntimeFilter]) -> Vec<&RuntimeFilter> {
     let mut kept: Vec<&RuntimeFilter> = Vec::with_capacity(filters.len());
     for rf in filters {
         if rf.is_advisory()
@@ -449,7 +447,7 @@ fn pred_int_interval(pred: &EarlyPredicate, dt: &DataType) -> Option<(i128, i128
     }
 }
 
-pub(super) fn is_rg_tautology(
+pub fn is_rg_tautology(
     pred: &EarlyPredicate,
     dt: &DataType,
     non_null: bool,
@@ -569,7 +567,7 @@ fn pred_probe_words(pred: &EarlyPredicate) -> i64 {
     }
 }
 
-pub(super) fn collect_early_stages(
+pub fn collect_early_stages(
     proj_indices: &[usize],
     full_schema: &Schema,
     rg_meta: &RowGroupMetaData,
@@ -664,7 +662,7 @@ pub(super) fn collect_early_stages(
 
 /// Extracts `(table_col_idx, predicates)` for exact scan & runtime filter evaluation
 /// against an already-adapted `RowVector` (e.g. evolved Iceberg files or equality deletes).
-pub(crate) fn collect_table_early_predicates(
+pub fn collect_table_early_predicates(
     full_schema: &Schema,
     runtime_filters: &[RuntimeFilter],
     scan_filters: &[Expr],
@@ -802,10 +800,7 @@ fn estimate_int_rf_selectivity(
     clamped
 }
 
-pub(super) fn estimate_rf_rg_selectivity(
-    rf: &RuntimeFilter,
-    col_stats: Option<&ColumnStats>,
-) -> f64 {
+pub fn estimate_rf_rg_selectivity(rf: &RuntimeFilter, col_stats: Option<&ColumnStats>) -> f64 {
     match &rf.kind {
         RuntimeFilterKind::Empty => 0.0,
         RuntimeFilterKind::Int32 {
@@ -838,8 +833,7 @@ pub(super) fn estimate_rf_rg_selectivity(
     }
 }
 
-#[cfg(test)]
-pub(super) fn estimate_cmp_rg_selectivity(
+pub fn estimate_cmp_rg_selectivity(
     op: BinaryOp,
     lit: &ScalarValue,
     col_stats: Option<&ColumnStats>,
@@ -865,7 +859,7 @@ fn push_unique_col(out: &mut Vec<usize>, col_idx: usize) {
 /// - If ultra-selective (`expected_surviving < 1.0`): prefetch only the prefix of filter stages
 ///   needed to drop expected surviving rows below `1.0`, withholding payload columns so zero-match
 ///   row groups never transfer payload bytes.
-pub(super) fn select_prefetch_columns(
+pub fn select_prefetch_columns(
     proj_indices: &[usize],
     stages: &[FilterStage],
     rg_rows: usize,
@@ -873,7 +867,7 @@ pub(super) fn select_prefetch_columns(
     select_prefetch_columns_with_feedback(proj_indices, stages, rg_rows, None)
 }
 
-pub(super) fn select_prefetch_columns_with_feedback(
+pub fn select_prefetch_columns_with_feedback(
     proj_indices: &[usize],
     stages: &[FilterStage],
     rg_rows: usize,

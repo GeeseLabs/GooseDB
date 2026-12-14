@@ -15,7 +15,6 @@
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::BufReader;
-use std::io::Cursor;
 use std::io::Read;
 use std::io::{self};
 use std::path::Path;
@@ -876,84 +875,11 @@ impl ChunkReader for PreadFile {
     }
 }
 
-/// In-memory view over a single Parquet column chunk.
-/// Allows `SerializedPageReader` to parse page headers and read compressed pages with zero I/O
-/// syscalls.
-#[derive(Clone, Debug)]
-pub struct ColumnChunkSlice {
-    data: Bytes,
-    base_offset: u64,
-    file_len: u64,
-    indexed_rows: Option<Arc<[std::ops::Range<usize>]>>,
-}
+pub use goose_parquet::ColumnChunkSlice;
 
-impl ColumnChunkSlice {
-    #[inline]
-    pub fn from_bytes(data: Bytes, base_offset: u64, file_len: u64) -> Self {
-        Self {
-            data,
-            base_offset,
-            file_len,
-            indexed_rows: None,
-        }
-    }
-
-    pub(crate) fn with_indexed_rows(mut self, rows: Vec<std::ops::Range<usize>>) -> Self {
-        self.indexed_rows = Some(rows.into());
-        self
-    }
-
-    pub(crate) fn indexed_rows(&self) -> Option<&[std::ops::Range<usize>]> {
-        self.indexed_rows.as_deref()
-    }
-
-    #[inline]
-    pub fn data(&self) -> &Bytes {
-        &self.data
-    }
-
-    #[inline]
-    pub fn base_offset(&self) -> u64 {
-        self.base_offset
-    }
-}
-
-impl Length for ColumnChunkSlice {
-    fn len(&self) -> u64 {
-        self.file_len
-    }
-}
-
-impl ChunkReader for ColumnChunkSlice {
-    type T = Cursor<Bytes>;
-
-    fn get_read(&self, start: u64) -> ParquetResult<Self::T> {
-        let rel = usize::try_from(start.saturating_sub(self.base_offset))
-            .map_err(|_| ParquetError::General("ColumnChunkSlice offset overflow".into()))?;
-        if start < self.base_offset || rel > self.data.len() {
-            return Err(ParquetError::EOF(format!(
-                "ColumnChunkSlice read offset {start} out of range [{}..{})",
-                self.base_offset,
-                self.base_offset + self.data.len() as u64
-            )));
-        }
-        Ok(Cursor::new(self.data.slice(rel..)))
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> ParquetResult<Bytes> {
-        let rel = usize::try_from(start.saturating_sub(self.base_offset))
-            .map_err(|_| ParquetError::General("ColumnChunkSlice offset overflow".into()))?;
-        let end = rel
-            .checked_add(length)
-            .ok_or_else(|| ParquetError::General("ColumnChunkSlice length overflow".into()))?;
-        if start < self.base_offset || end > self.data.len() {
-            return Err(ParquetError::EOF(format!(
-                "ColumnChunkSlice bytes [{start}..+{length}) out of range [{}..{})",
-                self.base_offset,
-                self.base_offset + self.data.len() as u64
-            )));
-        }
-        Ok(self.data.slice(rel..end))
+impl goose_parquet::ChunkRangeReader for PreadFile {
+    fn read_column_chunk(&self, start: u64, len: usize) -> exn::Result<ColumnChunkSlice, IoError> {
+        self.read_column_chunk(start, len)
     }
 }
 

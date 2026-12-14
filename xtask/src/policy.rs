@@ -145,6 +145,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
     ) {
         for forbidden in [
             "goose-io",
+            "goose-parquet",
             "tokio",
             "serde",
             "arrow-array",
@@ -193,7 +194,23 @@ fn dependencies(package: &Package) -> Result<(), String> {
 
     let wall: &[&str] = match package.name.as_str() {
         "goose-control" => &["goose-cli"],
+        "goose-parquet" => &[
+            "goose-io",
+            "goose-sql",
+            "goose-optimizer",
+            "goose-exec",
+            "goose-dataframe",
+            "goose-control",
+            "goose-cli",
+            "tokio",
+            "reqwest",
+            "io-uring",
+            "flatbuffers",
+            "iceberg",
+            "aws-lc-rs",
+        ],
         "goose-cli" => &[
+            "goose-parquet",
             "arrow-array",
             "arrow-buffer",
             "arrow-ipc",
@@ -213,6 +230,9 @@ fn dependencies(package: &Package) -> Result<(), String> {
 
     if package.name != "goose-io" {
         for io_only in IO_ONLY {
+            if package.name == "goose-parquet" && matches!(io_only, "snap" | "zstd") {
+                continue;
+            }
             if normal.contains(io_only) {
                 return Err(format!("{} uses {io_only} outside goose-io", package.name));
             }
@@ -251,6 +271,7 @@ const LIBRARIES: &[&str] = &[
     "goose-optimizer",
     "goose-sql",
     "goose-io",
+    "goose-parquet",
     "goose-exec",
     "goose-dataframe",
     "goose-control",
@@ -268,6 +289,7 @@ const PORTABLE_CORE: &[&str] = &[
     "goose-optimizer",
     "goose-sql",
     "goose-io",
+    "goose-parquet",
     "goose-exec",
 ];
 

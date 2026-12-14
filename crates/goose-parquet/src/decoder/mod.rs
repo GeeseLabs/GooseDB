@@ -17,6 +17,7 @@ mod rle_bitpack;
 mod compiled_pred;
 mod decimal;
 mod dictionary_bytes;
+pub mod fallback;
 mod filter;
 mod gather;
 mod page_cursor;
@@ -39,7 +40,7 @@ use compiled_pred::eval_compiled_on_raw_dict;
 use compiled_pred::eval_inset_fast;
 use compiled_pred::rf_bitset_i32;
 use compiled_pred::rf_bitset_i64;
-pub(crate) use filter::dictionary_may_match;
+pub use filter::dictionary_may_match;
 pub use filter::filter_column_morsel;
 pub use filter::filter_column_morsel_with_loader;
 #[cfg(test)]
@@ -57,11 +58,15 @@ use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
+use goose_vector::IoError;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::BloomFilter;
+use goose_vector::runtime_filter::RuntimeFilter;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 use page_cursor::ChunkPageCursor;
 use page_cursor::DictBytes;
 use page_cursor::DictMode;
@@ -113,12 +118,8 @@ use thrift_scan::skip_thrift_value;
 #[cfg(test)]
 use thrift_scan::snappy_decompress_into;
 
-use crate::error::IoError;
-use crate::pread::ColumnChunkSlice;
-use crate::pread::PreadFile;
-use crate::runtime_filter::BloomFilter;
-use crate::runtime_filter::RuntimeFilter;
-use crate::runtime_filter::RuntimeFilterKind;
+use crate::ChunkRangeReader;
+use crate::ColumnChunkSlice;
 
 const MAX_NATIVE_PAGE_BYTES: usize = 256 * 1024 * 1024;
 
@@ -385,7 +386,7 @@ fn narrow_raw_fixed_dict(
 }
 
 #[inline]
-pub(crate) fn shared_reader_properties() -> Arc<ReaderProperties> {
+fn shared_reader_properties() -> Arc<ReaderProperties> {
     static PROPS: OnceLock<Arc<ReaderProperties>> = OnceLock::new();
     Arc::clone(PROPS.get_or_init(|| Arc::new(ReaderProperties::builder().build())))
 }
@@ -607,13 +608,13 @@ pub fn supports_native_col(rg_meta: &RowGroupMetaData, col_idx: usize, dt: &Data
     if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
         return false;
     }
-    let Ok(mapped_dt) = crate::parquet_reader::map_parquet_type(descr) else {
+    let Ok(mapped_dt) = crate::schema::map_parquet_type(descr) else {
         return false;
     };
     if mapped_dt != *dt {
         return false;
     }
-    if matches!(crate::parquet_reader::scalar_encoding(descr), Ok(Some(_))) {
+    if matches!(crate::schema::scalar_encoding(descr), Ok(Some(_))) {
         return true;
     }
     matches!(
@@ -646,7 +647,7 @@ pub fn supports_native_col(rg_meta: &RowGroupMetaData, col_idx: usize, dt: &Data
     )
 }
 
-pub(crate) fn parquet_integer_storage(dt: &DataType) -> Option<DataType> {
+fn parquet_integer_storage(dt: &DataType) -> Option<DataType> {
     match dt {
         DataType::Int8
         | DataType::Int16
@@ -658,11 +659,8 @@ pub(crate) fn parquet_integer_storage(dt: &DataType) -> Option<DataType> {
     }
 }
 
-pub(crate) fn decode_parquet_integer(
-    vector: Vector,
-    dt: &DataType,
-) -> exn::Result<Vector, IoError> {
-    let flat = vector.try_to_flat().map_err(crate::error::from_vector)?;
+fn decode_parquet_integer(vector: Vector, dt: &DataType) -> exn::Result<Vector, IoError> {
+    let flat = vector.try_to_flat().map_err(crate::from_vector)?;
     Ok(Vector::Flat(match (dt, flat) {
         (DataType::UInt32, FlatVector::Int32 { values, nulls }) => {
             let mut out = MutableBuffer::with_capacity(values.len());
@@ -689,7 +687,7 @@ pub(crate) fn decode_parquet_integer(
                 IoError::data_corruption("Parquet narrow integer exceeds its declared width")
             })?
             .try_to_flat()
-            .map_err(crate::error::from_vector)?,
+            .map_err(crate::from_vector)?,
         _ => exn::bail!(IoError::data_corruption(
             "Unexpected Parquet integer storage vector"
         )),
@@ -708,7 +706,7 @@ fn fixed_elem_size(dt: &DataType) -> usize {
 /// Inspect encoded page sizes and row counts before choosing a bounded native
 /// gather. A long RLE run can expand to a page of u32 IDs or definition
 /// levels even when the on-disk page is only a few bytes.
-pub(crate) fn window_decode_bounds(
+pub fn window_decode_bounds(
     bytes: &[u8],
     dt: &DataType,
     scratch_budget: usize,
@@ -769,7 +767,7 @@ pub(crate) fn window_decode_bounds(
 }
 
 #[inline]
-pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
+pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     if col_meta.dictionary_page_offset().is_none() {
         return false;
     }
