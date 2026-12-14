@@ -1,10 +1,60 @@
+---
+description: Discover tables and functions, preview SQL with dry_run, and follow HTTP query results through jobs and paginated JSON.
+---
+
 # Protocols, Metrics & Web Console
 
-`goose serve` exposes an HTTP/1.1 Jobs API, a Prometheus `/metrics` endpoint, and a self-contained single-file Web Console.
+`goose serve` exposes an HTTP/1.1 query and jobs API, a Prometheus `/metrics` endpoint, and a self-contained single-file Web Console.
+
+## 3-request agent quickstart
+
+Use a running coordinator. If it requires authentication, add `-H "Authorization: Bearer $GOOSE_TOKEN"` to each request.
+
+```sh
+base=${GOOSE_ENDPOINT:-http://127.0.0.1:8080}
+curl -sS "$base/api/v1"
+curl -sS "$base/api/v1/tables"
+curl -sS "$base/api/v1/query" -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT r_name FROM sample.tpch.region ORDER BY 1 LIMIT $n","params":{"n":3}}'
+```
+
+### Discover the coordinator and its data
+
+`GET /api/v1` returns the same manifest as `GET /` with `Accept: application/json`. The root serves the console unless the client prefers JSON to HTML. The manifest identifies the `service` and `version`. It reports the SQL `dialect`, server `read_only` policy, `dry_run` support, and available `endpoints`. Check `limits` for the default timeout, scan budget and page size.
+
+The following routes require `query:read`. Use names from the index and URL-encode the name as one path segment.
+
+| GET route | Response |
+| --- | --- |
+| `/api/v1/tables` | `schemas` maps catalog → schema → qualified table names. The response also includes `tables` and `catalogs`. |
+| `/api/v1/tables/{name}` | Use `sample.telemetry.events` or `telemetry.events` in the current or implicit catalog. Encode unit separators in nested namespaces as `%1F`. The response includes `table`, top-level maintenance fields, `columns`, `estimated_rows` and `estimated_bytes`. |
+| `/api/v1/tables/{name}/sample` | Returns column names, types, row arrays and `sampled_rows`. The default `limit` is 5, clamped to 1–50. |
+| `/api/v1/functions?search=count&offset=0&limit=20` | Case-insensitive name search returns `functions` with kinds and signatures. Advance `offset` by the number returned while `has_more` is true. The default limit is 100, capped at 500. |
+
+A `VARIANT` column may include `observed_paths`, a path-to-type map inferred from at most 64 rows within a one-second sampling budget. Each column reports at most 64 paths up to six levels deep. Missing paths can still occur in other rows.
+
+### Submit or preview SQL
+
+Send JSON to `POST /api/v1/query`. Only `sql` is required. The coordinator checks the entire script for read and write permissions before execution.
+
+| Input | Meaning |
+| --- | --- |
+| `sql`, `params` | One statement or a semicolon-separated script and an optional object of scalar values for named parameters such as `$n`. |
+| `max_rows` | First-page row limit, default 1,000, clamped to 1–65,536. Use SQL `LIMIT` to bound the result itself. |
+| `wait_ms` | Wait up to 5,000 ms by default, capped at 30,000 ms and the applicable timeout. Zero requests immediate handoff if still running. |
+| `workspace` | Per-request workspace text or object. Non-empty overrides require `workspace:override` and a writable coordinator. |
+| `limits` | Job limits for `timeout_ms`, `max_scan_bytes`, `memory_limit` and `max_inflight_reads`. The shortest timeout wins, including `X-Goose-Timeout-Ms`. |
+| `include` | Optionally request `["plan","profile"]` on inline results. |
+| `dry_run` | Defaults to false. Set true to plan every statement without executing SQL, publishing writes or creating a job. |
+
+- **200 preview** returns `dry_run: true` and a `read_only` flag for the whole script. Each `schema` entry gives a column name and SQL type, for example `{"name":"n","type":"BIGINT"}`. The schema, `plan_summary` and `estimated_rows` describe the last statement. `estimated_scan_bytes` covers the script. Unknown estimates are null. Planning may read metadata. For `PIVOT`, list the output values explicitly if discovering them would require execution.
+- **200 inline** returns `job_id`, `state`, parallel `columns` and `types` arrays, row arrays in `rows` and execution `stats`. The first page has a 1 MiB JSON budget. An oversized first row or metadata can exceed it. If `truncated` is true, follow `next` for the first omitted row.
+- **202 accepted** returns `job_id`, `state` and a `next` poll link. Wait for the indicated `wait_ms` before polling. On success the link points to results. On failure or cancellation inspect the job error. Keep authorization and replay the supplied method, relative URL, headers and any body on the same coordinator.
+- **Query errors** fit in less than 1 KiB of JSON. The `error` object contains `code`, `message`, `retryable` and `next_action`, with optional `location` and `suggestions`. Invalid SQL returns 400 and denied access returns 403. Wrong methods on `/`, `/api/v1` and `/api/v1/query` return 405 with an `Allow` header.
 
 ## HTTP API (`/api/v1/jobs` Control & Data Planes)
 
-Transport limits isolate external client connections (`256`) from internal worker connections (`256`) so slow external peers cannot block worker registration or tunnel setup. Each connection enforces a `15 s` I/O timeout, `64 KiB` header limit, and `16 MiB` request body limit. JSON `POST`/`PATCH`/`PUT` routes require `Content-Type: application/json` (`415`); duplicate critical HTTP headers return `400`, and foreign `Origin` headers or DNS-rebinding loopback `Host` headers return `403`.
+Separate client and worker connection limits protect worker registration and tunnel setup. Each defaults to one eighth of the open file limit, clamped to 8–512, or 256 when the limit is unknown. Each connection enforces a `15 s` I/O timeout, `64 KiB` header limit, and `16 MiB` request body limit. JSON `POST`/`PATCH`/`PUT` routes require `Content-Type: application/json` (`415`). Duplicate critical HTTP headers return `400`, and foreign `Origin` headers or DNS-rebinding loopback `Host` headers return `403`.
 
 When client authentication is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer`, or `403` on missing scope). Internal worker routes use separate cluster credentials. Overriding `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback or `--insecure-no-auth` coordinators honor `X-Goose-Tenant` directly.
 
@@ -25,6 +75,8 @@ After dispatch, `progress.routing_reason` describes the decision.
 | Method & Route | Plane | Scope / Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET /`, `GET /index.html` | Ops | Unauthenticated | Embedded Web Console single-file HTML bundle |
+| `GET /api/v1`, `GET /` with JSON preferred | Introspection | Unauthenticated | Discovery manifest |
+| `POST /api/v1/query` | Control and data | `query:read` / `query:write` | Preview SQL, return rows inline or hand off to a job |
 | `GET /healthz` | Ops | Unauthenticated | Liveness probe (`{"status":"ok","draining":bool}`) |
 | `GET /readyz` | Ops | Unauthenticated | Readiness probe (`200` ready, `503` draining) |
 | `GET /metrics` | Ops | `cluster:admin` | Prometheus text exposition (`0.0.4`) |
@@ -38,6 +90,7 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `POST /api/v1/workspaces/validate` | Control | `workspace:override` for non-empty input | Check workspace text or an object without applying it. Text also returns a plan and formatted source |
 | `GET /api/v1/tables` | Introspection | `query:read` | Baseline catalog and mount listing |
 | `GET /api/v1/tables/{name}` | Introspection | `query:read` | Catalog details in `table` plus file counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
+| `GET /api/v1/tables/{name}/sample`, `GET /api/v1/functions` | Introspection | `query:read` | Sample rows or search function signatures |
 | `GET /api/v1/notebooks`, `GET /api/v1/notebooks/{name}` | Console | `notebook:read` | List or read saved SQL Studio notebooks |
 | `PUT /api/v1/notebooks/{name}`, `DELETE /api/v1/notebooks/{name}` | Console | `notebook:write` (or same-origin local browser) | Save or delete a SQL Studio notebook; see local `Origin` policy below |
 | `POST /api/v1/notebooks/check-versions` | Console | `notebook:read` | Check notebook source versions against the current catalog |
@@ -111,6 +164,8 @@ For single-statement read-only streaming, submit `"result_mode": "stream_arrow"`
 | `application/x-ndjson` | Streaming NDJSON; `Int64`/`UInt64` beyond `±(2^53 - 1)` and `Decimal` as decimal strings, `Binary` as hex (duplicate column names append `_2`, `_3`, ... skipping collisions) |
 | `text/csv` / `text/tab-separated-values` | RFC 4180 CSV or escaped TSV |
 | `application/json` | `{ chunk_index, chunk_count, row_count, rows: [[...], ...] }` using the same lossless decimal/hex encoding |
+
+For JSON pages, send `Accept: application/json` on `GET /api/v1/jobs/{id}/results?offset=0&limit=100`. While `has_more` is true, `next_offset` identifies the first unread row and `next` gives the request. For filtered or sorted reads, POST to the same path with `filters` or `sort` in the JSON body. Replay the returned POST link including its body to preserve the view. The final page has `has_more: false`, a null `next_offset` and no link.
 
 ### Conditional notebook updates
 

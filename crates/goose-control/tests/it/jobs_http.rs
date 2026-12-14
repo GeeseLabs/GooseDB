@@ -24,7 +24,10 @@ use goose_control::JobOptions;
 use goose_control::JobStoreTier;
 use goose_control::MemoryJobStore;
 use goose_control::http_request;
+use goose_control::jobs::Authenticator;
 use goose_io::MemoryTableSource;
+use goose_io::auth::Principal;
+use goose_io::auth::StaticTokens;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -1638,7 +1641,8 @@ async fn query_returns_compact_rows_and_optional_diagnostics() {
     let base = server.url();
     let post = |body| call(&base, "POST", "/api/v1/query", Some(body));
     let sql = "SELECT CAST(42 AS BIGINT) AS answer";
-    let (status, result) = post(json!({"sql":sql})).await;
+    let (status, result) =
+        post(json!({"sql":"SELECT CAST($n AS BIGINT) AS answer", "params":{"n":42}})).await;
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["state"], "SUCCEEDED");
     assert_eq!(result["columns"], json!(["answer"]));
@@ -1657,6 +1661,200 @@ async fn query_returns_compact_rows_and_optional_diagnostics() {
     assert!(full["plan"].is_string());
     assert!(full["profile"].is_object());
     server.stop().await;
+}
+
+#[tokio::test]
+async fn dry_run_binds_parameters_without_reading_rows_or_submitting_a_job() {
+    let control = ControlPlane::new(Default::default());
+    let source = register_paced_source(&control);
+    let server = TestHttpServer::start(control.clone()).await;
+    let base = server.url();
+    let body = json!({
+        "sql": "SELECT n AS answer FROM paced WHERE n = $value",
+        "params": {"value": 7}, "dry_run": true, "wait_ms": 0
+    });
+    let (status, page) = call(&base, "POST", "/api/v1/query", Some(body)).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["dry_run"], true);
+    assert_eq!(page["read_only"], true);
+    assert_eq!(page["schema"], json!([{"name":"answer","type":"BIGINT"}]));
+    assert!(page["plan_summary"].as_str().unwrap().contains("paced"));
+    assert!(page["estimated_scan_bytes"].as_u64().unwrap() > 0);
+    assert!(page.get("job_id").is_none() && page.get("rows").is_none());
+    let limited = json!({"sql":"SELECT n FROM paced","dry_run":true,"limits":{"max_scan_bytes":0}});
+    let (status, error) = call(&base, "POST", "/api/v1/query", Some(limited)).await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(source.reads.load(Ordering::Relaxed), 0);
+    assert!(control.jobs.store.list(None, 1).is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn dry_run_reports_compact_errors_without_executing_discovery() {
+    let control = ControlPlane::new(Default::default());
+    let server = TestHttpServer::start(control.clone()).await;
+    let long_multibyte = format!("SELECT \"{}\" FROM (SELECT 1 AS n) t", "鹅\"\\".repeat(400));
+    for sql in [
+        "SELETC 1",
+        "SELECT missing FROM (SELECT 1 AS n) t",
+        "SELECT $missing",
+        "PIVOT (VALUES ('blue', 1)) t(k,v) ON k USING SUM(v)",
+        long_multibyte.as_str(),
+    ] {
+        let body = serde_json::to_vec(&json!({"sql":sql,"dry_run":true})).unwrap();
+        let raw = http_request(
+            "POST",
+            &format!("{}/api/v1/query", server.url()),
+            Some(body.as_slice()),
+            &[("Content-Type", "application/json")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw.status, 400, "{sql}");
+        assert!(
+            raw.body.len() < 1024,
+            "raw error body {} bytes >= 1024",
+            raw.body.len()
+        );
+        let text = std::str::from_utf8(&raw.body).expect("valid UTF-8 error body");
+        let page: Value = serde_json::from_str(text).expect("valid JSON error body");
+        assert_eq!(page["error"]["code"], "invalid_sql");
+    }
+    assert!(control.jobs.store.list(None, 1).is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn dry_run_plans_dependent_writes_in_a_private_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig {
+        warehouse_dir: Some(root.path().to_owned()),
+        allowed_local_roots: vec![root.path().to_owned()],
+        ..Default::default()
+    });
+    let server = TestHttpServer::start(control.clone()).await;
+    let sql = "CREATE TABLE pending (n BIGINT); INSERT INTO pending VALUES (1), (2), (3)";
+    for (suffix, expected) in [("", 200), ("; SELECT missing FROM pending", 400)] {
+        let body = json!({"sql":format!("{sql}{suffix}"),"dry_run":true});
+        let (status, page) = call(&server.url(), "POST", "/api/v1/query", Some(body)).await;
+        assert_eq!(status, expected, "{page}");
+        if status == 200 {
+            assert_eq!(page["read_only"], false);
+            assert_eq!(page["schema"][0]["name"], "rows_written");
+            assert_eq!(page["estimated_rows"], 1);
+        }
+        assert!(control.catalog.get_table("pending").is_none());
+        assert!(root.path().read_dir().unwrap().next().is_none());
+        assert!(control.jobs.store.list(None, 1).is_empty());
+    }
+    // Dependent CTAS -> SELECT and DROP -> SELECT dry-runs leave catalog & filesystem untouched.
+    let (status, ctas_page) = call(
+        &server.url(),
+        "POST",
+        "/api/v1/query",
+        Some(json!({"sql":"CREATE TABLE ctas_t AS SELECT 42 AS n; SELECT n FROM ctas_t","dry_run":true})),
+    )
+    .await;
+    assert_eq!(status, 200, "{ctas_page}");
+    assert_eq!(ctas_page["read_only"], false);
+    assert_eq!(ctas_page["schema"][0]["name"], "n");
+    assert!(control.catalog.get_table("ctas_t").is_none());
+    assert!(root.path().read_dir().unwrap().next().is_none());
+
+    let (status, drop_page) = call(
+        &server.url(),
+        "POST",
+        "/api/v1/query",
+        Some(json!({"sql":"CREATE TABLE tmp_drop (n BIGINT); DROP TABLE tmp_drop; SELECT * FROM tmp_drop","dry_run":true})),
+    )
+    .await;
+    assert_eq!(status, 404, "{drop_page}");
+    assert_eq!(drop_page["error"]["code"], "table_not_found");
+    assert!(control.catalog.get_table("tmp_drop").is_none());
+    assert!(root.path().read_dir().unwrap().next().is_none());
+    assert!(control.jobs.store.list(None, 1).is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn blind_agent_completes_discovery_and_query_in_three_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, _) = plane(dir.path());
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    let batch = rows_from_columns(
+        &schema,
+        &[&[ScalarValue::Int64(10), ScalarValue::Int64(32)]],
+    );
+    control.catalog.register_custom_table(
+        "fast_items",
+        Arc::new(MemoryTableSource::new("fast_items", schema, vec![batch])),
+    );
+    let server = TestHttpServer::start(control.clone()).await;
+    let base = server.url();
+
+    // Request 1: discover manifest from root /api/v1 without any prior endpoint knowledge.
+    let (status, manifest) = call(&base, "GET", "/api/v1", None).await;
+    assert_eq!(status, 200, "{manifest}");
+    assert_eq!(manifest["service"], "GooseDB");
+    assert_eq!(manifest["dry_run"], true);
+    let tables_ep = manifest["endpoints"]["tables"].as_str().unwrap();
+    let query_ep = manifest["endpoints"]["query"].as_str().unwrap();
+    let (tables_method, tables_path) = tables_ep.split_once(' ').unwrap();
+    let (query_method, query_path) = query_ep.split_once(' ').unwrap();
+
+    // Request 2: discover available tables via the advertised endpoint.
+    let (status, tables) = call(&base, tables_method, tables_path, None).await;
+    assert_eq!(status, 200, "{tables}");
+    let listed = tables["tables"].as_array().unwrap();
+    assert!(
+        listed.iter().any(|t| t["name"] == "fast_items"),
+        "expected 'fast_items' in discovery response: {tables}"
+    );
+
+    // Request 3: query the discovered table directly via the advertised query endpoint.
+    let (status, result) = call(
+        &base,
+        query_method,
+        query_path,
+        Some(json!({"sql":"SELECT SUM(n) AS total FROM fast_items","max_rows":10})),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["columns"], json!(["total"]));
+    assert_eq!(result["rows"], json!([[42]]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn dry_run_checks_server_and_caller_permissions() {
+    for read_only in [true, false] {
+        let mut principal = Principal::operator();
+        if !read_only {
+            principal.scopes = ["query:read".to_string()].into();
+        }
+        let mut tokens = StaticTokens::default();
+        tokens.add("test-only", principal).unwrap();
+        let options = JobOptions {
+            read_only,
+            authenticator: Some(Authenticator::Static(tokens)),
+            ..Default::default()
+        };
+        let control = ControlPlane::new(Default::default())
+            .with_job_store(Arc::new(MemoryJobStore::new(8)), options)
+            .unwrap();
+        let server = TestHttpServer::start(control.clone()).await;
+        for body in [
+            json!({"sql":"SELECT 1; CREATE TABLE blocked (n BIGINT)","dry_run":true}),
+            json!({"sql":"SELECT 1","workspace":{"settings":{"timezone":"UTC"}},"dry_run":true}),
+        ] {
+            let (status, page) = call(&server.url(), "POST", "/api/v1/query", Some(body)).await;
+            assert_eq!(status, 403, "{page}");
+            assert_eq!(page["error"]["code"], "access_denied");
+            assert!(page.to_string().len() < 1024);
+        }
+        assert!(control.jobs.store.list(None, 1).is_empty());
+        server.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -1767,6 +1965,7 @@ async fn query_manifest_negotiates_with_the_console() {
     let (status, manifest) = call(&base, "GET", "/api/v1", None).await;
     assert_eq!(status, 200);
     assert_eq!(manifest["service"], "GooseDB");
+    assert_eq!(manifest["dry_run"], true);
     assert_eq!(manifest["endpoints"]["query"], "POST /api/v1/query");
     assert_eq!(manifest["limits"]["default_max_rows"], 1000);
     for (accept, json) in [

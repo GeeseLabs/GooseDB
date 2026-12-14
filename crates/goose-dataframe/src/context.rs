@@ -764,6 +764,14 @@ impl SessionContext {
         }
     }
 
+    /// Forks a planning session that cannot sample rows for filter estimates.
+    #[doc(hidden)]
+    pub fn fork_for_inspection(&self) -> Self {
+        let mut session = self.fork();
+        session.micro_samples = Arc::default();
+        session
+    }
+
     /// Forks a catalog for binding that may execute a data-dependent subquery.
     /// Its drivers participate in the request's scan, timeout and cancellation scopes.
     #[doc(hidden)]

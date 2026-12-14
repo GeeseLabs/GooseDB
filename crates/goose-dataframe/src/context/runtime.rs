@@ -22,6 +22,7 @@ use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::child_uri;
 use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::directory_catalog::DirectoryCatalog;
 use goose_io::iceberg::rest_client::TableIdentifier;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountRegistry;
@@ -727,6 +728,39 @@ impl SessionContext {
         context_rows(schema, rows)
     }
 
+    /// Resolve the writable catalog and identifier without registering a table.
+    #[doc(hidden)]
+    pub fn plan_registration(
+        &self,
+        name: &[String],
+    ) -> exn::Result<(DirectoryCatalog, TableIdentifier), DataFrameError> {
+        let _context = self.enter_context();
+        let (mount, namespace, table) = self
+            .runtime
+            .qualified_name_parts(name.iter().map(String::as_str))
+            .ok_or_else(|| {
+                DataFrameError::invalid_sql("REGISTER TABLE requires a mounted Iceberg catalog")
+            })?;
+        if mount.kind != MountKind::IcebergDirectory {
+            exn::bail!(DataFrameError::invalid_sql(
+                "REGISTER TABLE requires a directory Iceberg catalog"
+            ));
+        }
+        if mount.read_only {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Cannot register a table on a read-only mount"
+            ));
+        }
+        let credentials = self
+            .mount_credentials(mount, &mount.source)
+            .map_err(DataFrameError::from_io)?;
+        self.validate_write_location(&mount.source)?;
+        let catalog =
+            DirectoryCatalog::open(&mount.source, credentials).map_err(DataFrameError::from_io)?;
+        let id = directory_table_id(namespace, table);
+        Ok((catalog, id))
+    }
+
     pub fn execute_context_statement(
         &mut self,
         statement: ContextStatement,
@@ -738,34 +772,7 @@ impl SessionContext {
         let schema = statement.result_schema();
         match statement {
             ContextStatement::RegisterTable { name, location } => {
-                let (mount, namespace, table) = self
-                    .runtime
-                    .qualified_name_parts(name.iter().map(String::as_str))
-                    .ok_or_else(|| {
-                        DataFrameError::invalid_sql(
-                            "REGISTER TABLE requires a mounted Iceberg catalog",
-                        )
-                    })?;
-                if mount.kind != MountKind::IcebergDirectory {
-                    exn::bail!(DataFrameError::invalid_sql(
-                        "REGISTER TABLE requires a directory Iceberg catalog"
-                    ));
-                }
-                if mount.read_only {
-                    exn::bail!(DataFrameError::invalid_sql(
-                        "Cannot register a table on a read-only mount"
-                    ));
-                }
-                let credentials = self
-                    .mount_credentials(mount, &mount.source)
-                    .map_err(DataFrameError::from_io)?;
-                self.validate_write_location(&mount.source)?;
-                let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
-                    &mount.source,
-                    credentials,
-                )
-                .map_err(DataFrameError::from_io)?;
-                let id = directory_table_id(namespace, table);
+                let (catalog, id) = self.plan_registration(&name)?;
                 let entry = catalog
                     .register(id, &location)
                     .map_err(DataFrameError::from_io)?;

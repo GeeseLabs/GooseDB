@@ -7,6 +7,28 @@ description: Install, configure, and operate GooseDB (pygoose Python engine, goo
 
 Use this skill when installing GooseDB in a user's workspace, querying local or cloud Parquet / Apache Iceberg / CSV / JSONL datasets, writing `Goosefile` workspaces, or operating a GooseDB coordinator and worker cluster.
 
+## 3-request agent quickstart
+
+Use a running coordinator. If it requires authentication, add `-H "Authorization: Bearer $GOOSE_TOKEN"` to each request.
+
+```sh
+base=${GOOSE_ENDPOINT:-http://127.0.0.1:8080}
+curl -sS "$base/api/v1"
+curl -sS "$base/api/v1/tables"
+curl -sS "$base/api/v1/query" -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT r_name FROM sample.tpch.region ORDER BY 1 LIMIT $n","params":{"n":3}}'
+```
+
+- Start with `GET /api/v1` or `GET /` with `Accept: application/json`. Check `service`, `version`, `dialect`, `read_only`, `dry_run`, `endpoints` and `limits`.
+- Browse `GET /api/v1/tables` through the compact `schemas` index. Use `GET /api/v1/tables/{name}` with `sample.telemetry.events` or `telemetry.events`. Encode nested namespace separators as `%1F`. Inspect `table`, maintenance fields, top-level `columns`, `estimated_rows` and `estimated_bytes`. Optional `VARIANT` `observed_paths` cover at most 64 paths per column from up to 64 rows.
+- Preview up to 50 rows with `GET /api/v1/tables/{name}/sample?limit=5`. Search signatures with `GET /api/v1/functions?search=count&offset=0&limit=20`. Advance by the number returned while `has_more` is true.
+- Send `sql` and optional scalar `params` to `POST /api/v1/query`. Set `dry_run: true` to check permissions and inspect the schema, plan summary and estimates without executing SQL or creating a job. A non-empty `workspace` requires override permission. Use `limits` for resource caps and `X-Goose-Timeout-Ms` to shorten the deadline.
+- `max_rows` defaults to 1,000. With `dry_run: false` (default), a 200 response returns rows inline with a 1 MiB page budget, allowing an oversized first row or diagnostics; follow `next` if truncated. With `dry_run: true`, a 200 response returns metadata only (`dry_run`, `schema`, `read_only`, `estimated_scan_bytes`, `estimated_rows`, `plan_summary`) without executing SQL. If the query outlasts `wait_ms` (default 5,000), follow the 202 `next` link after the suggested delay.
+- Keep authorization and replay each `next` method, URL, headers and body. JSON pages from `GET /api/v1/jobs/{id}/results` include `has_more` and `next_offset`. Filtered or sorted POST pages use the same fields and a POST continuation. Stop when the link disappears.
+- Query errors fit in less than 1 KiB. Read the `error` object for the code, message, `retryable` flag and `next_action`. On 405 use the method in `Allow`.
+
+See the [HTTP reference](https://goosedb.org/reference/api/protocols-and-console) for response fields and limits.
+
 ## 1. Save This Skill Locally (Optional)
 
 If the user asks to install the GooseDB skill for future sessions, save this file to the standard agent skills directory:
