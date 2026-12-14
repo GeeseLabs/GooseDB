@@ -20,6 +20,7 @@ use goose_ir::ColumnKey;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Schema;
+use goose_ir::Transformed;
 use goose_ir::combine_conjunction;
 use goose_ir::split_conjunction;
 use goose_ir::stats::disjunction_arms;
@@ -90,7 +91,35 @@ fn equality_terms<'a>(arm: &'a Expr, schema: &Schema) -> Option<(&'a Expr, &'a [
     compatible.then_some((key, values))
 }
 
-pub(super) fn fold_equalities(left: &Expr, right: &Expr, schema: &Schema) -> Option<Expr> {
+#[stacksafe::stacksafe]
+pub(super) fn fold_equalities(expr: Expr, schema: &Schema, parent_or: bool) -> Transformed<Expr> {
+    let mut folded = None;
+    if !parent_or
+        && let Expr::BinaryExpr {
+            left,
+            op: BinaryOp::Or,
+            right,
+            ..
+        } = &expr
+    {
+        folded = fold_chain(left, right, schema);
+    }
+    let changed = folded.is_some();
+    let expr = folded.unwrap_or(expr);
+    let is_or = matches!(
+        expr,
+        Expr::BinaryExpr {
+            op: BinaryOp::Or,
+            ..
+        }
+    );
+    let mut result =
+        goose_ir::map_expr_children_infallible(expr, |child| fold_equalities(child, schema, is_or));
+    result.transformed |= changed;
+    result
+}
+
+fn fold_chain(left: &Expr, right: &Expr, schema: &Schema) -> Option<Expr> {
     let mut arms = disjunction_arms(left);
     arms.extend(disjunction_arms(right));
     let mut first = HashMap::new();
@@ -117,18 +146,23 @@ pub(super) fn fold_equalities(left: &Expr, right: &Expr, schema: &Schema) -> Opt
     if lists.is_empty() {
         return None;
     }
-    output
-        .into_iter()
-        .enumerate()
-        .map(|(i, arm)| match lists.remove(&i) {
-            Some((key, list)) => Expr::InList {
+    // Individual comparisons can be exact even when the combined IN
+    // would require more than 38 decimal digits. Keep all arms on failure.
+    let mut result = Vec::with_capacity(output.len());
+    for (i, arm) in output.into_iter().enumerate() {
+        if let Some((key, list)) = lists.remove(&i) {
+            let candidate = Expr::InList {
                 expr: Box::new(key.clone()),
                 list,
                 negated: false,
-            },
-            None => arm.clone(),
-        })
-        .reduce(Expr::or)
+            };
+            goose_function::type_check_expr(candidate.clone(), schema).ok()?;
+            result.push(candidate);
+        } else {
+            result.push(arm.clone());
+        }
+    }
+    result.into_iter().reduce(Expr::or)
 }
 
 #[cfg(test)]
@@ -260,6 +294,24 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_or_chain_stays_intact() {
+        let schema = Schema::new(
+            (0..1024)
+                .map(|i| Field::new(format!("k{i}"), DataType::Int64, false))
+                .collect(),
+        );
+        let chain = schema
+            .fields
+            .iter()
+            .map(|f| goose_ir::col_ref(f).eq(lit(1i64)))
+            .reduce(Expr::or)
+            .unwrap();
+        let result = fold_equalities(chain, &schema, false);
+        assert!(!result.transformed);
+        assert_eq!(disjunction_arms(&result.data).len(), schema.len());
+    }
+
+    #[test]
     fn fold_separated_equalities_once_without_crossing_errors() {
         let schema = Schema::new(vec![
             Field::new("a", DataType::Int64, true),
@@ -268,18 +320,18 @@ mod tests {
         let first = col("a").eq(lit(1i64));
         let last = lit(2i64).eq(col("a"));
         let other = col("b").eq(lit(3i64));
-        let result = fold_equalities(&first.clone().or(other.clone()), &last, &schema).unwrap();
+        let result = fold_chain(&first.clone().or(other.clone()), &last, &schema).unwrap();
         let list = Expr::InList {
             expr: Box::new(col("a")),
             list: vec![lit(1i64), lit(2i64)],
             negated: false,
         };
         assert_eq!(result, list.clone().or(other.clone()));
-        assert!(fold_equalities(&list, &other, &schema).is_none());
+        assert!(fold_chain(&list, &other, &schema).is_none());
         let fallible = goose_ir::cast(col("b"), DataType::Int8).eq(lit(1i64));
-        assert!(fold_equalities(&first.clone().or(fallible.clone()), &last, &schema).is_none());
+        assert!(fold_chain(&first.clone().or(fallible.clone()), &last, &schema).is_none());
         assert_eq!(
-            fold_equalities(
+            fold_chain(
                 &fallible.clone(),
                 &first.or(other.clone()).or(last),
                 &schema

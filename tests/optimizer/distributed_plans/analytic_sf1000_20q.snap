@@ -27,10 +27,10 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=16 ex=5(H:5,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):dim_demographics), Inner(k=1,b=R,H(1):fact_store+H(1):dim_item)] aggs=[F,P]
   w=64 ex=5(H:5,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):dim_demographics), Inner(k=1,b=R,H(1):fact_store+H(1):dim_item)] aggs=[F,P]
 === A06_three_channel_union_left_join ===
-  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_date)), Left(k=2,b=R,Scan(fact_store)+Scan(fact_returns)), Inner(k=1,b=R,Scan(fact_catalog)+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_web)+Scan(dim_date))] aggs=[S]
-  w=4  ex=6(H:3,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(1):fact_store+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
-  w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(1):fact_store+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
-  w=64 ex=6(H:3,B:3,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(1):fact_store+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Left(k=2,b=R,Join+Scan(fact_returns)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_catalog)+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_web)+Scan(dim_date))] aggs=[S]
+  w=4  ex=6(H:3,B:3,S:0,RR:0) joins=[Left(k=2,b=R,H(1):Join+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
+  w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[Left(k=2,b=R,H(1):Join+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
+  w=64 ex=6(H:3,B:3,S:0,RR:0) joins=[Left(k=2,b=R,H(1):Join+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
 === A07_grouped_full_outer_presence ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Full(k=2,b=R,Agg(S)+Agg(S)), LSemi(k=1,b=R,Scan(fact_store)+Scan(dim_date)), LSemi(k=1,b=R,Scan(fact_catalog)+Scan(dim_date))] aggs=[S,S,S]
   w=4  ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), LSemi(k=1,b=R,Scan(fact_store)+B:dim_date), LSemi(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
@@ -77,10 +77,10 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=16 ex=1(H:1,B:0,S:0,RR:0) aggs=[F,P] win=[G:Lim]
   w=64 ex=1(H:1,B:0,S:0,RR:0) aggs=[F,P] win=[G:Lim]
 === A16_mixed_outer_semi_anti ===
-  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+Scan(fact_web)), LSemi(k=1,b=R,Join+Scan(dim_customer)), Inner(k=1,b=R,Join+Scan(dim_date)), Left(k=2,b=R,Scan(fact_store)+Scan(fact_returns))] aggs=[S]
-  w=4  ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[F,P]
-  w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[F,P]
-  w=64 ex=6(H:4,B:2,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,H(1):Join+H(1):dim_customer), Inner(k=1,b=R,Join+B:dim_date), Left(k=2,b=R,H(2):fact_store+H(2):fact_returns)] aggs=[S]
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+Scan(fact_web)), LSemi(k=1,b=R,Join+Scan(dim_customer)), Left(k=2,b=R,Join+Scan(fact_returns)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date))] aggs=[S]
+  w=4  ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Left(k=2,b=R,H(2):Join+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
+  w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Left(k=2,b=R,H(2):Join+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
+  w=64 ex=6(H:4,B:2,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,H(1):Join+H(1):dim_customer), Left(k=2,b=R,H(2):Join+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[S]
 === A17_cross_side_or_disjunction ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_store)+Join), Inner(k=1,b=R,Scan(dim_customer)+Scan(dim_address))] aggs=[S]
   w=4  ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Join+B:dim_date), Inner(k=1,b=R,H(1):fact_store+H(1):Join), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]

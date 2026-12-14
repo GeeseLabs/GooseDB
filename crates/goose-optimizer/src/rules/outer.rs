@@ -26,6 +26,7 @@ use goose_ir::col_ref;
 use goose_ir::properties::direct_slot;
 
 use super::bindings::slot;
+use super::bindings::total;
 
 #[stacksafe::stacksafe]
 fn strict(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
@@ -165,6 +166,35 @@ pub(super) fn projected_join(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Ve
     }
 }
 
+// Removing a padded row skips evaluation of the whole predicate, including
+// CASE conditions and siblings of the expression proving null rejection.
+fn safe_on_padding(expr: &Expr, schema: &Schema, side: &dyn Fn(&Expr) -> bool) -> bool {
+    if total(expr, schema) {
+        return true;
+    }
+    // These string kernels are fallible on real values, but produce NULL
+    // without processing text on a NULL input. Check eager arguments too.
+    let padded = goose_ir::transform_expr_up_infallible(expr.clone(), &mut |node| {
+        if let Expr::ScalarFunction {
+            func,
+            args,
+            data_type,
+        } = &node
+            && matches!(
+                (func, args.as_slice()),
+                (ScalarFunc::Lower | ScalarFunc::Upper, [_])
+                    | (ScalarFunc::ConcatStrict | ScalarFunc::Like, [_, _])
+            )
+            && strict(&args[0], side)
+            && args.iter().all(|arg| total(arg, schema))
+        {
+            return Transformed::yes(Expr::Literal(ScalarValue::Null(data_type.clone())));
+        }
+        Transformed::no(node)
+    });
+    padded.transformed && total(&padded.data, schema)
+}
+
 fn strengthen<'a>(
     mut plan: &mut LogicalPlan,
     keys: impl Iterator<Item = &'a Expr> + Clone,
@@ -200,14 +230,22 @@ fn strengthen<'a>(
     let output = plan.schema_ref();
     let condition = |right: bool| {
         let belongs = |i: usize| slots.get(i).is_some_and(|&i| (i >= ls.len()) == right);
-        keys.clone()
-            .any(|key| strict(key, &|e| slot(e, &output).is_some_and(belongs)))
+        let key_side = |e: &Expr| slot(e, &output).is_some_and(belongs);
+        if !keys
+            .clone()
+            .all(|key| safe_on_padding(key, &output, &key_side))
+        {
+            return false;
+        }
+        // A strict hash key precludes a match before the residual is evaluated.
+        keys.clone().any(|key| strict(key, &key_side))
             || predicate.is_some_and(|(pred, input, offset)| {
-                rejects(pred, &|e| {
+                let side = |e: &Expr| {
                     slot(e, input)
                         .and_then(|i| i.checked_sub(offset))
                         .is_some_and(belongs)
-                })
+                };
+                rejects(pred, &side) && safe_on_padding(pred, input, &side)
             })
     };
     let l = *join_type != JoinType::Left && condition(false);
@@ -335,7 +373,6 @@ fn push_inner_below_left_side(
     schema: &Schema,
 ) -> Option<LogicalPlan> {
     use super::bindings::map_columns;
-    use super::bindings::total;
 
     let ProjectedLeft {
         a,

@@ -28,6 +28,7 @@ use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::join_reductions::JoinReductions;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
+use goose_test_utils::sql_fixture::SqlFixture;
 
 fn fixture() -> SessionContext {
     use ScalarValue::*;
@@ -95,6 +96,55 @@ fn joins(plan: &LogicalPlan) -> Vec<JoinType> {
     })
     .unwrap();
     types
+}
+
+#[test]
+fn unmatched_row_still_evaluates_fallible_case_condition() {
+    use ScalarValue::*;
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("txt", DataType::Utf8, false),
+    ]);
+    for (name, id, txt) in [("l", 1, "bad"), ("r", 2, "42")] {
+        let batch = row_batch(&schema, &[vec![Int64(id)], vec![Utf8(txt.into())]]);
+        ctx.register_memory(name, schema.clone(), vec![batch]);
+    }
+    let sql = "SELECT l.id FROM l LEFT JOIN r ON l.id = r.id
+        WHERE CASE WHEN CAST(l.txt AS INTEGER) > 0 THEN r.id > 0 ELSE FALSE END";
+    let query = ctx.fixture_query(sql).unwrap();
+    let error = query
+        .collect()
+        .expect_err("unmatched row must evaluate the cast");
+    let message = format!("{error:?}");
+    assert!(
+        message.contains("cast") && message.contains("bad"),
+        "{message}"
+    );
+}
+
+#[test]
+fn decimal_comparisons_need_no_shared_in_list_precision() {
+    use ScalarValue::*;
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("x", DataType::Decimal(38, 0), false),
+        Field::new("flag", DataType::Boolean, false),
+    ]);
+    let decimal = |n| Decimal128(n, 38, 0);
+    let batch = row_batch(
+        &schema,
+        &[
+            vec![decimal(0), decimal(1), decimal(2)],
+            vec![Boolean(false), Boolean(false), Boolean(true)],
+        ],
+    );
+    ctx.register_memory("t", schema, vec![batch]);
+    let (_, rows) = check(
+        &ctx,
+        "SELECT x FROM t WHERE x = 0.1 OR flag OR x = 1 ORDER BY x",
+    );
+    assert_eq!(rows, [[decimal(1)], [decimal(2)]]);
 }
 
 #[test]
