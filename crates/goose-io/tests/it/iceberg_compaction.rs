@@ -191,6 +191,7 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
         ..Default::default()
     };
     let stale_plan = plan_data_compaction(&dir, &cfg).unwrap();
+    assert!(stale_plan.base_snapshot_id > 0);
     assert_eq!(stale_plan.groups.len(), 1);
     assert!(stale_plan.groups[0].has_deletes);
 
@@ -276,6 +277,9 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     let plan = goose_io::plan_data_compaction(&dir, &config).unwrap();
     let d = compact(&plan, &config);
     assert!(d.committed);
+    let id = d.new_snapshot_id.unwrap();
+    assert!(id > 0);
+    assert!(!meta.snapshots.iter().any(|s| s.snapshot_id == id));
     assert_eq!(d.data_files_before, 2);
     assert_eq!(d.data_files_after, 1);
     assert_eq!(d.delete_files_before, 1);
@@ -378,14 +382,24 @@ fn garbage_collection_requires_readable_references_and_preserves_statistics() {
     }
     let (version, path) = find_latest_metadata_file_with_version(&dir.join("metadata")).unwrap();
     let mut metadata = goose_io::IcebergTableMetadata::load_from_file(&path).unwrap();
+    // Snapshots committed in the same millisecond are ordered by sequence number.
+    for snapshot in &mut metadata.snapshots {
+        snapshot.timestamp_ms = metadata.last_updated_ms;
+    }
     let stats = dir.join("metadata/column-stats.puffin");
     std::fs::write(&stats, b"statistics").unwrap();
     metadata.extra.insert(
         "statistics".into(),
-        json!([{"snapshot-id":3,"statistics-path":path_to_file_uri(&stats).unwrap()}]),
+        json!([{
+            "snapshot-id": metadata.current_snapshot_id,
+            "statistics-path": path_to_file_uri(&stats).unwrap()
+        }]),
     );
-    metadata.extra.get_mut("refs").unwrap()["audit"] =
-        json!({"type":"branch","snapshot-id":2,"min-snapshots-to-keep":2});
+    metadata.extra.get_mut("refs").unwrap()["audit"] = json!({
+        "type": "branch",
+        "snapshot-id": metadata.snapshots[1].snapshot_id,
+        "min-snapshots-to-keep": 2
+    });
     std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let orphan = dir.join("data/unreferenced");
     std::fs::write(&orphan, b"not a table file").unwrap();

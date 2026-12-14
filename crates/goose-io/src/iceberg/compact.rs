@@ -67,6 +67,7 @@ use crate::iceberg::reader::data_file_key;
 use crate::iceberg::reader::eq_delete_applies;
 use crate::iceberg::reader::pos_delete_applies;
 use crate::iceberg::writer::CommitArtifacts;
+use crate::iceberg::writer::allocate_snapshot_id;
 use crate::iceberg::writer::compute_partition_summaries;
 use crate::iceberg::writer::current_timestamp_ms;
 use crate::iceberg::writer::load_existing_metadata_version;
@@ -729,14 +730,7 @@ impl SnapshotVersionIds {
         metadata: &IcebergTableMetadata,
         prev_ver: u64,
     ) -> exn::Result<Self, IoError> {
-        let next_snap = metadata
-            .snapshots
-            .iter()
-            .map(|s| s.snapshot_id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| IoError::overflow("Iceberg snapshot ID overflow"))?;
+        let next_snap = allocate_snapshot_id(Some(metadata), None)?;
         let next_seq = metadata
             .last_sequence_number
             .checked_add(1)

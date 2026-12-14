@@ -137,6 +137,7 @@ impl IcebergTableWriter {
         let state = prepare_commit_state(
             existing_uri,
             None,
+            None,
             table_dir,
             &table_uri,
             true,

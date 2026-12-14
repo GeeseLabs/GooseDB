@@ -225,7 +225,7 @@ fn test_iceberg_v3_sink_overwrite_append_timetravel_and_deletion_vectors() {
     w1.write_batch(&b1).unwrap();
     let s1 = commit_sink(&cfg, &schema, vec![w1.finish().unwrap()]).unwrap();
     assert_eq!(s1.format_version, Some(3));
-    assert_eq!(s1.snapshot_id, Some(1));
+    assert!(s1.snapshot_id.unwrap() > 0);
     assert_eq!(s1.rows_written, 300);
     assert!(!stage1.exists());
 
@@ -236,7 +236,7 @@ fn test_iceberg_v3_sink_overwrite_append_timetravel_and_deletion_vectors() {
     assert_eq!(meta1.snapshots[0].added_rows, Some(300));
     assert_eq!(count_iceberg_rows(&table_dir, None), 300);
 
-    // 2. Iceberg v3 Append -> snapshot 2 with parent_snapshot_id=1, next_row_id=500
+    // 2. The append links to the initial snapshot and advances next_row_id to 500.
     let run2 = new_run_id();
     let stage2 = staging_dir_for(&table_dir, &run2);
     let mut app_cfg = cfg.clone();
@@ -245,20 +245,21 @@ fn test_iceberg_v3_sink_overwrite_append_timetravel_and_deletion_vectors() {
     w2.write_batch(&b2).unwrap();
     let s2 = commit_sink(&app_cfg, &schema, vec![w2.finish().unwrap()]).unwrap();
     assert_eq!(s2.format_version, Some(3));
-    assert_eq!(s2.snapshot_id, Some(2));
+    assert!(s2.snapshot_id.unwrap() > 0);
+    assert_ne!(s2.snapshot_id, s1.snapshot_id);
     assert_eq!(s2.rows_written, 200);
 
     let meta2 = IcebergTableMetadata::load_from_table_dir(&table_dir).unwrap();
     assert_eq!(meta2.format_version, 3);
     assert_eq!(meta2.next_row_id, Some(500));
     assert_eq!(meta2.snapshots.len(), 2);
-    assert_eq!(meta2.snapshots[1].parent_snapshot_id, Some(1));
+    assert_eq!(meta2.snapshots[1].parent_snapshot_id, s1.snapshot_id);
     assert_eq!(meta2.snapshots[1].first_row_id, Some(300));
     assert_eq!(meta2.snapshots[1].added_rows, Some(200));
 
     // Latest snapshot has 500 rows; time-travel to snapshot 1 still has 300 rows!
     assert_eq!(count_iceberg_rows(&table_dir, None), 500);
-    assert_eq!(count_iceberg_rows(&table_dir, Some(1)), 300);
+    assert_eq!(count_iceberg_rows(&table_dir, s1.snapshot_id), 300);
 
     // Verify Parquet footer bounds populated in Iceberg manifests prune files on filter
     let src_v3 = IcebergTableSource::open("orders", &table_dir, None).unwrap();
@@ -276,10 +277,10 @@ fn test_iceberg_v3_sink_overwrite_append_timetravel_and_deletion_vectors() {
     let mut w3 = DriverSinkWriter::new(cfg.clone(), schema.clone(), &stage3, 0, 0).unwrap();
     w3.write_batch(&b3).unwrap();
     let s3 = commit_sink(&cfg, &schema, vec![w3.finish().unwrap()]).unwrap();
-    assert_eq!(s3.snapshot_id, Some(3));
+    assert!(s3.snapshot_id.unwrap() > 0);
     assert_eq!(count_iceberg_rows(&table_dir, None), 50);
-    assert_eq!(count_iceberg_rows(&table_dir, Some(2)), 500);
-    assert_eq!(count_iceberg_rows(&table_dir, Some(1)), 300);
+    assert_eq!(count_iceberg_rows(&table_dir, s2.snapshot_id), 500);
+    assert_eq!(count_iceberg_rows(&table_dir, s1.snapshot_id), 300);
 
     // 4. Iceberg v3 Puffin Roaring64 Deletion Vectors (both sparse array & dense >4096 bitmap!)
     let dv_dir = dir.join("iceberg_v3_dv");

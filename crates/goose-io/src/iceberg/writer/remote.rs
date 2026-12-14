@@ -231,6 +231,7 @@ impl IcebergTableWriter {
             1
         };
 
+        let mut retry_id = None;
         for attempt in 0..max_attempts {
             let mut attempt_artifacts = RemoteCommitArtifacts::new(Arc::clone(&store));
             // Create-only commits use the absent state validated before adoption. The
@@ -245,6 +246,7 @@ impl IcebergTableWriter {
             let now_ms = current_timestamp_ms();
             let state = prepare_commit_state(
                 existing,
+                retry_id,
                 Some(&obj_store),
                 Path::new(""),
                 &base_uri,
@@ -313,6 +315,7 @@ impl IcebergTableWriter {
                     }
                     uploaded_data_artifacts.keys = uploads;
                     if mode == IcebergCommitMode::Append && attempt + 1 < max_attempts {
+                        retry_id = Some(result.snapshot_id);
                         continue;
                     }
                     return Err(error);

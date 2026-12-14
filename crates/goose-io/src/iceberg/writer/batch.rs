@@ -32,6 +32,7 @@ use super::POS_DELETE_FILE_PATH_FIELD_ID;
 use super::POS_DELETE_POS_FIELD_ID;
 use super::PartitionConfig;
 use super::PartitionTransform;
+use super::allocate_snapshot_id;
 use super::commit::validate_format_version;
 use super::prepare::SnapshotTotals;
 use super::prepare::new_empty_metadata;
@@ -188,7 +189,7 @@ impl IcebergTableWriter {
 
         let groups = group_rows_by_partition(schema, &compact_all, partition.as_ref())?;
 
-        let snapshot_id = 1_i64;
+        let snapshot_id = allocate_snapshot_id(None, None)?;
         let mut manifest_entries = Vec::new();
         let mut total_rows = 0i64;
         let mut total_bytes = 0i64;

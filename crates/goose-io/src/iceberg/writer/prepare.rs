@@ -22,6 +22,7 @@ use goose_ir::Schema;
 use goose_ir::SinkOptions;
 
 use super::IcebergCommitMode;
+use super::allocate_snapshot_id;
 use super::schema::build_identity_partition_spec;
 use super::schema::evolve_overwrite_partition_spec;
 use super::schema::evolve_overwrite_schema;
@@ -198,6 +199,7 @@ fn read_prior_append_state(
 )]
 pub(super) fn prepare_commit_state(
     existing: Option<(u64, String, IcebergTableMetadata)>,
+    retry_id: Option<i64>,
     store: Option<&Arc<dyn ObjectStore>>,
     table_dir: &Path,
     table_uri: &str,
@@ -209,6 +211,7 @@ pub(super) fn prepare_commit_state(
     now_ms: i64,
 ) -> exn::Result<PreparedCommitState, IoError> {
     let requested_format_version = options.effective_iceberg_format_version();
+    let next_snapshot_id = allocate_snapshot_id(existing.as_ref().map(|(_, _, m)| m), retry_id)?;
     let Some((prev_ver, prev_meta_uri, prev_meta)) = existing else {
         let ice_schema = ir_schema_to_iceberg(schema, 0)?;
         let part_spec = Some(build_identity_partition_spec(schema, partition_by, 0)?);
@@ -226,7 +229,7 @@ pub(super) fn prepare_commit_state(
             metadata,
             effective_format_version: requested_format_version,
             next_version: 1,
-            next_snapshot_id: 1,
+            next_snapshot_id,
             next_seq: 1,
             parent_snapshot_id: None,
             active_schema: ice_schema,
@@ -257,14 +260,6 @@ pub(super) fn prepare_commit_state(
         }
     }
 
-    let next_snap = prev_meta
-        .snapshots
-        .iter()
-        .map(|s| s.snapshot_id)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| IoError::overflow("Iceberg snapshot ID overflow"))?;
     let next_seq = prev_meta
         .last_sequence_number
         .checked_add(1)
@@ -312,7 +307,7 @@ pub(super) fn prepare_commit_state(
         metadata: updated,
         effective_format_version: eff_ver,
         next_version: next_ver,
-        next_snapshot_id: next_snap,
+        next_snapshot_id,
         next_seq,
         parent_snapshot_id: parent_snap,
         active_schema,

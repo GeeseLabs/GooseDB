@@ -56,6 +56,58 @@ pub(crate) use self::stats::compute_data_file_stats;
 pub(crate) use self::stats::compute_parquet_footer_stats_from_bytes;
 pub(crate) use self::stats::goose_file_stats;
 pub(crate) use self::stats::validate_precomputed_footer_stats;
+use crate::error::IoError;
+use crate::iceberg::metadata::IcebergTableMetadata;
+
+/// Recheck an unpublished candidate against the metadata loaded for this attempt.
+pub(super) fn allocate_snapshot_id(
+    metadata: Option<&IcebergTableMetadata>,
+    retry_id: Option<i64>,
+) -> exn::Result<i64, IoError> {
+    allocate_snapshot_id_with(metadata, retry_id, || {
+        let mut bytes = [0; 8];
+        aws_lc_rs::rand::fill(&mut bytes)
+            .map_err(|_| IoError::internal("Failed to generate Iceberg snapshot ID"))?;
+        Ok(i64::from_le_bytes(bytes) & i64::MAX)
+    })
+}
+
+const MAX_SNAPSHOT_ID_DRAWS: usize = 64;
+
+fn allocate_snapshot_id_with(
+    metadata: Option<&IcebergTableMetadata>,
+    mut retry_id: Option<i64>,
+    mut draw: impl FnMut() -> exn::Result<i64, IoError>,
+) -> exn::Result<i64, IoError> {
+    for _ in 0..MAX_SNAPSHOT_ID_DRAWS {
+        let id = retry_id.take().map_or_else(&mut draw, Ok)?;
+        if id <= 0 {
+            continue;
+        }
+        let Some(meta) = metadata else {
+            return Ok(id);
+        };
+        let in_log = meta
+            .extra
+            .get("snapshot-log")
+            .and_then(|v| v.as_array())
+            .is_some_and(|log| {
+                log.iter()
+                    .any(|entry| entry["snapshot-id"].as_i64() == Some(id))
+            });
+        let in_history = meta
+            .snapshots
+            .iter()
+            .any(|s| s.snapshot_id == id || s.parent_snapshot_id == Some(id));
+        if !in_log && !in_history && meta.current_snapshot_id != Some(id) {
+            return Ok(id);
+        }
+    }
+    Err(IoError::internal(format!(
+        "Failed to allocate a unique positive Iceberg snapshot ID after {MAX_SNAPSHOT_ID_DRAWS} attempts"
+    ))
+    .into())
+}
 
 /// Default Apache Iceberg table format version produced by Goose sinks.
 pub const DEFAULT_ICEBERG_FORMAT_VERSION: u8 = 3;
