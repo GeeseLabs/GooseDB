@@ -339,6 +339,7 @@ jobs:
       - name: Build and smoke-test Windows binaries
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --locked --target "$env:TARGET" -p goose-cli -p goose-dataframe
           $bin = Join-Path "target\$env:TARGET\release" "goose.exe"
           $ver = & $bin --version
@@ -349,6 +350,7 @@ jobs:
       - name: Package Windows CLI and C11 SDK archives
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $packageTag = $env:GITHUB_REF_NAME
           } else {
@@ -358,7 +360,7 @@ jobs:
             throw "Invalid package tag: $packageTag"
           }
           $env:PACKAGE_TAG = $packageTag
-          python - <<'PY'
+          @'
           import os, pathlib, zipfile
 
           tag = os.environ["PACKAGE_TAG"]
@@ -380,17 +382,18 @@ jobs:
               zf.write(pathlib.Path("crates/goose-dataframe/include/goose.h"), "include/goose.h")
               for extra in ("LICENSE", "README.md"):
                   zf.write(extra, extra)
-          PY
+          '@ | uv run --no-project python -
       - name: Build and verify Windows Python wheel
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $env:GOOSE_LIB_PATH = Join-Path (Get-Location) "target\$env:TARGET\release\goose_dataframe.dll"
           $env:GOOSE_WHEEL_PLAT_NAME = $env:WHEEL_PLATFORM
           uv build --wheel --out-dir dist python
           $wheel = (Get-ChildItem dist\pygoose-*.whl | Select-Object -First 1).FullName
-          python -I scripts/verify-python-package.py $wheel
           uv venv --quiet "$env:RUNNER_TEMP\pygoose-win-venv"
           $py = "$env:RUNNER_TEMP\pygoose-win-venv\Scripts\python.exe"
+          & $py -I scripts/verify-python-package.py $wheel
           uv pip install --quiet --no-deps --no-index --python $py $wheel
           $env:GOOSE_LIB_PATH = $null
           $env:PYTHONPATH = $null

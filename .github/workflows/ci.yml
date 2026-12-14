@@ -321,8 +321,6 @@ jobs:
     needs: changes
     name: Windows x64 CLI, C11 library and pygoose wheel
     runs-on: windows-latest
-    env:
-      RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
     steps:
       - if: ${{ needs.changes.outputs.code != 'true' }}
         shell: pwsh
@@ -331,7 +329,9 @@ jobs:
         if: ${{ needs.changes.outputs.code == 'true' }}
       - if: ${{ needs.changes.outputs.code == 'true' }}
         shell: pwsh
-        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-msvc
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --target x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: ${{ needs.changes.outputs.code == 'true' }}
         with:
@@ -342,8 +342,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
       - name: Build and verify Windows CLI, C11 library and wheel
         if: ${{ needs.changes.outputs.code == 'true' }}
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked --target x86_64-pc-windows-msvc -p goose-cli -p goose-dataframe
           $bin = "target\x86_64-pc-windows-msvc\debug\goose.exe"
           $ver = & $bin --version
@@ -356,9 +359,9 @@ jobs:
           $wheelDir = Join-Path $env:RUNNER_TEMP "wheels"
           uv build --wheel --out-dir $wheelDir python
           $wheel = (Get-ChildItem "$wheelDir\pygoose-*.whl" | Select-Object -First 1).FullName
-          python -I scripts/verify-python-package.py $wheel
           uv venv --quiet "$env:RUNNER_TEMP\pygoose-win-venv"
           $py = "$env:RUNNER_TEMP\pygoose-win-venv\Scripts\python.exe"
+          & $py -I scripts/verify-python-package.py $wheel
           uv pip install --quiet --no-deps --no-index --python $py $wheel
           $env:GOOSE_LIB_PATH = $null
           $env:PYTHONPATH = $null
