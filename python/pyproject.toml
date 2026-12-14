@@ -25,6 +25,13 @@ readme = "README.md"
 requires-python = ">=3.10"
 version = "0.1.0"
 
+[project.urls]
+Changelog = "https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md"
+Documentation = "https://goosedb.org/guide/embed/python"
+Homepage = "https://goosedb.org"
+Issues = "https://github.com/GeeseLabs/GooseDB/issues"
+Repository = "https://github.com/GeeseLabs/GooseDB"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

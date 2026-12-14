@@ -710,13 +710,26 @@ fn c_header_declares_every_exported_symbol() {
         }
     }
     assert_eq!(exported.len(), 12, "{exported:?}");
-    for definition in [
-        "#define GOOSE_VERSION_MAJOR 0",
-        "#define GOOSE_VERSION_MINOR 1",
-        "#define GOOSE_VERSION_PATCH 0",
-        "#define GOOSE_VERSION_STRING \"0.1.0\"",
-    ] {
-        assert!(header.contains(definition), "{definition}");
+    let expected_defs = [
+        format!(
+            "#define GOOSE_VERSION_MAJOR {}",
+            env!("CARGO_PKG_VERSION_MAJOR")
+        ),
+        format!(
+            "#define GOOSE_VERSION_MINOR {}",
+            env!("CARGO_PKG_VERSION_MINOR")
+        ),
+        format!(
+            "#define GOOSE_VERSION_PATCH {}",
+            env!("CARGO_PKG_VERSION_PATCH")
+        ),
+        format!(
+            "#define GOOSE_VERSION_STRING \"{}\"",
+            env!("CARGO_PKG_VERSION")
+        ),
+    ];
+    for definition in &expected_defs {
+        assert!(header.contains(definition.as_str()), "{definition}");
     }
     for sym in exported {
         assert!(

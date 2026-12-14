@@ -28,4 +28,4 @@ for await (const row of db.sql(
 node --test
 ```
 
-Build `cargo build --bin goose` at the repository root to enable the live coordinator test. See the [HTTP SDK Guide](../../docs/embed/sdks.md).
+Build `cargo build --bin goose` at the repository root to enable the live coordinator test. See the [HTTP SDK Guide](../../docs/guide/embed/sdks.md).

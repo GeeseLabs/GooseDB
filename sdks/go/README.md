@@ -2,7 +2,7 @@
 
 Zero-dependency Go client (`github.com/GeeseLabs/GooseDB/sdks/go`, Go `1.22+`) for remote goose HTTP coordinators using only the standard library.
 
-Set `GOOSE_ENDPOINT` and optional `GOOSE_TOKEN`; see [local module setup](../../docs/embed/sdks.md):
+Set `GOOSE_ENDPOINT` and optional `GOOSE_TOKEN`; see [local module setup](../../docs/guide/embed/sdks.md):
 
 ```go
 package main
