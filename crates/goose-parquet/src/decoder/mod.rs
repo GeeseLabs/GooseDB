@@ -23,6 +23,8 @@ mod gather;
 mod page_cursor;
 mod sink;
 mod thrift_scan;
+#[cfg(test)]
+mod zero_value_pages;
 
 use std::cell::RefCell;
 use std::sync::Arc;
