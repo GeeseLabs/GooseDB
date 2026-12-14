@@ -17,9 +17,9 @@ prev:
   link: /zh/blog/2026/pure-sql-runtime-filter
 ---
 
-[上一篇讲 1 TB 多机冷读 S3 实测](./scaling-to-one-terabyte.md)的文章（GooseDB，16 台廉价小机器在 1 TB 冷读 S3 上跑出 245.95 秒）发出去之后，很快收到一条写得很认真的质疑。对方提了三点：第一，DuckDB Scales 是 Hannes 和 DuckDB Labs 团队自己做的，不是 AWS 在外面硬套的壳子；第二，真 Scales 有 speculative execution，小查询单机跑赢了直接返回，不会傻等集群；第三，我们之前测的只是开源的 `duckdb-scales-zero`，既没 speculative execution 也没 skew handling，拿它代表真 Scales 不够公道。
+[上一篇讲 1 TB 多机冷读 S3 实测](./scaling-to-one-terabyte.md)的文章（GooseDB，16 台廉价小机器在 1 TB 冷读 S3 上跑出 245.95 秒）发出去之后，回头重看，其实我应该给 Hannes 和 DuckDB Labs 更多 credit。第一，DuckDB Scales 是 DuckDB Labs 团队自己主导研发的分布式执行扩展，并不是 AWS 在外面硬套的壳子；第二，真 Scales 带有 speculative execution，小查询单机跑赢了直接返回，不会傻等集群；第三，之前那组对比只跑了开源复现版 `duckdb-scales-zero`，既没 speculative execution 也没 skew handling，拿它代表真 Scales 确实不够公道。
 
-这三条里，第一条是我们之前措辞不严谨，应该大大方方认账。至于后两条，争论没有意义，把真东西拉出来跑一遍最省事。
+措辞不严谨的地方大大方方认账，至于性能本身，争论没有意义，把真东西拉出来跑一遍最省事。
 
 于是我们在同一份 `us-east-1` S3 Standard 上的 1 TB TPC-H（231.00 GiB Zstandard Parquet，770 个文件）里补跑了三组全量 22 题冷读：官方生产预览版的 Amazon Athena powered by DuckDB 两档（限 32 DPU 对齐 128 vCPU，以及默认不限顶最高 120 DPU / 480 vCPU），再加上 AWS 当前能买到的最大号 Graviton4 单机 `r8g.48xlarge`（192 vCPU / 1.5 TiB 内存 / 50 Gbps 网卡）跑原版单机 DuckDB 2.0.1，给足单机和 Scales 两边面子。
 
@@ -86,7 +86,7 @@ prev:
 
 现在来看主角之一的官方 Amazon Athena powered by DuckDB。
 
-先验证评论里提到的 speculative execution：它确实在真实工作，不是 PPT 特性。在默认不限顶档的 Q22 上，Athena 只用了 4 DPU（也就是单 worker 的 16 vCPU），13.17 秒出结果，整条查询只收了 `$0.0051`（不到一分钱），而同样这题在 32 DPU 档里却拉起了 28 DPU、花了 `$0.0330`。小查询或高过滤比查询在单节点先撞线时，speculative execution 确实把集群调度开销省下来了。
+先看 speculative execution：它确实在真实工作，不是 PPT 特性。在默认不限顶档的 Q22 上，Athena 只用了 4 DPU（也就是单 worker 的 16 vCPU），13.17 秒出结果，整条查询只收了 `$0.0051`（不到一分钱），而同样这题在 32 DPU 档里却拉起了 28 DPU、花了 `$0.0330`。小查询或高过滤比查询在单节点先撞线时，speculative execution 确实把集群调度开销省下来了。
 
 但一旦数据量来到 1 TB，剩下的 21 道题里，单机推测执行全部没跑赢，Athena 悉数切进了多机分布式模式（48 到 120 DPU），接下来的数字就非常诚实了。
 

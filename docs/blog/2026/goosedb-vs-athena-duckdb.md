@@ -17,9 +17,9 @@ prev:
   link: /blog/2026/pure-sql-runtime-filter
 ---
 
-Soon after [our 1 TB cold-S3 scaling post](./scaling-to-one-terabyte.md) (GooseDB, running 1 TB cold off S3 across 16 cheap nodes in 245.95 s) went up, a thoughtful reader pushed back on three points. First, DuckDB Scales was built by Hannes and the DuckDB Labs team—not bolted on externally by AWS. Second, real Scales runs speculative execution, racing a single local DuckDB instance against the distributed fleet so small queries finish locally without waiting on a cluster. Third, I had only benchmarked the open-source `duckdb-scales-zero`, which lacks both speculative execution and skew handling, so using it as a stand-in wasn't fair.
+Looking back at [our 1 TB cold-S3 scaling post](./scaling-to-one-terabyte.md) (GooseDB, running 1 TB cold off S3 across 16 cheap nodes in 245.95 s), I should've given Hannes and DuckDB Labs more credit. DuckDB Scales was built by DuckDB Labs itself—not bolted on externally by AWS. Real Scales also runs speculative execution, racing a single local DuckDB instance against the distributed fleet so small queries finish locally without waiting on a cluster. And previously we had only benchmarked the open-source `duckdb-scales-zero`, which lacks both speculative execution and skew handling, so treating it as a stand-in for real Scales wasn't fair.
 
-On the first point, they were right, and my wording deserved the correction. On the other two, arguing in a comment thread gets nobody anywhere. Running the real thing does.
+My earlier framing deserved that correction. And rather than guess how much those differences matter on real data, the cleanest thing to do is run the real thing.
 
 So we went back to the exact same 1 TB TPC-H dataset sitting in `us-east-1` S3 Standard (231.00 GiB across 770 Zstandard Parquet files) and ran three more full 22-query cold sweeps: official Amazon Athena powered by DuckDB at two tiers (capped at 32 DPU to match 128 vCPU, and uncapped auto-scaling peaking at 120 DPU / 480 vCPU), plus vanilla single-node DuckDB 2.0.1 on the largest Graviton4 box AWS sells (`r8g.48xlarge`: 192 vCPU, 1.5 TiB RAM, 50 Gbps NIC) to give single-node scale-up full credit too.
 
@@ -86,7 +86,7 @@ Real NIC byte counters show both halves of the gap clearly. On Q01, single-node 
 
 Now for official Amazon Athena powered by DuckDB.
 
-First, the commenter was completely right about speculative execution: it isn't slideware. On Q22 in uncapped Auto mode, Athena finished on a single 4-DPU worker (16 vCPU) in 13.17 s for half a cent (`$0.0051`), whereas the capped 32-DPU run spun up 28 DPU and billed `$0.0330` for the same query. When a small or selective query finishes locally before the fleet warms up, speculative execution works exactly as advertised.
+First, speculative execution is genuinely working here—it isn't slideware. On Q22 in uncapped Auto mode, Athena finished on a single 4-DPU worker (16 vCPU) in 13.17 s for half a cent (`$0.0051`), whereas the capped 32-DPU run spun up 28 DPU and billed `$0.0330` for the same query. When a small or selective query finishes locally before the fleet warms up, speculative execution works exactly as advertised.
 
 At 1 TB, though, single-node speculation lost the race on the other 21 queries, and every one of them dropped into multi-worker distributed execution (48 to 120 DPU). From there, the numbers tell a clean story.
 
