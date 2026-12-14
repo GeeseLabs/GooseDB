@@ -16,6 +16,7 @@ flowchart LR
   PP --> D[Stages on workers<br/>goose-exec + goose-control]
   L --> IO[Storage I/O<br/>goose-io]
   D --> IO
+  IO --> Q[Parquet decoding<br/>goose-parquet]
   L --> Res[Result stream]
   D --> Res
 ```
@@ -27,7 +28,7 @@ flowchart LR
 5. **Physical plan.** The planner picks algorithms (hash join, sort, aggregation strategy) and decides where data must move between workers. → [Physical planning](docs/architecture/physical-plan.md)
 6. **Execute.** Work is cut into small units called *morsels* (a slice of rows, usually part of a Parquet row group). A shared thread pool runs them, so one slow query cannot block others. Operators that run out of memory spill to disk. → [Execution engine](docs/architecture/execution.md)
 7. **Distribute (optional).** For a distributed query, the coordinator splits the plan into *stages* connected by data exchanges and sends each stage to workers. Workers keep no state between queries. → [Distributed execution](docs/architecture/distributed.md)
-8. **Read and write data.** All file and object-store access goes through one crate, which also owns caching and credentials. For a registered Iceberg table, it resolves the SQL name to a specific metadata file before scanning. → [Storage and formats](docs/architecture/storage.md)
+8. **Read and write data.** Engine scans use `goose-io` for file and object-store access, caching and credentials. For a registered Iceberg table, it resolves the SQL name to a specific metadata file before scanning. → [Storage and formats](docs/architecture/storage.md)
 
 ## Crates and why the boundaries are where they are
 
@@ -44,7 +45,8 @@ The rule behind the split: **the engine core never touches the outside world.** 
 **Edge (talks to the world):**
 
 - **`goose-sql`**: parser and binder. Pure, but kept apart from the core because it owns the grammar dependencies.
-- **`goose-io`**: Parquet, Iceberg, CSV/JSON and the native `.goose` format; object stores through OpenDAL; the cache; credentials and authentication; the workspace file (`Goosefile`). It is the only crate allowed to use OpenDAL, the cache and the compression libraries. It may use the core data crates, but not the planner or executor.
+- **`goose-parquet`** reads individual Parquet files synchronously, prunes row groups and pages, and decodes selected columns into vectors.
+- **`goose-io`**: Parquet integration and writes, Iceberg, CSV/JSON and the native `.goose` format; object stores through OpenDAL; the cache; credentials and authentication; the workspace file (`Goosefile`). It is the only crate allowed to use OpenDAL, the cache and the storage clients. It may use the core data crates, but not the planner or executor.
 - **`goose-dataframe`**: the embeddable API: databases, sessions, streaming results and the C ABI (`goose.h`). It wires the core to `goose-io`. → [Embedding API](docs/architecture/embedding.md)
 - **`goose-control`**: the coordinator service — HTTP job API, cluster membership, metrics, the web console. → [Coordinator service and CLI](docs/architecture/coordinator.md)
 - **`goose-cli`**: the single `goose` binary and its subcommands.

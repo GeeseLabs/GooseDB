@@ -20,6 +20,7 @@ members = [
   "crates/goose-function",
   "crates/goose-optimizer",
   "crates/goose-sql",
+  "crates/goose-parquet",
   "crates/goose-io",
   "crates/goose-exec",
   "crates/goose-dataframe",
@@ -59,6 +60,7 @@ goose-function = { path = "crates/goose-function", version = "0.1.0" }
 goose-io = { path = "crates/goose-io", version = "0.1.0" }
 goose-ir = { path = "crates/goose-ir", version = "0.1.0" }
 goose-optimizer = { path = "crates/goose-optimizer", version = "0.1.0" }
+goose-parquet = { path = "crates/goose-parquet", version = "0.1.0" }
 goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }

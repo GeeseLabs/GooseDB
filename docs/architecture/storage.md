@@ -1,6 +1,6 @@
 # Storage and formats
 
-All file, object-store and catalog access goes through `goose-io`. It implements the storage traits the engine calls (see [Execution engine](execution.md#storage-traits)), and it owns the cache, credentials and I/O scheduling. Keeping this in one crate means one place decides how bytes are read, cached and paid for, and the engine stays free of I/O dependencies.
+Engine file, object-store and catalog access goes through `goose-io`. It implements the storage traits the engine calls (see [Execution engine](execution.md#storage-traits)), and it owns the cache, credentials and I/O scheduling. Keeping this in one crate means one place decides how bytes are read, cached and paid for, and the engine stays free of I/O dependencies.
 
 ## Workspace
 
@@ -64,7 +64,9 @@ On a local disk the writer locks the catalog file, checks its previous contents 
 
 ## Parquet
 
-Parquet reads go through the object store and the cache (see [Cache](#cache)). The reader:
+For a single file, use `goose_parquet::ParquetReader` with bytes, an open file or a range reader. Inspect the schema before passing projection ordinals and filters to `read`. It returns batches in file order and rejects unsupported filter expressions.
+
+Engine scans use the object store and the [cache](#cache). The reader performs the following steps.
 
 - shares one page index cache (`PageIndexCache`) across scans;
 - reuses a fresh local snapshot of an object on a worker (`local_snapshot`);
@@ -173,7 +175,8 @@ Each of these has its own capacity:
 - `crates/goose-io/src/secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`: secrets.
 - `crates/goose-io/src/mounts.rs`, `sample/`: mounts and samples.
 - `crates/goose-io/src/goose_db/`: `.goose` format.
-- `crates/goose-io/src/parquet_reader.rs`, `parquet_reader/`: Parquet.
+- `crates/goose-parquet/src/` contains the synchronous reader, schema mapping, pruning and decoding.
+- `crates/goose-io/src/parquet_reader.rs` and `parquet_reader/` integrate Parquet scans with engine storage.
 - `crates/goose-io/src/iceberg/`: Iceberg; `reader/statistics.rs` for planning statistics.
 - `crates/goose-io/src/iceberg/directory_catalog.rs` and `directory_catalog/storage.rs` implement named revisions and conditional publication.
 - `crates/goose-io/src/text_source.rs`, `text_stream.rs`: text formats.

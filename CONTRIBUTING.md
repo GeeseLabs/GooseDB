@@ -223,12 +223,13 @@ The policy also checks normal dependencies against the crate boundaries below. `
 - `goose-exec`: `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.
 - `goose-dataframe`: `goose-exec`, `goose-function`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `exn`, `parking_lot`, `tikv-jemallocator` only.
 - `goose-control`: `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` only.
-- Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-schema`, `parquet`, and every `IO_ONLY` crate.
-- `goose-io`: Exclusively owns the `IO_ONLY` crates (and isolates `arrow-*` and `parquet`). Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
+- Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `goose-parquet`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-schema`, `parquet`, and every `IO_ONLY` crate.
+- `goose-parquet` owns synchronous Parquet decoding and pruning. It can use `snap` and `zstd` from `IO_ONLY` for page decompression. Keep storage clients, async runtimes, table formats and higher engine layers out of this crate.
+- `goose-io` owns storage integration and all remaining `IO_ONLY` dependencies. Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
 - `goose-dataframe` owns the Rust allocator shared by the CLI and embedded library. Linux glibc on x86-64 and arm64 uses prefixed jemalloc. macOS and other targets use the system allocator. This crate must not depend on `goose-control` or `goose-cli`.
 - `goose-control`: Must not depend on `goose-cli` or `IO_ONLY` crates.
 - Test-only fixtures in `goose-io` (`SimulatedObjectStore`, the credential rotation fixture) compile only under `cfg(test)` or the `test-utils` / `credential-test-fixtures` features. Enable those features from `[dev-dependencies]`, or from `goose-bench`, never from a crate that ships. Workspace test runs enable them through dev-dependencies; run `cargo test -p goose-io --features test-utils` to include the simulated-store integration suites when testing `goose-io` alone.
-- `goose-cli`: Must not depend on `IO_ONLY` crates, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, or `parquet`.
+- `goose-cli`: Must not depend on `goose-parquet`, `IO_ONLY` crates, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, or `parquet`.
 
 ## Query engine design
 
@@ -237,7 +238,7 @@ The policy also checks normal dependencies against the crate boundaries below. `
 3. **Full Vectorization & Minimal Readable LOC**: Execute over 64-byte aligned vectors (`AlignedBuffer`, `SelectivityVector`, `GooseFrame`), compact width/macro-dispatched kernels (`macroweave`), and compiler auto-vectorization without hand-written CPU-specific intrinsics unless explicitly justified. Consolidate shared abstractions and prefer net-smaller, readable code over duplicated fast paths.
 4. **Strict Crate DAG (`cargo x policy`)**:
    - `goose-ir` (`LogicalPlan`, `Expr`, `ErrorCode`, `Variant`, `GlobalContext`) -> `goose-vector` (columns, `GooseFrame`, storage traits) -> `goose-function` (registry, `type_check`, kernels) -> `goose-sql` | `goose-optimizer` | `goose-exec` (morsel engine, `MemoryPool`, WFQ, shuffle/AQE).
-   - `goose-io` exclusively owns `IO_ONLY` (`opendal`, `cache2`, `parquet`, `apache-avro`, `arrow-ipc`, codecs, `.goose`, LZ4 spill). Core crates and `goose-cli` never depend on `IO_ONLY`, `arrow-*`, or `parquet`.
+   - `goose-io` supplies storage and scheduling to `goose-parquet` through range readers and loaders. Core crates and `goose-cli` never depend on `IO_ONLY`, `arrow-*`, or `parquet`.
    - `goose-dataframe` exposes embedded `Database`/`Session` and the 12-symbol C11 ABI; `goose-control` runs stateless HTTP coordinators, active-active workers, and the single-file air-gapped Console; `goose-cli` provides the single `goose` binary.
 5. **Single Host Boundary & Foundational Stack**: Route all OS/env/clock/parallelism/cgroup reads through `goose_ir::GlobalContext` (`crates/goose-ir/src/global.rs`). Use `fastant::Instant`, `fastrace`, `logforth`, `exn::Result<T, CrateError>`, `asyncband`, `parking_lot`, and `cache2` (`std::time::Instant`, `tokio::sync::*`, `std::sync::{Mutex, RwLock, Condvar}` outside the dependency-free `goose-ir` and `goose-vector`, library `println!`/`eprintln!`, `Result<_, String>`, and `#[allow(...)]` are denied; use `#[expect(..., reason = "...")]` only when unavoidable).
 6. **Strict Resource & Failure Governance**: Account every operator, exchange, and cache under `MemoryPool`, `ScanByteBudget`, `QueryDeadline`, 3-layer WFQ (`TenantTag`), and `DiskSpillRuntime`. Distinguish pipelined `interactive` pre-publication whole-query retry (`ScanCheckpoint`) from materialized `batch` stage-fragment replay.
@@ -260,7 +261,7 @@ Review the design before interpreting benchmark results.
 
 | Pillar | Standard | Mechanical Gate |
 | --- | --- | --- |
-| 1. Crate boundaries | Keep core crates pure/synchronous and isolate codecs/storage in `goose-io`. | `xtask/src/policy.rs` (`cargo x lint`) |
+| 1. Crate boundaries | Keep core crates pure/synchronous and isolate codecs and storage in `goose-parquet` and `goose-io`. | `xtask/src/policy.rs` (`cargo x lint`) |
 | 2. Foundational primitives | Use `fastant::Instant`, `fastrace`, `logforth`, `exn`, `asyncband`, and `cache2`. | `clippy.toml` (`disallowed-types` / `disallowed-methods`) |
 | 3. Typed errors & purity | Preserve `goose_ir::ErrorCode` end-to-end; forbid `Result<_, String>`, `println!`, and `eprintln!` in library crates. | `xtask/src/policy.rs` source policy checks |
 | 4. Single host/runtime boundary | Centralize all host OS reads (env, clock, parallelism, cgroup, host files) and shared runtime services on `goose_ir::GlobalContext`; enforce path/endpoint confinement and URI/secret redaction. | `clippy.toml` `disallowed-methods` + `xtask/src/policy.rs` `HOST_BOUNDARIES` |

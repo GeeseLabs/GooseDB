@@ -37,7 +37,6 @@ use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 
 use crate::error::IoError;
-use crate::pread::ColumnChunkSlice;
 
 pub(crate) mod meta_pipeline;
 #[cfg(test)]
@@ -246,31 +245,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ByteRange {
-    pub start: u64,
-    pub len: usize,
-}
-
-impl ByteRange {
-    #[inline]
-    pub const fn new(start: u64, len: usize) -> Self {
-        Self { start, len }
-    }
-
-    #[inline]
-    pub fn end(&self) -> Option<u64> {
-        self.start.checked_add(self.len as u64)
-    }
-    pub(crate) fn checked_end(self) -> exn::Result<u64, IoError> {
-        Ok(self.end().ok_or_else(|| {
-            IoError::overflow(format!(
-                "ByteRange overflow: start={} len={}",
-                self.start, self.len
-            ))
-        })?)
-    }
-}
+pub use goose_parquet::ByteRange;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoalesceOptions {
@@ -1163,13 +1138,9 @@ pub fn load_parquet_metadata_with_footer_from_store(
     Ok((len, metadata, footer))
 }
 
-/// Bytes read from the end of a Parquet object to find its footer. Typical footers fit, so one
-/// request returns the trailer and the whole `FileMetaData`.
-pub(crate) const PARQUET_FOOTER_PREFETCH_BYTES: u64 = 64 * 1024;
-/// The Parquet trailer: a little-endian 4-byte footer length followed by the `PAR1` magic.
-pub(crate) const PARQUET_TRAILER_BYTES: u64 = 8;
-/// The smallest valid Parquet object: the leading `PAR1` magic plus the trailer.
-const PARQUET_MIN_FILE_BYTES: u64 = 4 + PARQUET_TRAILER_BYTES;
+pub(crate) use goose_parquet::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
+pub(crate) use goose_parquet::metadata::PARQUET_MIN_FILE_BYTES;
+pub(crate) use goose_parquet::metadata::PARQUET_TRAILER_BYTES;
 
 pub(crate) fn load_parquet_metadata_and_tail_from_store(
     store: &Arc<dyn ObjectStore>,
@@ -1272,19 +1243,21 @@ pub(crate) fn decode_parquet_footer_metadata(
         raw_footer,
         tail,
     } = raw;
-    let footer_slice = ColumnChunkSlice::from_bytes(raw_footer.clone(), footer_start, file_len);
-    let meta = parquet::file::metadata::ParquetMetaDataReader::new()
-        .parse_and_finish(&footer_slice)
-        .map_err(|e| {
-            wrap_listed_len_footer_error(
-                key,
-                listed_len,
-                exn::Exn::new(IoError::data_corruption(format!(
-                    "Failed to parse Parquet metadata {}: {e}",
-                    crate::redact_uri(key)
-                ))),
-            )
-        })?;
+    let meta = goose_parquet::metadata::decode_parquet_footer_metadata(
+        raw_footer.clone(),
+        footer_start,
+        file_len,
+    )
+    .map_err(|e| {
+        wrap_listed_len_footer_error(
+            key,
+            listed_len,
+            exn::Exn::new(IoError::data_corruption(format!(
+                "Failed to parse Parquet metadata {}: {e}",
+                crate::redact_uri(key)
+            ))),
+        )
+    })?;
     Ok((file_len, Arc::new(meta), raw_footer, tail))
 }
 
@@ -1336,28 +1309,8 @@ async fn fetch_parquet_footer_bytes_inner(
     let tail_len = file_len.min(limit) as usize;
     let tail_start = file_len - tail_len as u64;
     validate_range_len(ByteRange::new(tail_start, tail_len), tail.len())?;
-    if &tail[tail.len() - 4..] != b"PAR1" {
-        exn::bail!(IoError::data_corruption(format!(
-            "Invalid Parquet footer magic in {}",
-            crate::redact_uri(key),
-        )));
-    }
-
-    let footer_len = u32::from_le_bytes(
-        tail[tail.len() - 8..tail.len() - 4]
-            .try_into()
-            .map_err(|_| IoError::data_corruption("Invalid Parquet footer length bytes"))?,
-    ) as u64;
-    let total_footer_bytes = footer_len
-        .checked_add(8)
-        .ok_or_else(|| IoError::overflow("Parquet footer length overflow"))?;
-    // The leading magic precedes the footer, so the footer and trailer end the remaining bytes.
-    if total_footer_bytes > file_len - 4 {
-        exn::bail!(IoError::data_corruption(format!(
-            "Parquet footer length ({total_footer_bytes}) exceeds file size ({file_len}) in {}",
-            crate::redact_uri(key),
-        )));
-    }
+    let total_footer_bytes =
+        goose_parquet::metadata::footer_length(&tail, file_len, || crate::redact_uri(key))?;
 
     let footer_start = file_len - total_footer_bytes;
     // Concurrent discovery shares one byte window. A single oversized footer
@@ -1718,25 +1671,4 @@ impl ChunkReader for ObjectStoreChunkReader {
     }
 }
 
-pub(crate) fn parquet_error_to_io(error: ParquetError) -> IoError {
-    decode_error_to_io("Parquet read failed", &error)
-}
-
-pub(crate) fn decode_error_to_io(
-    context: &str,
-    error: &(dyn std::error::Error + 'static),
-) -> IoError {
-    use std::error::Error;
-    let mut cause: Option<&dyn Error> = Some(error);
-    while let Some(current) = cause {
-        if let Some(typed) = current.downcast_ref::<IoError>() {
-            return typed.clone();
-        }
-        if let Some(io) = current.downcast_ref::<io::Error>() {
-            cause = io.get_ref().map(|inner| inner as &dyn Error);
-        } else {
-            cause = current.source();
-        }
-    }
-    IoError::data_corruption(format!("{context}: {error}"))
-}
+pub(crate) use goose_parquet::parquet_error_to_io;

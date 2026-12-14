@@ -21,31 +21,21 @@ use bytes::Bytes;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_vector::IoError;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 use parking_lot::Mutex;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::decode_column_index;
 use parquet::file::page_index::index_reader::decode_offset_index;
-use parquet::file::reader::ChunkReader;
 
-use super::CachedParquetFile;
-use crate::CacheHint;
-use crate::error::IoError;
-use crate::object_store::ByteRange;
-use crate::object_store::CoalesceOptions;
-use crate::object_store::JoinAllResults;
-use crate::object_store::ObjectStore;
-use crate::object_store::plan_coalesced_spans;
-use crate::object_store::reassemble_span_into_outputs;
-use crate::object_store::run_io;
-use crate::object_store::validate_range_batch;
-use crate::parquet_decoder::EarlyPredicate;
-use crate::pread::ColumnChunkSlice;
-use crate::runtime_filter::RuntimeFilterKind;
+use super::IndexFile;
+use crate::ByteRange;
+use crate::ColumnChunkSlice;
+use crate::decoder::EarlyPredicate;
 
 #[derive(Debug, Default)]
-pub(crate) struct PageIndexCache {
+pub struct PageIndexCache {
     groups: Mutex<HashMap<usize, Arc<Mutex<CachedIndexes>>>>,
 }
 
@@ -56,20 +46,20 @@ struct CachedIndexes {
 }
 
 #[derive(Debug)]
-pub(crate) struct IndexedPage {
-    pub(crate) rows: Range<usize>,
-    pub(crate) bytes: ByteRange,
+pub struct IndexedPage {
+    pub rows: Range<usize>,
+    pub bytes: ByteRange,
 }
 
 #[derive(Debug)]
-pub(crate) struct PageScanPlan {
-    pub(crate) rows: Vec<Range<usize>>,
-    pub(crate) columns: HashMap<usize, Arc<[IndexedPage]>>,
+pub struct PageScanPlan {
+    pub rows: Vec<Range<usize>>,
+    pub columns: HashMap<usize, Arc<[IndexedPage]>>,
 }
 
 impl PageScanPlan {
     /// Retain complete page runs as candidates. Exact filtering still runs on the candidate rows.
-    pub(crate) fn candidates(&self, morsel: Range<usize>) -> Option<Vec<u32>> {
+    pub fn candidates(&self, morsel: Range<usize>) -> Option<Vec<u32>> {
         if morsel.len() > u32::MAX as usize {
             return None;
         }
@@ -87,13 +77,13 @@ impl PageScanPlan {
         )
     }
 
-    pub(crate) fn intersects(&self, morsel: Range<usize>) -> bool {
+    pub fn intersects(&self, morsel: Range<usize>) -> bool {
         let first = self.rows.partition_point(|rows| rows.end <= morsel.start);
         self.rows
             .get(first)
             .is_some_and(|rows| rows.start < morsel.end)
     }
-    pub(super) fn plan_sparse_column(
+    pub fn plan_sparse_column(
         &self,
         col: usize,
         meta: &ColumnChunkMetaData,
@@ -136,7 +126,7 @@ impl PageScanPlan {
         Some((ranges, rows))
     }
 
-    pub(super) fn read_column(
+    pub fn read_column(
         &self,
         col: usize,
         meta: &ColumnChunkMetaData,
@@ -156,33 +146,11 @@ impl PageScanPlan {
     }
 }
 
-pub(crate) struct IndexFile<'a> {
-    pub key: &'a str,
-    pub file_size: u64,
-    pub metadata: &'a parquet::file::metadata::ParquetMetaData,
-    pub file_schema: &'a Schema,
-    pub pread: Option<&'a crate::pread::PreadFile>,
-    pub tail_bytes: Option<&'a Bytes>,
-}
-
-impl<'a> From<&'a CachedParquetFile> for IndexFile<'a> {
-    fn from(file: &'a CachedParquetFile) -> Self {
-        Self {
-            key: &file.key,
-            file_size: file.file_size,
-            metadata: &file.metadata,
-            file_schema: &file.file_schema,
-            pread: file.pread.as_ref(),
-            tail_bytes: file.tail_bytes.as_ref(),
-        }
-    }
-}
-
 /// Number of probed row groups in which a predicate column's page index rejected no
 /// page before an object-store scan stops reading that column's page index. Each
 /// probe is a synchronous metadata GET, so a column whose values are spread across
 /// every page would otherwise cost one round trip per surviving row group.
-pub(super) const ADAPTIVE_BAILOUT_PROBES: usize = 16;
+pub const ADAPTIVE_BAILOUT_PROBES: usize = 16;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct ColumnPageProbe {
@@ -193,18 +161,18 @@ struct ColumnPageProbe {
 /// Per-scan adaptive state tracking whether page-index reads prune pages for each
 /// predicate column.
 #[derive(Debug, Default)]
-pub(super) struct PageIndexProbeState {
+pub struct PageIndexProbeState {
     columns: Vec<(usize, ColumnPageProbe)>,
 }
 
 impl PageIndexProbeState {
-    pub(super) fn is_disabled(&self, col_idx: usize) -> bool {
+    pub fn is_disabled(&self, col_idx: usize) -> bool {
         self.columns.iter().any(|&(col, st)| {
             col == col_idx && st.probes >= ADAPTIVE_BAILOUT_PROBES && st.pruned == 0
         })
     }
 
-    pub(super) fn record(&mut self, col_idx: usize, pruned_any_page: bool) {
+    pub fn record(&mut self, col_idx: usize, pruned_any_page: bool) {
         let index = match self.columns.iter().position(|(col, _)| *col == col_idx) {
             Some(index) => index,
             None => {
@@ -219,43 +187,25 @@ impl PageIndexProbeState {
 }
 
 impl PageIndexCache {
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.groups.lock().is_empty()
-    }
-
-    pub(crate) fn plan(
-        &self,
-        file: &IndexFile<'_>,
-        rg_idx: usize,
-        projection: &[usize],
-        predicates: Option<&[(usize, Vec<EarlyPredicate>)]>,
-        store: Option<&Arc<dyn ObjectStore>>,
-        coalesce: CoalesceOptions,
-    ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
-        self.plan_probed(file, rg_idx, projection, predicates, store, coalesce, None)
     }
 
     /// Plans candidate pages for one row group. The column indexes of the predicate
     /// columns are read first; offset indexes are read only when a column index
     /// rejects at least one page. `probe` skips predicate columns whose page index
     /// has stopped pruning and records the outcome for the rest.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Page planning threads file metadata, I/O options, and the scan's probe state"
-    )]
-    pub(super) fn plan_probed(
+    pub fn plan_probed(
         &self,
         file: &IndexFile<'_>,
         rg_idx: usize,
         projection: &[usize],
         predicates: Option<&[(usize, Vec<EarlyPredicate>)]>,
-        store: Option<&Arc<dyn ObjectStore>>,
-        coalesce: CoalesceOptions,
+        mut load: impl FnMut(&[ByteRange]) -> exn::Result<Vec<Bytes>, IoError>,
         mut probe: Option<&mut PageIndexProbeState>,
     ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
         let rg = file.metadata.row_group(rg_idx);
-        let num_rows = super::row_group_rows(rg)?;
+        let num_rows = crate::metadata::row_group_rows(rg)?;
         let only_offsets = predicates.is_none();
         let predicates = predicates
             .unwrap_or_default()
@@ -279,12 +229,12 @@ impl PageIndexCache {
                 })
                 .collect::<Vec<_>>();
             let ranges = requests.iter().map(|&(_, range)| range).collect::<Vec<_>>();
-            let buffers = read_metadata_ranges(file, store, &ranges, coalesce)?;
+            let buffers = load(&ranges)?;
             for ((col, _), bytes) in requests.into_iter().zip(buffers) {
                 let meta = rg.column(col);
                 let order = file.metadata.file_metadata().column_order(col);
                 let decoded =
-                    super::metadata::is_column_order_compatible(order, meta.column_descr())
+                    crate::metadata::is_column_order_compatible(order, meta.column_descr())
                         .then(|| decode_column_index(&bytes, meta.column_type()).ok())
                         .flatten()
                         .filter(|idx| {
@@ -333,7 +283,7 @@ impl PageIndexCache {
             })
             .collect::<Vec<_>>();
         let ranges = requests.iter().map(|&(_, range)| range).collect::<Vec<_>>();
-        let buffers = read_metadata_ranges(file, store, &ranges, coalesce)?;
+        let buffers = load(&ranges)?;
         for ((col, _), bytes) in requests.into_iter().zip(buffers) {
             let decoded = decode_offset_index(&bytes).ok().and_then(|idx| {
                 indexed_pages(
@@ -375,93 +325,10 @@ fn checked_range(range: Range<u64>, file_len: u64) -> Option<ByteRange> {
     ))
 }
 
-pub(super) fn dictionary_bytes(meta: &ColumnChunkMetaData, file_len: u64) -> Option<ByteRange> {
+pub fn dictionary_bytes(meta: &ColumnChunkMetaData, file_len: u64) -> Option<ByteRange> {
     let start = u64::try_from(meta.dictionary_page_offset()?).ok()?;
     let end = u64::try_from(meta.data_page_offset()).ok()?;
     checked_range(start..end, file_len)
-}
-
-pub(super) fn read_metadata_ranges(
-    file: &IndexFile<'_>,
-    store: Option<&Arc<dyn ObjectStore>>,
-    ranges: &[ByteRange],
-    coalesce: CoalesceOptions,
-) -> exn::Result<Vec<Bytes>, IoError> {
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut output = vec![Bytes::new(); ranges.len()];
-    let mut missing = Vec::new();
-    for (index, &range) in ranges.iter().enumerate() {
-        let tail_bytes = file.tail_bytes.and_then(|tail| {
-            let tail_start = file.file_size - tail.len() as u64;
-            let start = usize::try_from(range.start.checked_sub(tail_start)?).ok()?;
-            let end = start.checked_add(range.len)?;
-            (end <= tail.len()).then(|| tail.slice(start..end))
-        });
-        if let Some(bytes) = tail_bytes {
-            output[index] = bytes;
-        } else {
-            missing.push((index, range));
-        }
-    }
-    let indexed_ranges = missing.iter().map(|(_, range)| *range).collect::<Vec<_>>();
-    let buffers = if let Some(store) = store {
-        let store = Arc::clone(store);
-        let key = file.key.to_owned();
-        let ranges_for_io = indexed_ranges.clone();
-        run_io(
-            async move { read_ranges_hot(store.as_ref(), &key, &ranges_for_io, coalesce).await },
-        )?
-    } else {
-        let pread = file
-            .pread
-            .as_ref()
-            .ok_or_else(|| IoError::internal("Missing Parquet file reader"))?;
-        indexed_ranges
-            .iter()
-            .map(|range| {
-                pread
-                    .get_bytes(range.start, range.len)
-                    .map_err(|err| crate::object_store::parquet_error_to_io(err).into())
-            })
-            .collect::<exn::Result<Vec<_>, IoError>>()?
-    };
-    validate_range_batch(&indexed_ranges, &buffers)?;
-    for ((index, _), bytes) in missing.into_iter().zip(buffers) {
-        output[index] = bytes;
-    }
-    Ok(output)
-}
-
-async fn read_ranges_hot(
-    store: &dyn ObjectStore,
-    key: &str,
-    ranges: &[ByteRange],
-    options: CoalesceOptions,
-) -> exn::Result<Vec<Bytes>, IoError> {
-    let (spans, _, _) = plan_coalesced_spans(ranges, options)?;
-    let requests = spans
-        .iter()
-        .map(|span| {
-            store.get_with_hint(
-                key,
-                span.start,
-                (span.end - span.start) as usize,
-                CacheHint::HotMetadata,
-            )
-        })
-        .collect();
-    let buffers = JoinAllResults::new(requests).await?;
-    let mut output = vec![Bytes::new(); ranges.len()];
-    for (span, bytes) in spans.iter().zip(buffers) {
-        crate::object_store::validate_range_len(
-            ByteRange::new(span.start, (span.end - span.start) as usize),
-            bytes.len(),
-        )?;
-        reassemble_span_into_outputs(span, &[(span.start, bytes)], &mut output)?;
-    }
-    Ok(output)
 }
 
 fn indexed_pages(
@@ -567,7 +434,7 @@ fn page_bounds(
     dt: &DataType,
 ) -> (Option<ScalarValue>, Option<ScalarValue>) {
     use ColumnIndexMetaData as I;
-    let decode = |bytes: &[u8]| super::metadata::decode_statistic_bound(bytes, dt, descr);
+    let decode = |bytes: &[u8]| crate::metadata::decode_statistic_bound(bytes, dt, descr);
     macro_rules! le_bounds {
         ($index:expr) => {
             (
@@ -663,7 +530,7 @@ fn bounds_may_match(
         }),
         EarlyPredicate::Runtime(filter) => {
             if let Some(keys) = filter.sorted_integer_keys(dt) {
-                return !super::filter::sparse_keys_exclude(keys, min, max);
+                return !crate::filter::sparse_keys_exclude(keys, min, max);
             }
             let overlaps = |low: &ScalarValue, high: &ScalarValue| {
                 max.sql_partial_cmp(low) != Some(Ordering::Less)
@@ -738,72 +605,6 @@ fn intersect(left: &[Range<usize>], right: &[Range<usize>]) -> Vec<Range<usize>>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn page_index_compares_decimal_runtime_bounds_at_column_scale() {
-        use parquet::data_type::Int64Type;
-        use parquet::file::properties::EnabledStatistics;
-        use parquet::file::properties::WriterProperties;
-        use parquet::file::writer::SerializedFileWriter;
-        use parquet::schema::parser::parse_message_type;
-
-        use crate::RuntimeFilter;
-
-        let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
-        let schema = Arc::new(
-            parse_message_type("message root { REQUIRED INT64 amount (DECIMAL(10,2)); }").unwrap(),
-        );
-        let props = Arc::new(
-            WriterProperties::builder()
-                .set_dictionary_enabled(false)
-                .set_statistics_enabled(EnabledStatistics::Page)
-                .set_data_page_row_count_limit(8)
-                .set_write_batch_size(8)
-                .build(),
-        );
-        let mut writer =
-            SerializedFileWriter::new(std::fs::File::create(&path).unwrap(), schema, props)
-                .unwrap();
-        let mut rg = writer.next_row_group().unwrap();
-        let mut amount = rg.next_column().unwrap().unwrap();
-        amount
-            .typed::<Int64Type>()
-            .write_batch(&(0..64).collect::<Vec<_>>(), None, None)
-            .unwrap();
-        amount.close().unwrap();
-        rg.close().unwrap();
-        writer.close().unwrap();
-
-        let file = super::super::metadata::load_single_parquet_file(
-            path.to_str().unwrap(),
-            None,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        let plan = |filter: RuntimeFilter| {
-            let predicates = vec![(0, vec![EarlyPredicate::Runtime(filter)])];
-            file.plan_pages(0, &[0], &predicates, None, CoalesceOptions::default(), None)
-                .unwrap()
-        };
-        let decimal = DataType::Decimal(10, 2);
-        let matching =
-            RuntimeFilter::from_i64_keys("amount", &[25]).with_logical_type(decimal.clone());
-        let page = plan(matching).unwrap();
-        assert_eq!(page.rows.len(), 1);
-        assert_eq!(page.rows[0], 24..32);
-
-        let unselective =
-            RuntimeFilter::from_i64_range("amount", 0, 63, 1.0).with_logical_type(decimal);
-        assert!(plan(unselective).is_none());
-
-        let incompatible = RuntimeFilter::from_i64_keys("amount", &[25])
-            .with_logical_type(DataType::Decimal(10, 3));
-        assert!(plan(incompatible).is_none());
-        assert!(plan(RuntimeFilter::from_i64_keys("amount", &[25])).is_none());
-        std::fs::remove_file(path).unwrap();
-    }
 
     #[test]
     fn sparse_pages_fall_back_before_reading_an_invalid_dictionary() {

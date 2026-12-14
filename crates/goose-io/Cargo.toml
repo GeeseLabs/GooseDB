@@ -52,6 +52,7 @@ flate2 = { workspace = true }
 futures-core = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
+goose-parquet = { workspace = true }
 goose-vector = { workspace = true }
 http = { workspace = true }
 icu_normalizer = { workspace = true }
@@ -81,7 +82,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 snap = { workspace = true }
 tokio = { workspace = true }
 zstd = { workspace = true }
-# Arrow and Parquet dependencies stay in goose-io for file encoding and format interop.
+# File encoding and format interoperability.
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-ipc = { workspace = true }

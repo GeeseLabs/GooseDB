@@ -22,7 +22,7 @@ use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 
 use super::extract_rg_col_stats_with_order;
-use crate::parquet_decoder::EarlyPredicate;
+use crate::decoder::EarlyPredicate;
 
 fn signed(value: &ScalarValue) -> Option<i128> {
     match value {

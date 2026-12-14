@@ -1011,7 +1011,7 @@ fn filter_rle_all_pass(
     reason = "The decoder passes parallel predicate and selection buffers to its hot path"
 )]
 pub fn filter_column_morsel(
-    pread: &PreadFile,
+    pread: &impl ChunkRangeReader,
     rg_meta: &RowGroupMetaData,
     col_idx: usize,
     dt: &DataType,
@@ -1035,7 +1035,7 @@ pub fn filter_column_morsel(
 }
 
 /// Evaluates all predicates of one filter stage natively on a single column chunk provided by
-/// `load_chunk` (either local `PreadFile`, prefetched `ColumnChunkSlice`, or async `ObjectStore`).
+/// `load_chunk`.
 #[expect(
     clippy::too_many_arguments,
     reason = "The decoder passes parallel predicate and selection buffers to its hot path"
@@ -1066,7 +1066,7 @@ where
     }
     let max_def = col_meta.column_descr().max_def_level();
 
-    let compiled = crate::parquet_reader::is_direct_fixed_storage(col_meta.column_descr(), dt)
+    let compiled = crate::schema::is_direct_fixed_storage(col_meta.column_descr(), dt)
         .then(|| CompiledPreds::compile(dt, preds))
         .flatten();
     if compiled
@@ -1098,7 +1098,7 @@ where
     )
 }
 
-pub(crate) fn dictionary_may_match(
+pub fn dictionary_may_match(
     col_meta: &ColumnChunkMetaData,
     dt: &DataType,
     preds: &[EarlyPredicate],
@@ -1294,7 +1294,7 @@ fn filter_column_morsel_from_chunk(
             morsel_rows,
             morsel_end,
             active_in,
-            crate::parquet_reader::is_direct_fixed_storage(col_meta.column_descr(), dt)
+            crate::schema::is_direct_fixed_storage(col_meta.column_descr(), dt)
                 .then(|| CompiledPreds::compile(dt, &rest))
                 .flatten(),
             &rest,

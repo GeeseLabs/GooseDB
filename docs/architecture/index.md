@@ -18,7 +18,7 @@ GooseDB is an analytical SQL engine written in Rust. The same engine runs embedd
 5. **Physical plan.** The physical planner selects algorithms (hash join, sort, aggregation strategy) and places data exchanges where rows must move between workers. → [Physical planning](/architecture/physical-plan)
 6. **Execute.** Work is cut into small units called [*morsels*](/reference/glossary) (slices of rows, typically part of a Parquet row group or `.goose` stripe) and scheduled on a shared thread pool so one slow query cannot block others. Operators that exceed their memory budget spill compressed blocks to disk. → [Execution engine](/architecture/execution), [Memory and spilling](/architecture/memory)
 7. **Distribute (optional).** For a distributed query, the coordinator splits the physical plan into *stages* connected by exchanges and dispatches them to workers. Workers hold no catalog or session state between queries. → [Distributed execution](/architecture/distributed)
-8. **Read and write data.** All file, catalog, and object-store access goes through `goose-io`, which also owns caching, credentials, and I/O admission. For a registered Iceberg table, planning resolves the SQL name to one metadata snapshot before scanning. → [Storage and formats](/architecture/storage), [`.goose` v1 Wire Specification](/architecture/goose-format-spec)
+8. **Read and write data.** Engine file, catalog, and object-store access goes through `goose-io`, which also owns caching, credentials, and I/O admission. For a registered Iceberg table, planning resolves the SQL name to one metadata snapshot before scanning. → [Storage and formats](/architecture/storage), [`.goose` v1 Wire Specification](/architecture/goose-format-spec)
 
 ## Crates and why the boundaries are where they are
 
@@ -35,7 +35,8 @@ The rule behind the split is strict: **the engine core never touches the outside
 **Edge (interfaces, I/O, and services):**
 
 - **`goose-sql`**: SQL lexer, parser, and binder. Pure and synchronous, kept separate from the core so grammar dependencies stay isolated. → [SQL front end](/architecture/sql)
-- **`goose-io`**: Parquet, Iceberg, CSV/TSV/JSONL, and the native `.goose` format; object stores via OpenDAL; the two-tier cache; credentials and auth delegation; and the `Goosefile` workspace DSL. It is the only crate allowed to use OpenDAL, `cache2`, and compression codecs, and it never depends on the planner or executor. → [Storage and formats](/architecture/storage), [`.goose` v1 Wire Specification](/architecture/goose-format-spec)
+- **`goose-parquet`** reads one file at a time. It maps schemas, prunes row groups and pages, and decodes projected columns.
+- **`goose-io`**: Parquet scans and writes, Iceberg, CSV/TSV/JSONL, and the native `.goose` format; object stores via OpenDAL; the two-tier cache; credentials and auth delegation; and the `Goosefile` workspace DSL. It is the only crate allowed to use OpenDAL and `cache2`, and it never depends on the planner or executor. → [Storage and formats](/architecture/storage), [`.goose` v1 Wire Specification](/architecture/goose-format-spec)
 - **`goose-dataframe`**: the embeddable Rust API (`Database`, `Session`) and the 12-symbol C11 ABI (`goose.h`). It wires the engine core to `goose-io`. → [Embedding API](/architecture/embedding)
 - **`goose-control`**: the stateless HTTP coordinator service — job API, cluster membership, Prometheus metrics, and the embedded Web Console. → [Coordinator service and CLI](/architecture/coordinator)
 - **`goose-cli`**: the single `goose` binary and its seven subcommands. → [Coordinator service and CLI](/architecture/coordinator)

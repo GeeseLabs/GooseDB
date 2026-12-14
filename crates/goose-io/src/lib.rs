@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Format-agnostic storage and codec layer isolating Apache OpenDAL (`fs`, `s3`, `gcs`, `azblob`,
-//! `http`), `cache2` sparse block caching, direct Parquet decoding/encoding, Apache Iceberg v2/v3,
+//! `http`), `cache2` sparse block caching, Parquet scans and writes, Apache Iceberg v2/v3,
 //! streaming JSONL/CSV/TSV, `lz4_flex` operator spill, and the dependency-free `#[repr(C)]` Apache
 //! Arrow C Data & Stream Interface.
 
@@ -54,7 +54,7 @@ pub mod memory;
 pub mod mounts;
 pub mod object_store;
 pub mod opendal_store;
-pub mod parquet_decoder;
+pub use goose_parquet::decoder as parquet_decoder;
 pub mod parquet_reader;
 pub mod parquet_variant;
 pub mod parquet_writer;

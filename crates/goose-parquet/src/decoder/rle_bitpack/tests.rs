@@ -242,7 +242,7 @@ fn hybrid_sparse_dense_and_materialized_decoders_agree() {
 
 #[test]
 fn compiled_runtime_filters_match_materialized_extreme_ranges() {
-    const LIMIT: i64 = crate::runtime_filter::EXACT_BITSET_MAX_SPAN as i64;
+    const LIMIT: i64 = goose_vector::runtime_filter::EXACT_BITSET_MAX_SPAN as i64;
     for (min, max) in [
         (i64::MIN, i64::MIN + LIMIT),
         (i64::MAX - LIMIT - 1, i64::MAX),

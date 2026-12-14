@@ -57,7 +57,7 @@ pub(super) fn decode_array(
         }
         output
             .try_append_builder(&mut value)
-            .map_err(crate::error::from_vector)?;
+            .map_err(crate::from_vector)?;
     }
     Ok(Vector::Flat(output.finish()))
 }
@@ -370,7 +370,7 @@ fn primitive(kind: u8, bytes: &mut &[u8], out: &mut VariantBuilder) -> exn::Resu
         17 => out.add_i64(i64::from_le_bytes(word(bytes)?)),
         18 | 19 => out.add_timestamp_micros(i64::from_le_bytes(word(bytes)?).div_euclid(1000)),
         20 => {
-            let id = crate::parquet_reader::uuid_text(take(bytes, 16)?)?;
+            let id = crate::schema::uuid_text(take(bytes, 16)?)?;
             out.add_string(text(&id)?).map_err(IoError::from)?;
         }
         _ => return Err(invalid().into()),
