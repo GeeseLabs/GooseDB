@@ -1,0 +1,472 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::Path;
+use std::path::PathBuf;
+
+use goose_ir::GlobalContext;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Map;
+use serde_json::Value;
+
+use super::LintWarning;
+use super::TrustPosture;
+use super::WorkspaceDefaults;
+use super::WorkspaceLimits;
+use super::WorkspaceSpec;
+use super::codec;
+use crate::IoError;
+use crate::LocalPathPolicy;
+
+/// A partial resource may refer to a definition in a different document.
+/// Its complete shape is checked against the target type after the shallow merge.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Option<Map<String,Value>>")]
+pub struct ResourcePatch(pub(super) Map<String, Value>);
+
+impl TryFrom<Option<Map<String, Value>>> for ResourcePatch {
+    type Error = IoError;
+    fn try_from(fields: Option<Map<String, Value>>) -> Result<Self, Self::Error> {
+        let fields =
+            fields.unwrap_or_else(|| Map::from_iter([("remove".into(), Value::Bool(true))]));
+        if fields.contains_key("remove") && (fields.len() != 1 || fields["remove"] != true) {
+            return Err(IoError::invalid_sql("Removal requires only remove = true"));
+        }
+        Ok(Self(fields))
+    }
+}
+
+impl fmt::Debug for ResourcePatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourcePatch")
+            .field("fields", &self.0.keys())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawProfileOverlay")]
+pub struct ProfileOverlay {
+    pub defaults: WorkspaceDefaults,
+    pub limits: WorkspaceLimits,
+    #[schemars(with = "BTreeMap<String,Value>")]
+    pub auth: BTreeMap<String, ResourcePatch>,
+    #[schemars(with = "BTreeMap<String,Value>")]
+    pub catalogs: BTreeMap<String, ResourcePatch>,
+    #[schemars(with = "BTreeMap<String,Value>")]
+    pub tables: BTreeMap<String, ResourcePatch>,
+    #[schemars(with = "BTreeMap<String,Value>")]
+    pub views: BTreeMap<String, ResourcePatch>,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "ProfileOverlay")]
+struct RawProfileOverlay {
+    defaults: WorkspaceDefaults,
+    limits: WorkspaceLimits,
+    #[schemars(with = "BTreeMap<String,Value>")]
+    auth: BTreeMap<String, ResourcePatch>,
+    #[schemars(with = "BTreeMap<String,Value>")]
+    catalogs: BTreeMap<String, ResourcePatch>,
+    #[schemars(with = "BTreeMap<String,Value>")]
+    tables: BTreeMap<String, ResourcePatch>,
+    #[schemars(with = "BTreeMap<String,Value>")]
+    views: BTreeMap<String, ResourcePatch>,
+}
+
+impl TryFrom<RawProfileOverlay> for ProfileOverlay {
+    type Error = IoError;
+
+    fn try_from(raw: RawProfileOverlay) -> Result<Self, Self::Error> {
+        validate_section_patches("auth", &raw.auth)?;
+        validate_section_patches("catalogs", &raw.catalogs)?;
+        validate_section_patches("tables", &raw.tables)?;
+        validate_section_patches("views", &raw.views)?;
+        Ok(Self {
+            defaults: raw.defaults,
+            limits: raw.limits,
+            auth: raw.auth,
+            catalogs: raw.catalogs,
+            tables: raw.tables,
+            views: raw.views,
+        })
+    }
+}
+
+fn validate_section_patches(
+    section: &str,
+    patches: &BTreeMap<String, ResourcePatch>,
+) -> Result<(), IoError> {
+    for ResourcePatch(fields) in patches.values() {
+        if fields.contains_key("remove") {
+            continue;
+        }
+        let allowed: &[&str] = match section {
+            "auth" => match fields.get("type").and_then(Value::as_str) {
+                Some("s3") => &[
+                    "type",
+                    "region",
+                    "endpoint",
+                    "url_style",
+                    "access_key_id",
+                    "secret_access_key",
+                    "session_token",
+                    "scope",
+                ],
+                Some("aws_chain") => &["type", "profile", "region", "endpoint", "scope"],
+                Some("oidc_sts") => &[
+                    "type",
+                    "role_arn",
+                    "region",
+                    "sts_endpoint",
+                    "role_session_name",
+                    "session_policy",
+                    "scope",
+                ],
+                Some("gcs") => &["type", "credential_file", "token", "scope"],
+                Some("azure") => &[
+                    "type",
+                    "account_name",
+                    "endpoint",
+                    "sas_token",
+                    "access_key",
+                    "scope",
+                ],
+                Some("bearer") => &["type", "token"],
+                Some("oauth2") => &[
+                    "type",
+                    "token_url",
+                    "client_id",
+                    "client_secret",
+                    "audience",
+                    "scope",
+                ],
+                Some("passthrough") => &["type", "token_exchange_uri", "audience", "scope"],
+                Some(_) => {
+                    return Err(IoError::invalid_sql("unknown field in auth profile patch"));
+                }
+                None => &[
+                    "region",
+                    "endpoint",
+                    "url_style",
+                    "access_key_id",
+                    "secret_access_key",
+                    "session_token",
+                    "scope",
+                    "profile",
+                    "role_arn",
+                    "sts_endpoint",
+                    "role_session_name",
+                    "session_policy",
+                    "credential_file",
+                    "token",
+                    "account_name",
+                    "sas_token",
+                    "access_key",
+                    "token_url",
+                    "client_id",
+                    "client_secret",
+                    "audience",
+                    "token_exchange_uri",
+                ],
+            },
+            "catalogs" => match fields.get("type").and_then(Value::as_str) {
+                Some("iceberg_rest") => &[
+                    "type",
+                    "uri",
+                    "warehouse",
+                    "prefix",
+                    "auth",
+                    "read_only",
+                    "limits",
+                ],
+                Some("directory") => &["type", "uri", "auth", "read_only", "limits"],
+                Some("goose") => &["type", "uri", "auth", "read_only"],
+                Some("sample") => &["type", "dataset", "sf", "seed"],
+                Some("plugin") => &["type", "driver", "uri", "auth", "read_only", "options"],
+                Some(_) => {
+                    return Err(IoError::invalid_sql(
+                        "unknown field in catalog profile patch",
+                    ));
+                }
+                None => &[
+                    "uri",
+                    "warehouse",
+                    "prefix",
+                    "auth",
+                    "read_only",
+                    "limits",
+                    "dataset",
+                    "sf",
+                    "seed",
+                    "driver",
+                    "options",
+                ],
+            },
+            "tables" => &[
+                "uri",
+                "format",
+                "auth",
+                "read_only",
+                "limits",
+                "description",
+            ],
+            "views" => &["sql", "description"],
+            _ => &[],
+        };
+        for key in fields.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(IoError::invalid_sql(format!(
+                    "unknown field `{key}` in profile {section} patch"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl WorkspaceDefaults {
+    fn overlay(&mut self, other: Self) {
+        self.database = other.database.or(self.database.take());
+        self.timezone = other.timezone.or(self.timezone.take());
+        self.stage_execution_mode = other
+            .stage_execution_mode
+            .or(self.stage_execution_mode.take());
+        self.read_only = other.read_only.or(self.read_only);
+    }
+}
+impl WorkspaceLimits {
+    fn overlay(&mut self, other: Self) {
+        self.timeout_ms = other.timeout_ms.or(self.timeout_ms);
+        self.max_scan_bytes = other.max_scan_bytes.or(self.max_scan_bytes);
+        self.max_inflight_reads = other.max_inflight_reads.or(self.max_inflight_reads);
+    }
+}
+
+fn patch<T: Serialize + DeserializeOwned>(
+    resources: &mut BTreeMap<String, T>,
+    changes: BTreeMap<String, ResourcePatch>,
+    allow_auth_clear: fn(&Map<String, Value>) -> bool,
+) -> exn::Result<(), IoError> {
+    for (name, ResourcePatch(fields)) in changes {
+        if name.trim().is_empty() {
+            exn::bail!(IoError::invalid_sql("Empty profile resource name"));
+        }
+        let previous = resources.remove(&name);
+        if fields.contains_key("remove") {
+            continue;
+        }
+        let mut base = Map::new();
+        if let Some(resource) = previous {
+            let value = serde_json::to_value(resource)
+                .map_err(|_| IoError::invalid_sql("Invalid workspace resource"))?;
+            if let Value::Object(object) = value
+                && (!fields.contains_key("type") || fields.get("type") == object.get("type"))
+            {
+                base = object;
+            }
+        }
+        base.extend(fields);
+        if allow_auth_clear(&base) && base.get("auth").is_some_and(|auth| auth == "none") {
+            base.remove("auth");
+        }
+        resources.insert(name, codec::decode(Value::Object(base))?);
+    }
+    Ok(())
+}
+
+fn merge<T>(
+    section: &str,
+    target: &mut BTreeMap<String, T>,
+    mut source: BTreeMap<String, T>,
+) -> exn::Result<(), IoError> {
+    if let Some(key) = source.keys().find(|k| target.contains_key(*k)) {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Duplicate {section}.{key} in Goosefile composition"
+        )));
+    }
+    target.append(&mut source);
+    Ok(())
+}
+
+impl WorkspaceSpec {
+    fn merge(&mut self, other: Self) -> exn::Result<(), IoError> {
+        self.defaults.overlay(other.defaults);
+        self.limits.overlay(other.limits);
+        merge("auth", &mut self.auth, other.auth)?;
+        merge("catalogs", &mut self.catalogs, other.catalogs)?;
+        merge("tables", &mut self.tables, other.tables)?;
+        merge("views", &mut self.views, other.views)?;
+        merge("profiles", &mut self.profiles, other.profiles)
+    }
+
+    /// Consume the profile declarations and return just the active workspace.
+    pub fn resolve_profile(mut self, profile: Option<&str>) -> exn::Result<Self, IoError> {
+        let mut profiles = std::mem::take(&mut self.profiles);
+        if profiles.keys().any(|k| k.trim().is_empty()) {
+            exn::bail!(IoError::invalid_sql("Empty profile name"));
+        }
+        if let Some(name) = profile {
+            let overlay = profiles.remove(name).ok_or_else(|| {
+                IoError::invalid_sql(format!("Unknown workspace profile '{name}'"))
+            })?;
+            self.defaults.overlay(overlay.defaults);
+            self.limits.overlay(overlay.limits);
+            patch(&mut self.auth, overlay.auth, |_| false)?;
+            patch(&mut self.catalogs, overlay.catalogs, |obj| {
+                obj.get("type").and_then(Value::as_str) != Some("sample")
+            })?;
+            patch(&mut self.tables, overlay.tables, |_| true)?;
+            patch(&mut self.views, overlay.views, |_| false)?;
+        }
+        Ok(self)
+    }
+}
+
+// Anchor before merging. A partial profile contributes only its own paths.
+fn anchor(section: &mut Value, dir: &Path) -> exn::Result<(), IoError> {
+    let join = |value: &mut Value, uri: bool| -> exn::Result<(), IoError> {
+        if let Value::String(s) = value
+            && !s.trim().is_empty()
+            && !(uri && s.contains("://"))
+            && Path::new(s).is_relative()
+        {
+            *s = dir
+                .join(&*s)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| IoError::invalid_sql("Workspace path must be UTF-8"))?;
+        }
+        Ok(())
+    };
+    for key in ["tables", "catalogs"] {
+        if let Some(entries) = section.get_mut(key).and_then(Value::as_object_mut) {
+            for uri in entries.values_mut().filter_map(|v| v.get_mut("uri")) {
+                if let Value::Array(items) = uri {
+                    for item in items {
+                        join(item, true)?;
+                    }
+                } else {
+                    join(uri, true)?;
+                }
+            }
+        }
+    }
+    if let Some(entries) = section.get_mut("auth").and_then(Value::as_object_mut) {
+        for fields in entries.values_mut().filter_map(Value::as_object_mut) {
+            if let Some(path) = fields.get_mut("credential_file") {
+                join(path, false)?;
+            }
+            for file in fields.values_mut().filter_map(|v| v.get_mut("file")) {
+                join(file, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compose(
+    path: &Path,
+    posture: &TrustPosture,
+    active: &mut BTreeSet<PathBuf>,
+    result: &mut WorkspaceSpec,
+) -> exn::Result<(), IoError> {
+    posture.check_document(path)?;
+    let resolved = LocalPathPolicy::resolve_path(path)?;
+    if !active.insert(resolved.clone()) {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Goosefile include cycle at {}",
+            path.display()
+        )));
+    }
+    if active.len() > 64 {
+        exn::bail!(IoError::invalid_sql("Goosefile include depth exceeds 64"));
+    }
+    let dir = resolved
+        .parent()
+        .ok_or_else(|| IoError::invalid_sql("Missing Goosefile directory"))?;
+    let mut document = codec::read_document(path)?;
+    anchor(&mut document, dir)?;
+    if let Some(profiles) = document.get_mut("profiles").and_then(Value::as_object_mut) {
+        for profile in profiles.values_mut() {
+            anchor(profile, dir)?;
+        }
+    }
+    let mut spec: WorkspaceSpec = codec::decode(document)?;
+    for include in std::mem::take(&mut spec.include) {
+        if matches!(posture, TrustPosture::RemoteUntrusted) {
+            exn::bail!(IoError::access_denied(
+                "Remote workspaces cannot include host files"
+            ));
+        }
+        compose(&dir.join(include), posture, active, result)?;
+    }
+    active.remove(&resolved);
+    result.merge(spec)
+}
+
+#[derive(Debug)]
+pub struct LoadedWorkspace {
+    pub spec: WorkspaceSpec,
+    pub warnings: Vec<LintWarning>,
+}
+
+/// Includes are visited in order. Later defaults and limits take precedence,
+/// then the declaring document, then the selected profile.
+pub fn load_from_path(
+    path: impl AsRef<Path>,
+    profile: Option<&str>,
+    posture: TrustPosture,
+) -> exn::Result<LoadedWorkspace, IoError> {
+    let mut spec = WorkspaceSpec::default();
+    compose(path.as_ref(), &posture, &mut BTreeSet::new(), &mut spec)?;
+    let spec = spec.resolve_profile(profile)?;
+    let warnings = spec.validate(posture)?;
+    Ok(LoadedWorkspace { spec, warnings })
+}
+
+pub fn discover_in_dir(dir: impl AsRef<Path>) -> exn::Result<Option<PathBuf>, IoError> {
+    let mut found = None;
+    for file in [
+        "Goosefile.toml",
+        "Goosefile.yaml",
+        "Goosefile.yml",
+        "Goosefile.json",
+        "Goosefile",
+    ] {
+        let path = dir.as_ref().join(file);
+        match GlobalContext::current().host_file_regular_status(&path) {
+            Ok(true) => {
+                if let Some(ref first) = found {
+                    exn::bail!(IoError::invalid_sql(format!(
+                        "Multiple Goosefiles found: {first:?} and {}",
+                        path.display()
+                    )));
+                }
+                found = Some(path);
+            }
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(crate::local_access_error(&path, e).into()),
+        }
+    }
+    Ok(found)
+}

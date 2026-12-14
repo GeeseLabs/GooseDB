@@ -76,6 +76,7 @@ pub mod text_source;
 mod text_stream;
 mod uring;
 pub mod workspace;
+pub mod workspace_v2;
 pub mod ws;
 
 pub use adaptive_encoder::AdaptiveEncoderConfig;
