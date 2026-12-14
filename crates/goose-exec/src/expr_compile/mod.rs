@@ -1,0 +1,256 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Schema-checked vector programs with shared eager subexpressions and isolated guards.
+
+mod dag;
+mod eval;
+mod filter;
+mod matchers;
+mod prepare;
+
+use std::sync::Arc;
+
+use dag::DagBlock;
+use filter::CompiledFilter;
+use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::FlatVector;
+use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
+use prepare::BoundSlot;
+use prepare::collect_bound_slots;
+use prepare::prepare_scalar_expr;
+use prepare::resolve_active;
+
+use crate::ExecError;
+use crate::expr_eval;
+
+/// Trusted logical optimizer proofs for the exact compiled input schema and output list.
+/// Each nonempty flag vector must match its corresponding list in length and order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompileHints {
+    non_null_slots: Vec<bool>,
+    infallible_outputs: Vec<bool>,
+}
+
+impl CompileHints {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_non_null_slots(
+        mut self,
+        schema_len: usize,
+        slots: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        self.non_null_slots = vec![false; schema_len];
+        for slot in slots {
+            if let Some(flag) = self.non_null_slots.get_mut(slot) {
+                *flag = true;
+            }
+        }
+        self
+    }
+
+    pub fn with_infallible_outputs(mut self, flags: Vec<bool>) -> Self {
+        self.infallible_outputs = flags;
+        self
+    }
+
+    pub fn is_slot_non_null(&self, slot: usize) -> bool {
+        self.non_null_slots.get(slot).copied().unwrap_or(false)
+    }
+
+    pub fn is_output_infallible(&self, index: usize) -> bool {
+        self.infallible_outputs.get(index).copied().unwrap_or(false)
+    }
+
+    pub fn non_null_slots(&self) -> &[bool] {
+        &self.non_null_slots
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.non_null_slots.contains(&true) && !self.infallible_outputs.contains(&true)
+    }
+}
+
+/// Reusable expressions and their output properties for a fixed input schema.
+#[derive(Debug, Clone)]
+pub struct CompiledProgram {
+    input_schema: Arc<Schema>,
+    bound_slots: Vec<BoundSlot>,
+    block: Arc<DagBlock>,
+    filter: Option<CompiledFilter>,
+    output_types: Vec<DataType>,
+    output_infallible: Vec<bool>,
+    all_infallible: bool,
+}
+
+impl CompiledProgram {
+    /// Number of unique nodes in the shared outer evaluation scope.
+    pub fn node_count(&self) -> usize {
+        self.block.nodes.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.output_types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.output_types.is_empty()
+    }
+
+    pub fn output_types(&self) -> &[DataType] {
+        &self.output_types
+    }
+
+    pub fn is_infallible(&self) -> bool {
+        self.all_infallible
+    }
+
+    pub fn is_output_infallible(&self, index: usize) -> bool {
+        self.output_infallible.get(index).copied().unwrap_or(false)
+    }
+
+    fn check_single(&self) -> exn::Result<(), ExecError> {
+        if self.len() != 1 {
+            exn::bail!(ExecError::internal(format!(
+                "Expected one expression, got {}",
+                self.len()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn eval(&self, batch: &RowVector) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+        self.eval_with_active(batch, batch.selection.as_ref())
+    }
+
+    pub fn eval_with_active(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+        self.validate_batch(batch)?;
+        let effective = resolve_active(batch, active)?;
+        self.block.eval(batch, effective.as_deref())
+    }
+
+    pub fn eval_one(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Arc<Vector>, ExecError> {
+        self.check_single()?;
+        self.validate_batch(batch)?;
+        let effective = resolve_active(batch, active)?;
+        self.block.one(batch, effective.as_deref())
+    }
+
+    pub fn eval_filter(&self, batch: &RowVector) -> exn::Result<SelectivityVector, ExecError> {
+        self.eval_filter_with_active(batch, batch.selection.as_ref())
+    }
+
+    pub fn eval_filter_with_active(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<SelectivityVector, ExecError> {
+        self.check_single()?;
+        let Some(filter) = &self.filter else {
+            exn::bail!(ExecError::type_mismatch(
+                "Filter must return BOOLEAN or NULL"
+            ));
+        };
+        self.validate_batch(batch)?;
+        let effective = resolve_active(batch, active)?;
+        filter.eval_with_active(batch, effective.as_deref())
+    }
+}
+
+/// Resolves expression types and computes infallibility once per program.
+pub struct ExprCompiler;
+
+impl ExprCompiler {
+    pub fn compile(
+        exprs: &[Expr],
+        schema: &Schema,
+        hints: Option<&CompileHints>,
+    ) -> exn::Result<CompiledProgram, ExecError> {
+        prepare::validate_inputs(exprs, schema, hints)?;
+        let mut bound_slots = Vec::new();
+        let mut checked_exprs = Vec::with_capacity(exprs.len());
+        let mut output_types = Vec::with_capacity(exprs.len());
+        let mut output_infallible = Vec::with_capacity(exprs.len());
+        for (i, expr) in exprs.iter().enumerate() {
+            let checked = prepare_scalar_expr(expr, schema)?;
+            collect_bound_slots(&checked, schema, &mut bound_slots)?;
+            output_types.push(checked.get_type());
+            output_infallible.push(
+                goose_function::expr_is_infallible(&checked, Some(schema))
+                    || hints.is_some_and(|h| h.is_output_infallible(i)),
+            );
+            checked_exprs.push(checked);
+        }
+        bound_slots.sort_unstable();
+        bound_slots.dedup();
+        let block = DagBlock::compile(&checked_exprs, schema)?;
+        let filter = matches!(
+            output_types.as_slice(),
+            [DataType::Boolean | DataType::Null]
+        )
+        .then(|| CompiledFilter::compile(&block));
+        Ok(CompiledProgram {
+            input_schema: Arc::new(schema.clone()),
+            bound_slots,
+            block,
+            filter,
+            output_types,
+            all_infallible: output_infallible.iter().all(|&flag| flag),
+            output_infallible,
+        })
+    }
+
+    pub fn compile_one(
+        expr: &Expr,
+        schema: &Schema,
+        hints: Option<&CompileHints>,
+    ) -> exn::Result<CompiledProgram, ExecError> {
+        Self::compile(std::slice::from_ref(expr), schema, hints)
+    }
+
+    pub fn compile_filter(
+        predicate: &Expr,
+        schema: &Schema,
+        hints: Option<&CompileHints>,
+    ) -> exn::Result<CompiledProgram, ExecError> {
+        let program = Self::compile_one(predicate, schema, hints)?;
+        if !matches!(program.output_types(), [DataType::Boolean | DataType::Null]) {
+            exn::bail!(ExecError::type_mismatch(
+                "Filter must return BOOLEAN or NULL"
+            ));
+        }
+        Ok(program)
+    }
+}
+
+#[cfg(test)]
+include!("tests.rs");

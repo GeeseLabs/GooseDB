@@ -639,7 +639,7 @@ fn active_safe_arith_value(expr: &Expr, schema: &goose_ir::Schema) -> bool {
 
 /// Returns `true` when `filter_with` can evaluate `expr` directly on `active` without
 /// cloning and compacting the whole `RowVector` batch first.
-fn active_safe_filter_expr(expr: &Expr, schema: &goose_ir::Schema) -> bool {
+pub(crate) fn active_safe_filter_expr(expr: &Expr, schema: &goose_ir::Schema) -> bool {
     match expr {
         Expr::BinaryExpr {
             left, op, right, ..

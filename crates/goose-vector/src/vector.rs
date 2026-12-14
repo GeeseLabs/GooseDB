@@ -208,6 +208,7 @@ impl ConstantVector {
             (ScalarValue::Decimal128(a, pa, sa), ScalarValue::Decimal128(b, pb, sb)) => {
                 a == b && pa == pb && sa == sb
             }
+            (ScalarValue::Variant(a), ScalarValue::Variant(b)) => a.as_bytes() == b.as_bytes(),
             _ => self.value == other.value,
         }
     }

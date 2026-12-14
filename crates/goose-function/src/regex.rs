@@ -14,6 +14,8 @@
 
 //! Bounded regular expressions with selection-aware lazy compilation.
 
+use std::sync::Arc;
+
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
@@ -33,6 +35,7 @@ use regex::Regex;
 use regex::RegexBuilder;
 
 use crate::error::FunctionError;
+use crate::string::CompiledLikeMatcher;
 use crate::string::LiteralPattern;
 use crate::string::push_bounded;
 
@@ -62,7 +65,7 @@ pub(crate) fn literal_regex<'a>(pattern: &'a str, flags: &str) -> Option<Literal
 }
 
 struct Program {
-    regex: Regex,
+    regex: Arc<Regex>,
     global: bool,
     locations: Option<CaptureLocations>,
 }
@@ -92,7 +95,7 @@ impl Program {
             .build()
             .map_err(|e| FunctionError::invalid_sql(format!("Invalid regular expression: {e}")))?;
         Ok(Self {
-            regex,
+            regex: Arc::new(regex),
             global,
             locations: None,
         })
@@ -249,16 +252,19 @@ impl<'a> TextOp<'a> {
         active: Option<&SelectivityVector>,
         pattern: &str,
         flags: &str,
+        mut compiled: Option<Program>,
     ) -> exn::Result<Vector, FunctionError> {
         let active = active.and_then(SelectivityVector::bitmap);
         if let Vector::Constant(c) = input
             && let ScalarValue::Utf8(text) = &c.value
         {
-            let mut program =
-                Program::compile(pattern, flags, matches!(self, Self::Replace { .. }))?;
-            let value = self
-                .apply(&mut program, text, &mut String::new())?
-                .to_owned();
+            let program = Program::get(
+                &mut compiled,
+                pattern,
+                flags,
+                matches!(self, Self::Replace { .. }),
+            )?;
+            let value = self.apply(program, text, &mut String::new())?.to_owned();
             return Vector::new_constant(ScalarValue::Utf8(value), input.len())
                 .with_active_rows(active)
                 .map_err(FunctionError::from_vector);
@@ -268,14 +274,14 @@ impl<'a> TextOp<'a> {
         {
             // Inactive and unreferenced codes must not trigger replacement overflow.
             let (valid, used) = d.active_codes(active);
-            let values = self.eval_rows(&d.values, Some(&used), pattern, flags)?;
+            let values = self.eval_rows(&d.values, Some(&used), pattern, flags, compiled)?;
             return Ok(Vector::Dictionary(DictionaryVector {
                 indices: d.indices.clone(),
                 values: std::sync::Arc::new(values),
                 nulls: valid,
             }));
         }
-        self.eval_rows(input, active, pattern, flags)
+        self.eval_rows(input, active, pattern, flags, compiled)
     }
 
     fn eval_rows(
@@ -284,9 +290,9 @@ impl<'a> TextOp<'a> {
         mask: Option<&Bitmap>,
         pattern: &str,
         flags: &str,
+        mut compiled: Option<Program>,
     ) -> exn::Result<Vector, FunctionError> {
         let mut output = StringViewBuilder::with_capacity(source.len());
-        let mut compiled = None;
         let mut scratch = String::new();
         let mut append = |value: Option<&str>| -> exn::Result<(), FunctionError> {
             let Some(value) = value else {
@@ -369,6 +375,113 @@ impl<'a> Programs<'a> {
     }
 }
 
+/// Immutable pattern and options. Capture locations and output scratch belong to each evaluation.
+#[derive(Debug, Clone)]
+pub struct CompiledRegexMatcher {
+    pattern: RegexPattern,
+    func: ScalarFunc,
+    extra: Option<ScalarValue>,
+}
+
+#[derive(Debug, Clone)]
+enum RegexPattern {
+    Literal(CompiledLikeMatcher),
+    Regex(Arc<Regex>, bool),
+}
+
+impl CompiledRegexMatcher {
+    pub fn try_new(
+        func: ScalarFunc,
+        pattern: &str,
+        flags: &str,
+        extra: Option<&ScalarValue>,
+    ) -> Option<Self> {
+        match (func, extra) {
+            (ScalarFunc::RegexpMatches, None)
+            | (ScalarFunc::RegexpExtract, None | Some(ScalarValue::Int64(_)))
+            | (ScalarFunc::RegexpReplace, Some(ScalarValue::Utf8(_))) => {}
+            _ => return None,
+        }
+        let pattern = if func == ScalarFunc::RegexpMatches
+            && let Some(literal) = literal_regex(pattern, flags)
+        {
+            RegexPattern::Literal(CompiledLikeMatcher::literal(pattern, literal))
+        } else {
+            let program =
+                Program::compile(pattern, flags, func == ScalarFunc::RegexpReplace).ok()?;
+            RegexPattern::Regex(program.regex, program.global)
+        };
+        Some(Self {
+            pattern,
+            func,
+            extra: extra.cloned(),
+        })
+    }
+
+    pub fn eval(
+        &self,
+        input: &Vector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Vector, FunctionError> {
+        let len = input.len();
+        if let Some(sel) = active
+            && sel.len() != len
+        {
+            exn::bail!(FunctionError::invalid_sql(format!(
+                "Active selection length {} does not match vector length {len}",
+                sel.len()
+            )));
+        }
+        if len == 0
+            || active.is_some_and(SelectivityVector::is_empty_selection)
+            || input.data_type() == DataType::Null
+            || matches!(input,Vector::Constant(c) if c.value.is_null())
+        {
+            let ty = if self.func == ScalarFunc::RegexpMatches {
+                DataType::Boolean
+            } else {
+                DataType::Utf8
+            };
+            return Ok(Vector::new_null(ty, len));
+        }
+        let (regex, global) = match &self.pattern {
+            RegexPattern::Literal(literal) => return literal.eval(input, active),
+            RegexPattern::Regex(regex, global) => (regex, *global),
+        };
+        if let Some(op) = TextOp::from_arg(self.func, self.extra.as_ref()) {
+            let program = Program {
+                regex: regex.clone(),
+                global,
+                locations: None,
+            };
+            return op.eval(input, active, "", "", Some(program));
+        }
+        let mask = active.and_then(SelectivityVector::bitmap);
+        if let Vector::Constant(c) = input
+            && let ScalarValue::Utf8(text) = &c.value
+        {
+            return Vector::new_constant(ScalarValue::Boolean(regex.is_match(text)), len)
+                .with_active_rows(mask)
+                .map_err(FunctionError::from_vector);
+        }
+        if let Vector::Dictionary(d) = input
+            && d.values.len() < len
+        {
+            let (nulls, used) = d.active_codes(mask);
+            let values = self.eval(&d.values, Some(&SelectivityVector::from_bitmap(used)))?;
+            return Ok(Vector::Dictionary(DictionaryVector {
+                indices: d.indices.clone(),
+                values: Arc::new(values),
+                nulls,
+            }));
+        }
+        let text = input
+            .downcast::<Utf8Type>()
+            .ok_or_else(|| FunctionError::type_mismatch("Expected regex input text"))?;
+        crate::string::match_text(&text, active, |s| Ok(regex.is_match(s)))
+    }
+}
+
 pub(crate) fn eval_regex(
     func: ScalarFunc,
     args: &[&Vector],
@@ -415,7 +528,7 @@ pub(crate) fn eval_regex(
             && (args.len() == 2 || literal(2).is_some())
             && let Some(op) = TextOp::from_arg(func, literal(2))
         {
-            return op.eval(args[0], active, pattern, flags);
+            return op.eval(args[0], active, pattern, flags, None);
         }
     }
     let strings = |v: &Vector| {

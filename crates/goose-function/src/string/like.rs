@@ -14,8 +14,13 @@
 
 //! SQL wildcards and literal searches over UTF-8 views and storage slabs.
 
+use std::sync::Arc;
+
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::ConcreteVector;
+use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
@@ -162,9 +167,31 @@ fn wildcard_match<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Literal(usize, usize),
+    One,
+    Many,
+}
+
+fn span(source: &str, part: &str) -> (usize, usize) {
+    let start = part.as_ptr() as usize - source.as_ptr() as usize;
+    (start, start + part.len())
+}
+
+impl Step {
+    fn token(self, source: &str) -> Token<'_> {
+        match self {
+            Self::Literal(a, b) => Token::Literal(&source[a..b]),
+            Self::One => Token::One,
+            Self::Many => Token::Many,
+        }
+    }
+}
+
 enum Pattern<'a> {
     Literal(LiteralPattern<'a>),
-    Compiled(Vec<Token<'a>>),
+    Compiled(&'a str, Arc<[Step]>),
     Streaming(&'a str, Option<char>),
 }
 
@@ -181,7 +208,9 @@ impl<'a> Pattern<'a> {
     fn matches(&self, text: &str) -> bool {
         match self {
             Self::Literal(literal) => literal.matches(text),
-            Self::Compiled(steps) => wildcard_match(text, steps.iter().copied(), None),
+            Self::Compiled(source, steps) => {
+                wildcard_match(text, steps.iter().map(|s| s.token(source)), None)
+            }
             Self::Streaming(pattern, escape) => {
                 wildcard_match(text, tokens(pattern, *escape), None)
             }
@@ -192,7 +221,9 @@ impl<'a> Pattern<'a> {
     fn confirm(&self, text: &str, start: usize) -> bool {
         match self {
             Self::Literal(LiteralPattern::Contains(_)) => true,
-            Self::Compiled(steps) => wildcard_match(text, steps.iter().copied(), Some(start)),
+            Self::Compiled(source, steps) => {
+                wildcard_match(text, steps.iter().map(|s| s.token(source)), Some(start))
+            }
             _ => unreachable!("only leading substring searches use slab hits"),
         }
     }
@@ -319,15 +350,26 @@ impl<'a> LiteralLikeMatcher<'a> {
             && rows > 1
         {
             let mut iter = tokens(source, escape);
-            let steps: Vec<_> = iter.by_ref().take(MAX_TOKENS).collect();
+            let steps: Vec<_> = iter
+                .by_ref()
+                .take(MAX_TOKENS)
+                .map(|t| match t {
+                    Token::Literal(s) => {
+                        let (a, b) = span(source, s);
+                        Step::Literal(a, b)
+                    }
+                    Token::One => Step::One,
+                    Token::Many => Step::Many,
+                })
+                .collect();
             if iter.next().is_none() {
-                pattern = Pattern::Compiled(steps);
+                pattern = Pattern::Compiled(source, steps.into());
             }
         }
         let needle = match &pattern {
             Pattern::Literal(LiteralPattern::Contains(lit)) => Some(*lit),
-            Pattern::Compiled(steps) => match steps.as_slice() {
-                [Token::Many, Token::Literal(first), ..] => Some(*first),
+            Pattern::Compiled(source, steps) => match steps.as_ref() {
+                [Step::Many, Step::Literal(a, b), ..] => Some(&source[*a..*b]),
                 _ => None,
             },
             _ => None,
@@ -370,12 +412,17 @@ impl<'a> LiteralLikeMatcher<'a> {
             Pattern::Literal(LiteralPattern::Exact(s)) => {
                 match_prefix(flat, s, |view| view.len as usize == s.len())
             }
-            Pattern::Compiled(steps)
-                if let [Token::Literal(first), rest @ ..] = steps.as_slice() =>
+            Pattern::Compiled(source, steps)
+                if let [Step::Literal(a, b), rest @ ..] = steps.as_ref() =>
             {
+                let first = &source[*a..*b];
                 match_prefix(flat, first, |view| {
                     let text = view.as_str(&flat.buffers);
-                    wildcard_match(&text[first.len()..], rest.iter().copied(), None)
+                    wildcard_match(
+                        &text[first.len()..],
+                        rest.iter().map(|s| s.token(source)),
+                        None,
+                    )
                 })
             }
             _ => match &self.substring {
@@ -484,6 +531,139 @@ impl<'a> LiteralLikeMatcher<'a> {
                 .is_some_and(|m| self.pattern.confirm(text, m.start())));
         }
         Ok(self.pattern.matches(text))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OwnedPattern {
+    Exact(usize, usize),
+    Prefix(usize, usize),
+    Suffix(usize, usize),
+    Contains(usize, usize),
+    Compiled(Arc<[Step]>),
+    Streaming(Option<char>),
+}
+
+/// A reusable matcher. Every literal range refers to the owned pattern.
+#[derive(Debug, Clone)]
+pub struct CompiledLikeMatcher {
+    pattern: String,
+    lowercase: bool,
+    parsed: OwnedPattern,
+    substring: Option<Arc<regex::bytes::Regex>>,
+}
+
+impl CompiledLikeMatcher {
+    pub fn try_new(pattern: &str, escape: Option<&str>, lowercase: bool) -> Option<Self> {
+        let escape = escape.map(like_escape).transpose().ok()?.flatten();
+        validate_escape(pattern, escape).ok()?;
+        Some(Self::build(
+            pattern,
+            Pattern::parse(pattern, escape),
+            lowercase,
+        ))
+    }
+
+    pub(crate) fn literal(pattern: &str, literal: LiteralPattern<'_>) -> Self {
+        Self::build(pattern, Pattern::Literal(literal), false)
+    }
+
+    fn build(pattern: &str, parsed: Pattern<'_>, lowercase: bool) -> Self {
+        // Request both bounded tokenization and slab search regardless of batch size.
+        let matcher = LiteralLikeMatcher::build(parsed, usize::MAX);
+        let parsed = match matcher.pattern {
+            Pattern::Literal(lit) => {
+                let (s, make): (&str, fn(usize, usize) -> OwnedPattern) = match lit {
+                    LiteralPattern::Exact(s) => (s, OwnedPattern::Exact),
+                    LiteralPattern::Prefix(s) => (s, OwnedPattern::Prefix),
+                    LiteralPattern::Suffix(s) => (s, OwnedPattern::Suffix),
+                    LiteralPattern::Contains(s) => (s, OwnedPattern::Contains),
+                };
+                let (a, b) = span(pattern, s);
+                make(a, b)
+            }
+            Pattern::Compiled(_, steps) => OwnedPattern::Compiled(steps),
+            Pattern::Streaming(_, escape) => OwnedPattern::Streaming(escape),
+        };
+        Self {
+            pattern: pattern.to_owned(),
+            parsed,
+            lowercase,
+            substring: matcher.substring,
+        }
+    }
+
+    fn matcher(&self) -> LiteralLikeMatcher<'_> {
+        let s = &self.pattern;
+        let pattern = match &self.parsed {
+            OwnedPattern::Exact(a, b) => Pattern::Literal(LiteralPattern::Exact(&s[*a..*b])),
+            OwnedPattern::Prefix(a, b) => Pattern::Literal(LiteralPattern::Prefix(&s[*a..*b])),
+            OwnedPattern::Suffix(a, b) => Pattern::Literal(LiteralPattern::Suffix(&s[*a..*b])),
+            OwnedPattern::Contains(a, b) => Pattern::Literal(LiteralPattern::Contains(&s[*a..*b])),
+            OwnedPattern::Compiled(steps) => Pattern::Compiled(s, steps.clone()),
+            OwnedPattern::Streaming(escape) => Pattern::Streaming(s, *escape),
+        };
+        LiteralLikeMatcher {
+            pattern,
+            substring: self.substring.clone(),
+        }
+    }
+
+    pub fn eval(
+        &self,
+        input: &Vector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Vector, FunctionError> {
+        let len = input.len();
+        if let Some(sel) = active
+            && sel.len() != len
+        {
+            exn::bail!(FunctionError::invalid_sql(format!(
+                "Active selection length {} does not match vector length {len}",
+                sel.len()
+            )));
+        }
+        let mask = active.and_then(SelectivityVector::bitmap);
+        if len == 0
+            || input.data_type() == DataType::Null
+            || active.is_some_and(SelectivityVector::is_empty_selection)
+        {
+            return Ok(Vector::new_null(DataType::Boolean, len));
+        }
+        if let Vector::Constant(c) = input {
+            if c.value.is_null() {
+                return Ok(Vector::new_null(DataType::Boolean, len));
+            }
+            let ScalarValue::Utf8(s) = &c.value else {
+                exn::bail!(FunctionError::type_mismatch("Expected LIKE input text"));
+            };
+            let mut buffer = String::new();
+            let text = if self.lowercase {
+                goose_vector::kernels::write_string_case(s, false, &mut buffer)
+                    .map_err(FunctionError::from_vector)?;
+                &buffer
+            } else {
+                s
+            };
+            return Vector::new_constant(ScalarValue::Boolean(self.matcher().matches(text)?), len)
+                .with_active_rows(mask)
+                .map_err(FunctionError::from_vector);
+        }
+        if let Vector::Dictionary(d) = input
+            && d.values.len() < len
+        {
+            let (nulls, used) = d.active_codes(mask);
+            let values = self.eval(&d.values, Some(&SelectivityVector::from_bitmap(used)))?;
+            return Ok(Vector::Dictionary(DictionaryVector {
+                indices: d.indices.clone(),
+                values: Arc::new(values),
+                nulls,
+            }));
+        }
+        let text = input
+            .downcast::<Utf8Type>()
+            .ok_or_else(|| FunctionError::type_mismatch("Expected LIKE input text"))?;
+        self.matcher().eval(&text, self.lowercase, active)
     }
 }
 
@@ -755,6 +935,8 @@ mod tests {
 
     #[test]
     fn bulk_literal_like_handles_gaps_inline_slabs_reordering_and_nulls() {
+        use goose_ir::DataType;
+        use goose_ir::ScalarValue;
         use goose_vector::AlignedBuffer;
         use goose_vector::Bitmap;
         use goose_vector::StringBuffer;
