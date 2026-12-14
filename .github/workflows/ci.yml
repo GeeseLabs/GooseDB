@@ -257,7 +257,7 @@ jobs:
           cargo build --locked -p goose-cli -p goose-dataframe
           ./target/debug/goose.exe --version
           $out = ./target/debug/goose.exe sql --format jsonl "SELECT 42 AS answer"
-          if ($out.Trim() -ne '{"answer":42}') {
+          if (($out -join "`n").Trim() -cne '{"answer":42}') {
             throw "Unexpected Windows CLI smoke output: $out"
           }
       - name: Build and smoke-test Windows Python wheel

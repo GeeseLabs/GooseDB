@@ -214,8 +214,9 @@ async fn cell_input_alias_rejects_exact_leaf_and_lazy_directory_mount_conflicts(
     .unwrap();
 
     // Mount lazy directory `raw` containing `lazy_events.parquet` (never queried yet).
+    let raw_dir_literal = serde_json::to_string(&data_dir.to_string_lossy()).unwrap();
     let ws = WorkspaceSpec::parse(
-        &format!("mount raw directory \"{}\"", data_dir.display()),
+        &format!("mount raw directory {raw_dir_literal}"),
         goose_io::workspace::WorkspaceParseMode::File,
         goose_io::workspace::WorkspacePosture::TrustedHost,
     )
