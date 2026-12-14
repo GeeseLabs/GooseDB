@@ -984,6 +984,28 @@ fn ordinals_aliases_and_set_operation_ordering() {
 }
 
 #[test]
+fn numeric_range_requires_one_numeric_key_and_valid_constants() {
+    for frame in [
+        "RANGE 1 PRECEDING",
+        "ORDER BY a, c RANGE 1 PRECEDING",
+        "ORDER BY b RANGE 1 PRECEDING",
+        "ORDER BY a RANGE -1 PRECEDING",
+        "ORDER BY a RANGE NULL PRECEDING",
+        "ORDER BY a RANGE '2' PRECEDING",
+        "ORDER BY a RANGE CAST('NaN' AS DOUBLE) PRECEDING",
+        "ORDER BY a RANGE a PRECEDING",
+        "ORDER BY a RANGE BETWEEN 1 FOLLOWING AND 1 PRECEDING",
+        "ORDER BY a RANGE BETWEEN CURRENT ROW AND 1 PRECEDING",
+        "ORDER BY a RANGE 1 FOLLOWING",
+        "ORDER BY a ROWS 1.5 PRECEDING",
+    ] {
+        let sql = format!("SELECT COUNT(*) OVER ({frame}) FROM t");
+        assert_eq!(rejected(&sql).code, ErrorCode::InvalidSql, "{sql}");
+    }
+    bind("SELECT COUNT(*) OVER (ORDER BY c RANGE BETWEEN (1 + 2) PRECEDING AND 1e-1 FOLLOWING) FROM t").unwrap();
+}
+
+#[test]
 fn wildcard_modifiers_named_windows_and_qualify() {
     for sql in ["SELECT 1, *", "SELECT 1, * EXCLUDE (a)"] {
         let error = assert_rejected(sql, "SELECT * requires a FROM clause");

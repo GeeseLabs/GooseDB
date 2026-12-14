@@ -789,6 +789,32 @@ fn decode_sort_exprs(r: &mut BufReader) -> exn::Result<Vec<SortExpr>, Distribute
     r.read_vec(|r| Ok(SortExpr::new(decode_expr(r)?, r.bool()?, r.bool()?)))
 }
 
+#[test]
+fn numeric_range_window_roundtrip() {
+    let expr = WindowExpr {
+        func: WindowFunc::Count,
+        args: vec![],
+        partition_by: vec![],
+        order_by: vec![SortExpr::new(goose_ir::col("k"), false, true)],
+        frame: Some(WindowFrame {
+            units: WindowFrameUnits::Range,
+            start: WindowFrameBound::RangePreceding(goose_ir::RangeOffset::Exact(125, 2)),
+            end: WindowFrameBound::RangeFollowing(
+                goose_ir::RangeOffset::new(&ScalarValue::Float64(0.5)).unwrap(),
+            ),
+        }),
+        filter: None,
+        output_name: "n".into(),
+        data_type: DataType::Int64,
+    };
+    let mut writer = BufWriter::new();
+    encode_window(&mut writer, &expr);
+    assert_eq!(
+        decode_window(&mut BufReader::new(&writer.buf)).unwrap(),
+        expr
+    );
+}
+
 fn encode_window(w: &mut BufWriter, e: &WindowExpr) {
     let tag = encode_window_func(&e.func);
     w.u8(tag | if e.filter.is_some() { 0x80 } else { 0 });
@@ -812,6 +838,10 @@ fn encode_window(w: &mut BufWriter, e: &WindowExpr) {
                     w.u64(n);
                 }
                 WindowFrameBound::UnboundedFollowing => w.u8(4),
+                WindowFrameBound::RangePreceding(n) | WindowFrameBound::RangeFollowing(n) => {
+                    w.u8(if b.is_preceding() { 5 } else { 6 });
+                    encode_scalar(w, &n.scalar());
+                }
             }
         }
     });
@@ -841,6 +871,15 @@ fn decode_window(r: &mut BufReader) -> exn::Result<WindowExpr, DistributedError>
                 2 => WindowFrameBound::CurrentRow,
                 3 => WindowFrameBound::Following(r.u64()?),
                 4 => WindowFrameBound::UnboundedFollowing,
+                tag @ (5 | 6) if units == WindowFrameUnits::Range => {
+                    let n = goose_ir::RangeOffset::new(&decode_scalar(r)?)
+                        .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+                    if tag == 5 {
+                        WindowFrameBound::RangePreceding(n)
+                    } else {
+                        WindowFrameBound::RangeFollowing(n)
+                    }
+                }
                 t => {
                     return Err(exn::Exn::new(DistributedError::data_corruption(format!(
                         "Unknown window bound tag {t}"

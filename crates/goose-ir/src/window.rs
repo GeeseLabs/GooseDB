@@ -17,8 +17,11 @@ use crate::DataType;
 use crate::Expr;
 use crate::Field;
 use crate::IrError;
+use crate::ScalarValue;
 use crate::Schema;
 use crate::SortExpr;
+use crate::decimal;
+use crate::types::OrderedF64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowFunc {
@@ -72,12 +75,67 @@ pub enum WindowFrameUnits {
     Range,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RangeOffset {
+    Exact(i128, i8),
+    Float(OrderedF64),
+}
+
+impl RangeOffset {
+    pub fn new(value: &ScalarValue) -> Result<Self, IrError> {
+        let offset = match value {
+            ScalarValue::Float32(f) => Self::Float(OrderedF64(f64::from(*f))),
+            ScalarValue::Float64(f) => Self::Float(OrderedF64(*f)),
+            _ => {
+                let (n, scale) = decimal::coefficient(value)
+                    .ok_or_else(|| IrError::invalid_sql("RANGE offset must be numeric"))?;
+                Self::Exact(n, scale)
+            }
+        };
+        offset.validate()?;
+        Ok(offset)
+    }
+
+    fn validate(self) -> Result<(), IrError> {
+        match self {
+            Self::Exact(n, s) if n >= 0 && decimal::check_unbounded(n, s).is_ok() => Ok(()),
+            Self::Float(OrderedF64(f)) if f.is_finite() && f >= 0.0 => Ok(()),
+            _ => Err(IrError::invalid_sql(
+                "RANGE offset must be finite and nonnegative",
+            )),
+        }
+    }
+
+    pub fn scalar(self) -> ScalarValue {
+        match self {
+            Self::Exact(n, s) => ScalarValue::Decimal128(n, 38, s),
+            Self::Float(f) => ScalarValue::Float64(f.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowFrameBound {
     UnboundedPreceding,
     Preceding(u64),
     CurrentRow,
     Following(u64),
     UnboundedFollowing,
+    RangePreceding(RangeOffset),
+    RangeFollowing(RangeOffset),
+}
+
+impl WindowFrameBound {
+    pub fn offset(self) -> Option<RangeOffset> {
+        match self {
+            Self::Preceding(n) | Self::Following(n) => Some(RangeOffset::Exact(n.into(), 0)),
+            Self::RangePreceding(n) | Self::RangeFollowing(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn is_preceding(self) -> bool {
+        matches!(self, Self::Preceding(_) | Self::RangePreceding(_))
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowFrame {
@@ -86,23 +144,44 @@ pub struct WindowFrame {
     pub end: WindowFrameBound,
 }
 impl WindowFrame {
-    pub fn validate(&self) -> Result<(), IrError> {
-        use WindowFrameBound::*;
-        if self.units == WindowFrameUnits::Range
-            && [self.start, self.end]
-                .iter()
-                .any(|b| matches!(b, Preceding(_) | Following(_)))
+    pub fn has_range_offset(&self) -> bool {
+        self.units == WindowFrameUnits::Range
+            && (self.start.offset().is_some() || self.end.offset().is_some())
+    }
+
+    pub fn validate_order(&self, order: &[SortExpr], schema: &Schema) -> Result<(), IrError> {
+        self.validate()?;
+        if self.has_range_offset()
+            && !matches!(order, [key] if key.expr.data_type(schema)?.is_numeric())
         {
             return Err(IrError::invalid_sql(
-                "Offsets in RANGE window frames are not supported",
+                "RANGE offset requires exactly one numeric ORDER BY expression",
             ));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), IrError> {
+        use WindowFrameBound::*;
+        for bound in [self.start, self.end] {
+            if let RangePreceding(offset) | RangeFollowing(offset) = bound {
+                if self.units != WindowFrameUnits::Range {
+                    return Err(IrError::invalid_sql(
+                        "ROWS requires unsigned integer offsets",
+                    ));
+                }
+                offset.validate()?;
+            }
         }
         if matches!(
             (self.start, self.end),
             (UnboundedFollowing, _)
                 | (_, UnboundedPreceding)
-                | (Following(_), CurrentRow | Preceding(_))
-                | (CurrentRow, Preceding(_))
+                | (
+                    Following(_) | RangeFollowing(_),
+                    CurrentRow | Preceding(_) | RangePreceding(_)
+                )
+                | (CurrentRow, Preceding(_) | RangePreceding(_))
         ) {
             return Err(IrError::invalid_sql("Invalid window frame endpoints"));
         }
@@ -216,7 +295,9 @@ impl WindowExpr {
                         && w.frame.is_none_or(|f| {
                             matches!(
                                 f.end,
-                                WindowFrameBound::CurrentRow | WindowFrameBound::Preceding(_)
+                                WindowFrameBound::CurrentRow
+                                    | WindowFrameBound::Preceding(_)
+                                    | WindowFrameBound::RangePreceding(_)
                             )
                         }))
             })
@@ -267,7 +348,7 @@ impl WindowExpr {
     }
     pub fn field(&self, schema: &Schema) -> Result<Field, IrError> {
         if let Some(frame) = self.frame {
-            frame.validate()?;
+            frame.validate_order(&self.order_by, schema)?;
         }
         for key in &self.partition_by {
             key.data_type(schema)?;
@@ -349,6 +430,8 @@ impl std::fmt::Display for WindowFrameBound {
             Self::UnboundedFollowing => f.write_str("UNBOUNDED FOLLOWING"),
             Self::Preceding(n) => write!(f, "{n} PRECEDING"),
             Self::Following(n) => write!(f, "{n} FOLLOWING"),
+            Self::RangePreceding(n) => write!(f, "{} PRECEDING", n.scalar()),
+            Self::RangeFollowing(n) => write!(f, "{} FOLLOWING", n.scalar()),
         }
     }
 }

@@ -16,6 +16,7 @@
 
 use super::extrema::ExtremaQueue;
 use super::*;
+use crate::operators::window::frames::FrameBounds;
 use crate::operators::window::frames::OffsetTarget;
 use crate::operators::window::frames::SlidingNumericAcc;
 use crate::operators::window::frames::resolve_offset_target;
@@ -24,6 +25,8 @@ pub(super) struct FrameState<'a> {
     expr: &'a WindowExpr,
     input_type: DataType,
     output_type: DataType,
+    bounds: FrameBounds,
+    keys: Option<[ValueCursor<'a>; 3]>,
     from: ValueCursor<'a>,
     until: ValueCursor<'a>,
     start: usize,
@@ -74,6 +77,12 @@ impl<'a> FrameState<'a> {
             expr,
             input_type,
             output_type: expr.get_type(),
+            bounds: FrameBounds::default(),
+            keys: expr.frame.filter(|f| f.has_range_offset()).map(|_| {
+                std::array::from_fn(|_| {
+                    ValueCursor::new(stage, run, Some(&expr.order_by[0].expr), None)
+                })
+            }),
             from: ValueCursor::new(stage, run, start_arg, filter),
             until: ValueCursor::new(stage, run, arg, filter),
             start: 0,
@@ -96,7 +105,6 @@ impl<'a> FrameState<'a> {
         dense_rank: usize,
     ) -> exn::Result<ScalarValue, ExecError> {
         let index = position - partition.start;
-        let len = partition.end - partition.start;
         match self.expr.func {
             WindowFunc::RowNumber => return Ok(ScalarValue::Int64((index + 1) as i64)),
             WindowFunc::Rank => {
@@ -110,25 +118,11 @@ impl<'a> FrameState<'a> {
             }
             _ => {}
         }
-        let frame = self.expr.frame;
-        let range = frame.is_none_or(|frame| frame.units == WindowFrameUnits::Range);
-        let lo = endpoint(
-            frame.map_or(Bound::UnboundedPreceding, |frame| frame.start),
-            index,
-            peer.start - partition.start,
-            len,
-            false,
-            range,
-        ) + partition.start;
-        let hi = endpoint(
-            frame.map_or(Bound::CurrentRow, |frame| frame.end),
-            index,
-            peer.end - partition.start,
-            len,
-            true,
-            range,
-        ) + partition.start;
-        let hi = hi.max(lo);
+        let (lo, hi) = self
+            .bounds
+            .get(self.expr, position, peer, partition, |cursor, at| {
+                self.keys.as_mut().expect("numeric RANGE cursors")[cursor].get(at)
+            })?;
         match self.expr.func {
             WindowFunc::FirstValue | WindowFunc::LastValue => {
                 if lo == hi {

@@ -700,6 +700,7 @@ fn reference_rows_frame(rows: &[Row], agg: Agg, start: Bound, end: Bound) -> Vec
                 Bound::CurrentRow => at,
                 Bound::Following(n) => at + i128::from(n),
                 Bound::UnboundedFollowing => len,
+                Bound::RangePreceding(_) | Bound::RangeFollowing(_) => unreachable!("ROWS only"),
             }
             .clamp(0, len);
             let hi = match end {
@@ -708,6 +709,7 @@ fn reference_rows_frame(rows: &[Row], agg: Agg, start: Bound, end: Bound) -> Vec
                 Bound::CurrentRow => at + 1,
                 Bound::Following(n) => at + i128::from(n) + 1,
                 Bound::UnboundedFollowing => len,
+                Bound::RangePreceding(_) | Bound::RangeFollowing(_) => unreachable!("ROWS only"),
             }
             .clamp(0, len);
             let frame = if lo < hi {

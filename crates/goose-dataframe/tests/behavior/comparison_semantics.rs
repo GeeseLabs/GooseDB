@@ -39,6 +39,22 @@ fn join_count(join: &str, predicate: &str) {
 }
 
 #[test]
+fn numeric_range_keeps_fractional_boundaries_exact() {
+    let batches = SessionContext::new()
+        .fixture_query(
+            "SELECT COUNT(*) OVER (ORDER BY k DESC RANGE BETWEEN 0.125 PRECEDING AND 0.01 FOLLOWING)
+             FROM (VALUES (9007199254740993.00), (9007199254740993.01),
+                          (9007199254740993.13), (NULL), (NULL)) t(k)
+             ORDER BY k NULLS LAST",
+        )
+        .unwrap()
+        .collect()
+        .unwrap();
+    let expected = [2, 3, 1, 2, 2].map(|n| vec![ScalarValue::Int64(n)]);
+    assert_eq!(collect_rows(&batches), expected);
+}
+
+#[test]
 fn exact_join_comparison() {
     join_count("JOIN", "ON l.k = r.k");
 }

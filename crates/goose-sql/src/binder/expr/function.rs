@@ -278,7 +278,7 @@ impl SqlBinder<'_> {
         let frame = spec
             .window_frame
             .as_ref()
-            .map(bind_window_frame)
+            .map(|frame| bind_window_frame(self, frame))
             .transpose()?;
         let filter = func
             .filter
@@ -651,7 +651,10 @@ fn untyped_contains_window(expr: &UntypedExpr) -> bool {
     expr.any_expr(&mut |e| matches!(e, UntypedExpr::WindowFunction(_)))
 }
 
-fn bind_window_frame(frame: &ast::WindowFrame) -> exn::Result<WindowFrame, SqlError> {
+fn bind_window_frame(
+    binder: &SqlBinder<'_>,
+    frame: &ast::WindowFrame,
+) -> exn::Result<WindowFrame, SqlError> {
     let units = match frame.units {
         ast::WindowFrameUnits::Rows => WindowFrameUnits::Rows,
         ast::WindowFrameUnits::Range => WindowFrameUnits::Range,
@@ -661,7 +664,7 @@ fn bind_window_frame(frame: &ast::WindowFrame) -> exn::Result<WindowFrame, SqlEr
             ));
         }
     };
-    fn bound(b: &ast::WindowFrameBound) -> exn::Result<WindowFrameBound, SqlError> {
+    let bound = |b: &ast::WindowFrameBound| -> exn::Result<WindowFrameBound, SqlError> {
         use ast::WindowFrameBound as B;
         let offset = |e: &SqlExpr| match &e.kind {
             ExprKind::Value(v) if matches!(&v.value, Value::Number(_)) => {
@@ -679,10 +682,25 @@ fn bind_window_frame(frame: &ast::WindowFrame) -> exn::Result<WindowFrame, SqlEr
             B::CurrentRow => WindowFrameBound::CurrentRow,
             B::Preceding(None) => WindowFrameBound::UnboundedPreceding,
             B::Following(None) => WindowFrameBound::UnboundedFollowing,
+            B::Preceding(Some(e)) | B::Following(Some(e)) if units == WindowFrameUnits::Range => {
+                let value = binder
+                    .bind_expr(e, &BindScope::default())
+                    .ok()
+                    .and_then(|expr| goose_function::FuncRegistry::get().eval_constant_expr(&expr))
+                    .ok_or_else(|| {
+                        SqlError::invalid_sql("RANGE offset must be a numeric constant")
+                    })?;
+                let n = goose_ir::RangeOffset::new(&value).map_err(SqlError::from)?;
+                if matches!(b, B::Preceding(_)) {
+                    WindowFrameBound::RangePreceding(n)
+                } else {
+                    WindowFrameBound::RangeFollowing(n)
+                }
+            }
             B::Preceding(Some(e)) => WindowFrameBound::Preceding(offset(e)?),
             B::Following(Some(e)) => WindowFrameBound::Following(offset(e)?),
         })
-    }
+    };
     let frame = WindowFrame {
         units,
         start: bound(&frame.start_bound)?,
