@@ -1057,8 +1057,36 @@ impl Bridge {
 struct Candidate {
     plan: LogicalPlan,
     guard_cost: bool,
-    delayed: PlanNodes,
-    valid: bool,
+    delayed: Vec<*const LogicalPlan>,
+    unknown: PlanNodes,
+}
+
+type OptimizedLeaves = HashMap<*const LogicalPlan, LogicalPlan>;
+
+/// A protected join can contain several independently optimized inputs.
+/// Match against the borrowed tree before cloning any of its children.
+#[stacksafe::stacksafe]
+fn graft_optimized_leaves(
+    plan: &LogicalPlan,
+    optimized: &OptimizedLeaves,
+) -> Result<LogicalPlan, goose_ir::IrError> {
+    if let Some(replacement) = optimized.get(&std::ptr::from_ref(plan)) {
+        return Ok(replacement.clone());
+    }
+    if optimized.is_empty()
+        || !matches!(
+            plan,
+            LogicalPlan::Join { .. } | LogicalPlan::Filter { .. } | LogicalPlan::Project { .. }
+        )
+    {
+        return Ok(plan.clone());
+    }
+    plan.with_new_children(
+        plan.children()
+            .into_iter()
+            .map(|p| graft_optimized_leaves(p, optimized))
+            .collect::<Result<_, _>>()?,
+    )
 }
 
 fn reorder_component(
@@ -1075,54 +1103,96 @@ fn reorder_component(
         }
         map_plan_children(plan, |child| reorder(child, cx, cte_plans, cte_ests, &[]))
     };
-    let mut optimized = HashMap::new();
-    let mut search = |opaque: &PlanNodes| {
-        region_candidate(
-            &orig_plan,
-            cx,
-            cte_plans,
-            cte_ests,
-            desired,
-            opaque,
-            &mut optimized,
-        )
+    let mut optimized = OptimizedLeaves::new();
+    let search = |opaque: &PlanNodes, leaves: &mut OptimizedLeaves| {
+        region_candidate(&orig_plan, cx, cte_plans, cte_ests, desired, opaque, leaves)
     };
-    let Some(flat) = search(&PlanNodes::new())? else {
+    let Some(mut best) = search(&PlanNodes::new(), &mut optimized)? else {
         return abandon(orig_plan);
     };
-    let mut plan = flat.plan;
-    if flat.guard_cost {
-        let work = |p| join_plan_cost(p, cx.stats, cte_plans, cte_ests).work;
-        let original = work(&orig_plan);
-        let mut candidate = if flat.valid {
-            work(&plan)
+    if best.guard_cost {
+        let work = |p: &LogicalPlan| join_plan_cost(p, cx.stats, cte_plans, cte_ests).work;
+        let original = if optimized.is_empty() {
+            work(&orig_plan)
         } else {
-            f64::INFINITY
+            work(&graft_optimized_leaves(&orig_plan, &optimized)?)
         };
-        // One alternative for the whole region. Both passes borrow the same
-        // tree, so even structurally identical predicates retain their origin.
-        if !flat.delayed.is_empty() {
-            cx.report(|out| {
-                writeln!(out, "opaque bridge baseline nodes={}", flat.delayed.len()).unwrap()
-            });
-            if let Some(opaque) = search(&flat.delayed)? {
-                let baseline = work(&opaque.plan);
-                cx.report(|out| {
-                    let winner = if baseline <= candidate {
-                        "opaque"
-                    } else {
-                        "flattened"
-                    };
-                    writeln!(
-                        out,
-                        "bridge work flattened={candidate} opaque={baseline} preferred={winner}"
-                    )
-                    .unwrap()
-                });
-                if baseline <= candidate {
-                    candidate = baseline;
-                    plan = opaque.plan;
+        let delayed = best.delayed.clone();
+        let mut protected = std::mem::take(&mut best.unknown);
+        let mut retry = |nodes: &PlanNodes| {
+            cx.report(|out| writeln!(out, "opaque bridge baseline nodes={}", nodes.len()).unwrap());
+            let trial = search(nodes, &mut optimized)?;
+            // Other original delays are priced separately. A new delay has
+            // no baseline, and an unmeasured one cannot be justified by cost.
+            Ok::<_, goose_ir::IrError>(
+                trial.filter(|c| {
+                    c.unknown.is_empty() && c.delayed.iter().all(|b| delayed.contains(b))
+                }),
+            )
+        };
+
+        // For unknown fanout, retain at least those bridges. Also price the
+        // fully protected alternative once, even if the partial retry fails.
+        let mixed = !protected.is_empty() && protected.len() < delayed.len();
+        let mut all = None;
+        if !protected.is_empty() {
+            let partial = retry(&protected)?;
+            if mixed {
+                all = retry(&delayed.iter().copied().collect())?;
+            }
+            if let Some(valid) = partial {
+                best = valid;
+            } else if let Some(full) = all.take() {
+                best = full;
+                protected.extend(&delayed);
+            } else {
+                return abandon(orig_plan);
+            }
+        }
+        let mut candidate = work(&best.plan);
+        // Postorder gives each inner bridge its own comparison before its
+        // parent can hide it. Keep successful protections for later trials.
+        for &node in &delayed {
+            if !protected.insert(node) {
+                continue;
+            }
+            let trial = if mixed && protected.len() == delayed.len() {
+                all.take()
+            } else {
+                retry(&protected)?
+            };
+            let Some(trial) = trial else {
+                if best.delayed.contains(&node) {
+                    cx.report(|out| {
+                        writeln!(out, "join retained reason=missing bridge baseline").unwrap()
+                    });
+                    return abandon(orig_plan);
                 }
+                protected.remove(&node);
+                continue;
+            };
+            let baseline = work(&trial.plan);
+            let prefer_opaque = baseline <= candidate;
+            cx.report(|out| {
+                let winner = if prefer_opaque { "opaque" } else { "flattened" };
+                writeln!(
+                    out,
+                    "bridge work flattened={candidate} opaque={baseline} preferred={winner}"
+                )
+                .unwrap()
+            });
+            if prefer_opaque {
+                best = trial;
+                candidate = baseline;
+            } else {
+                protected.remove(&node);
+            }
+        }
+        if let Some(full) = all {
+            let baseline = work(&full.plan);
+            if baseline <= candidate {
+                best = full;
+                candidate = baseline;
             }
         }
         let accepted = candidate < original;
@@ -1138,8 +1208,8 @@ fn reorder_component(
         }
     }
     Ok(Transformed {
-        transformed: plan != orig_plan,
-        data: plan,
+        transformed: best.plan != orig_plan,
+        data: best.plan,
     })
 }
 
@@ -1150,7 +1220,7 @@ fn region_candidate(
     cte_ests: &HashMap<u64, RowEstimate>,
     desired: &[ColumnKey],
     opaque: &PlanNodes,
-    optimized: &mut HashMap<*const LogicalPlan, LogicalPlan>,
+    optimized: &mut OptimizedLeaves,
 ) -> Result<Option<Candidate>, goose_ir::IrError> {
     use std::fmt::Write;
     let stats = cx.stats;
@@ -1237,7 +1307,9 @@ fn region_candidate(
                 right_expr,
             });
         }
-        if edges.is_empty() {
+        // A protected input can contain the region's only equality.
+        // Price the remaining singleton components in the retry.
+        if edges.is_empty() && opaque.is_empty() {
             return reject("disconnected equijoin graph");
         }
         // A residual can span leaves. Resolve each slot against its own input,
@@ -1384,10 +1456,10 @@ fn region_candidate(
                 if !opaque.is_empty() {
                     // Never re-enter reorder on a protected subtree. Reuse
                     // independent child improvements from the first search.
-                    return Ok(optimized.remove(&node).unwrap_or_else(|| leaf.clone()));
+                    return graft_optimized_leaves(leaf, optimized);
                 }
                 let child = reorder(leaf.clone(), cx, cte_plans, cte_ests, &[])?;
-                if child.transformed && !bridges.is_empty() {
+                if child.transformed && guard_cost {
                     optimized.insert(node, child.data.clone());
                 }
                 Ok::<_, goose_ir::IrError>(child.data)
@@ -1448,25 +1520,21 @@ fn region_candidate(
             predicate,
         };
     }
-    let mut delayed = PlanNodes::new();
-    let mut valid = true;
+    let mut delayed = Vec::new();
+    let mut unknown = PlanNodes::new();
     for bridge in &bridges {
         match bridge.delayed(&plan, &leaf_nodes, &owners, stats, cte_plans) {
-            Ok(false) => {}
-            Ok(true) => {
-                delayed.insert(bridge.node);
-            }
+            Ok(false) => continue,
+            Ok(true) => {}
             Err(reason) => {
                 cx.report(|out| writeln!(out, "join candidate rejected reason={reason}").unwrap());
-                valid = false;
-                delayed.extend(bridges.iter().map(|b| b.node));
-                break;
+                unknown.insert(bridge.node);
             }
         }
-    }
-    // A retry that delays a different bridge would need a third pass.
-    if !opaque.is_empty() && !delayed.is_empty() {
-        return reject("new bridge delay");
+        // Conjuncts of a single node are contiguous in collection order.
+        if delayed.last() != Some(&bridge.node) {
+            delayed.push(bridge.node);
+        }
     }
     if disconnected {
         cx.report(|out| writeln!(out, "join path=cross components={component_count}").unwrap());
@@ -1499,7 +1567,7 @@ fn region_candidate(
         plan,
         guard_cost,
         delayed,
-        valid,
+        unknown,
     }))
 }
 

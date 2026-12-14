@@ -1738,3 +1738,179 @@ fn rejected_bridge_still_optimizes_the_independent_child() {
     assert_eq!(tree.matches("Join (Cross)").count(), 1, "{tree}");
     assert_eq!(tree.matches("Join (Inner)").count(), 3, "{tree}");
 }
+
+#[test]
+fn opaque_retry_can_hide_the_only_equality() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::filter;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+
+    let stats = MockStats::rows([
+        ("a", 100),
+        ("b", 100),
+        ("c", 100),
+        ("d", 10),
+        ("e", 1_000_000),
+    ])
+    .with_ndvs([("a", "aid", 100), ("b", "bid", 100)]);
+    let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
+    let t = inner_join(
+        scan("a", &["aid", "ax"]),
+        scan("b", &["bid"]),
+        vec![(col("aid"), col("bid"))],
+    );
+    let h = filter(cross(t, scan("c", &["ct"])), col("ax").lt(col("ct")));
+    let d = scan("d", &["dk"]);
+    let e = scan("e", &["ek"]);
+    let root = cross(h.clone(), cross(d.clone(), e.clone()));
+    let trace = RefCell::new(JoinTrace::default());
+    let (out, changed) = JoinReorder::LOCAL
+        .search(root.clone(), Some(&stats), Some(&trace))
+        .unwrap();
+    let report = trace.into_inner().text;
+    assert!(changed && report.contains("preferred=opaque"), "{report}");
+    assert_eq!(out.schema(), root.schema());
+    assert_subtree(&out, &cross(cross(d, h), e));
+}
+
+#[test]
+fn nested_bridges_are_priced_inside_out() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::filter;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+
+    let stats = MockStats::rows([
+        ("a", 100_000),
+        ("c", 1),
+        ("d", 1_000_000),
+        ("b", 1_000),
+        ("u", 2),
+    ])
+    .with_ndvs([("d", "did", 1_000_000), ("b", "bid", 1_000)]);
+    let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
+    let h = filter(
+        cross(scan("a", &["ax", "ay", "ak"]), scan("c", &["ct"])),
+        col("ax").lt(col("ct")),
+    );
+    let d = scan("d", &["did", "dt"]);
+    let b = scan("b", &["bid"]);
+    let predicate = col("ay").lt(col("dt"));
+    let on = vec![(col("did"), col("bid"))];
+    let db = inner_join(d.clone(), b.clone(), on.clone());
+    // The extra equality has no measured endpoint. Only the inner
+    // bridge crosses it, so the outer bridge can still benefit from D-B.
+    for unknown in [false, true] {
+        let left = if unknown {
+            inner_join(h.clone(), scan("u", &["uk"]), vec![(col("ak"), col("uk"))])
+        } else {
+            h.clone()
+        };
+        let y = filter(cross(left.clone(), d.clone()), predicate.clone());
+        let root = inner_join(y, b.clone(), on.clone());
+        let trace = RefCell::new(JoinTrace::default());
+        let (out, changed) = JoinReorder::LOCAL
+            .search(root.clone(), Some(&stats), Some(&trace))
+            .unwrap();
+        let report = trace.into_inner().text;
+        assert!(changed, "{report}");
+        assert_eq!(out.schema(), root.schema());
+        assert_eq!(
+            report.contains("unknown bridge multiplicity"),
+            unknown,
+            "{report}"
+        );
+        assert_eq!(
+            report.matches("opaque bridge baseline").count(),
+            2,
+            "{report}"
+        );
+        assert_subtree(&out, &filter(cross(db.clone(), left), predicate.clone()));
+    }
+}
+
+#[test]
+fn opaque_bridge_keeps_the_optimized_projected_input() {
+    use goose_ir::lit;
+
+    use crate::test_utils::MockStats;
+    use crate::test_utils::filter;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::project;
+    use crate::test_utils::scan;
+
+    let stats = MockStats::rows([
+        ("p", 100_000),
+        ("q", 10_000),
+        ("r", 1),
+        ("c", 1),
+        ("b", 1_000),
+    ])
+    .with_ndvs([
+        ("p", "pid", 100_000),
+        ("r", "rid", 1),
+        ("q", "qk", 1),
+        ("b", "bk", 1),
+    ]);
+    let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
+    let p = scan("p", &["pid"]);
+    let q = scan("q", &["qk", "qx"]);
+    let r = scan("r", &["rid"]);
+    let on = vec![(col("pid"), col("rid"))];
+    let x = project(
+        inner_join(cross(p.clone(), q), r.clone(), on.clone()),
+        vec![col("qk"), col("qx"), lit(1_i64).alias("dummy")],
+    );
+    let h = |input| filter(cross(input, scan("c", &["ct"])), col("qx").lt(col("ct")));
+    let root = inner_join(
+        h(x.clone()),
+        scan("b", &["bk"]),
+        vec![(col("qk"), col("bk"))],
+    );
+    let trace = RefCell::new(JoinTrace::default());
+    let (out, changed) = JoinReorder::LOCAL
+        .search(root.clone(), Some(&stats), Some(&trace))
+        .unwrap();
+    let report = trace.into_inner().text;
+    assert!(changed, "{report}");
+    assert_eq!(out.schema(), root.schema());
+    assert_subtree(&out, &inner_join(p, r, on));
+    let (optimized_x, _) = JoinReorder::LOCAL.search(x, Some(&stats), None).unwrap();
+    assert_subtree(&out, &h(optimized_x));
+    assert!(report.contains("preferred=opaque"), "{report}");
+}
+
+#[test]
+fn admission_cannot_use_a_delay_without_a_baseline() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+
+    let n = 10_000;
+    let stats =
+        MockStats::rows([("a", n), ("b", n), ("c", n)]).with_ndvs([("a", "ak", n), ("c", "ck", n)]);
+    let ac = join(
+        scan("a", &["ak", "ax"]),
+        scan("c", &["ck", "ct"]),
+        JoinType::Cross,
+        vec![],
+        Some(col("ax").lt(col("ct"))),
+    );
+    let root = inner_join(
+        ac,
+        scan("b", &["ka", "kc"]),
+        vec![(col("ak"), col("ka")), (col("ck"), col("kc"))],
+    );
+    let trace = RefCell::new(JoinTrace::default());
+    // The flattened tree qualifies for admission, but the protected two-input
+    // tree cannot supply the required three base-table inputs.
+    let out = JoinReorder::admission_shape_with_trace(&root, &stats, Some(&trace));
+    let report = trace.into_inner().text;
+    assert!(out.is_none(), "{report}");
+    assert!(report.contains("missing bridge baseline"), "{report}");
+}
