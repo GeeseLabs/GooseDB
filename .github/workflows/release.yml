@@ -339,6 +339,7 @@ jobs:
       - name: Build, verify and package Windows release artifacts
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --locked --target "$env:TARGET" -p goose-cli -p goose-dataframe
           $buildDir = "target\$env:TARGET\release"
           & "$buildDir\goose.exe" --version
@@ -361,6 +362,7 @@ jobs:
           $env:GOOSE_LIB_PATH = (Resolve-Path "$buildDir\goose_dataframe.dll").Path
           $env:GOOSE_WHEEL_PLAT_NAME = "$env:WHEEL_PLATFORM"
           uv build --wheel --out-dir dist python
+          Remove-Item Env:GOOSE_LIB_PATH -ErrorAction SilentlyContinue
           $wheel = (Get-ChildItem "dist\*.whl" | Select-Object -First 1).FullName
           python -I scripts/verify-python-package.py "$wheel"
           uv venv --quiet "$env:RUNNER_TEMP\venv"

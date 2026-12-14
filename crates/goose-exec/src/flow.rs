@@ -1130,6 +1130,7 @@ mod tests {
         builder.build()
     }
 
+    #[cfg(unix)]
     fn host_ctx_with_env(vars: &[(&str, &str)]) -> Arc<GlobalContext> {
         let mut builder = GlobalContext::builder_from_host();
         for (k, v) in vars {

@@ -269,6 +269,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           uv build --wheel --out-dir "$env:RUNNER_TEMP\wheels" python
+          Remove-Item Env:GOOSE_LIB_PATH -ErrorAction SilentlyContinue
           $wheel = (Get-ChildItem "$env:RUNNER_TEMP\wheels\*.whl" | Select-Object -First 1).FullName
           python -I scripts/verify-python-package.py "$wheel"
           uv venv --quiet "$env:RUNNER_TEMP\venv"
