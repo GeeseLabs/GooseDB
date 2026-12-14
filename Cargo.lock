@@ -553,15 +553,16 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cache2"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e8b011a534e0ba6f2ee0c6fc2b74214abfb0a0ab81d89ea077cd5f0b8f2ac90"
+checksum = "769248d320e2b91a0ea511f4810eee4e13e788428fc4ec90e117f47b1e84b8a7"
 dependencies = [
  "asyncband 0.8.0",
  "hashcrew",
  "libc",
  "log",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

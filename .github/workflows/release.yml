@@ -315,6 +315,66 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  package-windows:
+    needs: [version-guard]
+    name: Package x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      TARGET: x86_64-pc-windows-msvc
+      WHEEL_PLATFORM: win_amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --target "$env:TARGET"
+        shell: pwsh
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: x86_64-pc-windows-msvc
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Build, verify and package Windows release artifacts
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target "$env:TARGET" -p goose-cli -p goose-dataframe
+          $buildDir = "target\$env:TARGET\release"
+          & "$buildDir\goose.exe" --version
+          $out = & "$buildDir\goose.exe" sql --format jsonl "SELECT 42 AS answer"
+          if ($out.Trim() -ne '{"answer":42}') {
+            throw "Unexpected Windows release smoke output: $out"
+          }
+          if ("$env:GITHUB_REF_TYPE" -eq "tag") {
+            $packageTag = "$env:GITHUB_REF_NAME"
+          } else {
+            $packageTag = "snapshot-$($env:GITHUB_SHA.Substring(0, 12))"
+          }
+          New-Item -ItemType Directory -Force -Path dist, package\cli, package\cabi\lib, package\cabi\include | Out-Null
+          Copy-Item "$buildDir\goose.exe", LICENSE, README.md, CHANGELOG.md package\cli\
+          Copy-Item "$buildDir\goose_dataframe.dll", "$buildDir\goose_dataframe.dll.lib", "$buildDir\goose_dataframe.lib" package\cabi\lib\
+          Copy-Item crates\goose-dataframe\include\goose.h package\cabi\include\
+          Copy-Item LICENSE, README.md package\cabi\
+          Compress-Archive -Path package\cli\* -DestinationPath "dist\goose-$packageTag-$env:TARGET.zip" -Force
+          Compress-Archive -Path package\cabi\* -DestinationPath "dist\libgoose_dataframe-$packageTag-$env:TARGET.zip" -Force
+          $env:GOOSE_LIB_PATH = (Resolve-Path "$buildDir\goose_dataframe.dll").Path
+          $env:GOOSE_WHEEL_PLAT_NAME = "$env:WHEEL_PLATFORM"
+          uv build --wheel --out-dir dist python
+          $wheel = (Get-ChildItem "dist\*.whl" | Select-Object -First 1).FullName
+          python -I scripts/verify-python-package.py "$wheel"
+          uv venv --quiet "$env:RUNNER_TEMP\venv"
+          uv pip install --quiet --no-deps --no-index --python "$env:RUNNER_TEMP\venv\Scripts\python.exe" "$wheel"
+          & "$env:RUNNER_TEMP\venv\Scripts\python.exe" -c "import pygoose; assert pygoose.sql('SELECT 42 AS answer').fetchall() == [(42,)]; print(pygoose.version())"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: |
+            dist/*.zip
+            dist/*.whl
+          if-no-files-found: error
+          compression-level: 0
+
   python:
     needs: [version-guard]
     name: Package Python
@@ -448,7 +508,7 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
 
   publish:
-    needs: [version-guard, package, package-musl, python, install-gate, install-gate-musl]
+    needs: [version-guard, package, package-musl, package-windows, python, install-gate, install-gate-musl]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
@@ -467,11 +527,11 @@ jobs:
         run: |
           cd dist
           shopt -s nullglob
-          packages=(*.tar.gz *.whl)
+          packages=(*.tar.gz *.zip *.whl)
           sdists=(pygoose-[0-9]*.tar.gz)
           wheels=(pygoose-*.whl)
-          if [[ "${#packages[@]}" != 12 || "${#sdists[@]}" != 1 || "${#wheels[@]}" != 3 ]]; then
-            echo "Expected eight Rust archives, one Python sdist and three platform wheels." >&2
+          if [[ "${#packages[@]}" != 15 || "${#sdists[@]}" != 1 || "${#wheels[@]}" != 4 ]]; then
+            echo "Expected ten Rust archives, one Python sdist and four platform wheels." >&2
             printf 'Found (%d): %s\n' "${#packages[@]}" "${packages[*]}" >&2
             exit 1
           fi
@@ -482,13 +542,15 @@ jobs:
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             test -f "goose-$GITHUB_REF_NAME-$target.tar.gz"
           done
+          test -f "goose-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
+          test -f "libgoose_dataframe-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
           prefix=${sdists[0]%.tar.gz}
           expected="pygoose-${GITHUB_REF_NAME#v}"
           if [[ "$prefix" != "$expected" ]]; then
             echo "sdist is named $prefix, expected $expected" >&2
             exit 1
           fi
-          for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_14_0_arm64; do
+          for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_14_0_arm64 win_amd64; do
             test -f "$prefix-py3-none-$platform.whl"
           done
           sha256sum "${packages[@]}" > SHA256SUMS

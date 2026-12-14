@@ -228,6 +228,54 @@ jobs:
       - run: cargo +stable test --locked -p goose-dataframe --lib allocator::tests
         if: ${{ needs.changes.outputs.code == 'true' }}
 
+  windows-x64:
+    needs: changes
+    name: Windows x64 MSVC build and unit tests
+    runs-on: windows-latest
+    env:
+      RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+      RUSTFLAGS: -D warnings
+    steps:
+      - if: ${{ needs.changes.outputs.code != 'true' }}
+        run: echo "Documentation-only change, engine gate skipped"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.code == 'true' }}
+      - run: rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal
+        if: ${{ needs.changes.outputs.code == 'true' }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: ${{ needs.changes.outputs.code == 'true' }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Build CLI and C ABI on Windows MSVC
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        shell: pwsh
+        run: |
+          cargo build --locked -p goose-cli -p goose-dataframe
+          ./target/debug/goose.exe --version
+          $out = ./target/debug/goose.exe sql --format jsonl "SELECT 42 AS answer"
+          if ($out.Trim() -ne '{"answer":42}') {
+            throw "Unexpected Windows CLI smoke output: $out"
+          }
+      - name: Build and smoke-test Windows Python wheel
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        shell: pwsh
+        env:
+          GOOSE_LIB_PATH: ${{ github.workspace }}\target\debug\goose_dataframe.dll
+          GOOSE_WHEEL_PLAT_NAME: win_amd64
+        run: |
+          uv build --wheel --out-dir "$env:RUNNER_TEMP\wheels" python
+          $wheel = (Get-ChildItem "$env:RUNNER_TEMP\wheels\*.whl" | Select-Object -First 1).FullName
+          python -I scripts/verify-python-package.py "$wheel"
+          uv venv --quiet "$env:RUNNER_TEMP\venv"
+          uv pip install --quiet --no-deps --no-index --python "$env:RUNNER_TEMP\venv\Scripts\python.exe" "$wheel"
+          & "$env:RUNNER_TEMP\venv\Scripts\python.exe" -c "import pygoose; assert pygoose.sql('SELECT 42 AS answer').fetchall() == [(42,)], 'unexpected result'; print('pygoose ok:', pygoose.version())"
+      - name: Unit tests on Windows MSVC
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        shell: pwsh
+        run: cargo x test --layer unit
+
   clients:
     needs: changes
     name: Go SDK, TypeScript SDK and Web Console
