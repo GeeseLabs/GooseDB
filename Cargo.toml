@@ -64,7 +64,6 @@ goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
 annotate-snippets = "0.12"
-apache-avro = "0.23"
 arrow-array = "60.2"
 arrow-buffer = "60.2"
 arrow-ipc = "60.2"
@@ -145,8 +144,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 snap = "1"
 stacksafe = { version = "1", default-features = false }
-strsim = "0.11"
-subtle = "2"
 tempfile = "3"
 tikv-jemalloc-sys = "0.7"
 tikv-jemallocator = { version = "0.7", features = [

@@ -17,8 +17,7 @@ use std::process::Command;
 
 use crate::workspace::Package;
 
-const IO_ONLY: [&str; 11] = [
-    "apache-avro",
+const IO_ONLY: [&str; 10] = [
     "arrow-ipc",
     "cache2",
     "crc32fast",

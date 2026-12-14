@@ -20,6 +20,7 @@ use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use asyncband::mutex::Mutex;
+use aws_lc_rs::constant_time;
 use aws_lc_rs::digest;
 use aws_lc_rs::hmac;
 use aws_lc_rs::signature;
@@ -31,7 +32,6 @@ use goose_ir::TenantTag;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
-use subtle::ConstantTimeEq;
 
 use crate::error::IoError;
 
@@ -105,8 +105,12 @@ pub fn token_digest(secret: &str) -> [u8; 32] {
     bytes.copy_from_slice(digest::digest(&digest::SHA256, secret.as_bytes()).as_ref());
     bytes
 }
+fn ct_eq_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
 pub fn matches_digest(expected: &[u8; 32], candidate: &str) -> bool {
-    bool::from(expected.ct_eq(&token_digest(candidate)))
+    ct_eq_digest(expected, &token_digest(candidate))
 }
 
 /// Hash once and compare every configured key, independent of match position.
@@ -117,7 +121,7 @@ pub fn matches_any_digest<'a>(
     let digest = token_digest(candidate);
     let mut matched = false;
     for hash in expected {
-        matched |= bool::from(hash.ct_eq(&digest));
+        matched |= ct_eq_digest(hash, &digest);
     }
     matched
 }
@@ -153,10 +157,7 @@ impl StaticTokens {
     pub fn add_digest(&mut self, hash: [u8; 32], principal: Principal) -> exn::Result<(), IoError> {
         if hash == token_digest("")
             || !principal.valid()
-            || self
-                .0
-                .iter()
-                .any(|(other, _)| bool::from(other.ct_eq(&hash)))
+            || self.0.iter().any(|(other, _)| ct_eq_digest(other, &hash))
         {
             return Err(denied());
         }
@@ -171,7 +172,7 @@ impl StaticTokens {
         let hash = token_digest(secret);
         let mut found = None;
         for (stored, principal) in &self.0 {
-            if bool::from(stored.as_slice().ct_eq(hash.as_ref())) {
+            if ct_eq_digest(stored, &hash) {
                 found = Some(principal);
             }
         }

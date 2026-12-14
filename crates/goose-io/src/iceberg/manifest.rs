@@ -16,15 +16,14 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::Path;
 
-use apache_avro::Codec;
-use apache_avro::DeflateSettings;
-use apache_avro::Reader as AvroReader;
-use apache_avro::Schema as AvroSchema;
-use apache_avro::Writer as AvroWriter;
-use apache_avro::types::Value as AvroValue;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
+use super::avro::AvroCodec;
+use super::avro::AvroReader;
+use super::avro::AvroSchema;
+use super::avro::AvroValue;
+use super::avro::AvroWriter;
 use crate::error::IoError;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::PartitionSpec;
@@ -346,12 +345,7 @@ pub fn write_manifest_list_to_bytes(
     sequence_number: i64,
 ) -> exn::Result<Vec<u8>, IoError> {
     let schema = manifest_list_avro_schema(format_version);
-    let mut writer = AvroWriter::with_codec(
-        &schema,
-        Vec::new(),
-        Codec::Deflate(DeflateSettings::default()),
-    )
-    .map_err(|e| IoError::data_corruption(format!("AvroWriter init error: {e}")))?;
+    let mut writer = AvroWriter::with_codec(&schema, AvroCodec::Deflate);
 
     for (key, value) in [
         ("snapshot-id", snapshot_id.to_string()),
@@ -364,11 +358,7 @@ pub fn write_manifest_list_to_bytes(
         ("sequence-number", sequence_number.to_string()),
         ("format-version", format_version.to_string()),
     ] {
-        writer
-            .add_user_metadata(key.to_owned(), value)
-            .map_err(|err| {
-                IoError::data_corruption(format!("Avro manifest list metadata error: {err}"))
-            })?;
+        writer.add_user_metadata(key.to_owned(), value);
     }
 
     for e in entries {
@@ -576,12 +566,7 @@ pub fn write_manifest_file_to_bytes(
     format_version: u8,
 ) -> exn::Result<Vec<u8>, IoError> {
     let schema = manifest_entry_avro_schema(ice_schema, part_spec, format_version)?;
-    let mut writer = AvroWriter::with_codec(
-        &schema,
-        Vec::new(),
-        Codec::Deflate(DeflateSettings::default()),
-    )
-    .map_err(|e| IoError::data_corruption(format!("AvroWriter init error: {e}")))?;
+    let mut writer = AvroWriter::with_codec(&schema, AvroCodec::Deflate);
 
     let fields = part_spec
         .map(|spec| spec.fields.as_slice())
@@ -612,11 +597,7 @@ pub fn write_manifest_file_to_bytes(
         ("format-version", format_version.to_string()),
         ("content", content.to_owned()),
     ] {
-        writer
-            .add_user_metadata(key.to_owned(), value)
-            .map_err(|err| {
-                IoError::data_corruption(format!("Avro manifest metadata error: {err}"))
-            })?;
+        writer.add_user_metadata(key.to_owned(), value);
     }
 
     for entry in entries {
@@ -976,15 +957,13 @@ fn parse_manifest_file_reader<R: std::io::Read>(
             for (k, v) in p_fields {
                 let v = unwrap_union(v);
                 let value = match v {
-                    AvroValue::Decimal(d) => {
+                    AvroValue::Decimal(bytes) => {
                         let (p, s) = decimal_partitions.get(k).ok_or_else(|| {
                             IoError::data_corruption("Missing decimal partition type")
                         })?;
-                        let bytes = Vec::<u8>::try_from(d)
-                            .map_err(|e| IoError::data_corruption(e.to_string()))?;
                         Some(
                             goose_ir::decimal::checked(
-                                goose_ir::decimal::from_be_bytes(&bytes).map_err(IoError::from)?,
+                                goose_ir::decimal::from_be_bytes(bytes).map_err(IoError::from)?,
                                 *p,
                                 *s,
                             )
@@ -1213,10 +1192,7 @@ fn scalar_to_avro(sv: &ScalarValue) -> AvroValue {
         ScalarValue::Decimal128(v, precision, _) => {
             let bytes = v.to_be_bytes();
             let size = decimal_fixed_size(*precision);
-            AvroValue::Decimal(
-                apache_avro::Decimal::new(&bytes[bytes.len() - size..])
-                    .expect("fixed decimal encoding is nonempty"),
-            )
+            AvroValue::Decimal(bytes[bytes.len() - size..].to_vec())
         }
         ScalarValue::Boolean(b) => AvroValue::Boolean(*b),
         ScalarValue::Int32(i) => AvroValue::Int(*i),
@@ -1312,7 +1288,7 @@ mod lineage_tests {
     #[test]
     fn optional_v1_manifest_list_counts_distinguish_zero_from_missing() {
         let schema = AvroSchema::parse_str(r#"{"name":"legacy","type":"record","fields":[{"name":"manifest_path","type":"string"},{"name":"added_rows_count","type":["null","long"]}]}"#).unwrap();
-        let mut writer = AvroWriter::new(&schema, Vec::new()).unwrap();
+        let mut writer = AvroWriter::new(&schema);
         for count in [None, Some(0_i64), Some(12)] {
             writer
                 .append_value(AvroValue::Record(vec![
@@ -1484,21 +1460,15 @@ mod manifest_length_tests {
         }"#,
         )
         .unwrap();
-        let mut writer = AvroWriter::new(&schema, Vec::new()).unwrap();
+        let mut writer = AvroWriter::new(&schema);
         writer
-            .append_value(apache_avro::types::Value::Record(vec![
+            .append_value(AvroValue::Record(vec![
                 (
                     "manifest_path".into(),
-                    apache_avro::types::Value::String("snap-1.avro".into()),
+                    AvroValue::String("snap-1.avro".into()),
                 ),
-                (
-                    "manifest_length".into(),
-                    apache_avro::types::Value::Long(128),
-                ),
-                (
-                    "partition_spec_id".into(),
-                    apache_avro::types::Value::Int(0),
-                ),
+                ("manifest_length".into(), AvroValue::Long(128)),
+                ("partition_spec_id".into(), AvroValue::Int(0)),
             ]))
             .unwrap();
         let bytes = writer.into_inner().unwrap();

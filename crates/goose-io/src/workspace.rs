@@ -175,13 +175,28 @@ fn check_key(key: &str) -> exn::Result<(), IoError> {
     let suggestion = SETTINGS
         .iter()
         .filter(|name| name.len().abs_diff(key.len()) <= 2)
-        .map(|name| (strsim::levenshtein(key, name), name))
+        .map(|name| (levenshtein(key, name), name))
         .filter(|(distance, _)| *distance <= 2)
         .min();
     exn::bail!(IoError::invalid_sql(match suggestion {
         Some((_, name)) => format!("Unknown workspace setting. Did you mean '{name}'?"),
         None => "Unknown workspace setting. Use 'custom.<name>' for application values".into(),
     }))
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
 }
 pub fn scalar_text(value: &Value) -> exn::Result<String, IoError> {
     match value {
