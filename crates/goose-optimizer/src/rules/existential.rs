@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
 use goose_ir::ColumnKey;
 use goose_ir::CteDef;
 use goose_ir::Expr;
@@ -26,7 +25,6 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::col_ref;
-use goose_ir::col_with_id;
 use goose_ir::combine_conjunction;
 use goose_ir::is_not_null;
 use goose_ir::max;
@@ -34,6 +32,8 @@ use goose_ir::min;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 
+use super::bindings::ExprKey;
+use super::bindings::resolved_col_ref;
 use super::bindings::unalias;
 use crate::OptimizerRule;
 use crate::cardinality::CardinalityEstimate;
@@ -68,7 +68,7 @@ fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
     }
 }
 /// Reduce a column to its expression on a canonical deterministic relation.
-fn lineage(p: &LogicalPlan, e: &Expr) -> Option<(LogicalPlan, Expr)> {
+fn lineage(p: &LogicalPlan, e: &Expr) -> Option<(LogicalPlan, ExprKey)> {
     use super::bindings::canonical;
     use super::bindings::map_columns;
     use super::bindings::slot;
@@ -80,9 +80,7 @@ fn lineage(p: &LogicalPlan, e: &Expr) -> Option<(LogicalPlan, Expr)> {
         } => {
             let qualified = schema.with_qualifier(alias);
             let inner = input.schema();
-            let translated = map_columns(e, |c| {
-                Some(col_ref(inner.fields.get(slot(c, &qualified)?)?))
-            })?;
+            let translated = map_columns(e, |c| resolved_col_ref(&inner, slot(c, &qualified)?))?;
             lineage(input, &translated)
         }
         LogicalPlan::Project {
@@ -106,15 +104,7 @@ fn lineage(p: &LogicalPlan, e: &Expr) -> Option<(LogicalPlan, Expr)> {
                 }
                 plan => (plan, plan.schema()),
             };
-            let expr = map_columns(e, |c| {
-                let idx = slot(c, &schema)?;
-                Some(col_with_id(
-                    ColumnId(u32::try_from(idx + 1).ok()?),
-                    None,
-                    String::new(),
-                    schema.field(idx).data_type.clone(),
-                ))
-            })?;
+            let expr = ExprKey::new(e, &schema)?;
             Some((canonical(plan)?, expr))
         }
     }
@@ -156,8 +146,8 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
         if !super::equivalence::is_substitutable_eq_type(&ls.fields[lpos].data_type) {
             return None;
         }
-        let key = col_ref(&ls.fields[lpos]);
-        if !keys.contains(&key) {
+        let key = resolved_col_ref(&ls, lpos)?;
+        if !output_keys.iter().any(|(pos, _)| *pos == lpos) {
             keys.push(key.clone());
         }
         output_keys.extend([(lpos, key.clone()), (rpos, key)]);
@@ -195,7 +185,7 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
         } else {
             return None;
         };
-        let (lv, rv) = (col_ref(&ls.fields[l]), col_ref(&rs.fields[r]));
+        let (lv, rv) = (resolved_col_ref(&ls, l)?, resolved_col_ref(&rs, r)?);
         if !super::equivalence::is_substitutable_eq_type(&ls.fields[l].data_type)
             || lineage(left, &lv)? != lineage(right, &rv)?
             || value.is_some()

@@ -33,6 +33,10 @@ use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up_opt;
 use goose_ir::transform_plan_down_infallible;
 
+use super::bindings::ExprKey;
+use super::bindings::resolved_col_ref;
+use super::bindings::same_in_schema;
+use super::bindings::slot;
 use crate::OptimizerRule;
 
 pub struct MergeSameTableAggregates;
@@ -55,14 +59,9 @@ struct Branch {
 }
 fn plain(e: &Expr, schema: &Schema) -> Option<Expr> {
     transform_expr_up_opt(e.clone(), &mut |e| match e {
-        Expr::Column {
-            id,
-            ref qualifier,
-            ref name,
-            ..
-        } => {
-            let i = schema.resolve_column(id, qualifier.as_deref(), name)?;
-            Some(Transformed::yes(col_ref(&schema.fields[i])))
+        Expr::Column { .. } => {
+            let i = slot(&e, schema)?;
+            Some(Transformed::yes(resolved_col_ref(schema, i)?))
         }
         Expr::OuterColumn { .. }
         | Expr::Exists { .. }
@@ -84,19 +83,7 @@ fn branch(mut p: &LogicalPlan) -> Option<Branch> {
                 let schema = input.schema();
                 outputs = outputs
                     .iter()
-                    .map(|&i| {
-                        let e = super::bindings::unalias(exprs.get(i)?);
-                        let Expr::Column {
-                            id,
-                            name,
-                            qualifier,
-                            ..
-                        } = e
-                        else {
-                            return None;
-                        };
-                        schema.resolve_column(*id, qualifier.as_deref(), name)
-                    })
+                    .map(|&i| slot(super::bindings::unalias(exprs.get(i)?), &schema))
                     .collect::<Option<_>>()?;
                 p = input;
             }
@@ -139,11 +126,12 @@ fn branch(mut p: &LogicalPlan) -> Option<Branch> {
     };
     let schema = source.schema();
     let mut all = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for p in predicates.into_iter().rev() {
         if !super::bindings::total(&p, &schema) {
             return None;
         }
-        if !all.contains(&p) {
+        if seen.insert(ExprKey::new(&p, &schema)?) {
             all.push(p);
         }
     }
@@ -184,7 +172,6 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
 
     use super::bindings::canonical;
     use super::bindings::map_columns;
-    use super::bindings::slot;
     fn scalar(p: &LogicalPlan) -> bool {
         match p {
             LogicalPlan::Aggregate {
@@ -355,6 +342,9 @@ fn fused(
     // can push join keys and shared dimension filters directly instead of burying them in
     // an N-way disjunction. Under SQL 3VL, every row surviving Filter(C AND ...) satisfies
     // C = TRUE, so each branch's CASE WHEN only needs its residual conjuncts D_i.
+    let scan_schema = scan.schema();
+    let contains =
+        |terms: &[Expr], pred: &Expr| terms.iter().any(|e| same_in_schema(e, pred, &scan_schema));
     let mut common = Vec::new();
     if leaves.iter().all(|b| b.predicate.is_some()) {
         let split: Vec<Vec<Expr>> = leaves
@@ -363,7 +353,7 @@ fn fused(
                 let mut unique = Vec::new();
                 if let Some(p) = &b.predicate {
                     for c in split_conjunction(p.clone()) {
-                        if !unique.contains(&c) {
+                        if !contains(&unique, &c) {
                             unique.push(c);
                         }
                     }
@@ -372,20 +362,20 @@ fn fused(
             })
             .collect();
         for c in &split[0] {
-            if split[1..].iter().all(|other| other.contains(c)) {
+            if split[1..].iter().all(|other| contains(other, c)) {
                 common.push(c.clone());
             }
         }
         if !common.is_empty() {
             for (b, cs) in leaves.iter_mut().zip(split) {
-                let diff = cs.into_iter().filter(|c| !common.contains(c)).collect();
+                let diff = cs.into_iter().filter(|c| !contains(&common, c)).collect();
                 b.predicate = combine_conjunction(diff);
             }
         }
     }
     let mut predicates = Vec::new();
     for pred in leaves.iter().filter_map(|b| b.predicate.as_ref()) {
-        if !predicates.contains(pred) {
+        if !contains(&predicates, pred) {
             predicates.push(pred.clone());
         }
     }
@@ -403,20 +393,24 @@ fn fused(
     let mut masks = Vec::new();
     for predicate in &predicates {
         let mut values = std::collections::HashSet::new();
-        for branch in leaves
-            .iter()
-            .filter(|b| b.predicate.as_ref() == Some(predicate))
-        {
-            values.extend(branch.arguments.iter().map(|(_, _, v)| v));
+        for branch in leaves.iter().filter(|b| {
+            b.predicate
+                .as_ref()
+                .is_some_and(|p| same_in_schema(p, predicate, &scan_schema))
+        }) {
+            for (_, _, value) in &branch.arguments {
+                values.insert(ExprKey::new(value, &scan_schema)?);
+            }
         }
         if values.len() > 1 {
             masks.push(predicate.clone());
         }
     }
-    let scan_schema = scan.schema();
     let mut mask_refs = Vec::new();
     if !masks.is_empty() {
-        let mut exprs = scan_schema.fields.iter().map(col_ref).collect::<Vec<_>>();
+        let mut exprs = (0..scan_schema.len())
+            .map(|i| resolved_col_ref(&scan_schema, i))
+            .collect::<Option<Vec<_>>>()?;
         let mut fields = scan_schema.fields.clone();
         for (i, pred) in masks.iter().enumerate() {
             let name = format!("__fused_pred_{i}");
@@ -442,7 +436,9 @@ fn fused(
             schema: Schema::new(fields),
         };
     }
+    let argument_schema = scan.schema();
     let mut arguments = Vec::new();
+    let mut positions = std::collections::HashMap::new();
     let mut arg_ids = Vec::new();
     let mut aggs = Vec::new();
     for b in leaves {
@@ -450,7 +446,7 @@ fn fused(
             let e = if let Some(p) = &b.predicate {
                 let pred = masks
                     .iter()
-                    .position(|m| m == p)
+                    .position(|m| same_in_schema(m, p, &scan_schema))
                     .map_or_else(|| p.clone(), |i| mask_refs[i].clone());
                 let dt = value.get_type();
                 Expr::Case {
@@ -462,11 +458,13 @@ fn fused(
             } else {
                 value
             };
-            let i = arguments.iter().position(|x| x == &e).unwrap_or_else(|| {
-                arguments.push(e);
-                arg_ids.push(next_column_id());
-                arguments.len() - 1
-            });
+            let i = *positions
+                .entry(ExprKey::new(&e, &argument_schema)?)
+                .or_insert_with(|| {
+                    arguments.push(e);
+                    arg_ids.push(next_column_id());
+                    arguments.len() - 1
+                });
             let arg_dt = arguments[i].get_type();
             let out_dt = fields.get(aggs.len())?.data_type.clone();
             aggs.push(Expr::Aggregate {

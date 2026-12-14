@@ -14,6 +14,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use crate::ColumnKey;
@@ -672,7 +674,7 @@ pub struct CteDef {
     pub plan: LogicalPlan,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Eq)]
 pub enum LogicalPlan {
     Unnest {
         /// LEFT UNNEST join condition, evaluated on each expanded row.
@@ -783,6 +785,63 @@ pub enum LogicalPlan {
         input: Box<LogicalPlan>,
         spec: SinkSpec,
     },
+}
+
+// Rewrites copy and compare entire subtrees. Grow the stack at each recursive
+// edge and keep equality and hashing in the same field order as the plan.
+macro_rules! impl_plan_traits {
+    ($($variant:ident { $($field:ident),+ }),*) => {
+        crate::expr::impl_node_clone! {
+            LogicalPlan; TableScan; $($variant { $($field),+ }),*
+        }
+
+        impl PartialEq for LogicalPlan {
+            #[stacksafe::stacksafe]
+            fn eq(&self, other: &Self) -> bool {
+                match self {
+                    Self::TableScan(a) => matches!(other, Self::TableScan(b) if a == b),
+                    $(Self::$variant { $($field),+ } => {
+                        let left = ($($field,)+);
+                        matches!(other, Self::$variant { $($field),+ } if left == ($($field,)+))
+                    },)*
+                }
+            }
+        }
+
+        impl Hash for LogicalPlan {
+            #[stacksafe::stacksafe]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                std::mem::discriminant(self).hash(state);
+                match self {
+                    Self::TableScan(scan) => scan.hash(state),
+                    $(Self::$variant { $($field),+ } => { $($field.hash(state);)+ },)*
+                }
+            }
+        }
+    };
+}
+
+impl_plan_traits! {
+    Unnest { outer_on, input, exprs, fields },
+    Expand { input, projections, schema },
+    Window { input, window_exprs, partition_limit, schema },
+    WithCtes { ctes, body },
+    CteRef { id, schema },
+    Filter { input, predicate },
+    Project { input, exprs, schema },
+    Aggregate { default_groups, input, group_exprs, aggr_exprs, schema },
+    Join { left, right, join_type, on, filter, schema },
+    AsofJoin { left, right, join_type, on, left_time, right_time, match_op, schema },
+    Sort { input, exprs },
+    Limit { input, skip, fetch },
+    TopN { input, exprs, fetch },
+    Distinct { input },
+    SetOperation { inputs, op, all, schema },
+    Union { inputs, all, schema },
+    SubqueryAlias { input, alias, schema },
+    Values { schema, rows },
+    EmptyRelation { produce_one_row, schema },
+    Sink { input, spec }
 }
 
 impl Default for LogicalPlan {
@@ -1135,13 +1194,13 @@ impl LogicalPlan {
                     depth: d,
                     ..
                 } if *d == depth => {
-                    if id.is_bound() {
-                        out.insert(crate::types::ColumnKey::Id(*id));
-                    } else if let Some(idx) = schema.index_of_column(qualifier.as_deref(), name) {
-                        out.insert(schema.field(idx).key());
-                    } else {
-                        out.insert(crate::types::ColumnKey::Name(name.clone()));
-                    }
+                    let key = schema
+                        .resolve_column(*id, qualifier.as_deref(), name)
+                        .map_or_else(
+                            || crate::types::ColumnKey::from_column(*id, name),
+                            |idx| schema.field(idx).key(),
+                        );
+                    out.insert(key);
                 }
                 Expr::ScalarSubquery(p)
                 | Expr::Exists { subquery: p, .. }

@@ -153,14 +153,24 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
         return None;
     }
     let schema = input.schema();
+    if let Some(indices) = &scan.projection {
+        let full = super::bindings::scan_schema(scan);
+        if !super::bindings::same_scan_slots(predicate, &schema, &full, indices) {
+            return None;
+        }
+    }
     let mut terms = goose_ir::split_conjunction(predicate.clone());
+    let keys: std::collections::HashSet<_> = terms
+        .iter()
+        .filter_map(|e| super::bindings::ExprKey::new(e, &schema))
+        .collect();
     if !terms.iter().all(|e| super::bindings::total(e, &schema))
         || !scan
             .filters
             .iter()
             .cloned()
             .flat_map(goose_ir::split_conjunction)
-            .all(|e| terms.contains(&e))
+            .all(|e| super::bindings::ExprKey::new(&e, &schema).is_some_and(|k| keys.contains(&k)))
     {
         return None;
     }

@@ -331,6 +331,23 @@ mod tests {
     }
 
     #[test]
+    fn deep_plan_identity_reaches_the_leaf() {
+        let nested = |name| {
+            let scan = LogicalPlan::TableScan(TableScanSpec::new(name, sample_schema()));
+            (0..4096).fold(scan, |input, _| LogicalPlan::Distinct {
+                input: Box::new(input),
+            })
+        };
+        let mut plans = HashSet::new();
+        let plan = nested("a");
+        assert!(plans.insert(plan.clone()));
+        assert!(plans.contains(&plan));
+        let other = nested("b");
+        assert!(plan != other);
+        assert!(plans.insert(other));
+    }
+
+    #[test]
     fn test_logical_plan_display() {
         let s = sample_schema();
         let scan = LogicalPlan::TableScan(TableScanSpec::new("lineitem", s));

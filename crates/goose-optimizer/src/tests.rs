@@ -100,9 +100,66 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
     assert!(schema.index_of("price").is_none());
     assert!(schema.index_of("fixed").is_none());
     assert!(input.any_expr(&mut |e| e == &col("o_custkey").eq(lit(1_i64))));
-    assert!(!input.any_expr(&mut |e| e == &col("o_orderkey").gt(lit(1_i64))));
-    assert!(optimized.any_expr(&mut |e| e == &col("set_id").eq(lit(0_i64))));
-    assert!(optimized.any_expr(&mut |e| e == &col("rolled").gt(lit(1_i64))));
+    // `set_id = 0` and `rolled > 1` eliminate the NULL grouping set, leaving only the
+    // `o_orderkey` alternative so `o_orderkey > 1` safely pushes down to the scan.
+    assert_eq!(projections.len(), 1);
+    assert!(input.any_expr(&mut |e| e == &col("o_orderkey").gt(lit(1_i64))));
+
+    // When both grouping sets survive, a predicate referencing a non-invariant key stays above.
+    let surviving_pred = col("fixed").eq(lit(1_i64)).and(
+        col("rolled")
+            .gt(lit(1_i64))
+            .or(col("set_id").eq(lit(1_i64))),
+    );
+    let surviving_plan = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Expand {
+                input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                    "orders",
+                    Schema::new(vec![
+                        Field::new("o_custkey", DataType::Int64, false),
+                        Field::new("o_orderkey", DataType::Int64, false),
+                        Field::new("o_totalprice", DataType::Int64, false),
+                    ]),
+                ))),
+                projections: vec![
+                    vec![
+                        col("o_custkey"),
+                        col("o_orderkey"),
+                        col("o_totalprice"),
+                        lit(0_i64),
+                    ],
+                    vec![
+                        col("o_custkey"),
+                        lit(ScalarValue::Null(DataType::Int64)),
+                        col("o_totalprice"),
+                        lit(1_i64),
+                    ],
+                ],
+                schema: Schema::new(vec![
+                    Field::new("fixed", DataType::Int64, false),
+                    Field::new("rolled", DataType::Int64, true),
+                    Field::new("price", DataType::Int64, false),
+                    Field::new("set_id", DataType::Int64, false),
+                ]),
+            }),
+            predicate: surviving_pred,
+        }),
+        exprs: vec![col("rolled")],
+        schema: Schema::new(vec![Field::new("rolled", DataType::Int64, true)]),
+    };
+    let surviving_opt = Optimizer::new().optimize(surviving_plan).unwrap();
+    let Some(LogicalPlan::Expand {
+        projections: surviving_projs,
+        input: surviving_input,
+        ..
+    }) = find(&surviving_opt)
+    else {
+        panic!("Expand missing")
+    };
+    assert_eq!(surviving_projs.len(), 2);
+    assert!(surviving_input.any_expr(&mut |e| e == &col("o_custkey").eq(lit(1_i64))));
+    assert!(!surviving_input.any_expr(&mut |e| e == &col("o_orderkey").gt(lit(1_i64))));
 }
 
 #[test]

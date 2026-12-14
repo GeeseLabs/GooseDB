@@ -426,6 +426,7 @@ impl Optimizer {
                         &PredicatePushdown,
                         &rules::join_reductions::JoinReductions,
                         &rules::existential::ExistentialSelfJoin,
+                        &PredicatePushdown,
                     ];
                     (plan, _) = self.apply_rules(plan, dependent, next_iter + 1, stats, observe)?;
                 }
@@ -440,3 +441,39 @@ impl Optimizer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+fn assert_converges(plan: &LogicalPlan) {
+    let opt = Optimizer::new();
+    let mut changed = [false; 8];
+    let (_, rounds) = opt
+        .normalize(plan.clone(), None, &mut |round, _, did_change, _| {
+            if let Some(flag) = changed.get_mut(round) {
+                *flag |= did_change;
+            }
+        })
+        .unwrap();
+    assert!(
+        rounds < 8 || !changed[7],
+        "fixed point not reached for {plan}"
+    );
+    opt.optimize(plan.clone()).unwrap();
+}
+
+#[test]
+fn ordered_join_filters_reach_a_fixed_point() {
+    use goose_ir::col;
+    use goose_ir::lit;
+    use test_utils::filter;
+    use test_utils::inner_join;
+    use test_utils::scan;
+    let join = inner_join(
+        scan("l", &["a", "b"]),
+        scan("r", &["k"]),
+        vec![(col("a"), col("k"))],
+    );
+    assert_converges(&filter(
+        join,
+        col("a").lt(col("b")).and(col("b").lte(lit(10i64))),
+    ));
+}

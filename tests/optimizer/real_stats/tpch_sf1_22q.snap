@@ -389,7 +389,7 @@ SortExec: [l_shipmode ASC NULLS LAST]
       HashJoinExec (Inner): on=[o_orderkey = l_orderkey], pruned_cols=(1+1), build=right
         MorselScanExec: orders projection=[o_orderkey, o_orderpriority]
         FilterExec
-          MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_shipmode IN ('MAIL', 'SHIP')), (l_shipdate < l_commitdate), (l_commitdate < l_receiptdate), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP')]
+          MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_shipmode IN ('MAIL', 'SHIP')), (l_shipdate < l_commitdate), (l_commitdate < l_receiptdate), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_commitdate < DATE '1995-01-01'), (l_shipdate < DATE '1995-01-01'), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP')]
 
 === Q12 w=16 ===
 SortExec: [l_shipmode ASC NULLS LAST]
@@ -403,7 +403,7 @@ SortExec: [l_shipmode ASC NULLS LAST]
                 MorselScanExec: orders projection=[o_orderkey, o_orderpriority]
               ShuffleExchangeExec: Hash([l_orderkey], 16)
                 FilterExec
-                  MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_shipmode IN ('MAIL', 'SHIP')), (l_shipdate < l_commitdate), (l_commitdate < l_receiptdate), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP')]
+                  MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_shipmode IN ('MAIL', 'SHIP')), (l_shipdate < l_commitdate), (l_commitdate < l_receiptdate), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_commitdate < DATE '1995-01-01'), (l_shipdate < DATE '1995-01-01'), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP')]
 
 === Q13 w=1 ===
 SortExec: [custdist DESC NULLS LAST, c_count DESC NULLS LAST]

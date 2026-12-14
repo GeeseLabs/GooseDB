@@ -33,6 +33,8 @@ use goose_ir::split_conjunction;
 
 use super::super::bindings::canonical;
 use super::super::bindings::map_columns;
+use super::super::bindings::resolved_col_ref;
+use super::super::bindings::same_in_schema;
 use super::super::bindings::slot;
 use super::super::bindings::total;
 use super::super::bindings::unalias;
@@ -139,11 +141,11 @@ impl Rewrite {
         let group_source = group_input.schema();
         let scalar_source = scalar_input.schema();
         let translated = map_columns(agg, |c| {
-            Some(col_ref(group_source.fields.get(slot(c, &scalar_source)?)?))
+            resolved_col_ref(&group_source, slot(c, &scalar_source)?)
         })?;
         let idx = grouped
             .iter()
-            .position(|a| unalias(a) == unalias(&translated))?;
+            .position(|a| same_in_schema(unalias(a), unalias(&translated), &group_source))?;
         let func = match func {
             AggFunc::Sum
                 if data_type.is_integer()
@@ -230,8 +232,9 @@ impl<'a> JoinBag<'a> {
     }
 }
 
-fn same_equality(expr: &Expr, a: &Expr, b: &Expr) -> bool {
-    matches!(expr, Expr::BinaryExpr { left, right, op: BinaryOp::Eq, .. } if (left.as_ref() == a && right.as_ref() == b) || (left.as_ref() == b && right.as_ref() == a))
+fn same_equality(expr: &Expr, a: &Expr, b: &Expr, schema: &Schema) -> bool {
+    let same = |l: &Expr, r: &Expr| same_in_schema(l, a, schema) && same_in_schema(r, b, schema);
+    matches!(expr, Expr::BinaryExpr { left, right, op: BinaryOp::Eq, .. } if same(left, right) || same(right, left))
 }
 
 fn bound_column<'a>(c: &Expr, schema: &'a Schema) -> Option<&'a goose_ir::Field> {
@@ -360,10 +363,10 @@ impl Rewrite {
                 if !is_substitutable_eq_type(&os.field(i).data_type)
                     || outer_key.get_type() != key.get_type()
                     || bound_column(&outer_key, &os).is_none()
-                    || (key != outer_key
+                    || (!same_in_schema(&key, &outer_key, &os)
                         && !outer_predicates
                             .iter()
-                            .any(|p| same_equality(p, &key, &outer_key)))
+                            .any(|p| same_equality(p, &key, &outer_key, &os)))
                 {
                     return None;
                 }
@@ -376,7 +379,10 @@ impl Rewrite {
                 if !total(&p, &os) {
                     return None;
                 }
-                if outer_predicates.contains(&p) {
+                if outer_predicates
+                    .iter()
+                    .any(|other| same_in_schema(other, &p, &os))
+                {
                     shared.push(p);
                 } else {
                     filters.push(p);
@@ -414,10 +420,11 @@ impl Rewrite {
             .map(|(_, p)| p.schema())
             .collect::<Vec<_>>();
         for p in &outer_predicates {
-            if !shared.contains(p) {
+            if !shared.iter().any(|other| same_in_schema(other, p, &os)) {
                 map_columns(p, |c| {
-                    (partition.contains(c) || extra.iter().any(|s| bound_column(c, s).is_some()))
-                        .then(|| c.clone())
+                    (partition.iter().any(|key| same_in_schema(key, c, &os))
+                        || extra.iter().any(|s| bound_column(c, s).is_some()))
+                    .then(|| c.clone())
                 })?;
             }
         }

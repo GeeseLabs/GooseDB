@@ -157,7 +157,7 @@ fn col_identity_hash<H: Hasher>(
 }
 
 // Generate an exhaustive field-wise clone while preserving stack growth on recursive edges.
-macro_rules! impl_expr_clone {
+macro_rules! impl_node_clone {
     ($ty:ident; $($tuple:ident),*; $($variant:ident { $($field:ident),+ }),*) => {
         impl Clone for $ty {
             #[stacksafe::stacksafe]
@@ -176,7 +176,7 @@ macro_rules! impl_expr_clone {
 // Bound expressions cache the result type of operators. Untyped expressions share their shape.
 macro_rules! impl_ir_clone {
     ($ty:ident $(, $result_type:ident)? $(; $located:ident)?) => {
-        $crate::expr::impl_expr_clone! {
+        $crate::expr::impl_node_clone! {
             $ty;
             Grouping, WindowFunction, ScalarSubquery, Literal, Try, IsNull, IsNotNull;
             $($located { expr, span },)?
@@ -198,8 +198,8 @@ macro_rules! impl_ir_clone {
         }
     };
 }
-pub(crate) use impl_expr_clone;
 pub(crate) use impl_ir_clone;
+pub(crate) use impl_node_clone;
 
 impl_ir_clone!(Expr, data_type);
 

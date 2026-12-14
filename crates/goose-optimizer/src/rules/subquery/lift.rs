@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::ColumnKey;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -39,20 +39,159 @@ use goose_ir::split_conjunction;
 use goose_ir::transform_plan_up;
 use goose_ir::unary;
 
+use super::InnerColumns;
 use super::Kind;
 use super::Pulled;
 use super::Rewrite;
-use super::bind_outer;
+use super::bind_outer_in;
 use super::conditional;
 use super::has_outer;
 use super::has_parent_reference;
 use super::is_subquery;
 use super::project;
 use super::restore;
-use super::split_correlation_predicates;
-use super::substitute;
+use super::split_correlation_predicates_in;
 use crate::rules::bindings::unalias;
 use crate::rules::bindings::wrap_filter;
+
+// Structural equality omits qualifiers, bound spellings and some literal
+// encodings. A lifted expression can use all of them across several scopes.
+type FieldIdentity = (Option<ColumnId>, Option<String>, String, DataType);
+
+#[derive(PartialEq, Eq, Hash)]
+enum LiteralEncoding {
+    Float32(u32),
+    Float64(u64),
+    Decimal128(i128, u8, i8),
+    Variant(Vec<u8>),
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_IDENTITY_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_IDENTITY_SCHEMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_IDENTITY_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default, PartialEq, Eq, Hash)]
+struct SubqueryIdentity {
+    aliases: Vec<String>,
+    names: Vec<(Option<String>, String)>,
+    schemas: Vec<Vec<FieldIdentity>>,
+    literals: Vec<LiteralEncoding>,
+}
+
+impl SubqueryIdentity {
+    fn literal(&mut self, value: &ScalarValue) {
+        self.literals.push(match value {
+            ScalarValue::Float32(v) => LiteralEncoding::Float32(v.to_bits()),
+            ScalarValue::Float64(v) => LiteralEncoding::Float64(v.to_bits()),
+            ScalarValue::Decimal128(v, p, s) => LiteralEncoding::Decimal128(*v, *p, *s),
+            ScalarValue::Variant(v) => LiteralEncoding::Variant(v.as_bytes().to_vec()),
+            // All other scalar values already compare by physical representation.
+            _ => return,
+        });
+    }
+
+    fn fields(&mut self, fields: &[Field]) {
+        #[cfg(test)]
+        {
+            TEST_IDENTITY_SCHEMAS.set(TEST_IDENTITY_SCHEMAS.get() + 1);
+            TEST_IDENTITY_FIELDS.set(TEST_IDENTITY_FIELDS.get() + fields.len());
+        }
+        self.schemas.push(
+            fields
+                .iter()
+                .map(|f| {
+                    (
+                        f.id,
+                        f.qualifier.clone(),
+                        f.name.clone(),
+                        f.data_type.clone(),
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    #[stacksafe::stacksafe]
+    fn plan(&mut self, plan: &LogicalPlan) {
+        #[cfg(test)]
+        TEST_IDENTITY_PLANS.set(TEST_IDENTITY_PLANS.get() + 1);
+        // Inherited fields are already recorded at their defining operator.
+        // Values and empty-input grouping defaults live outside the expression walk.
+        match plan {
+            LogicalPlan::Values { schema, rows }
+            | LogicalPlan::Aggregate {
+                schema,
+                default_groups: rows,
+                ..
+            } => {
+                self.fields(&schema.fields);
+                for value in rows.iter().flatten() {
+                    self.literal(value);
+                }
+            }
+            LogicalPlan::CteRef { schema, .. }
+            | LogicalPlan::Expand { schema, .. }
+            | LogicalPlan::Window { schema, .. }
+            | LogicalPlan::Project { schema, .. }
+            | LogicalPlan::Join { schema, .. }
+            | LogicalPlan::AsofJoin { schema, .. }
+            | LogicalPlan::SetOperation { schema, .. }
+            | LogicalPlan::Union { schema, .. }
+            | LogicalPlan::EmptyRelation { schema, .. } => self.fields(&schema.fields),
+            LogicalPlan::SubqueryAlias { alias, schema, .. } => {
+                self.aliases.push(alias.clone());
+                self.fields(&schema.fields);
+            }
+            LogicalPlan::TableScan(spec) => self.fields(&spec.projected_schema().fields),
+            LogicalPlan::Unnest { fields, .. } => self.fields(fields),
+            LogicalPlan::WithCtes { .. }
+            | LogicalPlan::Filter { .. }
+            | LogicalPlan::Sort { .. }
+            | LogicalPlan::Limit { .. }
+            | LogicalPlan::TopN { .. }
+            | LogicalPlan::Distinct { .. }
+            | LogicalPlan::Sink { .. } => {}
+        }
+        plan.any_direct_expr(&mut |node| self.record(node));
+        for child in plan.children() {
+            self.plan(child);
+        }
+    }
+
+    fn record(&mut self, e: &Expr) -> bool {
+        match e {
+            Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            }
+            | Expr::OuterColumn {
+                id,
+                qualifier,
+                name,
+                ..
+            } if id.is_bound() => {
+                self.names.push((qualifier.clone(), name.clone()));
+            }
+            Expr::Literal(v) => self.literal(v),
+            Expr::ScalarSubquery(p)
+            | Expr::Exists { subquery: p, .. }
+            | Expr::InSubquery { subquery: p, .. } => self.plan(p),
+            _ => {}
+        }
+        false
+    }
+}
+
+fn subquery_key(expr: &Expr) -> (Expr, SubqueryIdentity) {
+    let mut identity = SubqueryIdentity::default();
+    expr.any_expr(&mut |node| identity.record(node));
+    (expr.clone(), identity)
+}
 
 // CASE evaluates arms in order. Drop statically unreachable subqueries before
 // lifting them would add an unconditional cardinality check to the input.
@@ -242,10 +381,13 @@ impl Rewrite {
                         .flatten()
                         .filter(|e| e.any_expr(&mut is_subquery))
                     {
-                        if !replacements.contains_key(e) {
-                            replacements.insert(e.clone(), self.expr(e.clone(), &mut base)?);
+                        let key = subquery_key(e);
+                        if let Some(rewritten) = replacements.get(&key) {
+                            *e = Expr::clone(rewritten);
+                        } else {
+                            *e = self.expr(e.take(), &mut base)?;
+                            replacements.insert(key, e.clone());
                         }
-                        *e = replacements[e].clone();
                     }
                     LogicalPlan::Expand {
                         input: Box::new(base),
@@ -266,7 +408,7 @@ impl Rewrite {
                     let mut base = input.take();
                     // Shared partition and order keys must keep the same materialized column
                     // across all functions in this stage, including scalar subqueries.
-                    let mut keys = HashMap::<Expr, Expr>::new();
+                    let mut keys = HashMap::<_, Expr>::new();
                     for window in window_exprs.iter_mut() {
                         self.guard_filtered_arguments(
                             &mut window.args,
@@ -276,12 +418,12 @@ impl Rewrite {
                         )?;
                         for expr in window.expressions_mut() {
                             if expr.any_expr(&mut is_subquery) {
-                                if let Some(rewritten) = keys.get(expr) {
+                                let key = subquery_key(expr);
+                                if let Some(rewritten) = keys.get(&key) {
                                     *expr = rewritten.clone();
                                 } else {
-                                    let rewritten = self.expr(expr.clone(), &mut base)?;
-                                    let original = std::mem::replace(expr, rewritten.clone());
-                                    keys.insert(original, rewritten);
+                                    *expr = self.expr(expr.take(), &mut base)?;
+                                    keys.insert(key, expr.clone());
                                 }
                             }
                         }
@@ -659,7 +801,8 @@ impl Rewrite {
                 ..Pulled::plain(inner)
             }
         } else if correlated {
-            self.pull_for_outer(&mut left, inner, guard)?
+            let outputs = (kind == Kind::Exists).then(Vec::new);
+            self.pull_for_outer(&mut left, inner, guard, outputs)?
         } else {
             Pulled::plain(match guard {
                 Some(mask) => {
@@ -689,28 +832,39 @@ impl Rewrite {
                 fetch: Some(1),
             };
         }
-        let mut fields = plan.schema().fields;
-        if kind != Kind::Exists {
-            let index = fields
-                .iter()
-                .position(|f| Some(f.key()) == out_col)
-                .ok_or_else(|| IrError::invalid_plan("Missing subquery result column"))?;
-            fields.swap(0, index);
-        }
-        let (mut right, names) = self.rename_subquery_fields(plan, &fields);
+        let inner_schema = plan.schema();
+        let mut names = InnerColumns::new(&inner_schema);
+        let value_slot = if kind != Kind::Exists {
+            Some(
+                inner_schema
+                    .fields
+                    .iter()
+                    .position(|f| Some(f.key()) == out_col)
+                    .ok_or_else(|| IrError::invalid_plan("Missing subquery result column"))?,
+            )
+        } else {
+            None
+        };
+        // Single joins read the value from slot zero. EXISTS observes only
+        // the binding keys and any HAVING guard, even on a wide input.
+        let mut required = names.required(predicates.iter().chain(&valid))?;
+        required.extend(value_slot);
+        let mut right = self.rename_subquery_fields(plan, required, value_slot, &mut names)?;
         let renamed_predicates = predicates
             .into_iter()
-            .map(|pred| substitute(pred, &names))
+            .map(|pred| names.substitute(pred))
             .collect::<Result<Vec<_>, _>>()?;
-        let (mut keys, mut residual) = split_correlation_predicates(renamed_predicates)?;
+        let left_schema = left.schema();
+        let (mut keys, mut residual) =
+            split_correlation_predicates_in(renamed_predicates, &left_schema)?;
         residual.extend(guard.cloned());
-        let right_value = out_col.as_ref().and_then(|k| names.get(k)).cloned();
+        let right_value = value_slot.map(|i| names.replacements[&i].clone());
         let (ty, output, mut result) = if let Some(defaults) = empty {
             self.attach_empty_group_defaults(
                 &mut right,
-                (kind, probe, out_col.as_ref(), right_value),
+                (kind, probe, value_slot, right_value),
                 (&original, &names),
-                defaults,
+                &defaults,
                 valid,
             )?
         } else {
@@ -740,7 +894,7 @@ impl Rewrite {
                 (ty, vec![], lit(true))
             }
         };
-        let mut fields = left.schema().fields;
+        let mut fields = left_schema.fields;
         fields.extend(output);
         let mut join = LogicalPlan::Join {
             left: Box::new(left),
@@ -772,62 +926,79 @@ impl Rewrite {
         guard: Option<&Expr>,
     ) -> Result<(LogicalPlan, Expr), IrError> {
         let in_schema = input.schema();
-        let mut columns = HashSet::new();
-        expression.referenced_keys_in(&in_schema, &mut columns);
+        let mut columns = InnerColumns::new(&in_schema);
+        let left_schema = left.schema();
         let mut base = left;
-        let mut replacements = HashMap::new();
-        for key in columns.into_iter().collect::<BTreeSet<_>>() {
-            let idx = in_schema
-                .index_of_key(&key)
-                .ok_or_else(|| IrError::invalid_plan("Missing inner subquery column"))?;
-            let projected = project(input.clone(), vec![col_ref(in_schema.field(idx))])?;
+        for idx in columns.required(std::slice::from_ref(&expression))? {
+            let projected = project(input.clone(), vec![columns.column(idx)?])?;
             let (plan, value) =
                 self.attach_selected(base, projected, Kind::Scalar, false, None, (false, guard))?;
             base = plan;
-            replacements.insert(key, value);
+            columns.replacements.insert(idx, value);
         }
         let present = project(input.clone(), vec![lit(true)])?;
         let (plan, flag) =
             self.attach_selected(base, present, Kind::Scalar, false, None, (false, guard))?;
-        let expression = bind_outer(substitute(expression, &replacements)?)?;
+        let expression = bind_outer_in(columns.substitute(expression)?, Some(&left_schema))?;
         Ok((
             plan,
             conditional(flag, expression, lit(ScalarValue::Null(out_type))),
         ))
     }
 
-    fn rename_subquery_fields(
+    pub(super) fn rename_subquery_fields(
         &mut self,
         plan: LogicalPlan,
-        fields: &[Field],
-    ) -> (LogicalPlan, HashMap<ColumnKey, Expr>) {
-        let mut names = HashMap::with_capacity(fields.len());
-        let mut proj_exprs = Vec::with_capacity(fields.len());
-        let mut proj_fields = Vec::with_capacity(fields.len());
-        for f in fields {
+        slots: BTreeSet<usize>,
+        value_slot: Option<usize>,
+        names: &mut InnerColumns<'_>,
+    ) -> Result<LogicalPlan, IrError> {
+        let schema = names.source.schema();
+        // Keep generated names tied to source positions even when a slot is
+        // pruned. Only the scalar result trades positions with the first slot.
+        let first = value_slot.unwrap_or(0);
+        let position = |i| {
+            if i == first {
+                0
+            } else if i == 0 {
+                first
+            } else {
+                i
+            }
+        };
+        let mut order: Vec<_> = slots.into_iter().map(|i| (position(i), i)).collect();
+        order.sort_unstable();
+        let mut proj_exprs = Vec::with_capacity(order.len());
+        let mut proj_fields = Vec::with_capacity(order.len());
+        let mut next = 0;
+        for (position, i) in order {
+            self.next += position - next;
+            next = position + 1;
+            let f = schema.field(i);
             let name = self.fresh();
             let id = next_column_id();
             let out_field = Field::new(&name, f.data_type.clone(), f.nullable).with_id(id);
-            names.insert(f.key(), col_ref(&out_field));
-            proj_exprs.push(col_ref(f).alias(name));
+            names.replacements.insert(i, col_ref(&out_field));
+            proj_exprs.push(names.column(i)?.alias(name));
             proj_fields.push(out_field);
         }
-        (
-            LogicalPlan::Project {
-                input: Box::new(plan),
-                exprs: proj_exprs,
-                schema: Schema::new(proj_fields),
-            },
-            names,
-        )
+        self.next += schema.len() - next;
+        if proj_exprs.is_empty() {
+            return project(plan, vec![lit(true)]);
+        }
+        Ok(LogicalPlan::Project {
+            input: Box::new(plan),
+            exprs: proj_exprs,
+            schema: Schema::new(proj_fields),
+        })
     }
 
     fn attach_empty_group_defaults(
         &mut self,
         right: &mut LogicalPlan,
-        (kind, probe, out_col, right_value): (Kind, Option<Expr>, Option<&ColumnKey>, Option<Expr>),
-        (original, names): (&Schema, &HashMap<ColumnKey, Expr>),
-        defaults: HashMap<ColumnKey, Expr>,
+        (kind, probe, value_slot, right_value): (Kind, Option<Expr>, Option<usize>, Option<Expr>),
+        (original, names): (&Schema, &InnerColumns<'_>),
+        defaults: &[Expr],
         valid: Option<Expr>,
     ) -> Result<(JoinType, Vec<Field>, Expr), IrError> {
         let present = self.fresh();
@@ -846,17 +1017,16 @@ impl Rewrite {
         let valid = match valid {
             Some(guard) => conditional(
                 missing.clone(),
-                substitute(guard.clone(), &defaults)?,
-                substitute(guard, names)?,
+                names.on_empty(guard.clone(), defaults)?,
+                names.substitute(guard)?,
             ),
             None => lit(true),
         };
         let result = if kind == Kind::Exists {
             conditional(valid, lit(true), lit(false))
         } else {
-            let name = out_col.expect("scalar/IN subquery always has one output column");
-            let fallback = defaults
-                .get(name)
+            let fallback = value_slot
+                .and_then(|i| defaults.get(i))
                 .ok_or_else(|| IrError::invalid_plan("Missing empty-group value"))?
                 .clone();
             let value = conditional(missing, fallback, right_value.unwrap());
@@ -876,5 +1046,66 @@ impl Rewrite {
             .map(|f| f.with_nullable(true))
             .collect::<Vec<_>>();
         Ok((JoinType::Left, output, result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_key_visits_inherited_wide_schemas_once() {
+        const N: usize = 4096;
+        let schema = Schema::new(
+            (0..N)
+                .map(|i| Field::new(format!("k{i}"), DataType::Int64, false))
+                .collect(),
+        );
+        let output = schema.project(&[0]).unwrap();
+        let mut plan = LogicalPlan::Values {
+            schema,
+            rows: vec![],
+        };
+        for _ in 0..N {
+            plan = LogicalPlan::Limit {
+                input: Box::new(plan),
+                skip: 0,
+                fetch: Some(1),
+            };
+        }
+        let scalar = Expr::ScalarSubquery(Box::new(LogicalPlan::Project {
+            input: Box::new(plan),
+            exprs: vec![col_ref(output.field(0))],
+            schema: output,
+        }));
+        TEST_IDENTITY_PLANS.set(0);
+        TEST_IDENTITY_SCHEMAS.set(0);
+        TEST_IDENTITY_FIELDS.set(0);
+        let (_, identity) = subquery_key(&scalar);
+        assert_eq!(TEST_IDENTITY_PLANS.get(), N + 2);
+        assert_eq!(TEST_IDENTITY_SCHEMAS.get(), 2);
+        assert_eq!(TEST_IDENTITY_FIELDS.get(), N + 1);
+        assert_eq!(identity.schemas.iter().map(Vec::len).sum::<usize>(), N + 1);
+    }
+
+    #[test]
+    fn scalar_key_records_each_schema_and_literal_once() {
+        let key = |f: f32, decimal| {
+            let plan = LogicalPlan::Project {
+                input: Box::new(LogicalPlan::Values {
+                    schema: Schema::new(vec![Field::new("d", DataType::Decimal(5, 1), false)]),
+                    rows: vec![vec![decimal]],
+                }),
+                exprs: vec![lit(f)],
+                schema: Schema::new(vec![Field::new("f", DataType::Float32, false)]),
+            };
+            subquery_key(&Expr::ScalarSubquery(Box::new(plan)))
+        };
+        let original = key(-0.0, ScalarValue::Decimal128(10, 5, 1));
+        assert_eq!(original.1.schemas.len(), 2);
+        assert_eq!(original.1.literals.len(), 2);
+        assert!(original == key(-0.0, ScalarValue::Decimal128(10, 5, 1)));
+        assert!(original != key(0.0, ScalarValue::Decimal128(10, 5, 1)));
+        assert!(original != key(-0.0, ScalarValue::Decimal128(1, 5, 0)));
     }
 }

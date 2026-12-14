@@ -18,11 +18,12 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
-use goose_ir::col_ref;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
+use goose_ir::properties::MAX_DOMAIN_RANGES;
 use goose_ir::transform_plan_up;
 
+use super::bindings::resolved_col_ref;
 use crate::OptimizerRule;
 
 /// Only a complete filter can discard UNKNOWN. Leave subexpressions, including the
@@ -39,7 +40,7 @@ fn simplify(predicate: &Expr, schema: &Schema) -> Option<Expr> {
     }
     let (i, a) = ProvenDomain::from_predicate(left, schema)?;
     let (j, b) = ProvenDomain::from_predicate(right, schema)?;
-    if i != j {
+    if i != j || a.ranges().len() > MAX_DOMAIN_RANGES || b.ranges().len() > MAX_DOMAIN_RANGES {
         return None;
     }
     let d = if *op == BinaryOp::And {
@@ -51,7 +52,7 @@ fn simplify(predicate: &Expr, schema: &Schema) -> Option<Expr> {
         return Some(lit(false));
     }
     if let Some(v) = d.singleton_literal() {
-        return Some(col_ref(schema.field(i)).eq(Expr::Literal(v)));
+        return Some(resolved_col_ref(schema, i)?.eq(Expr::Literal(v)));
     }
     if d == a {
         Some((**left).clone())
@@ -120,6 +121,7 @@ mod tests {
     use goose_function::FuncRegistry;
     use goose_ir::DataType;
     use goose_ir::UnaryOp;
+    use goose_ir::col_ref;
     use goose_ir::is_null;
     use goose_ir::transform_expr_up;
     use goose_ir::unary;
@@ -127,6 +129,17 @@ mod tests {
     use super::*;
     use crate::test_utils::project;
     use crate::test_utils::scan;
+
+    #[test]
+    fn singleton_range_keeps_its_qualified_slot() {
+        let field = |q: &str| goose_ir::Field::new("x", DataType::Int64, false).with_qualifier(q);
+        let x = goose_ir::qualified_col("r", "x");
+        let pred = x.clone().gte(lit(3i64)).and(x.clone().lte(lit(3i64)));
+        let schema = Schema::new(vec![field("l"), field("r")]);
+        assert_eq!(simplify(&pred, &schema), Some(x.eq(lit(3i64))));
+        let ambiguous = Schema::new(vec![field("r"), field("r")]);
+        assert_eq!(simplify(&pred, &ambiguous), None);
+    }
 
     #[test]
     fn filter_truth_sets() {
