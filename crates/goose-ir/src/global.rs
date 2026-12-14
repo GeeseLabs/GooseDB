@@ -164,6 +164,58 @@ fn native_thread_cpu_ns() -> Option<u64> {
     None
 }
 
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn native_open_file_limit() -> Option<usize> {
+    use std::ffi::c_int;
+    #[cfg(target_os = "linux")]
+    const RLIMIT_NOFILE: c_int = 7;
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: c_int = 8;
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+    unsafe extern "C" {
+        fn getrlimit(resource: c_int, rlp: *mut Rlimit) -> c_int;
+    }
+    let mut limit = Rlimit { cur: 0, max: 0 };
+    // SAFETY: limit is a writable, aligned rlimit for the target 64-bit POSIX C ABI.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 || limit.cur == 0 {
+        return None;
+    }
+    Some(usize::try_from(limit.cur).unwrap_or(usize::MAX))
+}
+
+#[cfg(not(all(
+    target_pointer_width = "64",
+    any(target_os = "linux", target_os = "macos")
+)))]
+fn native_open_file_limit() -> Option<usize> {
+    None
+}
+
+fn parse_proc_open_file_limit(raw: &str) -> Option<usize> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Max open files")
+            && let Some(soft) = rest.split_whitespace().next()
+        {
+            if soft.eq_ignore_ascii_case("unlimited") {
+                return Some(usize::MAX);
+            }
+            if let Ok(limit) = soft.parse::<usize>()
+                && limit > 0
+            {
+                return Some(limit);
+            }
+        }
+    }
+    None
+}
+
 fn parse_cgroup_limit(raw: &str) -> Option<usize> {
     let value = raw.trim().parse::<u64>().ok()?;
     if value == 0 || value >= 1 << 60 {
@@ -181,7 +233,11 @@ pub struct GlobalContext {
     clock: Option<SystemTime>,
     parallelism: Option<usize>,
     cgroup_limit: Option<Option<usize>>,
+    open_file_limit: Option<Option<usize>>,
     files: HashMap<PathBuf, Vec<u8>>,
+    cached_parallelism: OnceLock<usize>,
+    cached_cgroup_limit: OnceLock<Option<usize>>,
+    cached_memory_capacity: OnceLock<Option<usize>>,
     extensions: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -219,7 +275,11 @@ impl GlobalContext {
             clock: self.clock,
             parallelism: self.parallelism,
             cgroup_limit: self.cgroup_limit,
+            open_file_limit: self.open_file_limit,
             files: self.files.clone(),
+            cached_parallelism: OnceLock::new(),
+            cached_cgroup_limit: OnceLock::new(),
+            cached_memory_capacity: OnceLock::new(),
             extensions: RwLock::default(),
         })
     }
@@ -354,18 +414,44 @@ impl GlobalContext {
     }
 
     pub fn available_parallelism(&self) -> usize {
-        self.parallelism
-            .unwrap_or_else(|| self.host.parallelism())
-            .max(1)
+        *self.cached_parallelism.get_or_init(|| {
+            self.parallelism
+                .unwrap_or_else(|| self.host.parallelism())
+                .max(1)
+        })
     }
 
     pub fn cgroup_memory_limit_bytes(&self) -> Option<usize> {
-        self.cgroup_limit
-            .unwrap_or_else(|| self.host.cgroup_memory_limit())
+        *self.cached_cgroup_limit.get_or_init(|| {
+            self.cgroup_limit
+                .unwrap_or_else(|| self.host.cgroup_memory_limit())
+        })
+    }
+
+    /// Process soft open-file descriptor limit (`RLIMIT_NOFILE`) when provided by this host.
+    pub fn open_file_limit(&self) -> Option<usize> {
+        if let Some(limit) = self.open_file_limit {
+            return limit;
+        }
+        if let Some(bytes) = self.host_file_override(Path::new("/proc/self/limits"))
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return parse_proc_open_file_limit(text);
+        }
+        if matches!(self.host, HostMode::Hermetic) {
+            return None;
+        }
+        native_open_file_limit()
     }
 
     /// Usable machine capacity for sizing a worker when no container limit is supplied.
     pub fn memory_capacity_bytes(&self) -> Option<usize> {
+        *self
+            .cached_memory_capacity
+            .get_or_init(|| self.probe_memory_capacity_bytes())
+    }
+
+    fn probe_memory_capacity_bytes(&self) -> Option<usize> {
         if let Some(limit) = self.cgroup_memory_limit_bytes() {
             return Some(limit);
         }
@@ -417,7 +503,44 @@ impl GlobalContext {
                 .then(|| usize::try_from(bytes).ok())
                 .flatten()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            if matches!(self.host, HostMode::Hermetic) {
+                return None;
+            }
+            #[repr(C)]
+            struct MemoryStatusEx {
+                length: u32,
+                memory_load: u32,
+                total_phys: u64,
+                avail_phys: u64,
+                total_page_file: u64,
+                avail_page_file: u64,
+                total_virtual: u64,
+                avail_virtual: u64,
+                avail_extended_virtual: u64,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+            }
+            let mut status = MemoryStatusEx {
+                length: size_of::<MemoryStatusEx>() as u32,
+                memory_load: 0,
+                total_phys: 0,
+                avail_phys: 0,
+                total_page_file: 0,
+                avail_page_file: 0,
+                total_virtual: 0,
+                avail_virtual: 0,
+                avail_extended_virtual: 0,
+            };
+            // SAFETY: status has dwLength initialized to size_of::<MemoryStatusEx>().
+            (unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.total_phys > 0)
+                .then(|| usize::try_from(status.total_phys).ok())
+                .flatten()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             None
         }
@@ -578,7 +701,11 @@ impl GlobalContextBuilder {
             clock: None,
             parallelism: None,
             cgroup_limit: None,
+            open_file_limit: None,
             files: HashMap::new(),
+            cached_parallelism: OnceLock::new(),
+            cached_cgroup_limit: OnceLock::new(),
+            cached_memory_capacity: OnceLock::new(),
             extensions: RwLock::new(HashMap::new()),
         })
     }
@@ -628,6 +755,11 @@ impl GlobalContextBuilder {
         self
     }
 
+    pub fn open_file_limit(mut self, limit: Option<usize>) -> Self {
+        self.0.open_file_limit = Some(limit.filter(|&v| v > 0));
+        self
+    }
+
     pub fn host_file(mut self, path: impl AsRef<Path>, bytes: impl Into<Vec<u8>>) -> Self {
         self.0
             .files
@@ -672,6 +804,7 @@ mod tests {
         assert_eq!(context.now_unix_millis(), -1);
         assert_eq!(context.available_parallelism(), 1);
         assert_eq!(context.cgroup_memory_limit_bytes(), None);
+        assert_eq!(context.open_file_limit(), None);
         assert_eq!(
             context.read_host_to_string("/config/x/../rc").unwrap(),
             "settings"
@@ -718,5 +851,39 @@ mod tests {
             assert_eq!(parse_cgroup_limit(raw), None);
         }
         assert_eq!(parse_cgroup_limit("1073741824\n"), Some(1 << 30));
+    }
+
+    #[test]
+    fn open_file_limit_honors_explicit_and_proc_overrides() {
+        let explicit = GlobalContext::isolated()
+            .open_file_limit(Some(4096))
+            .build();
+        assert_eq!(explicit.open_file_limit(), Some(4096));
+
+        let zero = GlobalContext::isolated().open_file_limit(Some(0)).build();
+        assert_eq!(zero.open_file_limit(), None);
+
+        let from_proc = GlobalContext::isolated()
+            .host_file(
+                "/proc/self/limits",
+                b"Limit                     Soft Limit           Hard Limit           Units\nMax open files            8192                 65536                files\n",
+            )
+            .build();
+        assert_eq!(from_proc.open_file_limit(), Some(8192));
+
+        let unlimited = GlobalContext::isolated()
+            .host_file(
+                "/proc/self/limits",
+                b"Max open files            unlimited            unlimited            files\n",
+            )
+            .build();
+        assert_eq!(unlimited.open_file_limit(), Some(usize::MAX));
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(
+            GlobalContext::global()
+                .open_file_limit()
+                .is_some_and(|n| n > 0)
+        );
     }
 }

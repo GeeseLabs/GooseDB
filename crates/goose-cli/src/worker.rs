@@ -27,7 +27,6 @@ use crate::config::ServerConfigFile;
 use crate::error::CliError;
 use crate::platform::close_cache;
 use crate::platform::derive_memory_envelope;
-use crate::platform::detect_cgroup_memory_limit_bytes;
 use crate::platform::open_cache;
 use crate::platform::resolve_cache_settings;
 use crate::platform::resolve_drain_timeout;
@@ -65,14 +64,15 @@ pub(crate) fn resolve_worker_config(
     )?
     .map(crate::config::ByteSize::as_usize)
     .transpose()?;
-    // Bound worker shuffle retention by both the container cgroup memory envelope (15% of
-    // cgroup limit) and the per-worker `--memory-limit` so neither a single container nor
-    // multiple workers sharing one larger cgroup can oversubscribe memory.
-    let cgroup_inbox_limit =
-        detect_cgroup_memory_limit_bytes().map(|b| derive_memory_envelope(b).1);
-    let shuffle_inbox_limit_bytes = match (cgroup_inbox_limit, memory_limit_bytes) {
-        (Some(cgroup), Some(limit)) => Some(cgroup.min(limit)),
-        (Some(cgroup), None) => Some(cgroup),
+    // Bound worker shuffle retention by both the host/container memory envelope (15% of
+    // physical or cgroup capacity) and the per-worker `--memory-limit` so neither a single
+    // node nor multiple workers sharing one larger host can oversubscribe memory.
+    let host_inbox_limit = goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map(|b| derive_memory_envelope(b).1);
+    let shuffle_inbox_limit_bytes = match (host_inbox_limit, memory_limit_bytes) {
+        (Some(host), Some(limit)) => Some(host.min(limit)),
+        (Some(host), None) => Some(host),
         (None, Some(limit)) => Some(limit),
         (None, None) => None,
     };

@@ -55,7 +55,10 @@ pub(crate) const RF_DEFAULT_SELECTIVITY: f64 = 0.25;
 pub(crate) fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     match pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
         Some(limit) => (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024),
-        None => DEFAULT_RF_MEMORY_BUDGET_BYTES,
+        None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+            Some(capacity) => (capacity / 32).clamp(256 * 1024, 512 * 1024 * 1024),
+            None => DEFAULT_RF_MEMORY_BUDGET_BYTES,
+        },
     }
 }
 
@@ -70,7 +73,12 @@ pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> 
     match pool.filter(|p| p.is_bounded()) {
         // Lookup checks key density and reserves space for duplicate links before allocation.
         Some(p) => p.available_bytes() / 2,
-        None => lookup::DEFAULT_MAX_DIRECT_BYTES,
+        None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+            Some(capacity) => (capacity / 16)
+                .clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
+                .min((capacity / 2).max(1)),
+            None => lookup::DEFAULT_MAX_DIRECT_BYTES,
+        },
     }
 }
 

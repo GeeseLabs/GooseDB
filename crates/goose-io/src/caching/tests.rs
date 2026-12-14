@@ -105,6 +105,13 @@ fn cache_defaults_fit_small_container_budgets() {
             assert!(settings.cache_memory_bytes > 0);
         }
     }
+    let host_16g = CacheSettings::for_container(Some(16 << 30));
+    assert_eq!(host_16g.cache_memory_bytes, 1 << 30);
+    assert_eq!(host_16g.cache_disk_bytes, 2 << 30);
+
+    let host_128g = CacheSettings::for_container(Some(128 << 30));
+    assert_eq!(host_128g.cache_memory_bytes, 2 << 30);
+    assert_eq!(host_128g.cache_disk_bytes, 8 << 30);
 }
 
 #[test]

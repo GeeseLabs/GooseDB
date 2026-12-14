@@ -532,16 +532,18 @@ impl WorkerNode {
         let stage_shuffle_cap = config
             .memory_limit_bytes
             .map_or(usize::MAX, |limit| (limit / 2).max(1));
-        let shuffle_limit =
-            if config.worker_inbox_limit_bytes == crate::config::DEFAULT_WORKER_INBOX_LIMIT_BYTES {
-                if stage_shuffle_cap != usize::MAX {
-                    stage_shuffle_cap
-                } else {
-                    config.worker_inbox_limit_bytes
-                }
+        let is_default_inbox = config.worker_inbox_limit_bytes
+            == crate::config::default_worker_inbox_limit_bytes()
+            || config.worker_inbox_limit_bytes == crate::config::DEFAULT_WORKER_INBOX_LIMIT_BYTES;
+        let shuffle_limit = if is_default_inbox {
+            if stage_shuffle_cap != usize::MAX {
+                stage_shuffle_cap
             } else {
-                config.worker_inbox_limit_bytes.min(stage_shuffle_cap)
-            };
+                config.worker_inbox_limit_bytes
+            }
+        } else {
+            config.worker_inbox_limit_bytes.min(stage_shuffle_cap)
+        };
         let shuffle_pool = memory.child(shuffle_limit);
         let listener = match bind_addr {
             Some(bind_addr) => {

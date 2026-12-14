@@ -87,15 +87,25 @@ pub struct CacheSettings {
 }
 impl Default for CacheSettings {
     fn default() -> Self {
-        Self::for_container(goose_ir::GlobalContext::current().cgroup_memory_limit_bytes())
+        Self::for_container(goose_ir::GlobalContext::current().memory_capacity_bytes())
     }
 }
 impl CacheSettings {
     fn for_container(limit: Option<usize>) -> Self {
-        let memory = limit.map_or(256 << 20, |n| (256 << 20).min(n / 4));
+        const FALLBACK_MEMORY_BYTES: usize = 256 << 20;
+        const MAX_AUTO_MEMORY_BYTES: usize = 2 << 30;
+        const FALLBACK_DISK_BYTES: u64 = 1 << 30;
+        const MAX_AUTO_DISK_BYTES: u64 = 8 << 30;
+        let memory = match limit {
+            Some(n) if n <= 1 << 30 => n / 4,
+            Some(n) => (n / 16).clamp(FALLBACK_MEMORY_BYTES, MAX_AUTO_MEMORY_BYTES),
+            None => FALLBACK_MEMORY_BYTES,
+        };
         let mut settings = Self {
             cache_dir: None,
-            cache_disk_bytes: limit.map_or(1 << 30, |n| (1 << 30).min(n as u64 / 8)),
+            cache_disk_bytes: limit.map_or(FALLBACK_DISK_BYTES, |n| {
+                (n as u64 / 8).min(MAX_AUTO_DISK_BYTES)
+            }),
             cache_memory_bytes: memory,
             cache_l1_bytes: memory / 8,
             cache_block_bytes: 256 << 10,

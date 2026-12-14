@@ -53,8 +53,18 @@ use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::spill_decode_scratch;
 use crate::spill_buffer::spill_working_bytes;
 const MAX_SPILL_DEPTH: u8 = 6;
-/// Input bytes packed into one chunked-join table when no pool bounds them.
+/// Fallback input bytes packed into one chunked-join table when neither a memory pool nor host
+/// memory capacity is available.
 const UNPOOLED_CHUNK_BYTES: usize = 64 << 20;
+
+fn unpooled_chunk_bytes() -> usize {
+    match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+        Some(capacity) => (capacity / 64)
+            .clamp(8 << 20, 128 << 20)
+            .min((capacity / 4).max(1)),
+        None => UNPOOLED_CHUNK_BYTES,
+    }
+}
 
 #[inline]
 fn check_cancelled(
@@ -1216,7 +1226,8 @@ fn chunked_join(
         let budget = params
             .memory_pool
             .as_deref()
-            .map_or(UNPOOLED_CHUNK_BYTES, |pool| pool.available_bytes() / 3);
+            .filter(|pool| pool.is_bounded())
+            .map_or_else(unpooled_chunk_bytes, |pool| pool.available_bytes() / 3);
         let mut pieces = Vec::new();
         let (mut rows, mut bytes) = (0usize, 0usize);
         while rows < row_limit {
