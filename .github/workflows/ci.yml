@@ -282,9 +282,91 @@ jobs:
             exit 1
           fi
 
+  musl-static-cli:
+    needs: changes
+    name: Static musl CLI on Alpine
+    runs-on: ubuntu-24.04
+    steps:
+      - if: ${{ needs.changes.outputs.code != 'true' }}
+        run: echo "Documentation-only change, engine gate skipped"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.code == 'true' }}
+      - name: Build and verify static musl CLI in alpine:3.21
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        shell: bash
+        run: |
+          docker run --rm \
+            -e CARGO_NET_GIT_FETCH_WITH_CLI=false \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e RUSTUP_TOOLCHAIN="${{ env.RUST_TOOLCHAIN }}" \
+            -v "$PWD:/work" -w /work alpine:3.21 sh -eu -c '
+              apk add --no-cache build-base cmake perl curl ca-certificates binutils
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --no-modify-path
+              export PATH="$HOME/.cargo/bin:$PATH"
+              RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --target x86_64-unknown-linux-musl -p goose-cli
+              bin="/tmp/target/x86_64-unknown-linux-musl/debug/goose"
+              if readelf -d "$bin" 2>/dev/null | grep -F "(NEEDED)"; then
+                echo "Expected a fully static musl binary with zero NEEDED libraries." >&2
+                exit 1
+              fi
+              "$bin" --version
+              out="$("$bin" sql --format jsonl "SELECT 42 AS answer")"
+              if [ "$out" != "{\"answer\":42}" ]; then
+                printf "Unexpected smoke query output: %s\n" "$out" >&2
+                exit 1
+              fi
+            '
+
+  windows-build:
+    needs: changes
+    name: Windows x64 CLI, C11 library and pygoose wheel
+    runs-on: windows-latest
+    env:
+      RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+    steps:
+      - if: ${{ needs.changes.outputs.code != 'true' }}
+        shell: pwsh
+        run: Write-Host "Documentation-only change, engine gate skipped"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.code == 'true' }}
+      - if: ${{ needs.changes.outputs.code == 'true' }}
+        shell: pwsh
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        with:
+          key: windows-x86_64
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Build and verify Windows CLI, C11 library and wheel
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        shell: pwsh
+        run: |
+          cargo build --locked --target x86_64-pc-windows-msvc -p goose-cli -p goose-dataframe
+          $bin = "target\x86_64-pc-windows-msvc\debug\goose.exe"
+          $ver = & $bin --version
+          if ($ver -notmatch '^goose [0-9]') { throw "Unexpected version output: $ver" }
+          Write-Host $ver
+          $out = & $bin sql --format jsonl "SELECT 42 AS answer"
+          if ($out.Trim() -ne '{"answer":42}') { throw "Unexpected smoke query output: $out" }
+          $env:GOOSE_LIB_PATH = Join-Path (Get-Location) "target\x86_64-pc-windows-msvc\debug\goose_dataframe.dll"
+          $env:GOOSE_WHEEL_PLAT_NAME = "win_amd64"
+          $wheelDir = Join-Path $env:RUNNER_TEMP "wheels"
+          uv build --wheel --out-dir $wheelDir python
+          $wheel = (Get-ChildItem "$wheelDir\pygoose-*.whl" | Select-Object -First 1).FullName
+          python -I scripts/verify-python-package.py $wheel
+          uv venv --quiet "$env:RUNNER_TEMP\pygoose-win-venv"
+          $py = "$env:RUNNER_TEMP\pygoose-win-venv\Scripts\python.exe"
+          uv pip install --quiet --no-deps --no-index --python $py $wheel
+          $env:GOOSE_LIB_PATH = $null
+          $env:PYTHONPATH = $null
+          & $py -c 'import pygoose; print(pygoose.version()); assert pygoose.sql("SELECT 42 AS answer").fetchall() == [(42,)]'
+
   required:
     if: ${{ always() }}
-    needs: [changes, check, test, python-install-gate, allocator-arm64, clients]
+    needs: [changes, check, test, python-install-gate, allocator-arm64, clients, musl-static-cli, windows-build]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass

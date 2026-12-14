@@ -24,7 +24,7 @@ Choose the interface that fits the workspace (installing both Python and CLI is 
 
 ### A. Python Engine (`pygoose`) — in-process SQL, PyArrow, Polars, notebooks
 
-Requires Python 3.10+ on Linux `x86_64`/`aarch64` (`glibc >= 2.28`) or macOS 14+ Apple Silicon (`arm64`). Zero third-party Python dependencies; the wheel bundles `libgoose_dataframe`.
+Requires Python 3.10+ on Linux `x86_64`/`aarch64` (`glibc >= 2.28`), macOS 14+ Apple Silicon (`arm64`), or Windows `x64` (`win_amd64`). Zero third-party Python dependencies; the wheel bundles `libgoose_dataframe` (`goose_dataframe.dll` on Windows).
 
 ```sh
 # Use uv if available, otherwise pip inside the active virtualenv
@@ -36,7 +36,7 @@ python3 -c 'import pygoose; print("pygoose", pygoose.version()); pygoose.sql("SE
 
 ### B. Standalone CLI (`goose`) — shell queries, local server, background jobs, profiling
 
-Installs the prebuilt SHA-256-verified binary to `~/.local/bin/goose` (override with `GOOSE_INSTALL_DIR` or pin a tag with `GOOSE_VERSION`):
+Installs the prebuilt SHA-256-verified binary to `~/.local/bin/goose` on Linux (`glibc` or auto-detected static `musl`; override with `GOOSE_LIBC=musl`) and macOS (override directory with `GOOSE_INSTALL_DIR` or pin a tag with `GOOSE_VERSION`). On Windows x64, download `goose-<tag>-x86_64-pc-windows-msvc.zip` from GitHub Releases:
 
 ```sh
 curl -fsSL https://goosedb.org/install.sh | sh

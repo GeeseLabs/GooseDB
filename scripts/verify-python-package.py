@@ -27,7 +27,7 @@ def verify_wheel(path):
         raise ValueError(f"Expected a py3-none platform wheel: {path.name}")
     library = {
         "darwin": "libgoose_dataframe.dylib",
-        "win32": "libgoose_dataframe.dll",
+        "win32": "goose_dataframe.dll",
     }.get(sys.platform, "libgoose_dataframe.so")
     with zipfile.ZipFile(path) as wheel:
         names = wheel.namelist()

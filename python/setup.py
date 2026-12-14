@@ -27,8 +27,9 @@ from setuptools.errors import SetupError
 
 LIBRARY = {
     "darwin": "libgoose_dataframe.dylib",
-    "win32": "libgoose_dataframe.dll",
+    "win32": "goose_dataframe.dll",
 }.get(sys.platform, "libgoose_dataframe.so")
+FALLBACK_LIBRARIES = ("libgoose_dataframe.dll",) if sys.platform == "win32" else ()
 BUNDLE = os.environ.get("GOOSE_NO_BUNDLE_LIB") != "1"
 
 
@@ -43,9 +44,10 @@ def find_library():
         raise SetupError(f"GOOSE_LIB_PATH must name a shared library file: {path}")
     target = Path(__file__).resolve().parents[1] / "target"
     for profile in ("release", "debug"):
-        path = target / profile / LIBRARY
-        if path.is_file():
-            return path
+        for name in (LIBRARY, *FALLBACK_LIBRARIES):
+            path = target / profile / name
+            if path.is_file():
+                return path
     raise SetupError(f"Build {LIBRARY} with Cargo or set GOOSE_LIB_PATH to its location")
 
 

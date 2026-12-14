@@ -240,6 +240,170 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  package-musl:
+    needs: [version-guard]
+    name: Package ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Build fully static Linux CLI binaries inside native Alpine musl images
+      # so containers, Alpine hosts, and older Linux distros can run `goose`
+      # with zero dynamic library dependencies.
+      - name: Build, verify and package static musl CLI
+        shell: bash
+        run: |
+          docker pull alpine:3.21
+          docker run --rm \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -e CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
+            -e CARGO_NET_GIT_FETCH_WITH_CLI=false \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
+            -e TARGET="$TARGET" \
+            -e GITHUB_REF_TYPE="$GITHUB_REF_TYPE" \
+            -e GITHUB_REF_NAME="$GITHUB_REF_NAME" \
+            -e GITHUB_SHA="$GITHUB_SHA" \
+            -v "$PWD:/work" -w /work alpine:3.21 sh -eu -c '
+              apk add --no-cache build-base cmake perl curl ca-certificates binutils
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --no-modify-path
+              export PATH="$HOME/.cargo/bin:$PATH"
+              RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$TARGET" -p goose-cli
+              bin="/tmp/target/$TARGET/release/goose"
+              if readelf -d "$bin" 2>/dev/null | grep -F "(NEEDED)"; then
+                echo "Expected a fully static musl binary with zero NEEDED libraries." >&2
+                exit 1
+              fi
+              version="$("$bin" --version)"
+              case "$version" in
+                "goose "[0-9]*) printf "%s\n" "$version" ;;
+                *) printf "Unexpected version output: %s\n" "$version" >&2; exit 1 ;;
+              esac
+              out="$("$bin" sql --format jsonl "SELECT 42 AS answer")"
+              if [ "$out" != "{\"answer\":42}" ]; then
+                printf "Unexpected smoke query output: %s\n" "$out" >&2
+                exit 1
+              fi
+              if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+                package_tag="$GITHUB_REF_NAME"
+              else
+                package_tag="snapshot-$(printf "%s" "$GITHUB_SHA" | cut -c1-12)"
+              fi
+              mkdir -p dist /tmp/package/cli
+              cp "$bin" LICENSE README.md CHANGELOG.md /tmp/package/cli/
+              tar -czf "dist/goose-$package_tag-$TARGET.tar.gz" -C /tmp/package/cli goose LICENSE README.md CHANGELOG.md
+              chown -R "$HOST_UID:$HOST_GID" dist
+            '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  package-windows:
+    needs: [version-guard]
+    name: Package x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      TARGET: x86_64-pc-windows-msvc
+      WHEEL_PLATFORM: win_amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --target "$env:TARGET"
+        shell: pwsh
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: x86_64-pc-windows-msvc
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Build and smoke-test Windows binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target "$env:TARGET" -p goose-cli -p goose-dataframe
+          $bin = Join-Path "target\$env:TARGET\release" "goose.exe"
+          $ver = & $bin --version
+          if ($ver -notmatch '^goose [0-9]') { throw "Unexpected version output: $ver" }
+          Write-Host $ver
+          $out = & $bin sql --format jsonl "SELECT 42 AS answer"
+          if ($out.Trim() -ne '{"answer":42}') { throw "Unexpected smoke query output: $out" }
+      - name: Package Windows CLI and C11 SDK archives
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $packageTag = $env:GITHUB_REF_NAME
+          } else {
+            $packageTag = "snapshot-" + $env:GITHUB_SHA.Substring(0, 12)
+          }
+          if ($packageTag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+            throw "Invalid package tag: $packageTag"
+          }
+          $env:PACKAGE_TAG = $packageTag
+          python - <<'PY'
+          import os, pathlib, zipfile
+
+          tag = os.environ["PACKAGE_TAG"]
+          target = os.environ["TARGET"]
+          build_dir = pathlib.Path("target") / target / "release"
+          dist = pathlib.Path("dist")
+          dist.mkdir(parents=True, exist_ok=True)
+
+          cli_zip = dist / f"goose-{tag}-{target}.zip"
+          with zipfile.ZipFile(cli_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write(build_dir / "goose.exe", "goose.exe")
+              for extra in ("LICENSE", "README.md", "CHANGELOG.md"):
+                  zf.write(extra, extra)
+
+          cabi_zip = dist / f"libgoose_dataframe-{tag}-{target}.zip"
+          with zipfile.ZipFile(cabi_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for lib_name in ("goose_dataframe.dll", "goose_dataframe.dll.lib", "goose_dataframe.lib"):
+                  zf.write(build_dir / lib_name, f"lib/{lib_name}")
+              zf.write(pathlib.Path("crates/goose-dataframe/include/goose.h"), "include/goose.h")
+              for extra in ("LICENSE", "README.md"):
+                  zf.write(extra, extra)
+          PY
+      - name: Build and verify Windows Python wheel
+        shell: pwsh
+        run: |
+          $env:GOOSE_LIB_PATH = Join-Path (Get-Location) "target\$env:TARGET\release\goose_dataframe.dll"
+          $env:GOOSE_WHEEL_PLAT_NAME = $env:WHEEL_PLATFORM
+          uv build --wheel --out-dir dist python
+          $wheel = (Get-ChildItem dist\pygoose-*.whl | Select-Object -First 1).FullName
+          python -I scripts/verify-python-package.py $wheel
+          uv venv --quiet "$env:RUNNER_TEMP\pygoose-win-venv"
+          $py = "$env:RUNNER_TEMP\pygoose-win-venv\Scripts\python.exe"
+          uv pip install --quiet --no-deps --no-index --python $py $wheel
+          $env:GOOSE_LIB_PATH = $null
+          $env:PYTHONPATH = $null
+          & $py -c 'import pygoose; print(pygoose.version()); assert pygoose.sql("SELECT 42 AS answer").fetchall() == [(42,)]'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: |
+            dist/*.zip
+            dist/*.whl
+          if-no-files-found: error
+          compression-level: 0
+
   python:
     needs: [version-guard]
     name: Package Python
@@ -290,6 +454,28 @@ jobs:
             uv venv --quiet /tmp/venv
             uv pip install --quiet --no-deps --no-index --python /tmp/venv/bin/python /dist/*.whl
             /tmp/venv/bin/python -c "import importlib.metadata as m, pygoose; print(\"pygoose\", m.version(\"pygoose\"), \"|\", pygoose.version()); print(pygoose.sql(\"select 42 as answer\").fetchall())"
+          '
+
+  install-gate-musl:
+    needs: [version-guard, package-musl]
+    name: Install gate on alpine:3.21 (musl)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-x86_64-unknown-linux-musl
+          path: dist
+      - name: Run static musl CLI in alpine:3.21
+        shell: bash
+        run: |
+          tar -xzf dist/goose-*-x86_64-unknown-linux-musl.tar.gz -C dist
+          docker run --rm -v "$PWD/dist:/dist:ro" alpine:3.21 sh -eu -c '
+            /dist/goose --version
+            out="$(/dist/goose sql --format jsonl "SELECT 42 AS answer")"
+            if [ "$out" != "{\"answer\":42}" ]; then
+              printf "Unexpected output: %s\n" "$out" >&2
+              exit 1
+            fi
           '
 
   docker:
@@ -351,7 +537,7 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
 
   publish:
-    needs: [version-guard, package, python, install-gate]
+    needs: [version-guard, package, package-musl, package-windows, python, install-gate, install-gate-musl]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
@@ -370,24 +556,30 @@ jobs:
         run: |
           cd dist
           shopt -s nullglob
-          packages=(*.tar.gz *.whl)
+          packages=(*.tar.gz *.zip *.whl)
           sdists=(pygoose-[0-9]*.tar.gz)
           wheels=(pygoose-*.whl)
-          if [[ "${#packages[@]}" != 10 || "${#sdists[@]}" != 1 || "${#wheels[@]}" != 3 ]]; then
-            echo "Expected six Rust archives, one Python sdist and three platform wheels." >&2
+          if [[ "${#packages[@]}" != 15 || "${#sdists[@]}" != 1 || "${#wheels[@]}" != 4 ]]; then
+            echo "Expected ten Rust archives (8 .tar.gz + 2 .zip), one Python sdist and four platform wheels." >&2
+            printf 'Found (%d): %s\n' "${#packages[@]}" "${packages[*]}" >&2
             exit 1
           fi
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
             test -f "goose-$GITHUB_REF_NAME-$target.tar.gz"
             test -f "libgoose_dataframe-$GITHUB_REF_NAME-$target.tar.gz"
           done
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            test -f "goose-$GITHUB_REF_NAME-$target.tar.gz"
+          done
+          test -f "goose-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
+          test -f "libgoose_dataframe-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
           prefix=${sdists[0]%.tar.gz}
           expected="pygoose-${GITHUB_REF_NAME#v}"
           if [[ "$prefix" != "$expected" ]]; then
             echo "sdist is named $prefix, expected $expected" >&2
             exit 1
           fi
-          for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_14_0_arm64; do
+          for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_14_0_arm64 win_amd64; do
             test -f "$prefix-py3-none-$platform.whl"
           done
           sha256sum "${packages[@]}" > SHA256SUMS
