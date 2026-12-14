@@ -1916,14 +1916,17 @@ fn admission_cannot_use_a_delay_without_a_baseline() {
 }
 
 /// Model a search by protection mask. Each bit identifies one bridge node.
-fn bridge_table(initial: (u32, u8), mut trial: impl FnMut(u8) -> Option<(u32, u8)>) -> Option<f64> {
+fn bridge_table(
+    initial: (u32, u16),
+    mut trial: impl FnMut(u16) -> Option<(u32, u16)>,
+) -> Option<f64> {
     use std::sync::Arc;
 
-    let nodes = ["a", "b", "c", "d", "e", "f"].map(|name| crate::test_utils::scan(name, &[name]));
+    let nodes = std::array::from_fn::<_, 12, _>(|_| crate::test_utils::scan("t", &["k"]));
     // Give each plan a reference to the same bitmap so retaining a plan
     // (including a clone) is observable without instrumenting the optimizer.
     let words = Arc::new(vec![1]);
-    let candidate = |mask: u8| Candidate {
+    let candidate = |mask: u16| Candidate {
         plan: {
             let mut plan = nodes[0].clone();
             let LogicalPlan::TableScan(scan) = &mut plan else {
@@ -1966,6 +1969,60 @@ fn bridge_table(initial: (u32, u8), mut trial: impl FnMut(u8) -> Option<(u32, u8
 }
 
 #[test]
+fn speculative_delay_cannot_displace_a_direct_winner() {
+    let mut probes = Vec::new();
+    let result = bridge_table((100, 0b011), |mask| {
+        probes.push(mask);
+        match mask {
+            0b001 => Some((80, 0b010)),
+            0b010 => Some((120, 0b100)),
+            0b011 => Some((150, 0)),
+            0b110 => Some((70, 0b001)),
+            0b111 => None,
+            _ => unreachable!(),
+        }
+    });
+    assert_eq!(result, Some(80.));
+    assert!(probes.contains(&0b111));
+    assert!(!probes.contains(&0b110));
+
+    // Even a cheaper probe of the full closure cannot compete while it
+    // still delays a bridge. Follow it only to look for a delay-free order.
+    let result = bridge_table((100, 0b011), |mask| match mask {
+        0b001 => Some((80, 0b010)),
+        0b010 => Some((120, 0b100)),
+        0b011 => Some((150, 0)),
+        0b111 => Some((70, 0b1000)),
+        0b1111 => None,
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(80.));
+}
+
+#[test]
+fn diverging_bridge_chains_need_only_quadratic_searches() {
+    for bridges in [6, 12] {
+        let all = (1_u16 << bridges) - 1;
+        let mut searches = 0;
+        let result = bridge_table((bridges + 1, all), |mask| {
+            searches += 1;
+            // Proper prefixes win one bridge at a time. Each losing branch
+            // exposes the next bit above its highest protected bridge.
+            if mask != all && mask & (mask + 1) == 0 {
+                Some((bridges + 1 - mask.count_ones(), all ^ mask))
+            } else {
+                Some((bridges + 2, (2_u16 << mask.ilog2()) & all))
+            }
+        });
+        assert_eq!(result, Some(2.));
+        assert!(
+            searches <= bridges * (bridges + 1) / 2 + bridges,
+            "{bridges} bridges, {searches} searches"
+        );
+    }
+}
+
+#[test]
 fn losing_trial_can_expose_a_cheaper_protected_order() {
     let result = bridge_table((100, 0b001), |mask| match mask {
         0b001 => Some((110, 0b010)),
@@ -1999,7 +2056,7 @@ fn missing_follow_up_keeps_the_cheapest_delay_free_order() {
 
 #[test]
 fn bridge_memo_releases_losing_plans() {
-    const ALL: u8 = 0b111111;
+    const ALL: u16 = 0b111111;
     let mut searches = 0;
     // Single protections tie at each step. Keep the full protection more
     // expensive to exercise all six rounds and reuse its memo entry.

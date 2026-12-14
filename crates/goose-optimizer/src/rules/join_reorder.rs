@@ -18,7 +18,6 @@ mod partitioned;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -1180,23 +1179,18 @@ fn select_bridges(
 ) -> Result<Option<(Candidate, f64)>, goose_ir::IrError> {
     let mut protected = Vec::new();
     let mut best_safe = None;
-    // Ranks only improve and the set of unknown delays can only shrink.
-    // A previously priced trial can never win later. Only its availability
-    // as a measured baseline matters if another winner requests it again.
+    let mut seen_bridges: PlanNodes = best.delayed.iter().copied().collect();
+    // Remember which masks supplied a measured baseline without retaining plans.
     let mut measured = HashMap::<_, bool>::new();
     while !best.delayed.is_empty() {
         // Unknown delays are also in delayed. Price their joint protection as
         // well when it differs from the individual and fully protected trials.
-        let mut trials = best
-            .delayed
-            .iter()
-            .map(|&b| vec![b])
-            .collect::<VecDeque<_>>();
+        let mut trials = best.delayed.iter().map(|&b| vec![b]).collect::<Vec<_>>();
         if best.unknown.len() > 1 && best.unknown.len() < best.delayed.len() {
-            trials.push_back(best.unknown.iter().copied().collect());
+            trials.push(best.unknown.iter().copied().collect());
         }
         if best.delayed.len() > 1 {
-            trials.push_back(best.delayed.clone());
+            trials.push(best.delayed.clone());
         }
         let mut missing = false;
         let mut winner = None;
@@ -1208,29 +1202,34 @@ fn select_bridges(
             std::cmp::Reverse(protected.len()),
             best.delayed.len(),
         );
-        while let Some(mut key) = trials.pop_front() {
-            key.extend_from_slice(&protected);
+        // After the direct trials, price one shared closure. Each further
+        // speculative search must cover a newly discovered bridge.
+        let mut trials = trials.into_iter();
+        loop {
+            let (mut key, direct) = match trials.next() {
+                Some(mut key) => {
+                    key.extend_from_slice(&protected);
+                    (key, true)
+                }
+                None => (seen_bridges.iter().copied().collect(), false),
+            };
             key.sort_unstable();
-            key.dedup();
-            let individual = key.len() == protected.len() + 1;
+            let individual = direct && key.len() == protected.len() + 1;
             if let Some(&known) = measured.get(&key) {
+                if !direct {
+                    break;
+                }
                 missing |= individual && !known;
                 continue;
             }
-            let mut nodes: PlanNodes = key.iter().copied().collect();
-            let trial = search(&nodes)?;
+            let trial = search(&key.iter().copied().collect())?;
             let known = trial.as_ref().is_some_and(|(c, _)| c.unknown.is_empty());
             measured.insert(key.clone(), known);
             missing |= individual && !known;
             let Some((candidate, cost)) = trial else {
                 continue;
             };
-            // Even a losing trial can expose a cheaper fully protected order.
-            nodes.extend(&candidate.delayed);
-            nodes.extend(&candidate.unknown);
-            if nodes.len() > key.len() {
-                trials.push_back(nodes.into_iter().collect());
-            }
+            seen_bridges.extend(&candidate.delayed);
             if !candidate.unknown.is_empty()
                 && (!candidate.unknown.is_subset(&best.unknown)
                     || candidate.unknown.len() >= best.unknown.len())
@@ -1247,18 +1246,23 @@ fn select_bridges(
                 if best_safe.as_ref().is_none_or(|(r, _)| next < *r) {
                     best_safe = Some((next, (candidate, cost)));
                 }
-            } else if next < rank {
+            } else if direct && next < rank {
                 rank = next;
                 winner = Some((key, candidate, cost));
             }
         }
-        if best_safe.as_ref().is_some_and(|(r, _)| *r < rank)
+        // A delay-free plan needs no further validation, even on a cost tie.
+        let (unknown, best_work, ..) = rank;
+        if best_safe
+            .as_ref()
+            .is_some_and(|(_, (_, cost))| unknown > 0 || *cost <= best_work)
             || (winner.is_none() && (missing || !best.unknown.is_empty()))
         {
             return Ok(best_safe.map(|(_, result)| result));
         }
         let Some(next) = winner else { break };
         (protected, best, work) = next;
+        measured.retain(|mask, _| protected.iter().all(|b| mask.binary_search(b).is_ok()));
     }
     debug_assert!(best.unknown.is_empty());
     Ok(Some((best, work)))
