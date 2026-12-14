@@ -41,6 +41,7 @@ pub use binder::statement_sources;
 pub use binder::validate_read_only_sql;
 pub use binder::validate_sql_syntax;
 pub use error::SqlError;
+pub use goose_function::FuncRegistry;
 pub use goose_function::temporal::parse_timestamp_literal;
 pub use parameters::BoundSql;
 pub use parameters::bind_named_literals;

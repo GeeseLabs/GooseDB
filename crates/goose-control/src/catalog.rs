@@ -791,12 +791,12 @@ pub struct CatalogView {
 
 pub(crate) struct ResolvedCatalogTable {
     pub record: TableRecord,
-    pub(crate) source: Option<Arc<dyn TableSource>>,
+    pub source: Option<Arc<dyn TableSource>>,
     pub read_only: bool,
 }
 
 impl ResolvedCatalogTable {
-    fn maintenance(self) -> exn::Result<TableMaintenanceReport, ControlError> {
+    pub(crate) fn maintenance(self) -> exn::Result<TableMaintenanceReport, ControlError> {
         ControlCatalog::maintenance_report_for(self.record, self.source)
     }
 }
@@ -946,14 +946,20 @@ impl ControlPlane {
                     .rsplit_once('.')
                     .map_or((None, rest), |(n, t)| (Some(n), t));
                 (Some(mount), namespace, table)
+            } else if !rest.contains('.') {
+                // Without a current database, the implicit catalog also accepts schema.table.
+                let database = runtime.database().map_or_else(
+                    || {
+                        runtime
+                            .mounts()
+                            .catalogs()
+                            .find(|m| runtime.mounts().get(&m.alias).is_none())
+                    },
+                    |name| runtime.mounts().resolve(name),
+                );
+                (database, Some(alias), rest)
             } else {
-                (
-                    runtime
-                        .database()
-                        .and_then(|name| runtime.mounts().resolve(name)),
-                    Some(alias),
-                    rest,
-                )
+                (None, None, rest)
             }
         } else {
             (
