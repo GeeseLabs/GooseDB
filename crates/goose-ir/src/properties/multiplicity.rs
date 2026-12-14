@@ -15,6 +15,9 @@
 //! Upper and lower row counts and candidate keys proven by relational multiplicity.
 use super::LogicalProperties as Facts;
 use super::equal_key_slots;
+use super::is_substitutable_eq_type;
+use super::non_null_domain;
+use super::nullable_domain;
 use crate::Expr;
 use crate::JoinType;
 use crate::LogicalPlan;
@@ -36,40 +39,101 @@ fn tighter(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     }
 }
 
+fn append_side(out: &mut Facts, side: Facts, offset: usize, nullable: bool) {
+    if nullable {
+        for (i, d) in side.domains {
+            out.record_domain(offset + i, nullable_domain(&d));
+        }
+    } else {
+        out.non_null
+            .extend(side.non_null.into_iter().map(|i| offset + i));
+        out.domains
+            .extend(side.domains.into_iter().map(|(i, d)| (offset + i, d)));
+        out.constants
+            .extend(side.constants.into_iter().map(|(i, v)| (offset + i, v)));
+        out.equivalences.extend(
+            side.equivalences
+                .into_iter()
+                .map(|c| c.into_iter().map(|i| offset + i).collect()),
+        );
+    }
+}
+
+fn semi(
+    mut out: Facts,
+    other: Facts,
+    schema: &Schema,
+    keys: impl Iterator<Item = (usize, usize)>,
+) -> Facts {
+    out.min_rows = 0;
+    out.ordering.clear();
+    if other.is_contradictory() {
+        out.max_rows = Some(0);
+    }
+    for (a, b) in keys {
+        let dt = &schema.field(a).data_type;
+        let mut d = non_null_domain(dt);
+        if is_substitutable_eq_type(dt)
+            && let Some(other) = other.domain(b)
+        {
+            d = d.intersect(other);
+        }
+        out.tighten_domain(a, d);
+    }
+    out.propagate_equivalences();
+    out
+}
+
 /// Joining on a unique key can copy a row at most once. A coercion may
 /// collapse distinct input keys, so only equal-type direct key pairs count.
 pub(super) fn join(
     kind: JoinType,
     on: &[(Expr, Expr)],
     residual: Option<&Expr>,
-    left: &LogicalPlan,
-    right: &LogicalPlan,
+    (left, right): (&LogicalPlan, &LogicalPlan),
+    schema: &Schema,
     mut l: Facts,
     r: Facts,
 ) -> Facts {
     use JoinType::*;
     l.ordering.clear();
+    let (ls, rs) = (left.schema(), right.schema());
     match kind {
-        LeftSemi | LeftAnti => {
+        LeftSemi => return semi(l, r, &ls, equal_key_slots(on, &[], &ls, &rs)),
+        RightSemi => {
+            return semi(
+                r,
+                l,
+                &rs,
+                equal_key_slots(on, &[], &ls, &rs).map(|(a, b)| (b, a)),
+            );
+        }
+        LeftAnti => {
             l.min_rows = 0;
             return l;
         }
-        RightSemi => {
-            let mut r = r;
-            r.ordering.clear();
-            r.min_rows = 0;
-            return r;
+        LeftMark | LeftMarkIn => return l,
+        Single => {
+            // A correlated probe may miss even on a nonempty build. Only expose payload
+            // slots present in the output schema, excluding hidden correlation keys.
+            let nullable = r.min_rows == 0 || !on.is_empty() || residual.is_some();
+            for (i, field) in schema.fields.iter().skip(ls.len()).enumerate() {
+                let d = r.domain_or_all(i, &field.data_type);
+                l.record_domain(ls.len() + i, if nullable { nullable_domain(&d) } else { d });
+            }
+            return l;
         }
-        LeftMark | LeftMarkIn | Single => return l,
         Full => {
-            return Facts {
+            let mut out = Facts {
                 min_rows: l.min_rows.max(r.min_rows),
                 ..Facts::default()
             };
+            append_side(&mut out, l, 0, true);
+            append_side(&mut out, r, ls.len(), true);
+            return out;
         }
         _ => {}
     }
-    let (ls, rs) = (left.schema(), right.schema());
     let (lk, rk): (Vec<_>, Vec<_>) = equal_key_slots(on, &[], &ls, &rs).unzip();
     let one_left = l.unique_on(&lk);
     let one_right = r.unique_on(&rk);
@@ -101,27 +165,6 @@ pub(super) fn join(
             }
         }
     }
-    let mut constants = if kind != Right {
-        l.constants
-    } else {
-        Default::default()
-    };
-    if kind != Left {
-        constants.extend(r.constants.into_iter().map(|(i, v)| (i + ls.len(), v)));
-    }
-    if matches!(kind, Inner | Cross) {
-        if let Some(pred) = residual {
-            super::collect_constants(pred, &ls.merge(&rs), &mut constants);
-        }
-        for (&left, &right) in lk.iter().zip(&rk) {
-            let right = right + ls.len();
-            if let Some(v) = constants.get(&left).cloned() {
-                constants.insert(right, v);
-            } else if let Some(v) = constants.get(&right).cloned() {
-                constants.insert(left, v);
-            }
-        }
-    }
     let min_rows = match kind {
         Left => l.min_rows,
         Right => r.min_rows,
@@ -129,27 +172,36 @@ pub(super) fn join(
         _ => 0,
     };
     let mut result = Facts {
-        constants,
         min_rows,
         max_rows,
         ..Facts::default()
     };
+    append_side(&mut result, l, 0, kind == Right);
+    append_side(&mut result, r, ls.len(), kind == Left);
+    if matches!(kind, Inner | Cross) {
+        for (a, b) in lk.into_iter().zip(rk) {
+            result.add_equivalence(a, ls.len() + b, &ls.field(a).data_type);
+        }
+        if let Some(pred) = residual {
+            result.apply_filter_predicate(pred, &ls.merge(&rs));
+        } else {
+            result.propagate_equivalences();
+        }
+    }
     result.set_candidate_keys(keys);
     result
 }
 
 pub(super) fn set(
-    mut inputs: impl Iterator<Item = Facts>,
+    inputs: impl Iterator<Item = Facts>,
     op: Option<SetOp>,
     all: bool,
     schema: &Schema,
 ) -> Facts {
-    let Some(first) = inputs.next() else {
-        return Facts::default();
-    };
-    let mut min_rows = first.min_rows;
-    let mut max_rows = first.max_rows;
-    for input in inputs {
+    let inputs: Vec<_> = inputs.collect();
+    let mut min_rows = inputs.first().map_or(0, |p| p.min_rows);
+    let mut max_rows = inputs.first().map_or(Some(0), |p| p.max_rows);
+    for input in inputs.iter().skip(1) {
         match op {
             None => {
                 min_rows = min_rows.saturating_add(input.min_rows);
@@ -170,16 +222,38 @@ pub(super) fn set(
             }
         }
     }
-    Facts {
+    let mut out = Facts {
         min_rows: if all { min_rows } else { min_rows.min(1) },
         max_rows,
-        unique_keys: if all {
-            Default::default()
-        } else {
-            super::UniqueKeySet::one((0..schema.len()).collect())
-        },
         ..Facts::default()
+    };
+    if op == Some(SetOp::Except) {
+        if let Some(first) = inputs.into_iter().next() {
+            append_side(&mut out, first, 0, false);
+        }
+    } else {
+        for (i, f) in schema.fields.iter().enumerate() {
+            let dt = &f.data_type;
+            if op == Some(SetOp::Intersect) {
+                for input in &inputs {
+                    out.tighten_domain(i, input.domain_or_all(i, dt));
+                }
+            } else {
+                let domain = super::union_domains(
+                    dt,
+                    inputs
+                        .iter()
+                        .filter(|p| !p.is_contradictory())
+                        .map(|p| p.domain_or_all(i, dt)),
+                );
+                out.record_domain(i, domain);
+            }
+        }
     }
+    if !all {
+        out.set_candidate_keys(vec![(0..schema.len()).collect()]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -193,6 +267,7 @@ mod tests {
     use crate::ScalarValue;
     use crate::SortExpr;
     use crate::col;
+    use crate::domain::ProvenDomain;
 
     fn values(name: &str, keys: &[Option<i64>], distinct: bool) -> LogicalPlan {
         let input = LogicalPlan::Values {
@@ -209,6 +284,103 @@ mod tests {
         } else {
             input
         }
+    }
+
+    #[test]
+    fn join_domains_follow_matching_and_null_extension() {
+        use JoinType::*;
+        let left = values("l", &[Some(1), Some(2)], false);
+        let join = |join_type, keys: &[Option<i64>], on: bool| {
+            let right = values("r", keys, false);
+            let schema = match join_type {
+                LeftSemi | LeftAnti => left.schema(),
+                RightSemi => right.schema(),
+                _ => left.schema().merge(&right.schema()),
+            };
+            Facts::derive(&LogicalPlan::Join {
+                left: Box::new(left.clone()),
+                right: Box::new(right),
+                join_type,
+                schema,
+                on: if on {
+                    vec![(col("l"), col("r"))]
+                } else {
+                    vec![]
+                },
+                filter: None,
+            })
+        };
+        let keys = &[Some(2), Some(3)];
+        let inner = join(Inner, keys, true);
+        assert_eq!(inner.equivalences, vec![vec![0, 1]]);
+        for i in 0..2 {
+            assert!(inner.is_non_null(i));
+            assert_eq!(inner.constants[&i], ScalarValue::Int64(2));
+        }
+        assert!(join(Inner, &[Some(3)], true).is_contradictory());
+        for kind in [Left, Right, Full] {
+            let p = join(kind, keys, true);
+            for (i, preserved) in [kind == Left, kind == Right].into_iter().enumerate() {
+                assert_eq!(p.is_non_null(i), preserved);
+                assert_eq!(p.domain(i).unwrap().may_be_null(), !preserved);
+            }
+            assert!(p.equivalences.is_empty());
+        }
+        for kind in [LeftSemi, RightSemi] {
+            assert_eq!(join(kind, keys, true).constants[&0], ScalarValue::Int64(2));
+        }
+        assert_eq!(
+            join(LeftAnti, keys, true).domains,
+            Facts::derive(&left).domains
+        );
+        assert!(join(Single, &[Some(1)], false).is_non_null(1));
+        assert!(!join(Single, &[Some(1)], true).is_non_null(1));
+        assert_eq!(
+            join(Single, &[], false).domain(1),
+            Some(&ProvenDomain::null_only(DataType::Int64))
+        );
+    }
+
+    #[test]
+    fn set_domains_ignore_dead_union_inputs_and_match_nulls() {
+        let a = values("x", &[Some(1), Some(2)], true);
+        let b = values("x", &[Some(2), Some(4), None], false);
+        let schema = a.schema();
+        let dead = LogicalPlan::Limit {
+            input: Box::new(b.clone()),
+            skip: 0,
+            fetch: Some(0),
+        };
+        let union = |inputs| {
+            Facts::derive(&LogicalPlan::Union {
+                inputs,
+                all: true,
+                schema: schema.clone(),
+            })
+        };
+        let p = union(vec![a.clone(), dead.clone()]);
+        assert!(p.is_non_null(0));
+        assert_eq!(p.domains, Facts::derive(&a).domains);
+        assert!(union(vec![dead]).domain(0).unwrap().is_empty());
+        let p = union(vec![a.clone(), b.clone()]);
+        assert!(!p.is_non_null(0));
+        assert_eq!(p.domain(0).unwrap().ranges().len(), 2);
+        let set = |op, inputs| {
+            Facts::derive(&LogicalPlan::SetOperation {
+                inputs,
+                op,
+                all: false,
+                schema: schema.clone(),
+            })
+        };
+        let p = set(SetOp::Intersect, vec![a.clone(), b.clone()]);
+        assert_eq!(p.constants[&0], ScalarValue::Int64(2));
+        assert_eq!(
+            set(SetOp::Except, vec![a.clone(), b.clone()]).domains,
+            Facts::derive(&a).domains
+        );
+        let p = set(SetOp::Intersect, vec![b, values("x", &[None], false)]);
+        assert!(!p.is_non_null(0) && !p.is_contradictory());
     }
 
     #[test]
@@ -299,9 +471,9 @@ mod tests {
             (None, true, 4, 4, false),
             (None, false, 1, 4, true),
             (Some(SetOp::Except), true, 2, 3, false),
-            (Some(SetOp::Intersect), true, 0, 1, true),
+            (Some(SetOp::Intersect), true, 0, 0, true),
             (Some(SetOp::Except), false, 0, 3, true),
-            (Some(SetOp::Intersect), false, 0, 1, true),
+            (Some(SetOp::Intersect), false, 0, 0, true),
         ] {
             let plan = match op {
                 Some(op) => LogicalPlan::SetOperation {
@@ -348,6 +520,11 @@ mod tests {
         let p = Facts::derive(&plan);
         assert_eq!((p.min_rows, p.max_rows), (3, Some(3)));
         assert!(p.ordering.is_empty());
+        assert!(p.is_non_null(0));
+        assert_eq!(
+            p.domain(0).unwrap().singleton_literal(),
+            Some(ScalarValue::Int64(1))
+        );
         assert!(p.infallible);
         let cyclic = std::collections::HashMap::from([(1, reference(2)), (2, reference(1))]);
         assert!(!crate::properties::evaluation_is_infallible(
