@@ -1301,21 +1301,27 @@ fn floating_division_never_requests_integer_statistics() {
         assert_eq!(out, root);
         assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
     }
-    let root = join(
-        a,
-        b,
-        JoinType::Inner,
-        vec![(
-            col_ref(&x) + col_ref(&y),
-            cast(
-                binary(col_ref(&bk), BinaryOp::Div, col_ref(&threshold)),
-                DataType::Int64,
-            ),
-        )],
-        None,
+    let supported = (col_ref(&x) + col_ref(&y), col_ref(&bk));
+    let unsupported = cast(
+        binary(col_ref(&bk), BinaryOp::Div, col_ref(&threshold)),
+        DataType::Int64,
     );
-    JoinReorder::LOCAL.search(root, Some(&stats), None).unwrap();
-    assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
+    for (on, filter) in [
+        (vec![(supported.0.clone(), unsupported.clone())], None),
+        (
+            vec![supported.clone(), (col_ref(&ak), unsupported.clone())],
+            None,
+        ),
+        (vec![supported], Some(col_ref(&ak).lt(unsupported))),
+    ] {
+        let root = join(a.clone(), b.clone(), JoinType::Inner, on, filter);
+        let (out, changed) = JoinReorder::LOCAL
+            .search(root.clone(), Some(&stats), None)
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(out, root);
+        assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[test]
@@ -1353,15 +1359,24 @@ fn selective_product_can_move_through_measured_one_to_one_edges() {
             bound_scan("b", &[&ka, &kc], vec![]),
             vec![(col_ref(&ak), col_ref(&ka)), (col_ref(&ck), col_ref(&kc))],
         );
-        for known in [0, 3, 4] {
-            let stats = MockStats::rows(rows).with_ndvs(ndvs[..known].to_vec());
+        // With only the first two domains the C-B step is blind.
+        // Knowing C.k suffices even without B.kc.
+        for (domains, accept) in [
+            (&ndvs[..0], false),
+            (&ndvs[..2], false),
+            (&ndvs[..3], true),
+            (&ndvs[..4], true),
+            (&[ndvs[0], ndvs[2]], true),
+            (&[ndvs[1], ndvs[3]], true),
+        ] {
+            let stats = MockStats::rows(rows).with_ndvs(domains.to_vec());
             let trace = RefCell::new(JoinTrace::default());
             let (out, changed) = JoinReorder::LOCAL
                 .search(root.clone(), Some(&stats), Some(&trace))
                 .unwrap();
             let report = trace.into_inner().text;
             assert_eq!(out.schema(), root.schema());
-            if known == 4 {
+            if accept {
                 assert!(changed, "{report}");
                 let tree = out.display_tree();
                 assert!(!tree.contains("Join (Cross)"), "{tree}");
@@ -1458,4 +1473,112 @@ fn disconnected_rewrite_must_be_strictly_cheaper() {
     assert!(!changed);
     assert_eq!(out, root);
     assert!(trace.into_inner().text.contains("accepted=false"));
+}
+
+#[test]
+fn directional_cost_uses_the_strongest_measured_endpoint() {
+    let input = || JoinCost {
+        work: 0.,
+        rows: CardinalityEstimate {
+            base_rows: 10_000.,
+            est_rows: 10_000.,
+        },
+    };
+    let pairs = |keys: &[(Option<u64>, Option<u64>)]| {
+        input().join(input(), JoinType::Inner, keys).rows.est_rows
+    };
+    assert_eq!(pairs(&[(Some(1), None)]), 100_000_000.);
+    assert_eq!(pairs(&[(None, Some(1))]), 100_000_000.);
+    assert_eq!(pairs(&[(None, None), (None, Some(10_000))]), 10_000.);
+    assert_eq!(pairs(&[(Some(10_000), None), (Some(1), Some(1))]), 10_000.);
+}
+
+#[test]
+fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+
+    let predicate = col("ax").lt(col("ct"));
+    let n = 10_000;
+    let d_rows = (10. * n as f64 / estimate_predicate_selectivity(&predicate)).ceil() as u64;
+    let stats = MockStats::rows([("a", n), ("b", n), ("c", 1), ("d", d_rows)]).with_ndvs([
+        ("a", "ak", 1),
+        ("b", "ka", 1),
+        ("b", "kc", 1),
+        ("c", "ck", 1),
+    ]);
+    let ac = join(
+        scan("a", &["ak", "ax"]),
+        scan("c", &["ck", "ct"]),
+        JoinType::Cross,
+        vec![],
+        Some(predicate),
+    );
+    let root = inner_join(
+        join(ac.clone(), scan("d", &["d"]), JoinType::Cross, vec![], None),
+        scan("b", &["ka", "kc"]),
+        vec![(col("ak"), col("ka")), (col("ck"), col("kc"))],
+    );
+    let trace = RefCell::new(JoinTrace::default());
+    let (out, _) = JoinReorder::LOCAL
+        .search(root, Some(&stats), Some(&trace))
+        .unwrap();
+    let report = trace.into_inner().text;
+    assert!(report.contains("reason=bridge cost"), "{report}");
+    assert_subtree(&out, &ac);
+}
+
+#[test]
+fn rejected_bridge_still_optimizes_the_independent_child() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+
+    let n = 10_000;
+    let stats = MockStats::rows([("a", n), ("c", n), ("x", n), ("y", n), ("z", n)]).with_ndvs([
+        ("x", "xk", n),
+        ("y", "yk", n),
+        ("z", "zx", n),
+        ("z", "zy", n),
+    ]);
+    let ac = join(
+        scan("a", &["ak", "ax"]),
+        scan("c", &["ck", "ct"]),
+        JoinType::Cross,
+        vec![],
+        Some(col("ax").lt(col("ct"))),
+    );
+    let xy = join(
+        scan("x", &["xk", "xa", "xc"]),
+        scan("y", &["yk"]),
+        JoinType::Cross,
+        vec![],
+        None,
+    );
+    let right = inner_join(
+        xy,
+        scan("z", &["zx", "zy"]),
+        vec![(col("xk"), col("zx")), (col("yk"), col("zy"))],
+    );
+    let root = inner_join(
+        ac.clone(),
+        right,
+        vec![(col("ak"), col("xa")), (col("ck"), col("xc"))],
+    );
+    let schema = root.schema();
+    let trace = RefCell::new(JoinTrace::default());
+    let (out, changed) = JoinReorder::LOCAL
+        .search(root, Some(&stats), Some(&trace))
+        .unwrap();
+    let report = trace.into_inner().text;
+    assert!(report.contains("unknown bridge multiplicity"), "{report}");
+    assert!(changed, "{report}");
+    assert_eq!(out.schema(), schema);
+    assert_subtree(&out, &ac);
+    let tree = out.display_tree();
+    assert_eq!(tree.matches("Join (Cross)").count(), 1, "{tree}");
+    assert_eq!(tree.matches("Join (Inner)").count(), 3, "{tree}");
 }

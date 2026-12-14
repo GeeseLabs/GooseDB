@@ -528,7 +528,8 @@ fn rewrite_with_map(expr: &Expr, remap: &HashMap<ColumnKey, Expr>) -> Expr {
 }
 
 struct Residual {
-    subtree_edges: Range<usize>,
+    edge_count: usize,
+    subtree_leaves: Range<usize>,
     predicate: Expr,
     from_root: bool,
 }
@@ -538,10 +539,10 @@ fn collect_inner_component_refs<'a>(
     leaves: &mut Vec<&'a LogicalPlan>,
     raw_on: &mut Vec<(Expr, Expr)>,
     raw_filters: &mut Vec<Residual>,
-    aliases: &mut Vec<ColumnKey>,
+    aliases: &mut Vec<(ColumnKey, ColumnKey)>,
     from_root: bool,
 ) -> Option<HashMap<ColumnKey, Expr>> {
-    let start = raw_on.len();
+    let start = leaves.len();
     match plan {
         LogicalPlan::Join {
             left,
@@ -567,7 +568,8 @@ fn collect_inner_component_refs<'a>(
             remap.extend(right_map);
             if let Some(f) = filter {
                 raw_filters.push(Residual {
-                    subtree_edges: start..raw_on.len(),
+                    edge_count: raw_on.len(),
+                    subtree_leaves: start..leaves.len(),
                     predicate: rewrite_with_map(f, &remap),
                     from_root,
                 });
@@ -578,7 +580,8 @@ fn collect_inner_component_refs<'a>(
             let child =
                 collect_inner_component_refs(input, leaves, raw_on, raw_filters, aliases, false)?;
             raw_filters.push(Residual {
-                subtree_edges: start..raw_on.len(),
+                edge_count: raw_on.len(),
+                subtree_leaves: start..leaves.len(),
                 predicate: rewrite_with_map(predicate, &child),
                 from_root: false,
             });
@@ -595,8 +598,9 @@ fn collect_inner_component_refs<'a>(
             // Reserve even names hidden by a later projection. An identity
             // projection simply forwards the existing key.
             for (key, source) in &mapping {
-                if column_key(source).as_ref() != Some(key) {
-                    aliases.push(key.clone());
+                let source = column_key(source)?;
+                if &source != key {
+                    aliases.push((key.clone(), source));
                 }
             }
             Some(
@@ -877,11 +881,54 @@ struct JoinCost {
 }
 
 impl JoinCost {
-    fn filtered(mut self, predicate: &Expr) -> Self {
-        self.rows.est_rows =
-            (self.rows.est_rows * estimate_predicate_selectivity(predicate)).max(1.);
+    fn join(self, right: Self, kind: JoinType, ndvs: &[(Option<u64>, Option<u64>)]) -> Self {
+        let mut rows = estimate_join_cardinality_with_ndvs(
+            self.rows,
+            right.rows,
+            kind,
+            ndvs.len(),
+            ndvs,
+            None,
+        );
+        // One measured endpoint gives an average fanout estimate, not a hard
+        // bound under skew. Use the strongest such direction, retaining any
+        // more selective estimate based on complete NDV pairs.
+        if kind == JoinType::Inner
+            && let Some(domain) = ndvs.iter().filter_map(|&(a, b)| a.xor(b)).max()
+        {
+            let pairs = (self.rows.est_rows * right.rows.est_rows / domain as f64).max(1.);
+            rows.est_rows = if ndvs.iter().any(|(a, b)| a.is_some() && b.is_some()) {
+                rows.est_rows.min(pairs)
+            } else {
+                pairs
+            };
+        }
+        Self {
+            work: self.work
+                + right.work
+                + join_step_work(self.rows.est_rows, right.rows.est_rows, rows.est_rows),
+            rows,
+        }
+    }
+
+    fn filtered(mut self, predicate: &Expr, scope: Option<&HashSet<ColumnKey>>) -> Self {
+        let selectivity = match scope {
+            None => estimate_predicate_selectivity(predicate),
+            Some(keys) => split_conjunction(predicate.clone())
+                .iter()
+                .filter(|p| in_scope(p, keys))
+                .map(estimate_predicate_selectivity)
+                .product(),
+        };
+        self.rows.est_rows = (self.rows.est_rows * selectivity).max(1.);
         self
     }
+}
+
+fn in_scope(expr: &Expr, keys: &HashSet<ColumnKey>) -> bool {
+    let mut refs = HashSet::new();
+    expr.referenced_column_keys(&mut refs);
+    refs.is_subset(keys)
 }
 
 fn join_domain(
@@ -897,16 +944,33 @@ fn join_domain(
     .filter(|&n| n > 0)
 }
 
-/// Price both trees with the same row model, before the output projection.
-/// Join.filter and a Filter directly above a join have identical costs.
+/// Price the induced tree for the requested components. Collapse joins whose
+/// other input was removed, keeping local predicates at their original depth.
 #[stacksafe::stacksafe]
 fn join_plan_cost(
     plan: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
     ctes: &HashMap<u64, &LogicalPlan>,
     estimates: &HashMap<u64, RowEstimate>,
-) -> JoinCost {
-    let child = |p| join_plan_cost(p, stats, ctes, estimates);
+    scope: Option<&HashSet<ColumnKey>>,
+) -> Option<JoinCost> {
+    let child = |p| join_plan_cost(p, stats, ctes, estimates, scope);
+    let leaf = || {
+        if let Some(keys) = scope
+            && !plan
+                .schema_ref()
+                .fields
+                .iter()
+                .any(|f| keys.contains(&f.key()))
+        {
+            return None;
+        }
+        Some(JoinCost {
+            work: 0.,
+            rows: estimate_with_evidence(plan, stats, estimates, |id| ctes.get(&id).copied())
+                .cardinality(),
+        })
+    };
     match plan {
         LogicalPlan::Join {
             left,
@@ -916,80 +980,113 @@ fn join_plan_cost(
             join_type: kind @ (JoinType::Inner | JoinType::Cross),
             ..
         } => {
-            let l = child(left);
-            let r = child(right);
-            let ndvs = on
-                .iter()
-                .map(|(a, b)| {
-                    (
-                        join_domain(left, a, stats, ctes),
-                        join_domain(right, b, stats, ctes),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let rows =
-                estimate_join_cardinality_with_ndvs(l.rows, r.rows, *kind, on.len(), &ndvs, None);
-            let cost = JoinCost {
-                work: l.work
-                    + r.work
-                    + join_step_work(l.rows.est_rows, r.rows.est_rows, rows.est_rows),
-                rows,
+            let cost = match (child(left), child(right)) {
+                (None, None) => return None,
+                (Some(input), None) | (None, Some(input)) => input,
+                (Some(l), Some(r)) => {
+                    let ndvs = on
+                        .iter()
+                        .filter(|(a, b)| {
+                            scope.is_none_or(|keys| in_scope(a, keys) && in_scope(b, keys))
+                        })
+                        .map(|(a, b)| {
+                            (
+                                join_domain(left, a, stats, ctes),
+                                join_domain(right, b, stats, ctes),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    l.join(r, *kind, &ndvs)
+                }
             };
-            match filter {
-                Some(p) => cost.filtered(p),
+            Some(match filter {
+                Some(p) => cost.filtered(p, scope),
                 None => cost,
-            }
+            })
         }
-        LogicalPlan::Project { input, .. } => child(input),
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } if scope.is_none()
+            || trivial_project_map(exprs, schema, &input.schema_ref()).is_some() =>
+        {
+            // An opaque leaf can expose a projected name whose source is
+            // outside the flattened region's key space.
+            child(input).or_else(leaf)
+        }
         LogicalPlan::Filter { input, predicate }
             if !matches!(input.as_ref(), LogicalPlan::TableScan(_)) =>
         {
-            child(input).filtered(predicate)
+            Some(child(input)?.filtered(predicate, scope))
         }
-        _ => JoinCost {
-            work: 0.,
-            rows: estimate_with_evidence(plan, stats, estimates, |id| ctes.get(&id).copied())
-                .cardinality(),
-        },
+        _ => leaf(),
     }
 }
 
-/// Each residual was collected immediately after the edges in its subtree.
-/// Earlier sibling edges are disjoint, so a prefix gives the exact connectivity
-/// at that boundary. Ancestor equalities have not yet been added.
+/// A lower residual spanning groups that were disconnected at its original join.
 struct Bridge {
-    predicate: Expr,
-    subtree_edges: Range<usize>,
+    refs: HashSet<ColumnKey>,
+    subtree_leaves: Range<usize>,
 }
 
 impl Bridge {
-    fn delayed_across_unknown_key(
+    fn delayed(
         &self,
         candidate: &LogicalPlan,
-        edges: &[EquiEdge],
-        leaves: &[&LogicalPlan],
+        owners: &HashMap<ColumnKey, usize>,
         stats: Option<&dyn StatisticsProvider>,
         ctes: &HashMap<u64, &LogicalPlan>,
-    ) -> bool {
-        // join_inputs installs a conjunct at the first join covering its keys.
-        // Only edges outside the original subtree can introduce new fanout.
+    ) -> Result<bool, &'static str> {
+        // join_inputs places the residual at the first join covering all its keys.
         let mut at = candidate;
-        while let Some(child) = at
-            .children()
-            .into_iter()
-            .find(|p| covered_by(&self.predicate, &p.schema_ref()))
-        {
+        while let Some(child) = at.children().into_iter().find(|p| {
+            let schema = p.schema_ref();
+            self.refs
+                .iter()
+                .all(|key| schema.index_of_key(key).is_some())
+        }) {
             at = child;
         }
-        let schema = at.schema_ref();
-        edges.iter().enumerate().any(|(i, edge)| {
-            !self.subtree_edges.contains(&i)
-                && covered_by(&edge.left_expr, &schema)
-                && covered_by(&edge.right_expr, &schema)
-                && (join_domain(leaves[edge.left_leaf], &edge.left_expr, stats, ctes).is_none()
-                    || join_domain(leaves[edge.right_leaf], &edge.right_expr, stats, ctes)
-                        .is_none())
-        })
+        let outside = |key: &ColumnKey| {
+            owners
+                .get(key)
+                .is_some_and(|i| !self.subtree_leaves.contains(i))
+        };
+        if !at.schema_ref().fields.iter().any(|f| outside(&f.key())) {
+            return Ok(false);
+        }
+        // Check each newly crossed join step. Any one of its equality keys
+        // can supply directional evidence, even on just one side.
+        let mut pending = vec![at];
+        while let Some(node) = pending.pop() {
+            match node {
+                LogicalPlan::Filter { input, .. } => pending.push(input),
+                LogicalPlan::Join {
+                    left,
+                    right,
+                    on,
+                    join_type: JoinType::Inner | JoinType::Cross,
+                    ..
+                } => {
+                    let external = |e| {
+                        single_owner_leaf(e, owners)
+                            .is_some_and(|i| !self.subtree_leaves.contains(&i))
+                    };
+                    if on.iter().any(|(a, b)| external(a) || external(b))
+                        && !on.iter().any(|(a, b)| {
+                            join_domain(left, a, stats, ctes).is_some()
+                                || join_domain(right, b, stats, ctes).is_some()
+                        })
+                    {
+                        return Err("unknown bridge multiplicity");
+                    }
+                    pending.extend([left.as_ref(), right.as_ref()]);
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1032,10 +1129,10 @@ fn reorder_component(
     let mut filters = Vec::new();
     let mut final_filter = None;
     let mut bridges = Vec::new();
-    let (groups, original_edges) = {
+    let mut owners = HashMap::new();
+    let groups = {
         // Require pairwise-disjoint leaf ColumnKeys (ColumnIds when bound) so references never
         // collide.
-        let mut owners = HashMap::new();
         for (i, leaf) in leaf_refs.iter().enumerate() {
             for field in &leaf.schema_ref().fields {
                 if owners.insert(field.key(), i).is_some() {
@@ -1046,8 +1143,8 @@ fn reorder_component(
         // Flattening erases projection scopes. A name introduced on one side
         // must never redirect a sibling output or a residual on the other side.
         let mut seen = HashSet::new();
-        for key in aliases {
-            if owners.contains_key(&key) || !seen.insert(key) {
+        for (key, _) in &aliases {
+            if owners.contains_key(key) || !seen.insert(key.clone()) {
                 return abandon(orig_plan, "ambiguous projection alias");
             }
         }
@@ -1064,7 +1161,8 @@ fn reorder_component(
                 }
             }
         }
-        let bounds = LeafBounds::new(stats, cte_plans);
+        // Preflight every key and required residual before any domain lookup.
+        // Even one lookup may scan an entire in-memory column.
         let mut edges = Vec::with_capacity(raw_on.len());
         for (left_expr, right_expr) in raw_on {
             let pair = single_owner_leaf(&left_expr, &owners)
@@ -1080,18 +1178,6 @@ fn reorder_component(
                         && !expr_supports_numeric_bound(e, &leaf_refs[owner].schema_ref(), false)
                 })
             {
-                return abandon(orig_plan, "fallible join expression");
-            }
-            let safe = |expr: &Expr, owner: usize| {
-                let leaf = leaf_refs[owner];
-                expr.is_infallible()
-                    || matches!(
-                        expr_numeric_bound(expr, &leaf.schema_ref(), false, &|slot| bounds
-                            .column(leaf, slot)),
-                        Some(NumericBound::Integer(..))
-                    )
-            };
-            if !safe(&left_expr, left_leaf) || !safe(&right_expr, right_leaf) {
                 return abandon(orig_plan, "fallible join expression");
             }
             edges.push(EquiEdge {
@@ -1131,6 +1217,68 @@ fn reorder_component(
                     .into_iter()
                     .all(|e| expr_supports_numeric_bound(e, &schema, false))
         };
+        let mut residuals = Vec::new();
+        let mut connectivity = std::cell::LazyCell::new(|| Connectivity::new(leaf_refs.len()));
+        let mut through = 0;
+        for residual in raw_filter_refs {
+            let parts = split_conjunction(residual.predicate.clone());
+            if !parts.iter().all(supported_filter) {
+                if residual.from_root {
+                    final_filter = Some(residual.predicate);
+                    continue;
+                }
+                return abandon(orig_plan, "fallible join expression");
+            }
+            if !residual.from_root {
+                // Postorder edges from earlier siblings are disjoint. This prefix
+                // includes the current join's edges but no ancestor equalities.
+                connectivity.extend(&edges[through..residual.edge_count]);
+                through = residual.edge_count;
+                for part in &parts {
+                    let mut refs = HashSet::new();
+                    part.referenced_column_keys(&mut refs);
+                    let mut groups = refs
+                        .iter()
+                        .filter_map(|key| owners.get(key).map(|&i| connectivity.root(i)));
+                    if let Some(first) = groups.next()
+                        && groups.any(|g| g != first)
+                    {
+                        bridges.push(Bridge {
+                            refs,
+                            subtree_leaves: residual.subtree_leaves.clone(),
+                        });
+                    }
+                }
+            }
+            residuals.push((residual, parts));
+        }
+        let groups = components(leaf_refs.len(), edges);
+        if cx.admission && groups.len() > 1 {
+            return abandon(orig_plan, "disconnected equijoin graph");
+        }
+        if groups.len() == 1 && final_filter.is_some() {
+            return abandon(orig_plan, "fallible join expression");
+        }
+
+        // Only structurally eligible regions can reach the statistics provider.
+        let bounds = LeafBounds::new(stats, cte_plans);
+        let safe = |expr: &Expr, owner: usize| {
+            let leaf = leaf_refs[owner];
+            expr.is_infallible()
+                || matches!(
+                    expr_numeric_bound(expr, &leaf.schema_ref(), false, &|slot| bounds
+                        .column(leaf, slot)),
+                    Some(NumericBound::Integer(..))
+                )
+        };
+        for (indices, edges) in &groups {
+            if edges.iter().any(|edge| {
+                !safe(&edge.left_expr, indices[edge.left_leaf])
+                    || !safe(&edge.right_expr, indices[edge.right_leaf])
+            }) {
+                return abandon(orig_plan, "fallible join expression");
+            }
+        }
         let safe_filter = |expr: &Expr| {
             if expr.is_infallible() {
                 return true;
@@ -1149,56 +1297,17 @@ fn reorder_component(
                 )
             })
         };
-        let mut connectivity = std::cell::LazyCell::new(|| Connectivity::new(leaf_refs.len()));
-        let mut through = 0;
-        for Residual {
-            predicate,
-            from_root,
-            subtree_edges,
-        } in raw_filter_refs
-        {
-            let parts = split_conjunction(predicate.clone());
-            if parts.iter().all(supported_filter) && parts.iter().all(safe_filter) {
-                if !from_root {
-                    connectivity.extend(&edges[through..subtree_edges.end]);
-                    through = subtree_edges.end;
-                    for part in &parts {
-                        let mut refs = HashSet::new();
-                        part.referenced_column_keys(&mut refs);
-                        let mut groups = refs
-                            .iter()
-                            .filter_map(|key| owners.get(key).map(|&i| connectivity.root(i)));
-                        if let Some(first) = groups.next()
-                            && groups.any(|g| g != first)
-                        {
-                            bridges.push(Bridge {
-                                predicate: part.clone(),
-                                subtree_edges: subtree_edges.clone(),
-                            });
-                        }
-                    }
-                }
+        for (residual, parts) in residuals {
+            if parts.iter().all(safe_filter) {
                 filters.extend(parts);
-            } else if from_root {
+            } else if residual.from_root && groups.len() > 1 {
                 // Preserve short circuiting and evaluate on exactly the original matches.
-                final_filter = Some(predicate);
+                final_filter = Some(residual.predicate);
             } else {
                 return abandon(orig_plan, "fallible join expression");
             }
         }
-        let original_edges = if bridges.is_empty() {
-            Vec::new()
-        } else {
-            edges.clone()
-        };
-        let groups = components(leaf_refs.len(), edges);
-        if cx.admission && groups.len() > 1 {
-            return abandon(orig_plan, "disconnected equijoin graph");
-        }
-        if groups.len() == 1 && final_filter.is_some() {
-            return abandon(orig_plan, "fallible join expression");
-        }
-        (groups, original_edges)
+        groups
     };
     let component_count = groups.len();
     let disconnected = component_count > 1;
@@ -1212,6 +1321,22 @@ fn reorder_component(
                 .unwrap_or_else(|| key.clone())
         })
         .collect();
+    let mut component_of = Vec::new();
+    if disconnected && !bridges.is_empty() {
+        component_of.resize(leaf_refs.len(), 0);
+        for (group, (indices, _)) in groups.iter().enumerate() {
+            for &i in indices {
+                component_of[i] = group;
+            }
+        }
+        // Original tree costs see the projected names, candidate costs see
+        // their sources. Aliases were collected from the inside out.
+        for (alias, source) in aliases {
+            if let Some(&owner) = owners.get(&source) {
+                owners.insert(alias, owner);
+            }
+        }
+    }
     let mut plans = Vec::with_capacity(groups.len());
     for (indices, edges) in groups {
         let mut leaves = indices
@@ -1263,26 +1388,52 @@ fn reorder_component(
         };
     }
     if disconnected || !bridges.is_empty() {
-        if bridges.iter().any(|bridge| {
-            bridge.delayed_across_unknown_key(&plan, &original_edges, &leaf_refs, stats, cte_plans)
-        }) {
+        let cheaper = |scope: Option<&HashSet<ColumnKey>>| {
+            let work = |p| join_plan_cost(p, stats, cte_plans, cte_ests, scope).map(|c| c.work);
+            let (Some(original), Some(candidate)) = (work(&orig_plan), work(&plan)) else {
+                return false;
+            };
+            let accepted = candidate < original;
+            let region = if scope.is_some() { "bridge" } else { "join" };
             cx.report(|out| {
-                writeln!(out, "join retained reason=unknown bridge multiplicity").unwrap()
+                writeln!(
+                    out,
+                    "{region} work original={original} candidate={candidate} accepted={accepted}"
+                )
+                .unwrap()
             });
-            return Ok(Transformed::no(orig_plan));
+            accepted
+        };
+        let mut priced = HashSet::new();
+        for bridge in &bridges {
+            let delayed = match bridge.delayed(&plan, &owners, stats, cte_plans) {
+                Ok(delayed) => delayed,
+                Err(reason) => return abandon(orig_plan, reason),
+            };
+            if disconnected && delayed {
+                // Savings on unrelated products cannot justify a more expensive
+                // delay. Compare only the components referenced by this bridge.
+                let mut groups = bridge
+                    .refs
+                    .iter()
+                    .filter_map(|key| owners.get(key).map(|&i| component_of[i]))
+                    .collect::<Vec<_>>();
+                groups.sort_unstable();
+                groups.dedup();
+                if groups.len() < component_count && priced.insert(groups.clone()) {
+                    let keys = owners
+                        .iter()
+                        .filter(|&(_, &leaf)| groups.contains(&component_of[leaf]))
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    if !cheaper(Some(&keys)) {
+                        return abandon(orig_plan, "bridge cost");
+                    }
+                }
+            }
         }
-        let original = join_plan_cost(&orig_plan, stats, cte_plans, cte_ests).work;
-        let candidate = join_plan_cost(&plan, stats, cte_plans, cte_ests).work;
-        let cheaper = candidate < original;
-        cx.report(|out| {
-            writeln!(
-                out,
-                "join work original={original} candidate={candidate} accepted={cheaper}"
-            )
-            .unwrap()
-        });
-        if !cheaper {
-            return Ok(Transformed::no(orig_plan));
+        if !cheaper(None) {
+            return abandon(orig_plan, "join cost");
         }
     }
     if disconnected {
