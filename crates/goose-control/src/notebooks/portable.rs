@@ -198,5 +198,6 @@ pub(super) fn delete_notebook(dir: &Path, name: &str) -> exn::Result<(), Control
         ));
     }
     std::fs::remove_file(&target)
-        .map_err(|e| ControlError::internal(format!("Failed to delete notebook '{name}': {e}")))
+        .map_err(|e| ControlError::internal(format!("Failed to delete notebook '{name}': {e}")))?;
+    Ok(())
 }
