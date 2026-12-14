@@ -253,6 +253,7 @@ jobs:
         if: ${{ needs.changes.outputs.code == 'true' }}
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked -p goose-cli -p goose-dataframe
           ./target/debug/goose.exe --version
           $out = ./target/debug/goose.exe sql --format jsonl "SELECT 42 AS answer"
@@ -266,6 +267,7 @@ jobs:
           GOOSE_LIB_PATH: ${{ github.workspace }}\target\debug\goose_dataframe.dll
           GOOSE_WHEEL_PLAT_NAME: win_amd64
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           uv build --wheel --out-dir "$env:RUNNER_TEMP\wheels" python
           $wheel = (Get-ChildItem "$env:RUNNER_TEMP\wheels\*.whl" | Select-Object -First 1).FullName
           python -I scripts/verify-python-package.py "$wheel"
