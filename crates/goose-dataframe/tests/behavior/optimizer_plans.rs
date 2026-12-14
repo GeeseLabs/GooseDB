@@ -109,3 +109,50 @@ fn explain_reuses_cte_labels_across_definitions_and_references() {
         assert!(first.contains(label), "{label} missing from {first}");
     }
 }
+
+#[test]
+fn explain_physical_limits_and_residual_join_filter() {
+    let mut ctx = SessionContext::new();
+    let rows = ctx
+        .fixture_query("SELECT * FROM (VALUES (1, 3), (2, 4), (1, 5)) t(k, v)")
+        .unwrap();
+    ctx.register_memory("pairs", rows.schema(), rows.collect().unwrap());
+    let explain = |sql: &str| ctx.fixture_query(sql).unwrap().explain().unwrap();
+
+    let plan = explain("SELECT * FROM pairs LIMIT 2");
+    assert!(plan.contains("LimitExec: skip=0, fetch=2"), "{plan}");
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("MorselScanExec: pairs") && line.ends_with(", limit=2")),
+        "{plan}"
+    );
+
+    let plan = explain("SELECT * FROM pairs a LEFT JOIN pairs b ON a.k = b.k AND a.v < b.v");
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("HashJoinExec (Left):")
+                && line.contains(", filter=")
+                && line.contains(" < ")),
+        "{plan}"
+    );
+
+    let window = "SELECT RANK() OVER (PARTITION BY k ORDER BY v) AS r FROM pairs";
+    for (sql, limit) in [
+        (window.to_owned(), None),
+        (
+            format!("SELECT * FROM ({window}) t WHERE r <= 2"),
+            Some("2"),
+        ),
+    ] {
+        let plan = explain(&sql);
+        let line = plan
+            .lines()
+            .find(|line| line.contains("WindowExec:"))
+            .expect(&plan);
+        assert_eq!(
+            line.split_once(", partition_limit=").map(|(_, n)| n),
+            limit,
+            "{plan}"
+        );
+    }
+}

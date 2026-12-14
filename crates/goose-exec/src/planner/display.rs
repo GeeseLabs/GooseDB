@@ -44,7 +44,17 @@ impl PhysicalPlan {
                     }
                     None => "projection=[*]".to_string(),
                 };
-                let _ = writeln!(out, "{pad}MorselScanExec: {} {proj}", spec.table_name);
+                let _ = write!(out, "{pad}MorselScanExec: {} {proj}", spec.table_name);
+                if !spec.filters.is_empty() {
+                    let _ = write!(out, ", filters=[{}]", join_display(&spec.filters));
+                }
+                if !spec.key_sets.is_empty() {
+                    let _ = write!(out, ", key_sets={}", spec.key_sets.len());
+                }
+                if let Some(limit) = spec.limit {
+                    let _ = write!(out, ", limit={limit}");
+                }
+                out.push('\n');
             }
             PhysicalPlan::OrderedProducer { .. } => {
                 let _ = writeln!(out, "{pad}OrderedProducerExec");
@@ -88,6 +98,7 @@ impl PhysicalPlan {
                 build_side,
                 join_type,
                 on,
+                filter,
                 null_equals_null,
                 output_projection,
                 ..
@@ -111,7 +122,7 @@ impl PhysicalPlan {
                     None => String::new(),
                 };
                 let side = match build_side {
-                    BuildSide::Right => "",
+                    BuildSide::Right => ", build=right",
                     BuildSide::Left(LeftBuild::Membership { .. })
                         if *join_type == JoinType::Inner =>
                     {
@@ -122,11 +133,15 @@ impl PhysicalPlan {
                     }
                     BuildSide::Left(LeftBuild::Witness(_)) => ", build=left (witness)",
                 };
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "{pad}HashJoinExec ({join_type}): on=[{}]{proj_note}{side}",
+                    "{pad}HashJoinExec ({join_type}): on=[{}]",
                     ons.join(", ")
                 );
+                if let Some(filter) = filter {
+                    let _ = write!(out, ", filter={filter}");
+                }
+                let _ = writeln!(out, "{proj_note}{side}");
             }
             PhysicalPlan::AsofJoin {
                 join_type,
@@ -157,7 +172,11 @@ impl PhysicalPlan {
                 );
             }
             PhysicalPlan::Limit { skip, fetch, .. } => {
-                let _ = writeln!(out, "{pad}LimitExec: skip={skip}, fetch={fetch:?}");
+                let _ = write!(out, "{pad}LimitExec: skip={skip}");
+                if let Some(fetch) = fetch {
+                    let _ = write!(out, ", fetch={fetch}");
+                }
+                out.push('\n');
             }
             PhysicalPlan::Distinct { .. } => {
                 let _ = writeln!(out, "{pad}DistinctExec");
@@ -206,10 +225,11 @@ impl PhysicalPlan {
                 } else {
                     "WindowExec"
                 };
-                let _ = writeln!(
-                    out,
-                    "{pad}{kind}: [{exprs}], partition_limit={partition_limit:?}"
-                );
+                let _ = write!(out, "{pad}{kind}: [{exprs}]");
+                if let Some(limit) = partition_limit {
+                    let _ = write!(out, ", partition_limit={limit}");
+                }
+                out.push('\n');
             }
             PhysicalPlan::WithCtes { ctes, body } => {
                 let _ = writeln!(out, "{pad}WithCtesExec");

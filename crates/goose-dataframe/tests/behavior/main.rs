@@ -16,6 +16,7 @@ mod comparison_semantics;
 mod distributed_plan_golden;
 mod dynamic_pivot;
 mod optimizer_plans;
+mod real_stats_plans;
 #[path = "../common/rows.rs"]
 mod rows;
 #[path = "../../../goose-test-utils/src/sql_fixture.rs"]
