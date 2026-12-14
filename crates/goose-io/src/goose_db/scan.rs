@@ -218,7 +218,7 @@ fn extract_ordered_i128_bounds(
     any.then_some((lo, hi))
 }
 
-/// Native table scan over a committed local or remote zero-copy FlatBuffers catalog snapshot.
+/// Native table scan over a committed local or remote rkyv catalog snapshot.
 pub struct GooseTableSource {
     pub(super) name: String,
     pub(super) table_name: String,

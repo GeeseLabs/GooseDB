@@ -402,12 +402,12 @@ impl GooseDb {
         Self::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
     }
 
-    /// Format version recorded in this database's committed superblock (`1`).
+    /// Format version recorded in this database's committed superblock (`2`).
     pub fn format_version(&self) -> u16 {
         self.root.version
     }
 
-    /// Uncompressed FlatBuffers catalog bytes across the active catalog segment chain.
+    /// Uncompressed rkyv catalog bytes across the active catalog segment chain.
     pub fn catalog_uncompressed_bytes(&self) -> u64 {
         self.chain.uncompressed_bytes
     }
