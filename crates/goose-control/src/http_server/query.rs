@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use fastant::Instant;
@@ -27,6 +28,7 @@ use super::request_timeout_ms;
 use super::spawn_checked;
 use crate::ControlError;
 use crate::ControlPlane;
+use crate::JobLimits;
 use crate::JobRecord;
 use crate::JobRequest;
 use crate::JobState;
@@ -59,7 +61,7 @@ pub(super) fn manifest(control: &ControlPlane) -> HttpOut {
         200,
         &json!({
             "service": "GooseDB", "version": env!("CARGO_PKG_VERSION"), "dialect": "goose",
-            "read_only": options.read_only,
+            "read_only": options.read_only, "dry_run": true,
             "endpoints": {
                 "query": "POST /api/v1/query", "jobs": "POST /api/v1/jobs",
                 "tables": "GET /api/v1/tables", "describe": "GET /api/v1/tables/{name}",
@@ -196,8 +198,16 @@ enum Include {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct QueryOptions {
+struct QueryRequest {
     sql: String,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    params: BTreeMap<String, Value>,
+    #[serde(default, deserialize_with = "crate::jobs::job_workspace")]
+    workspace: Option<goose_io::workspace::WorkspaceSpec>,
+    #[serde(default)]
+    limits: JobLimits,
     wait_ms: Option<u64>,
     max_rows: Option<usize>,
     #[serde(default)]
@@ -219,11 +229,67 @@ async fn execute(
     control: &ControlPlane,
     started: Instant,
 ) -> exn::Result<HttpOut, ControlError> {
-    let options: QueryOptions = serde_json::from_slice(&req.body)
+    let options: QueryRequest = serde_json::from_slice(&req.body)
         .map_err(|e| ControlError::invalid_sql(format!("Invalid query request: {e}")))?;
     let limit = page_limit(options.max_rows);
-    let mut request = JobRequest::sql(options.sql);
-    request.limits.timeout_ms = request_timeout_ms(req, None);
+    let mut request = JobRequest {
+        sql: options.sql,
+        params: options.params,
+        workspace: options.workspace,
+        limits: options.limits,
+        ..Default::default()
+    };
+    request.limits.timeout_ms = request_timeout_ms(req, request.limits.timeout_ms);
+    let ctrl = control.clone();
+    if options.dry_run {
+        return spawn_checked("Query planning failed", move || {
+            let preview = ctrl.jobs.dry_run(&ctrl, request)?;
+            let schema: Vec<_> = crate::catalog::schema_to_field_dtos(&preview.schema)
+                .iter()
+                .map(|field| json!({"name": field.name, "type": sql_type(&field.data_type)}))
+                .collect();
+            let build = |summary: &str| {
+                HttpOut::json(
+                    200,
+                    &json!({
+                        "dry_run": true, "schema": schema, "read_only": preview.read_only,
+                        "estimated_scan_bytes": preview.bytes, "estimated_rows": preview.rows,
+                        "plan_summary": summary
+                    }),
+                )
+            };
+            let response = build(&preview.summary);
+            if response.body.len() <= MAX_PAGE_BYTES {
+                return Ok(response);
+            }
+            let empty = build("");
+            if empty.body.len() > MAX_PAGE_BYTES {
+                exn::bail!(ControlError::invalid_sql(
+                    "Query schema exceeds the page limit"
+                ));
+            }
+            let mut lo = 0usize;
+            let mut hi = preview.summary.len();
+            let mut best = empty;
+            while lo < hi {
+                let mid = preview
+                    .summary
+                    .floor_char_boundary(lo + (hi - lo).div_ceil(2));
+                if mid == lo {
+                    break;
+                }
+                let candidate = build(preview.summary[..mid].trim_end());
+                if candidate.body.len() <= MAX_PAGE_BYTES {
+                    best = candidate;
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            Ok(best)
+        })
+        .await;
+    }
     let wait_ms = request
         .limits
         .timeout_ms
@@ -231,7 +297,6 @@ async fn execute(
         .chain(control.jobs.options.default_timeout_ms)
         .chain(control.principal.quota.max_timeout_ms)
         .fold(options.wait_ms.unwrap_or(5_000).min(30_000), u64::min);
-    let ctrl = control.clone();
     let mut job = spawn_checked("Query submission failed", move || {
         ctrl.jobs.submit(ctrl.clone(), request)
     })

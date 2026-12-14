@@ -21,7 +21,6 @@ impl ControlPlane {
         statement: goose_sql::ContextStatement,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<(goose_dataframe::SqlOutput, usize, bool), ControlError> {
-        use goose_dataframe::context::OptimizeOptions;
         use goose_dataframe::context::optimize_output;
 
         let goose_sql::ContextStatement::Optimize {
@@ -41,18 +40,8 @@ impl ControlPlane {
             return Ok((output, 0, committed));
         };
         let schema = statement.result_schema();
-        if let Some(goose_sql::ContextTarget::Name(parts)) = target
-            && let Some(record) = self.catalog.get_table(&parts.join("."))
-        {
-            validate_optimize_record(&record)?;
-        }
-        let target = self
-            .catalog
-            .read_session()
-            .resolve_optimize_location(kind, target.as_ref())
-            .map_err(ControlError::from_dataframe)?;
-        let options =
-            OptimizeOptions::from_sql(options.clone()).map_err(ControlError::from_dataframe)?;
+        let (target, options) =
+            Self::plan_optimize(&self.catalog.read_state(), kind, target.as_ref(), options)?;
         let counts = self.run_optimize(&target, &options, cancel)?;
         let workers_used = counts.workers_used;
         let committed = counts.committed;
@@ -64,6 +53,27 @@ impl ControlPlane {
         optimize_output(schema, &target.location, kind, counts, options.dry_run)
             .map(|output| (output, workers_used, committed))
             .map_err(ControlError::from_dataframe)
+    }
+
+    pub(super) fn plan_optimize(
+        state: &catalog::CatalogState,
+        kind: goose_sql::OptimizeKind,
+        target: Option<&goose_sql::ContextTarget>,
+        options: &goose_sql::ContextOptions,
+    ) -> exn::Result<(goose_dataframe::context::OptimizeLocation, OptimizeOptions), ControlError>
+    {
+        if let Some(goose_sql::ContextTarget::Name(parts)) = target
+            && let Some(record) = state.table_record(&parts.join("."))
+        {
+            validate_optimize_record(&record)?;
+        }
+        let target = state
+            .session
+            .resolve_optimize_location(kind, target)
+            .map_err(ControlError::from_dataframe)?;
+        let options =
+            OptimizeOptions::from_sql(options.clone()).map_err(ControlError::from_dataframe)?;
+        Ok((target, options))
     }
 
     /// Maintains a visible writable table using the same executor as SQL OPTIMIZE.
@@ -165,6 +175,30 @@ impl ControlPlane {
         result
     }
 
+    pub(super) fn validate_purge(
+        &self,
+        state: &catalog::CatalogState,
+        statement: &SqlStatement,
+    ) -> exn::Result<(), ControlError> {
+        if let SqlStatement::DropTable {
+            name, purge: true, ..
+        } = statement
+            && let Some(record) = state.table_record(name)
+            && state.session.owns_storage_directory(&record.name)
+            && self
+                .warehouse_location
+                .iter()
+                .map(String::as_str)
+                .chain(self.warehouse_dir.iter().filter_map(|path| path.to_str()))
+                .any(|root| goose_io::same_storage_location(root, &record.location))
+        {
+            exn::bail!(ControlError::invalid_sql(
+                "Refusing to purge the warehouse root"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn execute_direct_statement(
         &self,
         query_id: &str,
@@ -200,22 +234,7 @@ impl ControlPlane {
                     SqlStatement::DescribeTable { .. } => "DescribeTable",
                     _ => "NoOp",
                 };
-                if let SqlStatement::DropTable {
-                    name, purge: true, ..
-                } = &direct
-                    && let Some(record) = state.table_record(name)
-                    && state.session.owns_storage_directory(&record.name)
-                    && self
-                        .warehouse_location
-                        .iter()
-                        .map(String::as_str)
-                        .chain(self.warehouse_dir.iter().filter_map(|path| path.to_str()))
-                        .any(|root| goose_io::same_storage_location(root, &record.location))
-                {
-                    exn::bail!(ControlError::invalid_sql(
-                        "Refusing to purge the warehouse root"
-                    ));
-                }
+                self.validate_purge(&state, &direct)?;
                 let output = state
                     .session
                     .execute_direct_ddl_or_metadata(direct, |_| None)

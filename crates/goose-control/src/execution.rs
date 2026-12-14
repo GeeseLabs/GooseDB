@@ -642,24 +642,7 @@ impl ControlPlane {
         max_scan_bytes: Option<u64>,
         evicted_workers: &std::cell::Cell<usize>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
-        let tables = self.prepare_sample_load(spec)?;
-        for table in &tables {
-            if table.sink.format != SinkFormat::Memory {
-                self.check_output(
-                    &self.catalog.read_session(),
-                    table.sink.table_name.as_deref(),
-                    &table.sink.target_path,
-                )?;
-                self.validate_durable_output(&table.sink.target_path)?;
-            }
-        }
-        if self.mode == "serve"
-            && tables
-                .iter()
-                .any(|t| t.sink.format == goose_ir::SinkFormat::Memory)
-        {
-            exn::bail!(stateless_temp_error());
-        }
+        let tables = self.prepare_sample_load(&self.catalog.read_state(), spec)?;
         // Admission treats the procedure as direct SQL. Lease warm workers for its sink plans
         // when a pool is configured and no workers were assigned to the outer statement.
         let lease = (self.cluster.pool.get().is_some()
@@ -1349,7 +1332,7 @@ impl ControlPlane {
     }
 }
 
-fn stateless_temp_error() -> ControlError {
+pub(super) fn stateless_temp_error() -> ControlError {
     ControlError::invalid_sql(
         "Stateless HTTP serve does not persist temporary tables across requests. Use a WITH CTE or write to a mounted .goose or Iceberg table",
     )

@@ -49,6 +49,7 @@ use crate::QueryExecutionResponse;
 use crate::RboTraceDto;
 use crate::RoutingMode;
 use crate::now_epoch_ms;
+use crate::planning::QueryPreview;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -194,7 +195,7 @@ fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 
-fn job_workspace<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn job_workspace<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<goose_io::workspace::WorkspaceSpec>, D::Error> {
     Option::<Value>::deserialize(deserializer)?
@@ -1623,16 +1624,11 @@ impl JobManager {
         }
         Ok(())
     }
-    pub fn submit(
-        self: &Arc<Self>,
-        control: ControlPlane,
-        req: JobRequest,
-    ) -> exn::Result<JobRecord, ControlError> {
-        let _context = control.global.enter();
-        let mut req = req;
-        if control.tenant.is_some() || req.tenant.is_default() {
-            req.tenant = control.tenant();
-        }
+    fn check_request<'a>(
+        &self,
+        control: &ControlPlane,
+        req: &'a JobRequest,
+    ) -> exn::Result<(goose_sql::BoundSql<'a>, Vec<bool>), ControlError> {
         let bound = bind_params_mapped(&req.sql, &req.params)?;
         let statements = bound.statements();
         if statements.is_empty() {
@@ -1675,44 +1671,105 @@ impl JobManager {
             if !scopes.contains(required) {
                 return Err(ControlError::access_denied(format!("Requires {required}")).into());
             }
-            checks.push((statement, read_only));
+            checks.push(read_only);
         }
         if let Some(spec) = &req.workspace {
             control.authorize_workspace(spec)?;
+        }
+        Ok((bound, checks))
+    }
+
+    fn session_for_request(control: &ControlPlane, req: &mut JobRequest) -> ControlPlane {
+        if control.tenant.is_some() || req.tenant.is_default() {
+            req.tenant = control.tenant();
         }
         let quota = &control.principal.quota;
         req.limits.timeout_ms = ceiling(req.limits.timeout_ms, quota.max_timeout_ms);
         req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, quota.max_scan_bytes);
         req.limits.memory_limit = ceiling(req.limits.memory_limit, quota.max_memory_bytes);
-        let capture_final_read = !stream && checks.last().is_some_and(|(_, read_only)| *read_only);
-        let control = control.session_overlay_with_tenant(req.tenant.clone());
+        control.session_overlay_with_tenant(req.tenant.clone())
+    }
+
+    fn configure_session(
+        &self,
+        control: &ControlPlane,
+        req: &JobRequest,
+    ) -> exn::Result<(), ControlError> {
+        if let Some(spec) = req.workspace.as_ref() {
+            control
+                .apply_workspace(spec, goose_io::workspace::WorkspacePosture::RemoteUntrusted)?;
+        }
+        if let Some(mode) = req.stage_execution_mode {
+            control
+                .catalog
+                .write_state()
+                .session
+                .set_stage_execution_mode(mode);
+        }
+        if let Some(memory) = req.limits.memory_limit {
+            control
+                .catalog
+                .write_state()
+                .session
+                .clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
+        }
+        self.bind_job_inputs(control, req)
+    }
+
+    pub(crate) fn dry_run(
+        &self,
+        control: &ControlPlane,
+        mut req: JobRequest,
+    ) -> exn::Result<QueryPreview, ControlError> {
+        let _context = control.global.enter();
+        let _tenant = control.enter_tenant();
+        let _limits = control.enter_inspection_limits(req.limits.timeout_ms);
+        let deadline = goose_vector::QueryDeadline::current();
+        if deadline.remaining_ms() == Some(0) {
+            exn::bail!(StopReason::Timeout.error());
+        }
+        let control = Self::session_for_request(control, &mut req);
+        let (bound, checks) = self.check_request(&control, &req)?;
+        let budget = goose_vector::ScanByteBudget::tracked(ceiling(
+            req.limits.max_scan_bytes,
+            self.options.default_max_scan_bytes,
+        ));
+        budget
+            .set_read_limits(
+                control.query_read_limits(req.workspace.as_ref(), req.limits.max_inflight_reads)?,
+            )
+            .map_err(ControlError::from_io)?;
+        let _scan = budget.enter();
+        self.configure_session(&control, &req)?;
+        let mut preview = QueryPreview {
+            read_only: !checks.contains(&false),
+            bytes: Some(0),
+            ..Default::default()
+        };
+        control.check_job_script(&bound, Some(&mut preview))?;
+        if deadline.remaining_ms() == Some(0) {
+            exn::bail!(StopReason::Timeout.error());
+        }
+        Ok(preview)
+    }
+
+    pub fn submit(
+        self: &Arc<Self>,
+        control: ControlPlane,
+        mut req: JobRequest,
+    ) -> exn::Result<JobRecord, ControlError> {
+        let _context = control.global.enter();
+        let control = Self::session_for_request(&control, &mut req);
+        let (bound, checks) = self.check_request(&control, &req)?;
+        let capture_final_read =
+            req.result_mode.as_deref() != Some("stream_arrow") && checks.last() == Some(&true);
         let (r, reservation) = self.reserve(&control, &req, |job| {
             let control = control.clone();
-            if let Some(spec) = req.workspace.as_ref() {
-                control.apply_workspace(
-                    spec,
-                    goose_io::workspace::WorkspacePosture::RemoteUntrusted,
-                )?;
-            }
-            if let Some(mode) = req.stage_execution_mode {
-                control
-                    .catalog
-                    .write_state()
-                    .session
-                    .set_stage_execution_mode(mode);
-            }
-            if let Some(memory) = req.limits.memory_limit {
-                control
-                    .catalog
-                    .write_state()
-                    .session
-                    .clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
-            }
-            self.bind_job_inputs(&control, &req)?;
-            if checks.len() > 1 && checks.iter().any(|(_, read_only)| !read_only) {
-                control.check_job_script(&bound, &statements)?;
+            self.configure_session(&control, &req)?;
+            if checks.len() > 1 && checks.contains(&false) {
+                control.check_job_script(&bound, None)?;
             } else {
-                for (statement, read_only) in checks {
+                for ((_, statement), read_only) in bound.statements().into_iter().zip(checks) {
                     control.check_job_statement(statement, read_only)?;
                 }
             }

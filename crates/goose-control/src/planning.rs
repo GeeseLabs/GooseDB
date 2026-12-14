@@ -245,6 +245,131 @@ pub(super) enum PlanCapture {
     Trace,
 }
 
+#[derive(Default)]
+pub(crate) struct QueryPreview {
+    pub schema: Schema,
+    pub read_only: bool,
+    pub bytes: Option<u64>,
+    pub known_bytes: u128,
+    pub rows: Option<u64>,
+    pub summary: String,
+}
+
+impl QueryPreview {
+    fn inspect(
+        &mut self,
+        control: &ControlPlane,
+        state: &CatalogState,
+        statement: &SqlStatement,
+    ) -> exn::Result<(), ControlError> {
+        let session = &state.session;
+        self.schema = session
+            .describe_statement_schema(statement)
+            .map_err(ControlError::from_dataframe)?;
+        self.rows = None;
+        let label = match statement {
+            SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } => {
+                let optimized = session
+                    .optimize_logical(plan)
+                    .map_err(ControlError::from_dataframe)?;
+                let catalog = control.catalog_for_plan(session, &optimized, true)?;
+                let physical =
+                    PhysicalPlanner::new_with_stats(session.config(), &catalog, Some(session))
+                        .plan(&optimized)
+                        .map_err(ControlError::from_exec)?;
+                let bytes = crate::cluster::estimate_logical_scan_bytes_with_stats(
+                    &optimized,
+                    &catalog,
+                    Some(session),
+                );
+                self.known_bytes = self.known_bytes.saturating_add(u128::from(bytes));
+                if let Some(cap) = goose_vector::ScanByteBudget::current()
+                    .remaining()
+                    .filter(|&cap| self.known_bytes > u128::from(cap))
+                {
+                    exn::bail!(ControlError::invalid_sql(format!(
+                        "Estimated scan of {} bytes exceeds max_scan_bytes {cap}",
+                        self.known_bytes
+                    )));
+                }
+                self.bytes = self
+                    .bytes
+                    .and_then(|_| u64::try_from(self.known_bytes).ok());
+                if matches!(statement, SqlStatement::Explain { .. }) {
+                    // Materialized jobs expose the plan as one text row.
+                    self.schema = Schema::new(vec![goose_ir::Field::new(
+                        "plan",
+                        goose_ir::DataType::Utf8,
+                        false,
+                    )]);
+                    self.rows = Some(1);
+                } else {
+                    let estimate = goose_ir::stats::cardinality::estimate_with_evidence(
+                        &optimized,
+                        Some(session),
+                        &Default::default(),
+                        |_| None,
+                    );
+                    let rounded = estimate.output.costing_value().round();
+                    self.rows = (!estimate.uses_default()
+                        && rounded.is_finite()
+                        && (0.0..18_446_744_073_709_551_616.0_f64).contains(&rounded))
+                    .then_some(rounded as u64);
+                }
+                const MAX_SUMMARY_BYTES: usize = 4096;
+                let tree = goose_io::redact_uri_in_text(&physical.display_tree());
+                self.summary = tree[..tree.floor_char_boundary(MAX_SUMMARY_BYTES)]
+                    .trim_end()
+                    .to_owned();
+                return Ok(());
+            }
+            SqlStatement::LoadSample(spec) => {
+                control.prepare_sample_load(state, spec)?;
+                self.bytes = None;
+                "LoadSample"
+            }
+            SqlStatement::Context(command) => {
+                self.bytes = None;
+                match command.as_ref() {
+                    ContextStatement::Optimize {
+                        kind,
+                        target,
+                        options,
+                    } => {
+                        let (target, _) =
+                            ControlPlane::plan_optimize(state, *kind, target.as_ref(), options)?;
+                        control.check_location(session, &target.location, TableAccess::Write)?;
+                        control.validate_durable_output(&target.location)?;
+                        "Optimize"
+                    }
+                    ContextStatement::RegisterTable { name, .. } => {
+                        session
+                            .plan_registration(name)
+                            .map_err(ControlError::from_dataframe)?;
+                        "RegisterTable"
+                    }
+                    ContextStatement::ShowDatabases => "ShowDatabases",
+                    ContextStatement::ShowSchemas { .. } => "ShowSchemas",
+                    ContextStatement::ShowTablesFrom { .. } => "ShowTables",
+                }
+            }
+            SqlStatement::ShowTables => "ShowTables",
+            SqlStatement::DescribeTable { .. } => "DescribeTable",
+            SqlStatement::CreateTable { .. } => "CreateTable",
+            SqlStatement::DropTable { .. } => {
+                control.validate_purge(state, statement)?;
+                "DropTable"
+            }
+            SqlStatement::NoOp { .. } => "NoOp",
+            SqlStatement::DynamicPivot(_) => exn::bail!(ControlError::invalid_sql(
+                "Dynamic PIVOT requires execution"
+            )),
+        };
+        self.summary = label.into();
+        Ok(())
+    }
+}
+
 pub(super) struct PreparedSql {
     pub(super) admission_trace: Option<goose_optimizer::JoinTrace>,
     pub(super) discovery_snapshot: Option<Arc<CatalogState>>,
@@ -589,16 +714,20 @@ impl ControlPlane {
     pub(crate) fn check_job_script(
         &self,
         bound: &goose_sql::BoundSql<'_>,
-        statements: &[(usize, &str)],
+        mut result: Option<&mut QueryPreview>,
     ) -> exn::Result<(), ControlError> {
         let state = self.catalog.read_state();
         let mut preview = CatalogState {
-            session: state.session.fork(),
+            session: state.session.fork_for_inspection(),
             registrations: state.registrations.clone(),
             adhoc_epoch: state.adhoc_epoch,
         };
         drop(state);
-        for &(offset, sql) in statements {
+        for (offset, sql) in bound.statements() {
+            if result.is_some() && goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+            {
+                exn::bail!(ControlError::timeout("Query planning timed out"));
+            }
             self.validate_stateless_sql(sql)?;
             let provider = self.schema_provider(&preview, PivotDiscovery::Reject);
             let statement =
@@ -613,6 +742,11 @@ impl ControlPlane {
                 .session
                 .validate_statement_location(&statement)
                 .map_err(ControlError::from_dataframe)?;
+            if let Some(result) = &mut result {
+                result
+                    .inspect(self, &preview, &statement)
+                    .map_err(|e| ControlError::in_script(e, bound, offset))?;
+            }
             let created = match statement {
                 SqlStatement::CreateTable {
                     name,
@@ -802,14 +936,32 @@ impl ControlPlane {
 
     pub(super) fn prepare_sample_load(
         &self,
+        state: &CatalogState,
         spec: &goose_sql::SampleLoadSpec,
     ) -> exn::Result<Vec<goose_dataframe::SampleLoadTable>, ControlError> {
-        let state = self.catalog.read_state();
-        let provider = self.schema_provider(&state, PivotDiscovery::Reject);
-        state
+        let provider = self.schema_provider(state, PivotDiscovery::Reject);
+        let tables = state
             .session
             .plan_sample_load(spec, &provider)
-            .map_err(ControlError::from_dataframe)
+            .map_err(ControlError::from_dataframe)?;
+        for table in &tables {
+            if table.sink.format != SinkFormat::Memory {
+                self.check_output(
+                    &state.session,
+                    table.sink.table_name.as_deref(),
+                    &table.sink.target_path,
+                )?;
+                self.validate_durable_output(&table.sink.target_path)?;
+            }
+        }
+        if self.mode == "serve"
+            && tables
+                .iter()
+                .any(|t| t.sink.format == goose_ir::SinkFormat::Memory)
+        {
+            exn::bail!(crate::execution::stateless_temp_error());
+        }
+        Ok(tables)
     }
 
     pub(super) fn prepare_logical_plan(
