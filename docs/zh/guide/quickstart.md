@@ -7,6 +7,14 @@ description: 用 Python 或命令行查询内置样例，读写 Parquet 和 Iceb
 
 选择 Python 或命令行，在空目录里查询内置样例，再读写本地文件。要把查询交给另一个进程，可以直接看[从本地到集群](/zh/guide/local-to-cluster)。本文末尾的 Docker Compose 示例需要仓库源码。
 
+::: tip 使用编程 Agent？
+直接把下面这句话发给 Claude Code、Codex、Cursor 或任意 AI Agent：
+
+`阅读 https://goosedb.org/skill.md，为当前环境安装并配置 GooseDB。`
+
+托管的 [Agent Skill（`skill.md`）](https://goosedb.org/skill.md) 会引导 Agent 安装 `pygoose` 或 `goose` CLI、按需持久化安装 Skill，并使用面向 Agent 的 `--format jsonl` 与异步作业工作流。
+:::
+
 ## 1. 用 Python 查询五个地区
 
 在空目录中使用 Python 3.10+ 安装[适合当前平台的预编译包](/zh/guide/installation)。原生引擎已随包提供。已有虚拟环境时可跳过前两行。
@@ -81,7 +89,13 @@ with pygoose.connect() as db:
 
 ## 2. 命令行与 REPL 快速上手（`goose`）
 
-`goose` 单体可执行文件集成了非交互式 SQL 执行、终端 REPL 与集群服务功能。请先参考[安装与构建](/zh/guide/installation)从源码编译 `goose` 并加入 `PATH`，随后在任意新的空文件目录中运行以下命令：
+`goose` 单体可执行文件集成了非交互式 SQL 执行、终端 REPL 与集群服务功能。在 Linux（`x86_64`/`aarch64`，`glibc >= 2.28`）或 macOS Apple Silicon 上可用一条命令安装预编译二进制（也可参考[安装与构建](/zh/guide/installation)从源码编译）：
+
+```sh
+curl -fsSL https://goosedb.org/install.sh | sh
+```
+
+随后在任意新的空目录中运行以下命令：
 
 ```sh
 mkdir goosedb-cli-demo && cd goosedb-cli-demo
@@ -99,9 +113,9 @@ goose "SELECT side, COUNT(*) AS fills, AVG(price) AS avg_px FROM read_json('./tr
 # 3. 从标准输入流式读取 CSV 并以 JSON Lines 格式输出
 printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
 
-# 4. 创建或打开持久化单文件 .goose 数据库
-goose app.goose -c "CREATE TABLE daily_events AS SELECT id, NOW() AS ts FROM range(1000) AS t(id)"
-goose app.goose "SELECT COUNT(*) AS rows, MIN(id) AS min_id, MAX(id) AS max_id FROM daily_events"
+# 4. 创建并查询本地 Apache Iceberg v3 表
+goose "CREATE TABLE cli_orders USING ICEBERG LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
+goose "SELECT o_orderpriority, COUNT(*) AS orders FROM read_iceberg('./cli_orders_iceberg') GROUP BY 1 ORDER BY 1"
 ```
 
 在终端不带查询参数运行 `goose sql` 即可进入交互式 REPL（自动发现当前文件目录下的 `Goosefile`）：

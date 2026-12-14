@@ -17,17 +17,106 @@ const props = withDefaults(
 
 const isZh = computed(() => props.lang === 'zh')
 
-const installCmd = 'pip install pygoose'
+interface QuickStartOption {
+  id: 'python' | 'cli' | 'agent' | 'live'
+  label: string
+  prompt: string
+  isAgent?: boolean
+  cmd: string
+  hint: string
+  links?: { text: string; href: string; external?: boolean }[]
+}
+
+const quickStartOptions = computed<QuickStartOption[]>(() => [
+  {
+    id: 'python',
+    label: 'Python',
+    prompt: '$',
+    cmd: 'pip install pygoose',
+    hint: isZh.value
+      ? 'Python 3.10+ · 零依赖 · 内置原生引擎'
+      : 'Python 3.10+ · zero deps · native engine',
+    links: [
+      { text: 'PyPI ↗', href: 'https://pypi.org/project/pygoose/', external: true },
+    ],
+  },
+  {
+    id: 'cli',
+    label: 'CLI',
+    prompt: '$',
+    cmd: 'curl -fsSL https://goosedb.org/install.sh | sh',
+    hint: isZh.value
+      ? 'Linux / macOS Apple Silicon · SHA-256 校验'
+      : 'Linux & macOS arm64 · SHA-256 verified',
+    links: [
+      { text: isZh.value ? '查看脚本' : 'install.sh', href: withBase('/install.sh'), external: true },
+    ],
+  },
+  {
+    id: 'agent',
+    label: 'Agent',
+    prompt: '›',
+    isAgent: true,
+    cmd: isZh.value
+      ? '阅读 https://goosedb.org/skill.md，为当前环境安装并配置 GooseDB。'
+      : 'Read https://goosedb.org/skill.md and install GooseDB for this workspace.',
+    hint: isZh.value
+      ? '发给 Claude Code、Codex、Cursor 等 Agent'
+      : 'Paste into Claude Code, Codex, or Cursor',
+    links: [
+      { text: 'skill.md', href: withBase('/skill.md'), external: true },
+      { text: 'llms.txt', href: withBase('/llms.txt'), external: true },
+    ],
+  },
+  {
+    id: 'live',
+    label: isZh.value ? '在线试跑' : 'Live API',
+    prompt: '$',
+    cmd: `curl -sS https://play.goosedb.org/api/v1/jobs -H 'Content-Type: application/json' -d '{"sql":"CALL tpch(6)","wait_ms":15000}'`,
+    hint: isZh.value
+      ? '免安装 · play.goosedb.org TPC-H SF1（600 万行）'
+      : 'Zero install · live TPC-H SF1 (6M rows) sandbox',
+  },
+])
+
+const activeQs = ref(0)
+const qsTabs = ref<HTMLElement>()
+const selectedQs = computed(() => quickStartOptions.value[activeQs.value])
 const installState = ref<'idle' | 'ok' | 'err'>('idle')
 let installTimer: ReturnType<typeof setTimeout> | undefined
+
+function selectQs(index: number) {
+  activeQs.value = index
+  installState.value = 'idle'
+  clearTimeout(installTimer)
+}
+
+function moveQsTab(event: KeyboardEvent, index: number) {
+  const n = quickStartOptions.value.length
+  const targets: Record<string, number> = {
+    ArrowLeft: (index + n - 1) % n,
+    ArrowRight: (index + 1) % n,
+    Home: 0,
+    End: n - 1,
+  }
+  const next = targets[event.key]
+  if (next === undefined) return
+  event.preventDefault()
+  selectQs(next)
+  qsTabs.value?.querySelector<HTMLButtonElement>(`#home-qs-tab-${next}`)?.focus()
+}
+
 async function copyInstall() {
   clearTimeout(installTimer)
+  const index = activeQs.value
   try {
-    await navigator.clipboard.writeText(installCmd)
-    installState.value = 'ok'
-    installTimer = setTimeout(() => { installState.value = 'idle' }, 2200)
+    await navigator.clipboard.writeText(selectedQs.value.cmd)
+    if (activeQs.value === index) {
+      installState.value = 'ok'
+      installTimer = setTimeout(() => { installState.value = 'idle' }, 2200)
+    }
   } catch {
-    installState.value = 'err'
+    if (activeQs.value === index) installState.value = 'err'
   }
 }
 
@@ -41,6 +130,9 @@ interface CodeExample {
   language: string
   code: string
   lines: CodeToken[][]
+  outputLabel: string
+  outputMeta: string
+  output: string[]
 }
 
 const examples = computed<CodeExample[]>(() => [
@@ -59,44 +151,79 @@ pygoose.sql("""
       [{ t: 'str', v: '    SELECT r_name FROM sample.tpch.region ORDER BY r_name' }],
       [{ t: 'str', v: '"""' }, { t: 'punct', v: ').' }, { t: 'fn', v: 'show' }, { t: 'punct', v: '()' }],
     ],
+    outputLabel: isZh.value ? '输出' : 'OUTPUT',
+    outputMeta: isZh.value ? '进程内 · 5 行' : 'in-process · 5 rows',
+    output: [
+      '+-------------+',
+      '| r_name      |',
+      '+-------------+',
+      '| AFRICA      |',
+      '| AMERICA     |',
+      '| ASIA        |',
+      '| EUROPE      |',
+      '| MIDDLE EAST |',
+      '+-------------+',
+    ],
   },
   {
     label: isZh.value ? '集群' : 'Cluster',
     language: 'Python',
     code: `import pygoose
 
-with pygoose.connect("http://127.0.0.1:8080") as db:
-    db.sql("SELECT r_name FROM sample.tpch.region ORDER BY r_name").show()`,
+with pygoose.connect("https://play.goosedb.org") as db:
+    db.sql("CALL tpch(6)").show()`,
     lines: [
       [{ t: 'kw', v: 'import' }, { t: 'plain', v: ' pygoose' }],
       [],
       [
         { t: 'kw', v: 'with' }, { t: 'plain', v: ' pygoose.' }, { t: 'fn', v: 'connect' },
-        { t: 'punct', v: '(' }, { t: 'str', v: '"http://127.0.0.1:8080"' }, { t: 'punct', v: ') ' },
+        { t: 'punct', v: '(' }, { t: 'str', v: '"https://play.goosedb.org"' }, { t: 'punct', v: ') ' },
         { t: 'kw', v: 'as' }, { t: 'plain', v: ' db' }, { t: 'punct', v: ':' },
       ],
       [
         { t: 'plain', v: '    db.' }, { t: 'fn', v: 'sql' }, { t: 'punct', v: '(' },
-        { t: 'str', v: '"SELECT r_name FROM sample.tpch.region ORDER BY r_name"' },
+        { t: 'str', v: '"CALL tpch(6)"' },
         { t: 'punct', v: ').' }, { t: 'fn', v: 'show' }, { t: 'punct', v: '()' },
       ],
+    ],
+    outputLabel: isZh.value ? '远端结果' : 'REMOTE RESULT',
+    outputMeta: isZh.value ? 'SF1 · 600 万行 · 0.53s' : 'SF1 · 6M rows · 0.53s',
+    output: [
+      '+----------------+',
+      '| revenue        |',
+      '+----------------+',
+      '| 110912969.8061 |',
+      '+----------------+',
+      '(1 row · Arrow IPC)',
     ],
   },
   {
     label: 'CLI',
     language: 'Shell',
-    code: `goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
-goose "SELECT o_orderpriority, COUNT(*) FROM './orders.parquet' GROUP BY 1"
+    code: `goose sql "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
+goose sql --format jsonl "SELECT o_orderpriority, COUNT(*) AS n FROM './orders.parquet' GROUP BY 1 ORDER BY 1"
 
-goose sql --endpoint http://127.0.0.1:8080 "SELECT COUNT(*) FROM sample.tpch.region"`,
+goose sql --endpoint https://play.goosedb.org "CALL tpch(6)"`,
     lines: [
-      [{ t: 'fn', v: 'goose' }, { t: 'plain', v: ' ' }, { t: 'str', v: '"COPY (SELECT * FROM sample.tpch.orders) TO \'./orders.parquet\'"' }],
-      [{ t: 'fn', v: 'goose' }, { t: 'plain', v: ' ' }, { t: 'str', v: '"SELECT o_orderpriority, COUNT(*) FROM \'./orders.parquet\' GROUP BY 1"' }],
+      [{ t: 'fn', v: 'goose' }, { t: 'plain', v: ' sql ' }, { t: 'str', v: '"COPY (SELECT * FROM sample.tpch.orders) TO \'./orders.parquet\'"' }],
+      [
+        { t: 'fn', v: 'goose' }, { t: 'plain', v: ' sql ' }, { t: 'kw', v: '--format' }, { t: 'plain', v: ' jsonl ' },
+        { t: 'str', v: '"SELECT o_orderpriority, COUNT(*) AS n FROM \'./orders.parquet\' GROUP BY 1 ORDER BY 1"' },
+      ],
       [],
       [
         { t: 'fn', v: 'goose' }, { t: 'plain', v: ' sql ' }, { t: 'kw', v: '--endpoint' },
-        { t: 'plain', v: ' http://127.0.0.1:8080 ' }, { t: 'str', v: '"SELECT COUNT(*) FROM sample.tpch.region"' },
+        { t: 'plain', v: ' https://play.goosedb.org ' }, { t: 'str', v: '"CALL tpch(6)"' },
       ],
+    ],
+    outputLabel: 'STDOUT (JSONL)',
+    outputMeta: isZh.value ? '计时输出到 stderr' : 'timing on stderr',
+    output: [
+      '{"o_orderpriority":"1-URGENT","n":3012}',
+      '{"o_orderpriority":"2-HIGH","n":2974}',
+      '{"o_orderpriority":"3-MEDIUM","n":3003}',
+      '{"o_orderpriority":"4-NOT SPECIFIED","n":2981}',
+      '{"o_orderpriority":"5-LOW","n":3030}',
     ],
   },
   {
@@ -126,6 +253,15 @@ mount lake iceberg "s3://warehouse/sales" { auth = secret.lake_s3 }`,
         { t: 'plain', v: ' secret.lake_s3 ' }, { t: 'punct', v: '}' },
       ],
     ],
+    outputLabel: 'WORKSPACE PLAN',
+    outputMeta: 'goose workspace check',
+    output: [
+      'Goosefile: OK',
+      'secrets : lake_s3 (s3 · env)',
+      'mounts  : lake -> iceberg',
+      '          s3://warehouse/sales',
+      'policy  : scoped auth, zero ambient env',
+    ],
   },
 ])
 
@@ -134,47 +270,109 @@ const pillars = computed(() =>
     ? [
         {
           index: '01',
-          title: '有界执行',
-          body: '单查询内存上限、扫描预算与自动磁盘落盘。',
+          title: '有界执行与稳定契约',
+          body: '单查询内存上限、扫描预算、自动 LZ4 磁盘落盘，并提供清晰的 v1.0 接口稳定性分层保证。',
           link: '/zh/guide/caching-and-spill',
           linkText: '内存与落盘',
+          secondaryLink: '/zh/reference/stability',
+          secondaryText: 'v1.0 稳定性',
         },
         {
           index: '02',
           title: '零改写弹性扩展',
-          body: '从进程内嵌入式无缝扩展至可缩零的无状态集群。',
+          body: '同一套 SQL 与客户端 API，从进程内嵌入无缝扩展到可缩零的无状态集群，自动切换直连 TCP 或对象存储 Shuffle。',
           link: '/zh/guide/cluster/coordinator-and-workers',
           linkText: '协调与工作节点',
         },
         {
           index: '03',
-          title: '直读开放格式',
-          body: '直连 Parquet、Iceberg、.goose 与零拷贝 Arrow 流。',
+          title: '直读开放湖仓格式',
+          body: '向量化原地读写 Parquet、Apache Iceberg（v2/v3）、CSV、JSONL，并通过 Arrow PyCapsule 与 PyArrow / Polars 零拷贝互通。',
           link: '/zh/guide/data-sources',
           linkText: '数据源与格式',
+        },
+        {
+          index: '04',
+          title: '内置控制台与离线剖析',
+          body: 'goose serve 内嵌零外链 Web Console，goose profile 一键导出单文件 HTML 算子时间线与 CPU 采样火焰图。',
+          link: '/zh/guide/profiling',
+          linkText: '性能剖析与可观测',
         },
       ]
     : [
         {
           index: '01',
-          title: 'Bounded execution',
-          body: 'Memory caps, scan budgets, and graceful disk spill.',
+          title: 'Bounded execution & contracts',
+          body: 'Per-query memory caps, scan budgets, graceful LZ4 disk spill, and explicit Tier 1 v1.0 compatibility guarantees.',
           link: '/guide/caching-and-spill',
           linkText: 'Memory & spill',
+          secondaryLink: '/reference/stability',
+          secondaryText: 'v1.0 Stability',
         },
         {
           index: '02',
           title: 'Zero-rewrite scale-out',
-          body: 'Embedded in-process to stateless scale-to-zero workers.',
+          body: 'Move the exact same SQL and client code from in-process execution to stateless scale-to-zero workers over TCP or object storage.',
           link: '/guide/cluster/coordinator-and-workers',
           linkText: 'Coordinator & workers',
         },
         {
           index: '03',
           title: 'Direct on open formats',
-          body: 'Parquet, Iceberg, .goose, and zero-copy Arrow streams.',
+          body: 'Vectorized reads and writes over Parquet, Apache Iceberg (v2/v3), CSV, and JSONL with zero-copy Arrow C Stream interop.',
           link: '/guide/data-sources',
           linkText: 'Data sources',
+        },
+        {
+          index: '04',
+          title: 'Built-in Console & profiling',
+          body: 'Air-gapped Web Console embedded in goose serve, plus offline self-contained HTML operator timelines and sampled CPU stacks.',
+          link: '/guide/profiling',
+          linkText: 'Profiling & observability',
+        },
+      ],
+)
+
+const scaleOutStats = computed(() =>
+  isZh.value
+    ? [
+        {
+          value: '449.8 s',
+          badge: '1.83× · 117/121 胜',
+          label: '1 TB 单机冷读（121 题）',
+          sub: '1 × i8g.8xlarge · 32 核 NVMe · 峰值内存低 62–71%',
+        },
+        {
+          value: '246.0 s',
+          badge: '4m 06s · 0 落盘',
+          label: '1 TB 16 节点冷读 S3（TPC-H 22 题）',
+          sub: '16 × i8g.2xlarge · 128 核 · 约 $0.21 Spot 算力',
+        },
+        {
+          value: '1.03 B/s',
+          badge: 'Q01 5.85 s',
+          label: '16 节点冷 S3 峰值吞吐',
+          sub: '60 亿行 lineitem · 全程逐行精确校验',
+        },
+      ]
+    : [
+        {
+          value: '449.8 s',
+          badge: '1.83× · 117/121 wins',
+          label: '1 TB single-node cold NVMe (121 queries)',
+          sub: '1 × i8g.8xlarge · 32 cores · 62–71% lower peak RSS',
+        },
+        {
+          value: '246.0 s',
+          badge: '4m 06s · 0 spill',
+          label: '1 TB 16-node cold S3 (TPC-H 22)',
+          sub: '16 × i8g.2xlarge · 128 cores · ~$0.21 Spot compute',
+        },
+        {
+          value: '1.03 B/s',
+          badge: '5.85 s Q01',
+          label: '16-node cold S3 peak throughput',
+          sub: '6B lineitem rows · verified row for row',
         },
       ],
 )
@@ -280,28 +478,80 @@ async function copyExample() {
             </a>
           </div>
 
-          <div class="pip-line">
-            <span class="pip-prompt" aria-hidden="true">$</span>
-            <code>{{ installCmd }}</code>
-            <button
-              type="button"
-              class="pip-copy-btn"
-              :class="{ 'is-ok': installState === 'ok', 'is-err': installState === 'err' }"
-              :aria-label="isZh ? `复制安装命令 ${installCmd}` : `Copy install command: ${installCmd}`"
-              @click="copyInstall"
+          <div class="qs-box" :class="{ 'is-agent': selectedQs.isAgent }">
+            <div
+              ref="qsTabs"
+              class="qs-tabs"
+              role="tablist"
+              :aria-label="isZh ? '选择一条命令上手方式' : 'Choose a one-command quickstart'"
             >
-              {{
-                installState === 'ok'
-                  ? (isZh ? '已复制' : 'Copied')
-                  : installState === 'err'
-                    ? (isZh ? '手动复制' : 'Select')
-                    : (isZh ? '复制' : 'Copy')
-              }}
-            </button>
+              <button
+                v-for="(opt, idx) in quickStartOptions"
+                :id="`home-qs-tab-${idx}`"
+                :key="opt.id"
+                type="button"
+                class="qs-tab"
+                :class="{ active: activeQs === idx, 'is-agent-tab': opt.isAgent }"
+                role="tab"
+                :aria-selected="activeQs === idx"
+                :aria-controls="`home-qs-panel-${idx}`"
+                :tabindex="activeQs === idx ? 0 : -1"
+                @click="selectQs(idx)"
+                @keydown="moveQsTab($event, idx)"
+              >
+                <span v-if="opt.isAgent" class="qs-agent-dot" aria-hidden="true" />
+                {{ opt.label }}
+              </button>
+            </div>
+
+            <div
+              :id="`home-qs-panel-${activeQs}`"
+              class="qs-panel"
+              role="tabpanel"
+              :aria-labelledby="`home-qs-tab-${activeQs}`"
+            >
+              <div class="qs-cmd-row">
+                <span class="qs-prompt" :class="{ 'is-agent': selectedQs.isAgent }" aria-hidden="true">
+                  {{ selectedQs.prompt }}
+                </span>
+                <code class="qs-cmd" :title="selectedQs.cmd">{{ selectedQs.cmd }}</code>
+                <button
+                  type="button"
+                  class="pip-copy-btn"
+                  :class="{ 'is-ok': installState === 'ok', 'is-err': installState === 'err' }"
+                  :aria-label="isZh ? `复制 ${selectedQs.label} 命令` : `Copy ${selectedQs.label} command`"
+                  @click="copyInstall"
+                >
+                  {{
+                    installState === 'ok'
+                      ? (isZh ? '已复制' : 'Copied')
+                      : installState === 'err'
+                        ? (isZh ? '手动复制' : 'Select')
+                        : (isZh ? '复制' : 'Copy')
+                  }}
+                </button>
+              </div>
+              <div class="qs-meta">
+                <span class="qs-hint">{{ selectedQs.hint }}</span>
+                <span v-if="selectedQs.links?.length" class="qs-links">
+                  <a
+                    v-for="link in selectedQs.links"
+                    :key="link.href"
+                    :href="link.href"
+                    class="qs-link"
+                    :target="link.external ? '_blank' : undefined"
+                    :rel="link.external ? 'noopener noreferrer' : undefined"
+                  >
+                    {{ link.text }}
+                  </a>
+                </span>
+              </div>
+            </div>
+
             <span class="sr-only" role="status" aria-live="polite">
               {{
                 installState === 'ok'
-                  ? (isZh ? '已复制 pip install pygoose' : 'Copied pip install pygoose')
+                  ? (isZh ? `已复制 ${selectedQs.label} 命令` : `Copied ${selectedQs.label} command`)
                   : installState === 'err'
                     ? (isZh ? '复制失败，请手动选中命令复制' : 'Clipboard unavailable; select command to copy')
                     : ''
@@ -320,7 +570,9 @@ async function copyExample() {
     <section class="home-section workbench-section" aria-labelledby="examples-heading">
       <div class="section-head">
         <div>
-          <span class="section-kicker font-tech-label">{{ isZh ? '// 快速上手' : '// QUICKSTART' }}</span>
+          <span class="section-kicker font-tech-label">
+            {{ isZh ? '// 一套接口，本地到集群' : '// ONE ENGINE, EVERY MODE' }}
+          </span>
           <h2 id="examples-heading">{{ isZh ? '同一条 SQL，本地或集群。' : 'Same SQL, local or clustered.' }}</h2>
         </div>
         <a class="inline-link" :href="withBase(isZh ? '/zh/guide/local-to-cluster' : '/guide/local-to-cluster')">
@@ -373,12 +625,19 @@ async function copyExample() {
           v-show="active === index"
           :id="`docs-example-panel-${index}`"
           :key="example.label"
-          class="workbench-panel"
+          class="workbench-panel wb-split"
           role="tabpanel"
           :aria-labelledby="`docs-example-tab-${index}`"
           tabindex="0"
         >
           <pre class="wb-pre"><code><span v-for="(line, lineIdx) in example.lines" :key="lineIdx" class="wb-line"><span class="wb-ln" aria-hidden="true">{{ lineIdx + 1 }}</span><span class="wb-code"><template v-if="line.length === 0">&nbsp;</template><span v-for="(tok, tokIdx) in line" :key="tokIdx" :class="tok.t !== 'plain' ? `wb-tok-${tok.t}` : undefined">{{ tok.v }}</span></span></span></code></pre>
+          <aside class="wb-output" :aria-label="example.outputLabel">
+            <div class="wb-output-head">
+              <span class="font-tech-label">{{ example.outputLabel }}</span>
+              <span class="wb-output-meta">{{ example.outputMeta }}</span>
+            </div>
+            <pre class="wb-output-pre"><code>{{ example.output.join('\n') }}</code></pre>
+          </aside>
         </div>
         <span class="sr-only" role="status" aria-live="polite">{{ copyStatus }}</span>
       </div>
@@ -489,22 +748,31 @@ async function copyExample() {
           <span class="pillar-idx font-tech-label">{{ item.index }}</span>
           <h3>{{ item.title }}</h3>
           <p>{{ item.body }}</p>
-          <a :href="withBase(item.link)" class="inline-link pillar-link">
-            {{ item.linkText }} <span aria-hidden="true">→</span>
-          </a>
+          <div class="pillar-links">
+            <a :href="withBase(item.link)" class="inline-link pillar-link">
+              {{ item.linkText }} <span aria-hidden="true">→</span>
+            </a>
+            <a
+              v-if="item.secondaryLink"
+              :href="withBase(item.secondaryLink)"
+              class="inline-link pillar-link pillar-link-muted"
+            >
+              {{ item.secondaryText }} <span aria-hidden="true">→</span>
+            </a>
+          </div>
         </article>
       </div>
     </section>
 
-    <!-- Band 4: Single-Node Benchmark Showcase -->
+    <!-- Band 4: Single-Node & 1 TB Scale-Out Benchmarks -->
     <section id="benchmarks" class="home-section" aria-labelledby="benchmark-heading">
       <div class="section-head">
         <div>
           <span class="section-kicker font-tech-label">
-            {{ isZh ? '// 性能基准 · SF100' : '// BENCHMARKS · SF100' }}
+            {{ isZh ? '// 性能基准 · 100 GB 到 1 TB' : '// BENCHMARKS · 100 GB TO 1 TB' }}
           </span>
           <h2 id="benchmark-heading">
-            {{ isZh ? '横向扩展之前，先跑满单核。' : 'Fast per core, before scale-out.' }}
+            {{ isZh ? '先跑满单核，再无损扩展到 1 TB。' : 'Fast per core, proven to 1 TB.' }}
           </h2>
         </div>
         <div class="bench-head-links">
@@ -533,6 +801,30 @@ async function copyExample() {
       </dl>
 
       <BenchmarkChart :lang="lang" :show-table-link="false" :hide-kpis="true" :compact="true" />
+
+      <div class="card scaleout-card">
+        <div class="scaleout-head">
+          <span class="font-tech-label scaleout-kicker">
+            {{ isZh ? '// SF1000 · 1 TB 单机与 16 节点实测' : '// SF1000 · 1 TB SINGLE-NODE & 16-NODE S3' }}
+          </span>
+          <a
+            :href="withBase(isZh ? '/zh/blog/2026/scaling-to-one-terabyte' : '/blog/2026/scaling-to-one-terabyte')"
+            class="inline-link"
+          >
+            {{ isZh ? '阅读 1 TB 性能报告 →' : 'Read 1 TB benchmark post →' }}
+          </a>
+        </div>
+        <dl class="scaleout-grid" :aria-label="isZh ? '1 TB 扩展性指标' : '1 TB scale-out metrics'">
+          <div v-for="stat in scaleOutStats" :key="stat.label" class="scaleout-item">
+            <dd class="scaleout-val-row">
+              <span class="scaleout-val font-display">{{ stat.value }}</span>
+              <span class="home-kpi-badge">{{ stat.badge }}</span>
+            </dd>
+            <dt class="scaleout-label">{{ stat.label }}</dt>
+            <dd class="scaleout-sub">{{ stat.sub }}</dd>
+          </div>
+        </dl>
+      </div>
     </section>
 
     <!-- Band 5: GeeseLabs Footer -->
@@ -545,7 +837,10 @@ async function copyExample() {
         <div class="geeselabs-formation">
           <img :src="withBase('/brand/geeselabs-v-formation-dark.svg')" class="dark-only" width="60" height="42" alt="" />
           <img :src="withBase('/brand/geeselabs-v-formation-light.svg')" class="light-only" width="60" height="42" alt="" />
-          <span class="font-tech-label">{{ isZh ? '由 GeeseLabs 构建' : 'Built by GeeseLabs' }} · Apache-2.0</span>
+          <span class="font-tech-label">
+            {{ isZh ? '由 GeeseLabs 构建' : 'Built by GeeseLabs' }} · Apache-2.0 ·
+            <a :href="withBase(isZh ? '/zh/feed.xml' : '/feed.xml')" class="footer-rss-link">RSS</a>
+          </span>
         </div>
       </div>
 
@@ -553,6 +848,7 @@ async function copyExample() {
         <div class="footer-col">
           <span class="font-tech-label">{{ isZh ? '开始使用' : 'GET STARTED' }}</span>
           <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')">{{ isZh ? '快速上手' : 'Quickstart' }}</a>
+          <a :href="withBase(isZh ? '/zh/guide/installation' : '/guide/installation')">{{ isZh ? '安装与构建' : 'Installation' }}</a>
           <a :href="withBase(isZh ? '/zh/guide/' : '/guide/')">{{ isZh ? '文档总览' : 'Documentation' }}</a>
           <a :href="withBase(isZh ? '/zh/guide/embed/python' : '/guide/embed/python')">Python (pygoose)</a>
           <a :href="withBase(isZh ? '/zh/guide/cluster/coordinator-and-workers' : '/guide/cluster/coordinator-and-workers')">{{ isZh ? '集群与无状态 Worker' : 'Cluster & Workers' }}</a>
@@ -560,6 +856,7 @@ async function copyExample() {
         <div class="footer-col">
           <span class="font-tech-label">{{ isZh ? '引擎与基准' : 'ENGINE & SPECS' }}</span>
           <a :href="withBase(isZh ? '/zh/reference/' : '/reference/')">{{ isZh ? '参考手册' : 'Reference' }}</a>
+          <a :href="withBase(isZh ? '/zh/reference/stability' : '/reference/stability')">{{ isZh ? 'v1.0 稳定性契约' : 'v1.0 Stability' }}</a>
           <a :href="withBase(isZh ? '/zh/architecture/' : '/architecture/')">{{ isZh ? '系统架构' : 'Architecture' }}</a>
           <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')">{{ isZh ? '基准测试' : 'Benchmarks' }}</a>
           <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')">{{ isZh ? '复现指南' : 'Reproduce' }}</a>
@@ -568,8 +865,9 @@ async function copyExample() {
           <span class="font-tech-label">{{ isZh ? '实验室与社区' : 'PROJECT' }}</span>
           <a :href="withBase(isZh ? '/zh/blog/' : '/blog/')">{{ isZh ? '博客' : 'Blog' }}</a>
           <a :href="withBase(isZh ? '/zh/contributing/' : '/contributing/')">{{ isZh ? '参与贡献' : 'Contributing' }}</a>
+          <a :href="withBase('/skill.md')" target="_blank" rel="noopener noreferrer">Agent Skill (skill.md)</a>
+          <a :href="withBase('/llms.txt')" target="_blank" rel="noopener noreferrer">llms.txt</a>
           <a href="https://github.com/GeeseLabs/GooseDB" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
-          <a :href="withBase(isZh ? '/zh/feed.xml' : '/feed.xml')">RSS</a>
         </div>
       </nav>
     </footer>
