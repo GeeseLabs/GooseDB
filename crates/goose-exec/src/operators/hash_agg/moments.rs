@@ -107,6 +107,11 @@ impl Moments {
         self.add(x, y)
     }
 
+    pub(super) fn add_f64_pair(&mut self, x: f64, y: f64) -> bool {
+        debug_assert!(self.origin_x.is_none() && self.origin_y.is_none());
+        self.add(x, y)
+    }
+
     fn add(&mut self, x: f64, y: f64) -> bool {
         let Some(n) = self.count.checked_add(1) else {
             return false;

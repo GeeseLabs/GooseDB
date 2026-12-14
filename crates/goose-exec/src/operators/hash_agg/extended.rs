@@ -25,7 +25,9 @@ use goose_ir::variant::VariantRef;
 use super::AggSpec;
 use super::filtered::Value;
 use super::moments::Moments;
+use super::ordered::ModeState;
 use super::ordered::OrderedCollection;
+use super::ordered::PercentileDiscState;
 use super::scalar_as_f64;
 use crate::error::ExecError;
 
@@ -46,6 +48,8 @@ enum State {
     Moments(Moments),
     Value(Option<ScalarValue>),
     Collection(OrderedCollection),
+    Mode(ModeState),
+    PercentileDisc(PercentileDiscState),
     Ordered(Option<(ScalarValue, ScalarValue)>),
     String(Option<(String, String)>),
     Array {
@@ -73,6 +77,16 @@ impl ExtendedAgg {
             f if f.uses_moments() => State::Moments(Moments::default()),
             AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr => State::Value(None),
             AggFunc::ArgMin | AggFunc::ArgMax => State::Ordered(None),
+            AggFunc::Mode if spec.order_by.len() == 1 => {
+                State::Mode(ModeState::new(&spec.input_type, spec.order_by[0].clone()))
+            }
+            AggFunc::PercentileDisc if spec.order_by.len() == 1 => {
+                State::PercentileDisc(PercentileDiscState::new(
+                    &spec.input_type,
+                    spec.order_by[0].clone(),
+                    spec.quantile(),
+                ))
+            }
             func if func.accepts_order_by() && !spec.order_by.is_empty() => State::Collection(
                 OrderedCollection::new(spec.order_by.clone(), spec.quantile()),
             ),
@@ -110,6 +124,8 @@ impl ExtendedAgg {
         let dynamic = match &self.state {
             State::Moments(_) => 0,
             State::Collection(c) => c.allocated(),
+            State::Mode(m) => m.allocated(),
+            State::PercentileDisc(d) => d.allocated(),
             State::Value(v) => v.as_ref().map_or(0, value_bytes),
             State::Ordered(pair) => pair
                 .as_ref()
@@ -127,6 +143,11 @@ impl ExtendedAgg {
         };
         // Emission and driver-state merges may temporarily own a second copy.
         std::mem::size_of::<Self>().saturating_add(dynamic.saturating_mul(2))
+    }
+
+    /// Returns true only when this accumulator requires per-row `order_keys` passed to `add_row`.
+    pub(super) fn needs_order_keys(&self) -> bool {
+        matches!(self.state, State::Collection(_))
     }
 
     pub(super) fn add_ordered(
@@ -177,6 +198,99 @@ impl ExtendedAgg {
         }
         match &mut self.state {
             State::Value(Some(v)) if decided(self.func, v) => {}
+            State::Moments(m) if matches!(input_type, DataType::Float64 | DataType::Float32) => {
+                match value.float_f64_at(row) {
+                    Some(None) => {}
+                    Some(Some(x)) => {
+                        if self.func.uses_pairs() {
+                            match extra.and_then(|v| v.float_f64_at(row)) {
+                                Some(None) => {}
+                                Some(Some(y)) => self.overflow |= !m.add_f64_pair(x, y),
+                                None => {
+                                    if let Some(ev) = extra {
+                                        self.overflow |= !m
+                                            .add_values(&value.scalar_at(row), &ev.scalar_at(row));
+                                    }
+                                }
+                            }
+                        } else {
+                            self.overflow |= !m.add_f64_pair(x, x);
+                        }
+                    }
+                    None => self.add(
+                        &value.scalar_at(row),
+                        extra.map(|v| v.scalar_at(row)).as_ref(),
+                    ),
+                }
+            }
+            State::Samples { samples, quantile } => {
+                if quantile.is_none() {
+                    return;
+                }
+                match value.numeric_f64_at(row) {
+                    Some(None) => {}
+                    Some(Some(x)) => {
+                        if samples.len() >= MAX_VALUE_BYTES / std::mem::size_of::<f64>() {
+                            self.overflow = true;
+                        } else {
+                            samples.push(f64::from_bits(goose_ir::types::canonical_f64_bits(x)));
+                        }
+                    }
+                    None => self.add(&value.scalar_at(row), None),
+                }
+            }
+            State::Mode(mode) => {
+                match input_type {
+                    DataType::Int64 => match value.i64_at(row) {
+                        Some(Some(v)) => mode.add_i64(v, 1),
+                        Some(None) => return,
+                        None => mode.add_scalar(value.scalar_at(row)),
+                    },
+                    DataType::Int32 => match value.i32_at(row) {
+                        Some(Some(v)) => mode.add_i32(v, 1),
+                        Some(None) => return,
+                        None => mode.add_scalar(value.scalar_at(row)),
+                    },
+                    DataType::Float64 => match value.exact_f64_at(row) {
+                        Some(Some(v)) => mode.add_f64(v, 1),
+                        Some(None) => return,
+                        None => mode.add_scalar(value.scalar_at(row)),
+                    },
+                    DataType::Utf8 => {
+                        if let Some(text) = value.text_at(row) {
+                            mode.add_str(text, 1);
+                        } else {
+                            return;
+                        }
+                    }
+                    _ => mode.add_scalar(value.scalar_at(row)),
+                }
+                self.overflow = mode.allocated() > MAX_VALUE_BYTES;
+            }
+            State::PercentileDisc(disc) => {
+                if !disc.has_quantile() {
+                    return;
+                }
+                match input_type {
+                    DataType::Int64 => match value.i64_at(row) {
+                        Some(Some(v)) => disc.add_i64(v),
+                        Some(None) => return,
+                        None => disc.add_scalar(value.scalar_at(row)),
+                    },
+                    DataType::Int32 => match value.i32_at(row) {
+                        Some(Some(v)) => disc.add_i32(v),
+                        Some(None) => return,
+                        None => disc.add_scalar(value.scalar_at(row)),
+                    },
+                    DataType::Float64 => match value.exact_f64_at(row) {
+                        Some(Some(v)) => disc.add_f64(v),
+                        Some(None) => return,
+                        None => disc.add_scalar(value.scalar_at(row)),
+                    },
+                    _ => disc.add_scalar(value.scalar_at(row)),
+                }
+                self.overflow = disc.allocated() > MAX_VALUE_BYTES;
+            }
             State::Ordered(slot) => {
                 let Some(order) = extra.map(|v| v.scalar_at(row)).filter(|v| !v.is_null()) else {
                     return;
@@ -239,6 +353,17 @@ impl ExtendedAgg {
                 }
             }
             State::Collection(_) => unreachable!("ordered input needs its sort keys"),
+            State::Mode(mode) => {
+                mode.add_scalar(value.clone());
+                self.overflow = mode.allocated() > MAX_VALUE_BYTES;
+            }
+            State::PercentileDisc(disc) => {
+                if !disc.has_quantile() || extra.is_some_and(ScalarValue::is_null) {
+                    return;
+                }
+                disc.add_scalar(value.clone());
+                self.overflow = disc.allocated() > MAX_VALUE_BYTES;
+            }
             State::Value(slot) => match (self.func, value) {
                 (AggFunc::BoolAnd | AggFunc::BoolOr, ScalarValue::Boolean(value)) => {
                     let next = match slot {
@@ -319,6 +444,20 @@ impl ExtendedAgg {
             }
             State::Collection(other) => {
                 let State::Collection(state) = &mut self.state else {
+                    unreachable!()
+                };
+                state.merge(other);
+                self.overflow |= state.allocated() > MAX_VALUE_BYTES;
+            }
+            State::Mode(other) => {
+                let State::Mode(state) = &mut self.state else {
+                    unreachable!()
+                };
+                state.merge(other);
+                self.overflow |= state.allocated() > MAX_VALUE_BYTES;
+            }
+            State::PercentileDisc(other) => {
+                let State::PercentileDisc(state) = &mut self.state else {
                     unreachable!()
                 };
                 state.merge(other);
@@ -432,6 +571,24 @@ impl ExtendedAgg {
             self.overflow |= c.allocated() > MAX_VALUE_BYTES;
             return Ok(());
         }
+        if let State::Mode(m) = &mut self.state {
+            let ScalarValue::Binary(data) = first else {
+                exn::bail!(ExecError::invalid_sql("Invalid MODE aggregate state"));
+            };
+            m.merge_encoded(&data)?;
+            self.overflow |= m.allocated() > MAX_VALUE_BYTES;
+            return Ok(());
+        }
+        if let State::PercentileDisc(d) = &mut self.state {
+            let ScalarValue::Binary(data) = first else {
+                exn::bail!(ExecError::invalid_sql(
+                    "Invalid PERCENTILE_DISC aggregate state"
+                ));
+            };
+            d.merge_encoded(&data)?;
+            self.overflow |= d.allocated() > MAX_VALUE_BYTES;
+            return Ok(());
+        }
         if first.is_null() {
             return Ok(());
         }
@@ -474,6 +631,8 @@ impl ExtendedAgg {
         Ok(match &self.state {
             State::Moments(m) => vec![ScalarValue::Binary(m.encode())],
             State::Collection(c) => vec![ScalarValue::Binary(c.encode())],
+            State::Mode(m) => vec![ScalarValue::Binary(m.encode())],
+            State::PercentileDisc(d) => vec![ScalarValue::Binary(d.encode())],
             State::Ordered(Some((value, order))) => vec![value.clone(), order.clone()],
             State::Ordered(None) => vec![
                 ScalarValue::Null(spec.output_type.clone()),
@@ -513,6 +672,8 @@ impl ExtendedAgg {
                 .map(ScalarValue::Float64)
                 .unwrap_or_else(null),
             State::Collection(c) => c.finish(self.func, dt)?,
+            State::Mode(m) => m.finish(dt),
+            State::PercentileDisc(d) => d.finish(dt),
             State::Value(v) => v.clone().unwrap_or_else(null),
             State::Ordered(v) => v.as_ref().map(|(v, _)| v.clone()).unwrap_or_else(null),
             State::String(v) => v
