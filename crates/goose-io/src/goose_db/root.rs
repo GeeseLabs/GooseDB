@@ -20,9 +20,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use exn::Result;
+pub(super) use goose_format::catalog::FOOTER;
+pub(super) use goose_format::catalog::HEADER;
+pub(super) use goose_format::catalog::Root;
+pub(super) use goose_format::catalog::RootDecode;
 
-use super::DATA_START;
-use super::MAGIC;
 use super::MAX_CATALOG_BYTES;
 use super::REMOTE_TAIL_BYTES;
 use super::ROOT_BYTES;
@@ -30,8 +32,6 @@ use super::ROOT_SLOTS;
 use super::SUPPORTED_INCOMPAT_FEATURES;
 use super::SUPPORTED_RO_COMPAT_FEATURES;
 use super::VERSION;
-use super::catalog::CATALOG_CODEC_LZ4;
-use super::catalog::CATALOG_CODEC_NONE;
 use super::catalog::CatalogChain;
 use super::catalog::CatalogRead;
 use super::catalog::CatalogView;
@@ -51,204 +51,7 @@ use crate::object_store::admitted_metadata_range;
 use crate::object_store::admitted_try_read_suffix;
 use crate::object_store::run_io;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Root {
-    pub(super) version: u16,
-    pub(super) catalog_codec: u8,
-    pub(super) incompat_features: u64,
-    pub(super) ro_compat_features: u64,
-    pub(super) generation: u64,
-    pub(super) committed_len: u64,
-    pub(super) catalog_offset: u64,
-    pub(super) compressed_len: u64,
-    pub(super) uncompressed_len: u64,
-    pub(super) catalog_crc32: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum RootDecode {
-    Valid(Root),
-    Unsupported(String),
-    Invalid,
-}
-
-/// Byte offsets in an 80-byte v1 root. The little-endian CRC covers all bytes preceding it.
-/// The header starts with the magic so readers can identify the format from the front;
-/// the footer ends with it so a tail read can identify a complete commit.
-///
-/// Layout:
-/// - HEADER (80 B): `magic[0..8]`, `version[8..10]`, `catalog_codec[10]`, `reserved[11..16]`,
-///   `incompat_features[16..24]`, `ro_compat_features[24..32]`, `fields[32..76]`, `crc[76..80]`
-/// - FOOTER (80 B): `fields[0..44]`, `incompat_features[44..52]`, `ro_compat_features[52..60]`,
-///   `version[60..62]`, `catalog_codec[62]`, `reserved[63..68]`, `crc[68..72]`, `magic[72..80]`
-#[derive(Clone, Copy)]
-pub(super) struct RootLayout {
-    magic: usize,
-    pub(super) version: usize,
-    features: usize,
-    fields: usize,
-    pub(super) crc: usize,
-}
-
-pub(super) const HEADER: RootLayout = RootLayout {
-    magic: 0,
-    version: 8,
-    features: 16,
-    fields: 32,
-    crc: 76,
-};
-pub(super) const FOOTER: RootLayout = RootLayout {
-    magic: 72,
-    version: 60,
-    features: 44,
-    fields: 0,
-    crc: 68,
-};
-// Five consecutive u64 fields are followed by the catalog checksum.
-// Each version slot stores `version: u16`, `catalog_codec: u8`, and 5 reserved zero bytes.
-const ROOT_FIELD_BYTES: usize = 5 * size_of::<u64>();
-const VERSION_SLOT_BYTES: usize = 8;
-
-impl Root {
-    pub(super) fn decode_checked(
-        bytes: &[u8; ROOT_BYTES],
-        layout: RootLayout,
-        actual_len: u64,
-    ) -> RootDecode {
-        let field = layout.fields;
-        let u64_at = |i| u64::from_le_bytes(bytes[i..i + size_of::<u64>()].try_into().unwrap());
-        let u32_at = |i| u32::from_le_bytes(bytes[i..i + size_of::<u32>()].try_into().unwrap());
-        // Verify magic and CRC first: a torn or unwritten slot fails here and may fall back.
-        if &bytes[layout.magic..layout.magic + MAGIC.len()] != MAGIC
-            || crc32fast::hash(&bytes[..layout.crc]) != u32_at(layout.crc)
-        {
-            return RootDecode::Invalid;
-        }
-        // CRC is valid: any unknown version, non-zero reserved byte, unknown catalog codec, or
-        // unknown incompatible feature flag must fail explicitly and NEVER roll back.
-        let version = u16::from_le_bytes(
-            bytes[layout.version..layout.version + 2]
-                .try_into()
-                .unwrap(),
-        );
-        if version != VERSION {
-            return RootDecode::Unsupported(format!(
-                "Unsupported Goose format version {version} (supported: {VERSION})"
-            ));
-        }
-        let catalog_codec = bytes[layout.version + 2];
-        if !matches!(catalog_codec, CATALOG_CODEC_NONE | CATALOG_CODEC_LZ4) {
-            return RootDecode::Unsupported(format!(
-                "Unsupported Goose catalog codec {catalog_codec}"
-            ));
-        }
-        if bytes[layout.version + 3..layout.version + VERSION_SLOT_BYTES]
-            .iter()
-            .any(|&b| b != 0)
-        {
-            return RootDecode::Unsupported(
-                "Unsupported Goose root header: non-zero reserved bytes".to_owned(),
-            );
-        }
-        let incompat_features = u64_at(layout.features);
-        let ro_compat_features = u64_at(layout.features + size_of::<u64>());
-        let unknown_incompat = incompat_features & !SUPPORTED_INCOMPAT_FEATURES;
-        if unknown_incompat != 0 {
-            return RootDecode::Unsupported(format!(
-                "Unsupported Goose incompatible feature flags 0x{unknown_incompat:016x}"
-            ));
-        }
-        let [
-            generation,
-            committed_len,
-            catalog_offset,
-            compressed_len,
-            uncompressed_len,
-        ] = std::array::from_fn(|i| u64_at(field + i * size_of::<u64>()));
-        let root = Self {
-            version,
-            catalog_codec,
-            incompat_features,
-            ro_compat_features,
-            generation,
-            committed_len,
-            catalog_offset,
-            compressed_len,
-            uncompressed_len,
-            catalog_crc32: u32_at(field + ROOT_FIELD_BYTES),
-        };
-        let uncomp_ok =
-            root.uncompressed_len > 0 && root.uncompressed_len <= MAX_CATALOG_BYTES as u64;
-        let max_compressed = if uncomp_ok {
-            match root.catalog_codec {
-                CATALOG_CODEC_NONE => root.uncompressed_len,
-                CATALOG_CODEC_LZ4 => {
-                    lz4_flex::block::get_maximum_output_size(root.uncompressed_len as usize) as u64
-                }
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        let valid = root.generation > 0
-            && root.committed_len >= DATA_START + ROOT_BYTES as u64
-            && root.committed_len <= actual_len
-            && root.catalog_offset >= DATA_START
-            && uncomp_ok
-            && root.compressed_len > 0
-            && root.compressed_len <= max_compressed
-            && root
-                .catalog_offset
-                .checked_add(root.compressed_len)
-                .and_then(|v| v.checked_add(ROOT_BYTES as u64))
-                == Some(root.committed_len);
-        if valid {
-            RootDecode::Valid(root)
-        } else {
-            // Magic and root CRC32 both passed, so this root was genuinely written rather than
-            // torn/uninitialized; bounds mismatch (e.g. truncated file) MUST be fatal, never fall
-            // back.
-            RootDecode::Unsupported("Corrupted or truncated Goose root bounds".into())
-        }
-    }
-
-    pub(super) fn encode(self, layout: RootLayout) -> [u8; ROOT_BYTES] {
-        let mut bytes = [0; ROOT_BYTES];
-        let field = layout.fields;
-        for (i, value) in [
-            self.generation,
-            self.committed_len,
-            self.catalog_offset,
-            self.compressed_len,
-            self.uncompressed_len,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let start = field + i * size_of::<u64>();
-            bytes[start..start + size_of::<u64>()].copy_from_slice(&value.to_le_bytes());
-        }
-        let catalog_crc = field + ROOT_FIELD_BYTES;
-        bytes[catalog_crc..catalog_crc + size_of::<u32>()]
-            .copy_from_slice(&self.catalog_crc32.to_le_bytes());
-        bytes[layout.features..layout.features + 8]
-            .copy_from_slice(&self.incompat_features.to_le_bytes());
-        bytes[layout.features + 8..layout.features + 16]
-            .copy_from_slice(&self.ro_compat_features.to_le_bytes());
-        bytes[layout.magic..layout.magic + MAGIC.len()].copy_from_slice(MAGIC);
-        bytes[layout.version..layout.version + 2].copy_from_slice(&self.version.to_le_bytes());
-        bytes[layout.version + 2] = self.catalog_codec;
-        let crc = crc32fast::hash(&bytes[..layout.crc]);
-        bytes[layout.crc..layout.crc + size_of::<u32>()].copy_from_slice(&crc.to_le_bytes());
-        bytes
-    }
-
-    pub(super) fn slot(self) -> u64 {
-        (self.generation - 1) % ROOT_SLOTS as u64 * ROOT_BYTES as u64
-    }
-}
-
-// CatalogSnapshot and GooseTableEntry have been replaced by zero-copy FlatBuffers
+// CatalogSnapshot and GooseTableEntry have been replaced by zero-copy rkyv
 // `catalog::CatalogView` (read path) and `catalog::OwnedCatalog` (write path).
 
 pub(super) fn read_local_root(file: &PreadFile, len: u64) -> Result<CatalogRead, IoError> {

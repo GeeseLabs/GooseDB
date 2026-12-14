@@ -666,7 +666,7 @@ impl GooseTableSource {
                         decomp_ctx,
                         scratch,
                     )?;
-                    let sel = crate::parquet_decoder::eval_early_predicates(
+                    let sel = goose_format::predicate::eval_early_predicates(
                         preds,
                         &vec,
                         cur_sel.as_ref(),

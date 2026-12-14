@@ -184,7 +184,7 @@ enum Cmd {
     },
     /// Convert a directory of Parquet tables (e.g. TPC-DS 24 tables or TPC-H 8 tables) in a single
     /// streaming pass into identically ordered tuned Parquet (PageIndex + ZSTD/SNAPPY) and/or
-    /// `.goose` v1 files with a unified `manifest.json`.
+    /// `.goose` v2 files with a unified `manifest.json`.
     DualConvert {
         /// Directory containing source `*.parquet` files.
         #[arg(long)]
@@ -213,20 +213,20 @@ enum Cmd {
         /// Enable Parquet bloom filters on all columns.
         #[arg(long, default_value_t = false)]
         parquet_bloom_filter: bool,
-        /// `.goose` v1 encoder profile.
+        /// `.goose` v2 encoder profile.
         #[arg(long, value_enum, default_value_t = ProfileArg::Balanced)]
         goose_profile: ProfileArg,
-        /// Optional `.goose` v1 compression override (`auto`, `lz4`, `zstd`, `none`).
+        /// Optional `.goose` v2 compression override (`auto`, `lz4`, `zstd`, `none`).
         #[arg(long)]
         goose_compression: Option<String>,
-        /// `.goose` v1 stripe row target.
+        /// `.goose` v2 stripe row target.
         #[arg(long, default_value_t = 131_072)]
         goose_stripe_rows: usize,
-        /// `.goose` v1 page row size.
+        /// `.goose` v2 page row size.
         #[arg(long, default_value_t = 4_096)]
         goose_page_rows: usize,
     },
-    /// Run a 5-axis same-source Parquet vs `.goose` v1 format potential benchmark:
+    /// Run a 5-axis same-source Parquet vs `.goose` v2 format potential benchmark:
     /// storage/metadata/open, full-scan throughput, selective scans (1%/10%/50%), point lookups,
     /// and CPU/RSS/I/O metrics with deterministic checksum parity. Supports local paths and
     /// remote URIs (`s3://`, `gs://`, `az://`, `http(s)://`) configured via environment variables.

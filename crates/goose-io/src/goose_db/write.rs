@@ -34,24 +34,21 @@ use goose_vector::TableSource;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::ColumnSummaries;
 use super::DATA_START;
 use super::FRAGMENT_TABLE;
 use super::GooseDb;
 use super::catalog;
 use super::catalog::ASSIGNED_FIELD_IDS_KEY;
 use super::catalog::CatalogRead;
-use super::catalog::ColumnSummaries;
 use super::catalog::DeltaMutation;
 use super::catalog::MergedColumnSummary;
 use super::catalog::OwnedCatalog;
 use super::catalog::OwnedTableEntry;
-use super::catalog::encode_delta_fb;
-use super::catalog::encode_snapshot_fb;
+use super::catalog::encode_delta;
+use super::catalog::encode_snapshot;
 use super::catalog::summarize_columns;
-use super::codec::CodecChoice;
-use super::encoding::EncodingChoice;
 use super::io_error;
-use super::paged;
 use super::root::LocationReader;
 use super::root::Root;
 use super::root::check_ro_compat_writable;
@@ -62,13 +59,11 @@ use super::root::write_footer;
 use super::root::write_slot;
 use super::schema::GooseSchema;
 use super::schema::TableHll;
-use super::stripe;
 use super::stripe::BlockSpan;
 use super::stripe::READ_BATCH_ROWS;
 use super::stripe::StripeDeltaCollector;
 use super::stripe::StripeMeta;
 use super::stripe::StripeOptions;
-use super::stripe::StripeSizing;
 use super::stripe::StripeWriter;
 use crate::IoError;
 use crate::OpenDalObjectStore;
@@ -199,71 +194,94 @@ impl GooseWriteOptions {
         }
     }
 
-    pub(crate) fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
     pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
         self.prepare(schema).map(|_| ())
     }
 
     fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
-        fn dimension(value: u64, key: &str) -> Result<usize, IoError> {
-            usize::try_from(value)
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| {
-                    IoError::invalid_sql(format!("Goose {key} must be a positive addressable size"))
-                        .into()
+        catalog::WriteOptions::from(self.clone()).prepare(schema)
+    }
+}
+
+impl From<SinkWriteMode> for goose_format::WriteMode {
+    fn from(mode: SinkWriteMode) -> Self {
+        match mode {
+            SinkWriteMode::Overwrite => Self::Overwrite,
+            SinkWriteMode::Append => Self::Append,
+            SinkWriteMode::ErrorIfExists => Self::ErrorIfExists,
+        }
+    }
+}
+
+impl From<EncoderProfile> for goose_format::EncoderProfile {
+    fn from(profile: EncoderProfile) -> Self {
+        match profile {
+            EncoderProfile::Balanced => Self::Balanced,
+            EncoderProfile::FastQuery => Self::FastQuery,
+            EncoderProfile::CompactArchive => Self::CompactArchive,
+        }
+    }
+}
+
+impl From<goose_format::EncoderProfile> for EncoderProfile {
+    fn from(profile: goose_format::EncoderProfile) -> Self {
+        match profile {
+            goose_format::EncoderProfile::Balanced => Self::Balanced,
+            goose_format::EncoderProfile::FastQuery => Self::FastQuery,
+            goose_format::EncoderProfile::CompactArchive => Self::CompactArchive,
+        }
+    }
+}
+
+impl From<GooseWriteOptions> for catalog::WriteOptions {
+    fn from(o: GooseWriteOptions) -> Self {
+        Self {
+            profile: o.profile.into(),
+            column_options: o
+                .column_options
+                .into_iter()
+                .map(|(name, v)| {
+                    (
+                        name,
+                        catalog::ColumnWriteOptions {
+                            encoding: v.encoding,
+                            compression: v.compression,
+                        },
+                    )
                 })
+                .collect(),
+            compression: o.compression,
+            target_stripe_bytes: o.target_stripe_bytes,
+            target_column_chunk_bytes: o.target_column_chunk_bytes,
+            stripe_rows: o.stripe_rows,
+            page_rows: o.page_rows,
         }
-        let mut sizing = StripeSizing::default().with_exact_rows(self.stripe_rows)?;
-        if let Some(value) = self.target_stripe_bytes {
-            sizing.target_stripe_bytes = dimension(value, "target_stripe_bytes")?;
+    }
+}
+
+impl From<catalog::WriteOptions> for GooseWriteOptions {
+    fn from(o: catalog::WriteOptions) -> Self {
+        Self {
+            profile: o.profile.into(),
+            column_options: o
+                .column_options
+                .into_iter()
+                .map(|(name, v)| {
+                    (
+                        name,
+                        GooseColumnWriteOptions {
+                            encoding: v.encoding,
+                            compression: v.compression,
+                        },
+                    )
+                })
+                .collect(),
+            compression: o.compression,
+            target_stripe_bytes: o.target_stripe_bytes,
+            target_column_chunk_bytes: o.target_column_chunk_bytes,
+            stripe_rows: o.stripe_rows,
+            page_rows: o.page_rows,
         }
-        if let Some(value) = self.target_column_chunk_bytes {
-            sizing.target_column_chunk_bytes = dimension(value, "target_column_chunk_bytes")?;
-        }
-        let codec = CodecChoice::parse(self.compression.as_deref())?;
-        let mut column_options = BTreeMap::new();
-        for (name, opts) in &self.column_options {
-            if opts.encoding.is_none() && opts.compression.is_none() {
-                exn::bail!(IoError::invalid_sql(format!(
-                    "Goose column '{name}' requires an encoding or compression option"
-                )));
-            }
-            let field = schema
-                .fields
-                .iter()
-                .find(|field| &field.name == name)
-                .ok_or_else(|| IoError::invalid_sql(format!("Unknown Goose column '{name}'")))?;
-            let encoding = EncodingChoice::parse(opts.encoding.as_deref())?;
-            if !encoding.compatible(&field.data_type) {
-                exn::bail!(IoError::invalid_sql(format!(
-                    "Goose encoding {encoding:?} is incompatible with column '{name}' ({})",
-                    field.data_type
-                )));
-            }
-            let compression = match &opts.compression {
-                Some(value) => CodecChoice::parse(Some(value))?,
-                None => codec,
-            };
-            column_options.insert(name.clone(), (encoding, compression));
-        }
-        let page_rows = match self.page_rows {
-            Some(n) if (1..=stripe::MAX_STRIPE_ROWS).contains(&n) => n,
-            Some(_) => exn::bail!(IoError::invalid_sql(
-                "Goose page_rows must be between 1 and 1048576"
-            )),
-            None => paged::V2_PAGE_ROWS,
-        };
-        Ok(StripeOptions {
-            profile: self.profile,
-            codec,
-            column_options,
-            sizing,
-            page_rows,
-        })
     }
 }
 
@@ -362,7 +380,7 @@ pub(super) fn create_empty_local_locked(path: &Path) -> Result<(), IoError> {
     let (file, staging) = TemporaryDb::create(path)?;
     let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
     file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
-    let payload = encode_snapshot_fb(&OwnedCatalog::default())?;
+    let payload = encode_snapshot(&OwnedCatalog::default())?;
     publish_local(&mut file, 1, &payload)?;
     drop(file);
     staging.publish(path)?;
@@ -384,12 +402,12 @@ pub(super) fn drop_table_local_locked(path: &Path, name: &str) -> Result<(), IoE
     let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
     file.seek(SeekFrom::Start(read.root.committed_len))
         .map_err(io_error)?;
-    let payload = match encode_delta_fb((read.root, read.chain), DeltaMutation::DropTable(name))? {
+    let payload = match encode_delta((read.root, read.chain), DeltaMutation::DropTable(name))? {
         Some(delta) => delta,
         None => {
             let mut owned = read.catalog.materialize_owned()?;
             owned.tables.remove(name);
-            encode_snapshot_fb(&owned)?
+            encode_snapshot(&owned)?
         }
     };
     publish_local(&mut file, generation, &payload)?;
@@ -399,14 +417,13 @@ pub(super) fn drop_table_local_locked(path: &Path, name: &str) -> Result<(), IoE
 
 fn encode_put_table(read: &CatalogRead, table: OwnedTableEntry) -> Result<Vec<u8>, IoError> {
     if !read.catalog.tables.is_empty()
-        && let Some(delta) =
-            encode_delta_fb((read.root, read.chain), DeltaMutation::PutTable(&table))?
+        && let Some(delta) = encode_delta((read.root, read.chain), DeltaMutation::PutTable(&table))?
     {
         return Ok(delta);
     }
     let mut owned = read.catalog.materialize_owned()?;
     owned.tables.insert(table.name.clone(), table);
-    encode_snapshot_fb(&owned)
+    encode_snapshot(&owned)
 }
 
 pub(super) fn write_table_local_locked(
@@ -439,11 +456,11 @@ pub(super) fn write_table_local_locked(
             }
             let mut collector = StripeDeltaCollector::new(loc.next_stripe_id, schema.len());
             let mut target = WriteTarget::Delta {
-                options: loc.options.clone(),
+                options: loc.options.clone().into(),
                 collector: &mut collector,
             };
             write_fn(&mut file, &mut target)?;
-            let payload = match encode_delta_fb(
+            let payload = match encode_delta(
                 (read.root, read.chain),
                 DeltaMutation::AppendStripes {
                     table_name: name,
@@ -466,7 +483,7 @@ pub(super) fn write_table_local_locked(
                     for (dst, src) in tbl.column_summaries.iter_mut().zip(&collector.summaries) {
                         dst.merge_from(src);
                     }
-                    encode_snapshot_fb(&owned)?
+                    encode_snapshot(&owned)?
                 }
             };
             publish_local(&mut file, generation, &payload)?;
@@ -481,8 +498,8 @@ pub(super) fn write_table_local_locked(
         }
         let table_opts = match (mode, existing, options) {
             (SinkWriteMode::Overwrite, Some(loc), None) => loc.options.clone(),
-            (_, _, Some(o)) => o.clone(),
-            _ => GooseWriteOptions::default(),
+            (_, _, Some(o)) => o.clone().into(),
+            _ => catalog::WriteOptions::default(),
         };
         let mut new_table = OwnedTableEntry::new(name, schema, table_opts);
         let mut target = WriteTarget::Owned(&mut new_table);
@@ -497,11 +514,12 @@ pub(super) fn write_table_local_locked(
     file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
     let mut catalog = OwnedCatalog::default();
     {
-        let table = catalog.table_mut(name, schema, mode, options)?;
+        let format_opts = options.cloned().map(catalog::WriteOptions::from);
+        let table = catalog.table_mut(name, schema, mode.into(), format_opts.as_ref())?;
         let mut target = WriteTarget::Owned(table);
         write_fn(&mut file, &mut target)?;
     }
-    let payload = encode_snapshot_fb(&catalog)?;
+    let payload = encode_snapshot(&catalog)?;
     publish_local(&mut file, 1, &payload)?;
     drop(file);
     staging.publish(path)?;
@@ -652,11 +670,12 @@ fn compact_goose_db_locked(
     let mut stripes_after = 0;
     for (name, schema) in db.tables()? {
         let src = db.open_table(&name, Some(&name))?;
+        let format_opts = catalog::WriteOptions::from(src.write_options().clone());
         let table = catalog.table_mut(
             &name,
             &schema,
-            SinkWriteMode::ErrorIfExists,
-            Some(src.write_options()),
+            SinkWriteMode::ErrorIfExists.into(),
+            Some(&format_opts),
         )?;
         if let Some(loc) = db.catalog.tables.get(&name) {
             table.metadata = loc.metadata.clone();
@@ -678,7 +697,7 @@ fn compact_goose_db_locked(
         .generation
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Goose generation overflow"))?;
-    let payload = encode_snapshot_fb(&catalog)?;
+    let payload = encode_snapshot(&catalog)?;
     let root = publish_local(&mut file, generation, &payload)?;
     file.with_device(0, |raw| raw.sync_all().map_err(io_error))?;
     drop(file);
@@ -752,7 +771,7 @@ impl GooseFileWriter {
             )));
         }
         let stripe_options = options.prepare(schema)?;
-        let mut table = OwnedTableEntry::new(name, schema, options);
+        let mut table = OwnedTableEntry::new(name, schema, options.into());
         let mut resolved = Vec::with_capacity(sort_keys.len());
         for sk in sort_keys {
             let field = table
@@ -783,7 +802,7 @@ impl GooseFileWriter {
 
     /// Commits the catalog snapshot, syncs data and dual-slot root, and returns summary stats.
     pub fn finish(mut self) -> Result<GooseWriteSummary, IoError> {
-        let payload = encode_snapshot_fb(&self.catalog)?;
+        let payload = encode_snapshot(&self.catalog)?;
         let root = write_footer(&mut self.file, 1, &payload)?;
         self.file.sync_data().map_err(io_error)?;
         write_slot(&mut self.file, root)?;
@@ -848,7 +867,7 @@ impl<W: Seek + Write> GooseFragment<W> {
         out.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
         Ok(Self {
             out,
-            table: OwnedTableEntry::new(FRAGMENT_TABLE, schema, options.clone()),
+            table: OwnedTableEntry::new(FRAGMENT_TABLE, schema, options.clone().into()),
             stripes: StripeWriter::new(schema, stripe_options),
             rows: 0,
         })
@@ -905,10 +924,13 @@ impl<W: Seek + Write> GooseFragment<W> {
     pub(crate) fn finish_with_columns(mut self) -> Result<(W, u64, u64, ColumnSummaries), IoError> {
         self.stripes
             .flush_to_table(&mut self.out, &mut self.table)?;
-        let columns = summarize_columns(&self.table.schema, &self.table.column_summaries);
+        let columns = super::to_io_column_summaries(summarize_columns(
+            &self.table.schema,
+            &self.table.column_summaries,
+        ));
         let mut catalog = OwnedCatalog::default();
         catalog.tables.insert(FRAGMENT_TABLE.into(), self.table);
-        let payload = encode_snapshot_fb(&catalog)?;
+        let payload = encode_snapshot(&catalog)?;
         let root = write_footer(&mut self.out, 1, &payload)?;
         write_slot(&mut self.out, root)?;
         self.out.flush().map_err(io_error)?;
@@ -1073,15 +1095,14 @@ pub(super) fn publish_remote_drop(
             .generation
             .checked_add(1)
             .ok_or_else(|| IoError::overflow("Goose generation overflow"))?;
-        let payload =
-            match encode_delta_fb((read.root, read.chain), DeltaMutation::DropTable(name))? {
-                Some(delta) => delta,
-                None => {
-                    let mut owned = read.catalog.materialize_owned()?;
-                    owned.tables.remove(name);
-                    encode_snapshot_fb(&owned)?
-                }
-            };
+        let payload = match encode_delta((read.root, read.chain), DeltaMutation::DropTable(name))? {
+            Some(delta) => delta,
+            None => {
+                let mut owned = read.catalog.materialize_owned()?;
+                owned.tables.remove(name);
+                encode_snapshot(&owned)?
+            }
+        };
         Ok((payload, generation))
     })?;
     let st = store.clone();
@@ -1133,7 +1154,7 @@ pub(crate) fn commit_goose_remote(
                 }
                 let mut collector = StripeDeltaCollector::new(loc.next_stripe_id, schema.len());
                 let mut target = WriteTarget::Delta {
-                    options: loc.options.clone(),
+                    options: loc.options.clone().into(),
                     collector: &mut collector,
                 };
                 for fragment in fragments {
@@ -1142,7 +1163,7 @@ pub(crate) fn commit_goose_remote(
                     })?;
                     append_fragment(out, &mut target, schema, &reader, uri, None)?;
                 }
-                let payload = match encode_delta_fb(
+                let payload = match encode_delta(
                     (read.root, read.chain),
                     DeltaMutation::AppendStripes {
                         table_name: name,
@@ -1166,7 +1187,7 @@ pub(crate) fn commit_goose_remote(
                         {
                             dst.merge_from(src);
                         }
-                        encode_snapshot_fb(&owned)?
+                        encode_snapshot(&owned)?
                     }
                 };
                 return Ok((payload, generation));
@@ -1180,7 +1201,7 @@ pub(crate) fn commit_goose_remote(
                 (SinkWriteMode::Overwrite, Some(_)) => options.clone(),
                 _ => options.clone(),
             };
-            let mut new_table = OwnedTableEntry::new(name, schema, table_opts);
+            let mut new_table = OwnedTableEntry::new(name, schema, table_opts.into());
             let mut target = WriteTarget::Owned(&mut new_table);
             for fragment in fragments {
                 let uri = fragment.remote_uri.as_deref().ok_or_else(|| {
@@ -1193,7 +1214,8 @@ pub(crate) fn commit_goose_remote(
         } else {
             let mut catalog = OwnedCatalog::default();
             {
-                let table = catalog.table_mut(name, schema, mode, Some(options))?;
+                let format_opts = catalog::WriteOptions::from(options.clone());
+                let table = catalog.table_mut(name, schema, mode.into(), Some(&format_opts))?;
                 let mut target = WriteTarget::Owned(table);
                 for fragment in fragments {
                     let uri = fragment.remote_uri.as_deref().ok_or_else(|| {
@@ -1202,7 +1224,7 @@ pub(crate) fn commit_goose_remote(
                     append_fragment(out, &mut target, schema, &reader, uri, None)?;
                 }
             }
-            Ok((encode_snapshot_fb(&catalog)?, 1))
+            Ok((encode_snapshot(&catalog)?, 1))
         }
     })
     .and_then(|data| {

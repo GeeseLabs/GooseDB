@@ -175,7 +175,7 @@ fn remote_open_reads_root_with_one_suffix_get() {
     catalog
         .metadata
         .insert("padding".into(), (0..10_000).map(hex_label).collect());
-    publish_next_generation(&wide, &encode_snapshot_fb(&catalog).unwrap());
+    publish_next_generation(&wide, &encode_snapshot(&catalog).unwrap());
     assert!(footer_root(&wide).compressed_len > REMOTE_TAIL_BYTES);
 
     for (path, rows, catalog_gets) in [
@@ -219,7 +219,7 @@ fn rewrite_chunk_metas(path: &Path, edit: impl Fn(&mut ColumnChunkMeta)) {
             }
         }
     }
-    let fb_bytes = encode_snapshot_fb(&owned).unwrap();
+    let fb_bytes = encode_snapshot(&owned).unwrap();
     let mut out = OpenOptions::new()
         .read(true)
         .write(true)
@@ -606,7 +606,8 @@ fn corrupt_bloom_bytes(path: &Path, corrupt: fn(&mut [u8]), reseal: bool) {
 
 #[test]
 fn disordered_skip_index_spans_fail_open() {
-    use crate::goose_db::catalog_generated::goose::format as fb;
+    use goose_format::catalog::ArchivedCatalogPayload;
+    use goose_format::catalog::VerifiedSegment;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("unordered.goose");
@@ -616,18 +617,20 @@ fn disordered_skip_index_spans_fail_open() {
     }
     let catalog = inspect(&path).catalog.materialize_owned().unwrap();
     for bloom in [true, false] {
-        let mut payload = encode_snapshot_fb(&catalog).unwrap();
-        let seg = fb::root_as_catalog_segment(&payload).unwrap();
-        let batch = seg.tables().unwrap().get(0).stripes().unwrap();
+        let mut payload = encode_snapshot(&catalog).unwrap();
+        let seg = VerifiedSegment::new(Bytes::copy_from_slice(&payload)).unwrap();
+        let ArchivedCatalogPayload::Snapshot(tables) = &seg.root().payload else {
+            panic!("expected snapshot payload");
+        };
+        let batch = &tables[0].stripes;
         let spans = if bloom {
-            batch.bloom_spans()
+            batch.bloom_spans.as_slice()
         } else {
-            batch.page_dict_mask_spans()
-        }
-        .unwrap();
+            batch.page_dict_mask_spans.as_slice()
+        };
         assert_eq!(spans.len(), 2);
-        let start = spans.bytes().as_ptr() as usize - payload.as_ptr() as usize;
-        let len = spans.bytes().len();
+        let start = spans.as_ptr() as usize - seg.bytes().as_ptr() as usize;
+        let len = std::mem::size_of_val(spans);
         payload[start..start + len].rotate_left(len / 2);
         publish_next_generation(&path, &payload);
         let db = inspect(&path);
@@ -1012,7 +1015,7 @@ fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
     span.verify(bitmap).unwrap();
 
     // The catalog carries the span but none of the bitmap bytes.
-    let catalog = encode_snapshot_fb(&db.catalog.materialize_owned().unwrap()).unwrap();
+    let catalog = encode_snapshot(&db.catalog.materialize_owned().unwrap()).unwrap();
     assert!(!catalog.windows(bitmap.len()).any(|w| w == bitmap));
 }
 

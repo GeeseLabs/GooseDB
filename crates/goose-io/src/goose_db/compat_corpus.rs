@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Frozen `.goose` v1 compatibility corpus under `tests/fixtures/goose_compat/`.
+//! Frozen `.goose` v2 compatibility corpus under `tests/fixtures/goose_compat/`.
 //!
 //! Every fixture was written once by [`write_corpus`] and is checked in byte for byte. The
 //! checks below read the frozen bytes and assert their on-disk layout (root fields, catalog
 //! codec, delta chain depth, `PGI1` page encodings and codecs, sidecars and checksums) as well
-//! as their rows, so a reader change that misreads any v1 structure fails here.
+//! as their rows, so a reader change that misreads any v2 structure fails here.
 //!
 //! The fixtures must never be regenerated to make a failing check pass. To add a fixture, extend
 //! [`write_corpus`] and its checks, then write only the new file with
@@ -26,13 +26,13 @@
 
 use std::collections::BTreeSet;
 
+use goose_format::schema::PhysicalType;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_vector::Vector;
 
-use super::catalog_generated::goose::format as fb;
 use super::paged::MAX_PAGE_SUB_BLOCK_BYTES;
 use super::paged::PAGE_INDEX_MAGIC;
 use super::paged::PageEntry;
@@ -41,24 +41,24 @@ use super::stripe::write_stripe;
 use super::*;
 
 const REGENERATE_ENV: &str = "GOOSE_REGENERATE_COMPAT_CORPUS";
-const ALL_TYPES: &str = "v1_all_types.goose";
-const ENCODINGS: &str = "v1_encodings_codecs.goose";
-const SUB_BLOCKS: &str = "v1_sub_blocks.goose";
-const LIFECYCLE: &str = "v1_catalog_lifecycle.goose";
-const CHECKPOINT: &str = "v1_checkpoint_lz4_catalog.goose";
+const ALL_TYPES: &str = "v2_all_types.goose";
+const ENCODINGS: &str = "v2_encodings_codecs.goose";
+const SUB_BLOCKS: &str = "v2_sub_blocks.goose";
+const LIFECYCLE: &str = "v2_catalog_lifecycle.goose";
+const CHECKPOINT: &str = "v2_checkpoint_lz4_catalog.goose";
 const UNKNOWN_VERSION: &str = "v99_unknown_version.goose";
-const UNKNOWN_INCOMPAT: &str = "v1_unknown_incompat.goose";
-const UNKNOWN_RO_COMPAT: &str = "v1_unknown_ro_compat.goose";
-const UNKNOWN_PGI1_INCOMPAT: &str = "v1_unknown_pgi1_incompat.goose";
-/// Root feature bit that no v1 reader understands.
+const UNKNOWN_INCOMPAT: &str = "v2_unknown_incompat.goose";
+const UNKNOWN_RO_COMPAT: &str = "v2_unknown_ro_compat.goose";
+const UNKNOWN_PGI1_INCOMPAT: &str = "v2_unknown_pgi1_incompat.goose";
+/// Root feature bit that no v2 reader understands.
 const UNKNOWN_FEATURE_BIT: u64 = 1 << 62;
-/// `PGI1` incompatible flag that no v1 reader understands.
+/// `PGI1` incompatible flag that no v2 reader understands.
 const UNKNOWN_PGI1_FLAG: u16 = 1 << 15;
 const ENCODINGS_PAGE_ROWS: usize = 128;
 const CHECKPOINT_BASE_STRIPES: usize = 560;
 
 fn fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../goose-format/tests/fixtures/goose_compat")
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -160,6 +160,20 @@ fn chunks(path: &Path, db: &GooseDb, table: &str, stripe: usize) -> Vec<Chunk> {
                 let start = (paged.data_offset + u64::from(page.rel_offset)) as usize;
                 let stored = &bytes[start..start + page.compressed_len as usize];
                 assert_eq!(crc32fast::hash(stored), page.crc32, "{table} column {col}");
+                if page.codec == PageCodec::Snappy {
+                    let raw = snap::raw::Decoder::new().decompress_vec(stored).unwrap();
+                    let encoded = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+                    let mut decoder = paged::V2PageDecompressor::new(None).unwrap();
+                    let decoded = decoder
+                        .decompress_owned(
+                            &encoded,
+                            page.uncompressed_len as usize,
+                            page.codec,
+                            &mut paged::V2StripeDecomp::new(),
+                        )
+                        .unwrap();
+                    assert_eq!(decoded, raw);
+                }
             }
             Chunk {
                 meta,
@@ -174,9 +188,9 @@ fn kinds(pairs: &[(PageEncoding, PageCodec)]) -> BTreeSet<(u8, u8)> {
     pairs.iter().map(|&(e, c)| (e as u8, c as u8)).collect()
 }
 
-/// Asserts the root of a freshly committed v1 file with no feature bits.
-fn assert_plain_v1_root(db: &GooseDb, generation: u64, catalog_codec: u8, depth: usize) {
-    assert_eq!(db.root.version, 1);
+/// Asserts the root of a freshly committed v2 file with no feature bits.
+fn assert_plain_v2_root(db: &GooseDb, generation: u64, catalog_codec: u8, depth: usize) {
+    assert_eq!(db.root.version, 2);
     assert_eq!(db.root.generation, generation);
     assert_eq!(db.root.catalog_codec, catalog_codec);
     assert_eq!(db.root.incompat_features, 0);
@@ -186,7 +200,7 @@ fn assert_plain_v1_root(db: &GooseDb, generation: u64, catalog_codec: u8, depth:
 }
 
 // =============================================================================
-// v1_all_types.goose
+// v2_all_types.goose
 // =============================================================================
 
 fn all_types_schema() -> Schema {
@@ -379,14 +393,13 @@ fn write_all_types(path: &Path) -> Result<(), IoError> {
 
 fn check_all_types(path: &Path) {
     let db = open(path);
-    assert_plain_v1_root(&db, 1, CATALOG_CODEC_NONE, 0);
+    assert_plain_v2_root(&db, 1, CATALOG_CODEC_NONE, 0);
     let source = db.open_table("all_types", Some("all_types")).unwrap();
     assert_eq!(source.schema(), &all_types_schema());
     assert_eq!(table_rows(&db, "all_types"), rows_of(&all_types_batch()));
     let chunks = chunks(path, &db, "all_types", 0);
-    let physical: Vec<fb::PhysicalType> =
-        chunks.iter().map(|c| c.meta.paged.physical_type).collect();
-    use fb::PhysicalType as P;
+    let physical: Vec<PhysicalType> = chunks.iter().map(|c| c.meta.paged.physical_type).collect();
+    use goose_format::schema::PhysicalType as P;
     assert_eq!(
         physical,
         [
@@ -448,7 +461,7 @@ fn check_all_types(path: &Path) {
 }
 
 // =============================================================================
-// v1_encodings_codecs.goose
+// v2_encodings_codecs.goose
 // =============================================================================
 
 const SYLLABLES: [&str; 24] = [
@@ -591,7 +604,7 @@ fn check_encodings(path: &Path) {
     use PageCodec as C;
     use PageEncoding as E;
     let db = open(path);
-    assert_plain_v1_root(&db, 1, CATALOG_CODEC_NONE, 0);
+    assert_plain_v2_root(&db, 1, CATALOG_CODEC_NONE, 0);
     assert_eq!(
         db.catalog.table("encodings").unwrap().loc.options.page_rows,
         Some(ENCODINGS_PAGE_ROWS)
@@ -624,11 +637,11 @@ fn check_encodings(path: &Path) {
     assert_eq!(frame.meta.min, Some(ScalarValue::Int64(0)));
     assert_eq!(frame.meta.max, Some(ScalarValue::Int64(511 * 3)));
     let dec = &chunks[encodings_schema().index_of("bss_dec38").unwrap()];
-    assert_eq!(dec.meta.paged.physical_type, fb::PhysicalType::Int128);
+    assert_eq!(dec.meta.paged.physical_type, PhysicalType::Int128);
 }
 
 // =============================================================================
-// v1_sub_blocks.goose
+// v2_sub_blocks.goose
 // =============================================================================
 
 const BLOB_ROWS: usize = 4;
@@ -661,7 +674,7 @@ fn write_sub_blocks(path: &Path) -> Result<(), IoError> {
 
 fn check_sub_blocks(path: &Path) {
     let db = open(path);
-    assert_plain_v1_root(&db, 1, CATALOG_CODEC_NONE, 0);
+    assert_plain_v2_root(&db, 1, CATALOG_CODEC_NONE, 0);
     assert_eq!(table_rows(&db, "blobs"), rows_of(&sub_blocks_batch()));
     let chunks = chunks(path, &db, "blobs", 0);
     let blob = &chunks[1];
@@ -692,7 +705,7 @@ fn check_sub_blocks(path: &Path) {
 }
 
 // =============================================================================
-// v1_catalog_lifecycle.goose
+// v2_catalog_lifecycle.goose
 // =============================================================================
 
 fn events_schema() -> Schema {
@@ -755,7 +768,7 @@ fn write_lifecycle(path: &Path) -> Result<(), IoError> {
 
 fn check_lifecycle(path: &Path) {
     let db = open(path);
-    assert_plain_v1_root(&db, 1 + LIFECYCLE_APPENDS as u64, CATALOG_CODEC_NONE, 3);
+    assert_plain_v2_root(&db, 1 + LIFECYCLE_APPENDS as u64, CATALOG_CODEC_NONE, 3);
     assert_eq!(
         db.tables()
             .unwrap()
@@ -788,7 +801,7 @@ fn check_lifecycle(path: &Path) {
 }
 
 // =============================================================================
-// v1_checkpoint_lz4_catalog.goose
+// v2_checkpoint_lz4_catalog.goose
 // =============================================================================
 
 fn ticks(start: i64, rows: i64) -> RowVector {
@@ -822,7 +835,7 @@ fn write_checkpoint(path: &Path) -> Result<(), IoError> {
 fn check_checkpoint(path: &Path) {
     let db = open(path);
     let generation = 2 + catalog::MAX_CATALOG_DELTA_CHAIN as u64;
-    assert_plain_v1_root(&db, generation, CATALOG_CODEC_LZ4, 0);
+    assert_plain_v2_root(&db, generation, CATALOG_CODEC_LZ4, 0);
     assert!(db.root.uncompressed_len > 64 << 10);
     assert!(db.root.compressed_len * 100 <= db.root.uncompressed_len * 85);
     let rows = CHECKPOINT_BASE_STRIPES + catalog::MAX_CATALOG_DELTA_CHAIN + 1;
@@ -979,7 +992,7 @@ fn check_unknown_ro_compat(path: &Path) {
 
 fn check_unknown_pgi1_incompat(path: &Path) {
     let db = open(path);
-    assert_plain_v1_root(&db, 1, CATALOG_CODEC_NONE, 0);
+    assert_plain_v2_root(&db, 1, CATALOG_CODEC_NONE, 0);
     let source = db.open_table("t", Some("t")).unwrap();
     let (morsels, _) = source.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
     let err = source
@@ -1040,7 +1053,7 @@ fn write_corpus(dir: &Path) {
 }
 
 #[test]
-fn frozen_v1_fixtures_keep_their_layout_and_rows() {
+fn frozen_v2_fixtures_keep_their_layout_and_rows() {
     for (name, _, check) in CORPUS {
         let path = fixture(name);
         assert!(path.exists(), "missing frozen fixture {name}");

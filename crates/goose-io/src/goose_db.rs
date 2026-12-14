@@ -14,19 +14,10 @@
 
 //! Append-only single-file storage with checksummed catalog generations and column blocks.
 
-mod catalog;
-mod catalog_generated;
-mod codec;
-mod encoding;
-mod fsst;
-mod paged;
 #[cfg(any(test, feature = "test-utils"))]
 mod reseal;
 mod root;
 mod scan;
-mod schema;
-mod skip_index;
-mod stripe;
 mod write;
 
 #[cfg(test)]
@@ -52,6 +43,23 @@ use catalog::CATALOG_CODEC_NONE;
 use catalog::CatalogChain;
 use catalog::CatalogView;
 use exn::Result;
+use goose_format::DATA_START;
+use goose_format::MAX_CATALOG_BYTES;
+use goose_format::ROOT_BYTES;
+use goose_format::ROOT_SLOTS;
+pub(super) use goose_format::SUPPORTED_INCOMPAT_FEATURES;
+pub(super) use goose_format::SUPPORTED_RO_COMPAT_FEATURES;
+pub(super) use goose_format::VERSION;
+pub(super) use goose_format::catalog;
+#[cfg(test)]
+pub(super) use goose_format::codec;
+#[cfg(test)]
+pub(super) use goose_format::encoding;
+pub(super) use goose_format::fsst;
+pub(super) use goose_format::paged;
+pub(super) use goose_format::schema;
+pub(super) use goose_format::skip_index;
+pub(super) use goose_format::stripe;
 #[cfg(test)]
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
@@ -119,31 +127,6 @@ use crate::object_store::ObjectStore;
 use crate::prefetch::ObjectStoreScanOptions;
 use crate::sink::SinkWriteMode;
 use crate::sink::lock_sink_target;
-
-const MAGIC: &[u8; 8] = b"GOOSEDB1";
-pub(super) const VERSION: u16 = 1;
-/// Reserved incompatible feature bit for future out-of-line large-value blob regions
-/// (`StripeBatch.blob_spans`, e.g. single values `> 256 KiB`). Not yet emitted by this writer;
-/// older readers will reject files setting this bit cleanly instead of misreading page bytes.
-#[expect(
-    dead_code,
-    reason = "reserved v1 incompat feature bit for future out-of-line blobs"
-)]
-pub(super) const INCOMPAT_FEATURE_OUT_OF_LINE_BLOBS: u64 = 1 << 0;
-/// Incompatible feature bits understood by this reader.
-///
-/// Format evolution rule: any future catalog field, layout variant, or physical encoding
-/// change that alters how existing bytes are interpreted MUST allocate a bit here and set
-/// it in `Root::incompat_features`, so older readers fail explicitly instead of misreading.
-pub(super) const SUPPORTED_INCOMPAT_FEATURES: u64 = 0;
-/// Read-only-compatible feature bits understood by this writer.
-/// Unknown bits allow read-only queries to succeed while rejecting writes/appends/drops.
-pub(super) const SUPPORTED_RO_COMPAT_FEATURES: u64 = 0;
-const ROOT_BYTES: usize = 80;
-// Successive commits alternate between the two publication slots at the start of the file.
-const ROOT_SLOTS: usize = 2;
-const DATA_START: u64 = (ROOT_SLOTS * ROOT_BYTES) as u64;
-const MAX_CATALOG_BYTES: usize = 64 << 20;
 const REMOTE_TAIL_BYTES: u64 = 512 << 10;
 /// Opens of a local file that grows while it is read. Each retry follows a commit that landed
 /// between taking the file length and reading the root slots.
@@ -543,7 +526,7 @@ impl GooseDb {
             pre_pruned: 0,
             schema: entry.ir_schema.as_ref().clone(),
             catalog: self.catalog.clone(),
-            write_options: entry.options.clone(),
+            write_options: entry.options.clone().into(),
             scan_options: ObjectStoreScanOptions::default(),
             reader: self.reader.clone(),
             credentials: self.credentials.clone(),
@@ -636,6 +619,132 @@ impl GooseDb {
             }
             target.flush_writer(file, &mut writer)
         })
+    }
+}
+
+pub(super) fn to_format_predicate(
+    value: crate::parquet_decoder::EarlyPredicate,
+) -> goose_format::predicate::EarlyPredicate {
+    use goose_format::predicate::EarlyPredicate as Output;
+
+    use crate::parquet_decoder::EarlyPredicate as Input;
+    match value {
+        Input::IsNull => Output::IsNull,
+        Input::IsNotNull => Output::IsNotNull,
+        Input::Runtime(filter) => Output::Runtime(filter),
+        Input::Cmp { op, lit } => Output::Cmp { op, lit },
+        Input::Between { low, high } => Output::Between { low, high },
+        Input::InSet(values) => Output::InSet(values),
+        Input::Like(pattern) => Output::Like(pattern),
+        Input::NotLike(pattern) => Output::NotLike(pattern),
+    }
+}
+
+pub(super) fn to_io_column_stats(stats: goose_format::ColumnStats) -> crate::stats::ColumnStats {
+    crate::stats::ColumnStats {
+        min: stats.min,
+        max: stats.max,
+        null_count: stats.null_count,
+    }
+}
+
+pub(crate) type ColumnSummaries = Vec<(u32, u64, crate::stats::ColumnStats)>;
+
+pub(super) fn to_io_column_summaries(
+    summaries: goose_format::catalog::ColumnSummaries,
+) -> ColumnSummaries {
+    summaries
+        .into_iter()
+        .map(|(id, bytes, stats)| (id, bytes, to_io_column_stats(stats)))
+        .collect()
+}
+
+impl GooseTableSource {
+    fn table_location(&self) -> Result<&catalog::TableLocation, IoError> {
+        self.catalog.tables.get(&self.table_name).ok_or_else(|| {
+            IoError::table_not_found(format!("Goose table '{}' does not exist", self.table_name))
+                .into()
+        })
+    }
+
+    /// Field IDs stored for the table's columns, in schema order.
+    pub(crate) fn field_ids(&self) -> Result<Vec<u32>, IoError> {
+        Ok(self
+            .table_location()?
+            .schema
+            .fields
+            .iter()
+            .map(|f| f.id)
+            .collect())
+    }
+
+    /// Whether the writer assigned the field IDs from an external schema; see
+    /// [`catalog::ASSIGNED_FIELD_IDS_KEY`]. Positional IDs alone do not identify a column across
+    /// schemas.
+    pub(crate) fn has_assigned_field_ids(&self) -> Result<bool, IoError> {
+        Ok(self
+            .table_location()?
+            .metadata
+            .get(catalog::ASSIGNED_FIELD_IDS_KEY)
+            .is_some_and(|v| v == "true"))
+    }
+
+    /// Committed row count of the table.
+    pub(crate) fn total_rows(&self) -> Result<u64, IoError> {
+        Ok(self.table_location()?.total_rows)
+    }
+
+    /// Table-level column statistics; see [`catalog::summarize_columns`].
+    pub(crate) fn column_summaries(&self) -> Result<ColumnSummaries, IoError> {
+        let loc = self.table_location()?;
+        Ok(to_io_column_summaries(catalog::summarize_columns(
+            &loc.schema,
+            &loc.column_summaries,
+        )))
+    }
+
+    /// `(stripe_id, num_rows)` of each stripe in row order. A row's ordinal position in the
+    /// table is the sum of the rows of the stripes before its own plus its offset in it.
+    pub(crate) fn stripe_rows(&self) -> Result<Vec<(u64, u64)>, IoError> {
+        let tv = catalog::TableView {
+            catalog: self.catalog.as_ref(),
+            loc: self.table_location()?,
+        };
+        (0..tv.num_stripes())
+            .map(|i| {
+                let sv = tv.stripe(i)?;
+                Ok((sv.stripe_id(), sv.num_rows()))
+            })
+            .collect()
+    }
+
+    /// Zone-map statistics of each column in stripe `stripe_idx`, when recorded.
+    pub(crate) fn stripe_column_stats(
+        &self,
+        stripe_idx: usize,
+    ) -> Result<Vec<Option<crate::stats::ColumnStats>>, IoError> {
+        let tv = catalog::TableView {
+            catalog: self.catalog.as_ref(),
+            loc: self.table_location()?,
+        };
+        let sv = tv.stripe(stripe_idx)?;
+        Ok(self
+            .schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(c, field)| {
+                (c < sv.num_columns())
+                    .then(|| {
+                        sv.column(c)
+                            .ok()?
+                            .stats(&field.data_type)
+                            .ok()
+                            .map(to_io_column_stats)
+                    })
+                    .flatten()
+            })
+            .collect())
     }
 }
 

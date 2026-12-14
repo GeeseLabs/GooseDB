@@ -482,7 +482,8 @@ fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
 
 #[test]
 fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
-    use crate::goose_db::catalog_generated::goose::format as fb;
+    use goose_format::schema::PhysicalType;
+
     use crate::goose_db::schema::GooseField;
     use crate::goose_db::schema::GooseLogicalType;
     use crate::goose_db::schema::GooseSchema;
@@ -529,7 +530,7 @@ fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
         .open(&path)
         .unwrap();
     out.seek(SeekFrom::End(0)).unwrap();
-    let fb_bytes = encode_snapshot_fb(&owned).unwrap();
+    let fb_bytes = encode_snapshot(&owned).unwrap();
     let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
     publish_local(&mut admitted, db.root.generation + 1, &fb_bytes).unwrap();
     drop(admitted);
@@ -562,17 +563,8 @@ fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
         fields: vec![GooseField {
             id: 1,
             name: "tags".into(),
-            physical_type: fb::PhysicalType::Null,
-            logical_type: GooseLogicalType::List {
-                element: Box::new(GooseField {
-                    id: 2,
-                    name: "item".into(),
-                    physical_type: fb::PhysicalType::Binary,
-                    logical_type: GooseLogicalType::Utf8,
-                    nullable: true,
-                    metadata: BTreeMap::new(),
-                }),
-            },
+            physical_type: PhysicalType::Null,
+            logical_type: GooseLogicalType::List,
             nullable: true,
             metadata: BTreeMap::new(),
         }],
@@ -680,11 +672,12 @@ fn table_level_hll_merges_accurately_across_stripes_and_timestamps_store_nanos()
 
 #[test]
 fn decimal_scale_mismatch_and_int32_rf_never_unsoundly_prune_page() {
+    use goose_format::predicate::EarlyPredicate;
+
     use crate::goose_db::paged::PageCodec;
     use crate::goose_db::paged::PageEncoding;
     use crate::goose_db::paged::PageEntry;
     use crate::goose_db::paged::PageMinMax;
-    use crate::parquet_decoder::EarlyPredicate;
 
     let entry = PageEntry {
         rel_offset: 0,

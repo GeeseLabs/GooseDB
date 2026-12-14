@@ -22,7 +22,6 @@ mod stats;
 mod table_source;
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -31,6 +30,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
+use goose_format::predicate::EarlyPredicate;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::CustomMorsel;
@@ -50,19 +50,16 @@ use super::catalog;
 use super::catalog::CatalogView;
 use super::catalog::MergedColumnSummary;
 use super::catalog::StripeRun;
-use super::catalog::VerifiedSegment;
 use super::fsst::FsstTable;
 use super::paged::PageDecodeScratch;
 use super::paged::PageIndex;
 use super::paged::V2StripeDecomp;
 use super::root::LocationReader;
-use super::schema;
 use super::stripe::ColumnChunkMeta;
 use super::stripe::READ_BATCH_ROWS;
 use super::write::GooseWriteOptions;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::parquet_decoder::EarlyPredicate;
 use crate::prefetch::ObjectStoreScanOptions;
 use crate::prefetch::PrefetchMorselTicket;
 use crate::stats::can_prune_with_filters;
@@ -73,7 +70,7 @@ pub(crate) struct GooseStageScan {
     table_name: String,
     data_end: u64,
     pre_pruned: usize,
-    catalog_fb: Vec<u8>,
+    catalog_bytes: Vec<u8>,
 }
 
 /// Observed runtime page-pruning and I/O counters for a `GooseTableSource`.
@@ -683,70 +680,24 @@ impl GooseTableSource {
                 "Goose stage exceeds database length"
             ));
         }
-        let seg = VerifiedSegment::new(Bytes::from(scan.catalog_fb))?;
-        let fb_tables = seg
-            .root()
-            .tables()
-            .ok_or_else(|| IoError::data_corruption("Missing table in Goose stage catalog"))?;
-        if fb_tables.len() != 1 {
+        let mut catalog =
+            CatalogView::from_snapshot(Bytes::from(scan.catalog_bytes), scan.data_end)?;
+        if catalog.tables.len() != 1 {
             exn::bail!(IoError::data_corruption(
                 "Expected exactly one table in Goose stage catalog"
             ));
         }
-        let fb_table = fb_tables.get(0);
-        let parsed_schema = schema::GooseSchema::from_fb(fb_table.schema())?;
-        let ir_schema = Arc::new(parsed_schema.to_ir()?);
-        if !ir_schema.same_layout(schema) {
-            exn::bail!(IoError::data_corruption(
-                "Goose stage catalog schema does not match planned schema"
-            ));
-        }
-        let (stripe_count, stripe_rows) = match fb_table.stripes() {
-            Some(batch) => catalog::validate_stripe_batch(batch, ir_schema.len())?,
-            None => (0, 0),
-        };
-        if stripe_rows != fb_table.total_rows() {
-            exn::bail!(IoError::data_corruption(
-                "Goose stage catalog row count does not match its stripes"
-            ));
-        }
-        let loc = catalog::TableLocation {
-            name: scan.table_name.clone(),
-            schema: parsed_schema,
-            ir_schema,
-            options: GooseWriteOptions::default(),
-            metadata: BTreeMap::new(),
-            sort_keys: Vec::new(),
-            next_stripe_id: fb_table.next_stripe_id(),
-            total_rows: fb_table.total_rows(),
-            total_storage_bytes: fb_table.total_storage_bytes(),
-            column_summaries: vec![MergedColumnSummary::default(); schema.len()],
-            stripe_runs: if stripe_count > 0 {
-                vec![StripeRun {
-                    seg_idx: 0,
-                    container_idx: 0,
-                    is_delta_op: false,
-                    count: stripe_count,
-                    committed_end: scan.data_end,
-                }]
-            } else {
-                Vec::new()
-            },
-            total_stripes: stripe_count,
-        };
-        let mut tables = BTreeMap::new();
-        tables.insert(scan.table_name.clone(), loc);
-        let mut catalog = CatalogView {
-            segments: vec![seg],
-            file_metadata: BTreeMap::new(),
-            tables,
-        };
         // The stage carries the surviving stripes, so their metadata yields the column
         // summaries that size projected reads on the worker.
         let column_summaries = {
             let tv = catalog
                 .table(&scan.table_name)
                 .ok_or_else(|| IoError::data_corruption("Missing table in Goose stage catalog"))?;
+            if !tv.loc.ir_schema.same_layout(schema) {
+                exn::bail!(IoError::data_corruption(
+                    "Goose stage catalog schema does not match planned schema"
+                ));
+            }
             let mut summaries = vec![MergedColumnSummary::default(); schema.len()];
             for i in 0..tv.num_stripes() {
                 let stripe = tv.stripe(i)?;
@@ -793,6 +744,10 @@ impl GooseTableSource {
                 stripe.column(i)?.stats(&self.schema.field(i).data_type)?,
             ));
         }
+        let stats: Vec<Option<crate::stats::ColumnStats>> = stats
+            .into_iter()
+            .map(|s| s.map(super::to_io_column_stats))
+            .collect();
         Ok(can_prune_with_filters(filters, &self.schema, &stats))
     }
 

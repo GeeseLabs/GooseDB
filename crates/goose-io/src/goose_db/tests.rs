@@ -37,8 +37,8 @@ use goose_vector::Vector;
 
 use super::catalog::DeltaMutation;
 use super::catalog::VerifiedSegment;
-use super::catalog::encode_delta_fb;
-use super::catalog::encode_snapshot_fb;
+use super::catalog::encode_delta;
+use super::catalog::encode_snapshot;
 use super::codec::CodecChoice;
 use super::encoding::EncodingChoice;
 use super::paged::PageDecodeScratch;
@@ -1315,7 +1315,7 @@ fn parallel_stripe_encoding_matches_sequential_bytes_and_round_trips() {
 
 #[test]
 fn wide_decimal_tables_narrow_fitting_chunks_and_keep_exact_values() {
-    use super::catalog_generated::goose::format as fb;
+    use goose_format::schema::PhysicalType;
 
     let dir = tempfile::tempdir().unwrap();
     let ty = DataType::Decimal(38, 2);
@@ -1345,8 +1345,8 @@ fn wide_decimal_tables_narrow_fitting_chunks_and_keep_exact_values() {
         data_type: DataType::Boolean,
     };
     for (name, values, physical_type) in [
-        ("fitting", &fitting, fb::PhysicalType::Int64),
-        ("overflowing", &overflowing, fb::PhysicalType::Int128),
+        ("fitting", &fitting, PhysicalType::Int64),
+        ("overflowing", &overflowing, PhysicalType::Int128),
     ] {
         let path = dir.path().join(format!("{name}.goose"));
         GooseDb::append_batches(

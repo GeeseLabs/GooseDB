@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use exn::Result;
+use goose_format::predicate::EarlyPredicate;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
@@ -50,15 +51,13 @@ use crate::goose_db::catalog::MergedColumnSummary;
 use crate::goose_db::catalog::OwnedCatalog;
 use crate::goose_db::catalog::OwnedTableEntry;
 use crate::goose_db::catalog::StripeRun;
-use crate::goose_db::catalog::encode_snapshot_fb;
+use crate::goose_db::catalog::encode_snapshot;
 use crate::goose_db::paged::V2_PAGE_ROWS;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::skip_index::bloom_can_prune;
 use crate::goose_db::skip_index::bloom_excludes;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::DistinctCount;
-use crate::goose_db::write::GooseWriteOptions;
-use crate::parquet_decoder::EarlyPredicate;
 use crate::prefetch::MorselPrefetchHub;
 use crate::prefetch::ObjectStoreScanMode;
 use crate::prefetch::PrefetchMorselTicket;
@@ -291,18 +290,18 @@ impl TableSource for GooseTableSource {
             total_storage_bytes,
             stripes: kept_stripes,
             column_summaries,
-            options: GooseWriteOptions::default(),
+            options: Default::default(),
             metadata: BTreeMap::new(),
             sort_keys: Vec::new(),
         };
         mini.tables.insert(self.table_name.clone(), entry);
-        let catalog_fb = encode_snapshot_fb(&mini)?;
+        let catalog_bytes = encode_snapshot(&mini)?;
         let scan = GooseStageScan {
             location: self.location.clone(),
             table_name: self.table_name.clone(),
             data_end: self.data_end,
             pre_pruned,
-            catalog_fb,
+            catalog_bytes,
         };
         let payload = IoStageScanPayload::Goose(scan);
         Ok(Some(encode_io_stage_scan(
@@ -891,7 +890,18 @@ impl GooseTableSource {
             &self.schema,
             runtime_filters,
             &eligible,
-        );
+        )
+        .into_iter()
+        .map(|(index, preds)| {
+            (
+                index,
+                preds
+                    .into_iter()
+                    .map(crate::goose_db::to_format_predicate)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
         let projection = projection
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.len()).collect());

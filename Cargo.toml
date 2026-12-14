@@ -20,6 +20,7 @@ members = [
   "crates/goose-function",
   "crates/goose-optimizer",
   "crates/goose-sql",
+  "crates/goose-format",
   "crates/goose-parquet",
   "crates/goose-io",
   "crates/goose-exec",
@@ -56,6 +57,7 @@ dbg_macro = "deny"
 goose-control = { path = "crates/goose-control", version = "0.1.0" }
 goose-dataframe = { path = "crates/goose-dataframe", version = "0.1.0" }
 goose-exec = { path = "crates/goose-exec", version = "0.1.0" }
+goose-format = { path = "crates/goose-format", version = "0.1.0" }
 goose-function = { path = "crates/goose-function", version = "0.1.0" }
 goose-io = { path = "crates/goose-io", version = "0.1.0" }
 goose-ir = { path = "crates/goose-ir", version = "0.1.0" }
@@ -98,7 +100,6 @@ divan = { version = "0.1.21", default-features = false, features = ["help"] }
 exn = "0.4.0-rc.1"
 fastant = "0.1"
 fastrace = { version = "0.7", features = ["enable"] }
-flatbuffers = "25.12.19"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-core = "0.3"
 hashcrew = { version = "0.3", features = ["xxhash"] }
@@ -135,6 +136,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
   "json",
 ] }
+rkyv = { version = "0.8", features = ["bytecheck"] }
 roaring = "0.11.5"
 rustix = { version = "1", features = ["thread"] }
 rustyline = { version = "19.0", default-features = false, features = [

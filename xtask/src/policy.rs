@@ -72,6 +72,17 @@ fn dependencies(package: &Package) -> Result<(), String> {
         .collect();
 
     let expected: Option<&[&str]> = match package.name.as_str() {
+        "goose-format" => Some(&[
+            "bytes",
+            "crc32fast",
+            "exn",
+            "goose-function",
+            "goose-ir",
+            "goose-vector",
+            "lz4_flex",
+            "rkyv",
+            "zstd",
+        ]),
         "goose-ir" => Some(&["hashcrew", "stacksafe"]),
         "goose-vector" => Some(&["goose-ir", "exn", "macroweave"]),
         "goose-function" => Some(&["goose-ir", "goose-vector", "exn", "regex", "stacksafe"]),
@@ -145,6 +156,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
     ) {
         for forbidden in [
             "goose-io",
+            "goose-format",
             "goose-parquet",
             "tokio",
             "serde",
@@ -194,8 +206,35 @@ fn dependencies(package: &Package) -> Result<(), String> {
 
     let wall: &[&str] = match package.name.as_str() {
         "goose-control" => &["goose-cli"],
+        "goose-format" => &[
+            "goose-io",
+            "goose-parquet",
+            "parquet",
+            "arrow-array",
+            "arrow-buffer",
+            "arrow-ipc",
+            "arrow-schema",
+            "flatbuffers",
+            "goose-sql",
+            "goose-optimizer",
+            "goose-exec",
+            "goose-dataframe",
+            "goose-control",
+            "goose-cli",
+            "tokio",
+            "opendal",
+            "opendal-http-transport-reqwest",
+            "cache2",
+            "roaring",
+            "snap",
+            "flate2",
+            "reqwest",
+            "io-uring",
+            "aws-lc-rs",
+        ],
         "goose-parquet" => &[
             "goose-io",
+            "goose-format",
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
@@ -210,6 +249,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "aws-lc-rs",
         ],
         "goose-cli" => &[
+            "goose-format",
             "goose-parquet",
             "arrow-array",
             "arrow-buffer",
@@ -230,6 +270,11 @@ fn dependencies(package: &Package) -> Result<(), String> {
 
     if package.name != "goose-io" {
         for io_only in IO_ONLY {
+            if package.name == "goose-format"
+                && matches!(io_only, "crc32fast" | "lz4_flex" | "zstd")
+            {
+                continue;
+            }
             if package.name == "goose-parquet" && matches!(io_only, "snap" | "zstd") {
                 continue;
             }
@@ -270,6 +315,7 @@ const LIBRARIES: &[&str] = &[
     "goose-function",
     "goose-optimizer",
     "goose-sql",
+    "goose-format",
     "goose-io",
     "goose-parquet",
     "goose-exec",
@@ -288,6 +334,7 @@ const PORTABLE_CORE: &[&str] = &[
     "goose-function",
     "goose-optimizer",
     "goose-sql",
+    "goose-format",
     "goose-io",
     "goose-parquet",
     "goose-exec",

@@ -4,7 +4,7 @@
 
 > **Unstable / Excluded from v1.0**: The `.goose` format is **unstable (experimental)** and excluded from GooseDB `v1.0` stability guarantees. Its on-disk layout and write options may change before stabilization in a later release; for durable cross-version storage in `1.x`, use [Apache Iceberg or Parquet](/reference/formats/open-formats). See [v1.0 Stability & Interface Contracts](/reference/stability).
 >
-> **Binary wire specification**: For the v1 byte layout, 80-byte root slots, FlatBuffers metadata, `PGI1` page headers, skip-index bitmaps, and compatibility fixtures, see [`.goose` v1 Wire Specification](/architecture/goose-format-spec).
+> **Binary wire specification**: For the v2 byte layout, 80-byte root slots, `rkyv` metadata, `PGI1` page headers, skip-index bitmaps, and compatibility fixtures, see [`.goose` v2 Wire Specification](/architecture/goose-format-spec).
 
 ## When to Use `.goose`
 

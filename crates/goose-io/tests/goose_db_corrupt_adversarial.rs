@@ -14,17 +14,18 @@
 
 //! Corrupt, truncated, bit-flipped and maliciously re-sealed `.goose` inputs.
 //!
-//! Every test writes valid multi-stripe `.goose` v1 files through the public writer, mutates
+//! Every test writes valid multi-stripe `.goose` v2 files through the public writer, mutates
 //! the bytes, and reads them back through the local-file reader and an in-memory
 //! [`ObjectStore`]. A read must either fail with an error or return exactly the original rows.
 //! It must never panic, hang or abort on an oversized allocation.
 //!
-//! Catalog mutations decompress the FlatBuffers catalog, overwrite fields in place, and re-seal
+//! Catalog mutations decompress the rkyv catalog, overwrite fields in place, and re-seal
 //! the catalog checksum and both root copies so the corruption reaches the stripe, page and
 //! statistics decoders instead of stopping at the catalog checksum.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::mem::size_of_val;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use goose_format::catalog::VerifiedSegment;
 use goose_io::BoxFuture;
 use goose_io::GooseColumnWriteOptions;
 use goose_io::GooseDb;
@@ -598,7 +600,7 @@ const BOTH: &[Path_] = &[Path_::Local, Path_::Memory];
 const MEMORY: &[Path_] = &[Path_::Memory];
 
 // ---------------------------------------------------------------------------------------------
-// Root and catalog helpers. The layout mirrors the documented 80-byte v1 root.
+// Root and catalog helpers. The layout mirrors the documented 80-byte v2 root.
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -724,7 +726,7 @@ fn with_root(file: &[u8], edit: impl FnOnce(&mut Root)) -> Vec<u8> {
     reseal(file, root, original.slot())
 }
 
-/// Returns the uncompressed FlatBuffers catalog of a single-generation file.
+/// Returns the uncompressed rkyv catalog of a single-generation file.
 fn catalog(file: &[u8]) -> Vec<u8> {
     let root = footer(file);
     let start = root.catalog_offset as usize;
@@ -736,97 +738,20 @@ fn catalog(file: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Replaces the catalog with `fb` stored uncompressed and re-seals the catalog checksum and
+/// Replaces the catalog with `archive` stored uncompressed and re-seals the catalog checksum and
 /// both root copies.
-fn with_catalog(file: &[u8], fb: &[u8]) -> Vec<u8> {
+fn with_catalog(file: &[u8], archive: &[u8]) -> Vec<u8> {
     let mut root = footer(file);
     let slot = root.slot();
     let mut out = file[..root.catalog_offset as usize].to_vec();
-    out.extend_from_slice(fb);
+    out.extend_from_slice(archive);
     out.extend_from_slice(&[0; ROOT_BYTES]);
     root.codec = 0;
-    root.compressed_len = fb.len() as u64;
-    root.uncompressed_len = fb.len() as u64;
-    root.catalog_crc = crc32fast::hash(fb);
+    root.compressed_len = archive.len() as u64;
+    root.uncompressed_len = archive.len() as u64;
+    root.catalog_crc = crc32fast::hash(archive);
     root.committed_len = out.len() as u64;
     reseal(&out, root, slot)
-}
-
-/// Read-only navigation over the generated catalog FlatBuffer. Field slots follow the
-/// declaration order in `catalog.fbs`: vtable offset = 4 + 2 * field index.
-struct Fb<'a>(&'a [u8]);
-
-impl Fb<'_> {
-    fn u16(&self, at: usize) -> usize {
-        u16::from_le_bytes([self.0[at], self.0[at + 1]]) as usize
-    }
-
-    fn u32(&self, at: usize) -> usize {
-        u32_at(self.0, at) as usize
-    }
-
-    fn root(&self) -> usize {
-        self.u32(0)
-    }
-
-    fn field(&self, table: usize, vt_offset: usize) -> Option<usize> {
-        let vtable = (table as i64 - i64::from(u32_at(self.0, table) as i32)) as usize;
-        if vt_offset >= self.u16(vtable) {
-            return None;
-        }
-        let offset = self.u16(vtable + vt_offset);
-        (offset != 0).then_some(table + offset)
-    }
-
-    fn deref(&self, at: usize) -> usize {
-        at + self.u32(at)
-    }
-
-    fn child(&self, table: usize, vt_offset: usize) -> Option<usize> {
-        self.field(table, vt_offset).map(|at| self.deref(at))
-    }
-
-    /// `(first element, element count)` of a vector field.
-    fn vector(&self, table: usize, vt_offset: usize) -> Option<(usize, usize)> {
-        let vector = self.child(table, vt_offset)?;
-        Some((vector + 4, self.u32(vector)))
-    }
-}
-
-mod vt {
-    pub const SEGMENT_TABLES: usize = 8;
-    pub const TABLE_TOTAL_ROWS: usize = 10;
-    pub const TABLE_NEXT_STRIPE_ID: usize = 8;
-    pub const TABLE_STORAGE_BYTES: usize = 12;
-    pub const TABLE_STRIPES: usize = 14;
-    pub const TABLE_SUMMARIES: usize = 16;
-    pub const SUMMARY_NULL_COUNT: usize = 4;
-    pub const SUMMARY_MIN: usize = 10;
-    pub const SUMMARY_MAX: usize = 12;
-    pub const SUMMARY_HLL: usize = 14;
-    pub const STRIPES_NUM_COLUMNS: usize = 4;
-    pub const STRIPES_IDS: usize = 6;
-    pub const STRIPES_ROWS: usize = 8;
-    pub const STRIPES_UNCOMPRESSED: usize = 10;
-    pub const STRIPES_LOGICAL: usize = 12;
-    pub const STRIPES_NULLS: usize = 14;
-    pub const STRIPES_DISTINCT_KIND: usize = 16;
-    pub const STRIPES_DISTINCT: usize = 18;
-    pub const STRIPES_PAGED_OFFSET: usize = 20;
-    pub const STRIPES_PAGED_LEN: usize = 22;
-    pub const STRIPES_PAGE_INDEX: usize = 24;
-    pub const STRIPES_PAGE_COUNT: usize = 26;
-    pub const STRIPES_PHYSICAL: usize = 28;
-    pub const STRIPES_MIN: usize = 30;
-    pub const STRIPES_MAX: usize = 32;
-    pub const STRIPES_DICT: usize = 34;
-    pub const STRIPES_FSST: usize = 36;
-    pub const STRIPES_ZSTD_DICT: usize = 38;
-    pub const STRIPES_BLOB: usize = 40;
-    pub const STRIPES_BLOCKS: usize = 42;
-    pub const POOL_OFFSETS: usize = 4;
-    pub const POOL_DATA: usize = 6;
-    pub const BLOCKS_COLUMN_BLOCKS: usize = 10;
 }
 
 /// One mutable scalar slot inside the catalog.
@@ -860,252 +785,130 @@ fn sample(count: usize) -> Vec<usize> {
     picks
 }
 
-fn push_scalar_vector(
-    fb: &Fb<'_>,
-    table: usize,
-    field: usize,
-    width: usize,
-    name: &str,
-    kind: SlotKind,
-    out: &mut Vec<Slot>,
-) {
-    if let Some((start, count)) = fb.vector(table, field) {
-        for i in sample(count) {
-            out.push(Slot {
-                label: format!("{name}[{i}]"),
-                at: start + i * width,
-                width,
-                kind,
+/// Compute offsets from a checked aligned copy of the same archive. Mutations
+/// target the original file bytes, never the validated references.
+fn offset<T>(segment: &VerifiedSegment, value: &T) -> usize {
+    std::ptr::from_ref(value) as usize - segment.bytes().as_ptr() as usize
+}
+
+fn catalog_slots(bytes: &[u8]) -> Vec<Slot> {
+    use SlotKind::*;
+    let segment = VerifiedSegment::new(Bytes::copy_from_slice(bytes)).unwrap();
+    let mut slots = Vec::new();
+    macro_rules! scalar {
+        ($field:expr, $label:expr, $kind:expr) => {{
+            let value = &$field;
+            slots.push(Slot {
+                label: $label,
+                at: offset(&segment, value),
+                width: size_of_val(value),
+                kind: $kind,
             });
-        }
+        }};
     }
-}
-
-fn push_spans(fb: &Fb<'_>, base: usize, name: &str, out: &mut Vec<Slot>) {
-    for (offset, width, field, kind) in [
-        (0, 8, "offset", SlotKind::SpanOffset),
-        (8, 4, "compressed_len", SlotKind::SpanLen),
-        (12, 4, "uncompressed_len", SlotKind::SpanLen),
-        (16, 4, "crc32", SlotKind::Other),
-    ] {
-        let _ = fb;
-        out.push(Slot {
-            label: format!("{name}.{field}"),
-            at: base + offset,
-            width,
-            kind,
-        });
-    }
-}
-
-/// Enumerates mutable slots of every table in the catalog.
-fn catalog_slots(fb_bytes: &[u8]) -> Vec<Slot> {
-    let fb = Fb(fb_bytes);
-    let mut out = Vec::new();
-    let root = fb.root();
-    let (tables, count) = fb.vector(root, vt::SEGMENT_TABLES).expect("catalog tables");
-    for t in 0..count {
-        let entry = fb.deref(tables + 4 * t);
+    for (t, table) in segment.snapshot_tables().unwrap().iter().enumerate() {
         let prefix = format!("table{t}");
-        for (field, name, kind) in [
-            (vt::TABLE_TOTAL_ROWS, "total_rows", SlotKind::Rows),
-            (vt::TABLE_NEXT_STRIPE_ID, "next_stripe_id", SlotKind::Other),
-            (
-                vt::TABLE_STORAGE_BYTES,
-                "total_storage_bytes",
-                SlotKind::Other,
-            ),
-        ] {
-            if let Some(at) = fb.field(entry, field) {
-                out.push(Slot {
-                    label: format!("{prefix}.{name}"),
-                    at,
-                    width: 8,
-                    kind,
-                });
-            }
-        }
-        if let Some((summaries, n)) = fb.vector(entry, vt::TABLE_SUMMARIES) {
-            for c in sample(n) {
-                let summary = fb.deref(summaries + 4 * c);
-                if let Some(at) = fb.field(summary, vt::SUMMARY_NULL_COUNT) {
-                    out.push(Slot {
-                        label: format!("{prefix}.summary[{c}].null_count"),
-                        at,
-                        width: 8,
-                        kind: SlotKind::Other,
-                    });
-                }
-                for (field, name) in [
-                    (vt::SUMMARY_MIN, "min"),
-                    (vt::SUMMARY_MAX, "max"),
-                    (vt::SUMMARY_HLL, "hll"),
-                ] {
-                    if let Some(at) = fb.field(summary, field) {
-                        let vector = fb.deref(at);
-                        out.push(Slot {
-                            label: format!("{prefix}.summary[{c}].{name}.len"),
-                            at: vector,
-                            width: 4,
-                            kind: SlotKind::Other,
-                        });
-                        if fb.u32(vector) > 0 {
-                            out.push(Slot {
-                                label: format!("{prefix}.summary[{c}].{name}[0]"),
-                                at: vector + 4,
-                                width: 1,
-                                kind: SlotKind::Other,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        let Some(stripes) = fb.child(entry, vt::TABLE_STRIPES) else {
-            continue;
-        };
-        let p = format!("{prefix}.stripes");
-        if let Some(at) = fb.field(stripes, vt::STRIPES_NUM_COLUMNS) {
-            out.push(Slot {
-                label: format!("{p}.num_columns"),
-                at,
-                width: 4,
-                kind: SlotKind::Other,
-            });
-        }
-        for (field, width, name, kind) in [
-            (vt::STRIPES_IDS, 8, "stripe_ids", SlotKind::Other),
-            (vt::STRIPES_ROWS, 8, "stripe_rows", SlotKind::Rows),
-            (
-                vt::STRIPES_UNCOMPRESSED,
-                8,
-                "uncompressed_len",
-                SlotKind::Other,
-            ),
-            (vt::STRIPES_LOGICAL, 8, "logical_bytes", SlotKind::Other),
-            (vt::STRIPES_NULLS, 8, "null_count", SlotKind::Other),
-            (
-                vt::STRIPES_DISTINCT_KIND,
-                1,
-                "distinct_kind",
-                SlotKind::Other,
-            ),
-            (vt::STRIPES_DISTINCT, 8, "distinct_value", SlotKind::Other),
-            (
-                vt::STRIPES_PAGED_OFFSET,
-                8,
-                "paged_data_offset",
-                SlotKind::SpanOffset,
-            ),
-            (
-                vt::STRIPES_PAGED_LEN,
-                8,
-                "paged_data_len",
-                SlotKind::SpanLen,
-            ),
-            (
-                vt::STRIPES_PAGE_COUNT,
-                4,
-                "paged_page_count",
-                SlotKind::PageCount,
-            ),
-            (
-                vt::STRIPES_PHYSICAL,
-                1,
-                "paged_physical_type",
-                SlotKind::Other,
-            ),
-        ] {
-            push_scalar_vector(
-                &fb,
-                stripes,
-                field,
-                width,
-                &format!("{p}.{name}"),
-                kind,
-                &mut out,
+        scalar!(table.total_rows, format!("{prefix}.total_rows"), Rows);
+        scalar!(
+            table.next_stripe_id,
+            format!("{prefix}.next_stripe_id"),
+            Other
+        );
+        scalar!(
+            table.total_storage_bytes,
+            format!("{prefix}.total_storage_bytes"),
+            Other
+        );
+        for (i, summary) in table.column_summaries.iter().enumerate() {
+            scalar!(
+                summary.null_count,
+                format!("{prefix}.summary[{i}].null_count"),
+                Other
             );
+            for (key, bytes) in [
+                ("min", &summary.min_scalar),
+                ("max", &summary.max_scalar),
+                ("hll", &summary.hll_registers),
+            ] {
+                for j in sample(bytes.len()) {
+                    scalar!(bytes[j], format!("{prefix}.summary[{i}].{key}[{j}]"), Other);
+                }
+            }
         }
-        if let Some((start, n)) = fb.vector(stripes, vt::STRIPES_PAGE_INDEX) {
-            for i in sample(n) {
-                push_spans(
-                    &fb,
-                    start + 24 * i,
-                    &format!("{p}.page_index[{i}]"),
-                    &mut out,
+        let b = &table.stripes;
+        scalar!(b.num_columns, format!("{prefix}.num_columns"), Other);
+        macro_rules! vector {
+            ($field:ident,$kind:expr) => {
+                for i in sample(b.$field.len()) {
+                    scalar!(
+                        b.$field[i],
+                        format!("{prefix}.{}[{i}]", stringify!($field)),
+                        $kind
+                    );
+                }
+            };
+        }
+        vector!(stripe_ids, Other);
+        vector!(stripe_rows, Rows);
+        vector!(uncompressed_len, Other);
+        vector!(logical_bytes, Other);
+        vector!(null_count, Other);
+        vector!(distinct_kind, Other);
+        vector!(distinct_value, Other);
+        vector!(paged_data_offset, SpanOffset);
+        vector!(paged_data_len, SpanLen);
+        vector!(paged_page_count, PageCount);
+        vector!(paged_physical_type, Other);
+        for (key, pool) in [("min", &b.min_scalars), ("max", &b.max_scalars)] {
+            for i in sample(pool.offsets.len()) {
+                scalar!(
+                    pool.offsets[i],
+                    format!("{prefix}.{key}.offsets[{i}]"),
+                    Other
                 );
             }
-        }
-        for (field, name) in [
-            (vt::STRIPES_DICT, "dict_spans"),
-            (vt::STRIPES_FSST, "fsst_spans"),
-            (vt::STRIPES_ZSTD_DICT, "zstd_dict_spans"),
-            (vt::STRIPES_BLOB, "blob_spans"),
-        ] {
-            if let Some((start, n)) = fb.vector(stripes, field) {
-                for i in sample(n) {
-                    let entry = start + 32 * i;
-                    out.push(Slot {
-                        label: format!("{p}.{name}[{i}].chunk_idx"),
-                        at: entry,
-                        width: 4,
-                        kind: SlotKind::Other,
-                    });
-                    push_spans(&fb, entry + 8, &format!("{p}.{name}[{i}]"), &mut out);
-                }
+            for i in sample(pool.data.len()) {
+                scalar!(pool.data[i], format!("{prefix}.{key}.data[{i}]"), Other);
             }
         }
-        for (field, name) in [
-            (vt::STRIPES_MIN, "min_scalars"),
-            (vt::STRIPES_MAX, "max_scalars"),
-        ] {
-            if let Some(pool) = fb.child(stripes, field) {
-                push_scalar_vector(
-                    &fb,
-                    pool,
-                    vt::POOL_OFFSETS,
-                    4,
-                    &format!("{p}.{name}.offsets"),
-                    SlotKind::Other,
-                    &mut out,
-                );
-                if let Some(at) = fb.field(pool, vt::POOL_DATA) {
-                    out.push(Slot {
-                        label: format!("{p}.{name}.data.len"),
-                        at: fb.deref(at),
-                        width: 4,
-                        kind: SlotKind::Other,
-                    });
-                }
-            }
+        let mut span_slots = |span: &goose_format::stripe::ArchivedBlockSpan, name: String| {
+            scalar!(span.offset, format!("{name}.offset"), SpanOffset);
+            scalar!(
+                span.compressed_len,
+                format!("{name}.compressed_len"),
+                SpanLen
+            );
+            scalar!(
+                span.uncompressed_len,
+                format!("{name}.uncompressed_len"),
+                SpanLen
+            );
+            scalar!(span.crc32, format!("{name}.crc32"), Other);
+        };
+        for i in sample(b.paged_page_index.len()) {
+            span_slots(&b.paged_page_index[i], format!("{prefix}.page_index[{i}]"));
         }
-        if let Some((columns, n)) = fb.vector(stripes, vt::STRIPES_BLOCKS) {
-            for c in sample(n) {
-                let column = fb.deref(columns + 4 * c);
-                if let Some((blocks, m)) = fb.vector(column, vt::BLOCKS_COLUMN_BLOCKS) {
-                    for b in sample(m) {
-                        push_spans(
-                            &fb,
-                            blocks + 24 * b,
-                            &format!("{p}.blocks_columns[{c}].blocks[{b}]"),
-                            &mut out,
-                        );
-                    }
-                }
+        for (key, spans) in [
+            ("dict", &b.dict_spans),
+            ("fsst", &b.fsst_spans),
+            ("zstd", &b.zstd_dict_spans),
+        ] {
+            for i in sample(spans.len()) {
+                span_slots(&spans[i].span, format!("{prefix}.{key}[{i}]"));
             }
         }
     }
-    out
+    slots
 }
 
-fn write_slot(fb: &mut [u8], slot: &Slot, value: u64) {
+fn write_slot(archive: &mut [u8], slot: &Slot, value: u64) {
     let bytes = value.to_le_bytes();
-    fb[slot.at..slot.at + slot.width].copy_from_slice(&bytes[..slot.width]);
+    archive[slot.at..slot.at + slot.width].copy_from_slice(&bytes[..slot.width]);
 }
 
-fn read_slot(fb: &[u8], slot: &Slot) -> u64 {
+fn read_slot(archive: &[u8], slot: &Slot) -> u64 {
     let mut bytes = [0; 8];
-    bytes[..slot.width].copy_from_slice(&fb[slot.at..slot.at + slot.width]);
+    bytes[..slot.width].copy_from_slice(&archive[slot.at..slot.at + slot.width]);
     u64::from_le_bytes(bytes)
 }
 
@@ -1168,8 +971,8 @@ fn valid_fixtures_round_trip_through_every_reader() {
     assert_eq!(tiny.expected.len(), 5);
 
     // The fixture must cover several stripes, paged columns and page indexes.
-    let fb = catalog(&fixture.bytes);
-    let slots = catalog_slots(&fb);
+    let archive = catalog(&fixture.bytes);
+    let slots = catalog_slots(&archive);
     for needle in [
         "stripe_rows[2]",
         "page_index",
@@ -1187,7 +990,7 @@ fn valid_fixtures_round_trip_through_every_reader() {
     std::fs::write(&path, fixture.bytes.as_slice()).unwrap();
     let db =
         GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
-    assert_eq!(db.format_version(), 1);
+    assert_eq!(db.format_version(), 2);
     assert!(db.page_index_bytes() > 0);
     assert!(db.storage_stats().stripes >= 3 + 3);
 }
@@ -1373,7 +1176,7 @@ fn magic_version_feature_and_checksum_corruption_is_rejected() {
     // valid checksum, so the reader must reject the decoded values themselves.
     let reseal_cases: Vec<(&str, RootEdit)> = vec![
         ("version 0", Box::new(|r: &mut Root| r.version = 0)),
-        ("version 2", Box::new(|r: &mut Root| r.version = 2)),
+        ("version 1", Box::new(|r: &mut Root| r.version = 1)),
         (
             "version u16::MAX",
             Box::new(|r: &mut Root| r.version = u16::MAX),
@@ -1512,7 +1315,7 @@ fn magic_version_feature_and_checksum_corruption_is_rejected() {
 fn resealed_catalog_garbage_is_rejected() {
     let fixture = fixture();
     let bytes: &[u8] = &fixture.bytes;
-    let fb = catalog(bytes);
+    let archive = catalog(bytes);
     let mut report = Report::default();
     // An empty, a random and a truncated catalog that each pass the catalog checksum.
     report.check(
@@ -1536,58 +1339,59 @@ fn resealed_catalog_garbage_is_rejected() {
         Expect::Error,
         BOTH,
     );
-    for cut in [4, 8, fb.len() / 3, fb.len() / 2] {
+    for cut in [
+        4,
+        8,
+        archive.len() / 3,
+        archive.len() / 2,
+        archive.len() - 1,
+        archive.len() - 4,
+    ] {
         report.check(
             &format!("catalog truncated to {cut}"),
-            with_catalog(bytes, &fb[..cut]),
+            with_catalog(bytes, &archive[..cut]),
             Expect::Error,
             BOTH,
         );
     }
-    // The final bytes of a FlatBuffer can be alignment padding that no field references.
-    for cut in [fb.len() - 4, fb.len() - 1] {
-        report.check(
-            &format!("catalog truncated to {cut}"),
-            with_catalog(bytes, &fb[..cut]),
-            Expect::ErrorOrOriginal,
-            BOTH,
-        );
+    let segment = VerifiedSegment::new(Bytes::copy_from_slice(&archive)).unwrap();
+    let table = &segment.snapshot_tables().unwrap()[0];
+    let fields = offset(&segment, &table.schema.fields);
+    let tag = offset(&segment, &table.schema.fields[0].physical_type);
+    let name = table.name.as_str().as_ptr() as usize - segment.bytes().as_ptr() as usize;
+    for (label, at, data) in [
+        ("identifier", 0, b"XXXX".as_slice()),
+        (
+            "out of bounds relative pointer",
+            fields,
+            &i32::MAX.to_le_bytes(),
+        ),
+        ("huge field count", fields + 4, &u32::MAX.to_le_bytes()),
+        ("invalid physical type", tag, &[255]),
+        ("invalid UTF-8", name, &[255]),
+        ("huge stripe count", 8, &u32::MAX.to_le_bytes()),
+    ] {
+        let mut mutated = archive.clone();
+        mutated[at..at + data.len()].copy_from_slice(data);
+        report.check(label, with_catalog(bytes, &mutated), Expect::Error, BOTH);
     }
-    // Wrong file identifier.
-    let mut wrong_id = fb.clone();
-    wrong_id[4..8].copy_from_slice(b"XXXX");
-    report.check(
-        "catalog identifier",
-        with_catalog(bytes, &wrong_id),
-        Expect::Error,
-        BOTH,
-    );
-    // Root offset pointing past the buffer.
-    let mut root_oob = fb.clone();
-    root_oob[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-    report.check(
-        "catalog root offset",
-        with_catalog(bytes, &root_oob),
-        Expect::Error,
-        BOTH,
-    );
     // Unchanged catalog re-sealed uncompressed still reads the original rows.
     report.check(
         "re-sealed catalog",
-        with_catalog(bytes, &fb),
+        with_catalog(bytes, &archive),
         Expect::ErrorOrOriginal,
         BOTH,
     );
     report.finish("catalog garbage");
     assert_eq!(
-        read_in_memory(&with_catalog(bytes, &fb)).unwrap(),
+        read_in_memory(&with_catalog(bytes, &archive)).unwrap(),
         fixture.expected
     );
 
     // Seeded multi-byte mutations of the re-sealed catalog never panic.
     let mut report = Report::default();
     for i in 0..300usize {
-        let mut mutated = fb.clone();
+        let mut mutated = archive.clone();
         for _ in 0..1 + i % 4 {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
@@ -1609,14 +1413,14 @@ fn resealed_catalog_garbage_is_rejected() {
 fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
     let fixture = fixture();
     let bytes: &[u8] = &fixture.bytes;
-    let fb = catalog(bytes);
-    let slots = catalog_slots(&fb);
+    let archive = catalog(bytes);
+    let slots = catalog_slots(&archive);
     let file_len = bytes.len() as u64;
     let mut report = Report::default();
     for slot in &slots {
-        let original = read_slot(&fb, slot);
+        let original = read_slot(&archive, slot);
         for (value, expect) in hostile_values(slot, original, file_len) {
-            let mut mutated = fb.clone();
+            let mut mutated = archive.clone();
             write_slot(&mut mutated, slot, value);
             report.check(
                 &format!("{} = {value:#x} (was {original:#x})", slot.label),
@@ -1634,9 +1438,9 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
         .iter()
         .filter(|slot| matches!(slot.kind, SlotKind::SpanOffset | SlotKind::SpanLen))
     {
-        let original = read_slot(&fb, slot);
+        let original = read_slot(&archive, slot);
         for (value, expect) in hostile_values(slot, original, file_len) {
-            let mut mutated = fb.clone();
+            let mut mutated = archive.clone();
             write_slot(&mut mutated, slot, value);
             report.check(
                 &format!("{} = {value:#x} (was {original:#x})", slot.label),
@@ -1648,14 +1452,15 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
     }
     // Overlapping spans: point every paged column chunk of the first stripe at the first one,
     // and point a page index at the catalog and at the root slots.
-    let fbv = Fb(&fb);
-    let entry = fbv.deref(fbv.vector(fbv.root(), vt::SEGMENT_TABLES).unwrap().0);
-    let stripes = fbv.child(entry, vt::TABLE_STRIPES).unwrap();
-    if let Some((offsets, n)) = fbv.vector(stripes, vt::STRIPES_PAGED_OFFSET) {
-        let lens = fbv.vector(stripes, vt::STRIPES_PAGED_LEN).unwrap().0;
-        let mut overlap = fb.clone();
-        let first = u64_at(&fb, offsets);
-        let first_len = u64_at(&fb, lens);
+    let segment = VerifiedSegment::new(Bytes::copy_from_slice(&archive)).unwrap();
+    let stripes = &segment.snapshot_tables().unwrap()[0].stripes;
+    if !stripes.paged_data_offset.is_empty() {
+        let n = stripes.paged_data_offset.len();
+        let offsets = offset(&segment, &stripes.paged_data_offset[0]);
+        let lens = offset(&segment, &stripes.paged_data_len[0]);
+        let mut overlap = archive.clone();
+        let first = u64_at(&archive, offsets);
+        let first_len = u64_at(&archive, lens);
         for i in 1..n {
             overlap[offsets + 8 * i..offsets + 8 * i + 8].copy_from_slice(&first.to_le_bytes());
             overlap[lens + 8 * i..lens + 8 * i + 8].copy_from_slice(&first_len.to_le_bytes());
@@ -1666,7 +1471,7 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
             Expect::NoPanic,
             BOTH,
         );
-        let mut shifted = fb.clone();
+        let mut shifted = archive.clone();
         let half = first_len / 2;
         shifted[offsets..offsets + 8].copy_from_slice(&(first + half).to_le_bytes());
         report.check(
@@ -1684,13 +1489,13 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
             ),
             ("paged chunk offset+len wraps", u64::MAX - 3, 64),
         ] {
-            let mut moved = fb.clone();
+            let mut moved = archive.clone();
             moved[offsets..offsets + 8].copy_from_slice(&target.to_le_bytes());
             moved[lens..lens + 8].copy_from_slice(&len.to_le_bytes());
             report.check(name, with_catalog(bytes, &moved), Expect::Error, BOTH);
         }
     }
-    if let Some((index, n)) = fbv.vector(stripes, vt::STRIPES_PAGE_INDEX) {
+    if !stripes.paged_page_index.is_empty() {
         let catalog_offset = footer(bytes).catalog_offset;
         for (name, offset, len) in [
             ("page index inside root slots", 0u64, 64u32),
@@ -1698,9 +1503,9 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
             ("page index offset+len wraps", u64::MAX - 7, 64),
             ("page index absurd length", DATA_START as u64, u32::MAX),
         ] {
-            let mut moved = fb.clone();
-            for i in 0..n {
-                let span = index + 24 * i;
+            let mut moved = archive.clone();
+            for entry in stripes.paged_page_index.iter() {
+                let span = self::offset(&segment, &entry.offset);
                 moved[span..span + 8].copy_from_slice(&offset.to_le_bytes());
                 moved[span + 8..span + 12].copy_from_slice(&len.to_le_bytes());
                 moved[span + 12..span + 16].copy_from_slice(&len.to_le_bytes());
@@ -1716,12 +1521,12 @@ fn absurd_row_count_metadata_on_tiny_file() {
     let tiny = tiny_fixture();
     let bytes: &[u8] = &tiny.bytes;
     assert!(footer(bytes).catalog_offset as usize - DATA_START <= 1024);
-    let fb = catalog(bytes);
-    let slots = catalog_slots(&fb);
+    let archive = catalog(bytes);
+    let slots = catalog_slots(&archive);
     let mut report = Report::default();
     for claimed in [3_000_000_000u64, 1 << 40, u64::MAX / 2, u64::MAX] {
         for slot in slots.iter().filter(|slot| slot.kind == SlotKind::Rows) {
-            let mut mutated = fb.clone();
+            let mut mutated = archive.clone();
             write_slot(&mut mutated, slot, claimed);
             report.check_against(
                 &format!("{} claims {claimed} rows", slot.label),
@@ -1732,7 +1537,7 @@ fn absurd_row_count_metadata_on_tiny_file() {
             );
         }
         // Every row, byte and page count at once.
-        let mut all = fb.clone();
+        let mut all = archive.clone();
         for slot in &slots {
             if matches!(slot.kind, SlotKind::Rows | SlotKind::PageCount)
                 || slot.label.contains("logical_bytes")
@@ -1751,7 +1556,7 @@ fn absurd_row_count_metadata_on_tiny_file() {
     }
     // Zero-row stripes backed by real pages.
     for slot in slots.iter().filter(|slot| slot.kind == SlotKind::Rows) {
-        let mut mutated = fb.clone();
+        let mut mutated = archive.clone();
         write_slot(&mut mutated, slot, 0);
         report.check_against(
             &format!("{} claims zero rows", slot.label),
@@ -1766,7 +1571,7 @@ fn absurd_row_count_metadata_on_tiny_file() {
         slot.label.contains("uncompressed_len") || slot.label.contains("logical_bytes")
     }) {
         for claimed in [1u64 << 31, 1 << 40, u64::MAX] {
-            let mut mutated = fb.clone();
+            let mut mutated = archive.clone();
             write_slot(&mut mutated, slot, claimed);
             report.check_against(
                 &format!("{} claims {claimed} bytes", slot.label),

@@ -273,7 +273,7 @@ fn catalog_row_counts_must_match_their_stripes() {
     let path = create("snapshot.goose");
     let mut owned = inspect(&path).catalog.materialize_owned().unwrap();
     owned.tables.get_mut("t").unwrap().total_rows = 2;
-    publish_next_generation(&path, &encode_snapshot_fb(&owned).unwrap());
+    publish_next_generation(&path, &encode_snapshot(&owned).unwrap());
     let err = inspect_err(&path, "understated snapshot rows");
     assert_eq!(err.code, ErrorCode::DataCorruption);
     assert!(err.message.contains("claims 2 rows"), "{}", err.message);
@@ -285,7 +285,7 @@ fn catalog_row_counts_must_match_their_stripes() {
         let table = &owned.tables["t"];
         let mut stripe = table.stripes[0].clone();
         stripe.stripe_id = table.next_stripe_id;
-        let payload = encode_delta_fb(
+        let payload = encode_delta(
             (db.root, db.chain),
             DeltaMutation::AppendStripes {
                 table_name: "t",
@@ -331,7 +331,7 @@ fn mistyped_stripe_bounds_fail_pruning_instead_of_dropping_rows() {
     let mut owned = inspect(&path).catalog.materialize_owned().unwrap();
     // An Int32 bound on an Int64 column sorts after every Int64 literal by type tag alone.
     owned.tables.get_mut("t").unwrap().stripes[0].columns[0].min = Some(ScalarValue::Int32(1));
-    publish_next_generation(&path, &encode_snapshot_fb(&owned).unwrap());
+    publish_next_generation(&path, &encode_snapshot(&owned).unwrap());
     let source = inspect(&path).open_table("t", Some("t")).unwrap();
     let filter = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(2)));
     let Err(err) = source.plan_morsels(None, std::slice::from_ref(&filter), READ_BATCH_ROWS) else {

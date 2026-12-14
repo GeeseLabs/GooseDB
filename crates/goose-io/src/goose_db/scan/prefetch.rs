@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
+use goose_format::predicate::EarlyPredicate;
 use goose_ir::Schema;
 
 use super::GooseFilterStage;
@@ -36,7 +37,6 @@ use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::ColumnChunkMeta;
-use crate::parquet_decoder::EarlyPredicate;
 use crate::pread::ColumnChunkSlice;
 
 /// Validates that a paged column's data and its optional dict/FSST/Zstd dict spans exactly tile
