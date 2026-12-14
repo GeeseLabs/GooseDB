@@ -153,7 +153,7 @@ jobs:
           set -euo pipefail
           OUT="$RUNNER_TEMP/out"
           GOOSE_BENCH_SMOKE=1 cargo bench -p goose-function --bench scalar > "$OUT/divan_scalar.txt"
-          GOOSE_BENCH_SMOKE=1 cargo bench -p goose-exec --bench operators > "$OUT/divan_operators.txt"
+          GOOSE_BENCH_SMOKE=1 cargo bench -p goose-exec --features bench-internals --bench operators > "$OUT/divan_operators.txt"
 
       - name: Aggregate baselines and compare against main
         shell: bash
