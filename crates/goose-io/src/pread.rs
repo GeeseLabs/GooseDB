@@ -230,37 +230,11 @@ impl FdPool {
 }
 
 fn default_fd_pool_capacity() -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(contents) =
-            goose_ir::GlobalContext::current().read_host_to_string("/proc/self/limits")
-        {
-            for line in contents.lines() {
-                if let Some(rest) = line.strip_prefix("Max open files")
-                    && let Some(soft) = rest.split_whitespace().next()
-                {
-                    if soft.eq_ignore_ascii_case("unlimited") {
-                        return 512;
-                    }
-                    if let Ok(limit) = soft.parse::<usize>() {
-                        // Reserve at least 3/4 of RLIMIT_NOFILE for io_uring rings, spill
-                        // files, shuffle sockets, and stdio.
-                        return (limit / 4).clamp(32, 512);
-                    }
-                }
-            }
-        }
-        256
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // macOS default soft RLIMIT_NOFILE is 256.
-        64
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        128
-    }
+    // Reserve at least 3/4 of RLIMIT_NOFILE for io_uring rings, spill files,
+    // shuffle sockets, and stdio.
+    goose_ir::GlobalContext::current()
+        .open_file_limit()
+        .map_or(128, |limit| (limit / 4).clamp(32, 512))
 }
 
 fn global_fd_pool() -> &'static Arc<parking_lot::Mutex<FdPool>> {

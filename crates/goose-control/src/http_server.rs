@@ -42,9 +42,21 @@ use crate::http_protocol::write_http_response;
 /// Self-contained Console bundle, also used for offline query profiles.
 pub const CONSOLE_HTML: &str = include_str!("../assets/console.html");
 pub(super) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_EXTERNAL_CONNECTIONS: usize = 256;
-const MAX_INTERNAL_CONNECTIONS: usize = 256;
-const MAX_CONNECTIONS: usize = MAX_EXTERNAL_CONNECTIONS + MAX_INTERNAL_CONNECTIONS;
+const DEFAULT_MAX_EXTERNAL_CONNECTIONS: usize = 256;
+const DEFAULT_MAX_INTERNAL_CONNECTIONS: usize = 256;
+
+fn default_http_connection_limits() -> (usize, usize) {
+    match goose_ir::GlobalContext::current().open_file_limit() {
+        Some(limit) => {
+            let per_lane = (limit / 8).clamp(32, 512);
+            (per_lane, per_lane)
+        }
+        None => (
+            DEFAULT_MAX_EXTERNAL_CONNECTIONS,
+            DEFAULT_MAX_INTERNAL_CONNECTIONS,
+        ),
+    }
+}
 const WORKER_PREFIX: &str = "/api/v1/internal/worker/";
 /// Pause after a failed accept. A pending connection that cannot be accepted (for example at
 /// the descriptor limit) keeps the listener readable, so retrying at once would spin.
@@ -112,6 +124,7 @@ pub struct HttpControlServer {
     local_addr: SocketAddr,
     control: ControlPlane,
     max_external_connections: usize,
+    max_internal_connections: usize,
 }
 
 impl HttpControlServer {
@@ -128,11 +141,13 @@ impl HttpControlServer {
         {
             return Err(ControlError::auth_required("Non-loopback HTTP requires [auth], --token-file, --dev-token or explicit --insecure-no-auth").into());
         }
+        let (max_external_connections, max_internal_connections) = default_http_connection_limits();
         Ok(Self {
             listener,
             local_addr,
             control,
-            max_external_connections: MAX_EXTERNAL_CONNECTIONS,
+            max_external_connections,
+            max_internal_connections,
         })
     }
 
@@ -142,9 +157,12 @@ impl HttpControlServer {
 
     pub async fn serve(self, shutdown: ShutdownWatch) -> exn::Result<(), ControlError> {
         let mut handlers = tokio::task::JoinSet::new();
-        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let total_connections = self
+            .max_external_connections
+            .saturating_add(self.max_internal_connections);
+        let connections = Arc::new(Semaphore::new(total_connections));
         let external = Arc::new(Semaphore::new(self.max_external_connections));
-        let internal = Arc::new(Semaphore::new(MAX_INTERNAL_CONNECTIONS));
+        let internal = Arc::new(Semaphore::new(self.max_internal_connections));
         loop {
             tokio::select! {
                 biased;

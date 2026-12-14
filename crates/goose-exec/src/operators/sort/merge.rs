@@ -50,6 +50,14 @@ use crate::spill_buffer::spill_decode_scratch;
 
 const MAX_SORT_MERGE_FAN_IN: usize = 128;
 
+fn max_sort_merge_fan_in() -> usize {
+    goose_ir::GlobalContext::current()
+        .open_file_limit()
+        .map_or(MAX_SORT_MERGE_FAN_IN, |limit| {
+            (limit / 8).clamp(16, MAX_SORT_MERGE_FAN_IN)
+        })
+}
+
 fn sort_overhead_bytes(num_rows: usize, num_sort_exprs: usize) -> usize {
     num_rows.saturating_mul(num_sort_exprs.saturating_mul(8).saturating_add(8))
 }
@@ -452,9 +460,9 @@ fn merge_layout(
         .saturating_add(schema.len().saturating_mul(128))
         .max(1);
     let max_fan = if bytes < 16 << 20 {
-        32
+        32.min(max_sort_merge_fan_in())
     } else {
-        MAX_SORT_MERGE_FAN_IN
+        max_sort_merge_fan_in()
     };
     let fan_in = (bytes / cursor_bytes / 2).clamp(2, max_fan);
     (rows, fan_in)

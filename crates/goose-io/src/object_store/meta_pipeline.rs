@@ -43,7 +43,7 @@ use crate::error::IoError;
 use crate::io_channel::IoReceiver;
 use crate::io_channel::bounded_io_channel;
 
-const MAX_DECODE_WORKERS: usize = 8;
+const MAX_DECODE_WORKERS: usize = 32;
 const MAX_LOCAL_METADATA_WORKERS: usize = 64;
 
 pub(crate) fn metadata_decode_threads(work_hint: usize) -> usize {

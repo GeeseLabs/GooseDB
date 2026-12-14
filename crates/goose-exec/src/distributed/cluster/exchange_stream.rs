@@ -38,10 +38,10 @@ use self::committed::CommittedInner;
 use self::committed::CommittedStream;
 use self::committed::PREFETCH_MIN_CHUNKS;
 use self::committed::PREFETCH_MIN_POOL_BYTES;
-use self::committed::SEGMENT_OPEN_CONCURRENCY;
 use self::committed::TtffExchangeStream;
 use self::committed::committed_chunks_for_store;
 use self::committed::committed_chunks_rotated;
+use self::committed::segment_open_concurrency;
 pub(super) use self::peer_feedback::RemoteReads;
 use super::SHARED_EXCHANGE;
 use super::open_worker_shuffle_store;
@@ -180,7 +180,7 @@ pub(super) fn build_stage_exchange_stream_override(
                         let prefixes = store
                             .segment_index_prefixes(
                                 &prefix_reqs,
-                                unique_runs.len().clamp(1, SEGMENT_OPEN_CONCURRENCY),
+                                unique_runs.len().clamp(1, segment_open_concurrency()),
                             )
                             .map_err(ExecError::from_io)?;
                         for ((run, observed), prefetched) in

@@ -43,9 +43,15 @@ const SPILL_LZ4_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const SPILL_BUF_WRITER_BYTES: usize = 256 * 1024;
 /// Sequential buffer per coalesced exchange spill shard (bounded to <=16 MiB across 256 shards).
 const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 64 * 1024;
-/// Bounded LRU cache of open positional readers per query spill directory. Keeps concurrent
-/// multi-partition shuffle readback free of open/close thrashing while bounding FDs.
+/// Fallback LRU cache size of open positional readers per query spill directory when the host
+/// open-file descriptor limit is unavailable.
 const MAX_READ_CACHE_FDS: usize = 16;
+
+fn read_cache_fd_limit() -> usize {
+    goose_ir::GlobalContext::current()
+        .open_file_limit()
+        .map_or(MAX_READ_CACHE_FDS, |limit| (limit / 64).clamp(16, 128))
+}
 const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
 const COALESCE_MAX_SPAN_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -346,7 +352,8 @@ impl SpillFile {
                 entries.push(entry);
                 return Ok(existing);
             }
-            let evicted = (entries.len() >= MAX_READ_CACHE_FDS).then(|| entries.remove(0));
+            let limit = read_cache_fd_limit();
+            let evicted = (entries.len() >= limit).then(|| entries.remove(0));
             entries.push((self.path.clone(), reader.clone()));
             evicted
         };

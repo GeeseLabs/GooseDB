@@ -150,8 +150,11 @@ pub(crate) fn parquet_stamps(
     files.sort();
     Ok(files)
 }
-/// Version probes a refresh keeps in flight at once.
-const STAMP_PROBE_CONCURRENCY: usize = 64;
+/// Version probes a refresh keeps in flight at once, derived from
+/// `HostIoScheduler::object_capacity()`.
+fn stamp_probe_concurrency() -> usize {
+    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 2).clamp(16, 128)
+}
 
 type ObjectVersion = exn::Result<Option<(u64, u64)>, goose_io::IoError>;
 
@@ -198,15 +201,17 @@ fn location_stamps(
     Ok(Some(out))
 }
 
-/// Probes the versions of `locations` in order, `STAMP_PROBE_CONCURRENCY` at a time, in one
-/// I/O call. A dataset of many files then waits for a few round trips instead of one per file.
+/// Probes the versions of `locations` in order, in waves bounded by [`stamp_probe_concurrency`],
+/// in one I/O call. A dataset of many files then waits for a few round trips instead of one per
+/// file.
 fn object_versions(
     store: Arc<dyn goose_io::ObjectStore>,
     locations: Vec<String>,
 ) -> Vec<ObjectVersion> {
+    let concurrency = stamp_probe_concurrency();
     goose_io::run_io(async move {
         let mut versions = Vec::with_capacity(locations.len());
-        for batch in locations.chunks(STAMP_PROBE_CONCURRENCY) {
+        for batch in locations.chunks(concurrency) {
             let mut probes: Vec<_> = batch
                 .iter()
                 .enumerate()
@@ -346,8 +351,8 @@ mod tests {
     use goose_io::IoError;
     use goose_io::ObjectStore;
 
-    use super::STAMP_PROBE_CONCURRENCY;
     use super::location_stamps;
+    use super::stamp_probe_concurrency;
 
     /// Versions `s3://fixture/part-<n>` as length `n` and version `10 * n`, leaving part 13
     /// unversioned. Each probe yields once so concurrent probes overlap.
@@ -409,7 +414,10 @@ mod tests {
         expected.push(super::file_stamp(local.clone().into()).unwrap());
         expected.sort();
         assert_eq!(stamps, expected);
-        assert_eq!(store.peak.load(Ordering::Acquire), STAMP_PROBE_CONCURRENCY);
+        assert_eq!(
+            store.peak.load(Ordering::Acquire),
+            stamp_probe_concurrency()
+        );
         assert_eq!(store.in_flight.load(Ordering::Acquire), 0);
 
         // One unversioned object makes the whole listing unstamped.

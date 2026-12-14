@@ -1138,6 +1138,8 @@ fn send_rpc_typed_timed_reports_connection_reuse_and_linux_kernel_rtt() {
 
 #[test]
 fn idle_pool_retains_four_sockets_per_peer_across_64_peers() {
+    let host = goose_ir::GlobalContext::isolated().build();
+    let _host = host.enter();
     const PEERS: usize = 64;
     let now = Instant::now();
     let scope = ConnectionScope::default;

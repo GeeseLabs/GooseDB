@@ -54,8 +54,14 @@ use crate::table_source::ScanPlanStats;
 /// Largest page-index region of one Parquet file that planning reads in one request.
 const MAX_PAGE_INDEX_PREFETCH_BYTES: u64 = 4 << 20;
 
-/// Parquet files whose page-index regions planning requests at once.
-const PAGE_INDEX_PREFETCH_WIDTH: usize = 128;
+/// Upper bound on concurrent Parquet page-index prefetches per wave, derived from
+/// `HostIoScheduler::object_capacity()` so it scales with node cores and
+/// `GOOSE_OBJECT_IO_CONCURRENCY`.
+fn page_index_prefetch_width() -> usize {
+    goose_vector::io_scheduler::HostIoScheduler::current()
+        .object_capacity()
+        .clamp(32, 256)
+}
 
 impl IcebergTableSource {
     /// Reads, for each remote flat Parquet file of `entries`, the bytes from its first column
@@ -126,7 +132,7 @@ impl IcebergTableSource {
             budget -= len;
             requests.push((resolved_key, start, len as usize, tail));
         }
-        for wave in requests.chunks(PAGE_INDEX_PREFETCH_WIDTH) {
+        for wave in requests.chunks(page_index_prefetch_width()) {
             let store = Arc::clone(store);
             let ranges: Vec<(String, u64, usize)> = wave
                 .iter()
