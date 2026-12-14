@@ -704,6 +704,9 @@ fn opendal_fs_round_trip_and_version_hash() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("sample.bin");
     std::fs::write(&file, b"hello opendal world!").unwrap();
+    #[cfg(windows)]
+    let uri = format!("file:///{}", file.display().to_string().replace('\\', "/"));
+    #[cfg(not(windows))]
     let uri = format!("file://{}", file.display());
 
     let store = OpenDalObjectStore::new();

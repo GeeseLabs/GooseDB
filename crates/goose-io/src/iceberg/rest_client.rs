@@ -663,14 +663,28 @@ mod tests {
 
     #[test]
     fn iceberg_metadata_locations_accept_remote_uris_and_local_file_uris() {
-        assert_eq!(
-            normalize_metadata_location("file://localhost/tmp/ice%20berg.json").unwrap(),
-            "/tmp/ice berg.json"
-        );
-        assert_eq!(
-            normalize_metadata_location("/tmp/plain path.json").unwrap(),
-            "/tmp/plain path.json"
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                normalize_metadata_location("file://localhost/tmp/ice%20berg.json").unwrap(),
+                "/tmp/ice berg.json"
+            );
+            assert_eq!(
+                normalize_metadata_location("/tmp/plain path.json").unwrap(),
+                "/tmp/plain path.json"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_metadata_location("file://localhost/C:/tmp/ice%20berg.json").unwrap(),
+                "C:/tmp/ice berg.json"
+            );
+            assert_eq!(
+                normalize_metadata_location("C:/tmp/plain path.json").unwrap(),
+                "C:/tmp/plain path.json"
+            );
+        }
         assert_eq!(
             normalize_metadata_location("s3://catalog/warehouse/tbl/metadata/v1.metadata.json")
                 .unwrap(),
