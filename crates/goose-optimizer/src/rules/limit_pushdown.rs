@@ -12,14 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::Expr;
 use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::SortExpr;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::properties::LogicalProperties;
+use goose_ir::properties::direct_slot;
 use goose_ir::transform_plan_up;
 
+use super::bindings::map_columns;
+use super::bindings::slot;
 use crate::OptimizerRule;
 
-/// Bounds ordered input before dropping helper columns, and propagates plain limits to scans.
 pub struct LimitPushdown;
 
 impl OptimizerRule for LimitPushdown {
@@ -29,55 +34,318 @@ impl OptimizerRule for LimitPushdown {
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
         let res = transform_plan_up(plan, &mut |mut node| {
-            let LogicalPlan::Limit {
-                input,
-                skip,
-                fetch: Some(fetch),
-            } = &mut node
-            else {
-                return Ok(Transformed::no(node));
+            let changed = match &mut node {
+                LogicalPlan::TopN {
+                    input,
+                    exprs,
+                    fetch,
+                } => push_order(input, exprs, *fetch),
+                LogicalPlan::Limit {
+                    input,
+                    skip,
+                    fetch: Some(fetch),
+                } => {
+                    let bound = skip.saturating_add(*fetch);
+                    let mut child = input.as_mut();
+                    loop {
+                        match child {
+                            LogicalPlan::SubqueryAlias { input, .. } => child = input,
+                            LogicalPlan::Project { input, exprs, .. } => {
+                                let schema = input.schema_ref();
+                                if !exprs
+                                    .iter()
+                                    .all(|e| goose_function::expr_is_infallible(e, Some(&schema)))
+                                {
+                                    return Ok(Transformed::no(node));
+                                }
+                                child = input;
+                            }
+                            _ => break,
+                        }
+                    }
+                    match child {
+                        LogicalPlan::TableScan(spec)
+                            if *skip == 0
+                                && spec.filters.is_empty()
+                                && spec.limit.is_none_or(|old| old > bound) =>
+                        {
+                            spec.limit = Some(bound);
+                            true
+                        }
+                        LogicalPlan::Sort {
+                            input: source,
+                            exprs,
+                        } => {
+                            push_order(source, exprs, bound);
+                            *child = LogicalPlan::TopN {
+                                input: Box::new(source.take()),
+                                exprs: std::mem::take(exprs),
+                                fetch: bound,
+                            };
+                            if *skip == 0 {
+                                return Ok(Transformed::yes(input.take()));
+                            }
+                            true
+                        }
+                        LogicalPlan::Union {
+                            all: true, inputs, ..
+                        } => bound_branches(inputs, bound, None),
+                        _ => false,
+                    }
+                }
+                _ => false,
             };
-            if let LogicalPlan::TableScan(spec) = input.as_mut() {
-                let next_limit = Some(spec.limit.map_or(*fetch, |prev| prev.min(*fetch)));
-                if *skip == 0 && spec.limit != next_limit {
-                    spec.limit = next_limit;
-                    return Ok(Transformed::yes(node));
-                }
-                return Ok(Transformed::no(node));
-            }
-            // Column selection preserves row count and cannot introduce evaluation errors.
-            // Keep the projection in place so the sort still sees its original input schema.
-            let mut ordered = input.as_mut();
-            while let LogicalPlan::Project {
-                exprs,
-                input: child,
-                ..
-            } = ordered
-            {
-                if !exprs.iter().all(|expr| matches!(expr, Expr::Column { .. })) {
-                    return Ok(Transformed::no(node));
-                }
-                ordered = child.as_mut();
-            }
-            if let LogicalPlan::Sort {
-                input: child,
-                exprs,
-            } = ordered
-                && let Some(bound) = skip.checked_add(*fetch)
-            {
-                *ordered = LogicalPlan::TopN {
-                    input: Box::new(child.take()),
-                    exprs: std::mem::take(exprs),
-                    fetch: bound,
-                };
-                return Ok(Transformed::yes(if *skip == 0 {
-                    input.take()
-                } else {
-                    node
-                }));
-            }
-            Ok(Transformed::no(node))
+            Ok(Transformed {
+                data: node,
+                transformed: changed,
+            })
         })?;
         Ok((res.data, res.transformed))
+    }
+}
+
+// Aliases and direct output slots can change both names and column IDs.
+// Resolve each reference by position, retaining direction and NULL placement.
+fn remap(
+    keys: &[SortExpr],
+    output: &Schema,
+    source: &Schema,
+    position: impl Fn(usize) -> Option<usize>,
+) -> Option<Vec<SortExpr>> {
+    keys.iter()
+        .map(|key| {
+            let expr = map_columns(&key.expr, |c| {
+                let i = slot(c, output)?;
+                let j = position(i)?;
+                let field = source.fields.get(j)?;
+                let reference = col_ref(field);
+                (field.data_type == output.field(i).data_type
+                    && slot(&reference, source) == Some(j))
+                .then_some(reference)
+            })?;
+            Some(SortExpr::new(expr, key.asc, key.nulls_first))
+        })
+        .collect()
+}
+
+fn push_order(mut child: &mut LogicalPlan, keys: &[SortExpr], fetch: usize) -> bool {
+    let mut keys = std::borrow::Cow::Borrowed(keys);
+    loop {
+        let mapped = match child {
+            LogicalPlan::SubqueryAlias {
+                input,
+                schema,
+                alias,
+            } => {
+                let mapped = remap(
+                    &keys,
+                    &schema.with_qualifier(alias.as_str()),
+                    &input.schema_ref(),
+                    Some,
+                );
+                child = input;
+                mapped
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            } => {
+                let source = input.schema_ref();
+                if !exprs
+                    .iter()
+                    .all(|e| goose_function::expr_is_infallible(e, Some(&source)))
+                {
+                    return false;
+                }
+                let mapped = remap(&keys, schema, &source, |i| {
+                    direct_slot(exprs.get(i)?, &source)
+                });
+                child = input;
+                mapped
+            }
+            LogicalPlan::Union {
+                inputs,
+                schema,
+                all: true,
+            } => {
+                let Some(orders) = inputs
+                    .iter()
+                    .map(|p| remap(&keys, schema, &p.schema_ref(), Some))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                return bound_branches(inputs, fetch, Some(orders));
+            }
+            _ => return false,
+        };
+        let Some(mapped) = mapped else { return false };
+        keys = std::borrow::Cow::Owned(mapped);
+    }
+}
+
+// A branch can contribute at most K rows to the global prefix. The outer
+// operator still merges candidates and applies any offset exactly once.
+fn bound_branches(
+    inputs: &mut [LogicalPlan],
+    fetch: usize,
+    orders: Option<Vec<Vec<SortExpr>>>,
+) -> bool {
+    let mut changed = false;
+    let mut orders = orders.into_iter().flatten();
+    for branch in inputs {
+        let order = orders.next();
+        if LogicalProperties::derive(branch)
+            .max_rows
+            .is_some_and(|n| n <= fetch)
+        {
+            continue;
+        }
+        let input = Box::new(branch.take());
+        *branch = match order {
+            Some(exprs) => LogicalPlan::TopN {
+                input,
+                exprs,
+                fetch,
+            },
+            None => LogicalPlan::Limit {
+                input,
+                skip: 0,
+                fetch: Some(fetch),
+            },
+        };
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::TableScanSpec;
+    use goose_ir::cast;
+    use goose_ir::col;
+    use goose_ir::lit;
+
+    use super::*;
+
+    fn scan(name: &str) -> LogicalPlan {
+        LogicalPlan::TableScan(TableScanSpec::new(
+            name,
+            Schema::new(vec![Field::new(name, DataType::Utf8, true)]),
+        ))
+    }
+
+    fn page(input: LogicalPlan, skip: usize) -> LogicalPlan {
+        LogicalPlan::Limit {
+            input: Box::new(input),
+            skip,
+            fetch: Some(3),
+        }
+    }
+
+    #[test]
+    fn filtered_scans_and_fallible_outputs_block_hints() {
+        let mut input = scan("v");
+        if let LogicalPlan::TableScan(spec) = &mut input {
+            spec.filters.push(lit(true));
+        }
+        assert!(!LimitPushdown.optimize(page(input, 0)).unwrap().1);
+        let project = LogicalPlan::Project {
+            input: Box::new(scan("v")),
+            exprs: vec![cast(col("v"), DataType::Int64)],
+            schema: Schema::new(vec![Field::new("n", DataType::Int64, true)]),
+        };
+        assert!(!LimitPushdown.optimize(page(project, 0)).unwrap().1);
+    }
+
+    #[test]
+    fn union_order_is_positional_saturating_and_stable() {
+        let union = LogicalPlan::Union {
+            inputs: vec![scan("a"), scan("b")],
+            schema: scan("v").schema(),
+            all: true,
+        };
+        let sort = LogicalPlan::Sort {
+            input: Box::new(union),
+            exprs: vec![SortExpr::new(col("v"), false, true)],
+        };
+        let (plan, changed) = LimitPushdown.optimize(page(sort, usize::MAX)).unwrap();
+        assert!(changed);
+        let LogicalPlan::Limit { input, .. } = &plan else {
+            panic!()
+        };
+        let LogicalPlan::TopN {
+            input,
+            fetch: usize::MAX,
+            ..
+        } = input.as_ref()
+        else {
+            panic!()
+        };
+        let LogicalPlan::Union { inputs, .. } = input.as_ref() else {
+            panic!()
+        };
+        for branch in inputs {
+            let LogicalPlan::TopN {
+                input,
+                exprs,
+                fetch: usize::MAX,
+            } = branch
+            else {
+                panic!()
+            };
+            assert_eq!(
+                exprs,
+                &[SortExpr::new(col_ref(input.schema().field(0)), false, true)]
+            );
+        }
+        assert!(!LimitPushdown.optimize(plan).unwrap().1);
+    }
+
+    #[test]
+    fn distinct_unions_and_unresolved_sort_keys_stay_global() {
+        for (all, key) in [(false, "v"), (true, "absent")] {
+            let union = LogicalPlan::Union {
+                inputs: vec![scan("a"), scan("b")],
+                schema: scan("v").schema(),
+                all,
+            };
+            if !all {
+                assert!(!LimitPushdown.optimize(page(union.clone(), 0)).unwrap().1);
+            }
+            let plan = LogicalPlan::TopN {
+                input: Box::new(union),
+                exprs: vec![SortExpr::new(col(key), true, false)],
+                fetch: 3,
+            };
+            assert!(!LimitPushdown.optimize(plan).unwrap().1);
+        }
+    }
+
+    #[test]
+    fn a_tighter_branch_limit_survives_offset_pushdown() {
+        let union = LogicalPlan::Union {
+            inputs: vec![page(scan("a"), 0), scan("b")],
+            schema: scan("v").schema(),
+            all: true,
+        };
+        let (plan, _) = LimitPushdown.optimize(page(union, 2)).unwrap();
+        let (plan, _) = LimitPushdown.optimize(plan).unwrap();
+        let LogicalPlan::Limit { input, .. } = &plan else {
+            panic!()
+        };
+        let LogicalPlan::Union { inputs, .. } = input.as_ref() else {
+            panic!()
+        };
+        for (branch, expected) in inputs.iter().zip([3, 5]) {
+            assert!(
+                matches!(branch, LogicalPlan::Limit {input,skip:0, fetch: Some(n)}
+                if *n == expected && matches!(input.as_ref(),LogicalPlan::TableScan(s) if s.limit == Some(expected)))
+            );
+        }
+        assert!(!LimitPushdown.optimize(plan).unwrap().1);
     }
 }

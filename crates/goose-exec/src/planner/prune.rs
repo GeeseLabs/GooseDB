@@ -120,17 +120,9 @@ fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema) -> 
     true
 }
 
-fn prune_with<'a>(
-    input: &mut PhysicalPlan,
-    mut required: HashSet<ColumnKey>,
-    expressions: impl IntoIterator<Item = &'a Expr>,
-    catalog: &HashMap<String, Arc<dyn TableSource>>,
-) {
-    let schema = input.schema();
-    for expr in expressions {
-        expr.referenced_keys_in(&schema, &mut required);
-    }
-    prune_join_outputs(input, &required, catalog);
+struct Pruning<'a> {
+    catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+    ctes: HashMap<u64, HashSet<ColumnKey>>,
 }
 
 pub(crate) fn prune_join_outputs(
@@ -138,12 +130,73 @@ pub(crate) fn prune_join_outputs(
     required: &HashSet<ColumnKey>,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) {
-    let prune_all = |input: &mut PhysicalPlan| {
-        prune_join_outputs(input, &all_field_keys(&input.schema_ref()), catalog);
+    prune(
+        plan,
+        required,
+        &mut Pruning {
+            catalog,
+            ctes: HashMap::new(),
+        },
+    );
+}
+
+fn narrowest_slot(schema: &Schema) -> Option<usize> {
+    (0..schema.len()).min_by_key(|&i| schema.field(i).data_type.nominal_byte_width())
+}
+
+fn project_layout(plan: &mut PhysicalPlan, schema: Schema) {
+    if *plan.schema_ref() != schema {
+        *plan = PhysicalPlan::Project {
+            exprs: schema.fields.iter().map(col_ref).collect(),
+            input: Box::new(plan.take()),
+            schema,
+        };
+    }
+}
+
+#[stacksafe::stacksafe]
+fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, Schema>) {
+    if let PhysicalPlan::CteRef { id, schema, .. } = plan {
+        if let Some(shared) = layouts.get(id)
+            && shared != schema
+        {
+            let local = std::mem::replace(schema, shared.clone());
+            project_layout(plan, local);
+        }
+    } else if let PhysicalPlan::WithCtes { ctes, .. } = plan {
+        let mut visible = layouts.clone();
+        for cte in ctes {
+            visible.remove(&cte.id);
+        }
+        if !visible.is_empty() {
+            plan.for_each_child_mut(|p| restore_cte_layouts(p, &visible));
+        }
+    } else {
+        plan.for_each_child_mut(|p| restore_cte_layouts(p, layouts));
+    }
+}
+
+fn prune_with<'a>(
+    input: &mut PhysicalPlan,
+    mut required: HashSet<ColumnKey>,
+    expressions: impl IntoIterator<Item = &'a Expr>,
+    state: &mut Pruning<'_>,
+) {
+    let schema = input.schema();
+    for expr in expressions {
+        expr.referenced_keys_in(&schema, &mut required);
+    }
+    prune(input, &required, state);
+}
+
+fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pruning<'_>) {
+    let mut prune_all = |input: &mut PhysicalPlan| {
+        prune(input, &all_field_keys(&input.schema_ref()), state);
     };
     match plan {
         PhysicalPlan::Scan { spec } => {
-            if catalog
+            if state
+                .catalog
                 .get(&spec.table_name)
                 .is_some_and(|ts| ts.supports_unprojected_filters())
             {
@@ -164,11 +217,28 @@ pub(crate) fn prune_join_outputs(
         }
         PhysicalPlan::Values { .. }
         | PhysicalPlan::EmptyRelation { .. }
-        | PhysicalPlan::ExchangeSource { .. }
-        | PhysicalPlan::CteRef { .. } => {}
-        PhysicalPlan::OrderedProducer { input } => prune_join_outputs(input, required, catalog),
+        | PhysicalPlan::ExchangeSource { .. } => {}
+        PhysicalPlan::CteRef {
+            id,
+            schema,
+            partitioning,
+        } => {
+            if let Some(demand) = state.ctes.get_mut(id) {
+                let mut keys = required.clone();
+                if let Some(Partitioning::Hash(exprs, _)) = partitioning {
+                    for key in exprs {
+                        key.referenced_keys_in(schema, &mut keys);
+                    }
+                }
+                // Plan the parent against the consumer's own layout. Once all
+                // uses are known, adapt the shared layout to these slots.
+                schema.fields.retain(|f| keys.contains(&f.key()));
+                demand.extend(schema.fields.iter().map(Field::key));
+            }
+        }
+        PhysicalPlan::OrderedProducer { input } => prune(input, required, state),
         PhysicalPlan::Filter { input, predicate } => {
-            prune_with(input, required.clone(), [&*predicate], catalog);
+            prune_with(input, required.clone(), [&*predicate], state);
         }
         PhysicalPlan::Project {
             input,
@@ -190,7 +260,7 @@ pub(crate) fn prune_join_outputs(
                     false
                 }
             });
-            prune_join_outputs(input, &child_req, catalog);
+            prune(input, &child_req, state);
             merge_column_project(input, exprs);
             if absorb_project(input, exprs, schema) {
                 *plan = input.take();
@@ -218,7 +288,7 @@ pub(crate) fn prune_join_outputs(
                 input,
                 HashSet::new(),
                 group_exprs.iter().chain(aggr_exprs.iter()),
-                catalog,
+                state,
             );
             // Raw aggregation binds columns by identity. A reorder between the join and
             // aggregate otherwise hides runtime-verified build keys from grouping.
@@ -254,13 +324,13 @@ pub(crate) fn prune_join_outputs(
                 input,
                 required.clone(),
                 exprs.iter().chain(outer_on.iter()),
-                catalog,
+                state,
             );
         }
         PhysicalPlan::Expand {
             input, projections, ..
         } => {
-            prune_with(input, HashSet::new(), projections.iter().flatten(), catalog);
+            prune_with(input, HashSet::new(), projections.iter().flatten(), state);
         }
         PhysicalPlan::Window {
             input,
@@ -275,7 +345,7 @@ pub(crate) fn prune_join_outputs(
                 input,
                 required.clone(),
                 window_exprs.iter().flat_map(|w| w.expressions()),
-                catalog,
+                state,
             );
             *schema = input.schema();
             schema.fields.extend(fields);
@@ -285,15 +355,33 @@ pub(crate) fn prune_join_outputs(
                 input,
                 required.clone(),
                 exprs.iter().map(|s| &s.expr),
-                catalog,
+                state,
             );
         }
-        PhysicalPlan::Limit { input, .. } => prune_join_outputs(input, required, catalog),
+        PhysicalPlan::Limit { input, .. } => prune(input, required, state),
         PhysicalPlan::WithCtes { ctes, body } => {
-            for cte in ctes {
-                prune_all(&mut cte.plan);
+            let mut saved = Vec::new();
+            for cte in ctes.iter() {
+                saved.push((cte.id, state.ctes.insert(cte.id, HashSet::new())));
             }
-            prune_join_outputs(body, required, catalog);
+            prune(body, required, state);
+            let mut layouts = HashMap::new();
+            // A later definition may consume any earlier one.
+            for cte in ctes.iter_mut().rev() {
+                let mut demand = state.ctes.remove(&cte.id).expect("CTE in scope");
+                if demand.is_empty() {
+                    let schema = cte.plan.schema_ref();
+                    demand.extend(narrowest_slot(&schema).map(|i| schema.field(i).key()));
+                }
+                prune(&mut cte.plan, &demand, state);
+                layouts.insert(cte.id, cte.plan.schema());
+            }
+            for (id, previous) in saved {
+                if let Some(previous) = previous {
+                    state.ctes.insert(id, previous);
+                }
+            }
+            plan.for_each_child_mut(|p| restore_cte_layouts(p, &layouts));
         }
         PhysicalPlan::Distinct { input, .. } | PhysicalPlan::Sink { input, .. } => {
             prune_all(input);
@@ -302,13 +390,42 @@ pub(crate) fn prune_join_outputs(
             input,
             partitioning,
         } => match partitioning {
-            Partitioning::Hash(keys, _) => {
-                prune_with(input, required.clone(), keys.iter(), catalog)
-            }
-            _ => prune_join_outputs(input, required, catalog),
+            Partitioning::Hash(keys, _) => prune_with(input, required.clone(), keys.iter(), state),
+            _ => prune(input, required, state),
         },
-        PhysicalPlan::SetOperation { inputs, .. } | PhysicalPlan::Union { inputs, .. } => {
-            // Union combines branches positionally: keep each branch's full schema intact
+        PhysicalPlan::Union { inputs, schema } => {
+            // UNION DISTINCT is already protected by its Distinct parent.
+            let mut slots = schema.required_indices(required);
+            if slots.is_empty() {
+                slots.extend(narrowest_slot(schema));
+            }
+            if slots.len() == schema.len()
+                || inputs.iter().any(|p| {
+                    let local = p.schema_ref();
+                    local.len() != schema.len()
+                        || slots.iter().any(|&i| {
+                            goose_ir::properties::column_slot(&col_ref(local.field(i)), &local)
+                                != Some(i)
+                        })
+                })
+            {
+                for branch in inputs {
+                    prune_all(branch);
+                }
+                return;
+            }
+            *schema = schema.project(&slots).expect("union output slots");
+            for branch in inputs {
+                let local = branch
+                    .schema_ref()
+                    .project(&slots)
+                    .expect("union branch slots");
+                prune(branch, &all_field_keys(&local), state);
+                // A residual filter or a sort can still need hidden columns.
+                project_layout(branch, local);
+            }
+        }
+        PhysicalPlan::SetOperation { inputs, .. } => {
             for inp in inputs {
                 prune_all(inp);
             }
@@ -332,7 +449,7 @@ pub(crate) fn prune_join_outputs(
             schema,
             output_projection,
             required,
-            catalog,
+            state,
         ),
         PhysicalPlan::AsofJoin {
             left,
@@ -354,7 +471,7 @@ pub(crate) fn prune_join_outputs(
             schema,
             output_projection,
             required,
-            catalog,
+            state,
         ),
     }
 }
@@ -373,13 +490,15 @@ fn prune_join_node_outputs(
     schema: &mut Schema,
     output_projection: &mut Option<(Vec<usize>, Vec<usize>)>,
     required: &HashSet<ColumnKey>,
-    catalog: &HashMap<String, Arc<dyn TableSource>>,
+    state: &mut Pruning<'_>,
 ) {
+    // The dedicated subquery probe appends to the complete probe row and
+    // Single reads build slot zero. It does not consume output_projection.
     if join_type.appends_subquery_value() {
         let left_req = all_field_keys(&left.schema_ref());
         let right_req = all_field_keys(&right.schema_ref());
-        prune_join_outputs(left, &left_req, catalog);
-        prune_join_outputs(right, &right_req, catalog);
+        prune(left, &left_req, state);
+        prune(right, &right_req, state);
         return;
     }
     let (left_req, right_req) = join_type.input_columns(
@@ -389,8 +508,8 @@ fn prune_join_node_outputs(
         times,
         required,
     );
-    prune_join_outputs(left, &left_req, catalog);
-    prune_join_outputs(right, &right_req, catalog);
+    prune(left, &left_req, state);
+    prune(right, &right_req, state);
 
     let ls = left.schema();
     let rs = right.schema();
@@ -504,5 +623,100 @@ mod tests {
                 .any(|pair| pair == ["ProjectExec: [id, v]", "FilterExec: (x > y)"]),
             "{plan}"
         );
+    }
+
+    struct FilteringSource(Schema);
+
+    impl TableSource for FilteringSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "t"
+        }
+        fn schema(&self) -> &Schema {
+            &self.0
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            None
+        }
+        fn supports_unprojected_filters(&self) -> bool {
+            true
+        }
+        fn plan_morsels(
+            &self,
+            _: Option<&[usize]>,
+            _: &[Expr],
+            _: usize,
+        ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError>
+        {
+            unreachable!()
+        }
+        fn read_morsel(
+            &self,
+            _: &goose_io::IoMorsel,
+            _: usize,
+        ) -> exn::Result<Vec<goose_vector::RowVector>, goose_io::IoError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn shared_union_prunes_filter_columns_and_aligns_each_consumer() {
+        let fields = |names: &[&str]| {
+            Schema::new(
+                names
+                    .iter()
+                    .map(|&n| Field::new(n, DataType::Int64, false))
+                    .collect(),
+            )
+        };
+        let schema = fields(&["key", "val", "hidden"]);
+        let branch = |names: &[&str]| {
+            let mut spec = TableScanSpec::new("t", fields(names));
+            spec.filters.push(goose_ir::is_not_null(col(names[2])));
+            PhysicalPlan::Scan { spec }
+        };
+        let project = |i| PhysicalPlan::Project {
+            input: Box::new(PhysicalPlan::CteRef {
+                id: 1,
+                schema: schema.clone(),
+                partitioning: None,
+            }),
+            exprs: vec![col_ref(schema.field(i))],
+            schema: fields(&["out"]),
+        };
+        let mut plan = PhysicalPlan::WithCtes {
+            ctes: vec![PhysicalCteDef {
+                id: 1,
+                plan: PhysicalPlan::Union {
+                    inputs: vec![branch(&["a", "b", "c"]), branch(&["b", "a", "d"])],
+                    schema: schema.clone(),
+                },
+            }],
+            body: Box::new(PhysicalPlan::Union {
+                inputs: vec![project(0), project(1)],
+                schema: fields(&["out"]),
+            }),
+        };
+        let catalog = HashMap::from([(
+            "t".into(),
+            Arc::new(FilteringSource(schema.clone())) as Arc<dyn TableSource>,
+        )]);
+        let required = all_field_keys(&plan.schema());
+        prune_join_outputs(&mut plan, &required, &catalog);
+        let mut refs = 0;
+        plan.visit(&mut |p| match p {
+            PhysicalPlan::Scan { spec } => {
+                assert_eq!(spec.projection, Some(vec![0, 1]));
+                assert_eq!(spec.filters.len(), 1);
+            }
+            PhysicalPlan::CteRef { schema: actual, .. } => {
+                refs += 1;
+                assert_eq!(actual, &schema.project(&[0, 1]).unwrap());
+            }
+            _ => {}
+        });
+        assert_eq!(refs, 2);
     }
 }
