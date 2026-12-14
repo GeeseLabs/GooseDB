@@ -40,6 +40,15 @@ export default defineConfig({
   head: [
     ['meta', { name: 'theme-color', content: themeColors[defaultPalette] }],
     ['script', { id: 'goose-docs-palette' }, paletteInitScript],
+    ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
+    ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
+    [
+      'link',
+      {
+        rel: 'stylesheet',
+        href: 'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap',
+      },
+    ],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/brand/favicon.svg' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/brand/favicon-32.png' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: '/brand/favicon-16.png' }],
