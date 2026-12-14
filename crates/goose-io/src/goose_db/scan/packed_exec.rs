@@ -18,6 +18,8 @@
 use std::sync::Arc;
 
 use exn::Result;
+use goose_format::ColumnStats;
+use goose_format::predicate::EarlyPredicate;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -44,9 +46,7 @@ use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::unpack_u64_lanes;
 use crate::goose_db::schema::nanos_to_micros;
-use crate::parquet_decoder::EarlyPredicate;
 use crate::runtime_filter::RuntimeFilterKind;
-use crate::stats::ColumnStats;
 
 // =============================================================================
 // 1. Stripe-Level & Page-Level Always-True Predicate Certificates

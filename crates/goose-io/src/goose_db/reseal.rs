@@ -22,15 +22,15 @@
 use std::io::Cursor;
 
 use bytes::Bytes;
+use goose_format::catalog::RootLayout;
 
-use super::catalog::encode_snapshot_fb;
+use super::catalog::encode_snapshot;
 use super::catalog::read_catalog;
 use super::paged::PageIndex;
 use super::paged::PagedColumnMeta;
 use super::root::FOOTER;
 use super::root::HEADER;
 use super::root::RootDecode;
-use super::root::RootLayout;
 use super::root::write_footer;
 use super::root::write_slot;
 use super::stripe::BlockSpan;
@@ -66,7 +66,7 @@ pub fn reseal_checksums(image: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    let catalog = encode_snapshot_fb(&owned).ok()?;
+    let catalog = encode_snapshot(&owned).ok()?;
     let mut cursor = Cursor::new(out);
     cursor.set_position(root.catalog_offset);
     let sealed = write_footer(&mut cursor, root.generation, &catalog).ok()?;

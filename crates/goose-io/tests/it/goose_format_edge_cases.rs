@@ -1264,14 +1264,22 @@ mod corruption {
         let dir = Scratch::new("version");
         let (path, _) = fixture(&dir);
         let mut bytes = fs::read(&path).unwrap();
-        // Generation 1 lives in slot 0; bump its version and re-seal the checksum.
-        bytes[8..10].copy_from_slice(&2_u16.to_le_bytes());
-        let crc = crc32fast::hash(&bytes[..76]);
-        bytes[76..80].copy_from_slice(&crc.to_le_bytes());
-        fs::write(&path, &bytes).unwrap();
-        let err = open_err(&path, "unsupported version");
-        assert_eq!(err.code, ErrorCode::DataCorruption);
-        assert!(err.message.contains("version"), "{}", err.message);
+        // Re-seal slot 0 so the version check runs even with a valid v2 footer.
+        for version in [1, goose_format::VERSION + 1] {
+            bytes[8..10].copy_from_slice(&version.to_le_bytes());
+            let crc = crc32fast::hash(&bytes[..76]);
+            bytes[76..80].copy_from_slice(&crc.to_le_bytes());
+            fs::write(&path, &bytes).unwrap();
+            let err = open_err(&path, "unsupported version");
+            assert_eq!(err.code, ErrorCode::DataCorruption);
+            assert_eq!(
+                err.message,
+                format!(
+                    "Unsupported Goose format version {version} (supported: {})",
+                    goose_format::VERSION
+                )
+            );
+        }
     }
 
     #[cfg(feature = "test-utils")]

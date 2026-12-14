@@ -32,7 +32,7 @@ fn fuzz_corrupted_flatbuffers_catalog_never_panics() {
     GooseDb::append_batches(&seed_path, "compat", &schema, &[data]).unwrap();
     let db = inspect(&seed_path);
     let owned = db.catalog.materialize_owned().unwrap();
-    let valid_fb = encode_snapshot_fb(&owned).unwrap();
+    let valid_fb = encode_snapshot(&owned).unwrap();
 
     // 1. Pure random byte slices with and without the "GSDB" file identifier.
     for i in 0..200usize {
@@ -410,8 +410,9 @@ fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_root_never_overflows()
 
 #[test]
 fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
+    use goose_format::schema::PhysicalType;
+
     use crate::goose_db::catalog::SortKey;
-    use crate::goose_db::catalog_generated::goose::format as fb;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("minimal_types.goose");
@@ -501,7 +502,7 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
         descending: false,
         nulls_first: false,
     }];
-    let fb_bytes = encode_snapshot_fb(&owned).unwrap();
+    let fb_bytes = encode_snapshot(&owned).unwrap();
     let mut out = OpenOptions::new()
         .read(true)
         .write(true)
@@ -527,13 +528,13 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
     for f in &loc.schema.fields {
         assert!(matches!(
             f.physical_type,
-            fb::PhysicalType::Null
-                | fb::PhysicalType::Boolean
-                | fb::PhysicalType::Int64
-                | fb::PhysicalType::UInt64
-                | fb::PhysicalType::Float64
-                | fb::PhysicalType::Int128
-                | fb::PhysicalType::Binary
+            PhysicalType::Null
+                | PhysicalType::Boolean
+                | PhysicalType::Int64
+                | PhysicalType::UInt64
+                | PhysicalType::Float64
+                | PhysicalType::Int128
+                | PhysicalType::Binary
         ));
     }
     let got = scan(&reopened.open_table("all_types", None).unwrap());
@@ -558,8 +559,7 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
 }
 
 #[test]
-fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_stripes() {
-    use crate::goose_db::catalog_generated::goose::format as fb;
+fn sub_blocks_reject_aliasing_duplicates_and_oom() {
     use crate::goose_db::paged::PageCodec;
     use crate::goose_db::paged::PageEncoding;
     use crate::goose_db::paged::PageEntry;
@@ -675,105 +675,6 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_strip
     dup_sb.extend_from_slice(orig_tlv);
     dup_sb.extend_from_slice(orig_tlv);
     let err = PageIndex::decode(&dup_sb, 1, 16).unwrap_err();
-    assert_eq!(err.code, ErrorCode::DataCorruption);
-
-    // 4. A PutTable delta op carrying both `table` and sibling `stripes` must fail on open.
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("put_table_sibling.goose");
-    let first = ints(&[1, 2]);
-    GooseDb::append_batches(&path, "t", &first.schema, std::slice::from_ref(&first)).unwrap();
-    let base = inspect(&path).root;
-    let mut fbb = flatbuffers::FlatBufferBuilder::new();
-    let tname = fbb.create_string("t");
-    let fname = fbb.create_string("x");
-    let f = fb::Field::create(
-        &mut fbb,
-        &fb::FieldArgs {
-            id: 1,
-            name: Some(fname),
-            physical_type: fb::PhysicalType::Int64,
-            logical_type_type: fb::LogicalType::NONE,
-            logical_type: None,
-            nullable: false,
-            metadata: None,
-        },
-    );
-    let fields_v = fbb.create_vector(&[f]);
-    let schema_fb = fb::Schema::create(
-        &mut fbb,
-        &fb::SchemaArgs {
-            fields: Some(fields_v),
-            metadata: None,
-        },
-    );
-    let tbl_fb = fb::TableEntry::create(
-        &mut fbb,
-        &fb::TableEntryArgs {
-            name: Some(tname),
-            schema: Some(schema_fb),
-            next_stripe_id: 0,
-            total_rows: 0,
-            total_storage_bytes: 0,
-            stripes: None,
-            column_summaries: None,
-            options: None,
-            metadata: None,
-            sort_keys: None,
-        },
-    );
-    let bad_batch = fb::StripeBatch::create(
-        &mut fbb,
-        &fb::StripeBatchArgs {
-            num_columns: 1,
-            ..Default::default()
-        },
-    );
-    let tname2 = fbb.create_string("t");
-    let op = fb::CatalogDeltaOp::create(
-        &mut fbb,
-        &fb::CatalogDeltaOpArgs {
-            kind: fb::DeltaOpKind::PutTable,
-            table_name: Some(tname2),
-            table: Some(tbl_fb),
-            stripes: Some(bad_batch),
-            column_summaries: None,
-            added_rows: 0,
-            added_storage_bytes: 0,
-        },
-    );
-    let ops_v = fbb.create_vector(&[op]);
-    let base_ref = fb::CatalogSegmentRef::new(
-        base.catalog_offset,
-        base.compressed_len,
-        base.uncompressed_len,
-        base.catalog_crc32,
-        base.catalog_codec,
-        0,
-        0,
-    );
-    let seg = fb::CatalogSegment::create(
-        &mut fbb,
-        &fb::CatalogSegmentArgs {
-            version: VERSION,
-            metadata: None,
-            tables: None,
-            base: Some(&base_ref),
-            ops: Some(ops_v),
-        },
-    );
-    fb::finish_catalog_segment_buffer(&mut fbb, seg);
-    let mut out = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    out.seek(SeekFrom::End(0)).unwrap();
-    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
-    publish_local(&mut admitted, base.generation + 1, fbb.finished_data()).unwrap();
-    drop(admitted);
-    let err = GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
-        .err()
-        .expect("PutTable delta with sibling stripes must be rejected");
     assert_eq!(err.code, ErrorCode::DataCorruption);
 }
 

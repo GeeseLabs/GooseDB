@@ -17,6 +17,7 @@ flowchart LR
   L --> IO[Storage I/O<br/>goose-io]
   D --> IO
   IO --> Q[Parquet decoding<br/>goose-parquet]
+  IO --> F[Native .goose format<br/>goose-format]
   L --> Res[Result stream]
   D --> Res
 ```
@@ -45,6 +46,7 @@ The rule behind the split: **the engine core never touches the outside world.** 
 **Edge (talks to the world):**
 
 - **`goose-sql`**: parser and binder. Pure, but kept apart from the core because it owns the grammar dependencies.
+- **`goose-format`**: portable metadata (`rkyv` v2), column encodings, and pruning indexes for native `.goose` files.
 - **`goose-parquet`** reads individual Parquet files synchronously, prunes row groups and pages, and decodes selected columns into vectors.
 - **`goose-io`**: Parquet integration and writes, Iceberg, CSV/JSON and the native `.goose` format; object stores through OpenDAL; the cache; credentials and authentication; the workspace file (`Goosefile`). It is the only crate allowed to use OpenDAL, the cache and the storage clients. It may use the core data crates, but not the planner or executor.
 - **`goose-dataframe`**: the embeddable API: databases, sessions, streaming results and the C ABI (`goose.h`). It wires the core to `goose-io`. → [Embedding API](docs/architecture/embedding.md)

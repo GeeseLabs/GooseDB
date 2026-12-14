@@ -29,7 +29,6 @@ use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::paged::decode_v2_page;
 use crate::goose_db::paged::eval_v2_page_predicates;
 use crate::goose_db::paged::write_paged_column;
-use crate::parquet_decoder::eval_early_predicates;
 
 #[test]
 fn stripe_always_true_certificates_are_sound_across_bounds_nulls_like_and_runtime_filters() {
@@ -144,7 +143,7 @@ fn packed_predicates_and_aggregates_match_reference_across_encodings_and_nulls()
             src_vec,
             enc_choice,
             CodecChoice::Explicit(ColumnCodec::Uncompressed),
-            EncoderProfile::default(),
+            EncoderProfile::default().into(),
             4096,
         )
         .unwrap();
@@ -371,7 +370,7 @@ fn integer_runtime_filters_evaluate_on_packed_pages_like_decoded_vectors() {
                 &vec,
                 enc_choice,
                 CodecChoice::Explicit(ColumnCodec::Uncompressed),
-                EncoderProfile::default(),
+                EncoderProfile::default().into(),
                 4096,
             )
             .unwrap();
@@ -405,10 +404,12 @@ fn integer_runtime_filters_evaluate_on_packed_pages_like_decoded_vectors() {
                         });
                     }
                     for initial in [None, Some(&active)] {
-                        let expected = eval_early_predicates(&preds, &decoded, initial)
-                            .unwrap()
-                            .iter_selected()
-                            .collect::<Vec<_>>();
+                        let expected = goose_format::predicate::eval_early_predicates(
+                            &preds, &decoded, initial,
+                        )
+                        .unwrap()
+                        .iter_selected()
+                        .collect::<Vec<_>>();
                         for need_output_vector in [false, true] {
                             let (sel, _) = try_eval_page_predicates_packed(
                                 raw,

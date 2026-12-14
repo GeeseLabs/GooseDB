@@ -1,11 +1,11 @@
 ---
-title: .goose v1 Wire Specification
-description: Byte-level v1 wire layout, root slots, FlatBuffers catalog, page encodings, skip indexes, and compatibility corpus for the native .goose format.
+title: .goose v2 Wire Specification
+description: Byte-level v2 wire layout, root slots, rkyv catalog, page encodings, skip indexes, and compatibility corpus for the native .goose format.
 ---
 
-# `.goose` v1 Wire Specification
+# `.goose` v2 Wire Specification
 
-`.goose` is GooseDB's single-file, multi-table columnar format. A file holds append-only column data, a FlatBuffers catalog, and two alternating 80-byte root slots (plus an 80-byte tail footer) that make every commit atomic. Every offset, tag, and constant on this page matches the reader in `crates/goose-io/src/goose_db/` and the frozen fixtures in `crates/goose-io/tests/fixtures/goose_compat/`.
+`.goose` is GooseDB's single-file, multi-table columnar format. A file holds append-only column data, an `rkyv` 0.8 catalog, and two alternating 80-byte root slots (plus an 80-byte tail footer) that make every commit atomic. Every offset, tag, and constant on this page matches the format crate in `crates/goose-format/src/`, the storage integration in `crates/goose-io/src/goose_db/`, and the frozen fixtures in `crates/goose-format/tests/fixtures/goose_compat/`.
 
 For SQL write options, compression profiles, and `OPTIMIZE DATABASE` commands, see [Native `.goose` Format](/reference/formats/goose-format); for `goose-io` architecture, see [Storage and formats](/architecture/storage). All integers on disk are little-endian, and every checksum is IEEE CRC32 (`crc32fast`).
 
@@ -30,7 +30,7 @@ Writing a new file with its first table publishes a generation-1 snapshot, and a
 | Header bytes | Footer bytes | Field |
 | --- | --- | --- |
 | `0..8` | `72..80` | Magic `GOOSEDB1` |
-| `8..10` | `60..62` | `version: u16`, always `1` |
+| `8..10` | `60..62` | `version: u16`, always `2` |
 | `10` | `62` | `catalog_codec: u8` (`0` uncompressed, `1` LZ4 block) |
 | `11..16` | `63..68` | Reserved, must be zero |
 | `16..24` | `44..52` | `incompat_features: u64` |
@@ -39,7 +39,7 @@ Writing a new file with its first table publishes a generation-1 snapshot, and a
 | `40..48` | `8..16` | `committed_len: u64` |
 | `48..56` | `16..24` | `catalog_offset: u64` |
 | `56..64` | `24..32` | `compressed_len: u64` of the stored catalog segment |
-| `64..72` | `32..40` | `uncompressed_len: u64` of the FlatBuffers catalog |
+| `64..72` | `32..40` | `uncompressed_len: u64` of the `rkyv` catalog |
 | `72..76` | `40..44` | `catalog_crc32: u32` over the stored catalog bytes |
 | `76..80` | `68..72` | Root CRC32 over every preceding byte of the root |
 
@@ -55,7 +55,7 @@ A local reader decodes both root slots and selects the valid root with the highe
 - A slot whose CRC passes but which carries an unknown `version`, unknown `catalog_codec`, non-zero reserved byte, unknown `incompat_features` bit, or invalid byte bounds fails immediately with `DataCorruption`. The reader never rolls back to an older generation across a valid-CRC incompatible root.
 - Unknown `ro_compat_features` bits permit reads, while appends, overwrites, and `DROP TABLE` fail with `InvalidSql` and leave the file unchanged.
 
-v1 readers define no active feature bits in either mask. Bit `0` of `incompat_features` (`INCOMPAT_FEATURE_OUT_OF_LINE_BLOBS`) is reserved for out-of-line large values in `StripeBatch.blob_spans`; no v1 writer sets it.
+v2 readers define no active feature bits in either mask. Bit `0` of `incompat_features` (`INCOMPAT_FEATURE_OUT_OF_LINE_BLOBS`) is reserved for out-of-line large values in `StripeBatch.blob_spans`; no v2 writer sets it.
 
 A remote open fetches up to the last `512 KiB` (`REMOTE_TAIL_BYTES`). When the store supports suffix range requests (`ObjectStore::try_read_suffix`), one suffix `GET` returns both the tail bytes and the object length without a preceding `HEAD`. Otherwise the reader issues one `HEAD` followed by a tail range `GET`. When the catalog segment fits inside that 512 KiB window, opening completes in a single data transfer; larger catalogs, delta base segments, or missing footers issue additional bounded range reads.
 
@@ -65,7 +65,7 @@ A local commit appends data pages, the catalog segment, and the 80-byte footer, 
 
 ## Catalog
 
-The catalog is a FlatBuffers payload with file identifier `GSDB` and root table `CatalogSegment`, defined in `crates/goose-io/src/goose_db/catalog.fbs`. Readers verify the FlatBuffers table structure once on open and read metadata fields in place without copying the catalog into heap structures.
+The catalog is a 16-byte-prefixed `rkyv` 0.8 archive (`magic = b"GSDB"`, table/stripe/field count guards) with root type `CatalogSegment`, defined in `crates/goose-format/src/catalog.rs`. Readers copy raw bytes into 16-byte-aligned immutable storage (`AlignedVec<16>`), validate bounds and `bytecheck` invariants once on open, and read archived metadata fields zero-copy in place.
 
 ### Segments and delta chains
 
@@ -103,13 +103,11 @@ Catalog segments up to `64 KiB` stay uncompressed (`catalog_codec = 0`) so small
 | `paged_page_count`, `paged_physical_type` | `S * C` | Page count and `PhysicalType` tag |
 | `min_scalars`, `max_scalars` | `PackedBytePool` | Stripe zone-map bounds |
 | `dict_spans`, `fsst_spans`, `zstd_dict_spans` | sparse | `IndexedBlockSpan` sidecars sorted by chunk index |
-| `blob_spans` | sparse | Reserved; never written in v1 |
+| `blob_spans` | sparse | Reserved; never written in v2 |
 | `chunk_metadata` | sparse | `IndexedKeyValue` entries sorted by chunk index |
-| `bloom_spans`, `page_dict_mask_spans` | sparse | Optional skip-index spans (field IDs 23 and 24) |
+| `bloom_spans`, `page_dict_mask_spans` | sparse | Optional skip-index spans |
 
-Field IDs 19, 21, and 22 of `StripeBatch` are retired slots preserved for FlatBuffers vtable compatibility; readers ignore any payload in fields 21 and 22.
-
-`BlockSpan` is a 24-byte struct (`offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, `crc32: u32`, `reserved: u32 = 0`). `IndexedBlockSpan` prepends `chunk_idx: u32` and a zero `u32`.
+`BlockSpan` stores `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, and `crc32: u32`. `IndexedBlockSpan` pairs `chunk_idx: u32` with `span: BlockSpan`.
 
 `PackedBytePool` packs `N` byte slices using `offsets` (`N + 1` entries) and `data`; an empty slice denotes an omitted bound. Bound type tags are:
 
@@ -134,7 +132,7 @@ Stripe Bloom filters use **XXH3-64** with seed `0` over the little-endian 64-bit
 
 ## Types
 
-Every column pairs one of seven `PhysicalType` tags with an optional FlatBuffers `LogicalType` union that reconstructs the SQL type.
+Every column pairs one of seven `PhysicalType` tags with a `GooseLogicalType` enum that reconstructs the SQL type.
 
 | `PhysicalType` | Tag | Wire values |
 | --- | --- | --- |
@@ -249,19 +247,19 @@ Writers target `64 MiB` stripes (`TARGET_STRIPE_BYTES`), `16 MiB` column chunks 
 
 ## Compatibility corpus
 
-`crates/goose-io/tests/fixtures/goose_compat/` stores frozen `.goose` v1 binary fixtures verified by `crates/goose-io/src/goose_db/compat_corpus.rs`. The suite asserts decoded rows alongside exact on-disk layout invariants: root slots, catalog codec, delta chain depth, sort keys, HyperLogLog registers, page encodings, codecs, sidecars, and CRC32 checksums.
+`crates/goose-format/tests/fixtures/goose_compat/` stores frozen `.goose` v2 binary fixtures verified by `crates/goose-format/src/compat_corpus.rs` and `crates/goose-io/src/goose_db/compat_corpus.rs`. The suite asserts decoded rows alongside exact on-disk layout invariants: root slots, catalog codec, delta chain depth, sort keys, HyperLogLog registers, page encodings, codecs, sidecars, and CRC32 checksums.
 
 | Fixture | Verified wire features |
 | --- | --- |
-| `v1_all_types.goose` | All SQL types, NaN and `-0.0`, in-range and out-of-range timestamps, narrow and wide decimals, >64 B strings, `Variant`, all-NULL pages |
-| `v1_encodings_codecs.goose` | Page encodings, every `PageCodec`, and `dict`, `fsst`, and `zstd_dict` sidecars in 128-row pages |
-| `v1_sub_blocks.goose` | `SubBlocks` pages and `PAGE_INDEX_INCOMPAT_SUB_BLOCKS` |
-| `v1_catalog_lifecycle.goose` | Empty table, multi-stripe appends, sort keys, HLL sketches, and a three-delta catalog chain |
-| `v1_checkpoint_lz4_catalog.goose` | Full checkpoint snapshot after a delta chain with `catalog_codec = 1` |
+| `v2_all_types.goose` | All SQL types, NaN and `-0.0`, in-range and out-of-range timestamps, narrow and wide decimals, >64 B strings, `Variant`, all-NULL pages |
+| `v2_encodings_codecs.goose` | Page encodings, every `PageCodec`, and `dict`, `fsst`, and `zstd_dict` sidecars in 128-row pages |
+| `v2_sub_blocks.goose` | `SubBlocks` pages and `PAGE_INDEX_INCOMPAT_SUB_BLOCKS` |
+| `v2_catalog_lifecycle.goose` | Empty table, multi-stripe appends, sort keys, HLL sketches, and a three-delta catalog chain |
+| `v2_checkpoint_lz4_catalog.goose` | Full checkpoint snapshot after a delta chain with `catalog_codec = 1` |
 | `v99_unknown_version.goose` | Rejected with `DataCorruption` on an unknown root version |
-| `v1_unknown_incompat.goose` | Rejected with `DataCorruption` when generation 2 sets an unknown `incompat_features` bit |
-| `v1_unknown_ro_compat.goose` | Readable, while mutating DDL/DML fails on an unknown `ro_compat_features` bit |
-| `v1_unknown_pgi1_incompat.goose` | Opens catalog, then rejects scanning on an unknown `PGI1` incompatible flag |
+| `v2_unknown_incompat.goose` | Rejected with `DataCorruption` when generation 2 sets an unknown `incompat_features` bit |
+| `v2_unknown_ro_compat.goose` | Readable, while mutating DDL/DML fails on an unknown `ro_compat_features` bit |
+| `v2_unknown_pgi1_incompat.goose` | Opens catalog, then rejects scanning on an unknown `PGI1` incompatible flag |
 
 Never regenerate an existing fixture to mask a layout change. Extend the corpus writer only when adding a new fixture, then run:
 
@@ -272,9 +270,9 @@ GOOSE_REGENERATE_COMPAT_CORPUS=1 cargo test -p goose-io --lib compat_corpus
 ## Code entry points
 
 - `crates/goose-io/src/goose_db.rs` and `goose_db/{root.rs,write.rs,scan/}`: root slots, atomic commits, tail opens, `OPTIMIZE`, and scan cursors.
-- `crates/goose-io/src/goose_db/catalog.fbs` and `catalog.rs`: FlatBuffers catalog schema, snapshots, and delta chains.
-- `crates/goose-io/src/goose_db/paged/` (`pfor.rs`, `fastlanes.rs`, `alp.rs`, `decode.rs`, `encode.rs`): `PGI1` page index, page encodings, codecs, and packed decoders.
-- `crates/goose-io/src/goose_db/fsst.rs`: FSST symbol tables and compressed-domain predicates.
-- `crates/goose-io/src/goose_db/skip_index.rs`: page dictionary bitmaps and XXH3-64 split-block Bloom filters.
-- `crates/goose-io/src/goose_db/stripe.rs`: stripe buffering and flush thresholds.
-- `crates/goose-io/src/goose_db/compat_corpus.rs`: frozen v1 wire-compatibility tests.
+- `crates/goose-format/src/catalog.rs`: `rkyv` v2 catalog schema, `bytecheck` verification, snapshots, and delta chains.
+- `crates/goose-format/src/paged/` (`pfor.rs`, `fastlanes.rs`, `alp.rs`, `decode.rs`, `encode.rs`, `snappy.rs`): `PGI1` page index, page encodings, codecs, and packed decoders.
+- `crates/goose-format/src/fsst.rs`: FSST symbol tables and compressed-domain predicates.
+- `crates/goose-format/src/skip_index.rs`: page dictionary bitmaps and XXH3-64 split-block Bloom filters.
+- `crates/goose-format/src/stripe.rs`: stripe buffering and flush thresholds.
+- `crates/goose-format/src/compat_corpus.rs` and `crates/goose-io/src/goose_db/compat_corpus.rs`: frozen v2 wire-compatibility tests.

@@ -122,7 +122,7 @@ impl GooseLayout {
 }
 
 #[derive(Parser)]
-#[command(about = "Generate eight TPC-H tables as tuned Parquet and/or .goose v1 files")]
+#[command(about = "Generate eight TPC-H tables as tuned Parquet and/or .goose v2 files")]
 struct Args {
     /// New output directory for this dataset or shard.
     #[arg(long)]
@@ -163,13 +163,13 @@ struct Args {
     /// Enable Parquet split-block Bloom filters on all columns.
     #[arg(long)]
     parquet_bloom_filter: bool,
-    /// Container layout for `.goose` v1 output.
+    /// Container layout for `.goose` v2 output.
     #[arg(long, value_enum, default_value_t = GooseLayout::PerTable)]
     goose_layout: GooseLayout,
-    /// Optimization profile for `.goose` v1 output.
+    /// Optimization profile for `.goose` v2 output.
     #[arg(long, value_enum, default_value_t = ProfileArg::Balanced)]
     goose_profile: ProfileArg,
-    /// Optional `.goose` v1 compression override (zstd, lz4, none).
+    /// Optional `.goose` v2 compression override (zstd, lz4, none).
     #[arg(long)]
     goose_compression: Option<String>,
     /// Optional target rows per `.goose` stripe (default 131,072).
@@ -754,9 +754,9 @@ mod tests {
             pq_orderkeys.extend(col.values().iter().copied());
         }
 
-        // Verify `.goose` v1 file has matching rows, identical sort order, and declared sort_keys.
+        // Verify `.goose` v2 file has matching rows, identical sort order, and declared sort_keys.
         let db = GooseDb::open_or_create_local(args.out.join("lineitem.goose"))?;
-        assert_eq!(db.format_version(), 1);
+        assert_eq!(db.format_version(), 2);
         assert_eq!(
             db.table_sort_keys("lineitem"),
             Some(vec![

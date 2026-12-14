@@ -48,7 +48,7 @@ On a local disk the writer locks the catalog file, checks its previous contents 
 
 ## The native `.goose` format
 
-`.goose` is GooseDB's single-file, multi-table columnar format; its files start with the magic `GOOSEDB1`. For SQL options and compaction usage, see [Native `.goose` Format](/reference/formats/goose-format); for the binary wire layout, see [`.goose` v1 Wire Specification](/architecture/goose-format-spec).
+`.goose` is GooseDB's single-file, multi-table columnar format; its files start with the magic `GOOSEDB1`. For SQL options and compaction usage, see [Native `.goose` Format](/reference/formats/goose-format); for the binary wire layout, see [`.goose` v2 Wire Specification](/architecture/goose-format-spec).
 
 - The file has two 80-byte root slots (plus an 80-byte tail footer), written alternately so a crash during a write leaves the other slot valid.
 - On object storage, the table catalog sits near the end of the file and is read with one 512 KiB range request from the tail (catalogs under 64 KiB stay uncompressed), when it fits.
@@ -174,7 +174,8 @@ Each of these has its own capacity:
 - `crates/goose-io/src/workspace/`: workspace language.
 - `crates/goose-io/src/secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`: secrets.
 - `crates/goose-io/src/mounts.rs`, `sample/`: mounts and samples.
-- `crates/goose-io/src/goose_db/`: `.goose` format.
+- `crates/goose-format/src/`: portable `.goose` v2 metadata (`rkyv`), column encodings, and pruning indexes.
+- `crates/goose-io/src/goose_db.rs` and `goose_db/`: `.goose` root slots, atomic commits, and storage scan/write integration.
 - `crates/goose-parquet/src/` contains the synchronous reader, schema mapping, pruning and decoding.
 - `crates/goose-io/src/parquet_reader.rs` and `parquet_reader/` integrate Parquet scans with engine storage.
 - `crates/goose-io/src/iceberg/`: Iceberg; `reader/statistics.rs` for planning statistics.

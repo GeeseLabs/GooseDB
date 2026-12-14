@@ -24,6 +24,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 | `goose-exec` | `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` | Exact |
 | `goose-dataframe` | `goose-exec`, `goose-function`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `exn`, `parking_lot`, `tikv-jemallocator` | Exact |
 | `goose-control` | `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` | Exact |
+| `goose-format` | `bytes`, `crc32fast`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `rkyv`, `zstd` | Exact |
 | `goose-parquet` | Synchronous Parquet and Arrow decoding, core data crates and page codecs | Forbidden list |
 | `goose-io` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
 | `goose-cli` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
@@ -33,7 +34,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 
 ## Forbidden dependencies
 
-**I/O-only crates.** The policy reserves these dependencies for `goose-io`. The Parquet reader also uses `snap` and `zstd` for compressed pages.
+**I/O-only crates.** The policy reserves these dependencies for `goose-io`. `goose-format` also uses `crc32fast`, `lz4_flex`, and `zstd` for native page codecs, and `goose-parquet` uses `snap` and `zstd` for compressed pages.
 
 - `apache-avro`, `arrow-ipc`
 - `cache2`, `crc32fast`
@@ -44,10 +45,12 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 
 **Core crates.** The core is the five crates that do no I/O: the first four rows of the table and `goose-exec`. Besides the I/O-only crates, the core may not depend on:
 
-- `goose-io`, `goose-parquet`
+- `goose-io`, `goose-format`, `goose-parquet`
 - `tokio`, `serde`;
 - `arrow-array`, `arrow-buffer`;
 - `arrow-schema`, `parquet`.
+
+**`goose-format`** excludes storage and network clients, async runtimes, Parquet/Arrow, and the higher engine crates listed below.
 
 **`goose-parquet`** excludes storage and network clients, async runtimes, Iceberg and the higher engine crates listed below.
 
@@ -64,7 +67,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 - `goose-cli` may not depend on Arrow or Parquet crates:
   - `arrow-array`, `arrow-buffer`;
   - `arrow-ipc`, `arrow-schema`;
-  - `parquet`, `goose-parquet`.
+  - `parquet`, `goose-format`, `goose-parquet`.
 
 ## Host access
 

@@ -122,6 +122,7 @@ pub use goose_db::GooseWriteOptions;
 pub use goose_db::GooseWriteSummary;
 pub use goose_db::compact_goose_db;
 pub use goose_db::compact_goose_db_if_needed;
+pub use goose_format;
 pub use iceberg::CompactionGroupOutcome;
 pub use iceberg::CompactionGroupTask;
 pub use iceberg::DEFAULT_COMPACT_MANIFEST_BYTES;
