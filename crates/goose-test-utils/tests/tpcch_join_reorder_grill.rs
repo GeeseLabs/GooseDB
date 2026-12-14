@@ -201,10 +201,12 @@ fn overflow_requires_a_matching_order_line() {
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql(
         "
-        CREATE TEMP TABLE item AS SELECT 2 AS i_id;
+        CREATE TEMP TABLE item (i_id BIGINT);
+        INSERT INTO item VALUES (2), (3), (4), (5);
         CREATE TEMP TABLE stock (s_i_id BIGINT, s_w_id BIGINT);
         INSERT INTO stock VALUES (2, 9223372036854775807);
-        CREATE TEMP TABLE supplier AS SELECT 3 AS su_suppkey;
+        CREATE TEMP TABLE supplier (su_suppkey BIGINT);
+        INSERT INTO supplier VALUES (3), (4), (5), (6), (7);
         CREATE TEMP TABLE order_line (ol_i_id BIGINT, ol_o_id BIGINT);
         INSERT INTO order_line VALUES (1, 7);
         CREATE TEMP TABLE orders AS SELECT 7 AS o_id;
@@ -280,6 +282,9 @@ fn four_workers_preserve_aliases_and_disconnected_multisets() {
                 result
                     .join_trace
                     .contains("path=dynamic-programming leaves=3")
+                    && result
+                        .join_trace
+                        .contains("join layout-aware workers=4 leaves=3")
                     && result.join_trace.contains("path=cross components=2"),
                 "{}",
                 result.join_trace

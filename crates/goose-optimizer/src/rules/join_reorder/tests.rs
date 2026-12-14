@@ -1269,24 +1269,193 @@ fn floating_division_never_requests_integer_statistics() {
     let ctes = HashMap::new();
     let bounds = LeafBounds::new(Some(&stats), &ctes);
     let casted = cast(div.clone(), DataType::Int64);
-    for expr in [&div, &casted] {
+    let nested = col_ref(&x) + casted.clone();
+    for expr in [&div, &casted, &nested] {
+        assert!(!expr_supports_numeric_bound(expr, &a.schema_ref(), false));
         assert_eq!(
             expr_numeric_bound(expr, &a.schema_ref(), false, &|i| bounds.column(&a, i)),
             None
         );
         assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
     }
+    let bad = casted.clone().lt(col_ref(&threshold));
+    let good = (col_ref(&x) + col_ref(&y)).lt(col_ref(&threshold));
+    for filter in [
+        bad.clone(),
+        col_ref(&threshold).lt(casted.clone()),
+        nested.lt(col_ref(&threshold)),
+        good.clone().and(bad.clone()),
+        good.or(bad),
+    ] {
+        let root = join(
+            a.clone(),
+            b.clone(),
+            JoinType::Inner,
+            vec![(col_ref(&ak), col_ref(&bk))],
+            Some(filter),
+        );
+        let (out, changed) = JoinReorder::LOCAL
+            .search(root.clone(), Some(&stats), None)
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(out, root);
+        assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
+    }
     let root = join(
         a,
         b,
         JoinType::Inner,
-        vec![(col_ref(&ak), col_ref(&bk))],
-        Some(casted.lt(col_ref(&threshold))),
+        vec![(
+            col_ref(&x) + col_ref(&y),
+            cast(
+                binary(col_ref(&bk), BinaryOp::Div, col_ref(&threshold)),
+                DataType::Int64,
+            ),
+        )],
+        None,
     );
+    JoinReorder::LOCAL.search(root, Some(&stats), None).unwrap();
+    assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn selective_product_can_move_through_measured_one_to_one_edges() {
+    use goose_ir::DataType;
+
+    use crate::test_utils::MockStats;
+    use crate::test_utils::bound_field;
+    use crate::test_utils::bound_scan;
+    use crate::test_utils::filter;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+
+    let [ak, x, ck, t, ka, kc] =
+        ["k", "x", "k", "t", "ka", "kc"].map(|n| bound_field(n, DataType::Int64));
+    let rows = [("a", 10_000), ("b", 10_000), ("c", 10_000)];
+    let ndvs = [
+        ("a", "k", 10_000),
+        ("b", "ka", 10_000),
+        ("c", "k", 10_000),
+        ("b", "kc", 10_000),
+    ];
+    for attached in [true, false] {
+        let p = col_ref(&x).lt(col_ref(&t));
+        let ac = join(
+            bound_scan("a", &[&ak, &x], vec![]),
+            bound_scan("c", &[&ck, &t], vec![]),
+            JoinType::Cross,
+            vec![],
+            attached.then(|| p.clone()),
+        );
+        let ac = if attached { ac } else { filter(ac, p) };
+        let root = inner_join(
+            ac,
+            bound_scan("b", &[&ka, &kc], vec![]),
+            vec![(col_ref(&ak), col_ref(&ka)), (col_ref(&ck), col_ref(&kc))],
+        );
+        for known in [0, 3, 4] {
+            let stats = MockStats::rows(rows).with_ndvs(ndvs[..known].to_vec());
+            let trace = RefCell::new(JoinTrace::default());
+            let (out, changed) = JoinReorder::LOCAL
+                .search(root.clone(), Some(&stats), Some(&trace))
+                .unwrap();
+            let report = trace.into_inner().text;
+            assert_eq!(out.schema(), root.schema());
+            if known == 4 {
+                assert!(changed, "{report}");
+                let tree = out.display_tree();
+                assert!(!tree.contains("Join (Cross)"), "{tree}");
+                assert_eq!(tree.matches("Join (Inner)").count(), 2);
+                assert!(tree.contains("Filter"), "{tree}");
+                assert!(report.contains("accepted=true"), "{report}");
+            } else {
+                assert_eq!(out, root);
+                assert!(report.contains("unknown bridge multiplicity"), "{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unrelated_equality_does_not_connect_an_early_residual() {
+    use goose_ir::DataType;
+
+    use crate::test_utils::MockStats;
+    use crate::test_utils::bound_field;
+    use crate::test_utils::bound_scan;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+
+    let stats = MockStats::rows([("a", 10_000), ("b", 10_000), ("c", 2), ("d", 2), ("e", 1)])
+        .with_ndvs([
+            ("a", "k", 1),
+            ("a", "y", 1),
+            ("a", "x", 10_000),
+            ("b", "ka", 1),
+            ("b", "kc", 1),
+            ("c", "k", 1),
+            ("c", "t", 2),
+            ("e", "y", 1),
+        ]);
+    let [ak, ay, x, ck, t, ey, ka, kc, d] =
+        ["k", "y", "x", "k", "t", "y", "ka", "kc", "d"].map(|n| bound_field(n, DataType::Int64));
+    let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
+    let ce = cross(
+        bound_scan("c", &[&ck, &t], vec![]),
+        bound_scan("e", &[&ey], vec![]),
+    );
+    let left = join(
+        bound_scan("a", &[&ak, &ay, &x], vec![]),
+        ce,
+        JoinType::Inner,
+        vec![(col_ref(&ay), col_ref(&ey))],
+        Some(col_ref(&x).lt(col_ref(&t))),
+    );
+    // Also check the connected variant: only the original boundary can
+    // identify the bridge when the final graph has no singleton.
+    for disconnected in [false, true] {
+        let b = bound_scan("b", &[&ka, &kc], vec![]);
+        let right = if disconnected {
+            cross(b, bound_scan("d", &[&d], vec![]))
+        } else {
+            b
+        };
+        let root = inner_join(
+            left.clone(),
+            right,
+            vec![(col_ref(&ak), col_ref(&ka)), (col_ref(&ck), col_ref(&kc))],
+        );
+        let trace = RefCell::new(JoinTrace::default());
+        let (out, changed) = JoinReorder::LOCAL
+            .search(root.clone(), Some(&stats), Some(&trace))
+            .unwrap();
+        let report = trace.into_inner().text;
+        assert!(!changed, "{report}");
+        assert_eq!(out, root);
+        assert!(report.contains("accepted=false"), "{report}");
+    }
+}
+
+#[test]
+fn disconnected_rewrite_must_be_strictly_cheaper() {
+    use crate::test_utils::MockStats;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+    let stats = MockStats::rows([("a", 1), ("b", 1), ("c", 1)]);
+    let ab = join(
+        scan("a", &["a"]),
+        scan("b", &["b"]),
+        JoinType::Cross,
+        vec![],
+        None,
+    );
+    let root = inner_join(ab, scan("c", &["c"]), vec![(col("a"), col("c"))]);
+    let trace = RefCell::new(JoinTrace::default());
     let (out, changed) = JoinReorder::LOCAL
-        .search(root.clone(), Some(&stats), None)
+        .search(root.clone(), Some(&stats), Some(&trace))
         .unwrap();
     assert!(!changed);
     assert_eq!(out, root);
-    assert_eq!(stats.calls.load(Ordering::Relaxed), 0);
+    assert!(trace.into_inner().text.contains("accepted=false"));
 }
