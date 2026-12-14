@@ -17,15 +17,26 @@
 
 mod multiplicity;
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 
+use crate::BinaryOp;
 use crate::DataType;
 use crate::Expr;
 use crate::LogicalPlan;
 use crate::ScalarValue;
 use crate::Schema;
 use crate::SortExpr;
+use crate::WindowFunc;
+use crate::domain::DomainCut;
 pub use crate::domain::NumericBound;
+use crate::domain::ProvenDomain;
+use crate::domain::ValueDomain;
+use crate::domain::ValueRange;
+
+const MAX_DOMAIN_RANGES: usize = 64;
+const MAX_BATCH_UNION_RANGES: usize = MAX_DOMAIN_RANGES * 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OrderKey {
@@ -67,11 +78,8 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
 }
 
 /// Bind through aliases only. Computed or ambiguous columns have no direct slot.
-pub fn direct_slot(mut expr: &Expr, schema: &Schema) -> Option<usize> {
-    while let Expr::Alias { expr: inner, .. } = expr {
-        expr = inner;
-    }
-    column_slot(expr, schema)
+pub fn direct_slot(expr: &Expr, schema: &Schema) -> Option<usize> {
+    column_slot(unalias(expr), schema)
 }
 
 /// Map input slots to their first representation-preserving projected outputs.
@@ -193,11 +201,7 @@ pub fn expression_constant<'a>(
     schema: &Schema,
     constants: &'a HashMap<usize, ScalarValue>,
 ) -> Option<&'a ScalarValue> {
-    let inner = match expr {
-        Expr::Alias { expr, .. } => expr.as_ref(),
-        other => other,
-    };
-    let value = match inner {
+    let value = match unalias(expr) {
         Expr::Literal(v) => v,
         _ if constants.is_empty() => return None,
         other => {
@@ -229,30 +233,287 @@ fn project_constants(
         .collect()
 }
 
-fn collect_constants(expr: &Expr, schema: &Schema, out: &mut HashMap<usize, ScalarValue>) {
-    let Expr::BinaryExpr {
-        left, op, right, ..
-    } = expr
-    else {
-        return;
-    };
-    match op {
-        crate::BinaryOp::And => {
-            collect_constants(left, schema, out);
-            collect_constants(right, schema, out);
+fn unalias(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn non_null_domain(dt: &DataType) -> ProvenDomain {
+    ProvenDomain::null_only(dt.clone()).complement()
+}
+
+fn nullable_domain(d: &ProvenDomain) -> ProvenDomain {
+    d.union(&ProvenDomain::null_only(d.data_type().clone()))
+}
+
+fn extend_hull(hull: &mut Option<(DomainCut, DomainCut)>, start: &DomainCut, end: &DomainCut) {
+    match hull {
+        Some((lo, hi)) => {
+            if start.cmp_cut(lo).is_lt() {
+                *lo = start.clone();
+            }
+            if end.cmp_cut(hi).is_gt() {
+                *hi = end.clone();
+            }
         }
-        crate::BinaryOp::Eq => {
-            for (col, value) in [(left, right), (right, left)] {
-                if let (Some(i), Expr::Literal(v)) = (column_slot(col, schema), value.as_ref()) {
-                    let ty = &schema.field(i).data_type;
-                    if !v.is_null() && v.data_type() == *ty && is_substitutable_eq_type(ty) {
-                        out.insert(i, v.clone());
+        None => *hull = Some((start.clone(), end.clone())),
+    }
+}
+
+pub(super) fn widen_domain(d: ProvenDomain) -> ProvenDomain {
+    let ranges = d.ranges();
+    if ranges.len() <= MAX_DOMAIN_RANGES {
+        return d;
+    }
+    let Some(hull) = ValueRange::new(
+        ranges.first().expect("non-empty").start().clone(),
+        ranges.last().expect("non-empty").end().clone(),
+    ) else {
+        return ProvenDomain::all(d.data_type().clone());
+    };
+    ValueDomain::try_from_parts(
+        d.data_type().clone(),
+        vec![hull],
+        d.may_be_null(),
+        d.may_be_nan(),
+    )
+    .map(ProvenDomain::new)
+    .unwrap_or_else(|_| ProvenDomain::all(d.data_type().clone()))
+}
+
+pub(super) fn union_domains(
+    dt: &DataType,
+    domains: impl IntoIterator<Item = ProvenDomain>,
+) -> ProvenDomain {
+    let (mut may_be_null, mut may_be_nan) = (false, false);
+    let mut ranges = Vec::new();
+    let mut hull: Option<(DomainCut, DomainCut)> = None;
+    let mut hull_only = false;
+    for d in domains {
+        if d.data_type() != dt {
+            return ProvenDomain::all(dt.clone());
+        }
+        may_be_null |= d.may_be_null();
+        may_be_nan |= d.may_be_nan();
+        let src = d.ranges();
+        if let (Some(first), Some(last)) = (src.first(), src.last()) {
+            extend_hull(&mut hull, first.start(), last.end());
+        }
+        if !hull_only {
+            if ranges.len().saturating_add(src.len()) > MAX_BATCH_UNION_RANGES {
+                ranges.clear();
+                hull_only = true;
+            } else {
+                ranges.extend(src.iter().cloned());
+            }
+        }
+    }
+    if hull_only {
+        let Some((lo, hi)) = hull else {
+            return ValueDomain::try_from_parts(dt.clone(), Vec::new(), may_be_null, may_be_nan)
+                .map(ProvenDomain::new)
+                .unwrap_or_else(|_| ProvenDomain::all(dt.clone()));
+        };
+        let Some(enclosing) = ValueRange::new(lo, hi) else {
+            return ProvenDomain::all(dt.clone());
+        };
+        return ValueDomain::try_from_parts(dt.clone(), vec![enclosing], may_be_null, may_be_nan)
+            .map(ProvenDomain::new)
+            .unwrap_or_else(|_| ProvenDomain::all(dt.clone()));
+    }
+    ValueDomain::try_from_parts(dt.clone(), ranges, may_be_null, may_be_nan)
+        .map(ProvenDomain::new)
+        .map(widen_domain)
+        .unwrap_or_else(|_| ProvenDomain::all(dt.clone()))
+}
+
+fn scalar_domain<'a>(
+    dt: &DataType,
+    values: impl Iterator<Item = &'a ScalarValue>,
+) -> Option<ProvenDomain> {
+    let (mut null, mut nan) = (false, false);
+    let mut ranges = Vec::new();
+    let mut hull: Option<(DomainCut, DomainCut)> = None;
+    let mut hull_only = false;
+    for v in values {
+        match v {
+            ScalarValue::Null(_) => null = true,
+            ScalarValue::Float32(x) if x.is_nan() => nan = true,
+            ScalarValue::Float64(x) if x.is_nan() => nan = true,
+            _ => {
+                let point = ValueRange::point(v.clone())?;
+                extend_hull(&mut hull, point.start(), point.end());
+                if !hull_only {
+                    if ranges.len() >= MAX_BATCH_UNION_RANGES {
+                        ranges.clear();
+                        hull_only = true;
+                    } else {
+                        ranges.push(point);
                     }
                 }
             }
         }
-        _ => {}
     }
+    if hull_only {
+        let (lo, hi) = hull?;
+        let enclosing = ValueRange::new(lo, hi)?;
+        return ValueDomain::try_from_parts(dt.clone(), vec![enclosing], null, nan)
+            .ok()
+            .map(ProvenDomain::new);
+    }
+    ValueDomain::try_from_parts(dt.clone(), ranges, null, nan)
+        .ok()
+        .map(ProvenDomain::new)
+        .map(widen_domain)
+}
+
+// Integer ranges normalize to closed endpoints. Reject the entire mapping on any overflow.
+fn map_integer(d: &ProvenDomain, dt: &DataType, delta: i128) -> Option<ProvenDomain> {
+    if !dt.is_integer() || !d.data_type().is_integer() {
+        return None;
+    }
+    let shift =
+        |v: &ScalarValue| ScalarValue::from_integer(v.as_integer()?.checked_add(delta)?, dt).ok();
+    let ranges = d
+        .ranges()
+        .iter()
+        .map(|r| ValueRange::closed(shift(r.start().value()?)?, shift(r.end().value()?)?))
+        .collect::<Option<_>>()?;
+    ValueDomain::try_from_parts(dt.clone(), ranges, d.may_be_null(), false)
+        .ok()
+        .map(ProvenDomain::new)
+}
+
+#[stacksafe::stacksafe]
+fn derive_expr_domain(
+    expr: &Expr,
+    schema: &Schema,
+    props: &LogicalProperties,
+) -> (bool, Option<ProvenDomain>) {
+    let derive = |e: &Expr| derive_expr_domain(e, schema, props);
+    let unknown = (false, None);
+    match unalias(expr) {
+        e @ Expr::Column { .. } => column_slot(e, schema).map_or(unknown, |i| {
+            (props.is_non_null(i), props.domain(i).cloned())
+        }),
+        Expr::Literal(v) => (
+            !v.is_null(),
+            scalar_domain(&v.data_type(), std::iter::once(v)),
+        ),
+        Expr::BinaryExpr {
+            left,
+            op: op @ (BinaryOp::Add | BinaryOp::Sub),
+            right,
+            data_type,
+        } => {
+            let (ln, ld) = derive(left);
+            let (rn, rd) = derive(right);
+            let dt = if *data_type == DataType::Null {
+                expr.data_type(schema).unwrap_or(DataType::Null)
+            } else {
+                data_type.clone()
+            };
+            let domain = match (unalias(left), op, unalias(right)) {
+                (_, BinaryOp::Add, Expr::Literal(v)) => ld.zip(v.as_integer()),
+                (Expr::Literal(v), BinaryOp::Add, _) => rd.zip(v.as_integer()),
+                (_, BinaryOp::Sub, Expr::Literal(v)) => {
+                    ld.zip(v.as_integer().and_then(i128::checked_neg))
+                }
+                _ => None,
+            }
+            .and_then(|(d, delta)| map_integer(&d, &dt, delta));
+            (ln && rn, domain)
+        }
+        Expr::Cast { expr, data_type } => {
+            let Ok(src) = expr.data_type(schema) else {
+                return unknown;
+            };
+            if src == *data_type {
+                return derive(expr);
+            }
+            if src.is_integer() && data_type.is_integer() && src.widens_to(data_type) {
+                let (nn, d) = derive(expr);
+                return (nn, d.and_then(|d| map_integer(&d, data_type, 0)));
+            }
+            unknown
+        }
+        Expr::Case {
+            operand: None,
+            when_then,
+            else_expr,
+            data_type,
+        } => {
+            let (mut nn, first) = else_expr.as_deref().map_or_else(
+                || (false, Some(ProvenDomain::null_only(data_type.clone()))),
+                derive,
+            );
+            let mut branches = Vec::with_capacity(when_then.len() + 1);
+            let mut all_known = true;
+            if let Some(d) = first.filter(|d| d.data_type() == data_type) {
+                branches.push(d);
+            } else {
+                all_known = false;
+            }
+            for (_, e) in when_then {
+                let (present, d) = derive(e);
+                nn &= present;
+                if all_known {
+                    if let Some(d) = d.filter(|d| d.data_type() == data_type) {
+                        branches.push(d);
+                    } else {
+                        all_known = false;
+                    }
+                }
+            }
+            (nn, all_known.then(|| union_domains(data_type, branches)))
+        }
+        Expr::ScalarFunction {
+            func: crate::ScalarFunc::Coalesce,
+            args,
+            data_type,
+        } if !args.is_empty() => {
+            let mut branches = Vec::with_capacity(args.len());
+            let mut all_known = true;
+            for e in args {
+                let (nn, d) = derive(e);
+                if all_known {
+                    if let Some(d) = d.filter(|d| d.data_type() == data_type) {
+                        branches.push(d);
+                    } else {
+                        all_known = false;
+                    }
+                }
+                if nn {
+                    return (
+                        true,
+                        all_known.then(|| {
+                            union_domains(data_type, branches)
+                                .intersect(&non_null_domain(data_type))
+                        }),
+                    );
+                }
+            }
+            (false, all_known.then(|| union_domains(data_type, branches)))
+        }
+        _ => unknown,
+    }
+}
+
+fn count_domain(lo: i64, max_rows: Option<usize>) -> ProvenDomain {
+    let Some(hi) = max_rows.and_then(|n| i64::try_from(n).ok()) else {
+        // Without a proven <= i64::MAX row bound, COUNT/rank accumulation via
+        // `u64 as i64` is still strictly non-null but its sign is unproven.
+        return non_null_domain(&DataType::Int64);
+    };
+    let ranges = ValueRange::closed(lo.into(), hi.into())
+        .into_iter()
+        .collect();
+    ProvenDomain::new(
+        ValueDomain::try_from_parts(DataType::Int64, ranges, false, false)
+            .expect("valid count bounds"),
+    )
 }
 
 impl OrderKey {
@@ -360,11 +621,188 @@ pub struct LogicalProperties {
     pub unique_keys: UniqueKeySet,
     /// Non-null, representation-preserving constants keyed by output slot.
     pub constants: HashMap<usize, ScalarValue>,
+    /// Slots guaranteed to be non-null on every output row.
+    pub non_null: BTreeSet<usize>,
+    /// Proven value restrictions, keyed by output slot.
+    pub domains: BTreeMap<usize, ProvenDomain>,
+    /// Sorted disjoint classes of non-null, representation-preserving equalities.
+    pub equivalences: Vec<Vec<usize>>,
     /// Longest proven leading order of direct output slots.
     pub ordering: Vec<OrderKey>,
 }
 
 impl LogicalProperties {
+    pub fn is_non_null(&self, slot: usize) -> bool {
+        self.non_null.contains(&slot)
+            || self.domain(slot).is_some_and(ProvenDomain::is_non_null)
+            || self.constants.contains_key(&slot)
+    }
+
+    pub fn domain(&self, slot: usize) -> Option<&ProvenDomain> {
+        self.domains.get(&slot)
+    }
+
+    pub fn equivalence_class(&self, slot: usize) -> Option<&[usize]> {
+        self.equivalences
+            .iter()
+            .find(|c| c.binary_search(&slot).is_ok())
+            .map(Vec::as_slice)
+    }
+
+    pub fn is_contradictory(&self) -> bool {
+        self.max_rows == Some(0)
+    }
+
+    fn domain_or_all(&self, slot: usize, dt: &DataType) -> ProvenDomain {
+        self.domain(slot).cloned().unwrap_or_else(|| {
+            if let Some(v) = self.constants.get(&slot)
+                && let Some(d) = scalar_domain(dt, std::iter::once(v))
+            {
+                return d;
+            }
+            if self.is_non_null(slot) {
+                non_null_domain(dt)
+            } else {
+                ProvenDomain::all(dt.clone())
+            }
+        })
+    }
+
+    // Recording expression results never changes the number of rows.
+    fn record_domain(&mut self, slot: usize, d: ProvenDomain) {
+        let d = widen_domain(d);
+        if d.is_non_null() {
+            self.non_null.insert(slot);
+        } else if d == ProvenDomain::all(d.data_type().clone()) {
+            return;
+        }
+        if let Some(v) = d.singleton_literal() {
+            self.constants.insert(slot, v);
+        }
+        self.domains.insert(slot, d);
+    }
+
+    fn tighten_domain(&mut self, slot: usize, mut d: ProvenDomain) {
+        if let Some(old) = self.domain(slot) {
+            d = old.intersect(&d);
+        } else if self.is_non_null(slot) {
+            d = d.intersect(&self.domain_or_all(slot, d.data_type()));
+        }
+        self.record_restriction(slot, d);
+    }
+
+    fn record_restriction(&mut self, slot: usize, d: ProvenDomain) {
+        if d.is_empty() {
+            self.min_rows = 0;
+            self.max_rows = Some(0);
+            self.constants.remove(&slot);
+        }
+        self.record_domain(slot, d);
+    }
+
+    fn add_equivalence(&mut self, a: usize, b: usize, dt: &DataType) {
+        let mut shared = non_null_domain(dt);
+        // Float domains canonicalize signed zero and include NaN when both inputs allow it.
+        if *dt != DataType::Variant {
+            for i in [a, b] {
+                if let Some(d) = self.domain(i) {
+                    shared = shared.intersect(d);
+                }
+            }
+        }
+        self.tighten_domain(a, shared.clone());
+        self.tighten_domain(b, shared);
+        if a == b || !is_substitutable_eq_type(dt) {
+            return;
+        }
+        let mut merged = vec![a, b];
+        self.equivalences.retain(|class| {
+            if class.contains(&a) || class.contains(&b) {
+                merged.extend_from_slice(class);
+                false
+            } else {
+                true
+            }
+        });
+        merged.sort_unstable();
+        merged.dedup();
+        self.equivalences.push(merged);
+        self.equivalences.sort_unstable_by_key(|c| c[0]);
+    }
+
+    // Intersect each class once after all conjuncts or join keys have been added.
+    fn propagate_equivalences(&mut self) {
+        let classes = std::mem::take(&mut self.equivalences);
+        for class in &classes {
+            let domain = class
+                .iter()
+                .filter_map(|i| self.domains.get(i).cloned())
+                .reduce(|a, b| a.intersect(&b));
+            if let Some(d) = domain {
+                for &slot in class {
+                    self.record_restriction(slot, d.clone());
+                }
+            }
+        }
+        self.equivalences = classes;
+        let keys = std::mem::take(&mut self.unique_keys);
+        self.set_candidate_keys(keys.0);
+    }
+
+    fn apply_filter_predicate(&mut self, predicate: &Expr, schema: &Schema) {
+        for term in crate::split_conjunction(predicate.clone()) {
+            let term = unalias(&term);
+            // Singleton comparisons also populate constants through record_domain.
+            if let Some((i, d)) = ProvenDomain::from_predicate(term, schema) {
+                self.tighten_domain(i, d);
+            } else if let Expr::BinaryExpr {
+                left,
+                op: BinaryOp::Eq,
+                right,
+                ..
+            } = term
+            {
+                if let Some((a, b)) = equal_slots(left, right, schema, schema) {
+                    self.add_equivalence(a, b, &schema.field(a).data_type);
+                }
+            } else if let Expr::IsNotNull(inner) = term
+                && let Some(i) = direct_slot(inner, schema)
+            {
+                self.tighten_domain(i, non_null_domain(&schema.field(i).data_type));
+            }
+        }
+        self.propagate_equivalences();
+    }
+
+    fn project(&self, exprs: &[Expr], input: &Schema, output: &Schema) -> Self {
+        let mut p = Self {
+            min_rows: self.min_rows,
+            max_rows: self.max_rows,
+            constants: project_constants(exprs, input, output, &self.constants),
+            ..Self::default()
+        };
+        let mut classes = BTreeMap::<usize, Vec<usize>>::new();
+        for (i, (expr, f)) in exprs.iter().zip(&output.fields).enumerate() {
+            let (nn, domain) = derive_expr_domain(expr, input, self);
+            if let Some(d) = domain.filter(|d| d.data_type() == &f.data_type) {
+                p.record_domain(i, d);
+            }
+            if nn {
+                p.non_null.insert(i);
+                if is_substitutable_eq_type(&f.data_type)
+                    && let Some(src) = direct_slot(expr, input)
+                    && input.field(src).data_type == f.data_type
+                {
+                    let key = self.equivalence_class(src).map_or(src, |c| c[0]);
+                    classes.entry(key).or_default().push(i);
+                }
+            }
+        }
+        p.equivalences = classes.into_values().filter(|c| c.len() > 1).collect();
+        p.equivalences.sort_unstable_by_key(|c| c[0]);
+        p
+    }
+
     pub fn derive(plan: &LogicalPlan) -> Self {
         Self::with_ctes(plan, &HashMap::new())
     }
@@ -447,11 +885,31 @@ impl LogicalProperties {
             ..Self::default()
         };
         match plan {
-            Values { rows, .. } => exact(rows.len()),
+            Values { rows, schema } => {
+                let mut p = exact(rows.len());
+                if rows.iter().all(|r| r.len() == schema.fields.len()) {
+                    for (i, f) in schema.fields.iter().enumerate() {
+                        if let Some(d) = scalar_domain(&f.data_type, rows.iter().map(|r| &r[i])) {
+                            p.record_domain(i, d);
+                        }
+                    }
+                }
+                p
+            }
             EmptyRelation {
-                produce_one_row, ..
-            } => exact(usize::from(*produce_one_row)),
-            // Scan limits are hints; the enclosing Limit enforces the bound.
+                produce_one_row,
+                schema,
+            } => {
+                let mut p = exact(usize::from(*produce_one_row));
+                if !produce_one_row {
+                    for (i, f) in schema.fields.iter().enumerate() {
+                        p.record_domain(i, ProvenDomain::empty(f.data_type.clone()));
+                    }
+                }
+                p
+            }
+            // Scan limits, advisory filters, and inferred schema nullability are not
+            // guaranteed enforced constraints; enforcing Filter nodes prove predicates.
             TableScan(_) => Self::default(),
             CteRef { .. } => Self::default(),
             WithCtes { .. } => children.last().unwrap_or_default(),
@@ -461,25 +919,18 @@ impl LogicalProperties {
                 exprs,
                 schema: output,
             } => {
-                let mut p = next();
-                let input_schema = input.schema();
-                p.constants = project_constants(exprs, &input_schema, output, &p.constants);
-                if p.unique_keys.iter().next().is_some() || !p.ordering.is_empty() {
-                    let mut output_slot = projected_slots(exprs, &input_schema, output);
-                    p.unique_keys = UniqueKeySet::canonical(
-                        p.unique_keys.remap(&mut output_slot).0,
-                        &p.constants,
-                    );
-                    p.ordering = OrderKey::remap(&p.ordering, output_slot);
-                }
+                let child = next();
+                let schema = input.schema();
+                let mut p = child.project(exprs, &schema, output);
+                let mut output_slot = projected_slots(exprs, &schema, output);
+                p.set_candidate_keys(child.unique_keys.remap(&mut output_slot).0);
+                p.ordering = OrderKey::remap(&child.ordering, output_slot);
                 p
             }
             Filter { input, predicate } => {
                 let mut p = next();
                 p.min_rows = 0;
-                collect_constants(predicate, &input.schema(), &mut p.constants);
-                let keys = p.candidate_keys().map(<[usize]>::to_vec).collect();
-                p.set_candidate_keys(keys);
+                p.apply_filter_predicate(predicate, &input.schema());
                 p
             }
             Sort { input, exprs } | TopN { input, exprs, .. } => {
@@ -506,34 +957,54 @@ impl LogicalProperties {
                             .filter(|i| !p.constants.contains_key(i))
                             .collect(),
                     ),
-                    constants: p.constants,
-                    ..Self::default()
+                    ordering: Vec::new(),
+                    ..p
                 }
             }
             Aggregate {
                 group_exprs,
+                aggr_exprs,
                 default_groups,
                 input,
                 schema,
-                ..
             } if default_groups.is_empty() => {
-                if group_exprs.is_empty() {
-                    return exact(1);
+                let child = next();
+                let input = input.schema();
+                let mut p = if group_exprs.is_empty() {
+                    exact(1)
+                } else {
+                    let mut p = child.project(group_exprs, &input, schema);
+                    p.min_rows = p.min_rows.min(1);
+                    p.set_candidate_keys(vec![(0..group_exprs.len()).collect()]);
+                    p
+                };
+                for (i, e) in aggr_exprs.iter().enumerate() {
+                    let slot = group_exprs.len() + i;
+                    let dt = &schema.field(slot).data_type;
+                    let Expr::Aggregate {
+                        func, args, filter, ..
+                    } = unalias(e)
+                    else {
+                        continue;
+                    };
+                    match (func, args.as_slice()) {
+                        (crate::AggFunc::Count, _) if *dt == DataType::Int64 => {
+                            p.record_domain(slot, count_domain(0, child.max_rows));
+                        }
+                        (crate::AggFunc::Min | crate::AggFunc::Max, [arg]) => {
+                            let (nn, d) = derive_expr_domain(arg, &input, &child);
+                            if let Some(d) = d.filter(|d| d.data_type() == dt) {
+                                let nullable = child.min_rows == 0 || !nn || filter.is_some();
+                                p.record_domain(
+                                    slot,
+                                    if nullable { nullable_domain(&d) } else { d },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                let p = next();
-                let constants =
-                    project_constants(group_exprs, &input.schema(), schema, &p.constants);
-                Self {
-                    min_rows: p.min_rows.min(1),
-                    max_rows: p.max_rows,
-                    unique_keys: UniqueKeySet::one(
-                        (0..group_exprs.len())
-                            .filter(|i| !constants.contains_key(i))
-                            .collect(),
-                    ),
-                    constants,
-                    ..Self::default()
-                }
+                p
             }
             Join {
                 left,
@@ -541,8 +1012,16 @@ impl LogicalProperties {
                 join_type,
                 on,
                 filter,
-                ..
-            } => multiplicity::join(*join_type, on, filter.as_ref(), left, right, next(), next()),
+                schema,
+            } => multiplicity::join(
+                *join_type,
+                on,
+                filter.as_ref(),
+                (left, right),
+                schema,
+                next(),
+                next(),
+            ),
             Union { all, schema, .. } | SetOperation { all, schema, .. } => {
                 let operation = match plan {
                     SetOperation { op, .. } => Some(*op),
@@ -559,10 +1038,29 @@ impl LogicalProperties {
                 p
             }
             Window {
-                partition_limit, ..
+                input,
+                window_exprs,
+                partition_limit,
+                ..
             } => {
                 let mut p = next();
                 p.ordering.clear();
+                let start = input.schema().len();
+                let prefix = crate::WindowExpr::prefix_function(window_exprs);
+                for (i, w) in window_exprs.iter().enumerate() {
+                    if w.func.is_rank() {
+                        // A prefix that retains peers may include more rows than the limit.
+                        let mut upper = p.max_rows;
+                        if prefix == Some(w.func)
+                            && let Some(n) = *partition_limit
+                        {
+                            upper = Some(upper.unwrap_or(n).min(n));
+                        }
+                        p.record_domain(start + i, count_domain(1, upper));
+                    } else if w.func == WindowFunc::Count {
+                        p.record_domain(start + i, count_domain(0, p.max_rows));
+                    }
+                }
                 if partition_limit == &Some(0) {
                     p.limit(0, Some(0));
                 } else if partition_limit.is_some() {
@@ -725,6 +1223,18 @@ fn valid_int(lo: i128, hi: i128, ty: &DataType) -> Option<NumericBound> {
     .then_some(NumericBound::Integer(lo, hi))
 }
 
+/// Evaluate a numeric bound using only proven column domains.
+pub fn expr_proven_numeric_bound(
+    expr: &Expr,
+    schema: &Schema,
+    props: &LogicalProperties,
+    allow_decimal: bool,
+) -> Option<NumericBound> {
+    expr_numeric_bound(expr, schema, allow_decimal, &|i| {
+        props.domain(i)?.to_numeric_bound()
+    })
+}
+
 /// Evaluate a sound numeric bound for `expr` and every intermediate value.
 #[stacksafe::stacksafe]
 pub fn expr_numeric_bound(
@@ -856,6 +1366,318 @@ mod tests {
     use crate::col;
     use crate::lit;
 
+    fn integers(names: &[&str]) -> Schema {
+        Schema::new(
+            names
+                .iter()
+                .map(|&n| Field::new(n, DataType::Int64, true))
+                .collect(),
+        )
+    }
+
+    fn bounds(p: &LogicalProperties, i: usize, lo: i128, hi: i128) {
+        assert_eq!(
+            p.domain(i).unwrap().to_numeric_bound(),
+            Some(NumericBound::Integer(lo, hi))
+        );
+    }
+
+    #[test]
+    fn scan_and_filter_intersect_equal_columns() {
+        let mut schema = integers(&["a", "b", "c"]);
+        schema.fields[2].nullable = false;
+        let mut scan = TableScanSpec::new("t", schema);
+        let eq = col("a").eq(col("b"));
+        let range = eq
+            .clone()
+            .and(col("a").gte(lit(5_i64)))
+            .and(col("b").lte(lit(10_i64)));
+        let filter = |predicate| {
+            LogicalProperties::derive(&LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::TableScan(scan.clone())),
+                predicate,
+            })
+        };
+        let p = filter(range.clone());
+        bounds(&p, 0, 5, 10);
+        assert_eq!(p.domain(0), p.domain(1));
+        assert!(
+            filter(
+                eq.and(col("a").gt(lit(10_i64)))
+                    .and(col("b").lt(lit(5_i64)))
+            )
+            .is_contradictory()
+        );
+        // Advisory scan filters and schema nullable=false flags are NOT proven constraints.
+        scan.filters.push(range.clone());
+        let scan_props = LogicalProperties::derive(&LogicalPlan::TableScan(scan.clone()));
+        assert!(scan_props.non_null.is_empty());
+        assert!(scan_props.domains.is_empty());
+        assert!(scan_props.constants.is_empty());
+        assert!(scan_props.equivalences.is_empty());
+
+        // Enforcing Filter establishes proofs that propagate into Aggregate.
+        let enforced = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::TableScan(scan.clone())),
+            predicate: range.and(crate::is_not_null(col("c"))),
+        };
+        let grouped = LogicalProperties::derive(&LogicalPlan::Aggregate {
+            input: Box::new(enforced.clone()),
+            group_exprs: vec![col("b"), col("c"), col("a")],
+            aggr_exprs: vec![crate::count_star()],
+            default_groups: vec![],
+            schema: integers(&["b", "c", "a", "n"]),
+        });
+        assert_eq!(grouped.equivalences, vec![vec![0, 2]]);
+        bounds(&grouped, 2, 5, 10);
+        assert!(grouped.is_non_null(1));
+        assert!(grouped.is_non_null(3));
+        // Unbounded COUNT(*) proves non-null without assuming <= i64::MAX sign safety.
+        assert_eq!(
+            grouped.domain(3).unwrap().to_numeric_bound(),
+            Some(NumericBound::Integer(
+                i128::from(i64::MIN),
+                i128::from(i64::MAX)
+            ))
+        );
+
+        let const_filter = LogicalPlan::Filter {
+            input: Box::new(enforced),
+            predicate: col("b").eq(lit(7_i64)),
+        };
+        let p = LogicalProperties::derive(&const_filter);
+        assert_eq!(p.constants[&0], ScalarValue::Int64(7));
+        let impossible = LogicalPlan::Filter {
+            input: Box::new(const_filter),
+            predicate: crate::is_null(col("a")),
+        };
+        assert!(LogicalProperties::derive(&impossible).is_contradictory());
+    }
+
+    #[test]
+    fn doubling_cte_union_widens_ranges_within_budget_and_preserves_null_nan() {
+        let schema = integers(&["x"]);
+        let mut ctes = vec![crate::CteDef {
+            materialized: false,
+            id: 0,
+            plan: LogicalPlan::Values {
+                schema: schema.clone(),
+                rows: vec![vec![0_i64.into()]],
+            },
+        }];
+        for k in 1..=25u64 {
+            let prev = LogicalPlan::CteRef {
+                id: k - 1,
+                schema: schema.clone(),
+            };
+            let shifted = LogicalPlan::Project {
+                input: Box::new(prev.clone()),
+                exprs: vec![(col("x") + lit(1_i64 << k)).alias("x")],
+                schema: schema.clone(),
+            };
+            ctes.push(crate::CteDef {
+                materialized: false,
+                id: k,
+                plan: LogicalPlan::Union {
+                    inputs: vec![prev, shifted],
+                    all: true,
+                    schema: schema.clone(),
+                },
+            });
+        }
+        let body = LogicalPlan::CteRef {
+            id: 25,
+            schema: schema.clone(),
+        };
+        let p = LogicalProperties::derive(&LogicalPlan::WithCtes {
+            ctes,
+            body: Box::new(body),
+        });
+        assert!(p.is_non_null(0));
+        let d = p.domain(0).unwrap();
+        assert!(d.ranges().len() <= MAX_DOMAIN_RANGES);
+        assert_eq!(
+            d.to_numeric_bound(),
+            Some(NumericBound::Integer(0, (1_i128 << 26) - 2))
+        );
+
+        // Widening a >MAX_DOMAIN_RANGES float domain preserves NULL and NaN membership.
+        let f_schema = Schema::new(vec![Field::new("f", DataType::Float64, true)]);
+        let mut rows: Vec<Vec<ScalarValue>> = (0..=(MAX_DOMAIN_RANGES as i64 + 10))
+            .map(|i| vec![ScalarValue::Float64((i * 2) as f64)])
+            .collect();
+        rows.push(vec![ScalarValue::Null(DataType::Float64)]);
+        rows.push(vec![ScalarValue::Float64(f64::NAN)]);
+        let fp = LogicalProperties::derive(&LogicalPlan::Values {
+            schema: f_schema,
+            rows,
+        });
+        let fd = fp.domain(0).unwrap();
+        assert_eq!(fd.ranges().len(), 1);
+        assert!(fd.may_be_null());
+        assert!(fd.may_be_nan());
+    }
+
+    #[test]
+    fn malformed_values_row_widths_fail_conservatively_without_panicking() {
+        let p = LogicalProperties::derive(&LogicalPlan::Values {
+            schema: integers(&["a", "b"]),
+            rows: vec![vec![1_i64.into()], vec![]],
+        });
+        assert_eq!((p.min_rows, p.max_rows), (2, Some(2)));
+        assert!(p.domains.is_empty());
+        assert!(p.non_null.is_empty());
+    }
+
+    #[test]
+    fn float_equality_never_substitutes_representations() {
+        let schema = Schema::new(
+            ["a", "b"]
+                .map(|n| Field::new(n, DataType::Float64, true))
+                .into(),
+        );
+        for (a, b) in [(-0.0, 0.0), (f64::NAN, f64::NAN)] {
+            let p = LogicalProperties::derive(&LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::Values {
+                    schema: schema.clone(),
+                    rows: vec![vec![a.into(), b.into()]],
+                }),
+                predicate: col("a").eq(col("b")).and(col("a").eq(lit(a))),
+            });
+            assert!(!p.is_contradictory());
+            assert!(p.is_non_null(1));
+            assert_eq!(p.domain(0).unwrap().may_be_nan(), a.is_nan());
+            assert!(p.constants.is_empty() && p.equivalences.is_empty());
+        }
+    }
+
+    #[test]
+    fn projected_domains_preserve_gaps_and_check_each_endpoint() {
+        let mut schema = integers(&["x", "big", "small", "missing"]);
+        schema.fields[2].data_type = DataType::Int32;
+        let input = LogicalPlan::Values {
+            schema,
+            rows: [1_i32, 4]
+                .map(|n| {
+                    vec![
+                        i64::from(n).into(),
+                        i64::MAX.into(),
+                        n.into(),
+                        ScalarValue::Null(DataType::Int64),
+                    ]
+                })
+                .into(),
+        };
+        let shift = col("x") + lit(5_i64);
+        assert_eq!(
+            expr_proven_numeric_bound(
+                &shift,
+                &input.schema(),
+                &LogicalProperties::derive(&input),
+                false
+            ),
+            Some(NumericBound::Integer(6, 9))
+        );
+        let p = LogicalProperties::derive(&LogicalPlan::Project {
+            input: Box::new(input),
+            exprs: vec![
+                col("x"),
+                col("x").alias("y"),
+                lit(3_i64),
+                shift,
+                col("big") + lit(5_i64),
+                crate::cast(col("small"), DataType::Int64),
+                Expr::Case {
+                    operand: None,
+                    when_then: vec![(col("x").gt(lit(2_i64)), lit(8_i64))],
+                    else_expr: Some(Box::new(lit(2_i64))),
+                    data_type: DataType::Int64,
+                },
+                crate::scalar_fn(
+                    crate::ScalarFunc::Coalesce,
+                    vec![col("missing"), lit(6_i64), lit(9_i64)],
+                ),
+                col("missing"),
+                col("missing"),
+            ],
+            schema: integers(&[
+                "x", "y", "lit", "shift", "overflow", "wide", "case", "coalesce", "m", "n",
+            ]),
+        });
+        assert_eq!(p.equivalences, vec![vec![0, 1]]);
+        assert_eq!(p.constants[&2], ScalarValue::Int64(3));
+        bounds(&p, 3, 6, 9);
+        assert_eq!(p.domain(3).unwrap().ranges().len(), 2);
+        assert!(p.domain(4).is_none() && p.is_non_null(4));
+        bounds(&p, 5, 1, 4);
+        bounds(&p, 6, 2, 8);
+        assert!(p.is_non_null(6) && p.is_non_null(7));
+        assert_eq!(p.constants[&7], ScalarValue::Int64(6));
+        assert!(!p.is_non_null(8));
+        assert_eq!(p.min_rows, 2);
+    }
+
+    #[test]
+    fn aggregate_and_window_domains_use_input_cardinality() {
+        let input = LogicalPlan::Values {
+            schema: integers(&["x"]),
+            rows: vec![vec![3_i64.into()], vec![8_i64.into()]],
+        };
+        let aggregate = |input| {
+            LogicalProperties::derive(&LogicalPlan::Aggregate {
+                input: Box::new(input),
+                group_exprs: vec![],
+                default_groups: vec![],
+                aggr_exprs: vec![
+                    crate::count_star().alias("n"),
+                    crate::min(col("x")),
+                    crate::max(col("x")),
+                ],
+                schema: integers(&["n", "lo", "hi"]),
+            })
+        };
+        let p = aggregate(input.clone());
+        assert_eq!((p.min_rows, p.max_rows), (1, Some(1)));
+        bounds(&p, 0, 0, 2);
+        assert!(p.is_non_null(0) && p.is_non_null(1) && p.is_non_null(2));
+        bounds(&p, 1, 3, 8);
+        let p = aggregate(LogicalPlan::Filter {
+            input: Box::new(input.clone()),
+            predicate: col("x").gt(lit(0_i64)),
+        });
+        bounds(&p, 2, 3, 8);
+        assert!(!p.is_non_null(1) && !p.is_non_null(2));
+        let p = aggregate(LogicalPlan::EmptyRelation {
+            schema: input.schema(),
+            produce_one_row: false,
+        });
+        assert_eq!(p.min_rows, 1);
+        assert_eq!(p.constants[&0], ScalarValue::Int64(0));
+        assert_eq!(p.domain(1), Some(&ProvenDomain::null_only(DataType::Int64)));
+        let window_exprs = [WindowFunc::RowNumber, WindowFunc::Rank, WindowFunc::Count]
+            .map(|func| crate::WindowExpr {
+                func,
+                args: vec![],
+                partition_by: vec![],
+                order_by: vec![],
+                frame: None,
+                filter: None,
+                output_name: format!("{func:?}"),
+                data_type: DataType::Int64,
+            })
+            .into();
+        let p = LogicalProperties::derive(&LogicalPlan::Window {
+            input: Box::new(input),
+            window_exprs,
+            partition_limit: Some(1),
+            schema: integers(&["x", "rn", "rank", "n"]),
+        });
+        assert_eq!(p.non_null.len(), 4);
+        bounds(&p, 1, 1, 2);
+        bounds(&p, 2, 1, 1);
+        bounds(&p, 3, 0, 2);
+    }
+
     #[test]
     fn bounds_keys_and_null_order_survive_only_proven_operators() {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
@@ -863,7 +1685,7 @@ mod tests {
         scan.limit = Some(1);
         assert!(!LogicalProperties::derive(&LogicalPlan::TableScan(scan)).unique_on(&[]));
         let values = LogicalPlan::Values {
-            rows: vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(1)]],
+            rows: vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]],
             schema: schema.clone(),
         };
         let one = LogicalPlan::Limit {
