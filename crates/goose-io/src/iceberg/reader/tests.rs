@@ -996,12 +996,18 @@ fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
 
     // Model a rewritten manifest containing both an old file and a new file.
     // The same missing metric is valid only in the old file.
+    let old_snap_id = source.snapshots[0].snapshot_id;
+    let next_snap_id = if old_snap_id == 2 { 3 } else { 2 };
+    let unknown_snap_id = [999, 1000, 1001]
+        .into_iter()
+        .find(|&id| id != old_snap_id && id != next_snap_id)
+        .unwrap();
     let mut next = source.snapshots[0].clone();
-    next.snapshot_id = 2;
+    next.snapshot_id = next_snap_id;
     next.schema_id = Some(1);
     source.snapshots.push(next);
     let idx = source.data_manifest_indices[0];
-    source.manifest_list[idx].added_snapshot_id = 2;
+    source.manifest_list[idx].added_snapshot_id = next_snap_id;
     let mut new = old.clone();
     new.file_path = "new.parquet".into();
     new.column_sizes.extend([(7, 10), (10, 20), (11, 30)]);
@@ -1018,7 +1024,10 @@ fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
         source
             .build_parsed_manifest(
                 idx,
-                vec![entry(0, Some(1), old.clone()), entry(1, None, new.clone())],
+                vec![
+                    entry(0, Some(old_snap_id), old.clone()),
+                    entry(1, None, new.clone()),
+                ],
             )
             .unwrap();
         assert_eq!(
@@ -1053,9 +1062,9 @@ fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
         .extend([(7, 10), (10, 20), (11, 30)]);
     source.manifest_cache.write().remove(&idx);
     source
-        .build_parsed_manifest(idx, vec![entry(0, Some(2), old_nested.clone())])
+        .build_parsed_manifest(idx, vec![entry(0, Some(next_snap_id), old_nested.clone())])
         .unwrap();
-    // Snapshot 2 had schema_id 1 with leaves 7, 10, 11 under root 6; current schema only
+    // Next snapshot had schema_id 1 with leaves 7, 10, 11 under root 6; current schema only
     // exposes leaf 7, yet all three physical leaves (10 + 20 + 30 = 60) must be charged.
     assert_eq!(source.estimated_scan_input_bytes(Some(&[0]), &[]), Some(60));
     // If origin snapshot is unknown under multi-schema evolution, fail closed with None.
@@ -1067,7 +1076,7 @@ fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
         first_row_id: None,
         data_file: old_nested.clone(),
     };
-    source.manifest_list[idx].added_snapshot_id = 999;
+    source.manifest_list[idx].added_snapshot_id = unknown_snap_id;
     source.manifest_cache.write().remove(&idx);
     source
         .build_parsed_manifest(idx, vec![unknown_origin])
@@ -1076,10 +1085,10 @@ fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
 
     // P1 regression 2: applicable equality-delete key columns must be charged even for
     // an empty or non-key projection, and an uncached delete manifest must return None.
-    source.manifest_list[idx].added_snapshot_id = 2;
+    source.manifest_list[idx].added_snapshot_id = next_snap_id;
     source.manifest_cache.write().remove(&idx);
     source
-        .build_parsed_manifest(idx, vec![entry(0, Some(2), old_nested.clone())])
+        .build_parsed_manifest(idx, vec![entry(0, Some(next_snap_id), old_nested.clone())])
         .unwrap();
     let del_idx = source.manifest_list.len();
     let mut del_entry = source.manifest_list[idx].clone();

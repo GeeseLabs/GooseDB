@@ -623,14 +623,10 @@ fn retained_snapshot_ids(
             }
         }
     }
-    let mut by_recency: Vec<(i64, i64)> = metadata
-        .snapshots
-        .iter()
-        .map(|s| (s.timestamp_ms, s.snapshot_id))
-        .collect();
-    by_recency.sort_unstable();
-    for &(_, sid) in by_recency.iter().rev().take(retain_count) {
-        keep_ids.insert(sid);
+    let mut by_recency: Vec<_> = metadata.snapshots.iter().collect();
+    by_recency.sort_by_key(|s| (s.timestamp_ms, s.sequence_number));
+    for snap in by_recency.iter().rev().take(retain_count) {
+        keep_ids.insert(snap.snapshot_id);
     }
     if let Some(cutoff) = older_than_ms {
         for snap in &metadata.snapshots {

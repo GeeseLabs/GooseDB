@@ -1475,7 +1475,9 @@ fn iceberg_column_options_reach_workers_and_survive_compaction_and_replace() {
         )
         .unwrap();
     assert_eq!(compact.routing_mode, RoutingMode::DistributedCluster);
-    assert!(verify() > before);
+    let after = verify();
+    assert!(after > 0);
+    assert_ne!(after, before);
     assert_eq!(
         control
             .execute_sql("SELECT COUNT(*), SUM(\"Id.x\") FROM policies", Some(1))

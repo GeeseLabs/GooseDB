@@ -5039,7 +5039,10 @@ mod iceberg_tables {
             owned: false,
         };
         let seq = meta.last_sequence_number + 1;
-        let snapshot_id = meta.snapshots.iter().map(|s| s.snapshot_id).max().unwrap() + 1;
+        // The fixture also uses this ID as a timestamp offset.
+        let snapshot_id = (1..)
+            .find(|id| meta.snapshots.iter().all(|s| s.snapshot_id != *id))
+            .unwrap();
         let mut deletes = Vec::new();
         for region_value in files
             .iter()

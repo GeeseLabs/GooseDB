@@ -162,7 +162,10 @@ fn writer_embeds_parquet_field_ids_absolute_uris_and_spec_metadata() {
             .starts_with("file:///")
     );
     assert_eq!(meta_json["refs"]["main"]["type"], "branch");
-    assert_eq!(meta_json["refs"]["main"]["snapshot-id"], 1);
+    assert_eq!(
+        meta_json["refs"]["main"]["snapshot-id"],
+        summary.snapshot_id.unwrap()
+    );
     assert!(meta_json["snapshot-log"].as_array().unwrap().len() == 1);
     assert!(meta_json["properties"].is_object());
     assert!(
