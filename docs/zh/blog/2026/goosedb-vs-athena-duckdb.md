@@ -17,19 +17,17 @@ prev:
   link: /zh/blog/2026/pure-sql-runtime-filter
 ---
 
-[上一篇讲 1 TB 多机冷读 S3 实测](./scaling-to-one-terabyte.md)的文章（GooseDB，16 台廉价小机器在 1 TB 冷读 S3 上跑出 245.95 秒）发出去之后，回头重看，其实我应该给 Hannes 和 DuckDB Labs 更多 credit。第一，DuckDB Scales 是 DuckDB Labs 团队自己主导研发的分布式执行扩展，并不是 AWS 在外面硬套的壳子；第二，真 Scales 带有 speculative execution，小查询单机跑赢了直接返回，不会傻等集群；第三，之前那组对比只跑了开源复现版 `duckdb-scales-zero`，既没 speculative execution 也没 skew handling，拿它代表真 Scales 确实不够公道。
+有人问我是否有和 Athena DuckDB 进行过对比，我最初觉得这是天方夜谭，如何与一个黑盒的 serverless 服务进行正面对比？但是我转念一想也并非不行，我们可以把费用和查询体验作为最终的指标来 eval。所以我重新测试了一遍 TPC-H 1000 的表现，看到结果后我不得不说，我之前应该给 Hannes 和他的团队更多的 Credits。
 
-措辞不严谨的地方大大方方认账，至于性能本身，争论没有意义，把真东西拉出来跑一遍最省事。
+在同一份 `us-east-1` S3 Standard 上的 1 TB TPC-H（231.00 GiB Zstandard Parquet，770 个文件）里，我们补跑了三组全量 22 题冷读：官方生产预览版的 Amazon Athena powered by DuckDB 两档（限 32 DPU 对齐 128 vCPU，以及默认不限顶最高 120 DPU / 480 vCPU），再加上 AWS 当前能买到的最大号 Graviton4 单机 `r8g.48xlarge`（192 vCPU / 1.5 TiB 内存 / 50 Gbps 网卡）跑原版单机 DuckDB 2.0.1。
 
-于是我们在同一份 `us-east-1` S3 Standard 上的 1 TB TPC-H（231.00 GiB Zstandard Parquet，770 个文件）里补跑了三组全量 22 题冷读：官方生产预览版的 Amazon Athena powered by DuckDB 两档（限 32 DPU 对齐 128 vCPU，以及默认不限顶最高 120 DPU / 480 vCPU），再加上 AWS 当前能买到的最大号 Graviton4 单机 `r8g.48xlarge`（192 vCPU / 1.5 TiB 内存 / 50 Gbps 网卡）跑原版单机 DuckDB 2.0.1，给足单机和 Scales 两边面子。
-
-结果比预想的更干脆：放开手脚砸 480 核的官方 Athena DuckDB 跑完 22 题花了 314.10 秒，还是比 128 核的 GooseDB（245.95 秒）慢了 1.28 倍；**哪怕一分 Spot 折扣都不吃、按全价 On-Demand 算账，它依然贵了 3.8 到 5.3 倍。**
+先把结果摆在前面：192 核单机 DuckDB 2.0.1 用 368.83 秒跑完 22 题，22 题全胜同算力 128 核 Athena，甚至在 9 道重连接题上赢了 480 核的 Athena；而放开手脚砸 480 核的官方 Athena DuckDB 跑完 22 题花了 314.10 秒，还是比 128 核的 GooseDB（245.95 秒）慢了 1.28 倍——**哪怕一分 Spot 折扣都不吃、按全价 On-Demand 算账，它依然贵了 3.8 到 5.3 倍。**
 
 ---
 
 ## 先把该给的 credit 给足，再把测试口径摆平
 
-先把事实说清楚。DuckDB Scales 确实是 DuckDB Labs 自己主导研发的分布式执行扩展，和 AWS 合作先落地在 Amazon Athena powered by DuckDB（Public Preview）里，独立开源版预计要到 2027 年上半年才放出。上一篇我们没测它，并不是故意挑软柿子捏，而是目前根本没有可自部署的二进制包。
+先说清楚该给 Hannes 和 DuckDB Labs 的那份 credit。DuckDB Scales 是 DuckDB Labs 团队自己主导研发的分布式执行扩展，并不是 AWS 在外面硬套的壳子，只是和 AWS 合作先落地在 Amazon Athena powered by DuckDB（Public Preview）里，独立开源版预计要到 2027 年上半年才放出。真 Scales 自带 speculative execution（小查询单机跑赢直接返回）和 skew handling，而我们之前测的开源复现版 `duckdb-scales-zero` 两样都没有；上一篇没测真 Scales 并不是挑软柿子捏，而是目前根本没有可自部署的独立二进制包。
 
 真把 Athena powered by DuckDB 接进来实测，也会顺带摸清它当下的几条真实局限。它是黑盒托管预览版，`SELECT version()` 返回 `v2.0-cyanoptera`，而 `pragma_platform()`、`duckdb_settings()`、`duckdb_memory()` 和 `duckdb_extensions()` 全部被沙箱拦截，看不到底层 EC2 机型，也不能自选节点规格。预览版里还有一个极容易踩的坑：直接写 `read_parquet('s3://...')` 或 `iceberg_scan(...)` 扫路径，引擎会被静默锁死在单 worker（不超过 4 DPU），根本触发不了多机 Scales，必须把全部 8 张 SF1000 Parquet 表老老实实注册进 AWS Glue Data Catalog。再者，它在 `us-east-1` 的单查询算力顶棚是 124 DPU（实测峰值吃到 120 DPU，按每毫秒 `$0.35 / DPU-hour` 计费），而且因为阶段间数据交换走对象存储，跑在普通 S3 Standard 上并不能享受到官方 100 TB 基准里 S3 Express One Zone 的低延迟红利。
 
