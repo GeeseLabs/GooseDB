@@ -277,8 +277,11 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
     let folder = root.join("files");
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("orders.csv"), "id\n1\n").unwrap();
-    s.apply_workspace_dsl(&format!(r#"mount files directory "{}""#, folder.display()))
-        .unwrap();
+    s.apply_workspace_dsl(&format!(
+        r#"mount files directory "{}""#,
+        folder.to_string_lossy().replace('\\', "\\\\")
+    ))
+    .unwrap();
     let strings = |values: &[&str]| {
         values
             .iter()

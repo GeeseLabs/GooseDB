@@ -188,7 +188,10 @@ fn test_cost_based_join_reorder_star_schema_and_outer_safety() {
     let res = optimizer
         .optimize_with_trace_and_stats(root, Some(&stats))
         .unwrap();
-    assert_eq!(res.join_trace, include_str!("tests/star_join.trace"));
+    assert_eq!(
+        res.join_trace,
+        include_str!("tests/star_join.trace").replace("\r\n", "\n")
+    );
     assert!(
         res.join_subsets
             .iter()

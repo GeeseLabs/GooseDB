@@ -40,6 +40,19 @@ pub(super) struct Object {
     etag: Option<String>,
 }
 
+pub(super) fn child_location(base: &str, relative: &str) -> exn::Result<String, IoError> {
+    if crate::is_remote_uri(base) {
+        return Ok(crate::child_uri(base, relative));
+    }
+    let mut path = PathBuf::from(base);
+    for segment in relative.split('/').filter(|seg| !seg.is_empty()) {
+        path.push(segment);
+    }
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| IoError::invalid_sql("Iceberg warehouse paths must be UTF-8").into())
+}
+
 pub(super) fn canonical(location: &str) -> exn::Result<String, IoError> {
     if crate::is_remote_uri(location) {
         if location.contains(['?', '#'])
@@ -162,7 +175,7 @@ impl CatalogStorage {
     fn object(&self, relative: &str) -> exn::Result<String, IoError> {
         // All callers use internal relative keys. Checking the final location
         // also protects local warehouses containing pre-existing symbolic links.
-        let key = crate::child_uri(&self.root, &format!("_goose_catalog/{relative}"));
+        let key = child_location(&self.root, &format!("_goose_catalog/{relative}"))?;
         let resolved = canonical(&key)?;
         if resolved != key {
             exn::bail!(IoError::access_denied(

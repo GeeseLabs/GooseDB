@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::path::Path;
 use std::path::PathBuf;
 
 use goose_ir::ErrorCode;
@@ -58,7 +59,9 @@ pub(super) enum ParsedScheme {
     HttpDirect {
         url: String,
     },
-    Fs,
+    Fs {
+        root: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,9 +132,127 @@ pub fn local_path_from_location(location: &str) -> exn::Result<PathBuf, IoError>
                 redact_uri(location)
             )));
         }
-        return Ok(PathBuf::from(percent_decode_path(path)?));
+        let decoded = percent_decode_path(path)?;
+        #[cfg(windows)]
+        let decoded = strip_windows_file_uri_leading_slash(decoded);
+        return Ok(PathBuf::from(decoded));
     }
     Ok(PathBuf::from(location))
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_file_uri_leading_slash(decoded: String) -> String {
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        if bytes.len() == 3 {
+            return format!("{}/", &decoded[1..]);
+        }
+        if bytes[3] == b'/' || bytes[3] == b'\\' {
+            return decoded[1..].to_owned();
+        }
+    }
+    decoded
+}
+
+fn split_fs_root_and_rel(raw: &str, key: &str) -> exn::Result<(String, String), IoError> {
+    // Handle Windows verbatim / device namespaces explicitly.
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if let Some(unc) = strip_scheme_ci(rest, r"UNC\") {
+            return split_unc_root_and_rel(unc, key);
+        }
+        if is_windows_drive_root(rest) {
+            return split_drive_root_and_rel(rest, key);
+        }
+        exn::bail!(IoError::invalid_sql(format!(
+            "Unsupported local path namespace '{}'",
+            redact_uri(key)
+        )));
+    }
+    if raw.starts_with(r"\\.\") {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Unsupported local device path '{}'",
+            redact_uri(key)
+        )));
+    }
+    // Windows UNC path (`\\server\share\...`, plus `//server/share/...` on Windows).
+    if let Some(unc) = raw.strip_prefix(r"\\") {
+        return split_unc_root_and_rel(unc, key);
+    }
+    #[cfg(windows)]
+    if let Some(unc) = raw.strip_prefix("//") {
+        return split_unc_root_and_rel(unc, key);
+    }
+    // Windows rooted drive-letter path (`C:\...` or `C:/...`). Bare `C:` / `C:foo`
+    // are drive-relative and must be resolved or rejected rather than mapped to `C:/`.
+    if is_windows_drive_root(raw) {
+        return split_drive_root_and_rel(raw, key);
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Unresolved drive-relative local path '{}'",
+            redact_uri(key)
+        )));
+    }
+    // Unix absolute path (or fallback root).
+    let rel = if cfg!(windows) {
+        raw.replace('\\', "/").trim_start_matches('/').to_owned()
+    } else {
+        raw.trim_start_matches('/').to_owned()
+    };
+    validate_fs_rel_key(&rel, key)?;
+    Ok(("/".to_owned(), rel))
+}
+
+fn is_windows_drive_root(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn split_drive_root_and_rel(raw: &str, key: &str) -> exn::Result<(String, String), IoError> {
+    let drive = (raw.as_bytes()[0] as char).to_ascii_uppercase();
+    let rel = raw[3..]
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_owned();
+    validate_fs_rel_key(&rel, key)?;
+    Ok((format!("{drive}:/"), rel))
+}
+
+fn split_unc_root_and_rel(unc: &str, key: &str) -> exn::Result<(String, String), IoError> {
+    let normalized = unc.replace('\\', "/");
+    let mut parts = normalized.splitn(3, '/');
+    let server = parts.next().unwrap_or("");
+    let share = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim_start_matches('/');
+    if server.is_empty()
+        || share.is_empty()
+        || matches!(server, "." | "..")
+        || matches!(share, "." | "..")
+    {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Invalid UNC local path '{}'",
+            redact_uri(key)
+        )));
+    }
+    validate_fs_rel_key(rest, key)?;
+    Ok((format!(r"\\{server}\{share}\"), rest.to_owned()))
+}
+
+fn validate_fs_rel_key(rel: &str, key: &str) -> exn::Result<(), IoError> {
+    let bytes = rel.as_bytes();
+    if rel.starts_with(['/', '\\'])
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Invalid nested root in local path '{}'",
+            redact_uri(key)
+        )));
+    }
+    Ok(())
 }
 
 fn decode_cloud_rel_key(raw_rel: &str, full_uri: &str) -> exn::Result<String, IoError> {
@@ -241,25 +362,27 @@ pub(super) fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> 
     }
     if strip_scheme_ci(key, "file://").is_some() {
         let path = local_path_from_location(key)?;
+        let raw = path.to_string_lossy();
+        let (root, rel_key) = split_fs_root_and_rel(&raw, key)?;
         return Ok(ParsedLocation {
-            scheme: ParsedScheme::Fs,
-            rel_key: path.to_string_lossy().trim_start_matches('/').to_owned(),
+            scheme: ParsedScheme::Fs { root },
+            rel_key,
             base_uri: String::new(),
         });
     }
     // Plain local filesystem path (absolute or relative).
-    let rel_key = if key.starts_with('/') {
-        key.trim_start_matches('/').to_owned()
+    let abs = if Path::new(key).is_absolute() {
+        key.to_owned()
     } else {
         goose_ir::GlobalContext::current()
             .absolute_path(key)
             .map_err(|e| IoError::transport(format!("Failed to resolve cwd: {e}")))?
             .to_string_lossy()
-            .trim_start_matches('/')
-            .to_owned()
+            .into_owned()
     };
+    let (root, rel_key) = split_fs_root_and_rel(&abs, key)?;
     Ok(ParsedLocation {
-        scheme: ParsedScheme::Fs,
+        scheme: ParsedScheme::Fs { root },
         rel_key,
         base_uri: String::new(),
     })
@@ -283,7 +406,9 @@ pub(super) fn remote_uri_from_key(base: &str, key: &str) -> String {
 pub fn canonicalize_remote_uri(uri: &str) -> exn::Result<String, IoError> {
     let parsed = parse_location(uri)?;
     match parsed.scheme {
-        ParsedScheme::Fs => exn::bail!(IoError::invalid_sql("Expected a remote object URI")),
+        ParsedScheme::Fs { .. } => {
+            exn::bail!(IoError::invalid_sql("Expected a remote object URI"))
+        }
         ParsedScheme::HttpDirect { url } => Ok(url),
         _ => Ok(remote_uri_from_key(
             &parsed.base_uri,
@@ -466,4 +591,83 @@ pub(crate) fn percent_encode_uri_path(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_fs_root_and_rel;
+    use super::strip_windows_file_uri_leading_slash;
+
+    #[test]
+    fn windows_file_uri_leading_slash_strips_drive_prefix_only() {
+        assert_eq!(
+            strip_windows_file_uri_leading_slash("/C:/Users/test/events".to_owned()),
+            "C:/Users/test/events"
+        );
+        assert_eq!(
+            strip_windows_file_uri_leading_slash("/d:".to_owned()),
+            "d:/"
+        );
+        assert_eq!(
+            strip_windows_file_uri_leading_slash("/tmp/events".to_owned()),
+            "/tmp/events"
+        );
+    }
+
+    #[test]
+    fn split_fs_root_and_rel_handles_unix_windows_drive_verbatim_and_unc() {
+        assert_eq!(
+            split_fs_root_and_rel("/tmp/shuffle/seg-0.bin", "/tmp/shuffle/seg-0.bin").unwrap(),
+            ("/".to_owned(), "tmp/shuffle/seg-0.bin".to_owned())
+        );
+        assert_eq!(
+            split_fs_root_and_rel(
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\seg-0.bin",
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\seg-0.bin"
+            )
+            .unwrap(),
+            (
+                "C:/".to_owned(),
+                "Users/RUNNER~1/AppData/Local/Temp/seg-0.bin".to_owned()
+            )
+        );
+        assert_eq!(
+            split_fs_root_and_rel(
+                "d:/work/table/part-0.parquet",
+                "d:/work/table/part-0.parquet"
+            )
+            .unwrap(),
+            ("D:/".to_owned(), "work/table/part-0.parquet".to_owned())
+        );
+        assert_eq!(
+            split_fs_root_and_rel(
+                r"\\?\c:\work\table\part-0.parquet",
+                r"\\?\c:\work\table\part-0.parquet"
+            )
+            .unwrap(),
+            ("C:/".to_owned(), "work/table/part-0.parquet".to_owned())
+        );
+        assert_eq!(
+            split_fs_root_and_rel(
+                r"\\server\share\dir\file.parquet",
+                r"\\server\share\dir\file.parquet"
+            )
+            .unwrap(),
+            (r"\\server\share\".to_owned(), "dir/file.parquet".to_owned())
+        );
+        assert_eq!(
+            split_fs_root_and_rel(
+                r"\\?\UNC\server\share\dir\file.parquet",
+                r"\\?\UNC\server\share\dir\file.parquet"
+            )
+            .unwrap(),
+            (r"\\server\share\".to_owned(), "dir/file.parquet".to_owned())
+        );
+        assert!(split_fs_root_and_rel(r"\\server", r"\\server").is_err());
+        assert!(split_fs_root_and_rel(r"\\?\Volume{1234}\a", r"\\?\Volume{1234}\a").is_err());
+        assert!(split_fs_root_and_rel(r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0").is_err());
+        assert!(split_fs_root_and_rel(r"C:\D:\escape", r"C:\D:\escape").is_err());
+        assert!(split_fs_root_and_rel("C:", "C:").is_err());
+        assert!(split_fs_root_and_rel("C:relative", "C:relative").is_err());
+    }
 }

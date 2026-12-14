@@ -599,8 +599,11 @@ mod tests {
     fn writable_sample_alias_shadows_the_builtin_until_detach() {
         let path = std::env::temp_dir().join(format!("{}.goose", goose_io::new_run_id()));
         let mut ctx = SessionContext::new();
-        ctx.edit_workspace(&format!(r#"mount sample goose "{}""#, path.display()))
-            .unwrap();
+        ctx.edit_workspace(&format!(
+            r#"mount sample goose "{}""#,
+            path.to_string_lossy().replace('\\', "\\\\")
+        ))
+        .unwrap();
         ctx.execute_etl_sql("CREATE TABLE sample.local_data AS SELECT 17 AS id")
             .unwrap();
         assert_eq!(
@@ -756,7 +759,7 @@ mod tests {
         let container = root.join("dataset.goose");
         ctx.edit_workspace(&format!(
             r#"mount container goose "{}"; use container"#,
-            container.display()
+            container.to_string_lossy().replace('\\', "\\\\")
         ))
         .unwrap();
         assert!(
@@ -769,7 +772,7 @@ mod tests {
 
         ctx.edit_workspace(&format!(
             r#"mount lake directory "{}"; mount tpch sample "sample://tpch"; use lake"#,
-            root.display()
+            root.to_string_lossy().replace('\\', "\\\\")
         ))
         .unwrap();
         let rows = rows_for(&mut ctx, "CALL dbgen(0, table = 'region', schema = TPCH)");

@@ -1004,7 +1004,7 @@ mod tests {
         reader
             .edit_workspace(&format!(
                 r#"mount reference directory "{}" {{read_only=true}}"#,
-                root.join("ref").display()
+                root.join("ref").to_string_lossy().replace('\\', "\\\\")
             ))
             .unwrap();
         let error = reader.execute_etl_sql(&optimize).unwrap_err();

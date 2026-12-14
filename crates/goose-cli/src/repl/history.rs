@@ -290,13 +290,17 @@ fn contains_secret_ddl_or_literal(entry: &str) -> bool {
 }
 
 fn open_private() -> OpenOptions {
-    let mut opts = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
         opts.mode(0o600);
+        opts
     }
-    opts
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
 }
 
 fn unescape_line(line: &str) -> String {

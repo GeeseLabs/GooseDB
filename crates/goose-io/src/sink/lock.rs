@@ -219,10 +219,27 @@ pub(crate) fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoE
             thread_bound: PhantomData,
         });
     }
+    #[cfg(windows)]
+    let mut delete_pending_retries = 0u32;
     loop {
-        let file = open_lock_file(&path).map_err(|e| {
-            IoError::internal(format!("Failed to open sink lock {}: {e}", path.display()))
-        })?;
+        let file = match open_lock_file(&path) {
+            Ok(file) => file,
+            #[cfg(windows)]
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    && delete_pending_retries < 250 =>
+            {
+                delete_pending_retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            }
+            Err(e) => {
+                exn::bail!(IoError::internal(format!(
+                    "Failed to open sink lock {}: {e}",
+                    path.display()
+                )));
+            }
+        };
         file.lock().map_err(|e| {
             IoError::internal(format!(
                 "Failed to lock sink target {}: {e}",
@@ -243,6 +260,15 @@ pub(crate) fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoE
             }
             Ok(false) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            #[cfg(windows)]
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    && delete_pending_retries < 250 =>
+            {
+                drop(file);
+                delete_pending_retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             Err(error) => exn::bail!(IoError::internal(format!(
                 "Failed to verify sink lock: {error}"
             ))),
@@ -1080,7 +1106,19 @@ pub(super) fn commit_local_dir_atomic(
         .map_err(|e| crate::local_access_error(target, e))?;
     let _publish = device.acquire(0)?;
     let publish = if target.exists() {
-        replace_directory(target, &commit_tmp)
+        let res = replace_directory(target, &commit_tmp);
+        #[cfg(windows)]
+        let res = match res {
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && config.write_mode == SinkWriteMode::Append =>
+            {
+                publish_windows_append_fallback(target, &commit_tmp, &rel_outputs)?;
+                Ok(())
+            }
+            other => other,
+        };
+        res
     } else {
         std::fs::rename(&commit_tmp, target)
     };
@@ -1105,6 +1143,62 @@ pub(super) fn commit_local_dir_atomic(
         format_version: None,
         encode_reports,
     })
+}
+
+/// On Windows, renaming an existing directory fails with `ERROR_ACCESS_DENIED` whenever any
+/// reader or catalog entry holds an open handle to an existing file inside it. When the
+/// preferred directory swap fails for that reason on a lock-serialized append commit, publish
+/// only the newly added files from `commit_tmp` into `target` and surface any rollback errors.
+#[cfg(windows)]
+fn publish_windows_append_fallback(
+    target: &Path,
+    commit_tmp: &Path,
+    rel_outputs: &[PathBuf],
+) -> exn::Result<(), IoError> {
+    let mut created = Vec::with_capacity(rel_outputs.len());
+    let publish_res = (|| -> exn::Result<(), IoError> {
+        for rel in rel_outputs {
+            let dest_parent = rel.parent().expect("validated relative sink path");
+            ensure_directories(target, dest_parent)?;
+            let src = commit_tmp.join(rel);
+            let dst = target.join(rel);
+            std::fs::hard_link(&src, &dst).map_err(|e| {
+                let msg = format!(
+                    "Failed to publish {} as {}: {e}",
+                    src.display(),
+                    dst.display()
+                );
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    exn::Exn::new(IoError::cas_conflict(msg))
+                } else {
+                    exn::Exn::new(IoError::internal(msg))
+                }
+            })?;
+            created.push(dst);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = publish_res {
+        let mut rollback_errors = Vec::new();
+        for path in &created {
+            if let Err(remove_err) = std::fs::remove_file(path)
+                && remove_err.kind() != std::io::ErrorKind::NotFound
+            {
+                rollback_errors.push(format!("{}: {remove_err}", path.display()));
+            }
+        }
+        if !rollback_errors.is_empty() {
+            exn::bail!(IoError::internal(format!(
+                "Failed to append into {} ({err}); rollback left files behind: {}",
+                target.display(),
+                rollback_errors.join(", ")
+            )));
+        }
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 pub(super) struct RemoteDatasetCommit<'a> {

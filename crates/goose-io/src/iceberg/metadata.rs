@@ -1006,8 +1006,21 @@ pub fn path_to_file_uri(path: &Path) -> exn::Result<String, IoError> {
     let path_str = abs
         .to_str()
         .ok_or_else(|| IoError::data_corruption("Iceberg table path is not valid UTF-8"))?;
-    let encoded = percent_encode_uri_path(path_str);
-    if encoded.starts_with('/') {
+    #[cfg(windows)]
+    let normalized: std::borrow::Cow<'_, str> =
+        if let Some(unc) = path_str.strip_prefix(r"\\?\UNC\") {
+            std::borrow::Cow::Owned(format!("//{}", unc.replace('\\', "/")))
+        } else if let Some(local) = path_str.strip_prefix(r"\\?\") {
+            std::borrow::Cow::Owned(local.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Owned(path_str.replace('\\', "/"))
+        };
+    #[cfg(not(windows))]
+    let normalized = std::borrow::Cow::Borrowed(path_str);
+    let encoded = percent_encode_uri_path(&normalized);
+    if encoded.starts_with("//") {
+        Ok(format!("file:{encoded}"))
+    } else if encoded.starts_with('/') {
         Ok(format!("file://{encoded}"))
     } else {
         Ok(format!("file:///{encoded}"))
@@ -1070,7 +1083,18 @@ pub(crate) fn strip_file_uri_scheme(raw: &str) -> &str {
 
 pub(crate) fn local_iceberg_path(value: &str) -> PathBuf {
     if value.starts_with("file:") {
-        PathBuf::from(crate::percent::decode_lossy(strip_file_uri_scheme(value)))
+        let decoded = crate::percent::decode_lossy(strip_file_uri_scheme(value));
+        let bytes = decoded.as_bytes();
+        if cfg!(windows)
+            && bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            PathBuf::from(&decoded[1..])
+        } else {
+            PathBuf::from(decoded)
+        }
     } else {
         PathBuf::from(value)
     }

@@ -42,10 +42,12 @@ def find_library():
             return path
         raise SetupError(f"GOOSE_LIB_PATH must name a shared library file: {path}")
     target = Path(__file__).resolve().parents[1] / "target"
+    names = (LIBRARY, "goose_dataframe.dll") if sys.platform == "win32" else (LIBRARY,)
     for profile in ("release", "debug"):
-        path = target / profile / LIBRARY
-        if path.is_file():
-            return path
+        for name in names:
+            path = target / profile / name
+            if path.is_file():
+                return path
     raise SetupError(f"Build {LIBRARY} with Cargo or set GOOSE_LIB_PATH to its location")
 
 

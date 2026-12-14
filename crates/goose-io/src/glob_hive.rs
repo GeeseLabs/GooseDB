@@ -155,17 +155,32 @@ fn hive_null_partition_prunes_expr(
     }
 }
 
-/// Returns `true` when `location` contains glob wildcards (`*` or `?`), ignoring HTTP(S) query
-/// strings on presigned URLs.
-pub fn contains_glob(location: &str) -> bool {
+fn strip_windows_verbatim_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\\?\").unwrap_or(path)
+}
+
+fn is_windows_drive_prefix(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn contains_glob_for(location: &str, windows_paths: bool) -> bool {
     let path_part = if location.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     }) {
         location.split(['?', '#']).next().unwrap_or(location)
+    } else if windows_paths {
+        strip_windows_verbatim_prefix(location)
     } else {
         location
     };
     path_part.contains('*') || path_part.contains('?')
+}
+
+/// Returns `true` when `location` contains glob wildcards (`*` or `?`), ignoring HTTP(S) query
+/// strings on presigned URLs and, on Windows, verbatim (`\\?\`) path prefixes.
+pub fn contains_glob(location: &str) -> bool {
+    contains_glob_for(location, cfg!(windows))
 }
 
 /// Returns `true` when `path` ends with a supported text dataset extension (`.csv`, `.tsv`,
@@ -224,9 +239,115 @@ pub fn split_glob_root(pattern: &str) -> (String, String) {
 }
 
 fn split_local_glob_root(pattern: &str) -> (String, String) {
-    let leading_slash = pattern.starts_with('/');
-    let trimmed = pattern.trim_start_matches('/');
-    let segs: Vec<&str> = trimmed.split('/').collect();
+    split_local_glob_root_for(pattern, cfg!(windows))
+}
+
+fn split_local_glob_root_for(pattern: &str, windows_paths: bool) -> (String, String) {
+    if !windows_paths {
+        let leading_slash = pattern.starts_with('/');
+        let trimmed = pattern.trim_start_matches('/');
+        let segs: Vec<&str> = trimmed.split('/').collect();
+        let first_wild = segs
+            .iter()
+            .position(|s| s.contains('*') || s.contains('?'))
+            .unwrap_or(segs.len());
+        let static_segs = &segs[..first_wild];
+        let rel_pat = segs[first_wild..].join("/");
+        let root = if static_segs.is_empty() {
+            if leading_slash {
+                "/".to_owned()
+            } else {
+                ".".to_owned()
+            }
+        } else if leading_slash {
+            format!("/{}", static_segs.join("/"))
+        } else {
+            static_segs.join("/")
+        };
+        return (root, rel_pat);
+    }
+
+    // Handle Windows verbatim (`\\?\C:\...`, `\\?\UNC\server\share\...`) paths.
+    if let Some(rest) = pattern.strip_prefix(r"\\?\") {
+        let is_unc = rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("UNC"))
+            && rest
+                .as_bytes()
+                .get(3)
+                .is_some_and(|b| matches!(b, b'\\' | b'/'));
+        let (prefix, body) = if is_unc {
+            (r"\\?\UNC\", &rest[4..])
+        } else {
+            (r"\\?\", rest)
+        };
+        let segs: Vec<&str> = body.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+        let first_wild = segs
+            .iter()
+            .position(|s| s.contains('*') || s.contains('?'))
+            .unwrap_or(segs.len());
+        let static_segs = &segs[..first_wild];
+        let rel_pat = segs[first_wild..].join("/");
+        let root = if !is_unc
+            && static_segs.len() == 1
+            && is_windows_drive_prefix(static_segs[0])
+            && body
+                .as_bytes()
+                .get(2)
+                .is_some_and(|b| matches!(b, b'\\' | b'/'))
+        {
+            format!(r"{prefix}{}\", static_segs[0])
+        } else {
+            format!("{prefix}{}", static_segs.join(r"\"))
+        };
+        return (root, rel_pat);
+    }
+    // Handle Windows UNC (`\\server\share\...` or `//server/share/...`) paths.
+    if let Some(rest) = pattern
+        .strip_prefix(r"\\")
+        .or_else(|| pattern.strip_prefix("//"))
+    {
+        let sep = if pattern.starts_with(r"\\") {
+            "\\"
+        } else {
+            "/"
+        };
+        let segs: Vec<&str> = rest.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+        let first_wild = segs
+            .iter()
+            .position(|s| s.contains('*') || s.contains('?'))
+            .unwrap_or(segs.len());
+        let static_segs = &segs[..first_wild];
+        let rel_pat = segs[first_wild..].join("/");
+        return (format!("{sep}{sep}{}", static_segs.join(sep)), rel_pat);
+    }
+    // Handle Windows drive-relative globs like `C:*.csv` without rewriting to `.` or `C:/`.
+    let bytes = pattern.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !bytes.get(2).is_some_and(|b| matches!(b, b'/' | b'\\'))
+    {
+        let drive = &pattern[..2];
+        let rest = &pattern[2..];
+        let sep = if rest.contains('\\') { "\\" } else { "/" };
+        let segs: Vec<&str> = rest.split(['/', '\\']).collect();
+        let first_wild = segs
+            .iter()
+            .position(|s| s.contains('*') || s.contains('?'))
+            .unwrap_or(segs.len());
+        let static_segs = &segs[..first_wild];
+        let rel_pat = segs[first_wild..].join("/");
+        let root = if static_segs.is_empty() {
+            drive.to_owned()
+        } else {
+            format!("{drive}{}", static_segs.join(sep))
+        };
+        return (root, rel_pat);
+    }
+
+    let leading_sep = pattern.starts_with('/') || pattern.starts_with('\\');
+    let sep = if pattern.contains('\\') { "\\" } else { "/" };
+    let trimmed = pattern.trim_start_matches(['/', '\\']);
+    let segs: Vec<&str> = trimmed.split(['/', '\\']).collect();
     let first_wild = segs
         .iter()
         .position(|s| s.contains('*') || s.contains('?'))
@@ -234,15 +355,23 @@ fn split_local_glob_root(pattern: &str) -> (String, String) {
     let static_segs = &segs[..first_wild];
     let rel_pat = segs[first_wild..].join("/");
     let root = if static_segs.is_empty() {
-        if leading_slash {
-            "/".to_owned()
+        if leading_sep {
+            sep.to_owned()
         } else {
             ".".to_owned()
         }
-    } else if leading_slash {
-        format!("/{}", static_segs.join("/"))
+    } else if leading_sep {
+        format!("{sep}{}", static_segs.join(sep))
+    } else if static_segs.len() == 1
+        && is_windows_drive_prefix(static_segs[0])
+        && trimmed
+            .as_bytes()
+            .get(2)
+            .is_some_and(|b| matches!(b, b'/' | b'\\'))
+    {
+        format!("{}{sep}", static_segs[0])
     } else {
-        static_segs.join("/")
+        static_segs.join(sep)
     };
     (root, rel_pat)
 }
@@ -754,21 +883,78 @@ fn parse_hive_scalar(raw: &str, dt: &DataType) -> ScalarValue {
     }
 }
 
+fn strip_windows_root_prefix<'a>(uri: &'a str, root: &str) -> Option<&'a str> {
+    if is_windows_drive_prefix(root) {
+        let rest = uri.strip_prefix(root)?;
+        return Some(rest.trim_start_matches(['/', '\\']));
+    }
+    let clean_root = root.trim_end_matches(['/', '\\']);
+    if clean_root == "." {
+        return Some(
+            uri.strip_prefix("./")
+                .or_else(|| uri.strip_prefix(r".\"))
+                .unwrap_or(uri),
+        );
+    }
+    if let Some(rest) = uri.strip_prefix(clean_root)
+        && (rest.is_empty() || rest.starts_with(['/', '\\']))
+    {
+        return Some(rest.trim_start_matches(['/', '\\']));
+    }
+    // Fall back to separator-insensitive matching when Windows local paths mix `/` and `\`.
+    let uri_bytes = uri.as_bytes();
+    let root_bytes = clean_root.as_bytes();
+    if uri_bytes.len() < root_bytes.len() {
+        return None;
+    }
+    for (&u, &r) in uri_bytes.iter().zip(root_bytes.iter()) {
+        let same = u == r || (matches!(u, b'/' | b'\\') && matches!(r, b'/' | b'\\'));
+        if !same {
+            return None;
+        }
+    }
+    let rest = &uri[clean_root.len()..];
+    if rest.is_empty() || rest.starts_with(['/', '\\']) {
+        Some(rest.trim_start_matches(['/', '\\']))
+    } else {
+        None
+    }
+}
+
 fn extract_relative_dir_segments<'a>(uri: &'a str, scan_root: Option<&str>) -> Vec<&'a str> {
-    let clean_uri = uri.split(['?', '#']).next().unwrap_or(uri);
-    let rel = if let Some(root) = scan_root {
+    extract_relative_dir_segments_for(uri, scan_root, cfg!(windows))
+}
+
+fn extract_relative_dir_segments_for<'a>(
+    uri: &'a str,
+    scan_root: Option<&str>,
+    windows_paths: bool,
+) -> Vec<&'a str> {
+    let remote = is_remote_uri(uri);
+    let clean_uri = if remote {
+        uri.split(['?', '#']).next().unwrap_or(uri)
+    } else {
+        uri
+    };
+    let Some(root) = scan_root else {
+        return Vec::new();
+    };
+    let mut segs: Vec<&str> = if remote || !windows_paths {
         let clean_root = root.trim_end_matches('/');
-        if clean_root == "." {
+        let rel = if clean_root == "." {
             clean_uri.trim_start_matches("./")
         } else if let Some(r) = clean_uri.strip_prefix(clean_root) {
             r.trim_start_matches('/')
         } else {
             return Vec::new();
-        }
+        };
+        rel.split('/').filter(|s| !s.is_empty()).collect()
     } else {
-        return Vec::new();
+        let Some(rel) = strip_windows_root_prefix(clean_uri, root) else {
+            return Vec::new();
+        };
+        rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect()
     };
-    let mut segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     // Exclude the filename itself.
     if !segs.is_empty() {
         segs.pop();
@@ -777,15 +963,29 @@ fn extract_relative_dir_segments<'a>(uri: &'a str, scan_root: Option<&str>) -> V
 }
 
 fn common_dir_prefix(files: &[ExpandedFile]) -> Option<String> {
-    fn split_parent(u: &str) -> Vec<&str> {
-        let clean = u.split(['?', '#']).next().unwrap_or(u);
-        let mut parts: Vec<&str> = clean.split('/').collect();
-        parts.pop();
-        parts
+    common_dir_prefix_for(files, cfg!(windows))
+}
+
+fn common_dir_prefix_for(files: &[ExpandedFile], windows_paths: bool) -> Option<String> {
+    fn split_parent(u: &str, windows_paths: bool) -> Vec<&str> {
+        if is_remote_uri(u) {
+            let clean = u.split(['?', '#']).next().unwrap_or(u);
+            let mut parts: Vec<&str> = clean.split('/').collect();
+            parts.pop();
+            parts
+        } else if windows_paths {
+            let mut parts: Vec<&str> = u.split(['/', '\\']).collect();
+            parts.pop();
+            parts
+        } else {
+            let mut parts: Vec<&str> = u.split('/').collect();
+            parts.pop();
+            parts
+        }
     }
-    let mut prefix = split_parent(&files[0].uri);
+    let mut prefix = split_parent(&files[0].uri, windows_paths);
     for f in &files[1..] {
-        let cur = split_parent(&f.uri);
+        let cur = split_parent(&f.uri, windows_paths);
         let common_len = prefix
             .iter()
             .zip(cur.iter())
@@ -801,7 +1001,12 @@ fn common_dir_prefix(files: &[ExpandedFile]) -> Option<String> {
     if prefix.is_empty() {
         None
     } else {
-        Some(prefix.join("/"))
+        let sep = if windows_paths && !is_remote_uri(&files[0].uri) && files[0].uri.contains('\\') {
+            "\\"
+        } else {
+            "/"
+        };
+        Some(prefix.join(sep))
     }
 }
 
@@ -885,6 +1090,78 @@ mod tests {
         assert_eq!(
             split_glob_root("raw/*.jsonl"),
             ("raw".into(), "*.jsonl".into())
+        );
+        // Unix keeps backslashes literal in filenames.
+        assert_eq!(
+            split_local_glob_root_for(r"/tmp/a\b/*.csv", false),
+            (r"/tmp/a\b".into(), "*.csv".into())
+        );
+        // Windows path handling across verbatim, UNC, drive, drive-relative, and multibyte inputs.
+        assert!(!contains_glob_for(r"\\?\C:\Users\runner\table.goose", true));
+        assert!(!contains_glob_for(
+            r"\\?\UNC\server\share\table.goose",
+            true
+        ));
+        assert!(contains_glob_for(r"\\?\C:\Users\runner\*.csv", true));
+        assert_eq!(
+            split_local_glob_root_for(r"C:\Users\runner\tmp/*/*.csv", true),
+            (r"C:\Users\runner\tmp".into(), "*/*.csv".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for(r"C:\*.csv", true),
+            (r"C:\".into(), "*.csv".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for("C:*.csv", true),
+            ("C:".into(), "*.csv".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for("C:", true),
+            ("C:".into(), "".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for(r"\\?\C:\Users\runner\*.csv", true),
+            (r"\\?\C:\Users\runner".into(), "*.csv".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for(r"\\?\C:\*.csv", true),
+            (r"\\?\C:\".into(), "*.csv".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for(r"\\?\éé\*.csv", true),
+            (r"\\?\éé".into(), "*.csv".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for(r"\\server\share\logs\*.parquet", true),
+            (r"\\server\share\logs".into(), "*.parquet".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for("//server/share/*.csv", true),
+            ("//server/share".into(), "*.csv".into())
+        );
+        assert_eq!(
+            split_local_glob_root_for(r"\\server\sh*\*.csv", true),
+            (r"\\server".into(), "sh*/*.csv".into())
+        );
+        assert_eq!(
+            extract_relative_dir_segments_for(
+                r"C:\Users\runner\tmp\part=keep\rows.csv",
+                Some(r"C:\Users\runner\tmp"),
+                true
+            ),
+            vec!["part=keep"]
+        );
+        assert_eq!(
+            extract_relative_dir_segments_for(r"C:part=keep\rows.csv", Some("C:"), true),
+            vec!["part=keep"]
+        );
+        assert_eq!(
+            extract_relative_dir_segments_for(
+                r"\\?\C:\Users\runner\tmp\part=keep\rows.csv",
+                Some(r"\\?\C:\Users\runner\tmp"),
+                true
+            ),
+            vec!["part=keep"]
         );
     }
 

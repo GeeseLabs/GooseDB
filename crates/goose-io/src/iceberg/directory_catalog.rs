@@ -23,6 +23,7 @@ use serde::de::DeserializeOwned;
 use storage::CatalogStorage;
 use storage::Object;
 use storage::canonical;
+use storage::child_location;
 
 use super::rest_client::TableIdentifier;
 use crate::IoError;
@@ -68,9 +69,14 @@ impl DirectoryCatalog {
 
     /// Computes a portable warehouse child for each identifier component.
     pub fn default_location(warehouse: &str, id: &TableIdentifier) -> String {
-        let mut path = warehouse.trim_end_matches('/').to_owned();
+        let sep = if crate::is_remote_uri(warehouse) {
+            '/'
+        } else {
+            std::path::MAIN_SEPARATOR
+        };
+        let mut path = warehouse.trim_end_matches(['/', '\\']).to_owned();
         for component in id.namespace.iter().chain([&id.name]) {
-            path.push('/');
+            path.push(sep);
             for byte in location_key(component).bytes() {
                 if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
                 {
@@ -128,7 +134,7 @@ impl DirectoryCatalog {
     fn check_write_root(&self, root: &str) -> exn::Result<(), IoError> {
         self.check_warehouse_location(root)?;
         for child in ["metadata", "data"] {
-            let candidate = crate::child_uri(root, child);
+            let candidate = child_location(root, child)?;
             if canonical(&candidate)? != candidate {
                 exn::bail!(IoError::access_denied(
                     "Catalog table data and metadata directories must stay under the registered root"
@@ -470,16 +476,29 @@ impl DirectoryCatalog {
     }
 
     fn check_warehouse_location(&self, location: &str) -> exn::Result<(), IoError> {
-        let root = self.store.root().trim_end_matches('/');
-        let relative = location
-            .strip_prefix(root)
-            .and_then(|s| s.strip_prefix('/'))
-            .filter(|s| !s.is_empty());
-        if relative.is_none_or(|s| {
-            s.split('/')
-                .next()
-                .is_some_and(|v| v.eq_ignore_ascii_case("_goose_catalog"))
-        }) {
+        let invalid = if crate::is_remote_uri(self.store.root()) {
+            let root = self.store.root().trim_end_matches('/');
+            let relative = location
+                .strip_prefix(root)
+                .and_then(|s| s.strip_prefix('/'))
+                .filter(|s| !s.is_empty());
+            relative.is_none_or(|s| {
+                s.split('/')
+                    .next()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("_goose_catalog"))
+            })
+        } else {
+            let relative = std::path::Path::new(location)
+                .strip_prefix(std::path::Path::new(self.store.root()))
+                .ok();
+            relative.is_none_or(|rel| match rel.components().next() {
+                Some(std::path::Component::Normal(first)) => first
+                    .to_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("_goose_catalog")),
+                _ => true,
+            })
+        };
+        if invalid {
             exn::bail!(IoError::invalid_sql(
                 "Table location must be inside the Iceberg warehouse and outside its catalog directory"
             ));
@@ -567,10 +586,10 @@ impl CatalogCommit {
 
     pub fn publish(&self, commit_id: &str, bytes: Vec<u8>) -> exn::Result<String, IoError> {
         check_id(commit_id)?;
-        let key = crate::child_uri(
+        let key = child_location(
             &self.root,
             &format!("metadata/catalog-{commit_id}.metadata.json"),
-        );
+        )?;
         self.catalog.store.write_immutable_metadata(&key, bytes)?;
         if let Some((entry, head)) = &self.previous {
             self.catalog.commit(entry, head, &key, commit_id)?;
@@ -627,14 +646,28 @@ fn location_key(path: &str) -> String {
 
 fn intersects(a: &str, b: &str) -> bool {
     a == b
-        || a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
-        || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
+        || a.strip_prefix(b)
+            .is_some_and(|s| s.starts_with(['/', '\\']))
+        || b.strip_prefix(a)
+            .is_some_and(|s| s.starts_with(['/', '\\']))
 }
 fn check_metadata_location(root: &str, location: &str) -> exn::Result<(), IoError> {
-    let relative = location
-        .strip_prefix(root)
-        .and_then(|s| s.strip_prefix("/metadata/"));
-    if relative.is_none_or(str::is_empty) || !location.ends_with(".metadata.json") {
+    let inside_metadata = if crate::is_remote_uri(root) {
+        location
+            .strip_prefix(root)
+            .and_then(|s| s.strip_prefix("/metadata/"))
+            .is_some_and(|rel| !rel.is_empty())
+    } else {
+        std::path::Path::new(location)
+            .strip_prefix(std::path::Path::new(root))
+            .ok()
+            .is_some_and(|rel| {
+                let mut parts = rel.components();
+                matches!(parts.next(), Some(std::path::Component::Normal(dir)) if dir == "metadata")
+                    && parts.next().is_some()
+            })
+    };
+    if !inside_metadata || !location.ends_with(".metadata.json") {
         exn::bail!(IoError::invalid_sql(
             "Iceberg metadata file is outside the table metadata directory"
         ));

@@ -770,8 +770,8 @@ impl OpenDalObjectStore {
             ParsedScheme::HttpDirect { .. } => {
                 unreachable!("HttpDirect requests bypass OpenDAL operator construction")
             }
-            ParsedScheme::Fs => {
-                let builder = opendal::services::Fs::default().root("/");
+            ParsedScheme::Fs { root } => {
+                let builder = opendal::services::Fs::default().root(root);
                 Operator::new(builder).map_err(|e| map_opendal_error(e, "init(fs)", raw_key))?
             }
         };
@@ -783,7 +783,7 @@ impl OpenDalObjectStore {
         Ok(Self::wrap_operators(
             op,
             &client,
-            matches!(scheme, ParsedScheme::Fs),
+            matches!(scheme, ParsedScheme::Fs { .. }),
         ))
     }
 
@@ -861,7 +861,7 @@ impl OpenDalObjectStore {
         parsed: ParsedLocation,
         expiry: Option<i64>,
     ) -> ResolvedTarget {
-        if matches!(parsed.scheme, ParsedScheme::Fs) {
+        if matches!(parsed.scheme, ParsedScheme::Fs { .. }) {
             return ResolvedTarget::OpenDal(op, parsed, None);
         }
         let probe_allowed = matches!(parsed.scheme, ParsedScheme::Http { .. })
@@ -1214,8 +1214,8 @@ impl OpenDalObjectStore {
                 let meta = entry.metadata();
                 let is_dir = meta.is_dir() || p.ends_with('/');
                 let clean_p = p.trim_matches('/');
-                let uri = if parsed.base_uri.is_empty() {
-                    format!("/{clean_p}")
+                let uri = if let ParsedScheme::Fs { ref root } = parsed.scheme {
+                    format!("{root}{clean_p}")
                 } else {
                     remote_uri_from_key(&parsed.base_uri, clean_p)
                 };
@@ -1432,8 +1432,8 @@ impl OpenDalObjectStore {
                     )
                 })
                 .await?;
-            if matches!(parsed.scheme, ParsedScheme::Fs) {
-                let path = PathBuf::from("/").join(&parsed.rel_key);
+            if let ParsedScheme::Fs { ref root } = parsed.scheme {
+                let path = PathBuf::from(root).join(&parsed.rel_key);
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| crate::local_access_error(parent, e))?;
@@ -1723,7 +1723,9 @@ impl OpenDalObjectStore {
             {
                 Some("http-confined".to_owned())
             }
-            ParsedScheme::Http { .. } | ParsedScheme::HttpDirect { .. } | ParsedScheme::Fs => None,
+            ParsedScheme::Http { .. }
+            | ParsedScheme::HttpDirect { .. }
+            | ParsedScheme::Fs { .. } => None,
         };
         if let Some((_, fingerprint)) = credential {
             Some(format!(
@@ -1788,7 +1790,7 @@ impl ObjectStore for OpenDalObjectStore {
         // Keep probing it so a lease cannot outlive its authorization.
         (!matches!(
             parsed.scheme,
-            ParsedScheme::HttpDirect { .. } | ParsedScheme::Fs
+            ParsedScheme::HttpDirect { .. } | ParsedScheme::Fs { .. }
         ))
         .then_some(std::time::Duration::from_secs(2))
     }

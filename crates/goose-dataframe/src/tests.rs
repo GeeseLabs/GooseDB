@@ -290,7 +290,7 @@ fn test_dataframe_sink_and_etl_sql_closed_loop() {
     let mut ctx = SessionContext::new();
     ctx.edit_workspace(&format!(
         r#"mount main directory "{}"; use main"#,
-        warehouse.display()
+        warehouse.to_string_lossy().replace('\\', "\\\\")
     ))
     .unwrap();
 

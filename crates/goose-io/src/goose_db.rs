@@ -821,16 +821,20 @@ mod local_catalog_tests {
         let cached = context.extension_or_init(|_| LocalCatalogs::default());
         assert_eq!(cached.0.lock().by_location.len(), 2);
 
+        let first_catalog = Arc::clone(&first.catalog);
+        drop(first);
         append(&a, &[4]);
         let appended = open(&a);
-        assert!(!Arc::ptr_eq(&appended.catalog, &first.catalog));
+        assert!(!Arc::ptr_eq(&appended.catalog, &first_catalog));
         assert_eq!(ids(&appended), [1, 2, 4]);
         assert!(Arc::ptr_eq(&open(&a).catalog, &appended.catalog));
 
+        let appended_catalog = Arc::clone(&appended.catalog);
+        drop(appended);
         std::fs::remove_file(&a).unwrap();
         append(&a, &[9]);
         let replaced = open(&a);
-        assert!(!Arc::ptr_eq(&replaced.catalog, &appended.catalog));
+        assert!(!Arc::ptr_eq(&replaced.catalog, &appended_catalog));
         assert_eq!(ids(&replaced), [9]);
 
         #[cfg(unix)]

@@ -1023,30 +1023,57 @@ fn timeout_cache_extends_poll_timeout_for_an_incomplete_header() {
 
     // Wait for the reader to switch from the short poll to the frame deadline.
     // A fixed pause could let the writer finish before the reader even started.
+    #[cfg(unix)]
     let socket = server.try_clone().unwrap();
+    #[cfg(windows)]
+    let reader_ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    #[cfg(windows)]
+    let writer_ready = std::sync::Arc::clone(&reader_ready);
     let writer = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !socket
-            .read_timeout()
-            .unwrap()
-            .is_some_and(|t| t > Duration::from_secs(1))
+        #[cfg(unix)]
         {
-            assert!(
-                Instant::now() < deadline,
-                "frame timeout was never installed"
-            );
-            thread::park_timeout(Duration::from_millis(1));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !socket
+                .read_timeout()
+                .unwrap()
+                .is_some_and(|t| t > Duration::from_secs(1))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "frame timeout was never installed"
+                );
+                thread::park_timeout(Duration::from_millis(1));
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Winsock stores SO_RCVTIMEO per duplicated socket handle, so a
+            // cloned handle cannot observe the reader's updated timeout. Sync
+            // on the barrier right before the reader starts, then wait well
+            // past the 15ms poll timeout so the reader must install
+            // FRAME_TIMEOUT to avoid failing with TimedOut.
+            writer_ready.wait();
+            let resume_at = Instant::now() + Duration::from_millis(150);
+            while let Some(remaining) = resume_at.checked_duration_since(Instant::now()) {
+                thread::park_timeout(remaining);
+            }
         }
         client.write_all(&len[2..]).unwrap();
         client.write_all(&payload).unwrap();
     });
     let mut rx = TimeoutCache::default();
+    #[cfg(windows)]
+    reader_ready.wait();
     let PollHeader::Frame(header) = rx
         .read_header_with_poll(&mut server, Duration::from_millis(15), 256, FRAME_TIMEOUT)
         .unwrap()
     else {
         panic!("expected a complete frame");
     };
+    assert!(
+        rx.read_sets >= 2,
+        "expected both poll timeout and extended frame timeout to be installed"
+    );
     assert!(matches!(
         rx.read_body(&mut server, header).unwrap(),
         WireMessage::MuxPing

@@ -125,9 +125,14 @@ def find_library_path() -> Path | None:
     package = Path(__file__).resolve().parent
     candidates = [package / "_lib" / name]
     # An installed wheel can live at any depth. Only walk up for a source checkout.
+    cargo_names = (name, "goose_dataframe.dll") if sys.platform == "win32" else (name,)
     for parent in package.parents:
         if (parent / "crates" / "goose-dataframe" / "Cargo.toml").is_file():
-            candidates.extend(parent / "target" / profile / name for profile in ("release", "debug"))
+            candidates.extend(
+                parent / "target" / profile / cargo_name
+                for profile in ("release", "debug")
+                for cargo_name in cargo_names
+            )
             break
     for path in candidates:
         if path.is_file():
