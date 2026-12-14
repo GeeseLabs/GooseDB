@@ -1272,6 +1272,7 @@ impl JobManager {
                 job = finished;
             }
         }
+        job.bytes_scanned = job.bytes_scanned.max(job.progress.bytes_scanned);
         job.public()
     }
     pub async fn wait(&self, id: &str, timeout: Duration) -> Option<JobRecord> {

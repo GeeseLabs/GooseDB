@@ -344,14 +344,7 @@ impl Results {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Vec<Value>>, PageError> {
-        let mut out = Vec::new();
-        self.open(r)?.visit(offset, limit, |b| {
-            for i in 0..b.num_rows {
-                out.push(b.get_row(i).iter().map(lossless_value).collect());
-            }
-            Ok(())
-        })?;
-        Ok(out)
+        self.open(r)?.json_page(offset, limit, None)
     }
 
     pub fn column_stats(&self, r: &JobRecord) -> Result<JobColumnStats, PageError> {
@@ -1086,11 +1079,49 @@ impl ResultData {
         }
     }
 
+    pub(crate) fn json_page(
+        self,
+        offset: usize,
+        limit: usize,
+        budget: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, PageError> {
+        let mut rows = Vec::new();
+        let mut encoded = Vec::new();
+        let mut remaining = budget;
+        self.visit_while(offset, limit, |batch| {
+            for i in 0..batch.num_rows {
+                let row: Vec<_> = batch.get_row(i).iter().map(lossless_value).collect();
+                if let Some(bytes) = &mut remaining {
+                    encoded.clear();
+                    serde_json::to_writer(&mut encoded, &row)
+                        .map_err(|e| PageError::Io(e.to_string()))?;
+                    let size = encoded.len() + usize::from(!rows.is_empty());
+                    if size > *bytes && !rows.is_empty() {
+                        return Ok(false);
+                    }
+                    *bytes = bytes.saturating_sub(size);
+                }
+                rows.push(row);
+            }
+            Ok(true)
+        })?;
+        Ok(rows)
+    }
+
     pub fn visit(
+        self,
+        offset: usize,
+        remaining: usize,
+        mut consume: impl FnMut(RowVector) -> Result<(), PageError>,
+    ) -> Result<(), PageError> {
+        self.visit_while(offset, remaining, |batch| consume(batch).map(|()| true))
+    }
+
+    fn visit_while(
         self,
         mut offset: usize,
         mut remaining: usize,
-        mut consume: impl FnMut(RowVector) -> Result<(), PageError>,
+        mut consume: impl FnMut(RowVector) -> Result<bool, PageError>,
     ) -> Result<(), PageError> {
         let mut emit = |batch: &RowVector, offset: &mut usize, remaining: &mut usize| {
             let start = (*offset).min(batch.num_rows);
@@ -1099,8 +1130,7 @@ impl ResultData {
             if n > 0 {
                 let mut slice = batch.slice(start, n);
                 slice.schema = self.schema.clone();
-                consume(slice)?;
-                *remaining -= n;
+                *remaining = if consume(slice)? { *remaining - n } else { 0 };
             }
             Ok::<_, PageError>(())
         };

@@ -393,6 +393,8 @@ async fn submitted_job_survives_disconnect_and_pipeline_is_preserved() {
     .unwrap();
     assert_eq!(live["state"], "RUNNING");
     assert!(live["progress"]["bytes_scanned"].as_u64().unwrap() > 0);
+    assert_eq!(live["bytes_scanned"], live["progress"]["bytes_scanned"]);
+    assert_eq!(live["next"]["url"], format!("/api/v1/jobs/{active}"));
     assert_eq!(
         call(&base, "DELETE", &format!("/api/v1/jobs/{active}"), None)
             .await
@@ -991,7 +993,11 @@ async fn live_cursor_formats_empty_results_and_preflight_errors() {
         .unwrap();
         assert_eq!(out.status, 200);
         assert_eq!(out.body, expected.as_bytes());
-        assert_eq!(terminal(&base, id).await["total_rows"], 1);
+        let done = terminal(&base, id).await;
+        assert_eq!(done["total_rows"], 1);
+        assert_eq!(done["state"], "SUCCEEDED");
+        assert_eq!(done["result_uri"], "stream://consumed");
+        assert!(done.get("next").is_none());
         assert_eq!(
             http_request("GET", &url, None, &[("Authorization", "Bearer test-only")])
                 .await
@@ -1505,5 +1511,311 @@ async fn sql_cannot_access_internal_storage_or_write_to_read_only_prefixes() {
             assert_eq!(response["error_code"], "access_denied");
         }
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_returns_compact_rows_and_optional_diagnostics() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+    let post = |body| call(&base, "POST", "/api/v1/query", Some(body));
+    let sql = "SELECT CAST(42 AS BIGINT) AS answer";
+    let (status, result) = post(json!({"sql":sql})).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["state"], "SUCCEEDED");
+    assert_eq!(result["columns"], json!(["answer"]));
+    assert_eq!(result["types"], json!(["BIGINT"]));
+    assert_eq!(result["rows"], json!([[42]]));
+    assert_eq!(result["stats"]["total_rows"], 1);
+    for key in ["elapsed_ms", "rows_scanned", "bytes_scanned"] {
+        assert!(result["stats"][key].is_number());
+    }
+    assert_eq!(result["truncated"], false);
+    for key in ["plan", "profile", "next", "sql", "physical_plan"] {
+        assert!(result.get(key).is_none());
+    }
+    let (status, full) = post(json!({"sql":sql,"include":["plan","profile"]})).await;
+    assert_eq!(status, 200, "{full}");
+    assert!(full["plan"].is_string());
+    assert!(full["profile"].is_object());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_links_walk_every_row_and_stop() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+    let body = json!({"sql":"SELECT i FROM range(0, 7) t(i) ORDER BY i","max_rows":2});
+    let (status, mut page) = call(&base, "POST", "/api/v1/query", Some(body)).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["rows"], json!([[0], [1]]));
+    assert_eq!(page["truncated"], true);
+    let id = page["job_id"].as_str().unwrap().to_owned();
+    for offset in [2, 4, 6] {
+        let next = &page["next"];
+        assert_eq!(next["method"], "GET");
+        let path = format!("/api/v1/jobs/{id}/results?offset={offset}&limit=2");
+        assert_eq!(next["url"], path);
+        let headers = next["headers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str().unwrap()))
+            .collect::<Vec<_>>();
+        let response = http_request("GET", &format!("{base}{path}"), None, &headers)
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            next["headers"]["X-Goose-Coordinator-Id"],
+            response.headers["x-goose-coordinator-id"]
+        );
+        page = serde_json::from_slice(&response.body).unwrap();
+        let expected: Vec<_> = (offset..(offset + 2).min(7)).map(|n| [n]).collect();
+        assert_eq!(page["rows"], json!(expected));
+        assert_eq!(page["chunk_count"], 1);
+        assert_eq!(page["has_more"], offset < 6);
+        assert_eq!(
+            page["next_offset"],
+            json!((offset < 6).then_some(offset + 2))
+        );
+    }
+    assert!(page.get("next").is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_reports_submission_and_execution_errors() {
+    let control = ControlPlane::new(Default::default());
+    let server = TestHttpServer::start(control.clone()).await;
+    let base = server.url();
+    let post = |body| call(&base, "POST", "/api/v1/query", Some(body));
+    let sql = "SELECT latncy_ms FROM (SELECT 1 AS latency_ms) t";
+    let (status, body) = post(json!({"sql":sql})).await;
+    assert_eq!(status, 400, "{body}");
+    let error = &body["error"];
+    assert_eq!(error["code"], "invalid_sql");
+    assert!(error["message"].as_str().unwrap().contains("latncy_ms"));
+    assert!(
+        error["suggestions"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("latency_ms")
+    );
+    assert_eq!(error["retryable"], false);
+    assert!(error["next_action"].is_string());
+    assert!(!body.to_string().contains(".rs:"));
+    assert!(body.to_string().len() < 1024);
+    let (status, body) = post(json!({"sql":"SELETC 1"})).await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["location"], json!({"start":0,"end":6}));
+    let (status, body) = post(json!({"sql":"SELECT 1","include":["other"]})).await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "invalid_sql");
+    control.begin_drain();
+    let (status, body) = post(json!({"sql":"SELECT 1"})).await;
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["retryable"], true);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_poll_links_lead_to_results() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+    let body = json!({"sql":"SELECT i FROM range(0, 3) t(i) ORDER BY i","wait_ms":0,"max_rows":2});
+    let (status, reply) = call(&base, "POST", "/api/v1/query", Some(body)).await;
+    assert_eq!(status, 202);
+    assert_eq!(reply["state"], "QUEUED");
+    let id = reply["job_id"].as_str().unwrap();
+    let poll = reply["next"]["url"].as_str().unwrap();
+    assert_eq!(poll, format!("/api/v1/jobs/{id}?limit=2"));
+    assert_eq!(reply["next"]["wait_ms"], 1000);
+    terminal(&base, id).await;
+    let (_, job) = call(&base, "GET", poll, None).await;
+    let url = job["next"]["url"].as_str().unwrap();
+    assert_eq!(url, format!("/api/v1/jobs/{id}/results?offset=0&limit=2"));
+    let (status, results) = call(&base, "GET", url, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(results["rows"], json!([[0], [1]]));
+    assert_eq!(results["next_offset"], 2);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_manifest_negotiates_with_the_console() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+    let (status, manifest) = call(&base, "GET", "/api/v1", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(manifest["service"], "GooseDB");
+    assert_eq!(manifest["endpoints"]["query"], "POST /api/v1/query");
+    assert_eq!(manifest["limits"]["default_max_rows"], 1000);
+    for (accept, json) in [
+        ("application/json", true),
+        ("text/html;q=0.5, application/json", true),
+        ("text/html", false),
+        ("application/json, text/html", false),
+        ("text/*;q=1, application/json;q=0.5", false),
+        ("application/*, text/html;q=0.5", true),
+        ("*/*, application/json;q=0.2", false),
+        ("text/*, text/html;q=0, application/json;q=0.2", true),
+        ("application/*, application/json;q=0, text/*;q=0.5", false),
+        ("*/*", false),
+    ] {
+        let reply = http_request("GET", &format!("{base}/"), None, &[("Accept", accept)])
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        if json {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply.body).unwrap(),
+                manifest
+            );
+        } else {
+            assert!(reply.body == goose_control::http_server::CONSOLE_HTML.as_bytes());
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_enforces_job_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, _) = plane(dir.path());
+    let server = TestHttpServer::start(control).await;
+    let base = server.url();
+    let url = format!("{base}/api/v1/query");
+    let auth = ("Authorization", "Bearer test-only");
+    for (headers, expected, code) in [
+        (vec![], 401, "auth_required"),
+        (
+            vec![auth, ("Content-Type", "text/plain")],
+            415,
+            "invalid_sql",
+        ),
+        (vec![auth, ("X-Goose-Timeout-Ms", "0")], 504, "timeout"),
+    ] {
+        let reply = http_request("POST", &url, Some(br#"{"sql":"SELECT 1"}"#), &headers)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, expected);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap()["error"]["code"],
+            code
+        );
+    }
+    let reply = http_request(
+        "POST",
+        &url,
+        Some(br#"{"sql":"SELECT 1"}"#),
+        &[auth, ("X-Goose-Tenant", "blue")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.status, 200);
+    let result: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(
+        terminal(&base, result["job_id"].as_str().unwrap()).await["tenant_id"],
+        "blue"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_and_discovery_report_allowed_methods() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    for (method, path, allow) in [
+        ("GET", "/api/v1/query", "POST"),
+        ("POST", "/api/v1", "GET"),
+        ("POST", "/", "GET"),
+    ] {
+        let reply = http_request(method, &format!("{}{path}", server.url()), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 405);
+        assert_eq!(reply.headers["allow"], allow);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_wide_rows_resume_at_the_first_omitted_row() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+    let body =
+        json!({"sql":"SELECT i, repeat('界', 200000) AS s FROM range(0, 2) t(i) ORDER BY i"});
+    let (status, page) = call(&base, "POST", "/api/v1/query", Some(body)).await;
+    assert_eq!(status, 200);
+    assert!(page.to_string().len() <= 1 << 20);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0][0], 0);
+    let (_, rest) = call(&base, "GET", page["next"]["url"].as_str().unwrap(), None).await;
+    assert_eq!(rest["rows"][0][0], 1);
+    assert_eq!(rest["has_more"], false);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn filtered_next_replays_the_view_and_stops_at_the_filtered_total() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+    let body = json!({"sql":"SELECT i FROM range(0, 7) t(i)"});
+    let (_, job) = call(&base, "POST", "/api/v1/query", Some(body)).await;
+    let path = format!("/api/v1/jobs/{}/results", job["job_id"].as_str().unwrap());
+    let view = json!({"limit":2, "filters":[{"column":"i","op":"lt","value":"3"}],
+        "sort":{"column":"i","direction":"desc"}});
+    let (status, page) = call(&base, "POST", &path, Some(view)).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["source_total_rows"], 7);
+    assert_eq!(page["total_rows"], 3);
+    assert_eq!(page["rows"], json!([[2], [1]]));
+    assert_eq!(page["has_more"], true);
+    assert_eq!(page["next_offset"], 2);
+    let next = &page["next"];
+    assert_eq!(next["method"], "POST");
+    assert_eq!(next["url"], path);
+    assert_eq!(next["headers"]["Content-Type"], "application/json");
+    let (_, last) = call(&base, "POST", &path, Some(next["body"].clone())).await;
+    assert_eq!(last["rows"], json!([[0]]));
+    assert_eq!(last["has_more"], false);
+    assert_eq!(last.get("next_offset"), Some(&Value::Null));
+    assert!(last.get("next").is_none());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_timeout_bounds_wait_even_while_a_reader_is_blocked() {
+    let control = ControlPlane::new(Default::default());
+    let gate = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let reader = gate.clone();
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    let batch = rows_from_columns(&schema, &[&[ScalarValue::Int64(7)]]);
+    let source = Arc::new(PacedCountingSource {
+        table: MemoryTableSource::new("blocked", schema, vec![batch]),
+        reads: 0.into(),
+        estimated_bytes: None,
+        before_read: Box::new(move || {
+            reader
+                .1
+                .wait_while_for(&mut reader.0.lock(), |open| !*open, Duration::from_secs(10));
+        }),
+    });
+    control
+        .catalog
+        .register_custom_table("blocked", source.clone());
+    let server = TestHttpServer::start(control).await;
+    let url = format!("{}/api/v1/query", server.url());
+    let body = br#"{"sql":"SELECT n FROM blocked","wait_ms":30000}"#;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        http_request("POST", &url, Some(body), &[("X-Goose-Timeout-Ms", "500")]),
+    )
+    .await;
+    *gate.0.lock() = true;
+    gate.1.notify_all();
+    assert_eq!(reply.unwrap().unwrap().status, 202);
+    assert!(source.reads.load(Ordering::Relaxed) > 0);
     server.stop().await;
 }
