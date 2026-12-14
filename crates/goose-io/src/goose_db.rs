@@ -157,10 +157,19 @@ pub(crate) fn has_native_extension(path: &str) -> bool {
 
 /// Most local catalogs a process keeps parsed.
 const CACHED_LOCAL_CATALOGS: usize = 1024;
-/// Most uncompressed catalog bytes a process keeps parsed across local files.
+/// Fallback uncompressed catalog bytes kept parsed across local files when host memory capacity
+/// is unavailable.
 const CACHED_LOCAL_CATALOG_BYTES: u64 = 64 << 20;
 /// Largest uncompressed catalog a process keeps parsed.
 const CACHED_LOCAL_CATALOG_MAX_BYTES: u64 = 1 << 20;
+
+fn cached_local_catalog_bytes() -> u64 {
+    goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map_or(CACHED_LOCAL_CATALOG_BYTES, |mem| {
+            (mem as u64 / 64).clamp(4 << 20, 256 << 20)
+        })
+}
 
 /// What identifies the committed state of an open local file: its length, timestamps and
 /// identity ([`crate::caching::metadata_version`]) and both root slots. A commit appends and
@@ -250,9 +259,8 @@ impl LocalCatalogs {
             entries.bytes -= prior.parsed.chain.uncompressed_bytes;
         }
         entries.bytes += bytes;
-        while entries.by_location.len() > CACHED_LOCAL_CATALOGS
-            || entries.bytes > CACHED_LOCAL_CATALOG_BYTES
-        {
+        let max_bytes = cached_local_catalog_bytes();
+        while entries.by_location.len() > CACHED_LOCAL_CATALOGS || entries.bytes > max_bytes {
             let Some(oldest) = entries
                 .by_location
                 .iter()

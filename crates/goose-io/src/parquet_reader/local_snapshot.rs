@@ -63,6 +63,14 @@ pub(super) const MAX_FILES: usize = 1024;
 const MAX_ENTRIES: usize = 16;
 const MAX_METADATA_BYTES: usize = 64 << 20;
 
+fn max_metadata_bytes() -> usize {
+    goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map_or(MAX_METADATA_BYTES, |mem| {
+            (mem / 64).clamp(4 << 20, 256 << 20)
+        })
+}
+
 impl ParquetListing {
     fn local_versions(&self) -> Option<Vec<(u64, u64)>> {
         if !cfg!(unix)
@@ -146,7 +154,7 @@ impl ParquetListing {
                 }
                 total.saturating_add(size)
             });
-            if bytes <= MAX_METADATA_BYTES
+            if bytes <= max_metadata_bytes()
                 && source.files.len() == versions.len()
                 && source.files.iter().zip(&versions).all(|(file, v)| {
                     file.pread

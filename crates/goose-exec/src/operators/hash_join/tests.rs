@@ -31,11 +31,36 @@ fn direct_index_budget_tracks_headroom() {
     let mut other = MemoryReservation::new(Some(pool.clone()), "other join");
     other.try_grow(896 * mib).unwrap();
     assert_eq!(direct_memory_budget_from_pool(Some(&pool)), 64 * mib);
-    for unbounded in [None, Some(MemoryPool::new(usize::MAX))] {
-        assert_eq!(
-            direct_memory_budget_from_pool(unbounded.as_ref()),
-            lookup::DEFAULT_MAX_DIRECT_BYTES
-        );
+    {
+        let host = goose_ir::GlobalContext::isolated().build();
+        let _guard = host.enter();
+        for unbounded in [None, Some(MemoryPool::new(usize::MAX))] {
+            assert_eq!(
+                direct_memory_budget_from_pool(unbounded.as_ref()),
+                lookup::DEFAULT_MAX_DIRECT_BYTES
+            );
+        }
+    }
+    {
+        let host = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(Some(1024 * mib))
+            .build();
+        let _guard = host.enter();
+        for unbounded in [None, Some(MemoryPool::new(usize::MAX))] {
+            assert_eq!(direct_memory_budget_from_pool(unbounded.as_ref()), 64 * mib);
+        }
+    }
+    {
+        let host = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(Some(16 * 1024 * mib))
+            .build();
+        let _guard = host.enter();
+        for unbounded in [None, Some(MemoryPool::new(usize::MAX))] {
+            assert_eq!(
+                direct_memory_budget_from_pool(unbounded.as_ref()),
+                512 * mib
+            );
+        }
     }
 }
 

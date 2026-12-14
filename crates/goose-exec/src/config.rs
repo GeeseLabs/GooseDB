@@ -157,9 +157,30 @@ const MIN_DEFAULT_HASH_PARTITIONS: usize = 16;
 const MAX_DEFAULT_HASH_PARTITIONS: usize = 256;
 // Planning and adaptive join selection start with the same broadcast byte budget.
 const DEFAULT_BROADCAST_BYTES: u64 = 32 * 1024 * 1024;
-/// Default worker shuffle inbox/retention pool ceiling when no explicit stage memory limit or
-/// container memory envelope overrides it.
+/// Fallback worker shuffle inbox/retention pool ceiling when neither an explicit stage memory
+/// limit nor host/container memory capacity is available.
 pub const DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 16 * 1024 * 1024 * 1024;
+const MAX_DEFAULT_EXCHANGE_CREDIT_WINDOW_BYTES: usize = 128 * 1024 * 1024;
+
+/// Derives the default worker shuffle inbox ceiling from host/container memory capacity (`15%`,
+/// bounded by [`MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES`]), falling back to
+/// [`DEFAULT_WORKER_INBOX_LIMIT_BYTES`] when memory capacity is unknown.
+pub(crate) fn default_worker_inbox_limit_bytes() -> usize {
+    match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+        Some(bytes) => {
+            let pct = bytes / 100 * 15 + bytes % 100 * 15 / 100;
+            pct.clamp(1, MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES)
+        }
+        None => DEFAULT_WORKER_INBOX_LIMIT_BYTES,
+    }
+}
+
+fn default_exchange_credit_window_bytes(worker_inbox_limit_bytes: usize) -> usize {
+    (worker_inbox_limit_bytes / 64)
+        .clamp(1, MAX_DEFAULT_EXCHANGE_CREDIT_WINDOW_BYTES)
+        .min((worker_inbox_limit_bytes / 2).max(1))
+}
 
 /// Observed build-to-probe byte ratio at which the opt-in build swap reverses a join.
 pub const DEFAULT_AQE_SWAP_BUILD_RATIO: u64 = 3;
@@ -173,6 +194,9 @@ fn env_flag(name: &str) -> bool {
 impl Default for ExecutionConfig {
     fn default() -> Self {
         let cpus = goose_ir::GlobalContext::current().available_parallelism();
+        let worker_inbox_limit_bytes = default_worker_inbox_limit_bytes();
+        let exchange_credit_window_bytes =
+            default_exchange_credit_window_bytes(worker_inbox_limit_bytes);
         Self {
             dispatch_observer: None,
             num_drivers: cpus,
@@ -183,7 +207,7 @@ impl Default for ExecutionConfig {
                 .next_power_of_two()
                 .clamp(MIN_DEFAULT_HASH_PARTITIONS, MAX_DEFAULT_HASH_PARTITIONS),
             compaction_threshold: 0.25,
-            worker_inbox_limit_bytes: DEFAULT_WORKER_INBOX_LIMIT_BYTES,
+            worker_inbox_limit_bytes,
             shuffle_force_spill: false,
             broadcast_threshold_bytes: DEFAULT_BROADCAST_BYTES,
             aqe_enabled: !env_flag("GOOSE_AQE_DISABLE"),
@@ -199,7 +223,7 @@ impl Default for ExecutionConfig {
             aqe_swap_build_min_bytes: 1024 * 1024,
             virtual_shuffle_buckets: 64,
             pipeline_overlap_enabled: true,
-            exchange_credit_window_bytes: 32 * 1024 * 1024,
+            exchange_credit_window_bytes,
             memory_limit_bytes: None,
             remote_stage_memory_limit_bytes: None,
             query_deadline: Default::default(),
@@ -239,6 +263,7 @@ impl ExecutionConfig {
     pub(crate) fn target_morsel_bytes(&self) -> usize {
         // Reserve headroom for decoded inputs and operator state on each driver.
         const PER_DRIVER_BUDGET_DIVISOR: usize = 8;
+        const PER_DRIVER_HOST_DIVISOR: usize = 16;
         const MIN_TARGET_MORSEL_BYTES: usize = 4 * 1024 * 1024;
         const DEFAULT_TARGET_MORSEL_BYTES: usize = 32 * 1024 * 1024;
         match self.memory_limit_bytes.filter(|&l| l < usize::MAX) {
@@ -248,7 +273,15 @@ impl ExecutionConfig {
                     .max(1)
                     .saturating_mul(PER_DRIVER_BUDGET_DIVISOR))
             .clamp(MIN_TARGET_MORSEL_BYTES, DEFAULT_TARGET_MORSEL_BYTES),
-            None => DEFAULT_TARGET_MORSEL_BYTES,
+            None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+                Some(capacity) => (capacity
+                    / self
+                        .num_drivers
+                        .max(1)
+                        .saturating_mul(PER_DRIVER_HOST_DIVISOR))
+                .clamp(MIN_TARGET_MORSEL_BYTES, DEFAULT_TARGET_MORSEL_BYTES),
+                None => DEFAULT_TARGET_MORSEL_BYTES,
+            },
         }
     }
 
@@ -402,5 +435,50 @@ mod tests {
         // Explicitly small configured morsel_size is never increased.
         let small = cfg.clone().with_morsel_size(1_024);
         assert_eq!(small.effective_morsel_size(&wide, None, false), 1_024);
+    }
+
+    #[test]
+    fn execution_config_defaults_scale_with_host_memory_capacity() {
+        const MIB: usize = 1 << 20;
+        const GIB: usize = 1 << 30;
+
+        let unknown = goose_ir::GlobalContext::isolated().parallelism(4).build();
+        {
+            let _guard = unknown.enter();
+            let cfg = ExecutionConfig::default();
+            assert_eq!(
+                cfg.worker_inbox_limit_bytes,
+                DEFAULT_WORKER_INBOX_LIMIT_BYTES
+            );
+            assert_eq!(cfg.exchange_credit_window_bytes, 32 * MIB);
+            assert_eq!(cfg.target_morsel_bytes(), 32 * MIB);
+        }
+
+        let small_host = goose_ir::GlobalContext::isolated()
+            .parallelism(4)
+            .cgroup_memory_limit_bytes(Some(512 * MIB))
+            .build();
+        {
+            let _guard = small_host.enter();
+            let cfg = ExecutionConfig::default();
+            assert_eq!(
+                cfg.worker_inbox_limit_bytes,
+                512 * MIB / 100 * 15 + (512 * MIB % 100) * 15 / 100
+            );
+            assert!(cfg.exchange_credit_window_bytes < 4 * MIB);
+            assert_eq!(cfg.target_morsel_bytes(), 8 * MIB);
+        }
+
+        let large_host = goose_ir::GlobalContext::isolated()
+            .parallelism(32)
+            .cgroup_memory_limit_bytes(Some(256 * GIB))
+            .build();
+        {
+            let _guard = large_host.enter();
+            let cfg = ExecutionConfig::default();
+            assert_eq!(cfg.worker_inbox_limit_bytes, 16 * GIB);
+            assert_eq!(cfg.exchange_credit_window_bytes, 128 * MIB);
+            assert_eq!(cfg.target_morsel_bytes(), 32 * MIB);
+        }
     }
 }
