@@ -356,28 +356,10 @@ fn page_dict_bitmap_reads_only_pages_holding_selected_codes() {
     assert_eq!(src.scan_metrics().pruned_pages, 0);
 }
 
-#[test]
-fn null_selecting_predicates_never_skip_dictionary_pages() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("page_dict_nulls.goose");
-    let (_, cats) = page_dict_table(&path);
-    let db = inspect(&path);
-    let null_rows = cats.iter().filter(|c| c.is_none()).count();
-    let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
-
-    // `IS NULL` reads every page that holds a NULL and returns every NULL row.
-    let src = db.open_table("t", None).unwrap();
-    let is_null = goose_ir::is_null(goose_ir::col("cat"));
-    let (rows, _) = scan_values(&src, std::slice::from_ref(&is_null), 0);
-    assert_eq!(rows.len(), null_rows);
-    assert!(rows.iter().all(ScalarValue::is_null));
-    assert_eq!(src.scan_metrics().pruned_pages, 0);
-
-    // Predicates that can select NULL are evaluated above the scan, which must return every row
-    // they could select.
-    let not_distinct = goose_ir::binary(
+fn null_selecting_dictionary_filters() -> [Expr; 4] {
+    let distinct = goose_ir::binary(
         goose_ir::col("cat"),
-        goose_ir::BinaryOp::IsNotDistinctFrom,
+        goose_ir::BinaryOp::IsDistinctFrom,
         utf8_lit("c07x"),
     );
     let not_distinct_null = goose_ir::binary(
@@ -390,15 +372,39 @@ fn null_selecting_predicates_never_skip_dictionary_pages() {
         goose_ir::BinaryOp::Or,
         goose_ir::is_null(goose_ir::col("cat")),
     );
-    for filter in [not_distinct, not_distinct_null, or_null] {
+    [
+        goose_ir::is_null(goose_ir::col("cat")),
+        not_distinct_null,
+        distinct,
+        or_null,
+    ]
+}
+
+#[test]
+fn null_selecting_predicates_never_skip_dictionary_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page_dict_nulls.goose");
+    let (_, cats) = page_dict_table(&path);
+    let db = inspect(&path);
+    let null_rows = cats.iter().filter(|c| c.is_none()).count();
+    let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
+
+    let [is_null, not_distinct_null, distinct, or_null] = null_selecting_dictionary_filters();
+    // The two NULL tests are exact. The remaining predicates are evaluated above the scan.
+    for (filter, expected) in [
+        (is_null, null_rows),
+        (not_distinct_null, null_rows),
+        (distinct, cats.len()),
+        (or_null, cats.len()),
+    ] {
         let src = db.open_table("t", None).unwrap();
         let (rows, _) = scan_values(&src, std::slice::from_ref(&filter), 0);
-        let nulls = rows.iter().filter(|v| v.is_null()).count();
-        let needles = rows
-            .iter()
-            .filter(|v| **v == ScalarValue::Utf8("c07x".into()))
-            .count();
-        assert_eq!((nulls, needles), (null_rows, needle_rows), "{filter:?}");
+        assert_eq!(rows.len(), expected, "{filter:?}");
+        assert_eq!(
+            rows.iter().filter(|v| v.is_null()).count(),
+            null_rows,
+            "{filter:?}"
+        );
         assert_eq!(src.scan_metrics().pruned_pages, 0, "{filter:?}");
     }
 
@@ -1042,16 +1048,7 @@ fn only_null_rejecting_dictionary_filters_read_page_dict_masks() {
             .is_some()
     );
 
-    let not_distinct = goose_ir::binary(
-        goose_ir::col("cat"),
-        goose_ir::BinaryOp::IsNotDistinctFrom,
-        utf8_lit("c07x"),
-    );
-    let or_null = goose_ir::binary(
-        goose_ir::col("cat").eq(utf8_lit("c07x")),
-        goose_ir::BinaryOp::Or,
-        goose_ir::is_null(goose_ir::col("cat")),
-    );
+    let [is_null, not_distinct_null, distinct, or_null] = null_selecting_dictionary_filters();
     let v_range = goose_ir::binary(
         goose_ir::col("v"),
         goose_ir::BinaryOp::Lt,
@@ -1059,11 +1056,12 @@ fn only_null_rejecting_dictionary_filters_read_page_dict_masks() {
     );
     // `COUNT(*)`, unfiltered scans, NULL-selecting predicates and filters on columns without a
     // dictionary never read the bitmap.
-    let cases: [(Option<&[usize]>, Vec<Expr>); 6] = [
+    let cases: [(Option<&[usize]>, Vec<Expr>); 7] = [
         (Some(&[][..]), vec![]),
         (None, vec![]),
-        (None, vec![goose_ir::is_null(goose_ir::col("cat"))]),
-        (None, vec![not_distinct]),
+        (None, vec![is_null]),
+        (None, vec![not_distinct_null]),
+        (None, vec![distinct]),
         (None, vec![or_null]),
         (None, vec![v_range]),
     ];
@@ -1084,12 +1082,17 @@ fn only_null_rejecting_dictionary_filters_read_page_dict_masks() {
     // column's metadata and skips the seven pages without a selected code.
     let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
     let eq = goose_ir::col("cat").eq(utf8_lit("c07x"));
+    let not_distinct = goose_ir::binary(
+        goose_ir::col("cat"),
+        goose_ir::BinaryOp::IsNotDistinctFrom,
+        utf8_lit("c07x"),
+    );
     let in_list = Expr::InList {
         expr: Box::new(goose_ir::col("cat")),
         list: vec![utf8_lit("c07x"), utf8_lit("c99")],
         negated: false,
     };
-    for filter in [eq, in_list] {
+    for filter in [eq, not_distinct, in_list] {
         for cursor in [false, true] {
             let label = format!("{filter:?} cursor={cursor}");
             let filters = std::slice::from_ref(&filter);

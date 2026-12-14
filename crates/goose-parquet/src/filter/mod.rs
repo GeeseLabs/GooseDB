@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod feedback;
+mod predicate;
 mod shifted;
 
 use std::collections::HashMap;
@@ -29,6 +30,8 @@ use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::RowGroupMetaData;
+pub use predicate::ColumnPredicate;
+pub use predicate::column_predicate;
 
 use super::metadata::extract_rg_col_stats_with_order;
 use crate::decoder::EarlyPredicate;
@@ -103,9 +106,10 @@ fn scalar_compatible_with_col(sv: &ScalarValue, dt: &DataType) -> bool {
         (ScalarValue::Int32(_) | ScalarValue::Int64(_), DataType::Int32 | DataType::Int64) => true,
         (ScalarValue::Date32(_), DataType::Date32) => true,
         (ScalarValue::TimestampMicros(_), DataType::TimestampMicros) => true,
-        (ScalarValue::Float32(v), DataType::Float32) => !v.is_nan(),
-        (ScalarValue::Float64(v), DataType::Float64) => !v.is_nan(),
-        (ScalarValue::Float32(v), DataType::Float64) => !v.is_nan(),
+        // The decoder compares ordered floats, including NaN. Metadata pruning
+        // separately checks whether the stored bounds can exclude a value.
+        (ScalarValue::Float32(_), DataType::Float32 | DataType::Float64)
+        | (ScalarValue::Float64(_), DataType::Float64) => true,
         (ScalarValue::Int32(_) | ScalarValue::Int64(_), DataType::Float64) => true,
         (ScalarValue::Decimal128(_, _, s), DataType::Decimal(_, scale)) => s == scale,
         (ScalarValue::Utf8(_), DataType::Utf8) => true,
@@ -113,137 +117,8 @@ fn scalar_compatible_with_col(sv: &ScalarValue, dt: &DataType) -> bool {
     }
 }
 
-fn comparison(expr: &Expr) -> Option<(&str, BinaryOp, &ScalarValue)> {
-    let Expr::BinaryExpr {
-        left, op, right, ..
-    } = expr
-    else {
-        return None;
-    };
-    if !op.is_comparison() {
-        return None;
-    }
-    match (left.as_ref(), right.as_ref()) {
-        (Expr::Column { name, .. }, Expr::Literal(v)) if !v.is_null() => Some((name, *op, v)),
-        (Expr::Literal(v), Expr::Column { name, .. }) if !v.is_null() => {
-            Some((name, op.flip_comparison()?, v))
-        }
-        _ => None,
-    }
-}
-
-// Use the same recognizer to promise exact evaluation and to build each scan stage.
-fn column_predicate(expr: &Expr) -> Option<(&str, EarlyPredicate)> {
-    match expr {
-        Expr::BinaryExpr {
-            op: BinaryOp::Or, ..
-        } => {
-            let mut column = None;
-            let mut values = Vec::new();
-            for arm in goose_ir::stats::disjunction_arms(expr) {
-                let (name, op, lit) = comparison(arm)?;
-                if op != BinaryOp::Eq || column.is_some_and(|previous| previous != name) {
-                    return None;
-                }
-                column = Some(name);
-                values.push(lit.clone());
-            }
-            Some((column?, EarlyPredicate::InSet(values)))
-        }
-        Expr::BinaryExpr { .. } => {
-            let (name, op, lit) = comparison(expr)?;
-            Some((
-                name,
-                EarlyPredicate::Cmp {
-                    op,
-                    lit: lit.clone(),
-                },
-            ))
-        }
-        Expr::IsNull(value) | Expr::IsNotNull(value) => {
-            let Expr::Column { name, .. } = value.as_ref() else {
-                return None;
-            };
-            Some((
-                name,
-                if matches!(expr, Expr::IsNull(_)) {
-                    EarlyPredicate::IsNull
-                } else {
-                    EarlyPredicate::IsNotNull
-                },
-            ))
-        }
-        Expr::Between {
-            expr,
-            low,
-            high,
-            negated: false,
-        } => match (expr.as_ref(), low.as_ref(), high.as_ref()) {
-            (Expr::Column { name, .. }, Expr::Literal(low), Expr::Literal(high))
-                if !low.is_null() && !high.is_null() =>
-            {
-                Some((
-                    name,
-                    EarlyPredicate::Between {
-                        low: low.clone(),
-                        high: high.clone(),
-                    },
-                ))
-            }
-            _ => None,
-        },
-        Expr::InList {
-            expr,
-            list,
-            negated: false,
-        } if !list.is_empty() => {
-            let Expr::Column { name, .. } = expr.as_ref() else {
-                return None;
-            };
-            let vals = list
-                .iter()
-                .map(|item| match item {
-                    Expr::Literal(v) if !v.is_null() => Some(v.clone()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some((name, EarlyPredicate::InSet(vals)))
-        }
-        Expr::UnaryExpr {
-            op: goose_ir::UnaryOp::Not,
-            expr,
-            ..
-        } => literal_like(expr, EarlyPredicate::NotLike),
-        Expr::ScalarFunction { .. } => literal_like(expr, EarlyPredicate::Like),
-        _ => None,
-    }
-}
-
-fn literal_like(
-    expr: &Expr,
-    predicate: fn(String) -> EarlyPredicate,
-) -> Option<(&str, EarlyPredicate)> {
-    let Expr::ScalarFunction {
-        func: goose_ir::ScalarFunc::Like,
-        args,
-        ..
-    } = expr
-    else {
-        return None;
-    };
-    match args.as_slice() {
-        [
-            Expr::Column {
-                name,
-                data_type: DataType::Utf8,
-                ..
-            },
-            Expr::Literal(ScalarValue::Utf8(pattern)),
-        ] => Some((name, predicate(pattern.clone()))),
-        _ => None,
-    }
-}
-
+/// Only promise predicates that can be enforced by the decoder on every file.
+/// Table sources that additionally filter aligned batches can accept the rest.
 pub fn parquet_supports_exact_filter(schema: &Schema, expr: &Expr) -> bool {
     if let Expr::BinaryExpr {
         op: BinaryOp::And,
@@ -255,21 +130,7 @@ pub fn parquet_supports_exact_filter(schema: &Schema, expr: &Expr) -> bool {
         return parquet_supports_exact_filter(schema, left)
             && parquet_supports_exact_filter(schema, right);
     }
-    let Some((name, pred)) = column_predicate(expr) else {
-        return false;
-    };
-    let Some(field) = schema.field_by_name(name) else {
-        return false;
-    };
-    let compatible = |v: &ScalarValue| scalar_compatible_with_col(v, &field.data_type);
-    match pred {
-        EarlyPredicate::Cmp { lit, .. } => compatible(&lit),
-        EarlyPredicate::Between { low, high } => compatible(&low) && compatible(&high),
-        EarlyPredicate::InSet(values) => values.iter().all(compatible),
-        EarlyPredicate::Like(_) | EarlyPredicate::NotLike(_) => field.data_type == DataType::Utf8,
-        EarlyPredicate::IsNull | EarlyPredicate::IsNotNull => true,
-        EarlyPredicate::Runtime(_) => false,
-    }
+    column_predicate(schema, expr).is_some_and(|(_, pred)| pred.is_early())
 }
 
 pub fn parquet_supports_exact_runtime_filter(schema: &Schema, rf: &RuntimeFilter) -> bool {
@@ -387,32 +248,22 @@ pub fn scan_runtime_filters(filters: &[RuntimeFilter]) -> Vec<&RuntimeFilter> {
     kept
 }
 
-fn build_name_to_col_idx(full_schema: &Schema) -> HashMap<&str, usize> {
-    let mut name_to_col_idx = HashMap::with_capacity(full_schema.len());
-    for (schema_idx, f) in full_schema.fields.iter().enumerate() {
-        name_to_col_idx.insert(f.name.as_str(), schema_idx);
-    }
-    name_to_col_idx
-}
-
 fn for_each_early_predicate<'a>(
     runtime_filters: impl IntoIterator<Item = &'a RuntimeFilter>,
     scan_filters: &[Expr],
-    name_to_col_idx: &HashMap<&str, usize>,
+    schema: &Schema,
     mut derived: impl FnMut(&Expr) -> Option<(usize, EarlyPredicate)>,
     mut on_pred: impl FnMut(usize, EarlyPredicate),
 ) {
     for rf in runtime_filters {
-        if let Some(&idx) = name_to_col_idx.get(rf.column_name.as_str()) {
+        if let Some(idx) = schema.index_of(&rf.column_name) {
             on_pred(idx, EarlyPredicate::Runtime(rf.clone()));
         }
     }
     for f in scan_filters {
         for conj in split_conjunction(f.clone()) {
-            if let Some((name, predicate)) = column_predicate(&conj) {
-                if let Some(&idx) = name_to_col_idx.get(name) {
-                    on_pred(idx, predicate);
-                }
+            if let Some((idx, predicate)) = column_predicate(schema, &conj) {
+                predicate.for_each_early(|pred| on_pred(idx, pred));
             } else if let Some((idx, predicate)) = derived(&conj) {
                 on_pred(idx, predicate);
             }
@@ -575,7 +426,6 @@ pub fn collect_early_stages(
     runtime_filters: &[RuntimeFilter],
     scan_filters: &[Expr],
 ) -> Vec<FilterStage> {
-    let name_to_col_idx = build_name_to_col_idx(full_schema);
     let mut col_idx_to_out_pos: HashMap<usize, usize> = HashMap::with_capacity(proj_indices.len());
     for (pos, &schema_idx) in proj_indices.iter().enumerate() {
         col_idx_to_out_pos.entry(schema_idx).or_insert(pos);
@@ -602,7 +452,7 @@ pub fn collect_early_stages(
     for_each_early_predicate(
         scan_runtime_filters(runtime_filters),
         scan_filters,
-        &name_to_col_idx,
+        full_schema,
         |expr| shifted::at_row_group(expr, full_schema, rg_meta, file_meta?),
         push_pred,
     );
@@ -667,12 +517,11 @@ pub fn collect_table_early_predicates(
     runtime_filters: &[RuntimeFilter],
     scan_filters: &[Expr],
 ) -> Vec<(usize, Vec<EarlyPredicate>)> {
-    let name_to_col_idx = build_name_to_col_idx(full_schema);
     let mut grouped: HashMap<usize, Vec<EarlyPredicate>> = HashMap::new();
     for_each_early_predicate(
         runtime_filters,
         scan_filters,
-        &name_to_col_idx,
+        full_schema,
         |_| None,
         |col_idx, pred| {
             grouped.entry(col_idx).or_default().push(pred);

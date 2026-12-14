@@ -59,6 +59,28 @@ fn write_groups(path: &std::path::Path, first: i64, groups: i64) -> u64 {
     std::fs::metadata(path).unwrap().len()
 }
 
+#[test]
+fn fully_pruned_hive_stage_counts_each_file_once() {
+    let scan = ParquetStageScan {
+        hidden_virtual_cols: 0,
+        physical_schema: WireSchema { fields: vec![] },
+        hive_fields: vec![(&Field::new("year", DataType::Int64, false)).into()],
+        files: vec![],
+        pre_pruned_files: 3,
+        fallback_rows_per_file: 0,
+        fallback_bytes_per_file: 0,
+    };
+    let source = ParquetTableSource::from_stage_scan("t", scan, &[], Default::default()).unwrap();
+    let filters = [goose_ir::col("year").eq(goose_ir::lit(2026_i64))];
+    assert!(!source.partition_tests(&filters, &[]).is_empty());
+    for predicates in [filters.as_slice(), &[]] {
+        let (morsels, stats) = source.plan_morsels(None, predicates, 4096).unwrap();
+        assert!(morsels.is_empty());
+        assert_eq!(stats.total_files, 3);
+        assert_eq!(stats.pruned_files, 3);
+    }
+}
+
 /// Workers that choose owners from a stage descriptor's listing read only the footers of
 /// their own files, and together they read every row exactly once.
 #[test]
