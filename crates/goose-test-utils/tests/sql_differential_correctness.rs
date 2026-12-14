@@ -1023,6 +1023,74 @@ fn skew_spill_preserves_outer_matches_and_distinct_aggregates() {
 }
 
 #[test]
+fn numeric_range_mixed_boundaries_are_exact() {
+    let ctx = SessionContext::new();
+    for (ty, lo, hi, offset, count) in [
+        ("DECIMAL(38,24)", "0", "0.5", "5e-1", 2),
+        ("DOUBLE", "-9007199254740992", "1", "9007199254740993", 2),
+        ("BIGINT", "0", "9007199254740993", "9007199254740992e0", 1),
+        ("DOUBLE", "0", "0.1", "0.1", 1),
+        ("REAL", "0", "0.1", "0.1", 1),
+    ] {
+        let sql = format!(
+            "SELECT COUNT(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND {offset} FOLLOWING),
+                    COUNT(*) OVER (ORDER BY k RANGE BETWEEN {offset} PRECEDING AND CURRENT ROW)
+             FROM (VALUES (CAST({lo} AS {ty})), (CAST({hi} AS {ty}))) t(k) ORDER BY k"
+        );
+        let expected = [[count, 1], [1, count]].map(|row| row.map(ScalarValue::Int64).to_vec());
+        let df = ctx.fixture_query(&sql).unwrap();
+        assert_eq!(
+            eval_oracle(df.logical_plan(), &ctx).unwrap(),
+            expected,
+            "{sql}"
+        );
+        assert_eq!(collect_typed(&ctx, &sql).0, expected, "{sql}");
+    }
+}
+
+#[test]
+fn numeric_range_matches_row_oracle() {
+    let ctx = SessionContext::new();
+    for ty in [
+        "TINYINT",
+        "SMALLINT",
+        "INT",
+        "BIGINT",
+        "UINT8",
+        "UINT16",
+        "UINT32",
+        "UINT64",
+        "REAL",
+        "DOUBLE",
+        "DECIMAL(12,2)",
+    ] {
+        for order in [
+            "ASC NULLS FIRST",
+            "ASC NULLS LAST",
+            "DESC NULLS FIRST",
+            "DESC NULLS LAST",
+        ] {
+            let sql = format!(
+                "SELECT id,
+                    SUM(v) OVER (w RANGE 2 PRECEDING),
+                    AVG(v) OVER (w RANGE BETWEEN CURRENT ROW AND 1.5 FOLLOWING),
+                    COUNT(*) OVER (w RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING),
+                    MIN(v) OVER (w RANGE BETWEEN 3 PRECEDING AND 1 PRECEDING),
+                    MAX(v) OVER (w RANGE BETWEEN 1 FOLLOWING AND 3 FOLLOWING),
+                    FIRST_VALUE(v) OVER (w RANGE BETWEEN 1 PRECEDING AND CURRENT ROW),
+                    LAST_VALUE(v) OVER (w RANGE BETWEEN CURRENT ROW AND 2e0 FOLLOWING)
+                 FROM (SELECT id, v, CAST(v AS {ty}) AS k
+                       FROM (VALUES (0,NULL),(1,3),(2,4),(3,4),(4,6),(5,10),(6,NULL)) t(id,v)) q
+                 WINDOW w AS (ORDER BY k {order}) ORDER BY id"
+            );
+            let df = ctx.fixture_query(&sql).unwrap();
+            let expected = eval_oracle(df.logical_plan(), &ctx).unwrap();
+            assert_eq!(collect_typed(&ctx, &sql).0, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn null_safe_hash_join_matches_row_oracle_and_spills() {
     let sql = "
         SELECT l.tag, r.tag, TRY(12 / (l.tag - 2))

@@ -486,6 +486,166 @@ fn spilled_window_flushes_expanding_offset_output_and_retries_current_row() {
     std::fs::remove_dir(dir).unwrap();
 }
 
+// Each key has more peers than fit in an ordered spill batch. Expected aggregates
+// describe one copy of each key, with its one-based input position as the value.
+fn check_spilled_range(
+    keys: &[ScalarValue],
+    nulls_first: bool,
+    start: Bound,
+    end: Bound,
+    expected: &[Option<[i64; 4]>],
+) {
+    use ScalarValue::Int64;
+    // Three groups of two eight-byte columns exceed the 64 KiB input budget.
+    const COPIES: usize = 1536;
+    let ty = keys[0].data_type();
+    let input = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ord", ty.clone(), true),
+    ]));
+    let source = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let ids = vec![Int64(i as i64 + 1); COPIES];
+            let keys = vec![key.clone(); COPIES];
+            RowVector::new(
+                input.clone(),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+                    Arc::new(Vector::from_scalars(&ty, &keys).unwrap()),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let frame = WindowFrame {
+        units: WindowFrameUnits::Range,
+        start,
+        end,
+    };
+    let exprs = [
+        WindowFunc::Sum,
+        WindowFunc::Count,
+        WindowFunc::Min,
+        WindowFunc::Max,
+    ]
+    .map(|func| {
+        let mut expr = window(func, vec![col("id")], Some(frame), None, DataType::Int64);
+        expr.partition_by.clear();
+        expr.order_by[0].nulls_first = nulls_first;
+        expr
+    });
+    let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+    let metrics = OperatorMetrics::new_arc();
+    let pool = MemoryPool::new(192 * 1024);
+    let config = ExecutionConfig {
+        batch_size: 64,
+        num_drivers: 1,
+        ..Default::default()
+    };
+    let output = execute_stream(
+        BatchStream::from_references(source),
+        input,
+        &exprs,
+        None,
+        schema,
+        &config,
+        Some(pool.clone()),
+        Some(Arc::new(goose_io::DiskSpillRuntime::new(
+            std::env::temp_dir(),
+        ))),
+        metrics.clone(),
+        None,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .into_batches()
+    .unwrap();
+    assert!(metrics.snapshot().spill_files > 0);
+    let actual = rows(&output);
+    assert_eq!(actual.len(), expected.len() * COPIES);
+    for (i, group) in actual.chunks(COPIES).enumerate() {
+        let null = ScalarValue::Null(DataType::Int64);
+        let values = match expected[i] {
+            Some([sum, count, min, max]) => [
+                Int64(sum * COPIES as i64),
+                Int64(count * COPIES as i64),
+                Int64(min),
+                Int64(max),
+            ],
+            None => [null.clone(), Int64(0), null.clone(), null],
+        };
+        for row in group {
+            assert_eq!(row[0], Int64(i as i64 + 1));
+            assert_eq!(row[2..], values, "key {:?}", keys[i]);
+        }
+    }
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn spilled_numeric_range_handles_empty_frames_and_extreme_peers() {
+    use ScalarValue::*;
+    check_spilled_range(
+        &[Int64(0), Int64(1), Int64(2)],
+        false,
+        Bound::Following(2),
+        Bound::Following(1),
+        &[None; 3],
+    );
+    check_spilled_range(
+        &[
+            Int64(i64::MIN),
+            Int64(i64::MIN + 1),
+            Int64(i64::MAX),
+            Null(DataType::Int64),
+        ],
+        true,
+        Bound::Preceding(1),
+        Bound::Following(1),
+        &[
+            Some([3, 2, 1, 2]),
+            Some([3, 2, 1, 2]),
+            Some([3, 1, 3, 3]),
+            Some([4, 1, 4, 4]),
+        ],
+    );
+    check_spilled_range(
+        &[
+            Decimal128(0, 38, 24),
+            Decimal128(5 * 10i128.pow(23), 38, 24),
+            Decimal128(5 * 10i128.pow(23) + 1, 38, 24),
+        ],
+        false,
+        Bound::CurrentRow,
+        Bound::RangeFollowing(goose_ir::RangeOffset::new(&Float64(0.5)).unwrap()),
+        &[Some([3, 2, 1, 2]), Some([5, 2, 2, 3]), Some([3, 1, 3, 3])],
+    );
+    check_spilled_range(
+        &[
+            Float64(f64::NEG_INFINITY),
+            Float64(-9007199254740992.0),
+            Float64(1.0),
+            Float64(f64::INFINITY),
+            Float64(f64::NAN),
+            Null(DataType::Float64),
+        ],
+        false,
+        Bound::CurrentRow,
+        Bound::Following(9007199254740993),
+        &[
+            Some([1, 1, 1, 1]),
+            Some([5, 2, 2, 3]),
+            Some([3, 1, 3, 3]),
+            Some([4, 1, 4, 4]),
+            Some([5, 1, 5, 5]),
+            Some([6, 1, 6, 6]),
+        ],
+    );
+}
+
 #[test]
 fn spilled_skewed_window_matches_in_memory_frames_and_dynamic_offset() {
     let (input, source) = batches();
@@ -508,6 +668,17 @@ fn spilled_skewed_window_matches_in_memory_frames_and_dynamic_offset() {
                 end: Bound::Following(9),
             }),
             Some(col("keep")),
+            DataType::Int64,
+        ),
+        window(
+            WindowFunc::LastValue,
+            vec![col("id")],
+            Some(WindowFrame {
+                units: WindowFrameUnits::Range,
+                start: Bound::RangePreceding(goose_ir::RangeOffset::Exact(25, 1)),
+                end: Bound::Following(1),
+            }),
+            None,
             DataType::Int64,
         ),
         window(

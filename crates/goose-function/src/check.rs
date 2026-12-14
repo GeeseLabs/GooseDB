@@ -161,7 +161,9 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 ));
             }
             if let Some(frame) = w.frame {
-                frame.validate().map_err(FunctionError::from_ir)?;
+                frame
+                    .validate_order(&order_by, schema)
+                    .map_err(FunctionError::from_ir)?;
             }
             if w.func.is_offset() {
                 if let Some(offset) = args.get_mut(1) {

@@ -187,6 +187,7 @@ pub use variant::VariantBuilder;
 pub use variant::VariantPath;
 pub use variant::VariantRef;
 pub use variant::VariantValue;
+pub use window::RangeOffset;
 pub use window::WindowExpr;
 pub use window::WindowFrame;
 pub use window::WindowFrameBound;

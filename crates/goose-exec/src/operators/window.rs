@@ -886,7 +886,7 @@ fn execute_charged(
             );
             let kept = &group[..len];
             for (w, col) in prepared.iter().zip(&mut cols) {
-                frames::compute(w, &batch, kept, &peers, col)?;
+                frames::compute(w, &batch, kept, &peers, &ordering, col)?;
             }
             if let Some(surv) = &mut bounded_survivors {
                 surv.extend_from_slice(kept);
@@ -1253,6 +1253,7 @@ fn endpoint(bound: Bound, row: usize, peer: usize, len: usize, end: bool, range:
     match bound {
         Bound::UnboundedPreceding => 0,
         Bound::UnboundedFollowing => len,
+        Bound::RangePreceding(_) | Bound::RangeFollowing(_) => unreachable!("numeric RANGE"),
         Bound::CurrentRow if range => peer,
         Bound::CurrentRow => row + adjust,
         Bound::Preceding(n) => {

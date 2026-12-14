@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use goose_ir::DataType;
+use goose_ir::RangeOffset;
+use goose_ir::decimal;
+use goose_ir::types::OrderedF64;
 use goose_vector::ColumnBuilder;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
@@ -371,6 +374,170 @@ impl SlidingNumericAcc {
     }
 }
 
+/// Two monotonically advancing endpoints, shared by memory and spill. Each
+/// cursor reads at most one partition and stops before the next excluded key.
+#[derive(Default)]
+pub(super) struct FrameBounds {
+    positions: [usize; 2],
+}
+
+impl FrameBounds {
+    pub(super) fn get(
+        &mut self,
+        expr: &WindowExpr,
+        row: usize,
+        peer: &std::ops::Range<usize>,
+        partition: &std::ops::Range<usize>,
+        mut key: impl FnMut(usize, usize) -> exn::Result<ScalarValue, ExecError>,
+    ) -> exn::Result<(usize, usize), ExecError> {
+        let frame = expr.frame;
+        let lo = frame.map_or(Bound::UnboundedPreceding, |f| f.start);
+        let hi = frame.map_or(Bound::CurrentRow, |f| f.end);
+        let base = partition.start;
+        if !frame.is_some_and(|f| f.has_range_offset()) {
+            let range = frame.is_none_or(|f| f.units == WindowFrameUnits::Range);
+            let at = |b, p: usize, end| {
+                base + endpoint(b, row - base, p - base, partition.len(), end, range)
+            };
+            let a = at(lo, peer.start, false);
+            return Ok((a, at(hi, peer.end, true).max(a)));
+        }
+        if row != peer.start {
+            return Ok(self.interval());
+        }
+        let current = key(2, row)?;
+        if current.is_null() {
+            self.positions = [peer.start, peer.end];
+            return Ok(self.interval());
+        }
+        let order = &expr.order_by[0];
+        for (i, bound) in [lo, hi].into_iter().enumerate() {
+            let pos = &mut self.positions[i];
+            if bound == Bound::CurrentRow {
+                *pos = if i == 0 { peer.start } else { peer.end };
+                continue;
+            }
+            *pos = (*pos).max(base);
+            while *pos < partition.end {
+                let candidate = key(i, *pos)?;
+                let before = if candidate.is_null() {
+                    order.nulls_first
+                } else if let Some(offset) = bound.offset() {
+                    let subtract = bound.is_preceding() == order.asc;
+                    let cmp = compare_offset(&candidate, &current, offset, subtract);
+                    let cmp = if order.asc { cmp } else { cmp.reverse() };
+                    cmp.is_lt() || (i == 1 && cmp.is_eq())
+                } else {
+                    bound == Bound::UnboundedFollowing
+                };
+                if !before {
+                    break;
+                }
+                *pos += 1;
+            }
+        }
+        Ok(self.interval())
+    }
+
+    fn interval(&self) -> (usize, usize) {
+        let [a, b] = self.positions;
+        (a, b.max(a))
+    }
+}
+
+/// Compare a - b with n / 10^scale in integer units of 2^-1074 / 10^scale.
+/// Two finite doubles scaled by at most 10^38 need at most 1024 + 1 + 1074 + 127
+/// bits. Signed accumulators leave room to add three terms before carrying.
+fn compare_float_difference(a: f64, b: f64, n: u128, scale: i8) -> Ordering {
+    if !a.is_finite() || !b.is_finite() {
+        return OrderedF64(a).cmp(&OrderedF64(b));
+    }
+    let mut limbs = [0i128; 35];
+    let mut add = |mantissa: u128, shift: usize, factor: u128, sign: i128| {
+        // The shifted 53-bit mantissa fits in u128. Keep both halves of the product.
+        let (lo, hi) = (mantissa << (shift % 64)).carrying_mul(factor, 0);
+        let words = [lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64];
+        for (limb, word) in limbs[shift / 64..].iter_mut().zip(words) {
+            *limb += sign * i128::from(word);
+        }
+    };
+    let factor = 10u128.pow(scale as u32);
+    for (value, sign) in [(a, 1), (b, -1)] {
+        let bits = value.abs().to_bits();
+        let exponent = (bits >> 52) as usize;
+        let fraction = bits & ((1 << 52) - 1);
+        // In units of the smallest subnormal, exponents 0 and 1 both shift by zero.
+        let mantissa = if exponent == 0 {
+            fraction
+        } else {
+            fraction | (1 << 52)
+        };
+        let sign = if value.is_sign_negative() {
+            -sign
+        } else {
+            sign
+        };
+        add(mantissa.into(), exponent.saturating_sub(1), factor, sign);
+    }
+    add(1, 1074, n, -1);
+
+    let mut carry = 0;
+    let mut remainder = 0u64;
+    for limb in limbs {
+        let sum = limb + carry;
+        remainder |= sum as u64;
+        carry = sum >> 64;
+    }
+    carry.cmp(&0).then(remainder.cmp(&0))
+}
+
+/// Compare a key to current +/- offset. Decimal differences can span 39
+/// digits, so compare unsigned magnitudes and only scale the coarser side.
+fn compare_offset(
+    candidate: &ScalarValue,
+    current: &ScalarValue,
+    offset: RangeOffset,
+    subtract: bool,
+) -> Ordering {
+    let float = |v: &ScalarValue| match v {
+        ScalarValue::Float32(x) => f64::from(*x),
+        ScalarValue::Float64(x) => *x,
+        _ => unreachable!("floating ORDER BY key"),
+    };
+    let Some((x, scale)) = decimal::coefficient(current) else {
+        let (x, y) = (float(current), float(candidate));
+        return match offset {
+            RangeOffset::Exact(n, s) if subtract => {
+                compare_float_difference(x, y, n as u128, s).reverse()
+            }
+            RangeOffset::Exact(n, s) => compare_float_difference(y, x, n as u128, s),
+            RangeOffset::Float(f) => {
+                let target = x + if subtract { -f.0 } else { f.0 };
+                OrderedF64(y).cmp(&OrderedF64(target))
+            }
+        };
+    };
+    let (y, _) = decimal::coefficient(candidate).expect("same ORDER BY type");
+    let (a, b) = if subtract { (x, y) } else { (y, x) };
+    let distance = a.abs_diff(b);
+    let cmp = if a < b {
+        Ordering::Less
+    } else {
+        match offset {
+            RangeOffset::Exact(n, s) => {
+                let factor = 10u128.pow(u32::from(scale.abs_diff(s)));
+                if scale < s {
+                    distance.saturating_mul(factor).cmp(&(n as u128))
+                } else {
+                    distance.cmp(&(n as u128).saturating_mul(factor))
+                }
+            }
+            RangeOffset::Float(f) => compare_float_difference(f.0, 0.0, distance, scale).reverse(),
+        }
+    };
+    if subtract { cmp.reverse() } else { cmp }
+}
+
 /// Frame endpoints advance monotonically. Keep exact counts, a signed 192-bit accumulator for
 /// decimal sums, including bounded ROWS frames, and a two-stack window for float sums.
 pub(super) fn compute(
@@ -378,6 +545,7 @@ pub(super) fn compute(
     batch: &RowVector,
     rows: &[u32],
     peers: &[std::ops::Range<usize>],
+    ordering: &[FlatVector],
     out: &mut Column,
 ) -> exn::Result<(), ExecError> {
     let func = w.expr.func;
@@ -400,16 +568,17 @@ pub(super) fn compute(
         }
         return Ok(());
     }
-    let frame = w.expr.frame;
-    let range = frame.is_none_or(|f| f.units == WindowFrameUnits::Range);
-    let lo = frame.map_or(Bound::UnboundedPreceding, |f| f.start);
-    let hi = frame.map_or(Bound::CurrentRow, |f| f.end);
+    let mut bounds = FrameBounds::default();
+    let mut frame = |i, peer: &std::ops::Range<usize>| {
+        bounds.get(w.expr, i, peer, &(0..rows.len()), |_, at| {
+            Ok(ordering[0].get_scalar(rows[at] as usize))
+        })
+    };
     if matches!(func, WindowFunc::FirstValue | WindowFunc::LastValue) {
         let values = w.values.as_ref().unwrap();
         for peer in peers {
             for i in peer.clone() {
-                let a = endpoint(lo, i, peer.start, rows.len(), false, range);
-                let b = endpoint(hi, i, peer.end, rows.len(), true, range);
+                let (a, b) = frame(i, peer)?;
                 let row = (a < b).then(|| {
                     rows[if func == WindowFunc::FirstValue {
                         a
@@ -449,8 +618,7 @@ pub(super) fn compute(
     };
     for peer in peers {
         for i in peer.clone() {
-            let a = endpoint(lo, i, peer.start, rows.len(), false, range);
-            let b = endpoint(hi, i, peer.end, rows.len(), true, range).max(a);
+            let (a, b) = frame(i, peer)?;
             if let Some(compare) = &compare_extremum {
                 while extremum.front().is_some_and(|p| *p < a) {
                     extremum.pop_front();
@@ -604,6 +772,48 @@ fn offset_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_range_compares_extreme_keys_without_wrapping() {
+        use ScalarValue::*;
+        let span = RangeOffset::Exact(u64::MAX.into(), 0);
+        for (lo, hi) in [
+            (Int64(i64::MIN), Int64(i64::MAX)),
+            (UInt64(0), UInt64(u64::MAX)),
+        ] {
+            assert!(compare_offset(&lo, &hi, span, true).is_eq());
+            assert!(compare_offset(&hi, &lo, span, false).is_eq());
+        }
+        let n = 10i128.pow(38) - 1;
+        let lo = Decimal128(-n, 38, 2);
+        let hi = Decimal128(n, 38, 2);
+        assert!(compare_offset(&lo, &hi, RangeOffset::Exact(n, 2), true).is_lt());
+        assert!(compare_offset(&lo, &hi, RangeOffset::Exact(n, 1), true).is_gt());
+        for f in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert!(compare_offset(&Float64(f), &Float64(f), span, true).is_eq());
+        }
+        assert!(
+            compare_offset(
+                &Float32(-0.0),
+                &Float32(0.0),
+                RangeOffset::Exact(0, 0),
+                false
+            )
+            .is_eq()
+        );
+    }
+
+    #[test]
+    fn numeric_range_preserves_binary_extremes_and_cancellation() {
+        let tiny = f64::from_bits(1);
+        assert!(compare_float_difference(tiny, 0.0, 0, 38).is_gt());
+        assert!(compare_float_difference(tiny, 0.0, 1, 38).is_lt());
+        assert!(compare_float_difference(1.0, tiny, 1, 0).is_lt());
+        assert!(compare_float_difference(1.0, -tiny, 1, 0).is_gt());
+        assert!(compare_float_difference(f64::MAX, -f64::MAX, u128::MAX, 38).is_gt());
+        assert!(compare_float_difference(f64::MAX, f64::MAX, 1, 38).is_lt());
+        assert!(compare_float_difference(f64::INFINITY, 0.0, u128::MAX, 0).is_gt());
+    }
 
     #[test]
     fn sliding_numeric_acc_checks_output_decimal_precision_and_float_resets() {

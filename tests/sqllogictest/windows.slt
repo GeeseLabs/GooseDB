@@ -121,8 +121,30 @@ SELECT SUM(v) FILTER (WHERE id=1) OVER () FROM win LIMIT 1
 statement error InvalidSql GROUPS window frames
 SELECT COUNT(*) OVER (ORDER BY k GROUPS CURRENT ROW) FROM win
 
-statement error InvalidSql Offsets in RANGE
-SELECT SUM(v) OVER (ORDER BY k RANGE 1 PRECEDING) FROM win
+query II nosort
+SELECT k, SUM(k) OVER (ORDER BY k RANGE 2 PRECEDING)
+FROM (VALUES (3), (4), (4), (9)) q(k) ORDER BY k
+----
+3 3
+4 11
+4 11
+9 9
+
+query II nosort
+SELECT id, COUNT(*) OVER (ORDER BY CAST(k AS DOUBLE) DESC NULLS FIRST
+                         RANGE BETWEEN 1 PRECEDING AND 0 FOLLOWING)
+FROM (VALUES (1,'-inf'), (2,'-0.0'), (3,'0'), (4,'1'), (5,'inf'),
+             (6,'NaN'), (7,'NaN'), (8,NULL), (9,NULL)) q(id,k) ORDER BY id
+----
+1 1
+2 3
+3 3
+4 1
+5 1
+6 2
+7 2
+8 2
+9 2
 
 statement error
 SELECT SUM(v) OVER (ORDER BY k ROWS UNBOUNDED FOLLOWING) FROM win

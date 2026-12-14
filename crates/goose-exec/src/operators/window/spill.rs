@@ -667,7 +667,14 @@ impl WindowStage<'_> {
 
     fn batch_size(&self, run: &SpillRun) -> usize {
         let row_bytes = run.bytes.div_ceil(run.rows.max(1)).max(16);
-        let cursors = self.exprs.len().saturating_mul(2).saturating_add(8);
+        // Numeric RANGE scans the current key and both frame edges independently.
+        let cursors = self.exprs.iter().fold(8usize, |count, expr| {
+            count.saturating_add(if expr.frame.is_some_and(|f| f.has_range_offset()) {
+                5
+            } else {
+                2
+            })
+        });
         self.config.batch_size.max(1).min(
             self.available()
                 .saturating_div(cursors.saturating_mul(row_bytes).saturating_mul(4))

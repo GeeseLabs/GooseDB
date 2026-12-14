@@ -628,6 +628,106 @@ fn compare_order_keys(ka: &[ScalarValue], kb: &[ScalarValue], exprs: &[SortExpr]
     Ordering::Equal
 }
 
+// Every finite binary64 has at most 309 integer and 1074 fractional decimal
+// digits. Fixed precision therefore gives its exact expansion, including subnormals.
+fn mixed_range_cmp(
+    candidate: &ScalarValue,
+    current: &ScalarValue,
+    offset: &ScalarValue,
+    subtract: bool,
+) -> Ordering {
+    const SCALE: usize = 1074;
+    let mut digits = [0i8; SCALE + 309];
+    for (value, sign) in [
+        (candidate, 1),
+        (current, -1),
+        (offset, if subtract { 1 } else { -1 }),
+    ] {
+        let (text, start) = if let Some((n, scale)) = goose_ir::decimal::coefficient(value) {
+            (n.to_string(), SCALE - scale as usize)
+        } else {
+            let f = match value {
+                ScalarValue::Float32(x) => f64::from(*x),
+                ScalarValue::Float64(x) => *x,
+                _ => unreachable!("numeric RANGE operand"),
+            };
+            if !f.is_finite() {
+                // Offsets are finite, so the boundary keeps the current key's order.
+                return candidate.cmp(current);
+            }
+            (format!("{f:.1074}"), 0)
+        };
+        let sign = if text.starts_with('-') { -sign } else { sign };
+        for (slot, digit) in digits[start..]
+            .iter_mut()
+            .zip(text.bytes().rev().filter(u8::is_ascii_digit))
+        {
+            *slot += sign * (digit - b'0') as i8;
+        }
+    }
+    // Each of the three remaining fractional tails has magnitude below one.
+    let mut prefix = 0;
+    for digit in digits.into_iter().rev() {
+        prefix = 10 * prefix + digit;
+        if prefix.abs() >= 3 {
+            break;
+        }
+    }
+    prefix.cmp(&0)
+}
+
+// Independent row-by-row comparison with an inclusive numeric boundary.
+fn range_cmp(
+    candidate: &ScalarValue,
+    current: &ScalarValue,
+    bound: goose_ir::WindowFrameBound,
+    asc: bool,
+) -> Ordering {
+    use goose_ir::WindowFrameBound as B;
+    use goose_ir::decimal;
+    let reverse = |cmp: Ordering| if asc { cmp } else { cmp.reverse() };
+    let offset = match bound {
+        B::UnboundedPreceding => return Ordering::Greater,
+        B::UnboundedFollowing => return Ordering::Less,
+        B::CurrentRow => return reverse(candidate.cmp(current)),
+        _ => bound.offset().unwrap().scalar(),
+    };
+    let subtract = bound.is_preceding() == asc;
+    if let (Some((a, s)), Some((b, _))) = (
+        decimal::coefficient(candidate),
+        decimal::coefficient(current),
+    ) {
+        let Some((n, t)) = decimal::coefficient(&offset) else {
+            return reverse(mixed_range_cmp(candidate, current, &offset, subtract));
+        };
+        let delta = if subtract { -n } else { n };
+        if let Some(diff) = a.checked_sub(b) {
+            return reverse(decimal::compare(diff, s, delta, t));
+        }
+        // Opposite 38-digit extremes can exceed the signed coefficient range.
+        if s <= t || (a < b) != subtract {
+            return reverse(a.cmp(&b));
+        }
+        let cmp = a
+            .abs_diff(b)
+            .cmp(&(n as u128).saturating_mul(10u128.pow((s - t) as u32)));
+        return reverse(if subtract { cmp.reverse() } else { cmp });
+    }
+    let float = |v: &ScalarValue| match v.cast_to(&DataType::Float64).unwrap() {
+        ScalarValue::Float64(x) => x,
+        _ => unreachable!(),
+    };
+    let ScalarValue::Float64(n) = offset else {
+        return reverse(mixed_range_cmp(candidate, current, &offset, subtract));
+    };
+    let target = float(current) + if subtract { -n } else { n };
+    reverse(
+        candidate
+            .sql_partial_cmp(&ScalarValue::Float64(target))
+            .unwrap(),
+    )
+}
+
 fn oracle_windows(
     ctx: &SessionContext,
     rows: Vec<Vec<ScalarValue>>,
@@ -703,23 +803,29 @@ fn oracle_windows(
                         B::CurrentRow => 0,
                         B::Preceding(n) => -i128::from(n),
                         B::Following(n) => i128::from(n),
+                        B::RangePreceding(_) | B::RangeFollowing(_) => unreachable!("ROWS only"),
                         B::UnboundedPreceding => i128::MIN,
                         B::UnboundedFollowing => i128::MAX,
                     };
                     let start = w.frame.map_or(B::UnboundedPreceding, |f| f.start);
                     let end = w.frame.map_or(B::CurrentRow, |f| f.end);
                     for (j, (key_j, id_j)) in sorted.iter().enumerate() {
-                        let distance = if w.frame.is_some_and(|f| f.units == WindowFrameUnits::Rows)
-                        {
-                            j as i128 - i as i128
-                        } else {
-                            match compare_order_keys(key_j, key, &w.order_by) {
-                                Ordering::Less => -1,
-                                Ordering::Equal => 0,
-                                Ordering::Greater => 1,
+                        let included = if w.frame.is_some_and(|f| f.has_range_offset()) {
+                            let (v, k) = (&key_j[0], &key[0]);
+                            if v.is_null() || k.is_null() {
+                                v.is_null() && k.is_null()
+                            } else {
+                                let cmp = |b| range_cmp(v, k, b, w.order_by[0].asc);
+                                cmp(start).is_ge() && cmp(end).is_le()
                             }
+                        } else if w.frame.is_some_and(|f| f.units == WindowFrameUnits::Rows) {
+                            (delta(start)..=delta(end)).contains(&(j as i128 - i as i128))
+                        } else {
+                            let ord = compare_order_keys(key_j, key, &w.order_by);
+                            (start == B::UnboundedPreceding || ord.is_ge())
+                                && (end == B::UnboundedFollowing || ord.is_le())
                         };
-                        if distance >= delta(start) && distance <= delta(end) {
+                        if included {
                             frame_rows.push(rows[*id_j].clone());
                         }
                     }
