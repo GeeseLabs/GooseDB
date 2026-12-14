@@ -28,6 +28,61 @@ pub(super) struct BoundSlot {
     data_type: DataType,
 }
 
+#[stacksafe::stacksafe]
+pub(super) fn collect_decimal_compute_slots(
+    expr: &Expr,
+    schema: &Schema,
+    in_decimal_compute: bool,
+    out: &mut Vec<(usize, u8)>,
+) {
+    if let Expr::Column {
+        id,
+        qualifier,
+        name,
+        ..
+    } = expr
+    {
+        if in_decimal_compute
+            && let Some(slot) = schema.resolve_column(*id, qualifier.as_deref(), name)
+            && let DataType::Decimal(p, _) = schema.field(slot).data_type
+        {
+            out.push((slot, p));
+        }
+        return;
+    }
+    let touches_decimal = matches!(expr.get_type(), DataType::Decimal(..));
+    let node_is_compute = match expr {
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } => {
+            !op.is_comparison()
+                && !op.is_distinct_comparison()
+                && !op.is_logical()
+                && (touches_decimal
+                    || matches!(left.get_type(), DataType::Decimal(..))
+                    || matches!(right.get_type(), DataType::Decimal(..)))
+        }
+        Expr::UnaryExpr { expr: inner, .. } => {
+            touches_decimal || matches!(inner.get_type(), DataType::Decimal(..))
+        }
+        Expr::Cast { expr: inner, .. } | Expr::TryCast { expr: inner, .. } => {
+            touches_decimal || matches!(inner.get_type(), DataType::Decimal(..))
+        }
+        Expr::ScalarFunction { args, .. } => {
+            touches_decimal
+                || args
+                    .iter()
+                    .any(|a| matches!(a.get_type(), DataType::Decimal(..)))
+        }
+        _ => false,
+    };
+    let next_in_compute = in_decimal_compute || node_is_compute;
+    expr.any_child(|child| {
+        collect_decimal_compute_slots(child, schema, next_in_compute, out);
+        false
+    });
+}
+
 fn can_widen_same_family_losslessly(from: &DataType, to: &DataType) -> bool {
     if from == to {
         return true;
@@ -658,7 +713,170 @@ pub(super) fn validate_inputs(
     Ok(())
 }
 
+fn physical_type_compatible(col: &Vector, expected: &DataType) -> bool {
+    if col.data_type() == *expected {
+        return true;
+    }
+    matches!(expected, DataType::Decimal(1..=18, _))
+        && match col {
+            Vector::Flat(FlatVector::Int64 { .. }) => true,
+            Vector::Constant(c) => matches!(
+                c.value,
+                ScalarValue::Int64(_) | ScalarValue::Null(DataType::Int64)
+            ),
+            Vector::Dictionary(d) => {
+                matches!(d.values.as_ref(), Vector::Flat(FlatVector::Int64 { .. }))
+            }
+            _ => false,
+        }
+}
+
+#[stacksafe::stacksafe]
+fn decimal_entry_within_precision(
+    col: &Vector,
+    idx: usize,
+    precision: u8,
+    limit128: u128,
+    limit64: Option<u64>,
+) -> bool {
+    match col {
+        Vector::Flat(FlatVector::Decimal128 { values, nulls, .. }) => {
+            let vals = values.as_slice();
+            idx < vals.len()
+                && (nulls.as_ref().is_some_and(|n| !n.is_set(idx))
+                    || vals[idx].unsigned_abs() < limit128)
+        }
+        Vector::Flat(FlatVector::Int64 { values, nulls }) if limit64.is_some() => {
+            let Some(limit64) = limit64 else {
+                return false;
+            };
+            let vals = values.as_slice();
+            idx < vals.len()
+                && (nulls.as_ref().is_some_and(|n| !n.is_set(idx))
+                    || vals[idx].unsigned_abs() < limit64)
+        }
+        Vector::Constant(c) => match c.value {
+            ScalarValue::Decimal128(v, ..) => v.unsigned_abs() < limit128,
+            ScalarValue::Int64(v) => limit64.is_some_and(|limit| v.unsigned_abs() < limit),
+            ScalarValue::Null(_) => true,
+            _ => false,
+        },
+        Vector::Dictionary(d) => {
+            if d.nulls.as_ref().is_some_and(|n| !n.is_set(idx)) {
+                return true;
+            }
+            let Some(&code) = d.indices.as_slice().get(idx) else {
+                return false;
+            };
+            decimal_entry_within_precision(
+                d.values.as_ref(),
+                code as usize,
+                precision,
+                limit128,
+                limit64,
+            )
+        }
+        _ => true,
+    }
+}
+
+#[stacksafe::stacksafe]
+fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
+    let limit128 = 10_u128.pow(u32::from(precision));
+    let limit64 = (1..=18)
+        .contains(&precision)
+        .then(|| 10_u64.pow(u32::from(precision)));
+    match col {
+        Vector::Flat(FlatVector::Decimal128 { values, nulls, .. }) => {
+            values.as_slice().iter().enumerate().all(|(i, &v)| {
+                nulls.as_ref().is_some_and(|n| !n.is_set(i)) || v.unsigned_abs() < limit128
+            })
+        }
+        Vector::Flat(FlatVector::Int64 { values, nulls }) if limit64.is_some() => {
+            let Some(limit64) = limit64 else {
+                return false;
+            };
+            values.as_slice().iter().enumerate().all(|(i, &v)| {
+                nulls.as_ref().is_some_and(|n| !n.is_set(i)) || v.unsigned_abs() < limit64
+            })
+        }
+        Vector::Constant(c) => match c.value {
+            ScalarValue::Decimal128(v, ..) => v.unsigned_abs() < limit128,
+            ScalarValue::Int64(v) => limit64.is_some_and(|limit| v.unsigned_abs() < limit),
+            ScalarValue::Null(_) => true,
+            _ => false,
+        },
+        Vector::Dictionary(d) => {
+            if d.values.len() <= d.indices.len()
+                && !matches!(d.values.as_ref(), Vector::Dictionary(_))
+            {
+                return decimal_column_within_precision(d.values.as_ref(), precision);
+            }
+            d.indices.as_slice().iter().enumerate().all(|(row, &code)| {
+                if d.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
+                    return true;
+                }
+                decimal_entry_within_precision(
+                    d.values.as_ref(),
+                    code as usize,
+                    precision,
+                    limit128,
+                    limit64,
+                )
+            })
+        }
+        _ => true,
+    }
+}
+
+/// Checks whether every decimal column feeding decimal computation in `expr`
+/// satisfies its declared schema precision in `batch`.
+pub(crate) fn expr_decimal_inputs_in_contract(expr: &Expr, batch: &RowVector) -> bool {
+    let mut slots = Vec::new();
+    collect_decimal_compute_slots(expr, &batch.schema, false, &mut slots);
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+        .into_iter()
+        .all(|(slot, p)| decimal_column_within_precision(&batch.columns[slot], p))
+}
+
 impl CompiledProgram {
+    /// Checks referenced input layout and, when decimal arithmetic relied on
+    /// precision-based infallibility, verifies referenced decimal coefficients
+    /// are within contract (falling back to interpreted evaluation otherwise).
+    pub(crate) fn matches_batch_schema(&self, batch: &RowVector) -> bool {
+        if batch.columns.len() != self.input_schema.len()
+            || batch.schema.fields.len() != self.input_schema.len()
+        {
+            return false;
+        }
+        let same = Arc::ptr_eq(&batch.schema, &self.input_schema)
+            || batch
+                .schema
+                .fields
+                .iter()
+                .zip(&self.input_schema.fields)
+                .all(|(a, b)| {
+                    a.id == b.id
+                        && a.name == b.name
+                        && a.qualifier == b.qualifier
+                        && a.data_type == b.data_type
+                });
+        self.bound_slots.iter().all(|b| {
+            (same
+                || (batch
+                    .schema
+                    .resolve_column(b.id, b.qualifier.as_deref(), &b.name)
+                    == Some(b.slot)
+                    && batch.schema.field(b.slot).data_type == b.data_type))
+                && physical_type_compatible(&batch.columns[b.slot], &b.data_type)
+        }) && self
+            .decimal_bound_slots
+            .iter()
+            .all(|&(slot, p)| decimal_column_within_precision(&batch.columns[slot], p))
+    }
+
     pub(super) fn validate_batch(&self, batch: &RowVector) -> exn::Result<(), ExecError> {
         let schema = &batch.schema;
         if schema.fields.len() != self.input_schema.len()

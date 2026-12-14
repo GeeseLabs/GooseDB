@@ -532,3 +532,135 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
     );
     let _ = std::fs::remove_dir_all(&spill_dir);
 }
+
+#[test]
+fn raw_spill_rebinds_compiled_group_exprs_when_column_names_collide() {
+    use goose_ir::AggFunc;
+    use goose_ir::Expr;
+    use goose_ir::lit;
+    use goose_vector::FlatVector;
+    use goose_vector::MemoryTableSource;
+    use goose_vector::RowVector;
+    use goose_vector::TableSource;
+    use goose_vector::Vector;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("value_0", DataType::Int64, false),
+        Field::new("value_1", DataType::Int64, false),
+    ]));
+    // Separate input into multiple batches so bounded-memory raw spill exercises
+    // both serial replay and multi-batch parallel replay + repartitioning, while
+    // keeping value_0=1 with values 10 and 20 for the exact key-collision check.
+    let mut batches = Vec::new();
+    for chunk in 0..4i64 {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        if chunk == 0 {
+            v0.extend([1i64, 1i64]);
+            v1.extend([10i64, 20i64]);
+        }
+        let start = 2 + chunk * 100;
+        let end = start + 100;
+        for g in start..end {
+            for j in 0..4i64 {
+                v0.push(g);
+                v1.push(g * 10 + j);
+            }
+        }
+        batches.push(
+            RowVector::new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                        values: goose_vector::AlignedBuffer::from_slice(&v0),
+                        nulls: None,
+                    })),
+                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                        values: goose_vector::AlignedBuffer::from_slice(&v1),
+                        nulls: None,
+                    })),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let mut catalog = HashMap::new();
+    catalog.insert(
+        "t".to_string(),
+        Arc::new(MemoryTableSource::new(
+            "t",
+            schema.as_ref().clone(),
+            batches,
+        )) as Arc<dyn TableSource>,
+    );
+
+    let median_expr = Expr::Aggregate {
+        func: AggFunc::Median,
+        args: vec![col("value_1")],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Float64,
+    };
+    let out_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("med", DataType::Float64, true),
+    ]);
+    let plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("t", schema.as_ref().clone()),
+        }),
+        group_exprs: vec![col("value_0").add(lit(1i64))],
+        aggr_exprs: vec![median_expr],
+        mode: HashAggMode::Single,
+        default_groups: vec![],
+        default_key_positions: vec![],
+        schema: out_schema,
+    };
+
+    let collect_sorted = |ctx: &ExecutionContext<'_>| {
+        let (out, profile) = crate::execute_physical_plan(&plan, ctx).unwrap();
+        let mut rows = Vec::new();
+        for b in &out {
+            for r in b.active_indices() {
+                rows.push(b.get_row(r));
+            }
+        }
+        rows.sort();
+        (rows, profile.aggregate_spilled_bytes())
+    };
+
+    let baseline_cfg = ExecutionConfig::default().with_num_drivers(1);
+    let baseline_ctx = ExecutionContext::local(&baseline_cfg, &catalog);
+    let (expected, _) = collect_sorted(&baseline_ctx);
+    assert_eq!(
+        expected[0],
+        vec![ScalarValue::Int64(2), ScalarValue::Float64(15.0)]
+    );
+
+    let spill_dir = std::env::temp_dir().join(format!(
+        "goose_raw_spill_group_rebind_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&spill_dir);
+    for drivers in [1usize, 4] {
+        let cfg = ExecutionConfig {
+            num_drivers: drivers,
+            memory_limit_bytes: Some(64 * 1024),
+            ..Default::default()
+        };
+        let mut ctx = ExecutionContext::local(&cfg, &catalog);
+        ctx.memory_pool = Some(crate::memory_pool::MemoryPool::new(64 * 1024));
+        ctx.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(&spill_dir)));
+        let (actual, spilled_bytes) = collect_sorted(&ctx);
+        assert!(
+            spilled_bytes > 0,
+            "expected raw spill to trigger for drivers={drivers}"
+        );
+        assert_eq!(
+            actual, expected,
+            "raw spill with colliding value_0 column names mismatched for drivers={drivers}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}

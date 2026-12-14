@@ -27,6 +27,7 @@ use crate::error::VectorError;
 use crate::kernels::arith::Coefficients;
 use crate::kernels::arith::flatten_dictionary;
 use crate::kernels::cast::cast_vector_with_active;
+use crate::vector::DictionaryVector;
 use crate::vector::FlatVector;
 use crate::vector::StringView;
 use crate::vector::Vector;
@@ -48,6 +49,14 @@ pub fn select_boolean(
         || matches!(input, Vector::Constant(c) if c.value.is_null())
     {
         return Ok(SelectivityVector::empty(input.len()));
+    }
+    if let Vector::Dictionary(d) = input
+        && d.values.data_type() == DataType::Boolean
+        && !d.values.is_empty()
+        && d.values.len() <= rows.active_count()
+    {
+        let selected = select_boolean(&d.values, expected, None)?;
+        return Ok(map_dictionary_selection(d, rows.as_bitmap(), &selected));
     }
     let Some(input) = input.downcast::<crate::BooleanType>() else {
         exn::bail!(VectorError::type_mismatch(format!(
@@ -268,6 +277,54 @@ pub fn eval_cmp_selection_with_active(
     Ok(SelectivityVector::from_bitmap(selected))
 }
 
+fn map_dictionary_bits(d: &DictionaryVector, active: Option<&Bitmap>, bits: &Bitmap) -> Bitmap {
+    let indices = d.indices.as_slice();
+    eval_masked_words(
+        indices.len(),
+        active,
+        d.nulls.as_ref(),
+        true,
+        |start, _, mask| {
+            eval_sparse_mask_bits(mask, |bit| bits.is_set(indices[start + bit] as usize))
+        },
+    )
+}
+
+fn map_dictionary_selection(
+    d: &DictionaryVector,
+    active: Option<&Bitmap>,
+    selected: &SelectivityVector,
+) -> SelectivityVector {
+    let len = d.indices.len();
+    if selected.is_empty_selection() {
+        return SelectivityVector::empty(len);
+    }
+    match selected.as_bitmap() {
+        None => combine_nulls(active, d.nulls.as_ref()).map_or_else(
+            || SelectivityVector::all(len),
+            SelectivityVector::from_bitmap,
+        ),
+        Some(bits) => SelectivityVector::from_bitmap(map_dictionary_bits(d, active, bits)),
+    }
+}
+
+// Fixed-point and wide integer/float comparisons read the original operands directly.
+fn comparison_codes(
+    d: &DictionaryVector,
+    active: Option<&Bitmap>,
+    target: &DataType,
+    exact_float_mix: bool,
+) -> Option<Bitmap> {
+    if exact_float_mix
+        || matches!(target, DataType::Decimal(..))
+        || d.values.data_type().widens_to(target)
+    {
+        None
+    } else {
+        Some(d.active_codes(active).1)
+    }
+}
+
 /// Fused single-pass `vec BETWEEN low AND high` selection evaluation using 64-bit word loops
 /// and active-word short-circuiting.
 pub fn eval_between_selection(
@@ -384,6 +441,18 @@ pub fn eval_between_selection(
         );
 
     if !is_fast_prim {
+        if let Vector::Dictionary(d) = vec
+            && !d.values.is_empty()
+            && d.values.len() <= active.map_or(len, SelectivityVector::active_count)
+            && d.values.data_type() == dt
+            && low.data_type() == dt
+            && high.data_type() == dt
+        {
+            let mask = active.and_then(SelectivityVector::as_bitmap);
+            if let Ok(selected) = eval_between_selection(&d.values, low, high, None) {
+                return Ok(map_dictionary_selection(d, mask, &selected));
+            }
+        }
         let s1 = eval_cmp_selection_with_active(
             vec,
             BinaryOp::GtEq,
@@ -403,6 +472,28 @@ pub fn eval_between_selection(
 
     let lo_cast = lo_norm.cast_to(&dt).map_err(VectorError::from)?;
     let hi_cast = hi_norm.cast_to(&dt).map_err(VectorError::from)?;
+    if let Vector::Dictionary(d) = vec
+        && !d.values.is_empty()
+        && d.values.len() <= active.map_or(len, SelectivityVector::active_count)
+    {
+        let mask = active.and_then(SelectivityVector::as_bitmap);
+        let codes = comparison_codes(d, mask, &dt, false).map(SelectivityVector::from_bitmap);
+        // Mixed-type constant backing must follow the same checked casts as a flat column.
+        let flat;
+        let values = if let Vector::Constant(c) = d.values.as_ref()
+            && !c.value.is_null()
+            && c.value.data_type() != dt
+        {
+            flat = Vector::Flat(d.values.try_to_flat()?);
+            &flat
+        } else {
+            d.values.as_ref()
+        };
+        if let Ok(selected) = eval_between_selection(values, &lo_cast, &hi_cast, codes.as_ref()) {
+            return Ok(map_dictionary_selection(d, mask, &selected));
+        }
+        // Retry in row order so the first failing input determines the error.
+    }
     let flat_holder;
     let casted_holder;
     let v_flat = if vec.data_type() == dt {
@@ -649,6 +740,62 @@ fn eval_cmp_bitmaps_inner(
     let lhs_type = lhs.data_type();
     let rhs_type = rhs_eff.data_type();
     let exact_float_mix = lhs_type.is_wide_integer_float_pair(&rhs_type);
+    let dictionary = match (lhs, rhs_eff) {
+        (Vector::Dictionary(d), Vector::Constant(c)) => Some((d, c, op)),
+        (Vector::Constant(c), Vector::Dictionary(d)) => {
+            op.flip_comparison().map(|flipped| (d, c, flipped))
+        }
+        _ => None,
+    };
+    if let Some((d, c, effective_op)) = dictionary {
+        if c.value.is_null() {
+            if exact_float_mix
+                || matches!(dt, DataType::Decimal(..))
+                || d.values.data_type().widens_to(&dt)
+            {
+                return Ok((Bitmap::new_all_unset(len), Some(Bitmap::new_all_unset(len))));
+            }
+        } else {
+            let n = d.values.len();
+            if n > 0 && n <= active_bm.map_or(len, Bitmap::count_ones) {
+                let codes = comparison_codes(d, active_bm, &dt, exact_float_mix);
+                let constant = Vector::new_constant(c.value.clone(), n);
+                // On a cast error, fall through to report the first failure in input order.
+                if let Ok((bits, nulls)) = eval_cmp_bitmaps_inner(
+                    &d.values,
+                    effective_op,
+                    &constant,
+                    codes.as_ref(),
+                    fuse_nulls_and_active,
+                ) {
+                    if fuse_nulls_and_active {
+                        let matches = match nulls {
+                            Some(valid) => bits.bitwise_and(&valid),
+                            None => bits,
+                        };
+                        let out = if !matches.any_set() {
+                            Bitmap::new_all_unset(len)
+                        } else if matches.all_set() {
+                            combine_nulls(active_bm, d.nulls.as_ref())
+                                .unwrap_or_else(|| Bitmap::new_all_set(len))
+                        } else {
+                            map_dictionary_bits(d, active_bm, &matches)
+                        };
+                        return Ok((out, None));
+                    }
+                    let out = map_dictionary_bits(d, active_bm, &bits);
+                    let valid = match nulls {
+                        Some(valid) => {
+                            let mapped = map_dictionary_bits(d, active_bm, &valid);
+                            (!mapped.all_set()).then_some(mapped)
+                        }
+                        None => d.nulls.clone(),
+                    };
+                    return Ok((out, valid));
+                }
+            }
+        }
+    }
     if matches!(dt, DataType::Decimal(..)) || exact_float_mix {
         let lhs = flatten_dictionary(lhs)?;
         let rhs = flatten_dictionary(rhs_eff)?;
@@ -1240,3 +1387,212 @@ pub fn eval_is_null(vec: &Vector, negated: bool) -> Vector {
 
 #[cfg(test)]
 mod typed_comparison_tests;
+
+#[cfg(test)]
+mod dictionary_tests {
+    use super::*;
+    use crate::AlignedBuffer;
+
+    fn dictionary(values: Vector) -> Vector {
+        Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0, 1, 2, 3, u32::MAX, 1, 0, 2]),
+            values: values.into(),
+            nulls: Some(Bitmap::from_bools(&[
+                true, true, true, true, false, true, true, true,
+            ])),
+        })
+    }
+
+    fn masks() -> [SelectivityVector; 2] {
+        [
+            [true, false, true, true, true, true, false, false],
+            [false, true, false, false, true, false, false, false],
+        ]
+        .map(|bits| SelectivityVector::from_bitmap(Bitmap::from_bools(&bits)))
+    }
+
+    #[test]
+    fn boolean_dictionary_matches_flat() {
+        let mixed = dictionary(
+            Vector::from_scalars(
+                &DataType::Boolean,
+                &[
+                    true.into(),
+                    false.into(),
+                    ScalarValue::Null(DataType::Boolean),
+                    true.into(),
+                ],
+            )
+            .unwrap(),
+        );
+        let [masked, sparse] = masks();
+        for input in [
+            dictionary(Vector::new_constant(true.into(), 4)),
+            dictionary(Vector::new_constant(false.into(), 4)),
+            mixed.clone(),
+            dictionary(mixed),
+        ] {
+            let flat = Vector::Flat(input.to_flat());
+            for active in [None, Some(&masked), Some(&sparse)] {
+                for expected in [false, true] {
+                    assert_eq!(
+                        select_boolean(&input, expected, active).unwrap(),
+                        select_boolean(&flat, expected, active).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn comparisons_and_between_match_flat() {
+        use ScalarValue::*;
+
+        let variant = |s| Variant(goose_ir::variant::parse_json(s).unwrap());
+        let dec = |n| Decimal128(n, 8, 2);
+        let [masked, sparse] = masks();
+        for [a, b, c] in [
+            ["a".into(), "b".into(), "long string value".into()],
+            [Int32(1), Int32(2), Int32(3)],
+            [Int64(-1), Int64(0), Int64(i64::MAX)],
+            [dec(10), dec(20), dec(30)],
+            [Float64(-0.0), Float64(0.0), Float64(f64::NAN)],
+            [Date32(0), Date32(1), Date32(2)],
+            [Boolean(false), Boolean(true), Boolean(false)],
+            [variant("1"), variant("2"), variant("3")],
+        ] {
+            let dt = a.data_type();
+            let values = [a, b.clone(), c.clone(), Null(dt.clone())];
+            let input = dictionary(Vector::from_scalars(&dt, &values).unwrap());
+            let flat = Vector::Flat(input.to_flat());
+            for active in [None, Some(&masked), Some(&sparse)] {
+                assert_eq!(
+                    eval_between_selection(&input, &b, &c, active).unwrap(),
+                    eval_between_selection(&flat, &b, &c, active).unwrap(),
+                    "{dt:?} {active:?}"
+                );
+                for bound in &values[1..] {
+                    let k = Vector::new_constant(bound.clone(), input.len());
+                    for (l, r, fl, fr) in [(&input, &k, &flat, &k), (&k, &input, &k, &flat)] {
+                        for op in [
+                            BinaryOp::Eq,
+                            BinaryOp::NotEq,
+                            BinaryOp::Lt,
+                            BinaryOp::LtEq,
+                            BinaryOp::Gt,
+                            BinaryOp::GtEq,
+                        ] {
+                            assert_eq!(
+                                eval_cmp_selection_with_active(l, op, r, active).unwrap(),
+                                eval_cmp_selection_with_active(fl, op, fr, active).unwrap(),
+                                "{dt:?} {op:?} {active:?}"
+                            );
+                            let mask = active.and_then(SelectivityVector::as_bitmap);
+                            assert_eq!(
+                                eval_comparison_with_active(l, op, r, mask).unwrap(),
+                                eval_comparison_with_active(fl, op, fr, mask).unwrap(),
+                                "{dt:?} {op:?} {active:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn casts_only_visit_referenced_active_codes() {
+        use ScalarValue::*;
+
+        for (entries, bound) in [
+            (["2025-01-01".into(), "not-a-date".into()], Date32(20089)),
+            ([Date32(0), Date32(i32::MAX)], TimestampMicros(0)),
+        ] {
+            let input = Vector::Dictionary(DictionaryVector {
+                indices: AlignedBuffer::from_slice(&[0, 0, 1, 1]),
+                values: Vector::from_scalars(&entries[0].data_type(), &entries)
+                    .unwrap()
+                    .into(),
+                nulls: Some(Bitmap::from_bools(&[true, true, false, true])),
+            });
+            let mask =
+                SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, true, false]));
+            for (v, active) in [(&input.slice(0, 2), None), (&input, Some(&mask))] {
+                let k = Vector::new_constant(bound.clone(), v.len());
+                for (l, r) in [(v, &k), (&k, v)] {
+                    let rows = active.and_then(SelectivityVector::as_bitmap);
+                    let result = eval_comparison_with_active(l, BinaryOp::Eq, r, rows).unwrap();
+                    assert_eq!(
+                        select_boolean(&result, true, None).unwrap().to_indices(),
+                        [0, 1]
+                    );
+                    assert_eq!(
+                        eval_cmp_selection_with_active(l, BinaryOp::Eq, r, active)
+                            .unwrap()
+                            .to_indices(),
+                        [0, 1]
+                    );
+                }
+                assert_eq!(
+                    eval_between_selection(v, &bound, &bound, active)
+                        .unwrap()
+                        .to_indices(),
+                    [0, 1]
+                );
+            }
+            let k = Vector::new_constant(bound.clone(), input.len());
+            assert!(eval_cmp_selection(&input, BinaryOp::Eq, &k).is_err());
+            assert!(eval_between_selection(&input, &bound, &bound, None).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_dictionary_checks_types_before_null_shortcuts() {
+        let input = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[u32::MAX]),
+            values: Vector::new_null(DataType::Int32, 0).into(),
+            nulls: Some(Bitmap::new_all_unset(1)),
+        });
+        let k = Vector::new_null(DataType::Boolean, 1);
+        assert!(eval_cmp_selection(&input, BinaryOp::Eq, &k).is_err());
+        assert!(eval_cmp_selection(&k, BinaryOp::Eq, &input).is_err());
+        assert!(eval_between_selection(&input, &false.into(), &true.into(), None).is_err());
+    }
+
+    #[test]
+    fn dictionary_null_comparison_preserves_fallible_conversion_errors() {
+        let bad = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0, 0]),
+            values: Vector::from_scalars(&DataType::Utf8, &["bad-date".into()])
+                .unwrap()
+                .into(),
+            nulls: None,
+        });
+        let null_date = Vector::new_null(DataType::Date32, 2);
+        for (l, r) in [(&bad, &null_date), (&null_date, &bad)] {
+            assert!(eval_cmp_selection_with_active(l, BinaryOp::Eq, r, None).is_err());
+            assert!(eval_comparison_with_active(l, BinaryOp::Eq, r, None).is_err());
+        }
+    }
+
+    #[test]
+    fn dictionary_between_validates_checked_bound_conversions() {
+        use ScalarValue::*;
+
+        let const_ts = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0, 0]),
+            values: Vector::new_constant(TimestampMicros(0), 1).into(),
+            nulls: None,
+        });
+        assert!(eval_between_selection(&const_ts, &Date32(0), &Date32(i32::MAX), None).is_err());
+
+        let all_null_ts = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0, 0]),
+            values: Vector::from_scalars(&DataType::TimestampMicros, &[TimestampMicros(0)])
+                .unwrap()
+                .into(),
+            nulls: Some(Bitmap::new_all_unset(2)),
+        });
+        assert!(eval_between_selection(&all_null_ts, &Date32(0), &Date32(i32::MAX), None).is_err());
+    }
+}

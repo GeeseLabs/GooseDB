@@ -199,9 +199,13 @@ pub(super) fn apply(
         };
         for step in steps {
             match step {
-                StreamStep::Filter { op, .. } => rewrite(&mut op.predicate),
+                StreamStep::Filter { op, .. } => {
+                    rewrite(&mut op.predicate);
+                    op.recompile(&schema);
+                }
                 StreamStep::Project { op, .. } => {
                     op.exprs.iter_mut().for_each(&mut rewrite);
+                    op.recompile(&schema);
                     break;
                 }
                 _ => {}
@@ -211,7 +215,9 @@ pub(super) fn apply(
             && let PipelineSinkKind::HashAgg(agg, _)
             | PipelineSinkKind::HashAggStreamingPartial(agg, _) = sink
         {
-            Arc::make_mut(agg).rewrite_inputs(rewrite);
+            let agg = Arc::make_mut(agg);
+            agg.rewrite_inputs(rewrite);
+            agg.recompile_inputs(&schema);
         }
         *output_schema = Arc::new(schema);
     }

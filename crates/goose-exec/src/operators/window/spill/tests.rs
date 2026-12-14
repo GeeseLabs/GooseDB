@@ -1295,11 +1295,7 @@ fn fused_post_filter_matches_exact_rows_and_preserves_metrics_in_memory_and_spil
         ..ExecutionConfig::default().with_num_drivers(2)
     };
     let baseline = execute_batches(&batches, &input, &exprs, None, &schema, &config).unwrap();
-    let expected_filter = FilterOp {
-        predicate: pred.clone(),
-        compaction_threshold: 0.5,
-        metrics: OperatorMetrics::new_arc(),
-    };
+    let expected_filter = FilterOp::new(pred.clone(), 0.5, OperatorMetrics::new_arc());
     assert!(expected_filter.can_filter_final_groups(&schema));
     let mut expected_batches = Vec::new();
     for b in baseline {
@@ -1313,11 +1309,7 @@ fn fused_post_filter_matches_exact_rows_and_preserves_metrics_in_memory_and_spil
 
     // 1. In-memory fused post_filter.
     let win_metrics = OperatorMetrics::new_arc();
-    let filter_op = FilterOp {
-        predicate: pred.clone(),
-        compaction_threshold: 0.5,
-        metrics: OperatorMetrics::new_arc(),
-    };
+    let filter_op = FilterOp::new(pred.clone(), 0.5, OperatorMetrics::new_arc());
     let mut buf = SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "in");
     for b in &batches {
         buf.push(b.clone()).unwrap();
@@ -1355,11 +1347,7 @@ fn fused_post_filter_matches_exact_rows_and_preserves_metrics_in_memory_and_spil
     let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
     let pool = MemoryPool::new(64 * 1024);
     let win_metrics_spill = OperatorMetrics::new_arc();
-    let filter_op_spill = FilterOp {
-        predicate: pred,
-        compaction_threshold: 0.5,
-        metrics: OperatorMetrics::new_arc(),
-    };
+    let filter_op_spill = FilterOp::new(pred, 0.5, OperatorMetrics::new_arc());
     let mut buf = SpillableBatchBuffer::new(
         Some(pool.clone()),
         Some(runtime.clone()),

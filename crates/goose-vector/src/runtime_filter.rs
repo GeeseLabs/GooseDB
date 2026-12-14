@@ -39,6 +39,7 @@ use crate::FlatVector;
 use crate::MutableBuffer;
 use crate::SelectivityVector;
 use crate::Vector;
+use crate::bitmap::combine_nulls;
 
 // Exact keys improve pruning, but their total budget is bounded relative to a Bloom-only filter.
 const EXACT_FILTER_BUDGET_MULTIPLIER: usize = 4;
@@ -727,7 +728,6 @@ impl RuntimeFilter {
         }
 
         let active_bm = active.and_then(|s| s.as_bitmap());
-        let flat_holder;
         let flat = match vec {
             Vector::Flat(f) => f,
             Vector::Constant(c) => {
@@ -740,9 +740,53 @@ impl RuntimeFilter {
                     SelectivityVector::all(len)
                 };
             }
-            Vector::Dictionary(_) => {
-                flat_holder = vec.to_flat();
-                &flat_holder
+            Vector::Dictionary(dict) => {
+                if dict.values.is_empty() {
+                    return SelectivityVector::empty(len);
+                }
+                let indices = dict.indices.as_slice();
+                let valid = dict.nulls.as_ref();
+                let active_rows = active.map_or(len, SelectivityVector::active_count);
+                if dict.values.len() > active_rows {
+                    if let RuntimeFilterKind::Utf8 { min, max, bloom } = &self.kind
+                        && let Some(utf8) = dict.values.downcast::<crate::Utf8Type>()
+                    {
+                        return SelectivityVector::from_bitmap(eval_words_with_masks(
+                            len,
+                            active_bm,
+                            valid,
+                            |i| {
+                                utf8.get(indices[i] as usize).is_some_and(|s| {
+                                    s >= min.as_str()
+                                        && s <= max.as_str()
+                                        && bloom.might_contain_hash(hash_bytes(s.as_bytes()))
+                                })
+                            },
+                        ));
+                    }
+                    return SelectivityVector::from_bitmap(eval_words_with_masks(
+                        len,
+                        active_bm,
+                        valid,
+                        |i| self.scalar_might_match(&dict.values.get_scalar(indices[i] as usize)),
+                    ));
+                }
+                let selected = self.eval_on_vector(&dict.values, None);
+                if selected.is_empty_selection() {
+                    return SelectivityVector::empty(len);
+                }
+                let Some(matches) = selected.as_bitmap() else {
+                    return combine_nulls(active_bm, valid).map_or_else(
+                        || SelectivityVector::all(len),
+                        SelectivityVector::from_bitmap,
+                    );
+                };
+                return SelectivityVector::from_bitmap(eval_words_with_masks(
+                    len,
+                    active_bm,
+                    valid,
+                    |i| matches.is_set(indices[i] as usize),
+                ));
             }
         };
 
@@ -1038,6 +1082,69 @@ fn eval_words_with_masks(
 #[cfg(test)]
 mod domain_tests {
     use super::*;
+
+    #[test]
+    fn dictionary_filters_match_flat_for_dense_and_sparse_rows() {
+        use ScalarValue::*;
+
+        let range = RuntimeFilter {
+            kind: RuntimeFilterKind::Range {
+                min: Int32(2),
+                max: Int32(3),
+            },
+            ..RuntimeFilter::empty("k")
+        };
+        let ints = [Int32(1), Int32(3), Null(DataType::Int32)];
+        let decimal = DataType::Decimal(8, 2);
+        let cases = [
+            (RuntimeFilter::from_i32_keys("k", &[1]), ints.clone()),
+            (
+                RuntimeFilter::from_i64_keys("k", &[3]),
+                [Int64(1), Int64(3), Null(DataType::Int64)],
+            ),
+            (
+                RuntimeFilter::from_int_domain("k", &decimal, 1, 2, None, 0.5).unwrap(),
+                [Decimal128(1, 8, 2), Decimal128(3, 8, 2), Null(decimal)],
+            ),
+            (
+                RuntimeFilter::from_str_keys("k", ["a"].into_iter()),
+                ["a".into(), "z".into(), Null(DataType::Utf8)],
+            ),
+            (range, ints.clone()),
+            (RuntimeFilter::empty("k"), ints.clone()),
+            (RuntimeFilter::from_i32_range("k", 5, 6, 0.0), ints),
+            (
+                RuntimeFilter::from_i32_range("k", 1, 3, 1.0),
+                [Int32(1), Int32(2), Int32(3)],
+            ),
+        ];
+        let dict = |values: Vector| {
+            Vector::Dictionary(crate::DictionaryVector {
+                indices: crate::AlignedBuffer::from_slice(&[1, 0, 2, u32::MAX, 0, 1]),
+                values: values.into(),
+                nulls: Some(Bitmap::from_bools(&[true, true, true, false, true, true])),
+            })
+        };
+        let sparse = SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+            true, true, false, false, false, false,
+        ]));
+        let masked = SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+            true, false, true, true, true, false,
+        ]));
+        for (filter, values) in cases {
+            let input = dict(Vector::from_scalars(&values[0].data_type(), &values).unwrap());
+            for encoded in [input.clone(), dict(input)] {
+                let flat = Vector::Flat(encoded.to_flat());
+                for active in [None, Some(&masked), Some(&sparse)] {
+                    assert_eq!(
+                        filter.eval_on_vector(&encoded, active),
+                        filter.eval_on_vector(&flat, active),
+                        "{filter:?} {active:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn int_domain_maps_widths_logical_types_and_rejects_overflow() {
