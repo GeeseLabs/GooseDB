@@ -39,7 +39,7 @@ pub struct LintWarning {
     pub message: String,
 }
 
-fn trust_required(reason: &str) -> IoError {
+pub(super) fn trust_required(reason: &str) -> IoError {
     IoError::access_denied(format!(
         "{reason}. Review the Goosefile, then run 'goose workspace trust' or select it explicitly with -w"
     ))

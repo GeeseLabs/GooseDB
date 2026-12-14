@@ -342,13 +342,24 @@ impl WorkspaceSpec {
 }
 
 // Anchor before merging. A partial profile contributes only its own paths.
-fn anchor(section: &mut Value, dir: &Path) -> exn::Result<(), IoError> {
+fn anchor(section: &mut Value, dir: &Path, posture: &TrustPosture) -> exn::Result<(), IoError> {
     let join = |value: &mut Value, uri: bool| -> exn::Result<(), IoError> {
         if let Value::String(s) = value
             && !s.trim().is_empty()
             && !(uri && s.contains("://"))
             && Path::new(s).is_relative()
         {
+            // Check relative parent traversal before joining onto a canonicalized directory
+            // (Windows verbatim `Path::join` lexically normalizes `sub/../data` away).
+            if matches!(posture, TrustPosture::UntrustedProject { .. })
+                && Path::new(&*s)
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                exn::bail!(super::validate::trust_required(
+                    "Project paths must stay inside the project root"
+                ));
+            }
             *s = dir
                 .join(&*s)
                 .into_os_string()
@@ -404,10 +415,10 @@ fn compose(
         .parent()
         .ok_or_else(|| IoError::invalid_sql("Missing Goosefile directory"))?;
     let mut document = codec::read_document(path)?;
-    anchor(&mut document, dir)?;
+    anchor(&mut document, dir, posture)?;
     if let Some(profiles) = document.get_mut("profiles").and_then(Value::as_object_mut) {
         for profile in profiles.values_mut() {
-            anchor(profile, dir)?;
+            anchor(profile, dir, posture)?;
         }
     }
     let mut spec: WorkspaceSpec = codec::decode(document)?;
