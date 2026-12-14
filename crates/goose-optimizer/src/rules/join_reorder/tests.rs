@@ -1494,10 +1494,52 @@ fn directional_cost_uses_the_strongest_measured_endpoint() {
 }
 
 #[test]
+fn bridge_scope_matches_simple_paths_on_all_five_leaf_graphs() {
+    // Enumerate paths directly as an independent oracle. This includes cycles
+    // attached at one cut vertex, alternate paths and disconnected terminals.
+    fn paths(adj: &[Vec<usize>], v: usize, path: usize, terminals: usize) -> usize {
+        let mut union = if terminals & (1 << v) != 0 { path } else { 0 };
+        for &w in &adj[v] {
+            if path & (1 << w) == 0 {
+                union |= paths(adj, w, path | (1 << w), terminals);
+            }
+        }
+        union
+    }
+
+    const N: usize = 5;
+    let edges = (0..N)
+        .flat_map(|i| (0..i).map(move |j| (i, j)))
+        .collect::<Vec<_>>();
+    for graph in 0usize..1 << edges.len() {
+        let mut adj = vec![vec![]; N];
+        for (bit, &(a, b)) in edges.iter().enumerate() {
+            if graph & (1 << bit) != 0 {
+                adj[a].push(b);
+                adj[b].push(a);
+            }
+        }
+        for mask in 1usize..1 << N {
+            let terminals = (0..N).filter(|i| mask & (1 << i) != 0).collect::<Vec<_>>();
+            let union = terminals
+                .iter()
+                .fold(0, |set, &v| set | paths(&adj, v, 1 << v, mask));
+            let expected = (0..N).map(|v| union & (1 << v) != 0).collect::<Vec<_>>();
+            assert_eq!(
+                bridge_scope(&adj, &terminals),
+                expected,
+                "{adj:?} {terminals:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
     use crate::test_utils::MockStats;
     use crate::test_utils::inner_join;
     use crate::test_utils::join;
+    use crate::test_utils::project;
     use crate::test_utils::scan;
 
     let predicate = col("ax").lt(col("ct"));
@@ -1508,6 +1550,9 @@ fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
         ("b", "ka", 1),
         ("b", "kc", 1),
         ("c", "ck", 1),
+        ("b", "bid", n),
+        ("d", "d", d_rows),
+        ("d", "ak", d_rows),
     ]);
     let ac = join(
         scan("a", &["ak", "ax"]),
@@ -1516,18 +1561,41 @@ fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
         vec![],
         Some(predicate),
     );
-    let root = inner_join(
-        join(ac.clone(), scan("d", &["d"]), JoinType::Cross, vec![], None),
-        scan("b", &["ka", "kc"]),
-        vec![(col("ak"), col("ka")), (col("ck"), col("kc"))],
-    );
-    let trace = RefCell::new(JoinTrace::default());
-    let (out, _) = JoinReorder::LOCAL
-        .search(root, Some(&stats), Some(&trace))
-        .unwrap();
-    let report = trace.into_inner().text;
-    assert!(report.contains("reason=bridge cost"), "{report}");
-    assert_subtree(&out, &ac);
+    for connected in [false, true] {
+        // D is either disconnected or attached to B by a unique key.
+        // Its projection can also hide the same unbound key as A.ak.
+        let mut baseline = None;
+        for d in [
+            scan("d", &["d"]),
+            project(scan("d", &["ak"]), vec![col("ak").alias("d")]),
+        ] {
+            let mut on = vec![(col("ak"), col("ka")), (col("ck"), col("kc"))];
+            if connected {
+                on.push((col("d"), col("bid")));
+            }
+            let root = inner_join(
+                join(ac.clone(), d, JoinType::Cross, vec![], None),
+                scan("b", &["ka", "kc", "bid"]),
+                on,
+            );
+            let trace = RefCell::new(JoinTrace::default());
+            let (out, _) = JoinReorder::LOCAL
+                .search(root, Some(&stats), Some(&trace))
+                .unwrap();
+            let report = trace.into_inner().text;
+            assert!(report.contains("reason=bridge cost"), "{report}");
+            assert_subtree(&out, &ac);
+            let work = report
+                .lines()
+                .find(|l| l.starts_with("bridge work "))
+                .unwrap();
+            assert_eq!(
+                baseline.get_or_insert_with(|| work.to_owned()),
+                work,
+                "{report}"
+            );
+        }
+    }
 }
 
 #[test]

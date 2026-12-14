@@ -911,12 +911,12 @@ impl JoinCost {
         }
     }
 
-    fn filtered(mut self, predicate: &Expr, scope: Option<&HashSet<ColumnKey>>) -> Self {
+    fn filtered(mut self, predicate: &Expr, scope: Option<&BridgeScope>) -> Self {
         let selectivity = match scope {
             None => estimate_predicate_selectivity(predicate),
-            Some(keys) => split_conjunction(predicate.clone())
+            Some(scope) => split_conjunction(predicate.clone())
                 .iter()
-                .filter(|p| in_scope(p, keys))
+                .filter(|p| scope.contains(p))
                 .map(estimate_predicate_selectivity)
                 .product(),
         };
@@ -925,10 +925,20 @@ impl JoinCost {
     }
 }
 
-fn in_scope(expr: &Expr, keys: &HashSet<ColumnKey>) -> bool {
-    let mut refs = HashSet::new();
-    expr.referenced_column_keys(&mut refs);
-    refs.is_subset(keys)
+type LeafIds = HashMap<*const LogicalPlan, usize>;
+
+struct BridgeScope<'a> {
+    included: &'a [bool],
+    owners: &'a HashMap<ColumnKey, usize>,
+}
+
+impl BridgeScope<'_> {
+    fn contains(&self, expr: &Expr) -> bool {
+        let mut refs = HashSet::new();
+        expr.referenced_column_keys(&mut refs);
+        refs.iter()
+            .all(|key| self.owners.get(key).is_some_and(|&i| self.included[i]))
+    }
 }
 
 fn join_domain(
@@ -952,25 +962,22 @@ fn join_plan_cost(
     stats: Option<&dyn StatisticsProvider>,
     ctes: &HashMap<u64, &LogicalPlan>,
     estimates: &HashMap<u64, RowEstimate>,
-    scope: Option<&HashSet<ColumnKey>>,
+    leaves: &LeafIds,
+    scope: Option<&BridgeScope>,
 ) -> Option<JoinCost> {
-    let child = |p| join_plan_cost(p, stats, ctes, estimates, scope);
-    let leaf = || {
-        if let Some(keys) = scope
-            && !plan
-                .schema_ref()
-                .fields
-                .iter()
-                .any(|f| keys.contains(&f.key()))
-        {
+    // Stop at the exact nodes recorded during flattening and reconstruction.
+    // An opaque projection may hide names shared with another input.
+    if let Some(&index) = leaves.get(&std::ptr::from_ref(plan)) {
+        if scope.is_some_and(|s| !s.included[index]) {
             return None;
         }
-        Some(JoinCost {
+        return Some(JoinCost {
             work: 0.,
             rows: estimate_with_evidence(plan, stats, estimates, |id| ctes.get(&id).copied())
                 .cardinality(),
-        })
-    };
+        });
+    }
+    let child = |p| join_plan_cost(p, stats, ctes, estimates, leaves, scope);
     match plan {
         LogicalPlan::Join {
             left,
@@ -986,9 +993,7 @@ fn join_plan_cost(
                 (Some(l), Some(r)) => {
                     let ndvs = on
                         .iter()
-                        .filter(|(a, b)| {
-                            scope.is_none_or(|keys| in_scope(a, keys) && in_scope(b, keys))
-                        })
+                        .filter(|(a, b)| scope.is_none_or(|s| s.contains(a) && s.contains(b)))
                         .map(|(a, b)| {
                             (
                                 join_domain(left, a, stats, ctes),
@@ -1004,24 +1009,60 @@ fn join_plan_cost(
                 None => cost,
             })
         }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } if scope.is_none()
-            || trivial_project_map(exprs, schema, &input.schema_ref()).is_some() =>
-        {
-            // An opaque leaf can expose a projected name whose source is
-            // outside the flattened region's key space.
-            child(input).or_else(leaf)
-        }
-        LogicalPlan::Filter { input, predicate }
-            if !matches!(input.as_ref(), LogicalPlan::TableScan(_)) =>
-        {
-            Some(child(input)?.filtered(predicate, scope))
-        }
-        _ => leaf(),
+        LogicalPlan::Project { input, .. } => child(input),
+        LogicalPlan::Filter { input, predicate } => Some(child(input)?.filtered(predicate, scope)),
+        _ => unreachable!("unrecorded join region leaf"),
     }
+}
+
+/// Keep terminals and every vertex on a simple path between terminals.
+/// Link terminals to a virtual root at depth zero. A DFS branch which cannot
+/// reach above its parent without revisiting it is a terminal-free side branch,
+/// including when it contains cycles. One low-link traversal handles all cuts.
+fn bridge_scope(adj: &[Vec<usize>], terminals: &[usize]) -> Vec<bool> {
+    #[stacksafe::stacksafe]
+    fn visit(
+        v: usize,
+        adj: &[Vec<usize>],
+        terminal: &[bool],
+        depth: &mut [usize],
+        kept: &mut Vec<usize>,
+    ) -> usize {
+        kept.push(v);
+        let mut low = if terminal[v] { 0 } else { depth[v] };
+        for &w in &adj[v] {
+            if depth[w] != 0 {
+                low = low.min(depth[w]);
+                continue;
+            }
+            let start = kept.len();
+            depth[w] = depth[v] + 1;
+            let back = visit(w, adj, terminal, depth, kept);
+            if back >= depth[v] {
+                kept.truncate(start);
+            }
+            low = low.min(back);
+        }
+        low
+    }
+
+    // Dynamic masks also cover greedy searches wider than a machine word.
+    let mut included = vec![false; adj.len()];
+    for &v in terminals {
+        included[v] = true;
+    }
+    let mut depth = vec![0; adj.len()];
+    let mut kept = Vec::new();
+    for &v in terminals {
+        if depth[v] == 0 {
+            depth[v] = 1;
+            visit(v, adj, &included, &mut depth, &mut kept);
+        }
+    }
+    for v in kept {
+        included[v] = true;
+    }
+    included
 }
 
 /// A lower residual spanning groups that were disconnected at its original join.
@@ -1034,6 +1075,7 @@ impl Bridge {
     fn delayed(
         &self,
         candidate: &LogicalPlan,
+        leaves: &LeafIds,
         owners: &HashMap<ColumnKey, usize>,
         stats: Option<&dyn StatisticsProvider>,
         ctes: &HashMap<u64, &LogicalPlan>,
@@ -1060,6 +1102,9 @@ impl Bridge {
         // can supply directional evidence, even on just one side.
         let mut pending = vec![at];
         while let Some(node) = pending.pop() {
+            if leaves.contains_key(&std::ptr::from_ref(node)) {
+                continue;
+            }
             match node {
                 LogicalPlan::Filter { input, .. } => pending.push(input),
                 LogicalPlan::Join {
@@ -1321,12 +1366,17 @@ fn reorder_component(
                 .unwrap_or_else(|| key.clone())
         })
         .collect();
-    let mut component_of = Vec::new();
-    if disconnected && !bridges.is_empty() {
-        component_of.resize(leaf_refs.len(), 0);
-        for (group, (indices, _)) in groups.iter().enumerate() {
-            for &i in indices {
-                component_of[i] = group;
+    let guard_cost = disconnected || !bridges.is_empty();
+    let mut leaf_ids = LeafIds::new();
+    let mut adj = Vec::new();
+    if !bridges.is_empty() {
+        adj.resize_with(leaf_refs.len(), Vec::new);
+        for (indices, edges) in &groups {
+            for edge in edges {
+                let a = indices[edge.left_leaf];
+                let b = indices[edge.right_leaf];
+                adj[a].push(b);
+                adj[b].push(a);
             }
         }
         // Original tree costs see the projected names, candidate costs see
@@ -1339,25 +1389,40 @@ fn reorder_component(
     }
     let mut plans = Vec::with_capacity(groups.len());
     for (indices, edges) in groups {
-        let mut leaves = indices
-            .into_iter()
-            .map(|i| reorder(leaf_refs[i].clone(), cx, cte_plans, cte_ests, &[]).map(|r| r.data))
+        let leaves = indices
+            .iter()
+            .map(|&i| reorder(leaf_refs[i].clone(), cx, cte_plans, cte_ests, &[]).map(|r| r.data))
             .collect::<Result<Vec<_>, _>>()?;
-        let plan = if leaves.len() == 1 {
-            leaves.pop().unwrap()
-        } else if let Some(plan) = search_connected(
-            leaves,
+        let (tree, edges) = if leaves.len() == 1 {
+            (JoinTree::Leaf(0), edges)
+        } else if let Some(result) = search_connected(
+            &leaves,
             edges,
-            &mut filters,
+            filters.is_empty(),
             cx,
             cte_plans,
             cte_ests,
             &target,
         ) {
-            plan
+            result
         } else {
             return abandon(orig_plan, "no legal tree");
         };
+        // Move the boxes into the tree without moving their contents. Each
+        // candidate leaf and its original counterpart share one region index.
+        let mut available = leaves
+            .into_iter()
+            .zip(indices)
+            .map(|(plan, i)| {
+                let leaf = Box::new(plan);
+                if guard_cost {
+                    leaf_ids.insert(std::ptr::from_ref(leaf_refs[i]), i);
+                    leaf_ids.insert(std::ptr::from_ref(leaf.as_ref()), i);
+                }
+                Some(leaf)
+            })
+            .collect::<Vec<_>>();
+        let plan = tree.build(&mut available, &edges, &mut filters).0;
         let rows = if disconnected {
             estimate_with_evidence(&plan, stats, cte_ests, |id| cte_plans.get(&id).copied())
                 .cardinality()
@@ -1370,7 +1435,7 @@ fn reorder_component(
     if disconnected {
         plans.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
-    let mut plan = plans
+    let mut plan = *plans
         .into_iter()
         .map(|(_, p)| p)
         .reduce(|left, right| join_inputs(left, right, Vec::new(), &mut filters))
@@ -1387,9 +1452,10 @@ fn reorder_component(
             predicate,
         };
     }
-    if disconnected || !bridges.is_empty() {
-        let cheaper = |scope: Option<&HashSet<ColumnKey>>| {
-            let work = |p| join_plan_cost(p, stats, cte_plans, cte_ests, scope).map(|c| c.work);
+    if guard_cost {
+        let cheaper = |scope: Option<&BridgeScope>| {
+            let work =
+                |p| join_plan_cost(p, stats, cte_plans, cte_ests, &leaf_ids, scope).map(|c| c.work);
             let (Some(original), Some(candidate)) = (work(&orig_plan), work(&plan)) else {
                 return false;
             };
@@ -1406,29 +1472,26 @@ fn reorder_component(
         };
         let mut priced = HashSet::new();
         for bridge in &bridges {
-            let delayed = match bridge.delayed(&plan, &owners, stats, cte_plans) {
+            let delayed = match bridge.delayed(&plan, &leaf_ids, &owners, stats, cte_plans) {
                 Ok(delayed) => delayed,
                 Err(reason) => return abandon(orig_plan, reason),
             };
-            if disconnected && delayed {
-                // Savings on unrelated products cannot justify a more expensive
-                // delay. Compare only the components referenced by this bridge.
-                let mut groups = bridge
+            if delayed {
+                let terminals = bridge
                     .refs
                     .iter()
-                    .filter_map(|key| owners.get(key).map(|&i| component_of[i]))
+                    .map(|key| owners[key])
                     .collect::<Vec<_>>();
-                groups.sort_unstable();
-                groups.dedup();
-                if groups.len() < component_count && priced.insert(groups.clone()) {
-                    let keys = owners
-                        .iter()
-                        .filter(|&(_, &leaf)| groups.contains(&component_of[leaf]))
-                        .map(|(key, _)| key.clone())
-                        .collect();
-                    if !cheaper(Some(&keys)) {
+                let included = bridge_scope(&adj, &terminals);
+                // The whole-plan check below already prices a full scope.
+                if included.contains(&false) && !priced.contains(&included) {
+                    if !cheaper(Some(&BridgeScope {
+                        included: &included,
+                        owners: &owners,
+                    })) {
                         return abandon(orig_plan, "bridge cost");
                     }
+                    priced.insert(included);
                 }
             }
         }
@@ -1470,16 +1533,15 @@ fn reorder_component(
 }
 
 fn search_connected(
-    leaves: Vec<LogicalPlan>,
+    leaves: &[LogicalPlan],
     mut edges: Vec<EquiEdge>,
-    filters: &mut Vec<Expr>,
+    allow_equivalents: bool,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
     desired: &[ColumnKey],
-) -> Option<LogicalPlan> {
+) -> Option<(JoinTree, Vec<EquiEdge>)> {
     use std::fmt::Write;
-    let allow_equivalents = filters.is_empty();
     let stats = cx.stats;
     let sources: Vec<_> = leaves
         .iter()
@@ -1530,7 +1592,7 @@ fn search_connected(
     });
     let price_pairs = |edges: &[EquiEdge]| {
         price_join_pairs(
-            &leaves,
+            leaves,
             &ests,
             &sources,
             edges,
@@ -1556,13 +1618,13 @@ fn search_connected(
         }
         SearchPath::Admission => {
             if allow_equivalents {
-                equivalent::prepare_bases(&leaves, &mut edges, Some(&ests));
+                equivalent::prepare_bases(leaves, &mut edges, Some(&ests));
             }
-            admission_tree(&leaves, &ests, &edges)
+            admission_tree(leaves, &ests, &edges)
         }
         SearchPath::Enumerate => {
             let alternatives = if allow_equivalents {
-                equivalent::bases(&leaves, &mut edges)
+                equivalent::bases(leaves, &mut edges)
             } else {
                 Vec::new()
             };
@@ -1698,7 +1760,7 @@ fn search_connected(
                         .iter()
                         .map(|(basis, _, _)| {
                             partitioned::Layout::new_with_hints(
-                                &leaves,
+                                leaves,
                                 basis,
                                 &rows,
                                 cx.pool,
@@ -1749,8 +1811,7 @@ fn search_connected(
     };
     let tree = tree?;
     cx.report(|out| writeln!(out, "chosen tree={tree}").unwrap());
-    let mut available = leaves.into_iter().map(Some).collect::<Vec<_>>();
-    Some(tree.build(&mut available, &edges, filters).0)
+    Some((tree, edges))
 }
 
 enum JoinTree {
@@ -1774,10 +1835,10 @@ impl JoinTree {
 
     fn build(
         self,
-        leaves: &mut [Option<LogicalPlan>],
+        leaves: &mut [Option<Box<LogicalPlan>>],
         edges: &[EquiEdge],
         filters: &mut Vec<Expr>,
-    ) -> (LogicalPlan, HashSet<usize>) {
+    ) -> (Box<LogicalPlan>, HashSet<usize>) {
         let (l, r) = match self {
             Self::Leaf(i) => return (leaves[i].take().unwrap(), HashSet::from([i])),
             Self::Join(l, r) => (l, r),
@@ -1798,19 +1859,19 @@ impl JoinTree {
 }
 
 fn join_inputs(
-    left: LogicalPlan,
-    right: LogicalPlan,
+    left: Box<LogicalPlan>,
+    right: Box<LogicalPlan>,
     on: Vec<(Expr, Expr)>,
     filters: &mut Vec<Expr>,
-) -> LogicalPlan {
+) -> Box<LogicalPlan> {
     let schema = left.schema().merge(&right.schema_ref());
     let (ready, remaining) = std::mem::take(filters)
         .into_iter()
         .partition(|f| covered_by(f, &schema));
     *filters = remaining;
     let join = LogicalPlan::Join {
-        left: Box::new(left),
-        right: Box::new(right),
+        left,
+        right,
         join_type: if on.is_empty() {
             JoinType::Cross
         } else {
@@ -1820,13 +1881,13 @@ fn join_inputs(
         filter: None,
         schema,
     };
-    match combine_conjunction(ready) {
+    Box::new(match combine_conjunction(ready) {
         Some(predicate) => LogicalPlan::Filter {
             input: Box::new(join),
             predicate,
         },
         None => join,
-    }
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
