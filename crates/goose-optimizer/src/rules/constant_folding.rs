@@ -16,13 +16,16 @@ use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 use goose_ir::transform_plan_up;
 
+use super::bindings::total;
 use crate::OptimizerRule;
 
 /// Evaluates constant expressions via 1-row `FuncRegistry` evaluation and simplifies
@@ -60,7 +63,7 @@ impl OptimizerRule for ConstantFolding {
                 return Ok(Transformed::no(node));
             }
             let schema = cached_schema.get_or_insert_with(input_schema).clone();
-            let expr_res = transform_plan_exprs(node, &mut |expr| fold_expr(expr, &schema))?;
+            let expr_res = transform_plan_exprs(node, &mut |expr| simplify(expr, &schema, true))?;
             Ok(expr_res)
         })?;
         Ok((res.data, res.transformed))
@@ -136,16 +139,84 @@ fn fold_boolean_identity(
     }
     if matches!(left, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb)
         || (matches!(right, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb)
-            && goose_function::expr_is_infallible(left, Some(schema)))
+            && total(left, schema))
     {
         return Some(Expr::Literal(ScalarValue::Boolean(absorb)));
     }
     None
 }
 
+// A filter can split AND and drop NULL rows before evaluating the right
+// operand. Check the whole logical subtree once before applying De Morgan.
+fn can_push_not(inner: &Expr, schema: &Schema) -> bool {
+    match inner {
+        Expr::BinaryExpr {
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        } => total(inner, schema),
+        Expr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => total(expr, schema),
+        _ => true,
+    }
+}
+
+#[stacksafe::stacksafe]
+fn push_not(inner: &mut Expr) -> Option<Expr> {
+    use BinaryOp::*;
+    match inner {
+        Expr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => return Some(expr.take()),
+        Expr::IsNull(e) => return Some(Expr::IsNotNull(Box::new(e.take()))),
+        Expr::IsNotNull(e) => return Some(Expr::IsNull(Box::new(e.take()))),
+        Expr::InList { negated, .. } | Expr::Between { negated, .. } => *negated = !*negated,
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } => {
+            *op = match *op {
+                And | Or => {
+                    for child in [left, right] {
+                        **child = push_not(child)
+                            .unwrap_or_else(|| goose_ir::unary(UnaryOp::Not, child.take()));
+                    }
+                    if *op == And { Or } else { And }
+                }
+                Eq => NotEq,
+                NotEq => Eq,
+                IsDistinctFrom => IsNotDistinctFrom,
+                IsNotDistinctFrom => IsDistinctFrom,
+                // OrderedF32, OrderedF64 and mixed integer/float comparisons
+                // place NaN last, so the ordered pairs are complements too.
+                Lt => GtEq,
+                LtEq => Gt,
+                Gt => LtEq,
+                GtEq => Lt,
+                _ => return None,
+            };
+        }
+        _ => return None,
+    }
+    Some(inner.take())
+}
+
 pub(super) fn fold_expr(
     expr: Expr,
     schema: &goose_ir::Schema,
+) -> Result<Transformed<Expr>, goose_ir::IrError> {
+    // Local callers fold constants while translating predicates. Leave the
+    // predicate shape intact for their own matching and deduplication.
+    simplify(expr, schema, false)
+}
+
+fn simplify(
+    expr: Expr,
+    schema: &Schema,
+    normalize_not: bool,
 ) -> Result<Transformed<Expr>, goose_ir::IrError> {
     let reg = FuncRegistry::get();
     transform_expr_up(expr, &mut |mut node| {
@@ -222,20 +293,109 @@ pub(super) fn fold_expr(
                 Ok(Transformed::no(node))
             }
             Expr::UnaryExpr {
-                op, expr: inner, ..
+                op: UnaryOp::Not,
+                expr,
+                ..
             } => {
-                if let (
-                    UnaryOp::Not,
-                    Expr::UnaryExpr {
-                        op: UnaryOp::Not,
-                        expr: double_inner,
-                        ..
-                    },
-                ) = (*op, inner.as_mut())
+                if (normalize_not
+                    || matches!(
+                        expr.as_ref(),
+                        Expr::UnaryExpr {
+                            op: UnaryOp::Not,
+                            ..
+                        }
+                    ))
+                    && can_push_not(expr, schema)
+                    && let Some(result) = push_not(expr)
                 {
-                    return Ok(Transformed::yes(double_inner.take()));
+                    return Ok(Transformed::yes(result));
                 }
                 Ok(Transformed::no(node))
+            }
+            Expr::Case {
+                operand: None,
+                when_then,
+                else_expr,
+                data_type,
+            } => {
+                // Exposing a fallible scalar AND can split it into filters
+                // that skip evaluation on NULL rows.
+                let reachable = |(when, _): &(Expr, Expr)| {
+                    !matches!(
+                        when,
+                        Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_))
+                    )
+                };
+                let survivor = match when_then.iter().find(|arm| reachable(arm)) {
+                    Some((Expr::Literal(ScalarValue::Boolean(true)), result)) => Some(result),
+                    None => else_expr.as_deref(),
+                    _ => None,
+                };
+                if survivor.is_some_and(|e| !total(e, schema)) {
+                    return Ok(Transformed::no(node));
+                }
+                let before = when_then.len();
+                when_then.retain(reachable);
+                if let Some(i) = when_then
+                    .iter()
+                    .position(|(when, _)| matches!(when, Expr::Literal(ScalarValue::Boolean(true))))
+                {
+                    *else_expr = Some(Box::new(when_then[i].1.take()));
+                    when_then.truncate(i);
+                }
+                if when_then.is_empty() {
+                    let result = else_expr
+                        .take()
+                        .map(|e| *e)
+                        .unwrap_or_else(|| Expr::Literal(ScalarValue::Null(data_type.clone())));
+                    return Ok(Transformed::yes(
+                        if result.data_type(schema).is_ok_and(|t| t == *data_type) {
+                            result
+                        } else {
+                            goose_ir::cast(result, data_type.clone())
+                        },
+                    ));
+                }
+                let changed = before != when_then.len();
+                Ok(Transformed {
+                    data: node,
+                    transformed: changed,
+                })
+            }
+            Expr::ScalarFunction {
+                func: ScalarFunc::Coalesce,
+                args,
+                data_type,
+            } => {
+                // Fallible arguments are evaluated only on rows still missing a value.
+                let before = args.len();
+                let skip = args
+                    .iter()
+                    .take_while(|e| matches!(e, Expr::Literal(v) if v.is_null()))
+                    .count();
+                args.drain(..skip);
+                if let Some(i) = args
+                    .iter()
+                    .position(|e| matches!(e, Expr::Literal(v) if !v.is_null()))
+                {
+                    args.truncate(i + 1);
+                }
+                if args.is_empty() {
+                    return Ok(Transformed::yes(Expr::Literal(ScalarValue::Null(
+                        data_type.clone(),
+                    ))));
+                }
+                if args.len() == 1
+                    && total(&args[0], schema)
+                    && args[0].data_type(schema).is_ok_and(|t| t == *data_type)
+                {
+                    return Ok(Transformed::yes(args[0].take()));
+                }
+                let changed = before != args.len();
+                Ok(Transformed {
+                    data: node,
+                    transformed: changed,
+                })
             }
             Expr::IsNull(inner) => {
                 if let Expr::Literal(v) = inner.as_ref() {
@@ -290,7 +450,7 @@ mod tests {
     }
 
     fn fold(expr: Expr, schema: &Schema) -> Expr {
-        fold_expr(expr, schema).unwrap().data
+        simplify(expr, schema, true).unwrap().data
     }
 
     #[test]
@@ -449,5 +609,99 @@ mod tests {
             negated: false,
         };
         assert_eq!(fold(col_in.clone(), &schema), col_in);
+    }
+
+    #[test]
+    fn invert_predicates_including_ordered_floats() {
+        let schema = Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("f", DataType::Float64, true),
+        ]);
+        let not = |e| goose_ir::unary(UnaryOp::Not, e);
+        let x = col("x");
+        let a = x.clone().gt(lit_i32(3));
+        let b = Expr::IsNull(Box::new(x.clone()));
+        let na = x.clone().lte(lit_i32(3));
+        let nb = Expr::IsNotNull(Box::new(x.clone()));
+        assert_eq!(
+            fold(not(a.clone().or(b.clone())), &schema),
+            na.clone().and(nb.clone())
+        );
+        assert_eq!(fold(not(a.and(b.clone())), &schema), na.or(nb.clone()));
+        assert_eq!(fold(not(nb), &schema), b);
+        for (op, inv) in [
+            (BinaryOp::Eq, BinaryOp::NotEq),
+            (BinaryOp::IsDistinctFrom, BinaryOp::IsNotDistinctFrom),
+            (BinaryOp::Lt, BinaryOp::GtEq),
+        ] {
+            let make = |op| goose_ir::binary(x.clone(), op, lit_i32(3));
+            assert_eq!(fold(not(make(op)), &schema), make(inv));
+            assert_eq!(fold(not(make(inv)), &schema), make(op));
+        }
+        let ordered = not(col("f").gt(goose_ir::lit(5.0)));
+        assert_eq!(fold(ordered, &schema), col("f").lte(goose_ir::lit(5.0)));
+        let membership = |negated| Expr::InList {
+            expr: Box::new(x.clone()),
+            list: vec![lit_i32(1)],
+            negated,
+        };
+        let between = |negated| Expr::Between {
+            expr: Box::new(x.clone()),
+            low: Box::new(lit_i32(1)),
+            high: Box::new(lit_i32(3)),
+            negated,
+        };
+        assert_eq!(fold(not(membership(true)), &schema), membership(false));
+        assert_eq!(fold(not(between(false)), &schema), between(true));
+    }
+
+    #[test]
+    fn unreachable_arms_preserve_result_type_and_earlier_guards() {
+        let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
+        let null = Expr::Literal(ScalarValue::Null(DataType::Int32));
+        let case = |when_then, else_expr| Expr::Case {
+            operand: None,
+            when_then,
+            else_expr,
+            data_type: DataType::Int32,
+        };
+        let false_arm = (goose_ir::lit(false), lit_i32(9));
+        let true_arm = (goose_ir::lit(true), col("x"));
+        let unknown = (
+            Expr::Literal(ScalarValue::Null(DataType::Boolean)),
+            lit_i32(2),
+        );
+        assert_eq!(
+            fold(case(vec![false_arm.clone(), unknown], None), &schema),
+            null
+        );
+        assert_eq!(
+            fold(case(vec![false_arm, true_arm.clone()], None), &schema),
+            col("x")
+        );
+        let guard = (col("x").eq(lit_i32(1)), lit_i32(3));
+        assert_eq!(
+            fold(
+                case(vec![guard.clone(), true_arm], Some(Box::new(lit_i32(4)))),
+                &schema
+            ),
+            case(vec![guard], Some(Box::new(col("x"))))
+        );
+        let coalesce = |args| Expr::ScalarFunction {
+            func: ScalarFunc::Coalesce,
+            args,
+            data_type: DataType::Int32,
+        };
+        assert_eq!(
+            fold(coalesce(vec![null.clone(), col("x")]), &schema),
+            col("x")
+        );
+        assert_eq!(
+            fold(
+                coalesce(vec![null, col("x"), lit_i32(8), lit_i32(1) / col("x")]),
+                &schema
+            ),
+            coalesce(vec![col("x"), lit_i32(8)])
+        );
     }
 }

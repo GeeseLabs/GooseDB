@@ -17,21 +17,45 @@ use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::UnaryOp;
+use goose_ir::col_ref;
+use goose_ir::properties::direct_slot;
+
+use super::bindings::slot;
+use super::bindings::total;
 
 #[stacksafe::stacksafe]
-fn strict(e: &Expr, s: &Schema) -> bool {
+fn strict(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
     match e {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => s.resolve_column(*id, qualifier.as_deref(), name).is_some(),
-        Expr::Cast { expr, .. } | Expr::Alias { expr, .. } | Expr::UnaryExpr { expr, .. } => {
-            strict(expr, s)
+        Expr::Column { .. } => s(e),
+        Expr::InList { expr, list, .. } => !list.is_empty() && strict(expr, s),
+        // A NULL bound can be masked by FALSE on the other comparison.
+        Expr::Between { expr, .. } => strict(expr, s),
+        Expr::ScalarFunction { func, args, .. } => {
+            use ScalarFunc::*;
+            match func {
+                Coalesce => args
+                    .iter()
+                    .all(|arg| matches!(arg, Expr::Literal(v) if v.is_null()) || strict(arg, s)),
+                // The binary || operator binds to ConcatStrict. CONCAT skips NULLs.
+                ConcatStrict | Like | Lower | Upper | Trim | Ltrim | Rtrim | Substring
+                | StartsWith | EndsWith | Contains | Length | Replace | SplitPart
+                | RegexpMatches | RegexpExtract | DateTrunc | DatePart | ExtractYear
+                | ExtractMonth | ExtractDay | ExtractEpoch | Abs | Ceil | Floor | Round | Sqrt
+                | Ln | Log10 | Exp | Power | JsonExtractScalar | JsonExtract => {
+                    args.iter().any(|arg| strict(arg, s))
+                }
+                _ => false,
+            }
         }
+        Expr::TryCast { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Alias { expr, .. }
+        | Expr::UnaryExpr { expr, .. } => strict(expr, s),
         Expr::BinaryExpr {
             left, op, right, ..
         } if op.is_arithmetic() || op.is_comparison() => strict(left, s) || strict(right, s),
@@ -40,19 +64,27 @@ fn strict(e: &Expr, s: &Schema) -> bool {
             else_expr,
             ..
         } => {
-            let null_when_s_null =
-                |e: &Expr| matches!(e, Expr::Literal(v) if v.is_null()) || strict(e, s);
-            let refs_s = when_then.iter().any(|(_, t)| strict(t, s))
-                || else_expr.as_deref().is_some_and(|e| strict(e, s));
-            refs_s
-                && when_then.iter().all(|(_, t)| null_when_s_null(t))
-                && else_expr.as_deref().is_none_or(null_when_s_null)
+            let mut references_side = false;
+            for result in when_then
+                .iter()
+                .map(|(_, then)| then)
+                .chain(else_expr.as_deref())
+            {
+                if matches!(result, Expr::Literal(v) if v.is_null()) {
+                    continue;
+                }
+                if !strict(result, s) {
+                    return false;
+                }
+                references_side = true;
+            }
+            references_side
         }
         _ => false,
     }
 }
 #[stacksafe::stacksafe]
-fn rejects(e: &Expr, s: &Schema) -> bool {
+fn rejects(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
     match e {
         Expr::BinaryExpr {
             left,
@@ -66,31 +98,159 @@ fn rejects(e: &Expr, s: &Schema) -> bool {
             right,
             ..
         } => rejects(left, s) && rejects(right, s),
-        Expr::IsNotNull(e) | Expr::Between { expr: e, .. } => strict(e, s),
+        Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_)) => true,
         Expr::InList {
             expr,
             list,
-            negated,
-        } if !*negated || !list.is_empty() => strict(expr, s),
+            negated: false,
+        } if list.is_empty() => strict(expr, s),
+        Expr::IsNotNull(e) => strict(e, s),
+        Expr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => match expr.as_ref() {
+            Expr::IsNull(inner) => strict(inner, s),
+            _ => strict(expr, s),
+        },
+        Expr::Case {
+            operand: None,
+            when_then,
+            else_expr,
+            ..
+        } => {
+            when_then
+                .iter()
+                .all(|(when, then)| rejects(when, s) || rejects(then, s))
+                && else_expr.as_deref().is_none_or(|e| rejects(e, s))
+        }
         _ => strict(e, s),
     }
 }
-fn strengthen(p: &mut LogicalPlan, condition: impl Fn(&Schema) -> bool) -> bool {
-    let LogicalPlan::Join {
-        left,
-        right,
-        join_type,
-        ..
-    } = p
+
+/// Resolve output slots positionally. An alias can change every ID and name,
+/// while a column projection can also reorder, duplicate or omit slots.
+pub(super) fn projected_join(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
+    if !matches!(
+        plan,
+        LogicalPlan::Join { .. } | LogicalPlan::Project { .. } | LogicalPlan::SubqueryAlias { .. }
+    ) {
+        return None;
+    }
+    let mut slots: Vec<_> = (0..plan.schema_ref().len()).collect();
+    loop {
+        match plan {
+            LogicalPlan::SubqueryAlias { input, schema, .. }
+                if schema.len() == input.schema_ref().len() =>
+            {
+                plan = input
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            } if exprs.len() == schema.len() => {
+                let source = input.schema_ref();
+                let step = exprs
+                    .iter()
+                    .map(|e| direct_slot(e, &source))
+                    .collect::<Option<Vec<_>>>()?;
+                for i in &mut slots {
+                    *i = step[*i];
+                }
+                plan = input;
+            }
+            LogicalPlan::Join { .. } => return Some((plan, slots)),
+            _ => return None,
+        }
+    }
+}
+
+// Removing a padded row skips evaluation of the whole predicate, including
+// CASE conditions and siblings of the expression proving null rejection.
+fn safe_on_padding(expr: &Expr, schema: &Schema, side: &dyn Fn(&Expr) -> bool) -> bool {
+    if total(expr, schema) {
+        return true;
+    }
+    // These string kernels are fallible on real values, but produce NULL
+    // without processing text on a NULL input. Check eager arguments too.
+    let padded = goose_ir::transform_expr_up_infallible(expr.clone(), &mut |node| {
+        if let Expr::ScalarFunction {
+            func,
+            args,
+            data_type,
+        } = &node
+            && matches!(
+                (func, args.as_slice()),
+                (ScalarFunc::Lower | ScalarFunc::Upper, [_])
+                    | (ScalarFunc::ConcatStrict | ScalarFunc::Like, [_, _])
+            )
+            && (strict(&args[0], side)
+                || (*func == ScalarFunc::ConcatStrict && strict(&args[1], side)))
+            && args.iter().all(|arg| total(arg, schema))
+        {
+            return Transformed::yes(Expr::Literal(ScalarValue::Null(data_type.clone())));
+        }
+        Transformed::no(node)
+    });
+    padded.transformed && total(&padded.data, schema)
+}
+
+fn strengthen<'a>(
+    mut plan: &mut LogicalPlan,
+    keys: impl Iterator<Item = &'a Expr> + Clone,
+    predicate: Option<(&Expr, &Schema, usize)>,
+) -> bool {
+    let Some((
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type,
+            schema,
+            ..
+        },
+        slots,
+    )) = projected_join(plan)
     else {
         return false;
     };
-    let ls = left.schema();
-    let rs = right.schema();
-    if ls.fields.iter().any(|f| rs.index_of(&f.name).is_some()) {
+    if !matches!(join_type, JoinType::Left | JoinType::Right | JoinType::Full) {
         return false;
     }
-    let (l, r) = (condition(&ls), condition(&rs));
+    let (ls, rs) = (left.schema_ref(), right.schema_ref());
+    if schema.len() != ls.len() + rs.len()
+        || ls
+            .fields
+            .iter()
+            .any(|f| rs.index_of_key(&f.key()).is_some())
+    {
+        return false;
+    }
+    // Resolve against the entire evaluation schema before testing membership.
+    // Looking up an unbound name on one side alone could capture the wrong column.
+    let output = plan.schema_ref();
+    let condition = |right: bool| {
+        let belongs = |i: usize| slots.get(i).is_some_and(|&i| (i >= ls.len()) == right);
+        let key_side = |e: &Expr| slot(e, &output).is_some_and(belongs);
+        if !keys
+            .clone()
+            .all(|key| safe_on_padding(key, &output, &key_side))
+        {
+            return false;
+        }
+        // A strict hash key precludes a match before the residual is evaluated.
+        keys.clone().any(|key| strict(key, &key_side))
+            || predicate.is_some_and(|(pred, input, offset)| {
+                let side = |e: &Expr| {
+                    slot(e, input)
+                        .and_then(|i| i.checked_sub(offset))
+                        .is_some_and(belongs)
+                };
+                rejects(pred, &side) && safe_on_padding(pred, input, &side)
+            })
+    };
+    let l = *join_type != JoinType::Left && condition(false);
+    let r = *join_type != JoinType::Right && condition(true);
     let next = match (*join_type, l, r) {
         (JoinType::Left, _, true) | (JoinType::Right, true, _) | (JoinType::Full, true, true) => {
             JoinType::Inner
@@ -99,24 +259,44 @@ fn strengthen(p: &mut LogicalPlan, condition: impl Fn(&Schema) -> bool) -> bool 
         (JoinType::Full, false, true) => JoinType::Right,
         _ => return false,
     };
+    while let LogicalPlan::Project { input, .. } | LogicalPlan::SubqueryAlias { input, .. } = plan {
+        plan = input;
+    }
+    let LogicalPlan::Join { join_type, .. } = plan else {
+        unreachable!()
+    };
     *join_type = next;
     true
 }
+
 pub(super) fn rewrite(mut p: LogicalPlan) -> Transformed<LogicalPlan> {
     if let Some(plan) = inner_below_left(&p) {
         return Transformed::yes(plan);
     }
     let changed = match &mut p {
-        LogicalPlan::Filter { input, predicate } => strengthen(input, |s| rejects(predicate, s)),
+        LogicalPlan::Filter { input, predicate } => {
+            let schema = input.schema();
+            strengthen(input, std::iter::empty(), Some((predicate, &schema, 0)))
+        }
         LogicalPlan::Join {
             left,
             right,
             on,
             join_type: JoinType::Inner,
-            ..
+            filter,
+            schema,
         } => {
-            let l = strengthen(left, |s| on.iter().any(|(e, _)| strict(e, s)));
-            let r = strengthen(right, |s| on.iter().any(|(_, e)| strict(e, s)));
+            let offset = left.schema_ref().len();
+            let l = strengthen(
+                left,
+                on.iter().map(|(e, _)| e),
+                filter.as_ref().map(|e| (e, &*schema, 0)),
+            );
+            let r = strengthen(
+                right,
+                on.iter().map(|(_, e)| e),
+                filter.as_ref().map(|e| (e, &*schema, offset)),
+            );
             l || r
         }
         _ => false,
@@ -136,38 +316,8 @@ struct ProjectedLeft<'a> {
     slot_map: Vec<usize>,
 }
 
-/// Unwraps zero or more pure column-subset / column-reorder `Project` nodes
-/// sitting above a `JoinType::Left`, returning the underlying `Left` join
-/// components together with a map from each output slot of `plan` to its
-/// source slot in the `Left` join's output schema.
-fn unwrap_projected_left(mut plan: &LogicalPlan) -> Option<ProjectedLeft<'_>> {
-    use super::bindings::slot;
-
-    let mut slot_map: Vec<usize> = (0..plan.schema_ref().len()).collect();
-    while let LogicalPlan::Project {
-        input,
-        exprs,
-        schema,
-    } = plan
-    {
-        if exprs.len() != schema.len() {
-            return None;
-        }
-        let in_schema = input.schema_ref();
-        let mut step_map = Vec::with_capacity(exprs.len());
-        for (expr, field) in exprs.iter().zip(&schema.fields) {
-            if !matches!(expr, Expr::Column { .. }) {
-                return None;
-            }
-            let in_slot = slot(expr, &in_schema)?;
-            if in_schema.fields[in_slot] != *field {
-                return None;
-            }
-            step_map.push(in_slot);
-        }
-        slot_map = slot_map.into_iter().map(|i| step_map[i]).collect();
-        plan = input;
-    }
+fn unwrap_projected_left(plan: &LogicalPlan) -> Option<ProjectedLeft<'_>> {
+    let (plan, slot_map) = projected_join(plan)?;
     let LogicalPlan::Join {
         left: a,
         right: b,
@@ -210,6 +360,11 @@ fn inner_below_left(plan: &LogicalPlan) -> Option<LogicalPlan> {
         .or_else(|| push_inner_below_left_side(right, left, false, on, filter, schema))
 }
 
+fn column_at(schema: &Schema, i: usize) -> Option<Expr> {
+    let e = col_ref(schema.fields.get(i)?);
+    (slot(&e, schema) == Some(i)).then_some(e)
+}
+
 fn push_inner_below_left_side(
     outer_side: &LogicalPlan,
     c: &LogicalPlan,
@@ -219,8 +374,6 @@ fn push_inner_below_left_side(
     schema: &Schema,
 ) -> Option<LogicalPlan> {
     use super::bindings::map_columns;
-    use super::bindings::slot;
-    use super::bindings::total;
 
     let ProjectedLeft {
         a,
@@ -238,7 +391,7 @@ fn push_inner_below_left_side(
         sc.merge(&proj_schema)
     };
     let ac = sa.merge(&sc);
-    let b_out = Schema::new(ab.fields[sa.len()..].to_vec());
+    let b_out = Schema::new(ab.fields.get(sa.len()..)?.to_vec());
     let acb = ac.merge(&b_out);
     if expected_schema != *schema
         || ab.len() != sa.len() + sb.len()
@@ -246,14 +399,7 @@ fn push_inner_below_left_side(
         || ab.fields[sa.len()..]
             .iter()
             .zip(&sb.fields)
-            .any(|(out, input)| out.name != input.name || out.data_type != input.data_type)
-        || acb
-            .fields
-            .iter()
-            .map(|f| &f.name)
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != acb.len()
+            .any(|(out, input)| out.key() != input.key() || out.data_type != input.data_type)
         || acb
             .fields
             .iter()
@@ -265,91 +411,56 @@ fn push_inner_below_left_side(
         return None;
     }
 
-    // Bind an expression evaluated on `proj_schema` strictly into the preserved side `sa`.
-    // Any reference to a nullable-side (`sb`) column returns `None`, preventing pushdown.
-    let bind_preserved = |e: &Expr| {
-        if !total(e, &proj_schema) {
-            return None;
-        }
-        map_columns(e, |v| {
-            let p_idx = slot(v, &proj_schema)?;
-            let ab_idx = *slot_map.get(p_idx)?;
-            if ab_idx >= sa.len() {
-                return None;
-            }
-            Some(goose_ir::col_ref(&sa.fields[ab_idx]))
-        })
-    };
-    let bind_c = |e: &Expr| {
-        if !total(e, &sc) {
-            return None;
-        }
-        map_columns(e, |v| {
-            let c_idx = slot(v, &sc)?;
-            Some(goose_ir::col_ref(&sc.fields[c_idx]))
-        })
-    };
-    let inner_keys = on
-        .iter()
-        .map(|(l, r)| {
-            if left_is_outer {
-                Some((bind_preserved(l)?, bind_c(r)?))
-            } else {
-                Some((bind_preserved(r)?, bind_c(l)?))
-            }
-        })
-        .collect::<Option<Vec<_>>>()?;
-
-    let inner_filter = match filter {
-        Some(e) => {
-            if !total(e, schema) {
-                return None;
-            }
-            let bound = map_columns(e, |v| {
-                let idx = slot(v, schema)?;
-                if left_is_outer {
-                    if idx < proj_schema.len() {
-                        let ab_idx = *slot_map.get(idx)?;
-                        if ab_idx >= sa.len() {
-                            return None;
-                        }
-                        Some(goose_ir::col_ref(&sa.fields[ab_idx]))
-                    } else {
-                        Some(goose_ir::col_ref(&sc.fields[idx - proj_schema.len()]))
-                    }
-                } else if idx < sc.len() {
-                    Some(goose_ir::col_ref(&sc.fields[idx]))
-                } else {
-                    let ab_idx = *slot_map.get(idx - sc.len())?;
-                    if ab_idx >= sa.len() {
-                        return None;
-                    }
-                    Some(goose_ir::col_ref(&sa.fields[ab_idx]))
-                }
-            })?;
-            Some(bound)
-        }
-        None => None,
-    };
-
-    let bind_exact = |e: &Expr, from: &Schema, to: &Schema| {
+    // Recheck each emitted reference in its new scope. ID-less references
+    // can become ambiguous after C moves alongside A.
+    let bind = |e: &Expr, from: &Schema, to: &Schema, remap: &dyn Fn(usize) -> Option<usize>| {
         if !total(e, from) {
             return None;
         }
-        map_columns(e, |v| {
-            let field = &from.fields[slot(v, from)?];
-            to.index_of(&field.name)?;
-            Some(goose_ir::col_ref(field))
-        })
+        map_columns(e, |v| column_at(to, remap(slot(v, from)?)?))
     };
-    let abb = sa.merge(&sb);
+    let preserved = |i: usize| (slot_map[i] < sa.len()).then_some(slot_map[i]);
+    let inner_keys = on
+        .iter()
+        .map(|(l, r)| {
+            let (ab_key, c_key) = if left_is_outer { (l, r) } else { (r, l) };
+            Some((
+                bind(ab_key, &proj_schema, &sa, &preserved)?,
+                bind(c_key, &sc, &sc, &Some)?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let inner_filter = match filter {
+        Some(e) => Some(bind(e, schema, &ac, &|i| {
+            if left_is_outer {
+                if i < proj_schema.len() {
+                    preserved(i)
+                } else {
+                    Some(sa.len() + i - proj_schema.len())
+                }
+            } else if i < sc.len() {
+                Some(sa.len() + i)
+            } else {
+                preserved(i - sc.len())
+            }
+        })?),
+        None => None,
+    };
     let left_keys = outer_on
         .iter()
-        .map(|(l, r)| Some((bind_exact(l, &sa, &sa)?, bind_exact(r, &sb, &sb)?)))
+        .map(|(l, r)| Some((bind(l, &sa, &ac, &Some)?, bind(r, &sb, &sb, &Some)?)))
         .collect::<Option<Vec<_>>>()?;
+    let shifted = |i: usize| if i < sa.len() { i } else { i + sc.len() };
     let left_filter = match outer_filter {
-        Some(e) => Some(bind_exact(e, &abb, &abb)?),
+        Some(e) => Some(bind(e, &sa.merge(&sb), &acb, &|i| Some(shifted(i)))?),
         None => None,
+    };
+    let projected = slot_map.iter().map(|&i| column_at(&acb, shifted(i)));
+    let other = (0..sc.len()).map(|i| column_at(&acb, sa.len() + i));
+    let exprs = if left_is_outer {
+        projected.chain(other).collect::<Option<_>>()?
+    } else {
+        other.chain(projected).collect::<Option<_>>()?
     };
     let inner = LogicalPlan::Join {
         left: Box::new(a.clone()),
@@ -369,7 +480,7 @@ fn push_inner_below_left_side(
     };
     Some(LogicalPlan::Project {
         input: Box::new(outer),
-        exprs: schema.fields.iter().map(goose_ir::col_ref).collect(),
+        exprs,
         schema: schema.clone(),
     })
 }
@@ -385,6 +496,7 @@ mod tests {
     #[test]
     fn null_extension_survives_empty_not_in_and_disjunction() {
         let side = Schema::new(vec![Field::new("nullable_side", DataType::Int64, true)]);
+        let side = |e: &Expr| slot(e, &side).is_some();
         let value = Box::new(col("nullable_side"));
         let membership = |list, negated| Expr::InList {
             expr: value.clone(),
@@ -392,6 +504,7 @@ mod tests {
             negated,
         };
         assert!(!rejects(&membership(vec![], true), &side));
+        assert!(rejects(&membership(vec![], false), &side));
         assert!(rejects(&membership(vec![lit(1i64)], true), &side));
         assert!(!rejects(
             &Expr::BinaryExpr {
@@ -656,6 +769,7 @@ mod tests {
             Field::new("r_val", DataType::Float64, true),
             Field::new("r_flag", DataType::Boolean, true),
         ]);
+        let right = |e: &Expr| slot(e, &right).is_some();
         let null_f64 = Expr::Literal(goose_ir::ScalarValue::Null(DataType::Float64));
 
         // Correlated scalar-subquery pattern (e.g. TPC-DS Q01/Q06/Q30/Q32/Q81/Q92, TPC-H Q20):
@@ -713,5 +827,155 @@ mod tests {
             data_type: DataType::Float64,
         };
         assert!(!strict(&left_fallback_case, &right));
+    }
+
+    #[test]
+    fn three_valued_rejection_distinguishes_false_from_unknown() {
+        let side = |e: &Expr| *e == col("x");
+        let not = |e| goose_ir::unary(UnaryOp::Not, e);
+        let cmp = col("x").eq(lit(1i64));
+        let is_null = Expr::IsNull(Box::new(col("x")));
+        let present = Expr::IsNotNull(Box::new(col("x")));
+        let other = col("y").eq(lit(1i64));
+        for e in [
+            present.clone(),
+            not(is_null.clone()),
+            not(cmp.clone()),
+            cmp.clone().and(other.clone()),
+            cmp.clone().or(present.clone()),
+            goose_ir::try_cast(col("x"), DataType::Int32).eq(lit(1i32)),
+        ] {
+            assert!(rejects(&e, &side), "{e}");
+        }
+        for e in [
+            is_null,
+            not(present),
+            cmp.clone().or(other),
+            goose_ir::binary(col("x"), BinaryOp::IsDistinctFrom, lit(1i64)),
+            goose_ir::binary(
+                col("x"),
+                BinaryOp::IsNotDistinctFrom,
+                lit(ScalarValue::Null(DataType::Int64)),
+            ),
+        ] {
+            assert!(!rejects(&e, &side), "{e}");
+        }
+        let between = |expr, low| Expr::Between {
+            expr: Box::new(expr),
+            low: Box::new(low),
+            high: Box::new(lit(3i64)),
+            negated: false,
+        };
+        assert!(strict(&between(col("x"), lit(1i64)), &side));
+        assert!(!rejects(&not(between(lit(5i64), col("x"))), &side));
+        for negated in [true, false] {
+            assert!(!strict(
+                &Expr::InList {
+                    expr: Box::new(col("x")),
+                    list: vec![],
+                    negated
+                },
+                &side
+            ));
+        }
+        let case = |fallback| Expr::Case {
+            operand: None,
+            when_then: vec![(cmp.clone(), lit(true)), (col("y"), lit(false))],
+            else_expr: fallback,
+            data_type: DataType::Boolean,
+        };
+        assert!(rejects(&case(None), &side));
+        assert!(rejects(&case(Some(Box::new(lit(false)))), &side));
+        assert!(!rejects(&case(Some(Box::new(lit(true)))), &side));
+    }
+
+    #[test]
+    fn only_strict_string_calls_and_null_fallbacks_propagate_null() {
+        let side = |e: &Expr| *e == col("x");
+        let call = |func, fallback| Expr::ScalarFunction {
+            func,
+            args: vec![col("x"), fallback],
+            data_type: DataType::Utf8,
+        };
+        let text = lit(ScalarValue::Utf8("fallback".into()));
+        assert!(strict(&call(ScalarFunc::ConcatStrict, text.clone()), &side));
+        assert!(!strict(&call(ScalarFunc::Concat, text.clone()), &side));
+        assert!(!strict(&call(ScalarFunc::Coalesce, text), &side));
+        assert!(strict(
+            &call(ScalarFunc::Coalesce, lit(ScalarValue::Null(DataType::Utf8))),
+            &side
+        ));
+        assert!(strict(&call(ScalarFunc::Coalesce, col("x")), &side));
+    }
+
+    #[test]
+    fn shared_display_names_bind_by_id_through_alias_and_residual() {
+        let scan = |name: &str, id| {
+            LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+                name,
+                Schema::new(vec![
+                    Field::new("id", DataType::Int64, false).with_id(goose_ir::ColumnId(id)),
+                ]),
+            ))
+        };
+        let a = scan("a", 1);
+        let b = scan("b", 2);
+        let c = scan("c", 3);
+        let key = |p: &LogicalPlan| goose_ir::col_ref(p.schema().field(0));
+        let (ak, bk, ck) = (key(&a), key(&b), key(&c));
+        let ab = test_join(a, b, JoinType::Left, vec![(ak.clone(), bk.clone())], None);
+        let filtered = |e| {
+            rewrite(LogicalPlan::Filter {
+                input: Box::new(ab.clone()),
+                predicate: Expr::IsNotNull(Box::new(e)),
+            })
+        };
+        assert!(!filtered(col("id")).transformed);
+        assert!(!filtered(ak.clone()).transformed);
+        assert!(filtered(bk.clone()).transformed);
+        let renamed = Schema::new(vec![
+            Field::new("payload", DataType::Int64, true),
+            Field::new("key", DataType::Int64, false),
+        ]);
+        let projected = LogicalPlan::SubqueryAlias {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(ab),
+                exprs: vec![bk.clone().alias("payload"), ak.clone().alias("key")],
+                schema: renamed.clone(),
+            }),
+            schema: renamed,
+            alias: "q".into(),
+        };
+        let inner = |filter| {
+            test_join(
+                projected.clone(),
+                c.clone(),
+                JoinType::Inner,
+                vec![(goose_ir::qualified_col("q", "key"), ck.clone())],
+                filter,
+            )
+        };
+        let moved = rewrite(inner(None)).data;
+        let LogicalPlan::Project { exprs, .. } = &moved else {
+            panic!()
+        };
+        assert_eq!(*exprs, vec![bk, ak, ck.clone()]);
+        let result = rewrite(inner(Some(
+            goose_ir::qualified_col("q", "payload").eq(ck.clone()),
+        )));
+        assert!(result.transformed);
+        let LogicalPlan::Join { left, .. } = &result.data else {
+            panic!()
+        };
+        assert!(matches!(
+            projected_join(left),
+            Some((
+                LogicalPlan::Join {
+                    join_type: JoinType::Inner,
+                    ..
+                },
+                _
+            ))
+        ));
     }
 }

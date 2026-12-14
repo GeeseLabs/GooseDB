@@ -152,22 +152,22 @@ fn push_node(
         LogicalPlan::Filter { input, predicate } => {
             let schema = input.schema();
             let folded = super::constant_folding::fold_expr(predicate.take(), &schema)?;
-            let norm = transform_expr_up(folded.data, &mut |node| {
+            let equalities = fold_equalities(folded.data, &schema, false);
+            let norm = transform_expr_up(equalities.data, &mut |node| {
                 if let Expr::BinaryExpr {
                     left,
                     op: BinaryOp::Or,
                     right,
                     ..
                 } = &node
-                    && let Some(folded) = fold_equalities(left, right, &schema)
-                        .or_else(|| goose_ir::stats::merge_closed_ranges(left, right, &schema))
+                    && let Some(folded) = goose_ir::stats::merge_closed_ranges(left, right, &schema)
                 {
                     return Ok(Transformed::yes(folded));
                 }
                 factor_common_conjuncts(node)
             })?;
             let mut result = push_filter_through(input.take(), norm.data, definitions, stats)?;
-            result.transformed |= norm.transformed || folded.transformed;
+            result.transformed |= norm.transformed || equalities.transformed || folded.transformed;
             Ok(result)
         }
         _ => Ok(Transformed::no(node)),
@@ -797,18 +797,19 @@ pub(super) fn factor_common_conjuncts(mut expr: Expr) -> Result<Transformed<Expr
     let total = |e: &Expr| e.is_infallible_with(None, true, &goose_function::scalar_is_total, None);
     let mut shared = Vec::new();
     let mut rest = Vec::new();
-    for (k, e) in lhs.iter().enumerate() {
-        let hoist = rhs.iter().position(|r| r == e).filter(|&i| {
+    let mut lhs = lhs.into_iter();
+    while let Some(e) = lhs.next() {
+        let hoist = rhs.iter().position(|r| *r == e).filter(|&i| {
             // An earlier right-arm conjunct moves too when it is infallible and shared.
-            total(e)
+            total(&e)
                 || (rest.is_empty()
                     && rhs[..i]
                         .iter()
-                        .all(|r| total(r) && lhs[k + 1..].contains(r)))
+                        .all(|r| total(r) && lhs.as_slice().contains(r)))
         });
         match hoist {
             Some(i) => shared.push(rhs.remove(i)),
-            None => rest.push(e.clone()),
+            None => rest.push(e),
         }
     }
     if shared.is_empty() {
