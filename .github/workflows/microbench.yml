@@ -54,6 +54,12 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
+      # Keep opt-level=3 while avoiding single-CGU ThinLTO stalls on 4-vCPU CI runners;
+      # both main baselines and PR runs share identical build flags for apples-to-apples comparisons.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_BENCH_LTO: "off"
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,8 +72,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p goose-bench --bin goose-bench
-          cargo build --release -p goose-io --example tpchgen
+          cargo build --release -p goose-bench --bin goose-bench -p goose-io --example tpchgen
 
       - name: Fetch latest main baseline artifact
         shell: bash
@@ -223,6 +228,7 @@ jobs:
           MARKER="<!-- goose-microbench-report -->"
           BODY_FILE="$RUNNER_TEMP/pr-comment.md"
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          FOUND=0
           {
             echo "$MARKER"
             echo "### GooseDB Micro-Benchmark Regression Report (non-blocking)"
@@ -230,11 +236,17 @@ jobs:
             echo ""
             for arch in x86_64 aarch64; do
               if [ -f "$RUNNER_TEMP/reports/$arch/pr-summary.md" ]; then
+                FOUND=1
                 cat "$RUNNER_TEMP/reports/$arch/pr-summary.md"
                 echo ""
               fi
             done
           } > "$BODY_FILE"
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No micro-benchmark summary artifacts found; skipping PR comment."
+            exit 0
+          fi
 
           EXISTING_ID="$(gh api \
             "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
