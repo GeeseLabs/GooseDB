@@ -21,10 +21,14 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::VariantBuilder;
+use goose_ir::hash::TableMap;
 use goose_ir::hash::TableSet;
 use goose_ir::variant::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
+use goose_vector::FlatVector;
+use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
@@ -113,6 +117,24 @@ impl UnnestOp {
             .outer_on
             .as_ref()
             .filter(|on| !matches!(on, Expr::Literal(ScalarValue::Boolean(true))));
+        if vectors.len() == 1
+            && condition.is_none()
+            && let Vector::Dictionary(dict) = vectors[0].as_ref()
+            && self.try_process_dictionary(
+                &batch,
+                active,
+                dict,
+                &schema,
+                fixed,
+                &mut charge,
+                &mut emit,
+            )?
+        {
+            self.metrics
+                .add_wall_ns(started.elapsed().as_nanos() as u64);
+            return Ok(());
+        }
+        let mut variant_builder = VariantBuilder::new();
         let mut flush =
             |chunk: &mut Chunk, charge: &mut MemoryReservation, fallback: Option<usize>| {
                 let out = if let Some(row) = fallback {
@@ -151,6 +173,8 @@ impl UnnestOp {
                 charge.clear();
                 Ok::<_, exn::Exn<ExecError>>(n)
             };
+        let mut reserved = 0usize;
+        let bulk_grow = fixed.saturating_mul(self.batch_size.min(256));
         for row in 0..batch.num_rows {
             if batch
                 .selection
@@ -185,16 +209,33 @@ impl UnnestOp {
                 }
                 if chunk.encoded_bytes.saturating_add(encoded_bytes) > arena_limit {
                     matched += flush(&mut chunk, &mut charge, None)?;
+                    reserved = 0;
                 }
                 // Allow for growing builder capacities, temporary encodings, and the final arena.
                 let bytes = fixed.saturating_add(encoded_bytes.saturating_mul(4));
-                if let Err(err) = charge.try_grow(bytes) {
-                    if err.code != ErrorCode::MemoryLimitExceeded || chunk.rows.is_empty() {
-                        return Err(err);
+                if reserved < bytes {
+                    let deficit = bytes - reserved;
+                    let chunk_grow = deficit.max(bulk_grow);
+                    match charge.try_grow(chunk_grow) {
+                        Ok(()) => reserved += chunk_grow,
+                        Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+                            if let Err(exact_err) = charge.try_grow(deficit) {
+                                if exact_err.code != ErrorCode::MemoryLimitExceeded
+                                    || chunk.rows.is_empty()
+                                {
+                                    return Err(exact_err);
+                                }
+                                matched += flush(&mut chunk, &mut charge, None)?;
+                                charge.try_grow(bytes)?;
+                                reserved = bytes;
+                            } else {
+                                reserved += deficit;
+                            }
+                        }
+                        Err(err) => return Err(err),
                     }
-                    matched += flush(&mut chunk, &mut charge, None)?;
-                    charge.try_grow(bytes)?;
                 }
+                reserved -= bytes;
                 chunk.rows.push(
                     u32::try_from(row)
                         .map_err(|_| ExecError::overflow("UNNEST row index overflow"))?,
@@ -205,26 +246,35 @@ impl UnnestOp {
                 }
                 for (out, element) in chunk.columns.iter_mut().zip(&elements) {
                     match element {
-                        Some(value) => out.append_variant(*value),
+                        Some(value) => {
+                            variant_builder.clear();
+                            variant_builder.add_value(*value).map_err(ExecError::from)?;
+                            out.try_append_builder(&mut variant_builder)
+                                .map_err(ExecError::from_vector)?;
+                        }
                         None => out.append_null(),
                     }
                 }
                 if chunk.rows.len() == self.batch_size {
                     matched += flush(&mut chunk, &mut charge, None)?;
+                    reserved = 0;
                 }
             }
             if condition.is_some() {
                 if !chunk.rows.is_empty() {
                     matched += flush(&mut chunk, &mut charge, None)?;
+                    reserved = 0;
                 }
                 if matched == 0 {
                     flush(&mut chunk, &mut charge, Some(row))?;
+                    reserved = 0;
                 }
             } else if self.outer_on.is_some() && count == 0 {
                 if !chunk.rows.is_empty() {
                     flush(&mut chunk, &mut charge, None)?;
                 }
                 flush(&mut chunk, &mut charge, Some(row))?;
+                reserved = 0;
             }
         }
         if !chunk.rows.is_empty() {
@@ -234,6 +284,287 @@ impl UnnestOp {
             .add_wall_ns(started.elapsed().as_nanos() as u64);
         Ok(())
     }
+
+    /// Preserves dictionary encoding for single-column `UNNEST` over a `Dictionary` array vector:
+    /// each referenced dictionary array is expanded once into a deduplicated element dictionary,
+    /// avoiding per-row Variant re-encoding and letting downstream operators (e.g. `CAST`,
+    /// `HashAgg`) keep operating on compact dictionary codes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal fast path shares caller-owned schema, reservation, and emit closure"
+    )]
+    fn try_process_dictionary(
+        &self,
+        batch: &RowVector,
+        active: usize,
+        dict: &DictionaryVector,
+        schema: &Arc<Schema>,
+        fixed: usize,
+        charge: &mut MemoryReservation,
+        emit: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<bool, ExecError> {
+        let dict_len = dict.values.len();
+        if dict_len == 0
+            || dict_len > active / 2
+            || !matches!(dict.values.as_ref(), Vector::Flat(_))
+        {
+            return Ok(false);
+        }
+        let (valid_rows, used_codes) = dict.active_codes(
+            batch
+                .selection
+                .as_ref()
+                .and_then(goose_vector::SelectivityVector::bitmap),
+        );
+        let mut dict_charge = MemoryReservation::new(self.pool.clone(), "UnnestExec dict");
+        let mut elem_builder = VariantVectorBuilder::with_capacity(dict_len);
+        let mut variant_builder = VariantBuilder::new();
+        let mut scratch = Vec::new();
+        let mut seen: TableMap<Vec<u8>, u32> = TableMap::default();
+        let mut flat_elem_ids: Vec<u32> = Vec::new();
+        let mut code_spans: Vec<(u32, u32)> = vec![(0, 0); dict_len];
+        let mut next_elem_id = 0u32;
+        let mut elem_arena_bytes = 0usize;
+
+        for (code, span) in code_spans.iter_mut().enumerate() {
+            if !used_codes.is_set(code) {
+                continue;
+            }
+            let array = match dict.values.variant_at(code) {
+                None | Some(VariantRef::JsonNull) => continue,
+                Some(VariantRef::Array(array)) => array,
+                Some(_) => exn::bail!(ExecError::type_mismatch(
+                    "UNNEST encountered a non-array VARIANT"
+                )),
+            };
+            let span_start = match u32::try_from(flat_elem_ids.len()) {
+                Ok(v) => v,
+                Err(_) => return Ok(false),
+            };
+            let mut span_len = 0u32;
+            for idx in 0..array.len() {
+                let Some(val) = array.get(idx) else {
+                    break;
+                };
+                variant_builder.clear();
+                variant_builder.add_value(val).map_err(ExecError::from)?;
+                scratch.clear();
+                variant_builder
+                    .finish_append_to(&mut scratch)
+                    .map_err(ExecError::from)?;
+                let elem_id = if let Some(&existing) = seen.get(scratch.as_slice()) {
+                    existing
+                } else {
+                    if elem_arena_bytes.saturating_add(scratch.len()) > u32::MAX as usize {
+                        return Ok(false);
+                    }
+                    let grow = scratch.len().saturating_mul(3).saturating_add(64);
+                    if let Err(err) = dict_charge.try_grow(grow) {
+                        if err.code == ErrorCode::MemoryLimitExceeded {
+                            return Ok(false);
+                        }
+                        return Err(err);
+                    }
+                    let id = next_elem_id;
+                    next_elem_id = match next_elem_id.checked_add(1) {
+                        Some(v) => v,
+                        None => return Ok(false),
+                    };
+                    elem_builder
+                        .try_append_variant_bytes(&scratch)
+                        .map_err(ExecError::from_vector)?;
+                    elem_arena_bytes += scratch.len();
+                    seen.insert(scratch.clone(), id);
+                    id
+                };
+                flat_elem_ids.push(elem_id);
+                span_len += 1;
+            }
+            *span = (span_start, span_len);
+        }
+        drop(seen);
+        drop(scratch);
+
+        let elem_values = Arc::new(Vector::Flat(elem_builder.finish()));
+        let with_ordinality = self.fields.len() > 1;
+        let cap = self.batch_size.min(4096);
+        let mut row_indices = Vec::with_capacity(cap);
+        let mut elem_indices = Vec::with_capacity(cap);
+        let mut ordinals = with_ordinality.then(|| MutableBuffer::with_capacity(cap));
+        let dict_indices = dict.indices.as_slice();
+
+        let mut flush_chunk = |row_indices: &mut Vec<u32>,
+                               elem_indices: &mut Vec<u32>,
+                               ordinals: &mut Option<MutableBuffer<i64>>,
+                               charge: &mut MemoryReservation,
+                               fallback: Option<usize>|
+         -> exn::Result<(), ExecError> {
+            let out = if let Some(row) = fallback {
+                charge.try_grow(fixed)?;
+                let mut columns = batch.take(&[row as u32]).columns;
+                columns.extend(self.fields.iter().map(|f| {
+                    Arc::new(Vector::new_constant(
+                        ScalarValue::Null(f.data_type.clone()),
+                        1,
+                    ))
+                }));
+                RowVector::new(schema.clone(), columns).map_err(ExecError::from_vector)?
+            } else {
+                let count = row_indices.len();
+                if count == 0 {
+                    return Ok(());
+                }
+                let mut columns = take_input_columns(batch, schema.len(), row_indices);
+                let out_indices = AlignedBuffer::from_slice(elem_indices);
+                columns.push(Arc::new(Vector::Dictionary(DictionaryVector {
+                    indices: out_indices,
+                    values: elem_values.clone(),
+                    nulls: None,
+                })));
+                if let Some(ords) = ordinals {
+                    let frozen =
+                        std::mem::replace(ords, MutableBuffer::with_capacity(cap)).freeze();
+                    columns.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+                        values: frozen,
+                        nulls: None,
+                    })));
+                }
+                row_indices.clear();
+                elem_indices.clear();
+                RowVector::new_with_rows(schema.clone(), columns, count)
+                    .map_err(ExecError::from_vector)?
+            };
+            self.metrics.add_rows_out(out.num_rows as u64);
+            self.metrics.add_batches_out(1);
+            emit(out)?;
+            charge.clear();
+            Ok(())
+        };
+
+        let mut reserved = 0usize;
+        let bulk_grow = fixed.saturating_mul(self.batch_size.min(4096));
+        for row in 0..batch.num_rows {
+            if batch
+                .selection
+                .as_ref()
+                .is_some_and(|s| !s.is_selected(row))
+            {
+                continue;
+            }
+            let is_valid = valid_rows.as_ref().is_none_or(|b| b.is_set(row));
+            let (span_start, span_len) = if is_valid {
+                code_spans[dict_indices[row] as usize]
+            } else {
+                (0, 0)
+            };
+            if span_len == 0 {
+                if self.outer_on.is_some() {
+                    if !row_indices.is_empty() {
+                        flush_chunk(
+                            &mut row_indices,
+                            &mut elem_indices,
+                            &mut ordinals,
+                            charge,
+                            None,
+                        )?;
+                    }
+                    flush_chunk(
+                        &mut row_indices,
+                        &mut elem_indices,
+                        &mut ordinals,
+                        charge,
+                        Some(row),
+                    )?;
+                    reserved = 0;
+                }
+                continue;
+            }
+            let row_u32 =
+                u32::try_from(row).map_err(|_| ExecError::overflow("UNNEST row index overflow"))?;
+            let slice = &flat_elem_ids[span_start as usize..(span_start + span_len) as usize];
+            for (k, &elem_id) in slice.iter().enumerate() {
+                if reserved < fixed {
+                    let deficit = fixed - reserved;
+                    let chunk_grow = deficit.max(bulk_grow);
+                    match charge.try_grow(chunk_grow) {
+                        Ok(()) => reserved += chunk_grow,
+                        Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+                            if let Err(exact_err) = charge.try_grow(deficit) {
+                                if exact_err.code != ErrorCode::MemoryLimitExceeded
+                                    || row_indices.is_empty()
+                                {
+                                    return Err(exact_err);
+                                }
+                                flush_chunk(
+                                    &mut row_indices,
+                                    &mut elem_indices,
+                                    &mut ordinals,
+                                    charge,
+                                    None,
+                                )?;
+                                charge.try_grow(fixed)?;
+                                reserved = fixed;
+                            } else {
+                                reserved += deficit;
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                reserved -= fixed;
+                row_indices.push(row_u32);
+                elem_indices.push(elem_id);
+                if let Some(ords) = &mut ordinals {
+                    ords.push((k + 1) as i64);
+                }
+                if row_indices.len() == self.batch_size {
+                    flush_chunk(
+                        &mut row_indices,
+                        &mut elem_indices,
+                        &mut ordinals,
+                        charge,
+                        None,
+                    )?;
+                    reserved = 0;
+                }
+            }
+        }
+        if !row_indices.is_empty() {
+            flush_chunk(
+                &mut row_indices,
+                &mut elem_indices,
+                &mut ordinals,
+                charge,
+                None,
+            )?;
+        }
+        Ok(true)
+    }
+}
+
+fn take_input_columns(input: &RowVector, out_cols: usize, rows: &[u32]) -> Vec<Arc<Vector>> {
+    // Share input payloads across each repeat of a row, including variable-length constants.
+    let mut columns = Vec::with_capacity(out_cols);
+    let mut constant_indices: Option<AlignedBuffer<u32>> = None;
+    for values in &input.columns {
+        let gathered = match values.as_ref() {
+            Vector::Constant(c)
+                if matches!(c.value, ScalarValue::Variant(_) | ScalarValue::Utf8(_)) =>
+            {
+                let indices = constant_indices
+                    .get_or_insert_with(|| AlignedBuffer::from_slice(rows))
+                    .clone();
+                Vector::Dictionary(DictionaryVector {
+                    indices,
+                    values: values.clone(),
+                    nulls: None,
+                })
+            }
+            _ => values.take_shared(rows),
+        };
+        columns.push(Arc::new(gathered));
+    }
+    columns
 }
 
 struct Chunk {
@@ -260,27 +591,7 @@ impl Chunk {
         input: &RowVector,
         schema: &Arc<Schema>,
     ) -> exn::Result<RowVector, ExecError> {
-        // Share input payloads across each repeat of a row, including variable-length constants.
-        let mut columns = Vec::with_capacity(schema.len());
-        let mut constant_indices: Option<AlignedBuffer<u32>> = None;
-        for values in &input.columns {
-            let gathered = match values.as_ref() {
-                Vector::Constant(c)
-                    if matches!(c.value, ScalarValue::Variant(_) | ScalarValue::Utf8(_)) =>
-                {
-                    let indices = constant_indices
-                        .get_or_insert_with(|| AlignedBuffer::from_slice(&self.rows))
-                        .clone();
-                    Vector::Dictionary(DictionaryVector {
-                        indices,
-                        values: values.clone(),
-                        nulls: None,
-                    })
-                }
-                _ => values.take_shared(&self.rows),
-            };
-            columns.push(Arc::new(gathered));
-        }
+        let mut columns = take_input_columns(input, schema.len(), &self.rows);
         for builder in &mut self.columns {
             let finished =
                 std::mem::replace(builder, VariantVectorBuilder::with_capacity(0)).finish();
@@ -349,6 +660,162 @@ mod tests {
         .unwrap();
         assert!(chunk_sizes.len() > 1, "{chunk_sizes:?}");
         assert_eq!(chunk_sizes.iter().sum::<usize>(), 30);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn unnest_dictionary_preserves_encoding_deduplicates_elements_and_matches_flat() {
+        let id = Field::new("id", DataType::Int64, false);
+        let tags = Field::new("tags", DataType::Variant, true);
+        let schema = Arc::new(Schema::new(vec![id.clone(), tags.clone()]));
+        let dict_vals = Vector::from_scalars(
+            &DataType::Variant,
+            &[
+                ScalarValue::Variant(parse_json(r#"["a","b","a"]"#).unwrap()),
+                ScalarValue::Variant(parse_json(r#"["b",null]"#).unwrap()),
+                ScalarValue::Variant(parse_json(r#"[]"#).unwrap()),
+                ScalarValue::Variant(parse_json(r#"null"#).unwrap()),
+                // Unreferenced non-array dictionary entry must not raise an error.
+                ScalarValue::Variant(parse_json(r#""ignored_non_array""#).unwrap()),
+            ],
+        )
+        .unwrap();
+        let indices = vec![0u32, 1, 2, 3, 0, 1, 0, 4, 0, 1, 2, 0];
+        let row_nulls = Bitmap::from_bools(&[
+            true, true, true, true, false, true, true, true, true, true, true, true,
+        ]);
+        // Row 7 points at code 4 ("ignored_non_array") but is deselected.
+        let selection = SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+            true, true, true, true, true, true, true, false, true, true, true, true,
+        ]));
+        let dict_vec = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&indices),
+            values: Arc::new(dict_vals),
+            nulls: Some(row_nulls),
+        });
+        let flat_vec = Vector::Flat(dict_vec.to_flat());
+        let ids: Vec<ScalarValue> = (0..indices.len() as i64).map(ScalarValue::Int64).collect();
+        let id_vec = Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap());
+
+        let dict_batch = RowVector::new_with_rows(
+            schema.clone(),
+            vec![id_vec.clone(), Arc::new(dict_vec)],
+            indices.len(),
+        )
+        .unwrap()
+        .with_selection(selection.clone());
+        let flat_batch =
+            RowVector::new_with_rows(schema, vec![id_vec, Arc::new(flat_vec)], indices.len())
+                .unwrap()
+                .with_selection(selection);
+
+        let collect = |batch: RowVector, outer: bool, with_ord: bool| {
+            let mut fields = vec![Field::new("tag", DataType::Variant, true)];
+            if with_ord {
+                fields.push(Field::new("ord", DataType::Int64, true));
+            }
+            let op = UnnestOp::new(
+                outer.then_some(Expr::Literal(ScalarValue::Boolean(true))),
+                vec![col_ref(&tags)],
+                fields,
+                4,
+                None,
+            );
+            let mut rows = Vec::new();
+            let mut saw_dict_out = false;
+            op.process(batch, |chunk| {
+                if let Vector::Dictionary(d) = chunk.column(2).as_ref() {
+                    saw_dict_out = true;
+                    // Distinct elements across active arrays are "a", "b", and json null (3 total).
+                    assert_eq!(d.values.len(), 3);
+                }
+                for r in 0..chunk.num_rows {
+                    let ord = with_ord.then(|| chunk.column(3).get_scalar(r));
+                    rows.push((
+                        chunk.column(0).get_scalar(r),
+                        chunk.column(2).get_scalar(r),
+                        ord,
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap();
+            (rows, saw_dict_out)
+        };
+
+        for outer in [false, true] {
+            for with_ord in [false, true] {
+                let (got, saw_dict) = collect(dict_batch.clone(), outer, with_ord);
+                let (expected, _) = collect(flat_batch.clone(), outer, with_ord);
+                assert!(
+                    saw_dict,
+                    "expected Dictionary output (outer={outer}, ord={with_ord})"
+                );
+                assert_eq!(got, expected, "mismatch for outer={outer}, ord={with_ord}");
+            }
+        }
+    }
+
+    #[test]
+    fn unnest_dictionary_rejects_active_non_array_and_handles_tight_budget() {
+        let tags = Field::new("tags", DataType::Variant, false);
+        let schema = Arc::new(Schema::new(vec![tags.clone()]));
+        let bad_dict = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0u32, 0, 1, 0]),
+            values: Arc::new(
+                Vector::from_scalars(
+                    &DataType::Variant,
+                    &[
+                        ScalarValue::Variant(parse_json(r#"[1,2]"#).unwrap()),
+                        ScalarValue::Variant(parse_json(r#"{"not":"array"}"#).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            ),
+            nulls: None,
+        });
+        let bad_batch =
+            RowVector::new_with_rows(schema.clone(), vec![Arc::new(bad_dict)], 4).unwrap();
+        let op = UnnestOp::new(
+            None,
+            vec![col_ref(&tags)],
+            vec![Field::new("tag", DataType::Variant, true)],
+            16,
+            None,
+        );
+        let err = op.process(bad_batch, |_| Ok(())).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TypeMismatch);
+
+        // Tight memory budget that rejects dict pre-expansion falls back seamlessly to streaming.
+        let big_elem = format!(r#"["{}"]"#, "x".repeat(512));
+        let tight_dict = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0u32; 8]),
+            values: Arc::new(
+                Vector::from_scalars(
+                    &DataType::Variant,
+                    &[ScalarValue::Variant(parse_json(&big_elem).unwrap())],
+                )
+                .unwrap(),
+            ),
+            nulls: None,
+        });
+        let tight_batch = RowVector::new_with_rows(schema, vec![Arc::new(tight_dict)], 8).unwrap();
+        let pool = MemoryPool::new(4096);
+        let tight_op = UnnestOp::new(
+            None,
+            vec![col_ref(&tags)],
+            vec![Field::new("tag", DataType::Variant, true)],
+            8,
+            Some(pool.clone()),
+        );
+        let mut total = 0usize;
+        tight_op
+            .process(tight_batch, |chunk| {
+                total += chunk.num_rows;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(total, 8);
         assert_eq!(pool.reserved_bytes(), 0);
     }
 }
