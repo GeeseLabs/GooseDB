@@ -41,32 +41,63 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The archives are named after the tag, but the CLI and the wheel report
-      # the versions from Cargo.toml and pyproject.toml. Refuse to build when
-      # those disagree with the tag.
+      # The archives are named after the tag, but the CLI, C header, wheel, and
+      # console package report versions from their manifests. Refuse to build
+      # when any of those disagree with the tag.
       - name: Check the tag against the package versions
         if: github.ref_type == 'tag'
         shell: bash
         run: |
           python3 - "${GITHUB_REF_NAME#v}" <<'PY'
+          import json
+          import re
           import sys
           import tomllib
 
           tag = sys.argv[1]
+          base_match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", tag)
+          if not base_match:
+              print(f"Tag {tag} is not a valid semantic version (X.Y.Z[-pre]).", file=sys.stderr)
+              sys.exit(1)
+          major, minor, patch = base_match.groups()
+
+          cargo = tomllib.load(open("Cargo.toml", "rb"))
           sources = {
               "Cargo.toml [workspace.package].version":
-                  tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"],
+                  cargo["workspace"]["package"]["version"],
               "python/pyproject.toml [project].version":
                   tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"],
+              "console/package.json version":
+                  json.load(open("console/package.json", "r", encoding="utf-8"))["version"],
           }
-          mismatched = [f"{name} is {value}" for name, value in sources.items() if value != tag]
+          for dep_name, dep_spec in cargo["workspace"].get("dependencies", {}).items():
+              if isinstance(dep_spec, dict) and dep_name.startswith("goose-") and "path" in dep_spec and "version" in dep_spec:
+                  sources[f"Cargo.toml [workspace.dependencies].{dep_name}.version"] = dep_spec["version"]
+
+          header = open("crates/goose-dataframe/include/goose.h", "r", encoding="utf-8").read()
+          for macro, expected in [
+              ("GOOSE_VERSION_MAJOR", major),
+              ("GOOSE_VERSION_MINOR", minor),
+              ("GOOSE_VERSION_PATCH", patch),
+              ("GOOSE_VERSION_STRING", f'"{tag}"'),
+          ]:
+              match = re.search(rf"^#define\s+{macro}\s+(.+?)\s*$", header, re.MULTILINE)
+              actual = match.group(1) if match else "<missing>"
+              if actual != expected:
+                  sources[f"crates/goose-dataframe/include/goose.h {macro}"] = f"{actual} (expected {expected})"
+
+          mismatched = [
+              f"{name} is {value}"
+              for name, value in sources.items()
+              if value != tag
+          ]
           if mismatched:
               print(f"Tag {tag} does not match the package versions:", file=sys.stderr)
               for problem in mismatched:
                   print(f"  {problem}", file=sys.stderr)
-              print("Bump both versions to the tag, or retag, before publishing.", file=sys.stderr)
+              print("Bump all package versions and goose.h macros to the tag, or retag, before publishing.", file=sys.stderr)
               sys.exit(1)
-          print(f"Cargo.toml and pyproject.toml both report {tag}")
+          print(f"Cargo.toml, pyproject.toml, console/package.json, and goose.h all report {tag}")
           PY
 
   package:
@@ -306,6 +337,9 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
             type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

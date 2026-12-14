@@ -10,9 +10,9 @@ description: GooseDB 安装与源码构建指南，涵盖 pygoose Python 包、g
 | 目标组件 | 获取方式 | 环境要求 |
 | --- | --- | --- |
 | **Python（`pygoose`）** | `pip install pygoose`（PyPI 预编译 Wheel） | `Python 3.10+`，零第三方 Python 依赖 |
-| **`goose` CLI** | 从源码 `cargo build --locked --release -p goose-cli` | `Rust 1.98.0+` |
-| **C11 库与头文件（`goose.h`）** | 从源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | `Rust 1.98.0+` 或 Docker |
-| **本地集群** | `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose |
+| **`goose` CLI** | [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 预编译包或源码 `cargo build --locked --release -p goose-cli` | Linux `x86_64`/`aarch64`（`glibc >= 2.28`）、macOS `14+` `arm64`；源码构建需 `Rust 1.98.0+` |
+| **C11 库与头文件（`goose.h`）** | GitHub Releases C SDK 预编译包、源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | 预编译包同上；源码构建需 `Rust 1.98.0+` 或 Docker |
+| **容器镜像与本地集群** | `ghcr.io/geeselabs/goosedb:<tag>` 多架构镜像或 `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose（`linux/amd64`, `linux/arm64`） |
 | **TypeScript 与 Go 远程客户端** | 从源码仓库 `sdks/typescript` 与 `sdks/go` 引用 | `Node.js 24+` 或 `Go 1.22+` |
 
 开发版的目录路由和作业恢复需要[用同一份源码构建命令行和 Python 客户端](/zh/guide/local-to-cluster)。
@@ -35,9 +35,14 @@ python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)"
 
 在尚无预编译 Wheel 的平台上，如果仅连接远程 HTTP Coordinator 集群，可以设置 `GOOSE_NO_BUNDLE_LIB=1` 安装纯标准库远程客户端；如需进程内嵌入，可先按下一节编译 `goose-dataframe` 再执行 `pip install -e ./python`。详见 [Python 嵌入（`pygoose`）](/zh/guide/embed/python)。
 
-## `goose` CLI 与 C11 库（源码编译）
+## `goose` CLI 与 C11 库（预编译包或源码编译）
 
-GooseDB 工作区要求 **`Rust 1.98.0+`**（Rust 2024 Edition）。编译生成的 `goose` 可执行文件没有外部运行时依赖。
+每个正式版本都会在 [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 发布预编译压缩包与 `SHA256SUMS`（覆盖 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（`glibc >= 2.28`）与 `aarch64-apple-darwin`（macOS 14+））：
+
+- CLI 二进制包：`goose-<tag>-<target>.tar.gz`（解压后将 `goose` 放入 `PATH` 即可）
+- C11 SDK 包：`libgoose_dataframe-<tag>-<target>.tar.gz`（包含 `lib/libgoose_dataframe.{so,dylib}`、`lib/libgoose_dataframe.a` 与 `include/goose.h`）
+
+如需从源码编译，GooseDB 工作区要求 **`Rust 1.98.0+`**（Rust 2024 Edition）。编译生成的 `goose` 可执行文件没有外部运行时依赖。
 
 克隆官方仓库并构建 `goose` CLI：
 
@@ -63,7 +68,14 @@ docker build --target cabi --output dist .
 
 完整的 12 个导出符号与内存所有权约定请参阅 [C ABI 与 Rust 嵌入](/zh/guide/embed/c-abi-and-rust)。
 
-## 本地集群（Docker Compose）
+## 容器镜像与本地集群（Docker Compose）
+
+正式版本同时向 GitHub Container Registry 发布多架构镜像（`linux/amd64`、`linux/arm64`：`ghcr.io/geeselabs/goosedb:<tag>`），可直接拉起带临时开发令牌的单节点 Coordinator：
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/geeselabs/goosedb:<tag> \
+  serve --http 0.0.0.0:8080 --dev-token
+```
 
 仓库内置的 `deploy/compose.yaml` 会从本地源码构建单镜像并启动 1 个 Coordinator 与 2 个直连 TCP Worker，同时自动挂载 `http://127.0.0.1:8080/` 上的离线 Web Console：
 

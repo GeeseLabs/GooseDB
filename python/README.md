@@ -44,7 +44,7 @@ A Flock is a managed compute pool (hosted by an operator or started locally with
 import pygoose
 from pygoose import compute
 
-print(compute.sizes())  # Sizes that fit on this host
+print(compute.profiles())  # Recommended physical profiles for this host
 # Operator / pool owner manages the Flock lifecycle (scales on demand, suspends on idle)
 with pygoose.Flock("analytics", threads=2, memory_limit="2GiB") as pool:
     # Any Goose session can join, run queries, and leave while the Flock stays alive
@@ -62,7 +62,7 @@ with pygoose.Flock("analytics", threads=2, memory_limit="2GiB") as pool:
 import pygoose
 print(pygoose.version())
 q6 = pygoose.sql("CALL tpch(6)").to_pylist()
-with pygoose.connect("./demo.goose", workspace='set timezone = "UTC"', memory_limit_bytes=256 * 1024 * 1024,
+with pygoose.connect(":memory:", workspace='set timezone = "UTC"', memory_limit_bytes=256 * 1024 * 1024,
                    num_threads=4, scratch_dir="/tmp/goose-cache", read_only=False,
                    tenant_id="analytics") as db:
     res = db.sql(
@@ -100,7 +100,7 @@ Inputs support Arrow streams (`__arrow_c_stream__`), Arrow arrays (`__arrow_c_ar
 
 ## Remote Coordinator & Async Jobs
 
-To start your own coordinator, [build the CLI](../README.md#build-from-source) separately and run `goose serve --http 127.0.0.1:8080` in another terminal. The following query runs on that coordinator and prints a count of five. Stop the server with Ctrl+C when finished.
+To start your own coordinator, [install or build the CLI](https://goosedb.org/guide/installation) separately and run `goose serve --http 127.0.0.1:8080` in another terminal. The following query runs on that coordinator and prints a count of five. Stop the server with Ctrl+C when finished.
 
 ```python
 import pygoose
@@ -112,7 +112,7 @@ with pygoose.connect("http://127.0.0.1:8080") as db:
 
 Both embedded and remote sessions support background jobs, cursors and workspaces. Remote connections also accept `token`, `timeout`, `tls_ca_file` and `ssl_context`. For a shared coordinator, use HTTPS and supply credentials separately.
 
-To keep local tables in Python and send reads of one catalog to a remote service, follow [From local to cluster](../docs/guide/local-to-cluster.md). The walkthrough uses the current checkout for named compute connections and shows how to save a job reference, resume it and fetch a page. See the [Python guide](../docs/guide/embed/python.md) for the full connection options.
+To keep local tables in Python and send reads of one catalog to a remote service, follow [From local to cluster](https://goosedb.org/guide/local-to-cluster). The walkthrough uses the current checkout for named compute connections and shows how to save a job reference, resume it and fetch a page. See the [Python guide](https://goosedb.org/guide/embed/python) for the full connection options.
 
 ## API Reference
 
@@ -121,7 +121,7 @@ Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `Goose
 | Symbol | Contract |
 | --- | --- |
 | `pygoose.version()` / `pygoose.sql(sql, params=None)` | Linked library version / one-shot `:memory:` query |
-| `pygoose.connect(uri=":memory:", ...)` / `Database` / `RemoteSession` | Open embedded database (`.goose`, dir, `sample://`) or HTTP(S) coordinator; `.session(...)` for CoW sessions |
+| `pygoose.connect(uri=":memory:", ...)` / `Database` / `RemoteSession` | Open embedded database (`:memory:`, dir, `sample://`) or HTTP(S) coordinator; `.session(...)` for CoW sessions |
 | `sql(sql, params=None)` (`.execute`) / `submit(...)` / `cursor()` | Run SQL scripts (`QueryResult`), submit async `Job` (`.job_id`, `.state`, `.progress()`, `.wait()`, `.result()`, `.cancel()`), or open DB-API `Cursor` (`execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`) |
 | `apply_workspace(ws)` / `mount(...)` / `unmount(...)` / `cancel()` / `progress()` / `close()` | Update workspace or remote mounts, cancel lock-free, read progress (`phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`), or close |
 | `import_arrow_stream(name, obj)` / `register(name, obj)` | Register Arrow stream/array, `LazyFrame`, or `__dataframe__` producer on `Database` or `Session` |
@@ -135,4 +135,4 @@ python3 -m unittest discover -s python/tests
 uv run --with pyarrow --with polars python -m unittest discover -s python/tests
 ```
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [Apache License, Version 2.0](https://github.com/GeeseLabs/GooseDB/blob/main/LICENSE).
