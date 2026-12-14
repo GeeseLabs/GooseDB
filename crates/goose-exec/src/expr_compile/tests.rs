@@ -1893,4 +1893,128 @@ mod tests {
             vec![0, 1]
         );
     }
+
+    #[test]
+    fn decimal_precision_guard_only_checks_computed_slots_and_sparse_dict_refs() {
+        let dec2 = DataType::Decimal(2, 0);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d1", dec2.clone(), false),
+            Field::new("d2", dec2.clone(), false),
+        ]));
+        let exprs = [binary(col("d1"), BinaryOp::Add, col("d1")), col("d2")];
+        let program = ExprCompiler::compile(&exprs, &schema, None).unwrap();
+        assert_eq!(program.decimal_bound_slots, vec![(0, 2)]);
+
+        // Passthrough column `d2` is not scanned even when out of contract.
+        let passthrough_batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&[1i128, 2]),
+                    precision: 2,
+                    scale: 0,
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&[1000i128, 2000]),
+                    precision: 2,
+                    scale: 0,
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+        assert!(program.matches_batch_schema(&passthrough_batch));
+
+        // Sparse dictionary checks only referenced non-null entries when values.len() > indices.len().
+        let mut dict_vals = vec![1000i128; 100];
+        dict_vals[0] = 5;
+        let dict_backing = Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            values: AlignedBuffer::from_slice(&dict_vals),
+            precision: 2,
+            scale: 0,
+            nulls: None,
+        }));
+        let valid_sparse = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    values: Arc::clone(&dict_backing),
+                    indices: AlignedBuffer::from_slice(&[0u32, 1]),
+                    nulls: Some(Bitmap::from_bools(&[true, false])),
+                })),
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&[1i128, 2]),
+                    precision: 2,
+                    scale: 0,
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+        assert!(program.matches_batch_schema(&valid_sparse));
+
+        let invalid_sparse = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    values: Arc::clone(&dict_backing),
+                    indices: AlignedBuffer::from_slice(&[0u32, 1]),
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&[1i128, 2]),
+                    precision: 2,
+                    scale: 0,
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+        assert!(!program.matches_batch_schema(&invalid_sparse));
+
+        // Nested sparse dictionaries follow only referenced codes without scanning unreferenced entries.
+        let inner_dict = Arc::new(Vector::Dictionary(DictionaryVector {
+            values: dict_backing,
+            indices: AlignedBuffer::from_slice(&[0u32, 1, 2, 3, 4]),
+            nulls: None,
+        }));
+        let valid_nested = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    values: Arc::clone(&inner_dict),
+                    indices: AlignedBuffer::from_slice(&[0u32, 1]),
+                    nulls: Some(Bitmap::from_bools(&[true, false])),
+                })),
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&[1i128, 2]),
+                    precision: 2,
+                    scale: 0,
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+        assert!(program.matches_batch_schema(&valid_nested));
+
+        let invalid_nested = RowVector::new(
+            schema,
+            vec![
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    values: inner_dict,
+                    indices: AlignedBuffer::from_slice(&[0u32, 1]),
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&[1i128, 2]),
+                    precision: 2,
+                    scale: 0,
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+        assert!(!program.matches_batch_schema(&invalid_nested));
+    }
 }

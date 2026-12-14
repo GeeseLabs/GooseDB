@@ -20,6 +20,8 @@ use goose_vector::SelectivityVector;
 use super::shifted_sum::ShiftedSum;
 use super::*;
 use crate::error::ExecError;
+use crate::expr_compile::CompiledProgram;
+use crate::expr_compile::ExprCompiler;
 use crate::expr_eval::eval_on_rows;
 use crate::expr_eval::filter_with;
 use crate::expr_eval::integer::IntegerProgram;
@@ -259,7 +261,18 @@ pub(super) fn strict_selection(
     expr: &Expr,
     batch: &RowVector,
 ) -> exn::Result<SelectivityVector, ExecError> {
-    let selected = batch.selection.as_ref().filter(|s| !s.is_all_selected());
+    strict_selection_with_active(expr, batch, batch.selection.as_ref())
+}
+
+fn strict_selection_with_active(
+    expr: &Expr,
+    batch: &RowVector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<SelectivityVector, ExecError> {
+    let selected = active.filter(|s| !s.is_all_selected());
+    if selected.is_some_and(SelectivityVector::is_empty_selection) {
+        return Ok(SelectivityVector::empty(batch.num_rows));
+    }
     let rows: Vec<_> = selected
         .into_iter()
         .flat_map(|s| s.iter_selected().map(|r| r as u32))
@@ -305,15 +318,17 @@ fn compact_value(
 /// Returns `true` if `expr` cannot fail on `batch.selection` because every fallible
 /// sub-expression has already succeeded and been cached on `batch.selection`.
 #[stacksafe::stacksafe]
-fn is_cached_infallible(expr: &Expr, cache: &[(&Expr, Arc<Vector>)]) -> bool {
-    if expr.is_infallible() || cache.iter().any(|(key, _)| *key == expr) {
+fn is_cached_infallible(expr: &Expr, batch: &RowVector, cache: &[(&Expr, Arc<Vector>)]) -> bool {
+    if (expr.is_infallible() && crate::expr_compile::expr_decimal_inputs_in_contract(expr, batch))
+        || cache.iter().any(|(key, _)| same_physical_expr(key, expr))
+    {
         return true;
     }
     match expr {
         Expr::BinaryExpr {
             left, op, right, ..
         } if op.is_comparison() || op.is_logical() => {
-            is_cached_infallible(left, cache) && is_cached_infallible(right, cache)
+            is_cached_infallible(left, batch, cache) && is_cached_infallible(right, batch, cache)
         }
         Expr::UnaryExpr {
             op: goose_ir::UnaryOp::Not,
@@ -321,19 +336,179 @@ fn is_cached_infallible(expr: &Expr, cache: &[(&Expr, Arc<Vector>)]) -> bool {
             ..
         }
         | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr) => is_cached_infallible(expr, cache),
+        | Expr::IsNotNull(expr) => is_cached_infallible(expr, batch, cache),
         Expr::Between {
             expr, low, high, ..
         } => {
-            is_cached_infallible(expr, cache)
-                && is_cached_infallible(low, cache)
-                && is_cached_infallible(high, cache)
+            is_cached_infallible(expr, batch, cache)
+                && is_cached_infallible(low, batch, cache)
+                && is_cached_infallible(high, batch, cache)
         }
         Expr::InList { expr, list, .. } => {
-            is_cached_infallible(expr, cache) && list.iter().all(|e| is_cached_infallible(e, cache))
+            is_cached_infallible(expr, batch, cache)
+                && list.iter().all(|e| is_cached_infallible(e, batch, cache))
         }
         _ => false,
     }
+}
+
+fn same_physical_scalar(a: &ScalarValue, b: &ScalarValue) -> bool {
+    match (a, b) {
+        (ScalarValue::Float32(x), ScalarValue::Float32(y)) => x.to_bits() == y.to_bits(),
+        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.to_bits() == y.to_bits(),
+        (ScalarValue::Decimal128(x, p1, s1), ScalarValue::Decimal128(y, p2, s2)) => {
+            x == y && p1 == p2 && s1 == s2
+        }
+        (ScalarValue::Variant(x), ScalarValue::Variant(y)) => x.as_bytes() == y.as_bytes(),
+        _ => a == b,
+    }
+}
+
+#[stacksafe::stacksafe]
+fn collect_expr_nodes<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    out.push(expr);
+    expr.any_child(|child| {
+        collect_expr_nodes(child, out);
+        false
+    });
+}
+
+fn same_physical_expr(left: &Expr, right: &Expr) -> bool {
+    if left != right {
+        return false;
+    }
+    let mut left_nodes = Vec::new();
+    let mut right_nodes = Vec::new();
+    collect_expr_nodes(left, &mut left_nodes);
+    collect_expr_nodes(right, &mut right_nodes);
+    left_nodes.len() == right_nodes.len()
+        && left_nodes.into_iter().zip(right_nodes).all(|(l, r)| {
+            l.get_type() == r.get_type()
+                && match (l, r) {
+                    (Expr::Literal(a), Expr::Literal(b)) => same_physical_scalar(a, b),
+                    (
+                        Expr::Column {
+                            id: li,
+                            qualifier: lq,
+                            name: ln,
+                            data_type: lt,
+                        },
+                        Expr::Column {
+                            id: ri,
+                            qualifier: rq,
+                            name: rn,
+                            data_type: rt,
+                        },
+                    ) => li == ri && lq == rq && ln == rn && lt == rt,
+                    _ => true,
+                }
+        })
+}
+
+#[derive(Clone)]
+enum CompiledPredicate {
+    And(Box<Self>, Box<Self>),
+    Leaf {
+        program: CompiledProgram,
+        use_filter: bool,
+    },
+}
+
+impl CompiledPredicate {
+    #[stacksafe::stacksafe]
+    fn compile(expr: &Expr, schema: &Schema) -> Option<Self> {
+        if let Expr::BinaryExpr {
+            left,
+            op: goose_ir::BinaryOp::And,
+            right,
+            ..
+        } = expr
+        {
+            return Some(Self::And(
+                Box::new(Self::compile(left, schema)?),
+                Box::new(Self::compile(right, schema)?),
+            ));
+        }
+        let program = ExprCompiler::compile_filter(expr, schema, None).ok()?;
+        // Interpreted `filter_with` does not unwrap `Expr::Alias` around logical
+        // operators; avoid compiled/interpreted divergence on aliased fallible trees.
+        if !program.is_infallible() && expr.any_expr(&mut |n| matches!(n, Expr::Alias { .. })) {
+            return None;
+        }
+        let use_filter = program.is_infallible() || simple_predicate(expr);
+        Some(Self::Leaf {
+            program,
+            use_filter,
+        })
+    }
+
+    #[stacksafe::stacksafe]
+    fn is_infallible(&self) -> bool {
+        match self {
+            Self::And(l, r) => l.is_infallible() && r.is_infallible(),
+            Self::Leaf { program, .. } => program.is_infallible(),
+        }
+    }
+
+    #[stacksafe::stacksafe]
+    fn is_infallible_for_batch(&self, batch: &RowVector) -> bool {
+        match self {
+            Self::And(l, r) => l.is_infallible_for_batch(batch) && r.is_infallible_for_batch(batch),
+            Self::Leaf { program, .. } => {
+                program.is_infallible() && program.matches_batch_schema(batch)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SharedOrdinarySegment {
+    program: CompiledProgram,
+}
+
+fn eval_compiled_strict_selection(
+    program: &CompiledProgram,
+    batch: &RowVector,
+    active: Option<&SelectivityVector>,
+) -> Option<exn::Result<SelectivityVector, ExecError>> {
+    let selected = active.filter(|s| !s.is_all_selected());
+    if selected.is_some_and(SelectivityVector::is_empty_selection) {
+        return Some(Ok(SelectivityVector::empty(batch.num_rows)));
+    }
+    let rows: Vec<u32> = selected
+        .into_iter()
+        .flat_map(|s| s.iter_selected().map(|r| r as u32))
+        .collect();
+    let value = if selected.is_some() {
+        match program.try_eval_one_on_rows_trusted(batch, &rows)? {
+            Ok(v) => v,
+            Err(err) => return Some(Err(err)),
+        }
+    } else {
+        match program.try_eval_one_trusted(batch, None)? {
+            Ok(v) => v,
+            Err(err) => return Some(Err(err)),
+        }
+    };
+    let hits = goose_vector::select_boolean(&value, true, None)
+        .unwrap_or_else(|_| SelectivityVector::empty(value.len()));
+    if selected.is_some() {
+        let mut out = MutableBitmap::new_all_unset(batch.num_rows);
+        for hit in hits.iter_selected() {
+            out.set(rows[hit] as usize);
+        }
+        Some(Ok(SelectivityVector::from_bitmap(out.freeze())))
+    } else {
+        Some(Ok(hits))
+    }
+}
+
+struct PredicateEvalCtx<'a, 'b> {
+    batch: &'b RowVector,
+    masks: &'b mut Vec<(&'a Expr, SelectivityVector)>,
+    cache: &'b mut Vec<(&'a Expr, Arc<Vector>)>,
+    specs: &'a [AggSpec],
+    earlier: &'b [Argument],
 }
 
 /// The cache contains masks on the original active domain. A fallible right
@@ -341,43 +516,82 @@ fn is_cached_infallible(expr: &Expr, cache: &[(&Expr, Arc<Vector>)]) -> bool {
 #[stacksafe::stacksafe]
 fn predicate_mask<'a>(
     expr: &'a Expr,
-    batch: &RowVector,
-    masks: &mut Vec<(&'a Expr, SelectivityVector)>,
-    cache: &mut Vec<(&'a Expr, Arc<Vector>)>,
-    specs: &'a [AggSpec],
-    earlier: &[Argument],
+    active: Option<&SelectivityVector>,
+    ctx: &mut PredicateEvalCtx<'a, '_>,
+    compiled: Option<&CompiledPredicate>,
 ) -> exn::Result<SelectivityVector, ExecError> {
-    if let Some((_, mask)) = masks.iter().find(|(key, _)| *key == expr) {
+    let same_mask = match (active, ctx.batch.selection.as_ref()) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::ptr::eq(a, b),
+        _ => false,
+    };
+    if same_mask
+        && let Some((_, mask)) = ctx
+            .masks
+            .iter()
+            .find(|(key, _)| same_physical_expr(key, expr))
+    {
         return Ok(mask.clone());
     }
-    let mask = match expr {
-        Expr::BinaryExpr {
-            left,
-            op: goose_ir::BinaryOp::And,
-            right,
-            ..
-        } => {
-            let left = predicate_mask(left, batch, masks, cache, specs, earlier)?;
-            if left.active_count() == 0 {
-                left
-            } else if is_cached_infallible(right, cache) {
-                left.intersect(&predicate_mask(right, batch, masks, cache, specs, earlier)?)
-            } else {
-                let mut evaluate = |e: &'a Expr, active: Option<&SelectivityVector>| {
-                    eval_cached_arg(e, batch, active, cache, specs, earlier)
-                };
-                filter_with(right, batch, Some(&left), &mut evaluate)?
+    if let Expr::BinaryExpr {
+        left,
+        op: goose_ir::BinaryOp::And,
+        right,
+        ..
+    } = expr
+    {
+        let (cl, cr) = match compiled {
+            Some(CompiledPredicate::And(l, r)) => (Some(l.as_ref()), Some(r.as_ref())),
+            _ => (None, None),
+        };
+        let left_mask = predicate_mask(left, active, ctx, cl)?;
+        let mask = if left_mask.active_count() == 0 {
+            left_mask
+        } else if same_mask
+            && (is_cached_infallible(right, ctx.batch, ctx.cache)
+                || cr.is_some_and(|c| c.is_infallible_for_batch(ctx.batch)))
+        {
+            left_mask.intersect(&predicate_mask(right, active, ctx, cr)?)
+        } else {
+            predicate_mask(right, Some(&left_mask), ctx, cr)?
+        };
+        if same_mask {
+            ctx.masks.push((expr, mask.clone()));
+        }
+        return Ok(mask);
+    }
+    if let Some(CompiledPredicate::Leaf {
+        program,
+        use_filter,
+    }) = compiled
+    {
+        // A narrowed right-hand conjunct (`!same_mask`) matches `filter_with`
+        // short-circuit semantics, while a standalone/left non-simple fallible
+        // predicate keeps strict 3VL evaluation semantics.
+        let evaluated = if *use_filter || !same_mask {
+            program.try_eval_filter_trusted(ctx.batch, active)
+        } else {
+            eval_compiled_strict_selection(program, ctx.batch, active)
+        };
+        if let Some(result) = evaluated {
+            let mask = result?;
+            if same_mask {
+                ctx.masks.push((expr, mask.clone()));
             }
+            return Ok(mask);
         }
-        _ if simple_predicate(expr) => {
-            let mut evaluate = |e: &'a Expr, active: Option<&SelectivityVector>| {
-                eval_cached_arg(e, batch, active, cache, specs, earlier)
-            };
-            filter_with(expr, batch, batch.selection.as_ref(), &mut evaluate)?
-        }
-        _ => strict_selection(expr, batch)?,
+    }
+    let mask = if !same_mask || simple_predicate(expr) {
+        let mut evaluate = |e: &'a Expr, cur_active: Option<&SelectivityVector>| {
+            eval_cached_arg(e, ctx.batch, cur_active, ctx.cache, ctx.specs, ctx.earlier)
+        };
+        filter_with(expr, ctx.batch, active, &mut evaluate)?
+    } else {
+        strict_selection_with_active(expr, ctx.batch, active)?
     };
-    masks.push((expr, mask.clone()));
+    if same_mask {
+        ctx.masks.push((expr, mask.clone()));
+    }
     Ok(mask)
 }
 
@@ -389,7 +603,7 @@ fn eval_cached_arg<'a>(
     specs: &'a [AggSpec],
     earlier: &[Argument],
 ) -> exn::Result<Arc<Vector>, ExecError> {
-    if let Some((_, value)) = cache.iter().find(|(key, _)| *key == e) {
+    if let Some((_, value)) = cache.iter().find(|(key, _)| same_physical_expr(key, e)) {
         return Ok(Arc::clone(value));
     }
     let same_mask = match (active, batch.selection.as_ref()) {
@@ -397,7 +611,9 @@ fn eval_cached_arg<'a>(
         (Some(a), Some(b)) => std::ptr::eq(a, b),
         _ => false,
     };
-    if !same_mask && !e.is_infallible() {
+    if !same_mask
+        && (!e.is_infallible() || !crate::expr_compile::expr_decimal_inputs_in_contract(e, batch))
+    {
         return crate::expr_eval::eval_expr_with_active(e, batch, active);
     }
     if matches!(e, Expr::BinaryExpr { .. }) {
@@ -434,6 +650,10 @@ enum Program {
 pub(super) struct PreparedArguments {
     source: std::sync::Weak<Vec<AggSpec>>,
     programs: Vec<Option<Program>>,
+    compiled_filters: Vec<Option<CompiledPredicate>>,
+    compiled_ordinary_segments: Vec<SharedOrdinarySegment>,
+    compiled_ordinary_slot: Vec<Option<(usize, usize)>>,
+    compiled_ordinary_fallible: Vec<Option<CompiledProgram>>,
     fused_decimal: Option<super::fused_decimal::FusedDecimalPlan>,
 }
 
@@ -448,6 +668,14 @@ impl PreparedArguments {
     }
 
     pub(super) fn compile(specs: &Arc<Vec<AggSpec>>, global: bool) -> Option<Self> {
+        Self::compile_with_schema(specs, global, None)
+    }
+
+    pub(super) fn compile_with_schema(
+        specs: &Arc<Vec<AggSpec>>,
+        global: bool,
+        input_schema: Option<&Schema>,
+    ) -> Option<Self> {
         let mut completed = TableMap::<&Expr, usize>::default();
         let programs: Vec<_> = specs
             .iter()
@@ -487,9 +715,130 @@ impl PreparedArguments {
             })
             .collect();
         let fused_decimal = super::fused_decimal::FusedDecimalPlan::compile(specs);
-        (programs.iter().any(Option::is_some) || fused_decimal.is_some()).then(|| Self {
+        let mut compiled_filters = Vec::new();
+        let mut compiled_ordinary_fallible = Vec::new();
+        let mut compiled_ordinary_segments = Vec::new();
+        let mut compiled_ordinary_slot = vec![None; specs.len()];
+        if let Some(schema) = input_schema {
+            let mut pending_exprs: Vec<Expr> = Vec::new();
+            let mut pending_indices: Vec<usize> = Vec::new();
+            let flush_segment =
+                |pending_exprs: &mut Vec<Expr>,
+                 pending_indices: &mut Vec<usize>,
+                 segments: &mut Vec<SharedOrdinarySegment>,
+                 slots: &mut [Option<(usize, usize)>]| {
+                    if pending_exprs.is_empty() {
+                        return;
+                    }
+                    if let Ok(program) = ExprCompiler::compile(pending_exprs, schema, None) {
+                        let seg_idx = segments.len();
+                        for (out_idx, &spec_idx) in pending_indices.iter().enumerate() {
+                            slots[spec_idx] = Some((seg_idx, out_idx));
+                        }
+                        segments.push(SharedOrdinarySegment { program });
+                    }
+                    pending_exprs.clear();
+                    pending_indices.clear();
+                };
+            for (index, spec) in specs.iter().enumerate() {
+                let predicate = spec
+                    .filter_expr
+                    .as_ref()
+                    .or_else(|| spec.conditional().map(|c| c.0));
+                let compiled_pred = predicate.and_then(|p| CompiledPredicate::compile(p, schema));
+                let pred_fallible = predicate.is_some()
+                    && compiled_pred.as_ref().is_none_or(|c| !c.is_infallible());
+                compiled_filters.push(compiled_pred);
+                let ordinary = spec.arg_expr.as_ref().filter(|expr| {
+                    predicate.is_none()
+                        && !spec.func.is_extended()
+                        && !matches!(
+                            programs[index],
+                            Some(Program::ShiftedSum(_) | Program::Integer(_))
+                        )
+                        && (spec.distinct
+                            || !spec.order_by.is_empty()
+                            || !matches!(expr, Expr::Column { .. }))
+                });
+                let conditional_fallible = spec.conditional().is_some_and(|(_, val, _)| {
+                    pred_fallible || !goose_function::expr_is_infallible(val, Some(schema))
+                });
+                let filter_arg_fallible = spec.filter_expr.is_some()
+                    && (pred_fallible
+                        || spec
+                            .arg_expr
+                            .as_ref()
+                            .is_some_and(|e| !goose_function::expr_is_infallible(e, Some(schema))));
+                // Flush before any spec that may itself fail so later shared segments
+                // never execute ahead of an earlier spec's error (even under out-of-contract
+                // decimal inputs). Preserve `Program::Binary` for fallible arithmetic so
+                // chained specs reuse earlier materialized operands and fused decimal products.
+                let mut barrier = filter_arg_fallible
+                    || conditional_fallible
+                    || spec.func.is_extended()
+                    || (programs[index].is_some()
+                        && spec
+                            .arg_expr
+                            .as_ref()
+                            .is_some_and(|e| !goose_function::expr_is_infallible(e, Some(schema))));
+                let fallible_prog = match ordinary {
+                    Some(expr) => match ExprCompiler::compile_one(expr, schema, None) {
+                        Ok(program) if program.is_infallible() && !barrier => {
+                            pending_indices.push(index);
+                            pending_exprs.push(expr.clone());
+                            None
+                        }
+                        Ok(program) if program.is_infallible() => {
+                            flush_segment(
+                                &mut pending_exprs,
+                                &mut pending_indices,
+                                &mut compiled_ordinary_segments,
+                                &mut compiled_ordinary_slot,
+                            );
+                            pending_indices.push(index);
+                            pending_exprs.push(expr.clone());
+                            None
+                        }
+                        Ok(program) => {
+                            barrier = true;
+                            programs[index].is_none().then_some(program)
+                        }
+                        Err(_) => {
+                            barrier = true;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                if barrier {
+                    flush_segment(
+                        &mut pending_exprs,
+                        &mut pending_indices,
+                        &mut compiled_ordinary_segments,
+                        &mut compiled_ordinary_slot,
+                    );
+                }
+                compiled_ordinary_fallible.push(fallible_prog);
+            }
+            flush_segment(
+                &mut pending_exprs,
+                &mut pending_indices,
+                &mut compiled_ordinary_segments,
+                &mut compiled_ordinary_slot,
+            );
+        }
+        (programs.iter().any(Option::is_some)
+            || fused_decimal.is_some()
+            || compiled_filters.iter().any(Option::is_some)
+            || !compiled_ordinary_segments.is_empty()
+            || compiled_ordinary_fallible.iter().any(Option::is_some))
+        .then(|| Self {
             source: Arc::downgrade(specs),
             programs,
+            compiled_filters,
+            compiled_ordinary_segments,
+            compiled_ordinary_slot,
+            compiled_ordinary_fallible,
             fused_decimal,
         })
     }
@@ -503,25 +852,25 @@ pub(super) fn arguments_for_execution(
 ) -> exn::Result<Vec<Argument>, ExecError> {
     // Rebinding for external aggregation replaces the argument list. Arc::make_mut
     // dissociates this weak reference even when there is only one strong owner.
-    let programs = prepared
-        .filter(|p| p.source.as_ptr() == Arc::as_ptr(specs))
-        .map_or(&[][..], |p| p.programs.as_slice());
-    arguments_with_programs(specs, batch, programs, allow_narrow_decimal)
+    let prepared = prepared.filter(|p| p.source.as_ptr() == Arc::as_ptr(specs));
+    arguments_with_programs(specs, batch, prepared, allow_narrow_decimal)
 }
 
 pub(super) fn arguments(
     specs: &[AggSpec],
     batch: &RowVector,
 ) -> exn::Result<Vec<Argument>, ExecError> {
-    arguments_with_programs(specs, batch, &[], true)
+    arguments_with_programs(specs, batch, None, true)
 }
 
 fn arguments_with_programs<'a>(
     specs: &'a [AggSpec],
     batch: &RowVector,
-    programs: &[Option<Program>],
+    prepared: Option<&PreparedArguments>,
     allow_narrow_decimal: bool,
 ) -> exn::Result<Vec<Argument>, ExecError> {
+    let segment_count = prepared.map_or(0, |p| p.compiled_ordinary_segments.len());
+    let mut segment_values: Vec<Option<Option<Vec<Arc<Vector>>>>> = vec![None; segment_count];
     let mut subtotals = TableMap::default();
     let mut masks = Vec::new();
     let mut cache: Vec<(&Expr, Arc<Vector>)> = Vec::new();
@@ -529,10 +878,20 @@ fn arguments_with_programs<'a>(
                      spec: &'a AggSpec,
                      earlier: &[Argument]|
      -> exn::Result<Argument, ExecError> {
+        let filter = prepared.and_then(|p| p.compiled_filters.get(index)?.as_ref());
         let selected = spec
             .filter_expr
             .as_ref()
-            .map(|pred| predicate_mask(pred, batch, &mut masks, &mut cache, specs, earlier))
+            .map(|pred| {
+                let mut ctx = PredicateEvalCtx {
+                    batch,
+                    masks: &mut masks,
+                    cache: &mut cache,
+                    specs,
+                    earlier,
+                };
+                predicate_mask(pred, batch.selection.as_ref(), &mut ctx, filter)
+            })
             .transpose()?;
         // DISTINCT extended aggregates deduplicate the argument tuple, so they need the
         // extra argument and sort keys as well.
@@ -584,7 +943,16 @@ fn arguments_with_programs<'a>(
         if let Some((pred, expr, other)) = spec.conditional() {
             // A speculative comparison may fail on an inactive row. The ordinary CASE
             // evaluator retries strictly on the active subset and retains its diagnostics.
-            let selection = predicate_mask(pred, batch, &mut masks, &mut cache, specs, earlier);
+            let selection = {
+                let mut ctx = PredicateEvalCtx {
+                    batch,
+                    masks: &mut masks,
+                    cache: &mut cache,
+                    specs,
+                    earlier,
+                };
+                predicate_mask(pred, batch.selection.as_ref(), &mut ctx, filter)
+            };
             if let Ok(selected) = selection {
                 let hits = selected.active_count();
                 let zero = other
@@ -631,7 +999,34 @@ fn arguments_with_programs<'a>(
         {
             return Ok(Argument::Ordinary(Some(Arc::clone(value))));
         }
-        match programs.get(index).and_then(Option::as_ref) {
+        if let Some((seg_idx, out_idx)) =
+            prepared.and_then(|p| p.compiled_ordinary_slot.get(index).copied().flatten())
+        {
+            let cached = &mut segment_values[seg_idx];
+            let values = match cached {
+                Some(v) => v.as_ref(),
+                None => {
+                    let seg = &prepared
+                        .expect("segment prepared")
+                        .compiled_ordinary_segments[seg_idx];
+                    let computed = match seg.program.try_eval_trusted(batch) {
+                        Some(res) => Some(res?),
+                        None => None,
+                    };
+                    cached.insert(computed).as_ref()
+                }
+            };
+            if let Some(values) = values {
+                return Ok(Argument::Ordinary(Some(Arc::clone(&values[out_idx]))));
+            }
+        }
+        if let Some(result) = prepared
+            .and_then(|p| p.compiled_ordinary_fallible.get(index)?.as_ref())
+            .and_then(|program| program.try_eval_one_trusted(batch, batch.selection.as_ref()))
+        {
+            return Ok(Argument::Ordinary(Some(result?)));
+        }
+        match prepared.and_then(|p| p.programs[index].as_ref()) {
             Some(Program::ShiftedSum(sum)) => {
                 if let Some(value) = sum.evaluate(batch, &mut subtotals) {
                     return Ok(Argument::GlobalSum(value));
@@ -1205,10 +1600,389 @@ mod tests {
     use goose_ir::binary;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_ir::sum;
     use goose_vector::SelectivityVector;
 
     use super::*;
     use crate::operators::tests::scalar_batch;
+
+    #[test]
+    fn compiled_filters_and_case_share_one_mask_and_ordinary_outputs_share_vectors() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = scalar_batch(schema.clone(), &[&[0i64.into(), 2i64.into()]]);
+        let pred = col("v").gt(lit(0i64));
+        let value = goose_ir::cast(col("v"), DataType::Float64);
+        let case = Expr::Case {
+            operand: None,
+            when_then: vec![(pred.clone(), lit(1i64))],
+            else_expr: None,
+            data_type: DataType::Int64,
+        };
+        let mut specs = [
+            sum(col("v")),
+            sum(value.clone()),
+            sum(case),
+            goose_ir::avg(value),
+        ]
+        .map(|e| AggSpec::from_expr(&e, &schema).unwrap());
+        specs[0].filter_expr = Some(pred);
+        let specs = Arc::new(specs.to_vec());
+        let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+        assert!(p.compiled_filters[0].is_some() && p.compiled_filters[2].is_some());
+        assert_eq!(p.compiled_ordinary_segments.len(), 1);
+        assert_eq!(p.compiled_ordinary_segments[0].program.len(), 2);
+        let args = arguments_for_execution(&specs, &batch, Some(&p), true).unwrap();
+        let mask_id = |arg: &Argument| {
+            let Argument::Filtered { selected, .. } = arg else {
+                panic!()
+            };
+            assert_eq!(selected.to_indices(), [1]);
+            let mut id = None;
+            selected
+                .bitmap()
+                .unwrap()
+                .visit_allocation(&mut |ptr, _| id = Some(ptr));
+            id.unwrap()
+        };
+        assert_eq!(mask_id(&args[0]), mask_id(&args[2]));
+        assert!(matches!((&args[1], &args[3]),
+            (Argument::Ordinary(Some(a)), Argument::Ordinary(Some(b))) if Arc::ptr_eq(a, b)));
+    }
+
+    #[test]
+    fn compiled_failures_follow_spec_order() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = scalar_batch(schema.clone(), &[&[0i64.into(), 1i64.into()]]);
+        let mut specs = [
+            sum(binary(lit(4i64), BinaryOp::IntDiv, col("v"))),
+            sum(col("v").add(lit(i64::MAX))),
+        ]
+        .map(|e| AggSpec::from_expr(&e, &schema).unwrap());
+        for code in [
+            goose_ir::ErrorCode::DivisionByZero,
+            goose_ir::ErrorCode::Overflow,
+        ] {
+            let current = Arc::new(specs.to_vec());
+            let p = PreparedArguments::compile_with_schema(&current, false, Some(&schema)).unwrap();
+            assert!(p.compiled_ordinary_fallible.iter().all(Option::is_some));
+            let Err(error) = arguments_for_execution(&current, &batch, Some(&p), true) else {
+                panic!()
+            };
+            assert_eq!(error.code, code);
+            specs.reverse();
+        }
+    }
+
+    #[test]
+    fn decimal_and_integer_specializations_keep_priority() {
+        let dt = DataType::Decimal(8, 2);
+        let schema = Arc::new(Schema::new(vec![Field::new("d", dt.clone(), false)]));
+        let d = goose_ir::col_ref(schema.field(0));
+        let adjusted = d.clone().sub(lit(ScalarValue::Decimal128(100, 8, 2)));
+        let specs = Arc::new(
+            [sum(d.clone()), sum(d.mul(adjusted))]
+                .map(|e| AggSpec::from_expr(&e, &schema).unwrap())
+                .to_vec(),
+        );
+        let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+        assert!(p.fused_decimal_plan(&specs).is_some());
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(250i64.into(), 1))],
+        )
+        .unwrap();
+        let args = arguments_for_execution(&specs, &batch, Some(&p), true).unwrap();
+        assert!(matches!(&args[0], Argument::Ordinary(Some(v)) if Arc::ptr_eq(v, batch.column(0))));
+        let wide = arguments_for_execution(&specs, &batch, Some(&p), false).unwrap();
+        assert!(matches!(&wide[0], Argument::Ordinary(Some(v)) if v.data_type() == dt));
+
+        let schema = Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let shifted =
+            goose_ir::cast(goose_ir::col_ref(schema.field(0)), DataType::Int64).add(lit(1i64));
+        let term = |n: i64| goose_ir::col_ref(schema.field(1)).mul(lit(n));
+        let specs = Arc::new(
+            [sum(shifted), sum(term(3).add(term(7)).sub(term(3)))]
+                .map(|e| AggSpec::from_expr(&e, &schema).unwrap())
+                .to_vec(),
+        );
+        let p = PreparedArguments::compile_with_schema(&specs, true, Some(&schema)).unwrap();
+        assert!(matches!(p.programs[0], Some(Program::ShiftedSum(_))));
+        assert!(matches!(p.programs[1], Some(Program::Integer(_))));
+        assert!(p.compiled_ordinary_segments.is_empty());
+        assert!(p.compiled_ordinary_fallible.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn non_simple_fallible_filter_preserves_strict_errors() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Boolean, true),
+            Field::new("d", DataType::Int64, false),
+            Field::new("q", DataType::Boolean, false),
+        ]));
+        let batch = scalar_batch(
+            schema.clone(),
+            &[
+                &[ScalarValue::Null(DataType::Boolean), true.into()],
+                &[0i64.into(), 2i64.into()],
+                &[false.into(), true.into()],
+            ],
+        );
+        let pred = col("p")
+            .and(binary(lit(8i64), BinaryOp::IntDiv, col("d")).gt(lit(0i64)))
+            .or(col("q"));
+        let mut spec = AggSpec::from_expr(&goose_ir::count_star(), &schema).unwrap();
+        spec.filter_expr = Some(pred);
+        let specs = Arc::new(vec![spec]);
+        let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+        assert!(matches!(
+            p.compiled_filters[0],
+            Some(CompiledPredicate::Leaf {
+                use_filter: false,
+                ..
+            })
+        ));
+        let err = arguments_for_execution(&specs, &batch, Some(&p), true)
+            .err()
+            .expect("NULL AND (8 DIV 0 > 0) OR FALSE must raise DivisionByZero");
+        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+
+        // Top-level AND still short-circuits NULL left rows before evaluating fallible right.
+        let top_and = col("p").and(binary(lit(8i64), BinaryOp::IntDiv, col("d")).gt(lit(0i64)));
+        let mut and_spec = AggSpec::from_expr(&goose_ir::count_star(), &schema).unwrap();
+        and_spec.filter_expr = Some(top_and);
+        let and_specs = Arc::new(vec![and_spec]);
+        let p_and =
+            PreparedArguments::compile_with_schema(&and_specs, false, Some(&schema)).unwrap();
+        assert!(matches!(
+            p_and.compiled_filters[0],
+            Some(CompiledPredicate::And(..))
+        ));
+        let args = arguments_for_execution(&and_specs, &batch, Some(&p_and), true).unwrap();
+        let Argument::Filtered { selected, .. } = &args[0] else {
+            panic!()
+        };
+        assert_eq!(selected.to_indices(), [1]);
+    }
+
+    #[test]
+    fn right_conjunct_non_simple_fallible_filter_uses_filter_semantics() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Boolean, false),
+            Field::new("p", DataType::Boolean, true),
+            Field::new("d", DataType::Int64, false),
+            Field::new("q", DataType::Boolean, false),
+        ]));
+        let batch = scalar_batch(
+            schema.clone(),
+            &[
+                &[true.into()],
+                &[ScalarValue::Null(DataType::Boolean)],
+                &[0i64.into()],
+                &[true.into()],
+            ],
+        );
+        let pred = col("g").and(
+            col("p")
+                .and(binary(lit(8i64), BinaryOp::IntDiv, col("d")).gt(lit(0i64)))
+                .or(col("q")),
+        );
+        let mut spec = AggSpec::from_expr(&goose_ir::count_star(), &schema).unwrap();
+        spec.filter_expr = Some(pred);
+        let specs = Arc::new(vec![spec]);
+        let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+        for args in [
+            arguments_for_execution(&specs, &batch, Some(&p), true).unwrap(),
+            arguments(&specs, &batch).unwrap(),
+        ] {
+            let Argument::Filtered { selected, .. } = &args[0] else {
+                panic!()
+            };
+            assert_eq!(selected.to_indices(), [0]);
+        }
+
+        // Aliased fallible right conjunct preserves exact interpreted error behavior.
+        let aliased_pred = col("g").and(
+            col("p")
+                .and(binary(lit(8i64), BinaryOp::IntDiv, col("d")).gt(lit(0i64)))
+                .or(col("q"))
+                .alias("rhs"),
+        );
+        let mut aliased_spec = AggSpec::from_expr(&goose_ir::count_star(), &schema).unwrap();
+        aliased_spec.filter_expr = Some(aliased_pred);
+        let aliased_specs = Arc::new(vec![aliased_spec]);
+        let p_aliased =
+            PreparedArguments::compile_with_schema(&aliased_specs, false, Some(&schema));
+        for res in [
+            arguments_for_execution(&aliased_specs, &batch, p_aliased.as_ref(), true),
+            arguments(&aliased_specs, &batch),
+        ] {
+            assert_eq!(
+                res.err()
+                    .expect("aliased fallible right conjunct must match interpreted error")
+                    .code,
+                goose_ir::ErrorCode::DivisionByZero
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_contract_decimal_right_conjunct_is_not_widened() {
+        let dec2 = DataType::Decimal(2, 0);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Boolean, false),
+            Field::new("d", dec2.clone(), false),
+        ]));
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(&DataType::Boolean, &[true.into(), false.into()]).unwrap(),
+                ),
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: goose_vector::AlignedBuffer::from_slice(&[1i128, 1000i128]),
+                    precision: 2,
+                    scale: 0,
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+        for d_ref in [col("d"), goose_ir::col_typed(None, "d", dec2.clone())] {
+            let pred = col("p").and(
+                d_ref
+                    .clone()
+                    .add(d_ref)
+                    .gt(lit(ScalarValue::Decimal128(0, 3, 0))),
+            );
+            let mut spec = AggSpec::from_expr(&goose_ir::count_star(), &schema).unwrap();
+            spec.filter_expr = Some(pred);
+            let specs = Arc::new(vec![spec]);
+            let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+            for args in [
+                arguments_for_execution(&specs, &batch, Some(&p), true).unwrap(),
+                arguments(&specs, &batch).unwrap(),
+            ] {
+                let Argument::Filtered { selected, .. } = &args[0] else {
+                    panic!()
+                };
+                assert_eq!(selected.to_indices(), [0]);
+            }
+        }
+    }
+
+    #[test]
+    fn uncompilable_ordinary_spec_splits_shared_segments() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let mut mid = AggSpec::from_expr(&sum(col("v")), &schema).unwrap();
+        let uncompilable = Expr::Column {
+            id: goose_ir::ColumnId::UNBOUND,
+            qualifier: None,
+            name: "missing_col".to_string(),
+            data_type: DataType::Int64,
+        }
+        .add(lit(1i64));
+        assert!(ExprCompiler::compile_one(&uncompilable, &schema, None).is_err());
+        mid.arg_expr = Some(uncompilable);
+        let specs = Arc::new(vec![
+            AggSpec::from_expr(&sum(goose_ir::cast(col("v"), DataType::Float64)), &schema).unwrap(),
+            mid,
+            AggSpec::from_expr(
+                &sum(goose_ir::cast(col("v"), DataType::Float64).add(lit(1.0f64))),
+                &schema,
+            )
+            .unwrap(),
+        ]);
+        let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+        assert_eq!(p.compiled_ordinary_segments.len(), 2);
+        assert!(p.compiled_ordinary_fallible[1].is_none());
+    }
+
+    #[test]
+    fn fallible_barrier_keeps_spec_error_order_under_out_of_contract_decimal() {
+        let dec2 = DataType::Decimal(2, 0);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, false),
+            Field::new("d", dec2.clone(), false),
+        ]));
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &[0i64.into()]).unwrap()),
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: goose_vector::AlignedBuffer::from_slice(&[1000i128]),
+                    precision: 2,
+                    scale: 0,
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+        // Three-spec chain: shared infallible spec first, failing division second,
+        // overflowing out-of-contract decimal addition third (must be segmented after spec 1).
+        let specs = Arc::new(
+            [
+                sum(goose_ir::cast(col("v"), DataType::Float64)),
+                sum(binary(lit(4i64), BinaryOp::IntDiv, col("v"))),
+                sum(col("d").add(col("d"))),
+            ]
+            .map(|e| AggSpec::from_expr(&e, &schema).unwrap())
+            .to_vec(),
+        );
+        let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+        assert_eq!(p.compiled_ordinary_segments.len(), 2);
+        let err = arguments_for_execution(&specs, &batch, Some(&p), true)
+            .err()
+            .expect("earlier division-by-zero must report before later decimal addition");
+        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+    }
+
+    #[test]
+    fn mask_cache_distinguishes_signed_zero_and_column_binding_names() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = scalar_batch(schema.clone(), &[&[1i64.into()], &[8i64.into()]]);
+        let neg_zero = goose_ir::cast(lit(-0.0f64), DataType::Utf8).eq(lit("-0"));
+        let pos_zero = goose_ir::cast(lit(0.0f64), DataType::Utf8).eq(lit("-0"));
+        let mut s1 = AggSpec::from_expr(&sum(col("a")), &schema).unwrap();
+        s1.filter_expr = Some(neg_zero);
+        let mut s2 = AggSpec::from_expr(&sum(col("a")), &schema).unwrap();
+        s2.filter_expr = Some(pos_zero);
+        // Same ColumnId(1) against an ID-less schema resolves distinct columns by name.
+        let col_a = Expr::Column {
+            id: goose_ir::ColumnId(1),
+            qualifier: None,
+            name: "a".to_string(),
+            data_type: DataType::Int64,
+        };
+        let col_b = Expr::Column {
+            id: goose_ir::ColumnId(1),
+            qualifier: None,
+            name: "b".to_string(),
+            data_type: DataType::Int64,
+        };
+        let mut s3 = AggSpec::from_expr(&goose_ir::count_star(), &schema).unwrap();
+        s3.filter_expr = Some(col_a.gt(lit(5i64)));
+        let mut s4 = AggSpec::from_expr(&goose_ir::count_star(), &schema).unwrap();
+        s4.filter_expr = Some(col_b.gt(lit(5i64)));
+        let specs = Arc::new(vec![s1, s2, s3, s4]);
+        let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
+        let args = arguments_for_execution(&specs, &batch, Some(&p), true).unwrap();
+        let mask = |arg: &Argument| {
+            let Argument::Filtered { selected, .. } = arg else {
+                panic!()
+            };
+            selected.to_indices()
+        };
+        assert_eq!(mask(&args[0]), [0]);
+        assert!(mask(&args[1]).is_empty());
+        assert!(mask(&args[2]).is_empty());
+        assert_eq!(mask(&args[3]), [0]);
+    }
 
     #[test]
     fn batch_extrema_match_scalar_order_and_keep_first_tie() {

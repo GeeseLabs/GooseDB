@@ -609,15 +609,39 @@ impl Vector {
                     None
                 }
             }
-            Vector::Dictionary(_) => {
-                let mut mb = MutableBitmap::with_capacity(self.len());
-                let mut has_null = false;
-                for i in 0..self.len() {
-                    let is_null = self.is_null(i);
-                    has_null |= is_null;
-                    mb.push(!is_null);
+            Vector::Dictionary(d) => {
+                if !d.values.may_have_nulls() {
+                    return d.nulls.clone();
                 }
-                if has_null { Some(mb.freeze()) } else { None }
+                if matches!(d.values.as_ref(), Vector::Constant(c) if c.value.is_null()) {
+                    return Some(Bitmap::new_all_unset(d.indices.len()));
+                }
+                if d.values.len() > d.indices.len() {
+                    let mut mb = MutableBitmap::with_capacity(d.indices.len());
+                    let mut has_null = false;
+                    for (row, &code) in d.indices.as_slice().iter().enumerate() {
+                        let set = d.nulls.as_ref().is_none_or(|n| n.is_set(row))
+                            && !d.values.is_null(code as usize);
+                        has_null |= !set;
+                        mb.push(set);
+                    }
+                    return has_null.then(|| mb.freeze());
+                }
+                let Some(valid) = d.values.null_bitmap() else {
+                    return d.nulls.clone();
+                };
+                if !valid.any_set() {
+                    return Some(Bitmap::new_all_unset(d.indices.len()));
+                }
+                let mut mb = MutableBitmap::with_capacity(d.indices.len());
+                let mut has_null = false;
+                for (row, &code) in d.indices.as_slice().iter().enumerate() {
+                    let set = d.nulls.as_ref().is_none_or(|n| n.is_set(row))
+                        && valid.is_set(code as usize);
+                    has_null |= !set;
+                    mb.push(set);
+                }
+                has_null.then(|| mb.freeze())
             }
         }
     }
@@ -1358,6 +1382,70 @@ impl Eq for Vector {}
 #[cfg(test)]
 mod concat_tests {
     use super::*;
+
+    #[test]
+    fn dictionary_validity_combines_rows_and_referenced_values() {
+        let dict = |values: Vector, indices: &[u32], nulls| {
+            Vector::Dictionary(DictionaryVector {
+                indices: AlignedBuffer::from_slice(indices),
+                values: values.into(),
+                nulls,
+            })
+        };
+        let rows = Bitmap::from_bools(&[true, false, true]);
+        let plain = Vector::from_scalars(&DataType::Int32, &[1.into(), 2.into()]).unwrap();
+        assert_eq!(dict(plain.clone(), &[1, 0], None).null_bitmap(), None);
+        assert_eq!(
+            dict(plain, &[1, u32::MAX, 0], Some(rows.clone())).null_bitmap(),
+            Some(rows.clone())
+        );
+        let values = Vector::from_scalars(
+            &DataType::Int32,
+            &[1.into(), ScalarValue::Null(DataType::Int32)],
+        )
+        .unwrap();
+        assert_eq!(dict(values.clone(), &[0, 0], None).null_bitmap(), None);
+        assert_eq!(
+            dict(values.clone(), &[0, 1, 0], None).null_bitmap(),
+            Some(rows.clone())
+        );
+        let mixed = dict(values, &[0, u32::MAX, 1], Some(rows));
+        assert_eq!(
+            mixed.null_bitmap(),
+            Some(Bitmap::from_bools(&[true, false, false]))
+        );
+        assert_eq!(
+            dict(mixed, &[2, 0, 1], None).null_bitmap(),
+            Some(Bitmap::from_bools(&[false, true, false]))
+        );
+        let nulls = Vector::new_null(DataType::Int32, 1);
+        assert_eq!(
+            dict(nulls, &[0, 0], None).null_bitmap(),
+            Some(Bitmap::new_all_unset(2))
+        );
+        // Constant-null backing of huge logical length must not allocate a backing bitmap.
+        let huge_nulls = Vector::new_null(DataType::Null, 1 << 28);
+        assert_eq!(
+            dict(huge_nulls, &[0], None).null_bitmap(),
+            Some(Bitmap::new_all_unset(1))
+        );
+        // Sparse reference into a larger nullable flat backing checks only referenced rows.
+        let larger = Vector::from_scalars(
+            &DataType::Int32,
+            &[
+                1.into(),
+                ScalarValue::Null(DataType::Int32),
+                3.into(),
+                4.into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(dict(larger.clone(), &[0, 2], None).null_bitmap(), None);
+        assert_eq!(
+            dict(larger, &[0, 1], None).null_bitmap(),
+            Some(Bitmap::from_bools(&[true, false]))
+        );
+    }
 
     #[test]
     fn flattening_a_constant_utf8_column_shares_one_payload() {

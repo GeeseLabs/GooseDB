@@ -167,7 +167,7 @@ impl DagBlock {
         Ok(self.outputs.iter().map(|&id| slots[id].consume()).collect())
     }
 
-    fn on_rows(&self, frame: Frame<'_>, rows: &[u32]) -> exn::Result<Value, ExecError> {
+    pub(super) fn on_rows(&self, frame: Frame<'_>, rows: &[u32]) -> exn::Result<Value, ExecError> {
         if rows.len() == frame.batch.num_rows {
             return self.value(frame, None);
         }

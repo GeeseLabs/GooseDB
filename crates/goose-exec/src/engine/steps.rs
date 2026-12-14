@@ -268,15 +268,16 @@ pub(super) fn try_push_simple_step(
         return Ok(true);
     }
     Ok(match node {
-        PhysicalPlan::Filter { predicate, .. } => {
+        PhysicalPlan::Filter { input, predicate } => {
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(node, &metrics);
             steps.push(StreamStep::Filter {
-                op: FilterOp {
-                    predicate: predicate.clone(),
-                    compaction_threshold: ctx.config.compaction_threshold,
+                op: FilterOp::new_compiled(
+                    predicate.clone(),
+                    &input.schema(),
+                    ctx.config.compaction_threshold,
                     metrics,
-                },
+                ),
                 name: format!("FilterExec ({predicate})"),
             });
             true
@@ -299,20 +300,29 @@ pub(super) fn try_push_simple_step(
             true
         }
         PhysicalPlan::Expand {
+            input,
             projections,
             schema,
-            ..
         } => {
-            let op = ExpandOp::new(projections.clone(), schema.clone());
+            let op = ExpandOp::new_compiled(projections.clone(), &input.schema(), schema.clone());
             ctx.register_flow_plan(node, &op.metrics);
             steps.push(StreamStep::Expand(op));
             true
         }
-        PhysicalPlan::Project { exprs, schema, .. } => {
+        PhysicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => {
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(node, &metrics);
             steps.push(StreamStep::Project {
-                op: ProjectOp::new(exprs.clone(), Arc::new(schema.clone()), metrics),
+                op: ProjectOp::new_compiled(
+                    exprs.clone(),
+                    &input.schema(),
+                    Arc::new(schema.clone()),
+                    metrics,
+                ),
                 name: "ProjectExec".to_string(),
             });
             true

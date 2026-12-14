@@ -37,6 +37,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use prepare::BoundSlot;
 use prepare::collect_bound_slots;
+pub(crate) use prepare::expr_decimal_inputs_in_contract;
 use prepare::prepare_scalar_expr;
 use prepare::resolve_active;
 
@@ -97,6 +98,7 @@ impl CompileHints {
 pub struct CompiledProgram {
     input_schema: Arc<Schema>,
     bound_slots: Vec<BoundSlot>,
+    decimal_bound_slots: Vec<(usize, u8)>,
     block: Arc<DagBlock>,
     filter: Option<CompiledFilter>,
     output_types: Vec<DataType>,
@@ -174,15 +176,91 @@ impl CompiledProgram {
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<SelectivityVector, ExecError> {
+        let filter = self.checked_filter()?;
+        self.validate_batch(batch)?;
+        let effective = resolve_active(batch, active)?;
+        filter.eval_with_active(batch, effective.as_deref())
+    }
+
+    fn checked_filter(&self) -> exn::Result<&CompiledFilter, ExecError> {
         self.check_single()?;
         let Some(filter) = &self.filter else {
             exn::bail!(ExecError::type_mismatch(
                 "Filter must return BOOLEAN or NULL"
             ));
         };
-        self.validate_batch(batch)?;
+        Ok(filter)
+    }
+
+    pub(crate) fn try_eval_trusted(
+        &self,
+        batch: &RowVector,
+    ) -> Option<exn::Result<Vec<Arc<Vector>>, ExecError>> {
+        self.try_eval_trusted_with_active(batch, batch.selection.as_ref())
+    }
+
+    pub(crate) fn try_eval_trusted_with_active(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> Option<exn::Result<Vec<Arc<Vector>>, ExecError>> {
+        if !self.matches_batch_schema(batch) {
+            return None;
+        }
+        Some(self.eval_checked_active(batch, active))
+    }
+
+    pub(crate) fn eval_checked_active(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
         let effective = resolve_active(batch, active)?;
-        filter.eval_with_active(batch, effective.as_deref())
+        self.block.eval(batch, effective.as_deref())
+    }
+
+    pub(crate) fn try_eval_one_trusted(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> Option<exn::Result<Arc<Vector>, ExecError>> {
+        if !self.matches_batch_schema(batch) {
+            return None;
+        }
+        Some((|| {
+            self.check_single()?;
+            let effective = resolve_active(batch, active)?;
+            self.block.one(batch, effective.as_deref())
+        })())
+    }
+
+    pub(crate) fn try_eval_one_on_rows_trusted(
+        &self,
+        batch: &RowVector,
+        rows: &[u32],
+    ) -> Option<exn::Result<Arc<Vector>, ExecError>> {
+        if !self.matches_batch_schema(batch) {
+            return None;
+        }
+        Some((|| {
+            self.check_single()?;
+            self.block.on_rows(eval::Frame { batch, slots: None }, rows)
+        })())
+    }
+
+    pub(crate) fn try_eval_filter_trusted(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> Option<exn::Result<SelectivityVector, ExecError>> {
+        if !self.matches_batch_schema(batch) {
+            return None;
+        }
+        Some((|| {
+            let filter = self.checked_filter()?;
+            let effective = resolve_active(batch, active)?;
+            filter.eval_with_active(batch, effective.as_deref())
+        })())
     }
 }
 
@@ -195,32 +273,52 @@ impl ExprCompiler {
         schema: &Schema,
         hints: Option<&CompileHints>,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        prepare::validate_inputs(exprs, schema, hints)?;
+        Self::compile_arc(exprs, Arc::new(schema.clone()), hints)
+    }
+
+    pub(crate) fn compile_arc(
+        exprs: &[Expr],
+        schema: Arc<Schema>,
+        hints: Option<&CompileHints>,
+    ) -> exn::Result<CompiledProgram, ExecError> {
+        prepare::validate_inputs(exprs, &schema, hints)?;
         let mut bound_slots = Vec::new();
         let mut checked_exprs = Vec::with_capacity(exprs.len());
         let mut output_types = Vec::with_capacity(exprs.len());
         let mut output_infallible = Vec::with_capacity(exprs.len());
         for (i, expr) in exprs.iter().enumerate() {
-            let checked = prepare_scalar_expr(expr, schema)?;
-            collect_bound_slots(&checked, schema, &mut bound_slots)?;
+            let checked = prepare_scalar_expr(expr, &schema)?;
+            collect_bound_slots(&checked, &schema, &mut bound_slots)?;
             output_types.push(checked.get_type());
             output_infallible.push(
-                goose_function::expr_is_infallible(&checked, Some(schema))
+                goose_function::expr_is_infallible(&checked, Some(&schema))
                     || hints.is_some_and(|h| h.is_output_infallible(i)),
             );
             checked_exprs.push(checked);
         }
         bound_slots.sort_unstable();
         bound_slots.dedup();
-        let block = DagBlock::compile(&checked_exprs, schema)?;
+        let mut decimal_bound_slots = Vec::new();
+        for checked in &checked_exprs {
+            prepare::collect_decimal_compute_slots(
+                checked,
+                &schema,
+                false,
+                &mut decimal_bound_slots,
+            );
+        }
+        decimal_bound_slots.sort_unstable();
+        decimal_bound_slots.dedup();
+        let block = DagBlock::compile(&checked_exprs, &schema)?;
         let filter = matches!(
             output_types.as_slice(),
             [DataType::Boolean | DataType::Null]
         )
         .then(|| CompiledFilter::compile(&block));
         Ok(CompiledProgram {
-            input_schema: Arc::new(schema.clone()),
+            input_schema: schema,
             bound_slots,
+            decimal_bound_slots,
             block,
             filter,
             output_types,
@@ -242,7 +340,15 @@ impl ExprCompiler {
         schema: &Schema,
         hints: Option<&CompileHints>,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        let program = Self::compile_one(predicate, schema, hints)?;
+        Self::compile_filter_arc(predicate, Arc::new(schema.clone()), hints)
+    }
+
+    pub(crate) fn compile_filter_arc(
+        predicate: &Expr,
+        schema: Arc<Schema>,
+        hints: Option<&CompileHints>,
+    ) -> exn::Result<CompiledProgram, ExecError> {
+        let program = Self::compile_arc(std::slice::from_ref(predicate), schema, hints)?;
         if !matches!(program.output_types(), [DataType::Boolean | DataType::Null]) {
             exn::bail!(ExecError::type_mismatch(
                 "Filter must return BOOLEAN or NULL"

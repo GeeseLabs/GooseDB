@@ -318,7 +318,12 @@ fn defer_build_keys(
             })
             .collect::<Option<_>>()?;
         Some(StreamStep::Project {
-            op: ProjectOp::new(exprs, Arc::clone(output_schema), OperatorMetrics::new_arc()),
+            op: ProjectOp::new_compiled(
+                exprs,
+                &new_join_out_schema,
+                Arc::clone(output_schema),
+                OperatorMetrics::new_arc(),
+            ),
             name: "ProjectExec (deferred payload)".into(),
         })
     };

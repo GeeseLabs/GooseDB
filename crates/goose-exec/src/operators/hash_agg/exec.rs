@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
@@ -44,6 +45,8 @@ use super::slot::HashAggMode;
 use super::table::KeyColReader;
 use super::table::ResolvedKeyVec;
 use crate::error::ExecError;
+use crate::expr_compile::CompiledProgram;
+use crate::expr_compile::ExprCompiler;
 use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
@@ -419,6 +422,7 @@ pub struct HashAggExec {
     local_spill_threshold: usize,
     pub(super) est_entry_bytes: usize,
     pub group_exprs: Vec<Expr>,
+    compiled_groups: OnceLock<Option<CompiledProgram>>,
     pub(crate) positional_groups: bool,
     pub agg_specs: Arc<Vec<AggSpec>>,
     prepared_args: Option<filtered::PreparedArguments>,
@@ -456,8 +460,48 @@ impl HashAggExec {
                 rewrite(&mut order.expr);
             }
         }
+        self.compiled_groups = OnceLock::new();
         self.prepared_args =
             filtered::PreparedArguments::compile(&self.agg_specs, self.group_exprs.is_empty());
+    }
+
+    pub(crate) fn recompile_inputs(&mut self, input_schema: &Schema) {
+        self.compiled_groups = if self.mode != HashAggMode::Final && !self.group_exprs.is_empty() {
+            OnceLock::from(ExprCompiler::compile(&self.group_exprs, input_schema, None).ok())
+        } else {
+            OnceLock::new()
+        };
+        self.prepared_args = if self.mode == HashAggMode::Final {
+            None
+        } else {
+            filtered::PreparedArguments::compile_with_schema(
+                &self.agg_specs,
+                self.group_exprs.is_empty(),
+                Some(input_schema),
+            )
+        };
+    }
+
+    pub(super) fn eval_group_exprs(
+        &self,
+        batch: &RowVector,
+    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+        if self.group_exprs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let compiled = self.compiled_groups.get_or_init(|| {
+            ExprCompiler::compile_arc(&self.group_exprs, Arc::clone(&batch.schema), None).ok()
+        });
+        if let Some(result) = compiled
+            .as_ref()
+            .and_then(|program| program.try_eval_trusted(batch))
+        {
+            return result;
+        }
+        self.group_exprs
+            .iter()
+            .map(|g| eval_expr(g, batch))
+            .collect()
     }
 
     pub(crate) fn with_memory_pool(
@@ -653,10 +697,19 @@ impl HashAggExec {
         let est_entry_bytes = est_agg_entry_bytes(&key_types, &agg_specs);
         let local_spill_threshold = compute_local_spill_threshold(est_entry_bytes);
         let agg_specs = Arc::new(agg_specs);
+        let compiled_groups = if mode != HashAggMode::Final && !group_exprs.is_empty() {
+            OnceLock::from(ExprCompiler::compile(&group_exprs, input_schema, None).ok())
+        } else {
+            OnceLock::new()
+        };
         let prepared_args = if mode == HashAggMode::Final {
             None
         } else {
-            filtered::PreparedArguments::compile(&agg_specs, group_exprs.is_empty())
+            filtered::PreparedArguments::compile_with_schema(
+                &agg_specs,
+                group_exprs.is_empty(),
+                Some(input_schema),
+            )
         };
         Ok(Self {
             memory_pool: None,
@@ -685,6 +738,7 @@ impl HashAggExec {
             est_entry_bytes,
             positional_groups: false,
             group_exprs,
+            compiled_groups,
             agg_specs,
             prepared_args,
             mode,
@@ -827,8 +881,7 @@ impl HashAggExec {
             return Ok(RowVector::empty(Arc::clone(output_schema)));
         }
         let mut cols = Vec::with_capacity(output_schema.len());
-        for (i, expr) in self.group_exprs.iter().enumerate() {
-            let v = crate::expr_eval::eval_expr(expr, src)?;
+        for (i, v) in self.eval_group_exprs(src)?.into_iter().enumerate() {
             cols.push(decode_group(i, v)?);
         }
         for spec in self.agg_specs.iter() {
@@ -2195,10 +2248,7 @@ impl HashAggExec {
         let key_vecs = if final_stage || self.positional_groups {
             batch.columns[..num_keys].to_vec()
         } else {
-            self.group_exprs
-                .iter()
-                .map(|g| eval_expr(g, batch))
-                .collect::<Result<Vec<_>, _>>()?
+            self.eval_group_exprs(batch)?
         };
         self.check_payloads(&key_vecs, batch, "group key")?;
         let mut credit =
@@ -2616,5 +2666,52 @@ impl HashAggExec {
         };
 
         Ok(out_batches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::col;
+    use goose_ir::sum;
+
+    use super::*;
+    use crate::operators::tests::scalar_batch;
+
+    #[test]
+    fn rewritten_groups_and_arguments_use_new_slots() {
+        let field = |name| Field::new(name, DataType::Int64, false);
+        let schema = Schema::new(vec![field("a"), field("b")]);
+        let mut agg = HashAggExec::new(
+            vec![col("a")],
+            &[sum(goose_ir::cast(col("a"), DataType::Int64))],
+            &schema,
+            HashAggMode::Single,
+            Arc::new(schema.clone()),
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        assert!(agg.compiled_groups.get().unwrap().is_some());
+        assert!(agg.prepared_args.is_some());
+        agg.rewrite_inputs(|expr| *expr = col("c"));
+        assert!(agg.compiled_groups.get().is_none());
+        assert!(agg.prepared_args.is_none());
+        let batch = scalar_batch(
+            Arc::new(Schema::new(vec![field("a"), field("c")])),
+            &[&[1i64.into()], &[2i64.into()]],
+        );
+        let keys = agg.eval_group_exprs(&batch).unwrap();
+        assert!(Arc::ptr_eq(&keys[0], batch.column(1)));
+        assert!(agg.compiled_groups.get().unwrap().is_some());
+        let args = filtered::arguments_for_execution(
+            &agg.agg_specs,
+            &batch,
+            agg.prepared_args.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            matches!(&args[0], filtered::Argument::Ordinary(Some(v)) if Arc::ptr_eq(v, batch.column(1)))
+        );
     }
 }

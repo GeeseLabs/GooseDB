@@ -816,12 +816,7 @@ impl DistinctAggregation<'_> {
             if batch.num_rows == 0 {
                 return Ok(());
             }
-            let keys = self
-                .exec
-                .group_exprs
-                .iter()
-                .map(|e| crate::expr_eval::eval_expr(e, &batch))
-                .collect::<Result<Vec<_>, _>>()?;
+            let keys = self.exec.eval_group_exprs(&batch)?;
             let mut hash = vec![0; batch.num_rows];
             for (i, key) in keys.iter().enumerate() {
                 goose_vector::hash_key_column(key, &mut hash, i, keys.len());

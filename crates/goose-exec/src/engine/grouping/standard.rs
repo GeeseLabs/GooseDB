@@ -406,12 +406,10 @@ pub(super) fn execute_raw_spill_grouping(
             bind_arg(expr, &spec.extra_type);
         }
     }
+    let projected_schema = Arc::new(Schema::new(fields));
+    agg_exec_inner.recompile_inputs(&projected_schema);
     let projected = OperatorMetrics::new_arc();
-    let op = Arc::new(ProjectOp::new(
-        exprs,
-        Arc::new(Schema::new(fields)),
-        projected.clone(),
-    ));
+    let op = Arc::new(ProjectOp::new(exprs, projected_schema, projected.clone()));
     let resources = SetResources {
         pool: ctx.memory_pool.clone(),
         spill: ctx.spill_runtime.clone(),

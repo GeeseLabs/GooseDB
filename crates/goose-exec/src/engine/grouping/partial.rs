@@ -1261,11 +1261,11 @@ mod tests {
             scan_pass: None,
         };
         let filter_step = StreamStep::Filter {
-            op: crate::operators::filter::FilterOp {
-                predicate: goose_ir::col("v").eq(goose_ir::lit(0i64)),
-                compaction_threshold: 0.5,
-                metrics: OperatorMetrics::new_arc(),
-            },
+            op: crate::operators::filter::FilterOp::new(
+                goose_ir::col("v").eq(goose_ir::lit(0i64)),
+                0.5,
+                OperatorMetrics::new_arc(),
+            ),
             name: "FilterExec".into(),
         };
         let cfg = ExecutionConfig::default().with_batch_size(4_096);

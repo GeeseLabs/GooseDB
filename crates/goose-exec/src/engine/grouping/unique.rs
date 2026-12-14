@@ -176,8 +176,9 @@ impl Candidate {
                 for a in aggregates {
                     exprs.push(goose_ir::properties::singleton_aggregate_expr(a, schema)?);
                 }
-                Some(ProjectOp::new(
+                Some(ProjectOp::new_compiled(
                     exprs,
+                    schema,
                     agg.output_schema.clone(),
                     OperatorMetrics::new_arc(),
                 ))

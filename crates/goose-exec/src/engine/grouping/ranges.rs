@@ -207,11 +207,7 @@ pub(super) fn try_execute(
         .with_memory_pool(ctx.memory_pool.as_ref()),
     );
     let scan_metrics = OperatorMetrics::new_arc();
-    let filter = filter.map(|filter| FilterOp {
-        predicate: filter.predicate.clone(),
-        compaction_threshold: filter.compaction_threshold,
-        metrics: OperatorMetrics::new_arc(),
-    });
+    let filter = filter.map(|filter| filter.clone_with_metrics(OperatorMetrics::new_arc()));
     let config = ctx.config.clone().with_num_drivers(1);
     let single = ExecutionContext {
         config: &config,
