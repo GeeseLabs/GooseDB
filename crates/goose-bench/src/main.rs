@@ -19,6 +19,7 @@ use goose_bench::BenchError;
 use goose_bench::next_arg;
 use goose_bench::parse_next_arg;
 use goose_bench::suite::BenchConfig;
+use goose_bench::suite::BenchSuiteKind;
 use goose_bench::suite::DEFAULT_BENCH_ROWS;
 use goose_bench::suite::DEFAULT_BENCH_SEED;
 use goose_bench::suite::DEFAULT_ITERATIONS;
@@ -41,6 +42,7 @@ USAGE:
     cargo x bench [OPTIONS]
 
 OPTIONS:
+    --suite <core|blindspot>      Built-in suite to run (default: core)
     --seed <U64>                  Deterministic PRNG seed (default: {DEFAULT_BENCH_SEED:#x})
     --rows <N>                    Fact table rows (default: {DEFAULT_BENCH_ROWS})
     --quick                       Quick mode ({QUICK_BENCH_ROWS} rows, warmup=1, iterations=3)
@@ -82,6 +84,7 @@ fn parse_args() -> exn::Result<Option<BenchConfig>, BenchError> {
                 print_usage();
                 return Ok(None);
             }
+            "--suite" => cfg.suite = BenchSuiteKind::parse(next_arg(&args, &mut i, "--suite")?)?,
             "--seed" => cfg.seed = parse_u64_arg(next_arg(&args, &mut i, "--seed")?)?,
             "--rows" => {
                 cfg.rows = parse_next_arg(&args, &mut i, "--rows")?;

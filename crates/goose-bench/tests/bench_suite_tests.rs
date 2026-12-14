@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use goose_bench::suite::BenchConfig;
+use goose_bench::suite::BenchSuiteKind;
 use goose_bench::suite::ComparisonVerdict;
 use goose_bench::suite::DEFAULT_BENCH_SEED;
 use goose_bench::suite::compare_reports;
@@ -404,4 +405,45 @@ fn local_query_manifest_runs_goose_format_and_verifies_file_size() {
     assert!(run_benchmark(&cfg).is_err());
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn blindspot_suite_executes_all_workloads_with_deterministic_checksums() {
+    let dir = temp_bench_dir("blindspot_suite");
+    let data_dir = dir.join("data");
+    let cfg = BenchConfig {
+        suite: BenchSuiteKind::Blindspot,
+        seed: DEFAULT_BENCH_SEED,
+        rows: 2_000,
+        row_group_size: 512,
+        threads: 2,
+        warmup: 0,
+        iterations: 1,
+        data_dir: Some(data_dir),
+        ..Default::default()
+    };
+    let (r1, reused1) = run_benchmark(&cfg).unwrap();
+    let (r2, reused2) = run_benchmark(&cfg).unwrap();
+    assert!(!reused1);
+    assert!(reused2);
+    assert_eq!(r1.suite_kind.as_deref(), Some("blindspot"));
+    assert_eq!(r1.workloads.len(), 38);
+    assert_eq!(r2.workloads.len(), 38);
+
+    let cmp = compare_reports(&r1, &r2, 50.0);
+    assert!(
+        cmp.config_mismatches.is_empty(),
+        "{:?}",
+        cmp.config_mismatches
+    );
+    for row in &cmp.rows {
+        assert_ne!(row.verdict, ComparisonVerdict::ChecksumMismatch, "{row:?}");
+    }
+
+    let base_path = dir.join("blindspot-base.json");
+    save_baseline(&base_path, &r1).unwrap();
+    let loaded = load_baseline(&base_path).unwrap();
+    assert_eq!(loaded.suite_kind.as_deref(), Some("blindspot"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

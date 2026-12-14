@@ -15,6 +15,7 @@
 //! Deterministic fixed-seed 8-workload benchmark suite & baseline regression gate for
 //! `cargo x bench`.
 
+mod blindspot;
 mod input;
 
 use std::fmt::Write as _;
@@ -59,8 +60,36 @@ pub const DEFAULT_ITERATIONS: usize = 5;
 pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 10.0;
 const MANIFEST_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BenchSuiteKind {
+    #[default]
+    Core,
+    Blindspot,
+}
+
+impl BenchSuiteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Blindspot => "blindspot",
+        }
+    }
+
+    pub fn parse(s: &str) -> exn::Result<Self, BenchError> {
+        match s {
+            "core" => Ok(Self::Core),
+            "blindspot" => Ok(Self::Blindspot),
+            other => Err(BenchError::internal(format!(
+                "Unknown --suite '{other}' (expected 'core' or 'blindspot')"
+            ))
+            .into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BenchConfig {
+    pub suite: BenchSuiteKind,
     pub seed: u64,
     pub rows: usize,
     pub row_group_size: usize,
@@ -80,6 +109,7 @@ impl Default for BenchConfig {
     fn default() -> Self {
         let threads = goose_ir::GlobalContext::current().available_parallelism();
         Self {
+            suite: BenchSuiteKind::Core,
             seed: DEFAULT_BENCH_SEED,
             rows: DEFAULT_BENCH_ROWS,
             row_group_size: DEFAULT_ROW_GROUP_SIZE,
@@ -147,6 +177,8 @@ pub enum ChecksumAlgorithm {
 pub struct BenchReport {
     pub checksum_algorithm: ChecksumAlgorithm,
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_suite: Option<QuerySuite>,
     pub git_sha: String,
@@ -1133,34 +1165,61 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                 .data_dir
                 .clone()
                 .unwrap_or_else(|| temp_guard.path.clone().expect("temp dir initialized"));
-            let dataset =
-                generate_or_load_dataset(&data_root, cfg.seed, cfg.rows, cfg.row_group_size)?;
+            match cfg.suite {
+                BenchSuiteKind::Core => {
+                    let dataset = generate_or_load_dataset(
+                        &data_root,
+                        cfg.seed,
+                        cfg.rows,
+                        cfg.row_group_size,
+                    )?;
 
-            let normal_ctx = build_context(&dataset, cfg.threads, None, None)?;
-            // Scale spill memory cap so q08_external_lz4_spill reliably triggers DiskSpillRuntime
-            // across both quick (100k), default (500k), and small test (4k) row counts!
-            let spill_mem_limit = if cfg.rows <= 10_000 {
-                48 * 1024
-            } else if cfg.rows <= 150_000 {
-                1024 * 1024
-            } else {
-                4 * 1024 * 1024
-            };
-            let spill_ctx = build_context(
-                &dataset,
-                cfg.threads.min(4),
-                Some(spill_dir),
-                Some(spill_mem_limit),
-            )?;
+                    let normal_ctx = build_context(&dataset, cfg.threads, None, None)?;
+                    // Scale spill memory cap so q08_external_lz4_spill reliably triggers
+                    // DiskSpillRuntime across quick (100k), default (500k), and small test (4k)
+                    // row counts!
+                    let spill_mem_limit = if cfg.rows <= 10_000 {
+                        48 * 1024
+                    } else if cfg.rows <= 150_000 {
+                        1024 * 1024
+                    } else {
+                        4 * 1024 * 1024
+                    };
+                    let spill_ctx = build_context(
+                        &dataset,
+                        cfg.threads.min(4),
+                        Some(spill_dir),
+                        Some(spill_mem_limit),
+                    )?;
 
-            (
-                normal_ctx,
-                Some(spill_ctx),
-                cfg.rows,
-                dataset.total_bytes,
-                dataset.cache_reused,
-                benchmark_workloads(),
-            )
+                    (
+                        normal_ctx,
+                        Some(spill_ctx),
+                        cfg.rows,
+                        dataset.total_bytes,
+                        dataset.cache_reused,
+                        benchmark_workloads(),
+                    )
+                }
+                BenchSuiteKind::Blindspot => {
+                    let dataset = blindspot::generate_or_load_blindspot_dataset(
+                        &data_root,
+                        cfg.seed,
+                        cfg.rows,
+                        cfg.row_group_size,
+                    )?;
+                    let normal_ctx =
+                        blindspot::build_blindspot_context(&dataset, cfg.threads, Some(spill_dir))?;
+                    (
+                        normal_ctx,
+                        None,
+                        cfg.rows,
+                        dataset.total_bytes,
+                        dataset.cache_reused,
+                        blindspot::blindspot_workloads(),
+                    )
+                }
+            }
         };
     let mut results = Vec::new();
     let iterations = cfg.iterations.max(1);
@@ -1280,9 +1339,15 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
     } else {
         (cfg.seed, cfg.row_group_size)
     };
+    let suite_kind = if external.is_some() || cfg.suite == BenchSuiteKind::Core {
+        None
+    } else {
+        Some(cfg.suite.as_str().to_owned())
+    };
     let report = BenchReport {
         checksum_algorithm: ChecksumAlgorithm::Xxh3_64,
         version: MANIFEST_VERSION,
+        suite_kind,
         query_suite: external.map(|(suite, _)| suite),
         git_sha: detect_git_sha(),
         os: std::env::consts::OS.to_owned(),
@@ -1370,7 +1435,8 @@ pub fn compare_reports_with_options(
             config_mismatches.push(format!("{name} differs (baseline {old}, current {new})"));
         }
     }
-    let same_suite = baseline.query_suite == current.query_suite;
+    let same_suite =
+        baseline.query_suite == current.query_suite && baseline.suite_kind == current.suite_kind;
     if !same_suite {
         config_mismatches
             .push("input dataset, query definitions or memory budget differ".to_owned());
