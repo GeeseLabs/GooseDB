@@ -52,7 +52,6 @@ use crate::metrics::shuffle::{self};
 use crate::spill_arbiter::SpillArbiter;
 use crate::spill_buffer::CheckCancelled;
 
-const MAX_SOFT_HOT_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 pub(super) mod credit;
 mod queue;
 mod spill;
@@ -62,6 +61,13 @@ use queue::*;
 use spill::BucketSpill;
 use spill::Record;
 use stream::*;
+
+fn soft_hot_limit_cap() -> usize {
+    goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map(|bytes| (bytes / 8).clamp(64 << 20, 1024 << 20))
+        .unwrap_or(256 << 20)
+}
 
 /// Thread-safe worker shuffle inbox with shared-allocation accounting, lazy wire frame mounting,
 /// and opt-in `SpillRuntime` disk spilling.
@@ -999,6 +1005,23 @@ impl WorkerInbox {
             spilled_bytes: AtomicU64::new(bytes),
             spill_files: AtomicU64::new(files),
         }))
+    }
+}
+
+#[test]
+fn soft_hot_limit_scales_with_memory_capacity() {
+    for (capacity, cap) in [
+        (Some(256 << 20), 64 << 20),
+        (Some(4 << 30), 512 << 20),
+        (Some(16 << 30), 1024 << 20),
+        (None, 256 << 20),
+    ] {
+        let _guard = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(capacity)
+            .build()
+            .enter();
+        assert_eq!(InboxInner::soft_limit(usize::MAX), cap);
+        assert_eq!(InboxInner::soft_limit(64 << 20), 32 << 20);
     }
 }
 

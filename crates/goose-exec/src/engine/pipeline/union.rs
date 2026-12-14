@@ -44,9 +44,15 @@ use crate::planner::PhysicalPlan;
 use crate::planner::cardinality;
 use crate::pool::MorselThreadPool;
 
-/// Maximum incremental working-memory overhead permitted for concurrently executing
-/// non-largest `UnionExec` branches.
-pub(super) const UNION_PARALLEL_EXTRA_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const UNION_PARALLEL_EXTRA_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum extra working memory for concurrent branches beyond the largest branch.
+pub(super) fn union_parallel_extra_budget_cap() -> u64 {
+    goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map(|bytes| ((bytes / 64) as u64).clamp(32 << 20, 256 << 20))
+        .unwrap_or(UNION_PARALLEL_EXTRA_BUDGET_BYTES)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct BranchEstimate {
@@ -64,9 +70,10 @@ pub(super) struct UnionSchedule {
 
 /// Computes the extra working-memory budget available for overlapping `UnionExec` branches.
 pub(super) fn union_extra_budget(ctx: &ExecutionContext<'_>) -> u64 {
+    let cap = union_parallel_extra_budget_cap();
     match ctx.memory_pool.as_ref().filter(|pool| pool.is_bounded()) {
-        Some(pool) => UNION_PARALLEL_EXTRA_BUDGET_BYTES.min((pool.limit_bytes() / 4) as u64),
-        None => UNION_PARALLEL_EXTRA_BUDGET_BYTES,
+        Some(pool) => cap.min((pool.limit_bytes() / 4) as u64),
+        None => cap,
     }
 }
 

@@ -114,6 +114,14 @@ struct TcpExecEnv<'a> {
     memory_limit_bytes: Option<u64>,
 }
 
+// Bound a direct in-memory transfer even when all workers have ample inbox space.
+fn max_direct_exchange_bytes() -> u64 {
+    goose_ir::GlobalContext::current()
+        .memory_capacity_bytes()
+        .map(|bytes| ((bytes / 16) as u64).clamp(128 << 20, 1024 << 20))
+        .unwrap_or(256 << 20)
+}
+
 impl TcpExecEnv<'_> {
     fn effective_worker_memory_limit_bytes(&self) -> Option<u64> {
         self.config
@@ -123,14 +131,13 @@ impl TcpExecEnv<'_> {
             .chain(self.memory_limit_bytes)
             .min()
     }
+
     fn direct_exchange_budget(&self) -> u64 {
-        // Bound a direct in-memory transfer even when all workers have ample inbox space.
-        const MAX_DIRECT_EXCHANGE_BYTES: u64 = 256 << 20;
         self.config
             .aqe_target_stage_bytes_per_worker
             .saturating_mul(self.worker_addrs.len() as u64)
             .min((self.config.worker_inbox_limit_bytes / 4) as u64)
-            .min(MAX_DIRECT_EXCHANGE_BYTES)
+            .min(max_direct_exchange_bytes())
             .min(self.memory_limit_bytes.unwrap_or(u64::MAX) / 2)
     }
 
