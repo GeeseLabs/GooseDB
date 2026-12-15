@@ -163,8 +163,9 @@ fn number_key(value: &ScalarValue) -> Option<i128> {
     })
 }
 
+/// Literal `IN` membership shared by compiled programs and the expression interpreter.
 #[derive(Debug, Clone)]
-pub(super) struct CompiledInSet {
+pub(crate) struct CompiledInSet {
     keys: Storage,
     has_null: bool,
     negated: bool,

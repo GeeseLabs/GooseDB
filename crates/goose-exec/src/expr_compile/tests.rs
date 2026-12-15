@@ -37,6 +37,7 @@ mod tests {
     use super::dag::Op;
     use super::filter::Plan;
     use super::matchers::CompiledInSet;
+    use super::matchers::CompiledShortPrefix;
     use super::*;
 
     fn batch() -> RowVector {
@@ -3541,6 +3542,89 @@ mod tests {
                 let p =
                     ExprCompiler::compile(&[e.clone(), e.clone()], &batch.schema, None).unwrap();
                 assert_eq!(p.block.outputs[0], p.block.outputs[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn short_prefix_membership_matches_substring_membership_on_edge_text() {
+        let mut values: Vec<ScalarValue> = [
+            "",
+            "a",
+            "a\0",
+            "ab",
+            "a😀",
+            "é",
+            "Éb",
+            "éa grows beyond inline",
+            "e\u{301}",
+            "éé",
+            "😀 suffix",
+            "abcd and long suffix",
+            "85669",
+            "85669-1234",
+            "8566900000000000",
+            "85668",
+            "85668-long-suffix",
+            "86197-hit",
+            "abcdefghijkl",
+            "abcdefghijkl_long_out_of_line",
+            "éaéaéa",
+            "éaéaéa_long_out_of_line",
+            "%anything",
+            "_literal",
+        ]
+        .into_iter()
+        .map(ScalarValue::from)
+        .collect();
+        values.push(ScalarValue::Null(DataType::Utf8));
+        let prefix = |start: i64, k: i64| {
+            let s = goose_ir::col_typed(None, "s", DataType::Utf8);
+            scalar_fn(ScalarFunc::Substring, vec![s, lit(start), lit(k)])
+        };
+        let mut exprs = Vec::new();
+        for (k, keys) in [
+            (2, vec!["ab", "a\0"]),
+            (1, vec!["é", "É"]),
+            (2, vec!["éa", "Éb"]),
+            (1, vec!["😀"]),
+            (4, vec!["abcd"]),
+            (5, vec!["85669", "86197"]),
+            (12, vec!["abcdefghijkl"]),
+            (4, vec!["éaéa"]),
+            (1, vec!["%", "_"]),
+        ] {
+            for negated in [false, true] {
+                for with_null in [false, true] {
+                    let mut list: Vec<_> = keys.iter().map(|&k| lit(k)).collect();
+                    if with_null {
+                        list.push(lit(ScalarValue::Null(DataType::Utf8)));
+                    }
+                    exprs.push(membership(prefix(1, k), list, negated));
+                }
+            }
+        }
+        for v in encodings(&values) {
+            let batch = input(vec![("s", v)]);
+            // The interpreter materializes SUBSTRING and probes a literal set.
+            let p = differential(&exprs, &batch);
+            for (i, e) in exprs.iter().enumerate() {
+                assert!(matches!(root(&p, i), Op::ShortPrefixIn(..)), "{e}");
+            }
+            for (start, k, keys) in [
+                (0, 2, vec!["ab"]),
+                (-1, 1, vec!["a"]),
+                (1, -1, vec!["a"]),
+                (1, 2, vec!["a"]),
+                (1, 2, vec!["ab", "éa"]),
+                (1, 1, vec!["e\u{301}"]),
+                (1, 13, vec!["abcdefghijklm"]),
+            ] {
+                let list: Vec<_> = keys.into_iter().map(lit).collect();
+                assert!(
+                    CompiledShortPrefix::try_new(&prefix(start, k), &list, false, &batch.schema)
+                        .is_none()
+                );
             }
         }
     }

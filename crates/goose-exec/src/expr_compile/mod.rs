@@ -35,6 +35,7 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+pub(crate) use matchers::CompiledInSet;
 use prepare::BoundSlot;
 use prepare::collect_bound_slots;
 pub(crate) use prepare::expr_decimal_inputs_in_contract;

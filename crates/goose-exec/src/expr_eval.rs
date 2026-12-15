@@ -13,7 +13,6 @@
 // limitations under the License.
 
 mod conditional;
-pub(crate) mod integer;
 use std::sync::Arc;
 
 pub(crate) use conditional::eval_on_rows;
@@ -40,6 +39,7 @@ use goose_vector::select_boolean;
 use stacksafe::stacksafe;
 
 use crate::error::ExecError;
+use crate::expr_compile::CompiledInSet;
 
 /// Exact identity for eager integer and decimal arithmetic within one batch and active mask.
 /// Logical expression equality also equates some differently typed expressions
@@ -390,12 +390,9 @@ pub fn eval_expr_with_active(
             list,
             negated,
         } => {
-            if let Some(out) = conditional::short_prefix_in_vector(expr, list, *negated, batch) {
-                return Ok(Arc::new(out));
-            }
             let v = eval_expr_with_active(expr, batch, active)?;
-            if let Some(out) = conditional::literal_in(&v, list, *negated) {
-                return Ok(Arc::new(out));
+            if let Some(set) = CompiledInSet::try_new(&v.data_type(), list, *negated) {
+                return Ok(Arc::new(set.eval_vector(&v, active)));
             }
             let mut item_vecs = Vec::with_capacity(list.len());
             for item in list {
@@ -459,18 +456,23 @@ pub fn eval_expr_with_active(
                 }
                 _ => batch,
             };
-            if let (None, [(when, then)]) = (operand, when_then.as_slice())
-                && let Some(out) =
-                    conditional::simple_case(case_batch, &target, when, then, else_expr.as_deref())?
-            {
-                return Ok(out);
-            }
+            let first = match (operand, when_then.as_slice()) {
+                (None, [(when, then)]) => conditional::filtered_branch(
+                    case_batch,
+                    &target,
+                    when,
+                    then,
+                    else_expr.as_deref(),
+                )?,
+                _ => None,
+            };
             conditional::case(
                 case_batch,
                 &target,
                 operand.as_deref(),
                 when_then,
                 else_expr.as_deref(),
+                first,
             )
         }
         Expr::ScalarFunction {
@@ -722,7 +724,6 @@ fn gather_try_result(
         .map_err(ExecError::from_vector)
 }
 
-#[stacksafe]
 /// Returns `true` when evaluating `expr` through `eval_expr_with_active(..., active)`
 /// never triggers a runtime error on unselected rows.
 #[stacksafe]
@@ -777,16 +778,6 @@ pub(crate) fn filter_with<'a>(
     let n = batch.num_rows;
     if n == 0 {
         return Ok(SelectivityVector::all(0));
-    }
-    if let Expr::InList {
-        expr: input,
-        list,
-        negated,
-    } = expr
-        && let Some(selected) =
-            conditional::short_prefix_in_filter(input, list, *negated, batch, active)
-    {
-        return Ok(selected);
     }
     if let Some(act) = active {
         if act.active_count() == 0 {

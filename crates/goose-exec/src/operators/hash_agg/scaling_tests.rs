@@ -4184,7 +4184,7 @@ fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
 
     // Schema matches `.goose` NarrowDecimal scan: `qty` is logically `Decimal(15, 2)` while
     // physical input vectors carry unscaled `Int64` mantissas across Flat, Dictionary, Constant,
-    // and Constant-Null batches; `v` exercises `PreparedArguments` (`Program::Integer`).
+    // and Constant-Null batches; `v` exercises a compiled fallible argument in `PreparedArguments`.
     let schema = Arc::new(Schema::new(vec![
         Field::new("pk", DataType::Int64, false),
         Field::new("sk", DataType::Int64, false),
