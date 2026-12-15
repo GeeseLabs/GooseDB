@@ -898,7 +898,12 @@ fn arrow_array_to_vector(
             }))
         }
         DataType::Float64 => {
-            let a = arr.as_primitive::<Float64Type>();
+            let a = arr.as_primitive_opt::<Float64Type>().ok_or_else(|| {
+                IoError::data_corruption(format!(
+                    "Expected Float64 Arrow array, got {:?}",
+                    arr.data_type()
+                ))
+            })?;
             let mut out = MutableBuffer::<f64>::with_capacity(len);
             for i in 0..len {
                 out.push(if a.is_valid(i) { a.value(i) } else { 0.0 });
@@ -909,7 +914,12 @@ fn arrow_array_to_vector(
             }))
         }
         DataType::Date32 => {
-            let a = arr.as_primitive::<Date32Type>();
+            let a = arr.as_primitive_opt::<Date32Type>().ok_or_else(|| {
+                IoError::data_corruption(format!(
+                    "Expected Date32 Arrow array, got {:?}",
+                    arr.data_type()
+                ))
+            })?;
             let mut out = MutableBuffer::<i32>::with_capacity(len);
             for i in 0..len {
                 out.push(if a.is_valid(i) { a.value(i) } else { 0 });
@@ -934,10 +944,28 @@ fn arrow_array_to_vector(
             }))
         }
         DataType::Decimal(p, s) => {
-            let a = arr.as_primitive::<Decimal128Type>();
+            let a = arr.as_primitive_opt::<Decimal128Type>().ok_or_else(|| {
+                IoError::data_corruption(format!(
+                    "Expected Decimal128 Arrow array, got {:?}",
+                    arr.data_type()
+                ))
+            })?;
+            if !matches!(arr.data_type(), ArrowDataType::Decimal128(_, scale) if scale == s) {
+                return Err(exn::Exn::new(IoError::data_corruption(format!(
+                    "Arrow Decimal128 type {:?} does not match expected Decimal({p}, {s})",
+                    arr.data_type()
+                ))));
+            }
             let mut out = MutableBuffer::<i128>::with_capacity(len);
             for i in 0..len {
-                out.push(if a.is_valid(i) { a.value(i) } else { 0 });
+                if a.is_valid(i) {
+                    let v = a.value(i);
+                    goose_ir::decimal::checked(v, *p, *s)
+                        .map_err(|e| IoError::data_corruption(e.to_string()))?;
+                    out.push(v);
+                } else {
+                    out.push(0);
+                }
             }
             Ok(Vector::Flat(FlatVector::Decimal128 {
                 values: out.freeze(),
@@ -1209,8 +1237,14 @@ fn encode_selected_row(
         ArrowDataType::Float16 => vb.add_f32(arr.as_primitive::<Float16Type>().value(row).to_f32()),
         ArrowDataType::Float32 => vb.add_f32(arr.as_primitive::<Float32Type>().value(row)),
         ArrowDataType::Float64 => vb.add_f64(arr.as_primitive::<Float64Type>().value(row)),
-        ArrowDataType::Decimal128(_, scale) => {
-            vb.add_decimal128(arr.as_primitive::<Decimal128Type>().value(row), *scale);
+        ArrowDataType::Decimal128(precision, scale) => {
+            let a = arr.as_primitive_opt::<Decimal128Type>().ok_or_else(|| {
+                IoError::data_corruption("Expected Decimal128 Arrow array for variant value")
+            })?;
+            let v = a.value(row);
+            goose_ir::decimal::checked(v, *precision, *scale)
+                .map_err(|e| IoError::data_corruption(e.to_string()))?;
+            vb.add_decimal128(v, *scale);
         }
         ArrowDataType::Date32 => vb.add_date32(arr.as_primitive::<Date32Type>().value(row)),
         ArrowDataType::Timestamp(_, _) => {
@@ -1400,8 +1434,14 @@ fn arrow_map_key_to_string(
         ArrowDataType::Float16 => keys.as_primitive::<Float16Type>().value(row).to_string(),
         ArrowDataType::Float32 => keys.as_primitive::<Float32Type>().value(row).to_string(),
         ArrowDataType::Float64 => keys.as_primitive::<Float64Type>().value(row).to_string(),
-        ArrowDataType::Decimal128(_, scale) => {
-            goose_ir::decimal::format(keys.as_primitive::<Decimal128Type>().value(row), *scale)
+        ArrowDataType::Decimal128(precision, scale) => {
+            let a = keys.as_primitive_opt::<Decimal128Type>().ok_or_else(|| {
+                IoError::data_corruption("Expected Decimal128 Arrow array for MAP key")
+            })?;
+            let v = a.value(row);
+            goose_ir::decimal::checked(v, *precision, *scale)
+                .map_err(|e| IoError::data_corruption(e.to_string()))?;
+            goose_ir::decimal::format(v, *scale)
         }
         ArrowDataType::UInt32 => keys.as_primitive::<UInt32Type>().value(row).to_string(),
         ArrowDataType::UInt64 => keys.as_primitive::<UInt64Type>().value(row).to_string(),

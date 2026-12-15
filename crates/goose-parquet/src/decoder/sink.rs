@@ -114,7 +114,7 @@ pub(super) struct BufferedSink<T: FixedLe> {
 impl<T: FixedLe> BufferedSink<T> {
     pub(super) fn with_capacity(cap: usize) -> Self {
         Self {
-            out: MutableBuffer::with_capacity(cap),
+            out: MutableBuffer::with_capacity(cap.min(65_536)),
             stage: [T::default(); 64],
             stage_len: 0,
             discard: false,

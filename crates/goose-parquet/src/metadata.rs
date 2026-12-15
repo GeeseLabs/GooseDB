@@ -44,6 +44,11 @@ pub const PARQUET_FOOTER_PREFETCH_BYTES: u64 = 64 * 1024;
 pub const PARQUET_TRAILER_BYTES: u64 = 8;
 /// The smallest valid Parquet object: the leading `PAR1` magic plus the trailer.
 pub const PARQUET_MIN_FILE_BYTES: u64 = 4 + PARQUET_TRAILER_BYTES;
+/// Hard ceiling on a Parquet footer size to prevent unbounded memory allocations on untrusted
+/// files.
+pub const MAX_PARQUET_FOOTER_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum plausible rows in a single Parquet row group (Parquet page value counts are `i32`).
+pub const MAX_ROW_GROUP_ROWS: usize = i32::MAX as usize;
 
 /// Validate a tail containing the trailer and return the footer size including the trailer.
 pub fn footer_length(
@@ -66,6 +71,12 @@ pub fn footer_length(
             .try_into()
             .map_err(|_| IoError::data_corruption("Invalid Parquet footer length bytes"))?,
     ) as u64;
+    if footer_len > MAX_PARQUET_FOOTER_BYTES {
+        exn::bail!(IoError::data_corruption(format!(
+            "Parquet footer length ({footer_len}) exceeds limit ({MAX_PARQUET_FOOTER_BYTES}) in {}",
+            label(),
+        )));
+    }
     let total_footer_bytes = footer_len
         .checked_add(8)
         .ok_or_else(|| IoError::overflow("Parquet footer length overflow"))?;
@@ -178,16 +189,20 @@ pub fn validate_chunk_range(
     let dict_offset = column
         .dictionary_page_offset()
         .map(|offset| u64::try_from(offset).ok());
-    let start = match (data_offset, dict_offset) {
-        (Some(data), None) => Some(data),
-        (Some(data), Some(Some(dict))) if dict > 0 && dict < data => Some(dict),
-        (Some(data), Some(Some(_))) => Some(data),
-        _ => None,
+    let (start, data) = match (data_offset, dict_offset) {
+        (Some(data), None) => (data, data),
+        (Some(data), Some(Some(dict))) if dict > 0 && dict < data => (dict, data),
+        _ => {
+            exn::bail!(IoError::data_corruption(format!(
+                "Parquet column chunk '{}' has invalid page offsets",
+                column.column_path()
+            )));
+        }
     };
-    let end = start
-        .zip(u64::try_from(column.compressed_size()).ok())
-        .and_then(|(start, len)| start.checked_add(len));
-    if end.is_none_or(|end| end > file_size) {
+    let end = u64::try_from(column.compressed_size())
+        .ok()
+        .and_then(|len| start.checked_add(len));
+    if end.is_none_or(|end| data > end || end > file_size) {
         exn::bail!(IoError::data_corruption(format!(
             "Parquet column chunk '{}' lies outside the {file_size}-byte file",
             column.column_path()
@@ -411,8 +426,14 @@ pub(crate) fn decode_statistic_bound(
 }
 
 pub fn row_group_rows(meta: &RowGroupMetaData) -> exn::Result<usize, IoError> {
-    usize::try_from(meta.num_rows())
-        .map_err(|_| IoError::data_corruption("Invalid Parquet row group row count").into())
+    let rows = usize::try_from(meta.num_rows())
+        .map_err(|_| IoError::data_corruption("Invalid Parquet row group row count"))?;
+    if rows > MAX_ROW_GROUP_ROWS {
+        exn::bail!(IoError::data_corruption(format!(
+            "Parquet row group row count ({rows}) exceeds limit ({MAX_ROW_GROUP_ROWS})"
+        )));
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
