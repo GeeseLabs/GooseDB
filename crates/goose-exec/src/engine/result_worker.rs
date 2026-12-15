@@ -35,8 +35,12 @@ impl Worker {
     fn spawn() -> io::Result<Self> {
         let (jobs, queue) = mpsc::channel::<Job>();
         let (completed, results) = mpsc::channel();
+        // Match the 8 MiB main-thread stack so deeply nested correlated/CTE plans never
+        // overflow the 2 MiB default Rust thread stack in unoptimized builds.
+        const RESULT_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
         let thread = thread::Builder::new()
             .name("goose-result".into())
+            .stack_size(RESULT_WORKER_STACK_BYTES)
             .spawn(move || {
                 for job in queue {
                     if completed.send(job()).is_err() {
