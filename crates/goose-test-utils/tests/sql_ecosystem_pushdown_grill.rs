@@ -223,7 +223,7 @@ fn compare(
     };
     let bound = local.query_logical_plan(sql).expect(&case);
     let raw = Optimizer::with_rules(vec![], 0)
-        .optimize(bound)
+        .optimize((*bound).clone())
         .expect(&case);
     let expected = normalize(eval_oracle(&raw, local).expect(&case));
 
@@ -233,7 +233,9 @@ fn compare(
         let plan = PhysicalPlanner::new(local.config(), local.catalog())
             .plan(&raw)
             .expect(&case);
-        let (batches, _) = local.execute_physical(&plan).expect(&case);
+        let (batches, _) = local
+            .execute_physical(goose_dataframe::context::StatementPlan::standalone(&plan))
+            .expect(&case);
         let rows = concat_batches_to_rows(Arc::new(raw.schema()), &batches).expect(&case);
         assert_eq!(
             normalize(rows),
@@ -245,7 +247,9 @@ fn compare(
     for (workers, ctx) in [(1, Some(local)), (4, parallel)] {
         let Some(ctx) = ctx else { continue };
         let lane = format!("w={workers} {case}");
-        let plan = ctx.physical_query_plan(&raw).expect(&lane);
+        let plan = ctx
+            .physical_query_plan(goose_dataframe::context::StatementPlan::standalone(&raw))
+            .expect(&lane);
         if workers > 1 {
             verify_plan_layouts(&plan, workers, ctx.catalog()).expect(&lane);
         }
