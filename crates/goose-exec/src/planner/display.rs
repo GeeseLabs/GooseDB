@@ -16,6 +16,7 @@
 
 use std::fmt::Write as _;
 
+use goose_ir::display::TreePrefix;
 use goose_ir::display::cte_label;
 use goose_ir::display::with_cte_labels;
 use goose_vector::source::PlannedFilePruning;
@@ -73,13 +74,12 @@ impl PhysicalPlan {
     pub fn display_tree_with_pruning(&self, pruning: &ScanPruning<'_>) -> String {
         with_cte_labels(|| {
             let mut out = String::new();
-            self.fmt_node(0, &mut out, pruning);
+            self.fmt_node(TreePrefix::default(), &mut out, pruning);
             out
         })
     }
 
-    fn fmt_node(&self, indent: usize, out: &mut String, pruning: &ScanPruning<'_>) {
-        let pad = "  ".repeat(indent);
+    fn fmt_node(&self, pad: TreePrefix, out: &mut String, pruning: &ScanPruning<'_>) {
         match self {
             PhysicalPlan::Scan { spec } => {
                 let proj = match &spec.projection {
@@ -292,13 +292,14 @@ impl PhysicalPlan {
             }
             PhysicalPlan::WithCtes { ctes, body } => {
                 let _ = writeln!(out, "{pad}WithCtesExec");
-                let child_pad = "  ".repeat(indent + 1);
+                let child_pad = pad.child(false);
                 for cte in ctes {
                     let _ = writeln!(out, "{child_pad}SharedCteExec {}:", cte_label(cte.id));
-                    cte.plan.fmt_node(indent + 2, out, pruning);
+                    cte.plan.fmt_node(child_pad.child(true), out, pruning);
                 }
+                let child_pad = pad.child(true);
                 let _ = writeln!(out, "{child_pad}Body:");
-                body.fmt_node(indent + 2, out, pruning);
+                body.fmt_node(child_pad.child(true), out, pruning);
                 return;
             }
             PhysicalPlan::CteRef { id, .. } => {
@@ -345,6 +346,11 @@ impl PhysicalPlan {
                 );
             }
         }
-        self.for_each_child(|child| child.fmt_node(indent + 1, out, pruning));
+        let mut remaining = 0usize;
+        self.for_each_child(|_| remaining += 1);
+        self.for_each_child(|child| {
+            remaining -= 1;
+            child.fmt_node(pad.child(remaining == 0), out, pruning);
+        });
     }
 }

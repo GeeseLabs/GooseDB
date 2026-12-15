@@ -322,7 +322,14 @@ fn record_plan(out: &mut String, id: &str, workers: usize, tree: &str, profile: 
     // by traversal. Elide expressions that can embed global column IDs.
     for line in tree.lines() {
         let summary = match line.split_once(':') {
-            Some((op, _)) if matches!(op.trim_start(), "ProjectExec" | "FilterExec") => op,
+            Some((op, _))
+                if matches!(
+                    op.split_whitespace().next_back(),
+                    Some("ProjectExec" | "FilterExec")
+                ) =>
+            {
+                op
+            }
             _ => line,
         };
         writeln!(out, "{summary}").unwrap();

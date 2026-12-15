@@ -3,14 +3,14 @@ source: crates/goose-optimizer/src/tests.rs
 expression: tree
 ---
 Project: [d_year, lo_revenue]
-  Join (Inner): on=[lo_orderdate = d_datekey]
-    Project: [lo_orderdate, lo_revenue]
-      Join (Inner): on=[lo_partkey = p_partkey]
-        Project: [lo_orderdate, lo_partkey, lo_revenue]
-          Join (Inner): on=[lo_suppkey = s_suppkey]
-            TableScan: lineorder projection=[*]
-            Filter: (s_region = 'EUROPE')
-              TableScan: supplier projection=[*], filters=[(s_region = 'EUROPE')]
-        Filter: (p_brand1 = 'MFGR#2239')
-          TableScan: part projection=[*], filters=[(p_brand1 = 'MFGR#2239')]
-    TableScan: ddate projection=[*]
+└─ Join (Inner): on=[lo_orderdate = d_datekey]
+   ├─ Project: [lo_orderdate, lo_revenue]
+   │  └─ Join (Inner): on=[lo_partkey = p_partkey]
+   │     ├─ Project: [lo_orderdate, lo_partkey, lo_revenue]
+   │     │  └─ Join (Inner): on=[lo_suppkey = s_suppkey]
+   │     │     ├─ TableScan: lineorder projection=[*]
+   │     │     └─ Filter: (s_region = 'EUROPE')
+   │     │        └─ TableScan: supplier projection=[*], filters=[(s_region = 'EUROPE')]
+   │     └─ Filter: (p_brand1 = 'MFGR#2239')
+   │        └─ TableScan: part projection=[*], filters=[(p_brand1 = 'MFGR#2239')]
+   └─ TableScan: ddate projection=[*]

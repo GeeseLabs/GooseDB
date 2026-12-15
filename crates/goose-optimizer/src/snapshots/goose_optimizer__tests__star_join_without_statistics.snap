@@ -3,17 +3,17 @@ source: crates/goose-optimizer/src/tests.rs
 expression: "format!(\"{}\\n{risk_edges}\", no_catalog.plan.display_tree())"
 ---
 Project: [d_year, lo_revenue]
-  Join (Inner): on=[d_datekey = lo_orderdate]
-    TableScan: ddate projection=[*]
-    Project: [lo_orderdate, lo_revenue]
-      Join (Inner): on=[lo_suppkey = s_suppkey]
-        Project: [lo_orderdate, lo_suppkey, lo_revenue]
-          Join (Inner): on=[lo_partkey = p_partkey]
-            TableScan: lineorder projection=[*]
-            Filter: (p_brand1 = 'MFGR#2239')
-              TableScan: part projection=[*], filters=[(p_brand1 = 'MFGR#2239')]
-        Filter: (s_region = 'EUROPE')
-          TableScan: supplier projection=[*], filters=[(s_region = 'EUROPE')]
+└─ Join (Inner): on=[d_datekey = lo_orderdate]
+   ├─ TableScan: ddate projection=[*]
+   └─ Project: [lo_orderdate, lo_revenue]
+      └─ Join (Inner): on=[lo_suppkey = s_suppkey]
+         ├─ Project: [lo_orderdate, lo_suppkey, lo_revenue]
+         │  └─ Join (Inner): on=[lo_partkey = p_partkey]
+         │     ├─ TableScan: lineorder projection=[*]
+         │     └─ Filter: (p_brand1 = 'MFGR#2239')
+         │        └─ TableScan: part projection=[*], filters=[(p_brand1 = 'MFGR#2239')]
+         └─ Filter: (s_region = 'EUROPE')
+            └─ TableScan: supplier projection=[*], filters=[(s_region = 'EUROPE')]
 
 join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=10000 floor_source=default:max-base-selectivity risk=97876.06036044384 risk_source=risk:unknown-key-multiplicity upper=unknown
 join estimate basis=0 mask=5 assumed_domain=10000 capped_floor=500 floor_source=default:max-base-selectivity risk=4893.803018022191 risk_source=risk:unknown-key-multiplicity upper=unknown

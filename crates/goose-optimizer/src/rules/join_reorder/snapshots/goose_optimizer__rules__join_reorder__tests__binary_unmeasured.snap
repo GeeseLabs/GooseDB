@@ -3,9 +3,9 @@ source: crates/goose-optimizer/src/rules/join_reorder/tests.rs
 expression: "format!(\"{}\\n{}\", plan.display_tree(), trace.into_inner().text)"
 ---
 Project: [p_zone, v_zone]
-  Join (Inner): on=[v_zone = p_zone]
-    TableScan: vendors projection=[*]
-    TableScan: people projection=[*]
+└─ Join (Inner): on=[v_zone = p_zone]
+   ├─ TableScan: vendors projection=[*]
+   └─ TableScan: people projection=[*]
 
 join component=0 path=two-table leaves=2
 leaf id=0 table=people base=25 rows=25 base_evidence=exact(catalog):point=25 rows_evidence=exact(catalog):point=25

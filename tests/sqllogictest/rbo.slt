@@ -29,6 +29,9 @@ FROM orders o, customer c
 WHERE o.o_custkey = c.c_custkey AND o.o_shippriority = 1 AND c.c_mktsegment = 'BUILDING'
 ----
 Join (Inner): on=[o_custkey = c_custkey]
+├─ SubqueryAlias: o
+│  └─ Filter: (o_shippriority = 1)
+└─ SubqueryAlias: c
 filters=[(o_shippriority = 1)]
 filters=[(c_mktsegment = 'BUILDING')]
 
@@ -65,7 +68,7 @@ FROM lineitem
 GROUP BY l_returnflag
 ----
 HashAggExec (Single)
-MorselScanExec: lineitem
+└─ MorselScanExec: lineitem
 
 # A safe string predicate reaches the scan, and a mixed-width equality still forms a join.
 statement ok

@@ -19,6 +19,8 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use goose_ir::display::TreePrefix;
+
 /// Aggregate source-read samples and scheduling time for a local scan.
 /// CPU and wall durations cover exactly the intervals with two usable CPU readings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -559,7 +561,7 @@ impl ExecutionProfile {
             self.spill_files
         );
         if let Some(root) = &self.root {
-            Self::format_node(root, 0, &mut out);
+            Self::format_node(root, TreePrefix::default(), &mut out);
         }
         self.format_sink(&mut out);
         out
@@ -589,8 +591,7 @@ impl ExecutionProfile {
         }
     }
 
-    fn format_node(node: &ExecutionProfileNode, indent: usize, out: &mut String) {
-        let pad = "  ".repeat(indent);
+    fn format_node(node: &ExecutionProfileNode, pad: TreePrefix, out: &mut String) {
         let m = &node.metrics;
         let ms = m.wall_time_ns as f64 / 1_000_000.0;
         let mut extras = Vec::new();
@@ -626,11 +627,11 @@ impl ExecutionProfile {
             format!(", {}", extras.join(", "))
         };
         out.push_str(&format!(
-            "{pad}- {} [rows_in={}, rows_out={}, batches_in={}, batches_out={}, wall_ms={ms:.3}{extra_s}]\n",
+            "{pad}{} [rows_in={}, rows_out={}, batches_in={}, batches_out={}, wall_ms={ms:.3}{extra_s}]\n",
             node.operator, m.rows_in, m.rows_out, m.batches_in, m.batches_out
         ));
-        for child in &node.children {
-            Self::format_node(child, indent + 1, out);
+        for (i, child) in node.children.iter().enumerate() {
+            Self::format_node(child, pad.child(i + 1 == node.children.len()), out);
         }
     }
 
