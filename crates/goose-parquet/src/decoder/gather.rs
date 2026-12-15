@@ -1129,7 +1129,11 @@ fn gather_payload_column_from_chunk(
                 };
 
                 match &dict_state {
-                    GatherDictState::None => return Ok(None),
+                    GatherDictState::None => {
+                        return Err(exn::Exn::new(IoError::data_corruption(
+                            "Dictionary-encoded Parquet data page missing dictionary page",
+                        )));
+                    }
                     GatherDictState::RawFixed(raw_buf_ref) => {
                         let raw_buf = raw_buf_ref.as_slice(&scratch.dict_buf);
                         if parsed.valid_bm.is_none()

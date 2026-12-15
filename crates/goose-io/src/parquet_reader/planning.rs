@@ -722,7 +722,15 @@ impl ParquetTableSource {
                 .as_ref()
                 .map_or(std::slice::from_ref(&all), |p| p.rows.as_slice());
             for range in ranges {
-                for start in range.clone().step_by(stride) {
+                for (split_idx, start) in range.clone().step_by(stride).enumerate() {
+                    if split_idx & 1023 == 0
+                        && goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+                    {
+                        exn::bail!(IoError::new(
+                            goose_ir::ErrorCode::Cancelled,
+                            "Query deadline expired while planning Parquet row group"
+                        ));
+                    }
                     let count = (range.end - start).min(stride);
                     let inner = ParquetMorsel {
                         file_key: Arc::clone(&file_key),

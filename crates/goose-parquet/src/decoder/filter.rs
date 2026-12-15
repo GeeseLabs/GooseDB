@@ -1596,7 +1596,11 @@ fn filter_column_morsel_from_chunk(
                 let rle_data = &parsed.values_buf[1..];
 
                 match &mut dict_state {
-                    FilterDictState::None => return Ok(None),
+                    FilterDictState::None => {
+                        return Err(exn::Exn::new(IoError::data_corruption(
+                            "Dictionary-encoded Parquet data page missing dictionary page",
+                        )));
+                    }
                     FilterDictState::RawFixed {
                         buf: raw_buf_ref,
                         num_values: dict_nv,

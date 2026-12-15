@@ -352,6 +352,7 @@ fn primitive(kind: u8, bytes: &mut &[u8], out: &mut VariantBuilder) -> exn::Resu
                 9 => i128::from(i64::from_le_bytes(word(bytes)?)),
                 _ => i128::from_le_bytes(word(bytes)?),
             };
+            goose_ir::decimal::check_unbounded(n, scale as i8).map_err(|_| invalid())?;
             out.add_decimal128(n, scale as i8);
         }
         11 => out.add_date32(i32::from_le_bytes(word(bytes)?)),
