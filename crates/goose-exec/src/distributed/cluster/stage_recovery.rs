@@ -33,8 +33,9 @@ use super::StageMembership;
 use super::TcpExecEnv;
 use super::coordinator::send_tracked_stage;
 use crate::distributed::DistributedError;
+use crate::distributed::partition_store::CompactPartitionTable;
+use crate::distributed::partition_store::ExchangeDirectory;
 use crate::distributed::protocol::BucketStat;
-use crate::distributed::protocol::ChunkRun;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::probe_worker;
@@ -46,7 +47,6 @@ const MAX_FRAGMENT_ATTEMPTS: usize = 3;
 const FRAGMENT_RETRY_WINDOW: Duration = Duration::from_secs(3);
 
 struct Members {
-    pinned_ring: Option<Vec<String>>,
     opened: Vec<String>,
     // Stale acknowledgements still need cleanup, but cannot authorize placement.
     cleanup_only: HashSet<String>,
@@ -104,6 +104,7 @@ struct Fragment {
     holder: String,
     instance: u64,
     output: Vec<BucketStat>,
+    partition_table: Option<CompactPartitionTable>,
 }
 
 impl Fragment {
@@ -161,7 +162,6 @@ impl<'a> StageRoster<'a> {
             restart_required: AtomicBool::new(false),
             membership,
             members: Mutex::new(Members {
-                pinned_ring: None,
                 opened: initial.to_vec(),
                 cleanup_only: HashSet::new(),
                 instances: HashMap::new(),
@@ -214,46 +214,12 @@ impl<'a> StageRoster<'a> {
         m.opened.iter().chain(&m.cleanup_only).cloned().collect()
     }
 
-    pub(super) fn pin_inboxes(&self, ring: &[String]) -> bool {
-        let mut members = self.members.lock();
-        if members.opened != ring
-            || !members.lost.is_empty()
-            || (self.membership.is_some()
-                && ring.iter().any(|a| !members.instances.contains_key(a)))
-        {
-            return false;
-        }
-        members.pinned_ring.get_or_insert_with(|| ring.to_vec());
-        true
-    }
-
-    pub(super) fn owns_inboxes(&self) -> bool {
-        self.members.lock().pinned_ring.is_some()
-    }
-
     pub(super) fn workers(
         &self,
         job: u64,
         credit_job: Option<&super::scan_credit::CreditJob>,
     ) -> Result<Vec<String>, DistributedError> {
         let mut m = self.members.lock();
-        // Pushed buckets belong to their original worker generation. Never reopen
-        // this job or reassign a missing owner's buckets to an empty receiver.
-        if let Some(ring) = &m.pinned_ring {
-            if ring.iter().any(|addr| m.lost.contains(addr))
-                || self.membership.is_some_and(|membership| {
-                    let workers = (membership.discover)();
-                    !ring.iter().all(|addr| {
-                        workers
-                            .iter()
-                            .any(|(a, id, _)| a == addr && m.instances.get(a) == Some(id))
-                    })
-                })
-            {
-                return Err(DistributedError::transport("Direct exchange owner changed"));
-            }
-            return Ok(ring.clone());
-        }
         let Some(membership) = self.membership else {
             let live: Vec<_> = m
                 .opened
@@ -287,10 +253,9 @@ impl<'a> StageRoster<'a> {
                     parking_lot::MutexGuard::unlocked(&mut m, || send_rpc_typed(&addr, &open));
                 match reply {
                     Ok(WireMessage::Ack) => {
-                        // Another fragment may have pinned or replaced the owner during OpenJob.
+                        // Another fragment may have replaced the owner during OpenJob.
                         let current = m.instances.get(&addr).copied();
-                        if m.pinned_ring.is_some()
-                            || (current != previous && current != Some(instance))
+                        if (current != previous && current != Some(instance))
                             || (current == Some(instance) && m.lost.contains(&addr))
                             || !(membership.discover)()
                                 .iter()
@@ -325,11 +290,6 @@ impl<'a> StageRoster<'a> {
         }
         // Revalidate every selected worker after any unlocked admission RPCs so a
         // worker marked lost or replaced mid-loop is never returned in a stale roster.
-        if m.pinned_ring.is_some() {
-            return Err(DistributedError::transport(
-                "Stage worker changed during admission",
-            ));
-        }
         let available: Vec<String> = available
             .into_iter()
             .filter(|(addr, instance)| {
@@ -392,7 +352,7 @@ impl<'a> StageRoster<'a> {
         specs: &mut [IncomingExchangeSpec],
     ) -> Result<(), DistributedError> {
         for spec in specs {
-            if env.stages.is_object_store_exchange(spec.exchange_id) {
+            if env.stages.is_object_store_exchange(spec.exchange_id) || spec.pipelined {
                 continue;
             }
             let mut attempts = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
@@ -403,6 +363,7 @@ impl<'a> StageRoster<'a> {
                 continue;
             }
             let mut selected = Vec::new();
+            let mut updated_tables: Vec<(String, CompactPartitionTable)> = Vec::new();
             for (attempt, buckets) in attempts {
                 let entry = self
                     .fragments
@@ -422,7 +383,11 @@ impl<'a> StageRoster<'a> {
                             .is_some_and(|id| *id != source.instance)
                 };
                 if env.shuffle_spec.is_none() && lost {
-                    if !source.permits_local_replay() {
+                    let skew_striped = spec
+                        .skew_slices
+                        .iter()
+                        .any(|slice| buckets.contains(&slice.bucket_id));
+                    if skew_striped || !source.permits_local_replay() {
                         self.restart_required.store(true, Ordering::Release);
                         return Err(DistributedError::transport(
                             "Lost a committed fragment that requires a fresh execution",
@@ -438,7 +403,12 @@ impl<'a> StageRoster<'a> {
                         true,
                         None,
                     )?;
-                    let WireMessage::StageResult { bucket_stats, .. } = response else {
+                    let WireMessage::StageResult {
+                        bucket_stats,
+                        partition_table,
+                        ..
+                    } = response
+                    else {
                         return Err(DistributedError::data_corruption(
                             "Invalid replayed fragment",
                         ));
@@ -472,12 +442,20 @@ impl<'a> StageRoster<'a> {
                     }
                     // Preflight may refresh this same request again before dispatch.
                     // Its selected runs now refer to the new physical attempt.
-                    if let Some(run) = bucket_stats.iter().find_map(|stat| stat.output) {
-                        self.fragments.lock().insert(run.attempt, entry.clone());
+                    if let Some(new_attempt) = bucket_stats
+                        .iter()
+                        .find_map(|stat| stat.output.map(|r| r.attempt))
+                        .or_else(|| partition_table.as_ref().map(|t| t.attempt_id))
+                    {
+                        self.fragments.lock().insert(new_attempt, entry.clone());
                     }
                     source.output = bucket_stats;
+                    source.partition_table = partition_table;
                     source.holder = holder;
                     source.instance = instance;
+                }
+                if let Some(table) = source.partition_table.clone() {
+                    updated_tables.push((source.holder.clone(), table));
                 }
                 for run in source.output.iter().filter_map(|s| s.output) {
                     if buckets.contains(&run.bucket) {
@@ -488,6 +466,30 @@ impl<'a> StageRoster<'a> {
                         spec.producer_addrs[idx] = source.holder.clone();
                         selected.push(run);
                     }
+                }
+            }
+            if let Some(dir_bytes) = spec.pull_directory.as_deref()
+                && !updated_tables.is_empty()
+            {
+                let mut dir =
+                    ExchangeDirectory::decode_bytes(dir_bytes).map_err(|e| (*e).clone())?;
+                let mut changed = false;
+                for (holder, table) in updated_tables {
+                    let needs_update = dir
+                        .entries
+                        .iter()
+                        .find(|e| e.producer_id == table.producer_id)
+                        .is_none_or(|e| {
+                            e.attempt_id != table.attempt_id
+                                || dir.producer_addrs.get(e.addr_idx as usize) != Some(&holder)
+                        });
+                    if needs_update {
+                        dir.replace_producer(table.producer_id, holder, table);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    spec.pull_directory = Some(dir.freeze().wire_arc());
                 }
             }
             selected.sort_by_key(|r| (r.bucket, r.fragment));
@@ -506,7 +508,7 @@ impl<'a> StageRoster<'a> {
         pinned: Option<u64>,
     ) -> Result<(String, u64, WireMessage), DistributedError> {
         let live_input = matches!(template, WireMessage::RunStage { incoming_exchanges, .. }
-            if incoming_exchanges.iter().any(|input| input.producer_addrs.is_empty()));
+            if incoming_exchanges.iter().any(|input| input.pipelined));
         if replay && live_input {
             return Err(DistributedError::transport(
                 "Lost the committed output of a live exchange pair",
@@ -728,8 +730,15 @@ impl<'a> StageRoster<'a> {
     ) -> Result<(String, WireMessage), DistributedError> {
         let (holder, instance, response) =
             self.dispatch(env, stage, preferred, &request, false, pinned)?;
-        if let WireMessage::StageResult { bucket_stats, .. } = &response
-            && let Some(ChunkRun { attempt, .. }) = bucket_stats.iter().find_map(|s| s.output)
+        if let WireMessage::StageResult {
+            bucket_stats,
+            partition_table,
+            ..
+        } = &response
+            && let Some(attempt) = bucket_stats
+                .iter()
+                .find_map(|s| s.output.map(|r| r.attempt))
+                .or_else(|| partition_table.as_ref().map(|t| t.attempt_id))
         {
             let entry = Fragment {
                 stage,
@@ -745,6 +754,7 @@ impl<'a> StageRoster<'a> {
                         ..*s
                     })
                     .collect(),
+                partition_table: partition_table.clone(),
             };
             self.fragments
                 .lock()

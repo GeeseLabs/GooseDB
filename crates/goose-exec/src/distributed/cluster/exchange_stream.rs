@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Stage exchange stream construction and coordinator exchange lifecycle tracking.
+//! Stage exchange stream construction (unified pull `PullShuffleStream` + object-store
+//! `packed::Segment` stream) and coordinator exchange lifecycle tracking.
 
 mod committed;
-mod peer_feedback;
 #[cfg(test)]
 mod tests;
 
@@ -40,19 +40,23 @@ use self::committed::PREFETCH_MIN_CHUNKS;
 use self::committed::PREFETCH_MIN_POOL_BYTES;
 use self::committed::TtffExchangeStream;
 use self::committed::committed_chunks_for_store;
-use self::committed::committed_chunks_rotated;
 use self::committed::segment_open_concurrency;
-pub(super) use self::peer_feedback::RemoteReads;
 use super::SHARED_EXCHANGE;
 use super::open_worker_shuffle_store;
 use crate::distributed::DistributedError;
 use crate::distributed::inbox::WorkerInbox;
 use crate::distributed::packed;
+use crate::distributed::partition_store::ExchangeDirectory;
+use crate::distributed::partition_store::PreSerializedDirectory;
+use crate::distributed::partition_store::ShufflePartitionStore;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::ChunkRun;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
+use crate::distributed::pull_stream::PullShuffleConfig;
+use crate::distributed::pull_stream::PullShuffleStream;
+use crate::distributed::transport::DataLaneShuffleFetcher;
 use crate::engine::ExchangeStreamOverride;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
@@ -66,12 +70,12 @@ pub(super) type StageInboxes = Arc<Mutex<HashMap<(usize, u64), Vec<RowVector>>>>
 
 pub(super) struct StageStreamParams<'a> {
     pub(super) worker_id: u32,
+    pub(super) local_addr: String,
     pub(super) pool: Arc<MemoryPool>,
-    pub(super) reads: Arc<RemoteReads>,
     pub(super) storage: Option<&'a Arc<dyn WorkerStorageProvider>>,
     pub(super) inbox: &'a Arc<WorkerInbox>,
     pub(super) job_id: u64,
-    pub(super) retained: Arc<crate::distributed::retained::RetainedFrames>,
+    pub(super) partition_store: Arc<ShufflePartitionStore>,
     pub(super) auth: Option<crate::distributed::transport::RpcAuthToken>,
     pub(super) needs_exchange: bool,
     pub(super) cancelled: &'a Arc<AtomicBool>,
@@ -81,17 +85,84 @@ pub(super) struct StageStreamParams<'a> {
     pub(super) stage_ttff_ns: Option<Arc<AtomicU64>>,
 }
 
+struct ProfiledShuffleFetcher {
+    inner: Arc<DataLaneShuffleFetcher>,
+    recorder: Arc<shuffle::ShuffleRecorder>,
+}
+
+impl ProfiledShuffleFetcher {
+    fn record_received(
+        &self,
+        exchange_id: u64,
+        resp: &crate::distributed::partition_store::FetchChunkResponse,
+    ) {
+        if resp.chunks.is_empty() {
+            return;
+        }
+        let frames = resp.chunks.len() as u64;
+        let bytes: u64 = resp
+            .chunks
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.len() as u64));
+        let peer = self.recorder.peer(shuffle::ShuffleEdge {
+            exchange: exchange_id,
+            sender: None,
+            receiver: None,
+        });
+        shuffle::record(
+            &peer,
+            &[
+                (shuffle::ShuffleMetric::ReceivedFrames, frames),
+                (shuffle::ShuffleMetric::ReceivedBytes, bytes),
+                (
+                    shuffle::ShuffleMetric::ReceivedWireBytes,
+                    bytes.saturating_add(frames.saturating_mul(4)),
+                ),
+            ],
+        );
+    }
+}
+
+impl crate::distributed::pull_stream::ShuffleChunkFetcher for ProfiledShuffleFetcher {
+    fn fetch_remote(
+        &self,
+        addr: &str,
+        req: crate::distributed::partition_store::FetchChunkRequest,
+    ) -> exn::Result<crate::distributed::partition_store::FetchChunkResponse, ExecError> {
+        let resp = self.inner.fetch_remote(addr, req)?;
+        self.record_received(req.exchange_id, &resp);
+        Ok(resp)
+    }
+
+    fn fetch_remote_batch(
+        &self,
+        addr: &str,
+        reqs: Vec<crate::distributed::partition_store::FetchChunkRequest>,
+        max_total_bytes: u32,
+        stop_on_incomplete: bool,
+    ) -> exn::Result<Vec<crate::distributed::partition_store::FetchChunkResponse>, ExecError> {
+        let exchange_ids: Vec<u64> = reqs.iter().map(|r| r.exchange_id).collect();
+        let resps =
+            self.inner
+                .fetch_remote_batch(addr, reqs, max_total_bytes, stop_on_incomplete)?;
+        for (exchange_id, resp) in exchange_ids.into_iter().zip(&resps) {
+            self.record_received(exchange_id, resp);
+        }
+        Ok(resps)
+    }
+}
+
 pub(super) fn build_stage_exchange_stream_override(
     params: StageStreamParams<'_>,
 ) -> Result<ExchangeStreamOverride, DistributedError> {
     let StageStreamParams {
         worker_id,
+        local_addr,
         pool,
-        reads,
         storage,
         inbox,
         job_id,
-        retained,
+        partition_store,
         auth,
         needs_exchange,
         cancelled,
@@ -115,106 +186,90 @@ pub(super) fn build_stage_exchange_stream_override(
     let cancelled_arc = Arc::clone(cancelled);
     let spec_map_arc = Arc::new(spec_map);
     let store_exchanges_arc: Arc<[u64]> = Arc::from(incoming_object_store_exchanges);
+    let fetcher = DataLaneShuffleFetcher::new(auth, Some(Arc::clone(&pool)));
+    let prefetch_workers =
+        (goose_ir::GlobalContext::current().available_parallelism() / 2).clamp(2, 4);
     Ok(Arc::new(move |node| {
         let PhysicalPlan::ExchangeSource { exchange_id, .. } = node else {
             return Ok(None);
         };
-        let shared = *exchange_id & SHARED_EXCHANGE != 0;
-        let bucket_filter = spec_map_arc
-            .get(exchange_id)
-            .map(|s| s.assigned_buckets.clone());
-        if let Some(spec) = spec_map_arc
-            .get(exchange_id)
-            .filter(|s| !s.producer_addrs.is_empty())
-        {
-            let use_store =
-                store_exchanges_arc.is_empty() || store_exchanges_arc.contains(exchange_id);
-            let source = match shuffle_store.as_ref().filter(|_| use_store) {
-                Some(store) => {
-                    let mut seen = HashSet::new();
-                    let unique_runs: Vec<ChunkRun> = spec
-                        .committed
-                        .iter()
-                        .copied()
-                        .filter(|run| seen.insert((run.attempt, run.fragment)))
-                        .collect();
-                    // Each segment keeps only the index entries of the buckets read here.
-                    let mut read_buckets: HashMap<(u64, u32), Vec<u16>> = HashMap::new();
-                    for run in &spec.committed {
-                        read_buckets
-                            .entry((run.attempt, run.fragment))
-                            .or_default()
-                            .push(run.bucket);
-                    }
-                    for buckets in read_buckets.values_mut() {
-                        buckets.sort_unstable();
-                        buckets.dedup();
-                    }
-                    let mut segments = HashMap::with_capacity(unique_runs.len());
-                    if !unique_runs.is_empty() {
-                        if cancelled_arc.load(Ordering::Acquire) {
-                            return Err(exn::Exn::new(ExecError::cancelled(
-                                "Worker job cancelled",
-                            )));
-                        }
-                        let prefix_bytes =
-                            crate::distributed::packed::index_prefix_budget(&directories);
-                        let mut observed_stores = Vec::with_capacity(unique_runs.len());
-                        let mut prefix_reqs = Vec::with_capacity(unique_runs.len());
-                        for &run in &unique_runs {
-                            let peer = inbox.shuffle_profile(job_id).map(|p| {
-                                p.peer(crate::metrics::shuffle::ShuffleEdge {
-                                    exchange: *exchange_id,
-                                    sender: Some(run.fragment),
-                                    receiver: Some(worker_id),
-                                })
-                            });
-                            let observed = crate::metrics::shuffle::observe_store(store, peer);
-                            prefix_reqs.push((
-                                crate::distributed::packed::segment_id(job_id, run),
-                                prefix_bytes,
-                                observed.request_observer(),
-                            ));
-                            observed_stores.push(observed);
-                        }
-                        let prefixes = store
-                            .segment_index_prefixes(
-                                &prefix_reqs,
-                                unique_runs.len().clamp(1, segment_open_concurrency()),
-                            )
-                            .map_err(ExecError::from_io)?;
-                        for ((run, observed), prefetched) in
-                            unique_runs.into_iter().zip(observed_stores).zip(prefixes)
-                        {
-                            if cancelled_arc.load(Ordering::Acquire) {
-                                return Err(exn::Exn::new(ExecError::cancelled(
-                                    "Worker job cancelled",
-                                )));
-                            }
-                            segments.insert(
-                                (run.attempt, run.fragment),
-                                crate::distributed::packed::Segment::open_with_prefix_for_buckets(
-                                    &observed,
-                                    job_id,
-                                    run,
-                                    &directories,
-                                    prefetched,
-                                    read_buckets
-                                        .get(&(run.attempt, run.fragment))
-                                        .map(Vec::as_slice),
-                                )?,
-                            );
-                        }
-                    }
-                    ChunkSource::Store { segments }
+        let Some(spec) = spec_map_arc.get(exchange_id) else {
+            return Err(exn::Exn::new(ExecError::internal(format!(
+                "Missing incoming exchange spec for exchange {exchange_id}"
+            ))));
+        };
+        let use_store = store_exchanges_arc.is_empty() || store_exchanges_arc.contains(exchange_id);
+        if let Some(store) = shuffle_store.as_ref().filter(|_| use_store) {
+            let mut seen = HashSet::new();
+            let unique_runs: Vec<ChunkRun> = spec
+                .committed
+                .iter()
+                .copied()
+                .filter(|run| seen.insert((run.attempt, run.fragment)))
+                .collect();
+            let mut read_buckets: HashMap<(u64, u32), Vec<u16>> = HashMap::new();
+            for run in &spec.committed {
+                read_buckets
+                    .entry((run.attempt, run.fragment))
+                    .or_default()
+                    .push(run.bucket);
+            }
+            for buckets in read_buckets.values_mut() {
+                buckets.sort_unstable();
+                buckets.dedup();
+            }
+            let mut segments = HashMap::with_capacity(unique_runs.len());
+            if !unique_runs.is_empty() {
+                if cancelled_arc.load(Ordering::Acquire) {
+                    return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
                 }
-                None => ChunkSource::Worker {
-                    reads: reads.clone(),
-                    addrs: spec.producer_addrs.clone(),
-                    retained: retained.clone(),
-                    auth: auth.clone(),
-                },
-            };
+                let prefix_bytes = crate::distributed::packed::index_prefix_budget(&directories);
+                let mut observed_stores = Vec::with_capacity(unique_runs.len());
+                let mut prefix_reqs = Vec::with_capacity(unique_runs.len());
+                for &run in &unique_runs {
+                    let peer = inbox.shuffle_profile(job_id).map(|p| {
+                        p.peer(crate::metrics::shuffle::ShuffleEdge {
+                            exchange: *exchange_id,
+                            sender: Some(run.fragment),
+                            receiver: Some(worker_id),
+                        })
+                    });
+                    let observed = crate::metrics::shuffle::observe_store(store, peer);
+                    prefix_reqs.push((
+                        crate::distributed::packed::segment_id(job_id, run),
+                        prefix_bytes,
+                        observed.request_observer(),
+                    ));
+                    observed_stores.push(observed);
+                }
+                let prefixes = store
+                    .segment_index_prefixes(
+                        &prefix_reqs,
+                        unique_runs.len().clamp(1, segment_open_concurrency()),
+                    )
+                    .map_err(ExecError::from_io)?;
+                for ((run, observed), prefetched) in
+                    unique_runs.into_iter().zip(observed_stores).zip(prefixes)
+                {
+                    if cancelled_arc.load(Ordering::Acquire) {
+                        return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
+                    }
+                    segments.insert(
+                        (run.attempt, run.fragment),
+                        crate::distributed::packed::Segment::open_with_prefix_for_buckets(
+                            &observed,
+                            job_id,
+                            run,
+                            &directories,
+                            prefetched,
+                            read_buckets
+                                .get(&(run.attempt, run.fragment))
+                                .map(Vec::as_slice),
+                        )?,
+                    );
+                }
+            }
+            let source = ChunkSource::Store { segments };
             let mut peers = HashMap::new();
             if let Some(recorder) = inbox.shuffle_profile(job_id) {
                 for run in &spec.committed {
@@ -228,32 +283,18 @@ pub(super) fn build_stage_exchange_stream_override(
                 }
             }
             let total_chunks: u64 = spec.committed.iter().map(|r| r.count).sum();
-            // Single-producer streams may carry `OrderedProducer` (e.g. ASOF join tie-breaks)
-            // that require strict `seq = 0, 1, 2, ...` delivery, so only prefetch multi-producer
-            // unordered exchanges.
+            let ChunkSource::Store { segments } = &source;
             let enable_prefetch = spec.producer_addrs.len() > 1
-                && match &source {
-                    ChunkSource::Worker { retained, .. } => {
-                        retained.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
-                    }
-                    ChunkSource::Store { segments } => segments
-                        .values()
-                        .any(crate::distributed::packed::Segment::inline),
-                }
+                && segments
+                    .values()
+                    .any(crate::distributed::packed::Segment::inline)
                 && pool.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
                 && total_chunks >= PREFETCH_MIN_CHUNKS;
-            let chunks = match &source {
-                ChunkSource::Store { segments } => {
-                    committed_chunks_for_store(spec, worker_id, segments)
-                }
-                ChunkSource::Worker { .. } => committed_chunks_rotated(spec, worker_id),
-            };
+            let chunks = committed_chunks_for_store(spec, worker_id, segments);
             let stream: Arc<dyn crate::engine::ExchangeBatchStream> = Arc::new(CommittedStream {
                 inner: Arc::new(CommittedInner {
                     peers,
-                    route: (*exchange_id, worker_id),
                     pool: pool.clone(),
-                    job: job_id,
                     source,
                     cancelled: cancelled_arc.clone(),
                     cursor: Arc::new(Mutex::new(CommittedCursor::new(chunks))),
@@ -268,10 +309,49 @@ pub(super) fn build_stage_exchange_stream_override(
                 stage_ttff_ns.as_ref(),
             )));
         }
-        inbox.profile_consumer(job_id, *exchange_id, worker_id);
-        let stream = inbox
-            .open_stream(job_id, *exchange_id, bucket_filter, shared, pool.clone())
-            .map_err(|e| ExecError::new(e.code, e.message))?;
+
+        // Unified pull-based ShufflePartitionStore path (materialized or pipelined-over-pull).
+        let slices = if let Some(dir_bytes) = spec.pull_directory.as_deref() {
+            let dir =
+                ExchangeDirectory::decode_bytes(dir_bytes).map_err(ExecError::from_distributed)?;
+            let skew_splits: Vec<(u16, u16, u16)> = spec
+                .skew_slices
+                .iter()
+                .map(|s| (s.bucket_id, s.chunk_offset, s.chunk_stride))
+                .collect();
+            dir.plan_worker_slices_with_skew(
+                &spec.assigned_buckets,
+                &skew_splits,
+                worker_id,
+                spec.pipelined,
+            )
+        } else {
+            Vec::new()
+        };
+        let preserve_order = spec.producer_addrs.len() <= 1 && !spec.pipelined;
+        let mut pull_cfg = PullShuffleConfig::for_pool(&pool, prefetch_workers, preserve_order);
+        if spec.pipelined {
+            pull_cfg = pull_cfg.into_pipelined(10);
+        }
+        let pull_fetcher: Arc<dyn crate::distributed::pull_stream::ShuffleChunkFetcher> =
+            if let Some(recorder) = inbox.shuffle_profile(job_id) {
+                Arc::new(ProfiledShuffleFetcher {
+                    inner: Arc::clone(&fetcher),
+                    recorder,
+                })
+            } else {
+                Arc::clone(&fetcher)
+                    as Arc<dyn crate::distributed::pull_stream::ShuffleChunkFetcher>
+            };
+        let stream: Arc<dyn crate::engine::ExchangeBatchStream> = Arc::new(PullShuffleStream::new(
+            job_id,
+            slices,
+            Arc::clone(&pool),
+            pull_fetcher,
+            Some((local_addr.clone(), Arc::clone(&partition_store))),
+            Arc::clone(&cancelled_arc),
+            pull_cfg,
+        ));
         Ok(Some(TtffExchangeStream::wrap(
             stream,
             stage_ttff_ns.as_ref(),
@@ -299,9 +379,11 @@ pub(super) fn virtual_bucket_assignments(
 
 #[derive(Debug, Clone)]
 pub(super) struct CompletedExchange {
-    pub(super) retain_next: bool,
     pub(super) replayable: bool,
     pub(super) committed: Vec<crate::distributed::protocol::ChunkRun>,
+    /// Pre-serialized compact `P x 8B` exchange directory for pull-based `ShufflePartitionStore`
+    /// exchanges (`None` for object-store packed-segment exchanges).
+    pub(super) pull_directory: Option<PreSerializedDirectory>,
     pub(super) is_single: bool,
     pub(super) is_broadcast: bool,
     pub(super) is_hash: bool,
@@ -310,48 +392,15 @@ pub(super) struct CompletedExchange {
     pub(super) total_bytes: u64,
     pub(super) per_bucket_rows: Vec<u64>,
     pub(super) per_bucket_bytes: Vec<u64>,
-    pub(super) bucket_owners: Vec<u16>,
     pub(super) broadcast_buckets: Vec<u16>,
 }
 
 impl CompletedExchange {
-    /// Actual destination volume determines whether later producers can also
-    /// dispense with replay. The already completed inbox remains consumable.
-    pub(super) fn check_direct_volume(
-        &mut self,
-        estimate: (u64, u64),
-        workers: usize,
-        budget: u64,
-    ) {
-        let (rows, bytes) = estimate;
-        let count = workers.max(1);
-        let mut loads = vec![(0u64, 0u64); count];
-        for ((&r, &b), &owner) in self
-            .per_bucket_rows
-            .iter()
-            .zip(&self.per_bucket_bytes)
-            .zip(&self.bucket_owners)
-        {
-            let load = &mut loads[usize::from(owner)];
-            load.0 = load.0.saturating_add(r);
-            load.1 = load.1.saturating_add(b);
-        }
-        let rows = rows.max(1).saturating_mul(4);
-        let bytes = bytes.max(1).saturating_mul(4);
-        self.replayable = false;
-        self.retain_next = self.total_bytes > budget
-            || self.total_rows >= rows
-            || self.total_bytes >= bytes
-            || loads.iter().any(|&(r, b)| {
-                r >= rows.div_ceil(count as u64).max(65_536)
-                    || b >= bytes.div_ceil(count as u64).max(16 << 20)
-            });
-    }
-
     pub(super) fn from_stage_result(
         part: &Partitioning,
         out: &OutgoingExchange,
         stats: &[BucketStat],
+        pull_directory: Option<PreSerializedDirectory>,
     ) -> Self {
         let num_buckets = out.num_buckets.max(1);
         let mut per_bucket_rows = vec![0u64; usize::from(num_buckets)];
@@ -374,9 +423,9 @@ impl CompletedExchange {
         let is_hash = matches!(part, Partitioning::Hash(_, _));
         let broadcast_buckets = if is_broadcast { vec![0] } else { Vec::new() };
         Self {
-            retain_next: false,
             replayable: !out.stream_overlap && stats.iter().all(|st| st.output.is_some()),
             committed,
+            pull_directory,
             is_single,
             is_broadcast,
             is_hash,
@@ -385,7 +434,6 @@ impl CompletedExchange {
             total_bytes,
             per_bucket_rows,
             per_bucket_bytes,
-            bucket_owners: out.bucket_owners.clone(),
             broadcast_buckets,
         }
     }
@@ -434,9 +482,6 @@ impl<'a> StageExchanges<'a> {
         workers: usize,
     ) -> Self {
         let coordinator_pool = MemoryPool::new(limit.unwrap_or(usize::MAX));
-        // Optional scan filters share a bounded fraction of the coordinator budget.
-        // Scale headroom with worker width so transient per-worker RPC responses do
-        // not force filter word counts to halve as clusters widen.
         let max_filter_bytes =
             crate::distributed::protocol::KeyRange::MAX_WORDS * std::mem::size_of::<u64>();
         let desired = max_filter_bytes
@@ -503,32 +548,6 @@ impl<'a> StageExchanges<'a> {
 
     pub(super) fn record_exchange_profile(&self, exchange_id: u64, profile: ExecutionProfileNode) {
         self.exchange_profiles.lock().insert(exchange_id, profile);
-    }
-
-    pub(super) fn retain_after_input(&self, plan: &PhysicalPlan, budget: u64) -> bool {
-        let completed = self.completed_exchanges.lock();
-        let mut retain = false;
-        plan.visit(&mut |node| {
-            if let PhysicalPlan::ExchangeSource {
-                exchange_id,
-                schema,
-                estimated_base_rows,
-                ..
-            } = node
-            {
-                let width = schema.nominal_row_bytes().max(1) as u64;
-                retain |= completed.get(exchange_id).is_some_and(|edge| {
-                    edge.retain_next
-                        || edge.total_bytes.max(edge.total_rows.saturating_mul(width)) > budget
-                        || estimated_base_rows.is_some_and(|rows| {
-                            let limit = rows.max(1).saturating_mul(4);
-                            edge.total_rows >= limit
-                                || edge.total_bytes >= limit.saturating_mul(width)
-                        })
-                });
-            }
-        });
-        retain
     }
 
     pub(super) fn record_completed_exchange(&self, exchange_id: u64, info: CompletedExchange) {

@@ -45,6 +45,7 @@ use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::distributed::DistributedError;
 use crate::distributed::inbox::WorkerInbox;
+use crate::distributed::partition_store::CompactPartitionTable;
 use crate::distributed::partition_store::ShufflePartitionStore;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::EncodedStageScan;
@@ -70,8 +71,6 @@ use crate::distributed::transport::clear_credit_connections;
 use crate::distributed::transport::data_server::DataFetchServer;
 use crate::distributed::transport::decode_tunnel_frame;
 use crate::distributed::transport::encode_tunnel_frame;
-use crate::distributed::transport::mux::MuxServer;
-use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::send_scan_charge;
 use crate::distributed::transport::start_stage_listener_with_data;
 use crate::distributed::transport::tunnel::PendingCall;
@@ -335,11 +334,10 @@ impl WorkerScanCreditLease {
 pub(crate) struct WorkerState {
     scan_credits: Mutex<HashMap<u64, Arc<WorkerScanCreditLease>>>,
     observer: Option<FragmentObserver>,
-    retained: Arc<crate::distributed::retained::RetainedFrames>,
+    local_addr: String,
     partition_store: Arc<ShufflePartitionStore>,
     slots: Arc<WorkerSlots>,
     cpu_pool: Arc<MorselThreadPool>,
-    reads: Arc<super::exchange_stream::RemoteReads>,
     instance_id: u64,
     auth: Option<RpcAuthToken>,
     storage: Option<Arc<dyn WorkerStorageProvider>>,
@@ -454,7 +452,6 @@ impl WorkerState {
         let limit = self.stage_limit(requested);
         match self.inbox.job_spill_arbiter(job_id, limit) {
             Some(arbiter) => {
-                self.retained.set_job_arbiter(job_id, arbiter.clone());
                 self.partition_store
                     .set_job_arbiter(job_id, arbiter.clone());
                 self.memory.child_with_arbiter(limit, arbiter)
@@ -495,7 +492,7 @@ impl WorkerNode {
     pub fn memory_limits(&self) -> (usize, usize, usize) {
         (
             self.state.memory.limit_bytes(),
-            self.state.retained.limit_bytes(),
+            self.state.partition_store.limit_bytes(),
             self.state.stage_pool(None).limit_bytes(),
         )
     }
@@ -588,30 +585,22 @@ impl WorkerNode {
         let addr = listener.as_ref().map(|(_, addr)| *addr);
         let shutdown = Arc::new(AtomicBool::new(false));
         let cpu_workers = config.num_drivers.min(super::super::transport::host_cpus());
+        let local_addr = addr.map_or_else(String::new, |a| a.to_string());
         let state = Arc::new(WorkerState {
             scan_credits: Mutex::default(),
             observer,
-            retained: Arc::new(
-                crate::distributed::retained::RetainedFrames::new_with_force_spill(
-                    shuffle_pool.clone(),
-                    config.shuffle_force_spill,
-                ),
-            ),
-            partition_store: ShufflePartitionStore::new(
-                shuffle_pool.clone(),
-                config.shuffle_force_spill,
-            ),
+            local_addr,
+            partition_store: ShufflePartitionStore::new(shuffle_pool, config.shuffle_force_spill),
             slots: Arc::new(WorkerSlots::new(worker_capacity(
                 config.num_drivers,
                 config.memory_limit_bytes,
             ))),
-            reads: Arc::new(super::exchange_stream::RemoteReads::for_cores(cpu_workers)),
             cpu_pool: Arc::new(MorselThreadPool::for_worker(cpu_workers)),
             instance_id: super::next_distributed_job_id(),
             auth: auth.clone(),
             storage,
             config,
-            inbox: Arc::new(WorkerInbox::with_pool(shuffle_pool)),
+            inbox: Arc::new(WorkerInbox::default()),
             memory,
             active_tasks: AtomicUsize::new(0),
             accepting_stages: Mutex::new(true),
@@ -626,13 +615,11 @@ impl WorkerNode {
                     Arc::clone(&shutdown),
                     false,
                     auth,
-                    Some(MuxServer::new(
-                        state.inbox.clone(),
-                        state.config.worker_inbox_limit_bytes,
-                        state.config.exchange_credit_window_bytes,
-                    )),
                     Some(transfer_scopes(&state.inbox)),
-                    Some(DataFetchServer::new(Arc::clone(&state.partition_store))),
+                    Some(DataFetchServer::new(
+                        Arc::clone(&state.partition_store),
+                        Arc::clone(&state.inbox),
+                    )),
                     move |msg, socket| {
                         handle_stage_request(msg, &st, &sh, socket.map(ResultChannel::Tcp))
                     },
@@ -774,38 +761,13 @@ fn dispatch_worker_request(
     };
     let _job_stage = match &msg {
         WireMessage::RunStage {
-            job_id,
-            stage_id,
-            incoming_exchanges,
-            ..
+            job_id, stage_id, ..
         }
         | WireMessage::RunSinkStage {
-            job_id,
-            stage_id,
-            incoming_exchanges,
-            ..
+            job_id, stage_id, ..
         } => {
-            let live_inputs = if stage_id & super::PREPARED_STAGE != 0 {
-                Some({
-                    // A producer can read already committed or pushed predecessors.
-                    if matches!(&msg, WireMessage::RunStage { outgoing: Some(out), .. } if out.stream_overlap)
-                    {
-                        &[][..]
-                    } else {
-                        incoming_exchanges.as_slice()
-                    }
-                })
-            } else if incoming_exchanges
-                .iter()
-                .any(|input| input.producer_addrs.is_empty())
-                || matches!(&msg, WireMessage::RunStage { outgoing: Some(out), .. } if out.attempt.is_none())
-            {
-                // A fresh worker at this address cannot own this job’s pushed inbox.
-                Some(&[][..])
-            } else {
-                None
-            };
-            match state.inbox.enter_stage(*job_id, live_inputs) {
+            let require_open = stage_id & super::PREPARED_STAGE != 0;
+            match state.inbox.enter_stage(*job_id, require_open) {
                 Ok(guard) => Some(guard),
                 Err(e) => return WireMessage::error(e.code, e.message),
             }
@@ -918,7 +880,8 @@ fn dispatch_worker_request(
             budget.set_cpu_capacity(state.cpu_cores());
             let mut sample = budget.worker_snapshot();
             let (mem_bytes, live_disk_bytes) = state.inbox.job_resource_bytes(job_id);
-            sample.mem_bytes = mem_bytes;
+            sample.mem_bytes =
+                mem_bytes.saturating_add(state.partition_store.job_hot_bytes(job_id) as u64);
             sample.live_disk_bytes = live_disk_bytes;
             WireMessage::StaticProgress { sample }
         }
@@ -973,7 +936,6 @@ fn dispatch_worker_request(
             snapshot: {
                 let mut snapshot = state.slots.snapshot(after);
                 snapshot.drivers = state.cpu_pool.worker_usage();
-                (snapshot.remote_payload_bytes, snapshot.remote_read_ns) = state.reads.snapshot();
                 snapshot
             },
         },
@@ -1013,6 +975,7 @@ fn dispatch_worker_request(
                 Arc::clone(lease)
             };
             let charge = Arc::new(move |bytes| lease.charge(bytes));
+            state.partition_store.open_job(job_id);
             state
                 .inbox
                 .open_with_read_limits(job_id, spill, Some(charge), read_limits, profile_shuffle)
@@ -1028,6 +991,7 @@ fn dispatch_worker_request(
                 Ok(rt) => rt,
                 Err(e) => return wire_err(e),
             };
+            state.partition_store.open_job(job_id);
             state
                 .inbox
                 .open_with_read_limits(job_id, spill_rt, None, read_limits, profile_shuffle)
@@ -1035,10 +999,12 @@ fn dispatch_worker_request(
         }
         WireMessage::ClearJob { job_id } | WireMessage::CancelJob { job_id } => {
             let profile = state.inbox.shuffle_profile(job_id);
+            // Wake any blocked pipelined producers or consumers before draining active stages.
+            state.partition_store.cancel_job(job_id);
             let drained = state.inbox.clear(job_id);
-            state.retained.clear(job_id);
-            state.partition_store.clear_job(job_id);
-            state.reads.clear_job_targets(job_id);
+            if matches!(msg, WireMessage::ClearJob { .. }) {
+                state.partition_store.clear_job(job_id);
+            }
             let lease = state.scan_credits.lock().remove(&job_id);
             if drained.is_ok()
                 && matches!(msg, WireMessage::ClearJob { .. })
@@ -1066,147 +1032,24 @@ fn dispatch_worker_request(
                 }
             })
         }
-        WireMessage::PushShuffleChunk {
-            job_id,
-            exchange_id,
-            bucket_id,
-            chunk_bytes,
-        } => push_remote(state, job_id, exchange_id, bucket_id, chunk_bytes),
-        WireMessage::FetchShuffleChunk { req } => match state.partition_store.fetch_chunks(req) {
-            Ok(resp) => WireMessage::FetchShuffleChunkReply { resp },
-            Err(err) => wire_err(err),
-        },
-        WireMessage::ReadCommittedChunk {
-            route,
-            job,
-            attempt,
-            bucket,
-            seq,
-            feedback,
-        } => {
-            if let (Some((exchange, _, receiver)), Some(fb)) = (route, feedback) {
-                state
-                    .reads
-                    .record_outbound_feedback_for_route(job, exchange, receiver, fb);
-            }
-            let peer = route.and_then(|(exchange, sender, receiver)| {
-                state.inbox.shuffle_profile(job).map(|recorder| {
-                    recorder.peer(crate::metrics::shuffle::ShuffleEdge {
-                        exchange,
-                        sender: Some(sender),
-                        receiver: Some(receiver),
-                    })
-                })
-            });
-            match state
-                .retained
-                .read_profiled(job, (attempt, bucket, seq), peer.as_ref())
-            {
-                Ok(Some(mut bytes)) => {
-                    bytes.send_profile = peer;
-                    WireMessage::CommittedChunk { bytes }
-                }
-                Ok(None) => WireMessage::error(
-                    ErrorCode::Transport,
-                    "Committed producer output is unavailable",
-                ),
-                Err(e) => wire_err(e),
-            }
+        WireMessage::FetchShuffleChunk { req } => {
+            crate::distributed::transport::data_server::handle_fetch_chunk(
+                &state.partition_store,
+                &state.inbox,
+                req,
+            )
         }
-        WireMessage::ReadCommittedChunks {
-            route,
-            job,
-            keys,
-            feedback,
-        } => {
-            if let (Some((exchange, _, receiver)), Some(fb)) = (route, feedback) {
-                state
-                    .reads
-                    .record_outbound_feedback_for_route(job, exchange, receiver, fb);
-            }
-            const MAX_REMOTE_BATCH_CHUNKS: usize = 64;
-            const MAX_REMOTE_BATCH_BYTES: usize = 4 << 20;
-            let peer = route.and_then(|(exchange, sender, receiver)| {
-                state.inbox.shuffle_profile(job).map(|recorder| {
-                    recorder.peer(crate::metrics::shuffle::ShuffleEdge {
-                        exchange,
-                        sender: Some(sender),
-                        receiver: Some(receiver),
-                    })
-                })
-            });
-            let capped_keys = &keys[..keys.len().min(MAX_REMOTE_BATCH_CHUNKS)];
-            let max_bytes = MAX_REMOTE_BATCH_BYTES.min((state.retained.limit_bytes() / 8).max(1));
-            match state
-                .retained
-                .read_batch_bounded(job, capped_keys, max_bytes, peer.as_ref())
-            {
-                Ok(chunks) if !chunks.is_empty() => WireMessage::CommittedChunks {
-                    chunks,
-                    send_profile: peer,
-                },
-                Ok(_) => WireMessage::error(
-                    ErrorCode::Transport,
-                    "Committed producer output is unavailable",
-                ),
-                Err(e) => wire_err(e),
-            }
-        }
-        WireMessage::RestoreExchangeChunks {
-            job_id,
-            exchange_id,
-            chunks,
-        } => {
-            for (index, (bucket, bytes)) in chunks.into_iter().enumerate() {
-                match push_remote(state, job_id, exchange_id, bucket, bytes) {
-                    WireMessage::PushShuffleAck => {}
-                    WireMessage::PushShuffleBackpressure { .. } => {
-                        return WireMessage::RestoredPrefix {
-                            count: index as u32,
-                        };
-                    }
-                    error => return error,
-                }
-            }
-            WireMessage::PushShuffleAck
-        }
-        WireMessage::TakeExchangeChunks {
-            job_id,
-            exchange_id,
-            max_bytes,
-        } => match state.inbox.drain_exchange_page(
-            job_id,
-            exchange_id,
-            usize::try_from(max_bytes).unwrap_or(usize::MAX),
-        ) {
-            Ok((chunks, more)) => WireMessage::ExchangeChunks { chunks, more },
-            Err(e) => wire_err(e),
-        },
-        WireMessage::OpenStreamExchange {
-            job_id,
-            exchange_id,
-            expected_producers,
-            credit_window_bytes,
-        } => match state.inbox.open_stream_exchange(
-            job_id,
-            exchange_id,
-            expected_producers,
-            usize::try_from(credit_window_bytes).unwrap_or(usize::MAX),
-        ) {
-            Ok(()) => WireMessage::Ack,
-            Err(e) => wire_err(e),
-        },
-        WireMessage::FinishShuffleStream {
-            job_id,
-            exchange_id,
-            producer_id,
-        } => match state
-            .inbox
-            .finish_stream_producer(job_id, exchange_id, producer_id)
-        {
-            Ok(()) => WireMessage::Ack,
-            Err(e) => wire_err(e),
-        },
+        WireMessage::FetchShuffleBatch {
+            max_total_bytes,
+            stop_on_incomplete,
+            reqs,
+        } => crate::distributed::transport::data_server::handle_fetch_batch(
+            &state.partition_store,
+            &state.inbox,
+            max_total_bytes,
+            stop_on_incomplete,
+            reqs,
+        ),
         stage @ (WireMessage::RunStage { .. } | WireMessage::RunSinkStage { .. }) => {
             let origin = match &stage {
                 WireMessage::RunStage {
@@ -1299,8 +1142,8 @@ fn dispatch_worker_request(
     }
 }
 
-/// The completion frame and its buckets share an attempt ID, allowing replay
-/// to recover the original worker profile as well as its committed rows.
+/// The completion frame and its partitions share an attempt ID, allowing lost-reply recovery
+/// to fetch the exact `StageResult` without re-executing the producer.
 fn retain_completion(
     state: &WorkerState,
     job: u64,
@@ -1311,43 +1154,15 @@ fn retain_completion(
     let Some(attempt) = output.attempt else {
         return Ok(());
     };
-    let bucket = crate::distributed::protocol::COMPLETION_BUCKET;
     let bytes = response.encode();
-    let flag = state.inbox.flag(job)?;
     if let Some(segment) = sealed {
         segment.publish(bytes)
-    } else {
-        let spill = open_worker_spill_runtime(state.storage.as_ref())?;
+    } else if !output.stream_overlap {
         state
-            .retained
-            .write(
-                job,
-                (attempt, bucket, 0),
-                Arc::new(bytes),
-                spill.as_ref(),
-                &flag,
-            )
-            .map(|_| ())
-    }
-}
-
-fn push_remote(
-    state: &WorkerState,
-    job_id: u64,
-    exchange_id: u64,
-    bucket_id: u16,
-    chunk_bytes: Vec<u8>,
-) -> WireMessage {
-    match state.inbox.push_wire(
-        job_id,
-        exchange_id,
-        bucket_id,
-        chunk_bytes,
-        state.config.worker_inbox_limit_bytes,
-    ) {
-        Ok(true) => WireMessage::PushShuffleAck,
-        Ok(false) => WireMessage::PushShuffleBackpressure { retry_micros: 500 },
-        Err(e) => WireMessage::error(e.code, e.message),
+            .partition_store
+            .publish_completion(job, attempt, bytes)
+    } else {
+        Ok(())
     }
 }
 
@@ -1512,7 +1327,7 @@ fn prepare_worker_stage_env(
     let stage_spill = open_worker_spill_runtime(state.storage.as_ref())?;
     let mut replay_spill_bytes = 0;
     let root = state.memory.limit_bytes();
-    let reserved = state.retained.pool_reserved_bytes();
+    let reserved = state.partition_store.reserved_bytes();
     let mut retained_hot = shuffle_overlap(root, limit, headroom, reserved);
     let has_direct_inputs = params.incoming_shuffle.is_none()
         || (!params.incoming_object_store_exchanges.is_empty()
@@ -1530,38 +1345,15 @@ fn prepare_worker_stage_env(
         let capacity = limit.saturating_sub(headroom);
         let target = replay_spill_target(root, limit, reserved, capacity, required);
         if required > capacity.saturating_sub(retained_hot) && target > 0 {
-            let attempts = params
-                .incoming_exchanges
-                .iter()
-                .filter(|input| {
-                    params.incoming_shuffle.is_none()
-                        || (!params.incoming_object_store_exchanges.is_empty()
-                            && !params
-                                .incoming_object_store_exchanges
-                                .contains(&input.exchange_id))
-                })
-                .flat_map(|input| {
-                    input
-                        .committed
-                        .iter()
-                        .map(|run| (run.attempt, input.exchange_id))
-                })
-                .collect();
-            replay_spill_bytes = state.retained.spill_committed(
-                params.job_id,
-                &attempts,
-                target,
-                spill,
-                &cancelled,
-                state.inbox.shuffle_profile(params.job_id).as_deref(),
-            )?;
-            // A reader can still hold an old payload. Recheck the pool rather
-            // than crediting the bytes written, which can differ from capacity.
+            replay_spill_bytes =
+                state
+                    .partition_store
+                    .evict_hot(params.job_id, target, spill, &cancelled)?;
             retained_hot = shuffle_overlap(
                 state.memory.limit_bytes(),
                 limit,
                 headroom,
-                state.retained.pool_reserved_bytes(),
+                state.partition_store.reserved_bytes(),
             );
         }
     }
@@ -1575,13 +1367,13 @@ fn prepare_worker_stage_env(
         .then_some(operator_pool.limit_bytes());
     let stream_override = build_stage_exchange_stream_override(StageStreamParams {
         worker_id: params.worker_id as u32,
-        reads: state.reads.clone(),
+        local_addr: state.local_addr.clone(),
         pool: pool.clone(),
         storage: state.storage.as_ref(),
         inbox: &state.inbox,
         job_id: params.job_id,
         auth: state.auth.clone(),
-        retained: state.retained.clone(),
+        partition_store: Arc::clone(&state.partition_store),
         needs_exchange,
         cancelled: &cancelled,
         incoming_shuffle: params.incoming_shuffle,
@@ -1778,41 +1570,42 @@ fn execute_worker_stage(
         None
     };
     // A producer attempt that fails before its completion record is published can never be
-    // selected by a consumer, so its retained frames are released when this guard drops.
+    // selected by a consumer, so its partition buffers are released when this guard drops.
     let mut uncommitted = UncommittedAttempt {
-        retained: &state.retained,
+        partition_store: &state.partition_store,
         job: job_id,
         attempt: outgoing.as_ref().and_then(|out| out.attempt),
     };
     drop(setup_wait);
-    let (batches, profile, peak_memory_bytes, bucket_stats, sealed) = if let Some(out) = &outgoing {
-        let (profile, stats, sealed) =
-            execute_worker_shuffle(state, job_id, worker_id, out, &plan, &ctx, &env)?;
-        (
-            Vec::new(),
-            profile,
-            env.pool.peak_bytes() as u64,
-            stats,
-            sealed,
-        )
-    } else {
-        let (rows, profile) = if let Some(socket) = socket {
-            let output = super::super::result_stream::sender(
-                socket,
-                env.cancelled.clone(),
-                env.operator_pool.clone(),
-            );
-            crate::engine::execute_to_output(&plan, &ctx, &output)
+    let (batches, profile, peak_memory_bytes, bucket_stats, sealed, partition_table) =
+        if let Some(out) = &outgoing {
+            let out = execute_worker_shuffle(state, job_id, worker_id, out, &plan, &ctx, &env)?;
+            (
+                Vec::new(),
+                out.profile,
+                env.pool.peak_bytes() as u64,
+                out.bucket_stats,
+                out.sealed,
+                out.partition_table,
+            )
         } else {
-            execute_physical_plan(&plan, &ctx)
-        }
-        .map_err(|e| DistributedError::from_exec_exn(&e))?;
-        let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
-        let root = profile
-            .root
-            .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
-        (rows, root, peak, Vec::new(), None)
-    };
+            let (rows, profile) = if let Some(socket) = socket {
+                let output = super::super::result_stream::sender(
+                    socket,
+                    env.cancelled.clone(),
+                    env.operator_pool.clone(),
+                );
+                crate::engine::execute_to_output(&plan, &ctx, &output)
+            } else {
+                execute_physical_plan(&plan, &ctx)
+            }
+            .map_err(|e| DistributedError::from_exec_exn(&e))?;
+            let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
+            let root = profile
+                .root
+                .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
+            (rows, root, peak, Vec::new(), None, None)
+        };
     let mut profile = profile;
     if env.replay_spill_bytes > 0 {
         profile.metrics.spilled_bytes = profile
@@ -1825,7 +1618,8 @@ fn execute_worker_stage(
     let effective_memory_limit_bytes = (limit != usize::MAX).then_some(limit as u64);
     let mut progress = goose_vector::ScanByteBudget::current().worker_snapshot();
     let (mem_bytes, live_disk_bytes) = state.inbox.job_resource_bytes(job_id);
-    progress.mem_bytes = mem_bytes;
+    progress.mem_bytes =
+        mem_bytes.saturating_add(state.partition_store.job_hot_bytes(job_id) as u64);
     progress.live_disk_bytes = live_disk_bytes;
     let finish_task_path = |clock: Option<goose_ir::task_path::Attempt>| {
         clock.map(|c| {
@@ -1869,6 +1663,7 @@ fn execute_worker_stage(
         profile,
         peak_memory_bytes,
         bucket_stats,
+        partition_table,
     };
     if let Some(out) = outgoing {
         retain_completion(state, job_id, sealed, &out, &response)?;
@@ -1878,7 +1673,7 @@ fn execute_worker_stage(
 }
 
 struct UncommittedAttempt<'a> {
-    retained: &'a crate::distributed::retained::RetainedFrames,
+    partition_store: &'a ShufflePartitionStore,
     job: u64,
     attempt: Option<u64>,
 }
@@ -1886,9 +1681,16 @@ struct UncommittedAttempt<'a> {
 impl Drop for UncommittedAttempt<'_> {
     fn drop(&mut self) {
         if let Some(attempt) = self.attempt {
-            self.retained.discard_attempt(self.job, attempt);
+            self.partition_store.discard_attempt(self.job, attempt);
         }
     }
+}
+
+struct WorkerShuffleOutput {
+    profile: ExecutionProfileNode,
+    bucket_stats: Vec<BucketStat>,
+    sealed: Option<crate::distributed::packed::SealedSegment>,
+    partition_table: Option<CompactPartitionTable>,
 }
 
 fn execute_worker_shuffle(
@@ -1899,67 +1701,59 @@ fn execute_worker_shuffle(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     env: &PreparedWorkerStageEnv,
-) -> Result<
-    (
-        ExecutionProfileNode,
-        Vec<BucketStat>,
-        Option<crate::distributed::packed::SealedSegment>,
-    ),
-    DistributedError,
-> {
+) -> Result<WorkerShuffleOutput, DistributedError> {
     let spilled = std::sync::atomic::AtomicU64::new(0);
     let files = std::sync::atomic::AtomicU64::new(0);
     let recorder = state.inbox.shuffle_profile(job_id);
-    let force_spill = state.retained.force_spill() && ctx.spill_runtime.is_some();
-    let num_spill_shards = if matches!(out.partitioning, goose_ir::Partitioning::Broadcast) {
+    let force_spill = state.partition_store.force_spill() && ctx.spill_runtime.is_some();
+    let num_partitions = if matches!(out.partitioning, goose_ir::Partitioning::Broadcast) {
         1
     } else {
-        out.target_addrs.len().max(1)
+        out.num_buckets.max(1)
     };
-    let attempt_writer = out
-        .attempt
-        .filter(|_| env.shuffle_writer_store.is_none())
-        .map(|attempt| {
-            state.retained.begin_attempt(
+    let attempt_writer = if env.shuffle_writer_store.is_none() {
+        let attempt = out
+            .attempt
+            .ok_or_else(|| DistributedError::internal("Missing pull shuffle attempt"))?;
+        let writer = if out.stream_overlap {
+            state.partition_store.begin_pipelined_attempt(
                 job_id,
                 attempt,
-                num_spill_shards,
+                worker_id as u32,
+                num_partitions,
                 ctx.spill_runtime.clone(),
-                &env.cancelled,
-            )
-        });
+                env.cancelled.clone(),
+            )?
+        } else {
+            state.partition_store.begin_attempt(
+                job_id,
+                attempt,
+                worker_id as u32,
+                num_partitions,
+                ctx.spill_runtime.clone(),
+                env.cancelled.clone(),
+            )?
+        };
+        Some(writer)
+    } else {
+        None
+    };
     let retain_local_cb =
         |bucket, seq: &std::sync::atomic::AtomicU64, batch: &goose_vector::RowVector| {
-            let attempt = out
-                .attempt
-                .ok_or_else(|| DistributedError::internal("Missing shuffle attempt"))?;
-            state
-                .retained
-                .try_write_local(job_id, attempt, bucket, seq, batch, &env.cancelled)
-        };
-    let retain_cb = |bucket, seq, bytes| {
-        let outcome = if let Some(writer) = &attempt_writer {
-            let shard = out
-                .bucket_owners
-                .get(usize::from(bucket))
-                .map_or(0, |&owner| usize::from(owner));
-            writer.write(bucket, shard, seq, bytes)?
-        } else {
-            let attempt = out
-                .attempt
-                .ok_or_else(|| DistributedError::internal("Missing shuffle attempt"))?;
-            let n = state.retained.write(
-                job_id,
-                (attempt, bucket, seq),
-                bytes,
-                ctx.spill_runtime.as_ref(),
-                &env.cancelled,
-            )?;
-            crate::distributed::retained::SpillWriteOutcome {
-                spilled_bytes: n,
-                created_file: n > 0,
+            let Some(writer) = &attempt_writer else {
+                return Ok(false);
+            };
+            let admitted = writer.try_append_local_rows(bucket, batch)?;
+            if admitted {
+                seq.fetch_add(1, Ordering::Relaxed);
             }
+            Ok(admitted)
         };
+    let retain_cb = |bucket, _seq, bytes| {
+        let writer = attempt_writer.as_ref().ok_or_else(|| {
+            DistributedError::internal("Missing ShuffleAttemptWriter for pull shuffle")
+        })?;
+        let outcome = writer.append_wire_outcome(bucket, bytes)?;
         if outcome.spilled_bytes > 0 {
             if let Some(recorder) = &recorder {
                 let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {
@@ -1982,44 +1776,39 @@ fn execute_worker_shuffle(
         }
         Ok(())
     };
-    state
-        .reads
-        .register_exchange_targets(job_id, out.exchange_id, &out.target_addrs);
-    let peer_compress = |addr: &str| state.reads.should_compress_peer(addr);
-    let (mut profile, bucket_stats, sealed) = with_streaming_shuffle_with_transport(
+    let (mut profile, bucket_stats, sealed) = match with_streaming_shuffle_with_transport(
         out,
         job_id,
         &env.cancelled,
         ShuffleTransport {
             profile: recorder.as_deref(),
-            memory_only: ctx.spill_runtime.is_none(),
-            mux_producers: Some(
-                u16::try_from(ctx.worker_shard.expect("worker stage").1)
-                    .map_err(|_| DistributedError::internal("Shuffle producer count overflow"))?,
-            ),
             stage_limit: env.pool.limit_bytes(),
             pool: &env.pool,
-            retain_local: (!force_spill).then_some(&retain_local_cb),
-            retain: Some(&retain_cb),
-            peer_compress: Some(&peer_compress),
+            retain_local: (!force_spill && attempt_writer.is_some()).then_some(&retain_local_cb),
+            retain: attempt_writer.is_some().then_some(&retain_cb),
             producer_worker_id: worker_id,
             shuffle_store: env.shuffle_writer_store.as_ref(),
         },
-        |bucket_id, b| {
-            state.inbox.push_local(
-                job_id,
-                out.exchange_id,
-                bucket_id,
-                vec![b],
-                state.config.worker_inbox_limit_bytes,
-            )
-        },
         |stream| crate::engine::execute_streaming_stage(plan, ctx, stream),
-    )?;
+    ) {
+        Ok(output) => output,
+        Err(err) => {
+            if let Some(writer) = attempt_writer {
+                writer.abort(err.clone());
+            }
+            return Err(err);
+        }
+    };
     let _finish_wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::ExchangeFinish);
-    if let Some(writer) = attempt_writer {
-        writer.seal()?;
-    }
+    let partition_table = if let Some(writer) = attempt_writer {
+        let total_rows: u64 = bucket_stats
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.rows));
+        writer.add_rows(total_rows);
+        Some(writer.seal()?)
+    } else {
+        None
+    };
     profile.metrics.spilled_bytes = profile
         .metrics
         .spilled_bytes
@@ -2028,32 +1817,12 @@ fn execute_worker_shuffle(
         .metrics
         .spill_files
         .saturating_add(files.into_inner());
-    if out.stream_overlap {
-        let producer_id = u16::try_from(worker_id).unwrap_or(u16::MAX);
-        for (idx, addr) in out.target_addrs.iter().enumerate() {
-            if Some(idx) == out.local_target_idx {
-                state
-                    .inbox
-                    .finish_stream_producer(job_id, out.exchange_id, producer_id)?;
-            } else if out.attempt.is_some() || out.object_store.is_some() {
-                let ack = send_rpc_typed(
-                    addr,
-                    &WireMessage::FinishShuffleStream {
-                        job_id,
-                        exchange_id: out.exchange_id,
-                        producer_id,
-                    },
-                )
-                .map_err(|e| (*e).clone())?;
-                if !matches!(ack, WireMessage::Ack) {
-                    return Err(DistributedError::transport(format!(
-                        "Unexpected FinishShuffleStream response: {ack:?}"
-                    )));
-                }
-            }
-        }
-    }
-    Ok((profile, bucket_stats, sealed))
+    Ok(WorkerShuffleOutput {
+        profile,
+        bucket_stats,
+        sealed,
+        partition_table,
+    })
 }
 
 fn validate_worker_stage_sinks(
@@ -2071,11 +1840,6 @@ fn validate_worker_stage_sinks(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod latency_proxy;
-#[cfg(test)]
-mod mux_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2152,6 +1916,8 @@ mod tests {
                 bucket: 1,
                 count: 1,
             }],
+            pull_directory: None,
+            pipelined: false,
         }];
         let expected = |n| crate::operators::hash_join::estimated_replay_join_bytes(n, 8).unwrap();
         assert_eq!(join_working_set(&join(false), &inputs), expected(300));
@@ -2246,15 +2012,17 @@ mod tests {
         assert_eq!(root, 8 * 1024 * MIB);
         assert_eq!(stage, 6 * 1024 * MIB);
         assert_eq!(shuffle, 3 * 1024 * MIB);
-        let cancelled = AtomicBool::new(false);
-        worker
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let writer = worker
             .state
-            .retained
-            .write(7, (1, 0, 0), Arc::new(vec![0u8; 4 * MIB]), None, &cancelled)
+            .partition_store
+            .begin_attempt(7, 1, 0, 1, None, cancelled)
             .unwrap();
-        assert_eq!(worker.state.retained.job_hot_bytes(7), 4 * MIB);
-        worker.state.retained.clear(7);
-        assert_eq!(worker.state.retained.job_hot_bytes(7), 0);
+        writer.append_wire(0, Arc::new(vec![0u8; 4 * MIB])).unwrap();
+        writer.seal().unwrap();
+        assert_eq!(worker.state.partition_store.job_hot_bytes(7), 4 * MIB);
+        worker.state.partition_store.clear_job(7);
+        assert_eq!(worker.state.partition_store.job_hot_bytes(7), 0);
 
         // Explicit non-default worker_inbox_limit_bytes below half the stage limit is preserved.
         let mut custom = ExecutionConfig::default().with_memory_limit_bytes(Some(6 * 1024 * MIB));

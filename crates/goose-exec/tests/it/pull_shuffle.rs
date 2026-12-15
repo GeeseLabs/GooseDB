@@ -393,6 +393,7 @@ fn three_tier_backing_hot_nvme_object_and_tiered_overflow() {
                 end_offset: u64::MAX,
                 max_bytes: 1 << 20,
                 wait_ms: 0,
+                pipelined: false,
             })
             .unwrap();
         assert_eq!(resp.status, FetchStatus::Eof);
@@ -555,6 +556,7 @@ fn pipelined_over_pull_live_streaming_and_abort_wakeup() {
             end_offset: u64::MAX,
             max_bytes: 65_536,
             wait_ms: 50,
+            pipelined: true,
         })
     });
     std::thread::sleep(Duration::from_millis(5));
@@ -594,6 +596,7 @@ fn pull_stream_enforces_max_inflight_fetch_bytes_with_prefetch() {
         prefetch_workers: 3,
         pipelined_wait_ms: 0,
         preserve_order: false,
+        pipelined: false,
     };
     let fetcher = Arc::new(InMemoryStoreFetcher {
         stores: BTreeMap::from([("p0".to_owned(), store)]),
@@ -705,6 +708,7 @@ fn real_multi_worker_tcp_pull_shuffle_and_control_lane_isolation() {
                         end_offset: u64::MAX,
                         max_bytes: 65_536,
                         wait_ms: 40,
+                        pipelined: true,
                     },
                 )
                 .unwrap();
@@ -814,4 +818,144 @@ fn bounded_runtime_filter_folding_compression_and_memory_charging() {
     let err =
         decode_bounded_key_range(&mut r_tight, MAX_RF_WIRE_BYTES, Some(&tiny_pool)).unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+}
+
+#[test]
+fn batched_tcp_pull_coalesces_64_buckets_into_single_rpc_and_preserves_order() {
+    let producer = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let addr = producer.addr();
+    let job_id = 9102u64;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pool = MemoryPool::new(64 * 1024 * 1024);
+
+    // 1. 64 small buckets from one producer must coalesce into ONE FetchShuffleBatch RPC.
+    let writer = producer
+        .partition_store()
+        .begin_attempt(job_id, 701, 0, 64, None, Arc::clone(&cancelled))
+        .unwrap();
+    let mut expected_unordered = Vec::new();
+    for p in 0..64u16 {
+        if p % 7 == 0 {
+            continue; // leave some buckets empty to exercise sparse directories
+        }
+        let id = i64::from(p) * 100;
+        let b = make_rows_batch(id, 4, "batch64");
+        expected_unordered.extend(id..id + 4);
+        writer.append_wire(p, encode_batch(&b)).unwrap();
+    }
+    let table = writer.seal().unwrap();
+    let dir = ExchangeDirectory::from_tables(1, 64, vec![(addr.clone(), table)]).unwrap();
+    let all_buckets: Vec<u16> = (0..64).collect();
+    let slices = dir.plan_worker_slices(&all_buckets, 0, false);
+
+    let fetcher = DataLaneShuffleFetcher::new(None, Some(Arc::clone(&pool)));
+    let cfg = PullShuffleConfig::for_pool(&pool, 4, false);
+    let stream = PullShuffleStream::new(
+        job_id,
+        slices,
+        Arc::clone(&pool),
+        fetcher.clone(),
+        None,
+        Arc::clone(&cancelled),
+        cfg,
+    );
+    let mut got = collect_ids(&stream);
+    got.sort_unstable();
+    assert_eq!(got, expected_unordered);
+    assert_eq!(
+        stream.stats().remote_fetches,
+        1,
+        "expected 64 small buckets from 1 producer to coalesce into 1 batched RPC, got {:?}",
+        stream.stats()
+    );
+
+    // 2. Strict `preserve_order = true` with small batch budget across multi-chunk buckets must
+    //    preserve exact slice order even when the server stops mid-batch on `MoreData`.
+    let ordered_writer = producer
+        .partition_store()
+        .begin_attempt(job_id, 702, 0, 16, None, Arc::clone(&cancelled))
+        .unwrap();
+    let mut expected_ordered = Vec::new();
+    let mut next_id = 10_000i64;
+    for p in 0..16u16 {
+        for _ in 0..4 {
+            let b = make_rows_batch(next_id, 32, "ordered_batch");
+            expected_ordered.extend(next_id..next_id + 32);
+            next_id += 32;
+            ordered_writer.append_wire(p, encode_batch(&b)).unwrap();
+        }
+    }
+    let ordered_table = ordered_writer.seal().unwrap();
+    let ordered_dir =
+        ExchangeDirectory::from_tables(2, 16, vec![(addr.clone(), ordered_table)]).unwrap();
+    let ordered_slices = ordered_dir.plan_worker_slices(&(0..16).collect::<Vec<_>>(), 0, false);
+    let ordered_cfg = PullShuffleConfig {
+        max_inflight_fetch_bytes: 256 * 1024,
+        max_batch_fetch_bytes: 6 * 1024, // forces multiple mid-batch stops on MoreData
+        prefetch_workers: 0,
+        pipelined_wait_ms: 0,
+        preserve_order: true,
+        pipelined: false,
+    };
+    let ordered_stream = PullShuffleStream::new(
+        job_id,
+        ordered_slices,
+        Arc::clone(&pool),
+        fetcher,
+        None,
+        cancelled,
+        ordered_cfg,
+    );
+    let got_ordered = collect_ids(&ordered_stream);
+    assert_eq!(got_ordered, expected_ordered);
+    assert!(
+        ordered_stream.stats().remote_fetches < 16 * 4,
+        "expected ordered batching to reduce RPC count, got {:?}",
+        ordered_stream.stats()
+    );
+
+    drop(producer);
+}
+
+#[test]
+fn large_bloom_above_4mib_roundtrips_without_4mib_folding_or_saturation() {
+    goose_vector::install_wire_chunk_compression(Arc::new(StubLz4Codec));
+    const {
+        assert!(MAX_RF_WIRE_BYTES > 4 * 1024 * 1024);
+    }
+
+    // Build an 8 MiB blocked Bloom (1 << 20 words = 67.1M bits) with 8M keys (~38% bit density):
+    // folding down to 4 MiB pushes density >60% (>50% threshold) and drops the Bloom, whereas
+    // encoding under MAX_RF_WIRE_BYTES preserves all 8 MiB intact with zero false negatives.
+    let words_len = 1usize << 20;
+    let mut bloom = KeyRange::with_words(vec![0u64; words_len], true);
+    let total_keys = 8_000_000i64;
+    for k in 0..total_keys {
+        bloom.insert_key(k.wrapping_mul(37), None);
+    }
+
+    // Confirm a 4 MiB clamp would have saturated and dropped this Bloom.
+    let crushed = compact_key_range_for_wire(&bloom, 4 * 1024 * 1024);
+    assert!(
+        !crushed.is_bloom() && crushed.words().is_empty(),
+        "expected 4 MiB clamp to saturate and drop an 8 MiB / 8M-key Bloom"
+    );
+
+    let mut w = BufWriter::new();
+    encode_bounded_key_range(&bloom, MAX_RF_WIRE_BYTES, &mut w);
+    let pool = MemoryPool::new(64 * 1024 * 1024);
+    let mut r = BufReader::new(&w.buf);
+    let (decoded, res) = decode_bounded_key_range(&mut r, MAX_RF_WIRE_BYTES, Some(&pool)).unwrap();
+    assert_eq!(r.remaining(), 0);
+    assert!(decoded.is_bloom());
+    assert_eq!(decoded.words().len(), words_len);
+    assert_eq!(res.bytes(), words_len * 8);
+
+    let bf = BloomFilter::from_blocks(Arc::new(decoded.words().to_vec()));
+    for k in (0..total_keys).step_by(997) {
+        assert!(
+            bf.might_contain_hash(goose_ir::hash::hash_u64(k.wrapping_mul(37) as u64)),
+            "decoded 8 MiB Bloom had false negative for key index {k}"
+        );
+    }
 }

@@ -41,6 +41,9 @@ use std::thread;
 use std::time::Duration;
 
 use fastant::Instant;
+use goose_exec::distributed::partition_store::FetchChunkRequest;
+use goose_exec::distributed::partition_store::FetchChunkResponse;
+use goose_exec::distributed::partition_store::FetchStatus;
 use goose_exec::distributed::protocol::ChunkPayload;
 use goose_exec::distributed::protocol::WireMessage;
 use goose_exec::distributed::transport::read_frame;
@@ -105,19 +108,27 @@ fn write_single_response(
         syscalls.fetch_add(1, Ordering::Relaxed);
         return write_frame(
             stream,
-            &WireMessage::CommittedChunk {
-                bytes: chunk.clone(),
+            &WireMessage::FetchShuffleChunkReply {
+                resp: FetchChunkResponse {
+                    status: FetchStatus::MoreData,
+                    next_offset: chunk.len() as u64,
+                    chunks: vec![chunk.clone()],
+                },
             },
         )
         .map_err(|e| std::io::Error::other(e.to_string()));
     }
-    // Wire layout of CommittedChunk: [4B frame_len][1B tag=33][4B payload_len][payload]
+    // Wire layout of FetchShuffleChunkReply:
+    // [4B frame_len][1B tag=91][8B next_offset][1B status=0][4B count=1][4B payload_len][payload]
     let body: &[u8] = chunk;
-    let frame_len = (1 + 4 + body.len()) as u32;
-    let mut header = [0u8; 9];
+    let frame_len = (1 + 8 + 1 + 4 + 4 + body.len()) as u32;
+    let mut header = [0u8; 22];
     header[0..4].copy_from_slice(&frame_len.to_le_bytes());
-    header[4] = 60; // COMMITTED_CHUNK_TAG
-    header[5..9].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    header[4] = 91; // FETCH_SHUFFLE_CHUNK_REPLY_TAG
+    header[5..13].copy_from_slice(&(body.len() as u64).to_le_bytes());
+    header[13] = FetchStatus::MoreData.to_wire();
+    header[14..18].copy_from_slice(&1u32.to_le_bytes());
+    header[18..22].copy_from_slice(&(body.len() as u32).to_le_bytes());
     if mode.two_write_single {
         // Reproduces the legacy 2-writev split in write_payload_parts.
         syscalls.fetch_add(1, Ordering::Relaxed);
@@ -137,27 +148,33 @@ fn write_batch_response(
     mode: ServerWriteMode,
     syscalls: &AtomicU64,
 ) -> std::io::Result<()> {
+    let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
     if mode.use_goose_transport {
         syscalls.fetch_add(1, Ordering::Relaxed);
         return write_frame(
             stream,
-            &WireMessage::CommittedChunks {
-                chunks: chunks.to_vec(),
-                send_profile: None,
+            &WireMessage::FetchShuffleChunkReply {
+                resp: FetchChunkResponse {
+                    status: FetchStatus::MoreData,
+                    next_offset: total,
+                    chunks: chunks.to_vec(),
+                },
             },
         )
         .map_err(|e| std::io::Error::other(e.to_string()));
     }
-    let mut frame_len = 1usize + 4usize;
+    let mut frame_len = 1usize + 1 + 8 + 4;
     let mut chunk_lens = Vec::with_capacity(chunks.len());
     for c in chunks {
         frame_len += 4 + c.len();
         chunk_lens.push((c.len() as u32).to_le_bytes());
     }
-    let mut header = [0u8; 9];
+    let mut header = [0u8; 18];
     header[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
-    header[4] = 84; // COMMITTED_CHUNKS_TAG
-    header[5..9].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+    header[4] = 91; // FETCH_SHUFFLE_CHUNK_REPLY_TAG
+    header[5..13].copy_from_slice(&total.to_le_bytes());
+    header[13] = FetchStatus::MoreData.to_wire();
+    header[14..18].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
     let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + chunks.len() * 2);
     slices.push(&header);
     for (len_bytes, c) in chunk_lens.iter().zip(chunks.iter()) {
@@ -197,12 +214,14 @@ fn run_server(listen: &str, chunk_bytes: usize, mode: ServerWriteMode) {
                     Err(_) => break,
                 };
                 let res = match msg {
-                    WireMessage::ReadCommittedChunk { .. } => {
-                        write_single_response(&mut stream, &payload, mode, &syscalls)
-                    }
-                    WireMessage::ReadCommittedChunks { keys, .. } => {
-                        let chunks = vec![payload.clone(); keys.len()];
-                        write_batch_response(&mut stream, &chunks, mode, &syscalls)
+                    WireMessage::FetchShuffleChunk { req } => {
+                        let count = (req.max_bytes as usize).max(1);
+                        if count == 1 {
+                            write_single_response(&mut stream, &payload, mode, &syscalls)
+                        } else {
+                            let chunks = vec![payload.clone(); count];
+                            write_batch_response(&mut stream, &chunks, mode, &syscalls)
+                        }
                     }
                     WireMessage::Ping { .. } => write_frame(&mut stream, &WireMessage::Ack)
                         .map_err(|e| std::io::Error::other(e.to_string())),
@@ -246,34 +265,27 @@ fn run_client_once(
             write_frame(&mut stream, &WireMessage::ping()).expect("ping");
             let _ = read_frame(&mut stream).expect("pong");
 
-            let keys: Vec<(u64, u16, u64)> =
-                (0..batch_size as u64).map(|s| (1, wid as u16, s)).collect();
             let mut lats = Vec::with_capacity(batches_per_worker);
             let mut bytes = 0usize;
             for iter in 0..batches_per_worker {
-                let req = if batch_size == 1 {
-                    WireMessage::ReadCommittedChunk {
-                        route: None,
-                        job: 1,
-                        attempt: 1,
-                        bucket: wid as u16,
-                        seq: iter as u64,
-                        feedback: None,
-                    }
-                } else {
-                    WireMessage::ReadCommittedChunks {
-                        route: None,
-                        job: 1,
-                        keys: keys.clone(),
-                        feedback: None,
-                    }
+                let req = WireMessage::FetchShuffleChunk {
+                    req: FetchChunkRequest {
+                        job_id: 1,
+                        exchange_id: 1,
+                        attempt_id: 1,
+                        partition_id: wid as u16,
+                        byte_offset: iter as u64,
+                        end_offset: u64::MAX,
+                        max_bytes: batch_size as u32,
+                        wait_ms: 0,
+                        pipelined: false,
+                    },
                 };
                 let s = Instant::now();
                 write_frame(&mut stream, &req).expect("write pull req");
                 match read_frame(&mut stream).expect("read pull resp") {
-                    WireMessage::CommittedChunk { bytes: b } => bytes += b.len(),
-                    WireMessage::CommittedChunks { chunks, .. } => {
-                        bytes += chunks.iter().map(|c| c.len()).sum::<usize>();
+                    WireMessage::FetchShuffleChunkReply { resp } => {
+                        bytes += resp.chunks.iter().map(|c| c.len()).sum::<usize>();
                     }
                     other => panic!("unexpected pull response: {other:?}"),
                 }

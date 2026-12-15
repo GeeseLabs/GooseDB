@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Synchronous framed TCP transport, RPC connection pooling, multiplexed shuffle streams,
+//! Synchronous framed TCP transport, RPC connection pooling, pull-shuffle data channels,
 //! and worker listener queues for distributed execution.
 
 mod client;
 pub(crate) mod data_server;
 mod framing;
 mod listener;
-pub(crate) mod mux;
-pub(super) mod mux_client;
 mod reactor;
 #[cfg(test)]
 mod tests;
@@ -72,41 +70,28 @@ const STAGE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_QUEUED_CONNECTIONS: usize = 2048;
 const MAX_QUEUED_STAGES: usize = 1024;
 const INITIAL_FRAME_MAX_WAIT: Duration = Duration::from_secs(5);
-const PUSH_SHUFFLE_HEADER_BYTES: usize = 1 + 8 + 8 + 2 + 4;
 
 pub(crate) use client::ConnectionPool;
 pub use client::DataLaneShuffleFetcher;
 pub use client::RpcAuthScope;
 pub use client::RpcAuthToken;
-pub(super) use client::RpcTiming;
 pub(super) use client::clear_credit_connections;
 pub use client::probe_worker;
-pub(crate) use client::push_chunk_blocking;
-pub(crate) use client::push_chunk_vectored;
 pub(super) use client::read_static_progress;
-pub(super) use client::restore_exchange_chunks;
 pub use client::send_control_rpc;
 pub use client::send_data_rpc;
 pub(super) use client::send_result_stage;
 pub use client::send_rpc;
 pub use client::send_rpc_typed;
 pub(super) use client::send_rpc_typed_in_pool;
-pub(super) use client::send_rpc_typed_timed;
 pub(super) use client::send_scan_charge;
 pub use client::spawn_rpc;
-pub(super) use framing::FrameHeader;
-pub(super) use framing::INTERRUPT_POLL;
 pub(super) use framing::InterruptScope;
-pub(super) use framing::PollHeader;
 pub(super) use framing::TimeoutCache;
-pub(super) use framing::frame_error;
 pub(super) use framing::host_cpus;
-pub(super) use framing::interrupted;
-pub(super) use framing::is_transient_failure;
 pub(super) use framing::pool_sizes;
 pub use framing::read_frame;
 pub(crate) use framing::read_frame_bounded;
-pub(super) use framing::with_scheduled_write;
 pub use framing::write_frame;
 pub(crate) use listener::TransferScopes;
 #[cfg(test)]

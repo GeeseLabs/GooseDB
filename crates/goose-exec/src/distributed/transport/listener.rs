@@ -15,7 +15,6 @@
 //! Worker TCP listener loops, bounded request queues, and stage/control lane dispatching.
 
 use std::collections::VecDeque;
-use std::io::Read;
 use std::io::Write;
 use std::io::{self};
 use std::net::Shutdown;
@@ -42,7 +41,6 @@ use super::TRANSFER_TIMEOUT;
 use super::client::RpcAuthToken;
 use super::data_server;
 use super::framing::*;
-use super::mux;
 use super::reactor::IdleReturn;
 use super::reactor::QueuedConn;
 use super::reactor::ReadyQueue;
@@ -107,27 +105,21 @@ type StageSessions = stage_sessions::StageSessions<(TcpStream, TimeoutCache, Wir
 /// The cancellation flag and query deadline of the job generation a transfer belongs to.
 type JobScope = (Arc<AtomicBool>, goose_vector::QueryDeadline);
 
-enum IncomingRequest {
+struct IncomingRequest {
     /// A decoded request and, for a shuffle transfer, the deadline of its handling and
     /// reply and its job's scope. Job cancellation and cleanup always run.
-    Decoded(Box<WireMessage>, Option<Instant>, Option<JobScope>),
-    /// A pushed or restored chunk whose body after its job ID is still on the socket. Its
-    /// header deadline bounds the rest.
-    Body(FrameHeader, u64, Option<JobScope>),
+    msg: Box<WireMessage>,
+    deadline: Option<Instant>,
+    scope: Option<JobScope>,
 }
 
 impl IncomingRequest {
     fn deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Decoded(_, deadline, _) => *deadline,
-            Self::Body(header, ..) => Some(header.deadline),
-        }
+        self.deadline
     }
 
     fn scope(&self) -> Option<&JobScope> {
-        match self {
-            Self::Decoded(_, _, scope) | Self::Body(_, _, scope) => scope.as_ref(),
-        }
+        self.scope.as_ref()
     }
 }
 
@@ -140,27 +132,6 @@ fn write_terminal_reply(stream: &mut TcpStream, timeouts: &mut TimeoutCache, rep
     let _cleanup = goose_vector::QueryDeadline::default().replace();
     let _no_interrupt = InterruptScope::isolate();
     let _ = timeouts.write_frame_before(stream, reply, Instant::now() + TERMINAL_REPLY_TIMEOUT);
-}
-
-/// Writes a terminal error reply on a connection whose request body was not fully read, then
-/// half-closes the write side and briefly drains unread bytes so closing sends a clean FIN
-/// rather than a TCP RST that would discard the reply on Windows.
-fn close_after_terminal_reply(
-    stream: &mut TcpStream,
-    timeouts: &mut TimeoutCache,
-    reply: &WireMessage,
-) {
-    write_terminal_reply(stream, timeouts, reply);
-    let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let mut discard = [0u8; 4096];
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline {
-        match stream.read(&mut discard) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
 }
 
 /// The scope of `job`'s current generation. With `scopes` configured, an absent job yields a
@@ -193,9 +164,8 @@ struct ListenerQueues {
 /// worker threads. Unserved sockets are capped at `timeout.min(INITIAL_FRAME_MAX_WAIT)` so silent
 /// connections cannot stay open for the full 60s keep-alive window.
 /// Blocking stage/compaction requests are handed off to a separate bounded stage-execution pool
-/// so inbound `PushShuffleChunk` / `CancelJob` / `Ping` leaf RPCs can never deadlock behind them.
+/// so inbound `CancelJob` / `Ping` / `LeaseWork` control RPCs can never deadlock behind them.
 struct ListenerPolicy {
-    mux: Option<Arc<mux::MuxServer>>,
     data_server: Option<Arc<data_server::DataFetchServer>>,
     max_frame: usize,
     timeout: Duration,
@@ -266,52 +236,13 @@ fn serve_connection(
             return;
         }
         if !shutdown.load(Ordering::Acquire) {
-            let _ = idle_return.return_idle(QueuedConn {
-                stream,
-                last_activity: Instant::now(),
-                served_any: true,
-                timeouts,
-            });
+            return_idle_conn(idle_return, stream, timeouts);
         }
         return;
     }
     let Ok(header) = timeouts.read_header(&mut stream, policy.max_frame, policy.timeout) else {
         return;
     };
-    if let Some(queues) = work_queues.filter(|_| is_bulk_tag(header.tag)) {
-        // A pushed or restored chunk waits for a transfer thread and may be admitted behind
-        // spill. One transfer deadline from its arrival bounds the whole request.
-        let Ok(header) = header.with_transfer_deadline() else {
-            return;
-        };
-        // The job ID is consumed here, once; a truncated one ends the connection.
-        let job = match timeouts.read_transfer_job(&mut stream, &header) {
-            Ok(Some(job)) => job,
-            Ok(None) | Err(_) => return,
-        };
-        let scope = match resolve_scope(policy.scopes.as_ref(), Some(job)) {
-            Ok(scope) => scope,
-            Err(reply) => {
-                // The body is unread, so the connection closes after the reply.
-                close_after_terminal_reply(&mut stream, &mut timeouts, &reply);
-                return;
-            }
-        };
-        if let Err((mut s, mut tc, _)) =
-            queues
-                .transfers
-                .push((stream, timeouts, IncomingRequest::Body(header, job, scope)))
-        {
-            let _ = tc.write_frame(
-                &mut s,
-                &WireMessage::error(
-                    goose_ir::ErrorCode::QuotaExceeded,
-                    "Worker transfer queue is saturated",
-                ),
-            );
-        }
-        return;
-    }
     let msg = match timeouts.read_body(&mut stream, header) {
         Ok(msg) => msg,
         Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
@@ -321,23 +252,15 @@ fn serve_connection(
         }
         Err(_) => return,
     };
-    if matches!(msg, WireMessage::OpenShuffleMux) {
-        if let Some(mux) = &policy.mux {
-            mux.accept(stream, shutdown.clone());
-        }
-        return;
-    }
     if matches!(msg, WireMessage::OpenDataChannel) {
         if let Some(data_server) = &policy.data_server {
             data_server.accept(stream, shutdown.clone());
-        } else {
-            let _ = timeouts.write_frame(
-                &mut stream,
-                &WireMessage::error(
-                    goose_ir::ErrorCode::Internal,
-                    "Data fetch channel is not enabled on this listener",
-                ),
-            );
+        } else if timeouts
+            .write_frame(&mut stream, &WireMessage::OpenDataChannelAck)
+            .is_ok()
+            && !shutdown.load(Ordering::Acquire)
+        {
+            return_idle_conn(idle_return, stream, timeouts);
         }
         return;
     }
@@ -350,7 +273,11 @@ fn serve_connection(
                 .push((
                     stream,
                     timeouts,
-                    IncomingRequest::Decoded(Box::new(msg), None, None),
+                    IncomingRequest {
+                        msg: Box::new(msg),
+                        deadline: None,
+                        scope: None,
+                    },
                 ))
                 .map_err(|(s, tc, _)| (s, tc))
         } else if msg.transfers_shuffle() {
@@ -366,12 +293,7 @@ fn serve_connection(
                 Err(reply) => {
                     write_terminal_reply(&mut stream, &mut timeouts, &reply);
                     if !shutdown.load(Ordering::Acquire) {
-                        let _ = idle_return.return_idle(QueuedConn {
-                            stream,
-                            last_activity: Instant::now(),
-                            served_any: true,
-                            timeouts,
-                        });
+                        return_idle_conn(idle_return, stream, timeouts);
                     }
                     return;
                 }
@@ -381,7 +303,11 @@ fn serve_connection(
                 .push((
                     stream,
                     timeouts,
-                    IncomingRequest::Decoded(Box::new(msg), Some(deadline), scope),
+                    IncomingRequest {
+                        msg: Box::new(msg),
+                        deadline: Some(deadline),
+                        scope,
+                    },
                 ))
                 .map_err(|(s, tc, _)| (s, tc))
         } else {
@@ -408,13 +334,21 @@ fn serve_connection(
         return;
     }
     if !shutdown.load(Ordering::Acquire) {
-        let _ = idle_return.return_idle(QueuedConn {
-            stream,
-            last_activity: Instant::now(),
-            served_any: true,
-            timeouts,
-        });
+        return_idle_conn(idle_return, stream, timeouts);
     }
+}
+
+fn return_idle_conn(
+    idle_return: &super::reactor::IdleReturn,
+    stream: TcpStream,
+    timeouts: TimeoutCache,
+) {
+    let _ = idle_return.return_idle(QueuedConn {
+        stream,
+        last_activity: Instant::now(),
+        served_any: true,
+        timeouts,
+    });
 }
 
 #[cfg(test)]
@@ -440,7 +374,6 @@ pub(crate) fn start_listener_with_auth(
         credit_server,
         auth,
         None,
-        None,
         move |msg, _| respond(msg),
     )
 }
@@ -450,7 +383,6 @@ pub(crate) fn start_stage_listener(
     shutdown: Arc<AtomicBool>,
     credit_server: bool,
     auth: Option<RpcAuthToken>,
-    mux: Option<Arc<mux::MuxServer>>,
     scopes: Option<TransferScopes>,
     respond: impl Fn(WireMessage, Option<TcpStream>) -> WireMessage + Send + Sync + 'static,
 ) -> io::Result<JoinHandle<()>> {
@@ -459,23 +391,17 @@ pub(crate) fn start_stage_listener(
         shutdown,
         credit_server,
         auth,
-        mux,
         scopes,
         None,
         respond,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transitional listener entry until legacy mux is removed"
-)]
 pub(crate) fn start_stage_listener_with_data(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
     credit_server: bool,
     auth: Option<RpcAuthToken>,
-    mux: Option<Arc<mux::MuxServer>>,
     scopes: Option<TransferScopes>,
     data_server: Option<Arc<data_server::DataFetchServer>>,
     respond: impl Fn(WireMessage, Option<TcpStream>) -> WireMessage + Send + Sync + 'static,
@@ -495,7 +421,6 @@ pub(crate) fn start_stage_listener_with_data(
         (MAX_FRAME_BYTES, FRAME_TIMEOUT)
     };
     let policy = Arc::new(ListenerPolicy {
-        mux,
         data_server,
         max_frame: limit,
         timeout,
@@ -540,12 +465,7 @@ pub(crate) fn start_stage_listener_with_data(
                             && reusable
                             && !sh.load(Ordering::Acquire)
                         {
-                            let _ = idle.return_idle(QueuedConn {
-                                stream,
-                                last_activity: Instant::now(),
-                                served_any: true,
-                                timeouts,
-                            });
+                            return_idle_conn(&idle, stream, timeouts);
                         }
                     },
                 );
@@ -625,7 +545,6 @@ pub(crate) fn start_stage_listener_with_data(
                                     let _job_interrupt = job_scope
                                         .as_ref()
                                         .map(|(cancelled, _)| InterruptScope::enter(&[cancelled]));
-                                    let decoded = matches!(request, IncomingRequest::Decoded(..));
                                     let stopped = job_scope.is_some()
                                         && (interrupted()
                                             || goose_vector::QueryDeadline::current()
@@ -637,75 +556,24 @@ pub(crate) fn start_stage_listener_with_data(
                                             "Worker job cancelled",
                                         ))
                                     } else {
-                                        match request {
-                                            IncomingRequest::Decoded(msg, ..) => {
-                                                Ok(resp(*msg, None))
-                                            }
-                                            IncomingRequest::Body(header, job, _) => {
-                                                match read_transfer_request(
-                                                    &mut stream,
-                                                    &mut timeouts,
-                                                    header,
-                                                    job,
-                                                ) {
-                                                    Ok(Some(msg)) => Ok(resp(msg, None)),
-                                                    Ok(None) => {
-                                                        Ok(WireMessage::RestoredPrefix { count: 0 })
-                                                    }
-                                                    Err(e) => Err(WireMessage::error(
-                                                        e.code,
-                                                        e.message.clone(),
-                                                    )),
-                                                }
-                                            }
-                                        }
+                                        Ok(resp(*request.msg, None))
                                     };
                                     let reply = match reply {
                                         // An error reply, such as a cancellation, is written
                                         // outside the job scope that it reports.
-                                        Ok(reply @ WireMessage::Error { .. }) => {
+                                        Ok(reply @ WireMessage::Error { .. }) | Err(reply) => {
                                             drop((_job_interrupt, _job_deadline));
                                             write_terminal_reply(
                                                 &mut stream,
                                                 &mut timeouts,
                                                 &reply,
                                             );
-                                            Err(true)
-                                        }
-                                        Ok(reply) => Ok(reply),
-                                        Err(reply) => {
-                                            drop((_job_interrupt, _job_deadline));
-                                            if decoded {
-                                                write_terminal_reply(
-                                                    &mut stream,
-                                                    &mut timeouts,
-                                                    &reply,
-                                                );
-                                            } else {
-                                                close_after_terminal_reply(
-                                                    &mut stream,
-                                                    &mut timeouts,
-                                                    &reply,
-                                                );
-                                            }
-                                            // Only a fully read request leaves the socket in
-                                            // step for another request.
-                                            Err(decoded)
-                                        }
-                                    };
-                                    let reply = match reply {
-                                        Ok(reply) => reply,
-                                        Err(in_step) => {
-                                            if in_step && !sh.load(Ordering::Acquire) {
-                                                let _ = idle.return_idle(QueuedConn {
-                                                    stream,
-                                                    last_activity: Instant::now(),
-                                                    served_any: true,
-                                                    timeouts,
-                                                });
+                                            if !sh.load(Ordering::Acquire) {
+                                                return_idle_conn(&idle, stream, timeouts);
                                             }
                                             continue;
                                         }
+                                        Ok(reply) => reply,
                                     };
                                     let written = match deadline {
                                         Some(deadline) => timeouts.write_frame_before(
@@ -716,12 +584,7 @@ pub(crate) fn start_stage_listener_with_data(
                                         None => timeouts.write_frame(&mut stream, &reply),
                                     };
                                     if written.is_ok() && !sh.load(Ordering::Acquire) {
-                                        let _ = idle.return_idle(QueuedConn {
-                                            stream,
-                                            last_activity: Instant::now(),
-                                            served_any: true,
-                                            timeouts,
-                                        });
+                                        return_idle_conn(&idle, stream, timeouts);
                                     }
                                 }
                             })
@@ -748,9 +611,6 @@ pub(crate) fn start_stage_listener_with_data(
             }
             for handle in workers {
                 let _ = handle.join();
-            }
-            if let Some(mux) = &policy.mux {
-                mux.close();
             }
             if let Some(data_server) = &policy.data_server {
                 data_server.close();

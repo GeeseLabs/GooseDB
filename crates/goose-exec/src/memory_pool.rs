@@ -862,19 +862,6 @@ impl MemoryReservation {
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
     }
 
-    /// Adopt already-reserved private ingress bytes without double charging the pool.
-    pub(crate) fn try_adopt(
-        &mut self,
-        donor: &mut Self,
-        target: usize,
-    ) -> exn::Result<(), ExecError> {
-        if target > self.bytes && self.same_pool(donor) {
-            self.take_charge(donor, target - self.bytes)
-        } else {
-            self.try_resize(target)
-        }
-    }
-
     pub fn try_grow(&mut self, additional: usize) -> exn::Result<(), ExecError> {
         if additional == 0 {
             return Ok(());

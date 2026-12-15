@@ -315,6 +315,7 @@ fn result_partition_pager_streams_large_select_without_full_buffering() {
         prefetch_workers: 0,
         pipelined_wait_ms: 0,
         preserve_order: false,
+        pipelined: false,
     };
     let pager = ResultPartitionPager::open(
         job_id,

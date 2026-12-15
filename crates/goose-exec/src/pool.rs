@@ -215,13 +215,6 @@ impl DriverTicket {
         }
     }
 
-    /// Wakes a simulated driver blocked on this ticket no later than `at_ns` on the
-    /// context's monotonic clock, so a timeout of the source itself is observed.
-    pub(crate) fn until_ns(mut self, at_ns: u64) -> Self {
-        self.until_ns = Some(self.until_ns.map_or(at_ns, |until| until.min(at_ns)));
-        self
-    }
-
     fn subscribe(
         &self,
         pool: &std::sync::Weak<PoolState>,

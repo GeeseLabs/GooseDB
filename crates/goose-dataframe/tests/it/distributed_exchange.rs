@@ -834,10 +834,10 @@ fn short_direct_exchange_retains_its_successful_input_after_observed_overrun() {
         worker_addrs: vec![a.addr(), b.addr()],
     });
     let schema = Schema::new(vec![Field::new("payload", DataType::Utf8, false)]);
-    for (name, width, streams, first) in [
-        ("small", 4, 6, Partitioning::RoundRobin(2)),
-        ("underestimated", 8192, 2, Partitioning::RoundRobin(2)),
-        ("retained_wide", 8192, 0, Partitioning::Single),
+    for (name, width, first) in [
+        ("small", 4, Partitioning::RoundRobin(2)),
+        ("underestimated", 8192, Partitioning::RoundRobin(2)),
+        ("retained_wide", 8192, Partitioning::Single),
     ] {
         let values: Vec<_> = (0..128)
             .map(|i| ScalarValue::Utf8(format!("{i:04}{}", "x".repeat(width))))
@@ -874,28 +874,20 @@ fn short_direct_exchange_retains_its_successful_input_after_observed_overrun() {
             sorted_canonical_rows(&rows),
             sorted_canonical_rows(&[batch.clone(), batch])
         );
-        assert_eq!(
+        // Under unified pull shuffle, every materialized stage retains its partitions in
+        // ShufflePartitionStore without falling back to non-replayable direct push.
+        assert!(
             profile
                 .exchange_profiles
                 .values()
-                .filter(|p| p.operator.contains("0 retained"))
-                .count(),
-            streams
+                .all(|p| !p.operator.contains("0 retained"))
         );
-        if streams == 2 {
-            assert!(
-                profile
-                    .exchange_profiles
-                    .values()
-                    .any(|p| p.operator.contains("retain downstream"))
-            );
-            assert!(
-                budget
-                    .fragment_attempts()
-                    .iter()
-                    .any(|a| a.committed && a.output_chunks > 0)
-            );
-        }
+        assert!(
+            budget
+                .fragment_attempts()
+                .iter()
+                .any(|a| a.committed && a.output_chunks > 0)
+        );
     }
     a.stop();
     b.stop();

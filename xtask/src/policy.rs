@@ -938,15 +938,9 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     (
         "crates/goose-exec/src/distributed/cluster/exchange_stream/committed.rs",
-        6,
+        1,
         0,
         1,
-    ),
-    (
-        "crates/goose-exec/src/distributed/cluster/exchange_stream/peer_feedback.rs",
-        2,
-        0,
-        0,
     ),
     (
         "crates/goose-exec/src/distributed/cluster/stage_dag.rs",
@@ -966,16 +960,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
         0,
     ),
-    ("crates/goose-exec/src/distributed/inbox.rs", 4, 0, 1),
-    ("crates/goose-exec/src/distributed/inbox/credit.rs", 4, 0, 0),
-    ("crates/goose-exec/src/distributed/inbox/stream.rs", 1, 0, 0),
-    ("crates/goose-exec/src/distributed/shuffle.rs", 0, 0, 1),
-    (
-        "crates/goose-exec/src/distributed/shuffle/outbox.rs",
-        2,
-        0,
-        0,
-    ),
+    ("crates/goose-exec/src/distributed/inbox.rs", 0, 0, 1),
     ("crates/goose-exec/src/distributed/slots.rs", 9, 0, 0),
     (
         "crates/goose-exec/src/distributed/stage_sessions.rs",
@@ -985,31 +970,19 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     (
         "crates/goose-exec/src/distributed/transport/client.rs",
-        7,
+        5,
         0,
         1,
     ),
     (
         "crates/goose-exec/src/distributed/transport/framing.rs",
-        9,
+        8,
         0,
         1,
     ),
     (
         "crates/goose-exec/src/distributed/transport/listener.rs",
-        10,
-        0,
         3,
-    ),
-    (
-        "crates/goose-exec/src/distributed/transport/mux.rs",
-        2,
-        0,
-        3,
-    ),
-    (
-        "crates/goose-exec/src/distributed/transport/mux_client.rs",
-        13,
         0,
         3,
     ),
@@ -1021,7 +994,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     (
         "crates/goose-exec/src/distributed/transport/tunnel.rs",
-        4,
+        3,
         0,
         0,
     ),
