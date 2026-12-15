@@ -18,6 +18,7 @@ mod dictionary;
 mod expr_eval;
 mod global;
 mod probe;
+mod selection;
 
 fn enabled(name: &str) -> bool {
     goose_ir::GlobalContext::global().env_var(name).as_deref() == Some("1")

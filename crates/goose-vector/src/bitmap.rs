@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+use std::sync::OnceLock;
+
 use crate::buffer::AlignedBuffer;
 use crate::buffer::MutableBuffer;
 
@@ -475,26 +478,92 @@ impl Default for MutableBitmap {
     }
 }
 
+/// Maximum logical batch length representable by compact `u16` active row indices (`0..=65535`).
+pub const MAX_U16_SELECTION_LEN: usize = u16::MAX as usize + 1;
+
+/// Alias emphasizing compact batch-level row selection passed zero-copy through pipelines.
+pub type SelectionVector = SelectivityVector;
+
+#[derive(Debug)]
+enum PartialSelection {
+    /// Zero active rows (`len > 0`, lazily allocates an unset `Bitmap` only if `.bitmap()` is
+    /// called).
+    Empty(OnceLock<Bitmap>),
+    /// Compact, strictly ascending `u16` active row indices (`len <= MAX_U16_SELECTION_LEN`,
+    /// `0 < indices.len() < len`). Lazily materializes a `Bitmap` only if `.bitmap()` is needed.
+    Indices {
+        indices: AlignedBuffer<u16>,
+        bitmap: OnceLock<Bitmap>,
+    },
+    /// Bitpacked mask (used for dense masks or `len > MAX_U16_SELECTION_LEN`).
+    /// Lazily caches compact `u16` indices when `len <= MAX_U16_SELECTION_LEN`.
+    Bitmap {
+        bitmap: Bitmap,
+        indices: OnceLock<AlignedBuffer<u16>>,
+    },
+}
+
+fn bitmap_to_u16_indices(bitmap: &Bitmap, active_count: usize) -> AlignedBuffer<u16> {
+    debug_assert!(bitmap.len() <= MAX_U16_SELECTION_LEN);
+    let mut buf = MutableBuffer::<u16>::with_capacity(active_count);
+    for row in bitmap.iter_set_bits() {
+        buf.push(row as u16);
+    }
+    buf.freeze()
+}
+
+fn u16_indices_to_bitmap(len: usize, indices: &[u16]) -> Bitmap {
+    let mut mb = MutableBitmap::new_all_unset(len);
+    for &idx in indices {
+        mb.set(usize::from(idx));
+    }
+    mb.freeze()
+}
+
 /// Selectivity vector tracking active row positions without physical data compaction.
-/// `bits == None` means all `len` rows are active (zero memory & branch overhead).
+///
+/// Tracks `active_count` in O(1) and supports zero-copy compact `u16` active-row indices
+/// (`len <= 65_536`) alongside bitpacked masks without redundant conversions.
+/// `partial == None` means all `len` rows are active (24-byte inline footprint, O(1) `Arc` clone).
 #[derive(Clone, Debug)]
 pub struct SelectivityVector {
     len: usize,
-    bits: Option<Bitmap>,
+    active_count: usize,
+    partial: Option<Arc<PartialSelection>>,
 }
 
 impl PartialEq for SelectivityVector {
     fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len {
+        if self.len != other.len || self.active_count != other.active_count {
             return false;
         }
-        if self.len == 0 {
+        if self.active_count == 0 || self.active_count == self.len {
             return true;
         }
-        match (&self.bits, &other.bits) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a == b,
-            (Some(b), None) | (None, Some(b)) => b.all_set(),
+        match (
+            self.partial.as_deref().expect("partial selection"),
+            other.partial.as_deref().expect("partial selection"),
+        ) {
+            (
+                PartialSelection::Indices { indices: a, .. },
+                PartialSelection::Indices { indices: b, .. },
+            ) => a.as_slice() == b.as_slice(),
+            (
+                PartialSelection::Bitmap { bitmap: a, .. },
+                PartialSelection::Bitmap { bitmap: b, .. },
+            ) => a == b,
+            (
+                PartialSelection::Indices { indices, .. },
+                PartialSelection::Bitmap { bitmap, .. },
+            )
+            | (
+                PartialSelection::Bitmap { bitmap, .. },
+                PartialSelection::Indices { indices, .. },
+            ) => indices
+                .as_slice()
+                .iter()
+                .all(|&i| bitmap.is_set(usize::from(i))),
+            _ => unreachable!("active_count equality already handled All and Empty"),
         }
     }
 }
@@ -503,135 +572,469 @@ impl Eq for SelectivityVector {}
 
 impl SelectivityVector {
     pub fn all(len: usize) -> Self {
-        Self { len, bits: None }
+        Self {
+            len,
+            active_count: len,
+            partial: None,
+        }
     }
 
     pub fn empty(len: usize) -> Self {
         if len == 0 {
-            Self { len: 0, bits: None }
+            Self::all(0)
         } else {
             Self {
                 len,
-                bits: Some(Bitmap::new_all_unset(len)),
+                active_count: 0,
+                partial: Some(Arc::new(PartialSelection::Empty(OnceLock::new()))),
             }
         }
     }
 
     pub fn from_bitmap(bitmap: Bitmap) -> Self {
         let len = bitmap.len();
-        if bitmap.all_set() {
-            Self { len, bits: None }
+        if len == 0 {
+            return Self::all(0);
+        }
+        let active_count = bitmap.count_ones();
+        if active_count == len {
+            Self::all(len)
+        } else if active_count == 0 {
+            Self::empty(len)
         } else {
             Self {
                 len,
-                bits: Some(bitmap),
+                active_count,
+                partial: Some(Arc::new(PartialSelection::Bitmap {
+                    bitmap,
+                    indices: OnceLock::new(),
+                })),
             }
         }
     }
 
+    /// Constructs a compact selection directly from strictly ascending `u16` active row indices
+    /// with zero bitmap allocation.
+    pub fn from_u16_indices(len: usize, indices: AlignedBuffer<u16>) -> Self {
+        assert!(
+            len <= MAX_U16_SELECTION_LEN,
+            "u16 selection length {len} exceeds {MAX_U16_SELECTION_LEN}"
+        );
+        let slice = indices.as_slice();
+        debug_assert!(slice.windows(2).all(|w| w[0] < w[1]));
+        debug_assert!(slice.last().is_none_or(|&last| usize::from(last) < len));
+        let active_count = slice.len();
+        if active_count == len {
+            Self::all(len)
+        } else if active_count == 0 {
+            Self::empty(len)
+        } else {
+            Self {
+                len,
+                active_count,
+                partial: Some(Arc::new(PartialSelection::Indices {
+                    indices,
+                    bitmap: OnceLock::new(),
+                })),
+            }
+        }
+    }
+
+    /// Constructs a selection from strictly ascending `u32` row indices.
+    /// Uses compact `u16` storage when `len <= 65_536` (zero bitmap allocation) and falls back
+    /// to a bitpacked mask for larger batches.
+    pub fn from_sorted_u32_indices(len: usize, indices: &[u32]) -> Self {
+        debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
+        debug_assert!(indices.last().is_none_or(|&last| (last as usize) < len));
+        let active_count = indices.len();
+        if active_count == len {
+            return Self::all(len);
+        }
+        if active_count == 0 {
+            return Self::empty(len);
+        }
+        if len <= MAX_U16_SELECTION_LEN {
+            let mut buf = MutableBuffer::<u16>::with_capacity(active_count);
+            for &row in indices {
+                buf.push(row as u16);
+            }
+            return Self {
+                len,
+                active_count,
+                partial: Some(Arc::new(PartialSelection::Indices {
+                    indices: buf.freeze(),
+                    bitmap: OnceLock::new(),
+                })),
+            };
+        }
+        let mut keep = MutableBitmap::new_all_unset(len);
+        for &row in indices {
+            keep.set(row as usize);
+        }
+        Self {
+            len,
+            active_count,
+            partial: Some(Arc::new(PartialSelection::Bitmap {
+                bitmap: keep.freeze(),
+                indices: OnceLock::new(),
+            })),
+        }
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    #[inline]
     pub fn is_all_selected(&self) -> bool {
-        self.bits.is_none()
+        self.partial.is_none()
     }
 
+    #[inline]
     pub fn is_empty_selection(&self) -> bool {
-        match &self.bits {
-            None => self.len == 0,
-            Some(b) => !b.any_set(),
-        }
+        self.active_count == 0
     }
 
+    #[inline]
     pub fn active_count(&self) -> usize {
-        match &self.bits {
-            None => self.len,
-            Some(b) => b.count_ones(),
+        self.active_count
+    }
+
+    /// Returns a zero-copy slice of strictly ascending `u16` active row indices when the selection
+    /// is partial/empty and fits in `u16` (`len <= 65_536`). Returns `None` when all rows are
+    /// selected (`0..len`) or when `len > 65_536`.
+    pub fn as_u16_indices(&self) -> Option<&[u16]> {
+        match self.partial.as_deref()? {
+            PartialSelection::Empty(_) => Some(&[]),
+            PartialSelection::Indices { indices, .. } => Some(indices.as_slice()),
+            PartialSelection::Bitmap { bitmap, indices } => {
+                if self.len > MAX_U16_SELECTION_LEN {
+                    return None;
+                }
+                Some(
+                    indices
+                        .get_or_init(|| bitmap_to_u16_indices(bitmap, self.active_count))
+                        .as_slice(),
+                )
+            }
         }
     }
 
     #[inline]
     pub fn is_selected(&self, row: usize) -> bool {
         debug_assert!(row < self.len);
-        match &self.bits {
+        match self.partial.as_deref() {
             None => true,
-            Some(b) => b.is_set(row),
+            Some(PartialSelection::Empty(_)) => false,
+            Some(PartialSelection::Bitmap { bitmap, .. }) => bitmap.is_set(row),
+            Some(PartialSelection::Indices { indices, bitmap }) => {
+                if let Some(bm) = bitmap.get() {
+                    return bm.is_set(row);
+                }
+                let slice = indices.as_slice();
+                let target = row as u16;
+                if slice.len() <= 16 {
+                    slice.contains(&target)
+                } else {
+                    slice.binary_search(&target).is_ok()
+                }
+            }
         }
     }
 
+    /// Returns the bitpacked mask for non-`All` selections, lazily materializing it for
+    /// `Empty`/`Indices` representations. `None` always means all `len` rows are active.
     pub fn bitmap(&self) -> Option<&Bitmap> {
-        self.bits.as_ref()
+        match self.partial.as_deref()? {
+            PartialSelection::Empty(bm) => Some(bm.get_or_init(|| Bitmap::new_all_unset(self.len))),
+            PartialSelection::Indices { indices, bitmap } => {
+                Some(bitmap.get_or_init(|| u16_indices_to_bitmap(self.len, indices.as_slice())))
+            }
+            PartialSelection::Bitmap { bitmap, .. } => Some(bitmap),
+        }
     }
 
     pub fn as_bitmap(&self) -> Option<&Bitmap> {
-        self.bits.as_ref()
+        self.bitmap()
     }
 
     pub fn into_bitmap(self) -> Bitmap {
-        match self.bits {
+        match self.partial {
             None => Bitmap::new_all_set(self.len),
-            Some(b) => b,
+            Some(p) => match Arc::try_unwrap(p) {
+                Ok(PartialSelection::Empty(bm)) => bm
+                    .into_inner()
+                    .unwrap_or_else(|| Bitmap::new_all_unset(self.len)),
+                Ok(PartialSelection::Indices { indices, bitmap }) => bitmap
+                    .into_inner()
+                    .unwrap_or_else(|| u16_indices_to_bitmap(self.len, indices.as_slice())),
+                Ok(PartialSelection::Bitmap { bitmap, .. }) => bitmap,
+                Err(p) => match p.as_ref() {
+                    PartialSelection::Empty(bm) => bm
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| Bitmap::new_all_unset(self.len)),
+                    PartialSelection::Indices { indices, bitmap } => bitmap
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| u16_indices_to_bitmap(self.len, indices.as_slice())),
+                    PartialSelection::Bitmap { bitmap, .. } => bitmap.clone(),
+                },
+            },
+        }
+    }
+
+    /// Visits live backing allocations without triggering lazy conversions.
+    pub fn visit_allocations(&self, mut visit: impl FnMut(usize, usize)) {
+        let Some(partial) = self.partial.as_deref() else {
+            return;
+        };
+        match partial {
+            PartialSelection::Empty(bm) => {
+                if let Some(b) = bm.get() {
+                    b.visit_allocation(&mut visit);
+                }
+            }
+            PartialSelection::Indices { indices, bitmap } => {
+                indices.visit_allocation(&mut visit);
+                if let Some(b) = bitmap.get() {
+                    b.visit_allocation(&mut visit);
+                }
+            }
+            PartialSelection::Bitmap { bitmap, indices } => {
+                bitmap.visit_allocation(&mut visit);
+                if let Some(i) = indices.get() {
+                    i.visit_allocation(&mut visit);
+                }
+            }
         }
     }
 
     pub fn intersect(&self, other: &Self) -> Self {
         assert_eq!(self.len, other.len);
-        match (&self.bits, &other.bits) {
-            (None, None) => Self::all(self.len),
-            (None, Some(_)) => other.clone(),
-            (Some(_), None) => self.clone(),
-            (Some(a), Some(b)) => Self::from_bitmap(a.bitwise_and(b)),
+        match (self.partial.as_deref(), other.partial.as_deref()) {
+            (None, _) => other.clone(),
+            (_, None) => self.clone(),
+            (Some(PartialSelection::Empty(_)), _) | (_, Some(PartialSelection::Empty(_))) => {
+                Self::empty(self.len)
+            }
+            (
+                Some(PartialSelection::Indices { indices: a, .. }),
+                Some(PartialSelection::Indices { indices: b, .. }),
+            ) => {
+                let (a, b) = (a.as_slice(), b.as_slice());
+                let mut out = MutableBuffer::<u16>::with_capacity(a.len().min(b.len()));
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            out.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                Self::from_u16_indices(self.len, out.freeze())
+            }
+            (
+                Some(PartialSelection::Indices { indices, .. }),
+                Some(PartialSelection::Bitmap { bitmap, .. }),
+            )
+            | (
+                Some(PartialSelection::Bitmap { bitmap, .. }),
+                Some(PartialSelection::Indices { indices, .. }),
+            ) => {
+                let slice = indices.as_slice();
+                let mut out = MutableBuffer::<u16>::with_capacity(slice.len());
+                for &idx in slice {
+                    if bitmap.is_set(usize::from(idx)) {
+                        out.push(idx);
+                    }
+                }
+                Self::from_u16_indices(self.len, out.freeze())
+            }
+            (
+                Some(PartialSelection::Bitmap { bitmap: a, .. }),
+                Some(PartialSelection::Bitmap { bitmap: b, .. }),
+            ) => Self::from_bitmap(a.bitwise_and(b)),
         }
     }
 
     /// Physical positions selected by `self` that have not been selected by `other`.
     pub fn difference(&self, other: &Self) -> Self {
         assert_eq!(self.len, other.len);
-        match (&self.bits, &other.bits) {
-            (_, None) => Self::empty(self.len),
-            (None, Some(b)) => Self::from_bitmap(b.bitwise_not()),
-            (Some(a), Some(b)) => Self::from_bitmap(a.combine_words(b, |a, b| a & !b)),
+        match (self.partial.as_deref(), other.partial.as_deref()) {
+            (_, None) | (Some(PartialSelection::Empty(_)), _) => Self::empty(self.len),
+            (_, Some(PartialSelection::Empty(_))) => self.clone(),
+            (
+                Some(PartialSelection::Indices { indices: a, .. }),
+                Some(PartialSelection::Indices { indices: b, .. }),
+            ) => {
+                let (a, b) = (a.as_slice(), b.as_slice());
+                let mut out = MutableBuffer::<u16>::with_capacity(a.len());
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => {
+                            out.push(a[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                for &idx in &a[i..] {
+                    out.push(idx);
+                }
+                Self::from_u16_indices(self.len, out.freeze())
+            }
+            (
+                Some(PartialSelection::Indices { indices, .. }),
+                Some(PartialSelection::Bitmap { bitmap, .. }),
+            ) => {
+                let slice = indices.as_slice();
+                let mut out = MutableBuffer::<u16>::with_capacity(slice.len());
+                for &idx in slice {
+                    if !bitmap.is_set(usize::from(idx)) {
+                        out.push(idx);
+                    }
+                }
+                Self::from_u16_indices(self.len, out.freeze())
+            }
+            (None, Some(_)) => Self::from_bitmap(other.bitmap().expect("non-All").bitwise_not()),
+            (Some(PartialSelection::Bitmap { bitmap: a, .. }), Some(_)) => {
+                let b = other.bitmap().expect("non-All");
+                Self::from_bitmap(a.combine_words(b, |x, y| x & !y))
+            }
         }
     }
 
     pub fn union(&self, other: &Self) -> Self {
         assert_eq!(self.len, other.len);
-        match (&self.bits, &other.bits) {
+        match (self.partial.as_deref(), other.partial.as_deref()) {
             (None, _) | (_, None) => Self::all(self.len),
-            (Some(a), Some(b)) => Self::from_bitmap(a.bitwise_or(b)),
+            (Some(PartialSelection::Empty(_)), _) => other.clone(),
+            (_, Some(PartialSelection::Empty(_))) => self.clone(),
+            (
+                Some(PartialSelection::Indices { indices: a, .. }),
+                Some(PartialSelection::Indices { indices: b, .. }),
+            ) => {
+                let (a, b) = (a.as_slice(), b.as_slice());
+                let mut out =
+                    MutableBuffer::<u16>::with_capacity((a.len() + b.len()).min(self.len));
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => {
+                            out.push(a[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            out.push(b[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            out.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                for &idx in &a[i..] {
+                    out.push(idx);
+                }
+                for &idx in &b[j..] {
+                    out.push(idx);
+                }
+                Self::from_u16_indices(self.len, out.freeze())
+            }
+            _ => Self::from_bitmap(
+                self.bitmap()
+                    .expect("non-All")
+                    .bitwise_or(other.bitmap().expect("non-All")),
+            ),
         }
     }
 
     pub fn slice(&self, offset: usize, len: usize) -> Self {
         assert!(offset.saturating_add(len) <= self.len);
-        match &self.bits {
+        match self.partial.as_deref() {
             None => Self::all(len),
-            Some(b) => Self::from_bitmap(b.slice(offset, len)),
+            Some(PartialSelection::Empty(_)) => Self::empty(len),
+            Some(PartialSelection::Indices { indices, .. }) => {
+                let slice = indices.as_slice();
+                let start = slice.partition_point(|&i| usize::from(i) < offset);
+                let end =
+                    slice[start..].partition_point(|&i| usize::from(i) < offset + len) + start;
+                if end == start {
+                    return Self::empty(len);
+                }
+                if end - start == len {
+                    return Self::all(len);
+                }
+                let mut out = MutableBuffer::<u16>::with_capacity(end - start);
+                for &idx in &slice[start..end] {
+                    out.push(idx - offset as u16);
+                }
+                Self::from_u16_indices(len, out.freeze())
+            }
+            Some(PartialSelection::Bitmap { bitmap, .. }) => {
+                Self::from_bitmap(bitmap.slice(offset, len))
+            }
         }
     }
 
     pub fn to_indices(&self) -> Vec<u32> {
-        match &self.bits {
+        match self.partial.as_deref() {
             None => (0..self.len as u32).collect(),
-            Some(b) => b.iter_set_bits().map(|i| i as u32).collect(),
+            Some(PartialSelection::Empty(_)) => Vec::new(),
+            Some(PartialSelection::Indices { indices, .. }) => {
+                indices.as_slice().iter().map(|&i| u32::from(i)).collect()
+            }
+            Some(PartialSelection::Bitmap { bitmap, indices }) => {
+                if let Some(cached) = indices.get() {
+                    cached.as_slice().iter().map(|&i| u32::from(i)).collect()
+                } else {
+                    let mut out = Vec::with_capacity(self.active_count);
+                    out.extend(bitmap.iter_set_bits().map(|i| i as u32));
+                    out
+                }
+            }
         }
     }
 
     pub fn iter_selected(&self) -> SelectedIter<'_> {
-        match &self.bits {
+        match self.partial.as_deref() {
             None => SelectedIter::Range(0..self.len),
-            Some(b) => SelectedIter::Bits(b.iter_set_bits()),
+            Some(PartialSelection::Empty(_)) => SelectedIter::Range(0..0),
+            Some(PartialSelection::Indices { indices, .. }) => {
+                SelectedIter::Indices(indices.as_slice().iter())
+            }
+            Some(PartialSelection::Bitmap { bitmap, indices }) => {
+                if let Some(cached) = indices.get() {
+                    SelectedIter::Indices(cached.as_slice().iter())
+                } else {
+                    SelectedIter::Bits(bitmap.iter_set_bits())
+                }
+            }
         }
     }
 }
 
 pub enum SelectedIter<'a> {
     Range(std::ops::Range<usize>),
+    Indices(std::slice::Iter<'a, u16>),
     Bits(SetBitIter<'a>),
 }
 
@@ -642,7 +1045,17 @@ impl<'a> Iterator for SelectedIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             SelectedIter::Range(r) => r.next(),
+            SelectedIter::Indices(it) => it.next().map(|&i| usize::from(i)),
             SelectedIter::Bits(b) => b.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            SelectedIter::Range(r) => r.size_hint(),
+            SelectedIter::Indices(it) => it.size_hint(),
+            SelectedIter::Bits(b) => b.size_hint(),
         }
     }
 }
@@ -713,5 +1126,100 @@ mod tests {
         for i in 0..4 {
             assert_eq!(fast_v.get_scalar(i), fallback_v.get_scalar(i));
         }
+    }
+
+    #[test]
+    fn selectivity_vector_u16_indices_and_bitmap_interoperate() {
+        assert!(size_of::<SelectivityVector>() <= 24);
+        assert!(size_of::<Option<SelectivityVector>>() <= 32);
+        let len = 100usize;
+        let idx_a = SelectivityVector::from_u16_indices(
+            len,
+            AlignedBuffer::from_slice(&[1u16, 4, 10, 42, 99]),
+        );
+        let mut bm_a = MutableBitmap::new_all_unset(len);
+        for row in [1, 4, 10, 42, 99] {
+            bm_a.set(row);
+        }
+        let bm_a = SelectivityVector::from_bitmap(bm_a.freeze());
+
+        assert_eq!(idx_a, bm_a);
+        assert_eq!(idx_a.active_count(), 5);
+        assert_eq!(bm_a.active_count(), 5);
+        assert_eq!(idx_a.as_u16_indices(), Some(&[1u16, 4, 10, 42, 99][..]));
+        assert_eq!(bm_a.as_u16_indices(), Some(&[1u16, 4, 10, 42, 99][..]));
+        assert_eq!(idx_a.to_indices(), vec![1u32, 4, 10, 42, 99]);
+        assert_eq!(
+            idx_a.iter_selected().collect::<Vec<_>>(),
+            vec![1, 4, 10, 42, 99]
+        );
+        for row in 0..len {
+            assert_eq!(idx_a.is_selected(row), bm_a.is_selected(row));
+        }
+
+        // Empty and All collapse with zero heap allocations.
+        let empty = SelectivityVector::empty(len);
+        let mut allocs = 0usize;
+        empty.visit_allocations(|_, _| allocs += 1);
+        assert_eq!(allocs, 0);
+        assert!(empty.is_empty_selection());
+        assert_eq!(empty.active_count(), 0);
+        assert_eq!(empty.as_u16_indices(), Some(&[][..]));
+
+        let all = SelectivityVector::from_sorted_u32_indices(4, &[0, 1, 2, 3]);
+        assert!(all.is_all_selected());
+        assert_eq!(all.as_u16_indices(), None);
+        assert_eq!(all.bitmap(), None);
+
+        // Intersect, union, difference, and slice match across u16 and Bitmap.
+        let idx_b = SelectivityVector::from_sorted_u32_indices(len, &[4, 10, 50, 99]);
+        let mut bm_b = MutableBitmap::new_all_unset(len);
+        for row in [4, 10, 50, 99] {
+            bm_b.set(row);
+        }
+        let bm_b = SelectivityVector::from_bitmap(bm_b.freeze());
+
+        assert_eq!(idx_a.intersect(&idx_b), bm_a.intersect(&bm_b));
+        assert_eq!(idx_a.intersect(&bm_b), bm_a.intersect(&idx_b));
+        assert_eq!(
+            idx_a.intersect(&idx_b).as_u16_indices(),
+            Some(&[4u16, 10, 99][..])
+        );
+        assert_eq!(idx_a.union(&idx_b), bm_a.union(&bm_b));
+        assert_eq!(
+            idx_a.union(&idx_b).as_u16_indices(),
+            Some(&[1u16, 4, 10, 42, 50, 99][..])
+        );
+        assert_eq!(idx_a.difference(&idx_b), bm_a.difference(&bm_b));
+        assert_eq!(idx_a.difference(&bm_b), bm_a.difference(&idx_b));
+        assert_eq!(
+            idx_a.difference(&idx_b).as_u16_indices(),
+            Some(&[1u16, 42][..])
+        );
+        assert_eq!(idx_a.slice(4, 40), bm_a.slice(4, 40));
+        assert_eq!(
+            idx_a.slice(4, 40).as_u16_indices(),
+            Some(&[0u16, 6, 38][..])
+        );
+
+        // Max u16 boundary (65_536) uses u16 indices; > 65_536 falls back to Bitmap.
+        let max_u16 =
+            SelectivityVector::from_sorted_u32_indices(MAX_U16_SELECTION_LEN, &[0, 65_535]);
+        assert_eq!(max_u16.as_u16_indices(), Some(&[0u16, 65_535][..]));
+        let large = SelectivityVector::from_sorted_u32_indices(70_000, &[0, 69_999]);
+        assert_eq!(large.as_u16_indices(), None);
+        assert_eq!(large.active_count(), 2);
+        assert_eq!(large.to_indices(), vec![0u32, 69_999]);
+
+        // Visiting allocations on Indices does not force lazy bitmap creation.
+        let idx_only =
+            SelectivityVector::from_u16_indices(len, AlignedBuffer::from_slice(&[2u16, 5]));
+        let mut seen = Vec::new();
+        idx_only.visit_allocations(|ptr, bytes| seen.push((ptr, bytes)));
+        assert_eq!(seen.len(), 1);
+        assert!(idx_only.bitmap().unwrap().is_set(2));
+        assert!(!idx_only.bitmap().unwrap().is_set(3));
+        // Empty bitmap() still returns Some(all-unset) so callers never confuse it with All.
+        assert!(!empty.bitmap().unwrap().any_set());
     }
 }

@@ -245,7 +245,7 @@ impl Default for ExecutionConfig {
                 .saturating_mul(HASH_PARTITIONS_PER_DRIVER)
                 .next_power_of_two()
                 .clamp(MIN_DEFAULT_HASH_PARTITIONS, MAX_DEFAULT_HASH_PARTITIONS),
-            compaction_threshold: 0.25,
+            compaction_threshold: 0.0,
             worker_inbox_limit_bytes,
             shuffle_force_spill: false,
             broadcast_threshold_bytes: DEFAULT_BROADCAST_BYTES,

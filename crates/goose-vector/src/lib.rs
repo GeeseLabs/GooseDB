@@ -60,7 +60,9 @@ pub mod vector;
 
 pub use batch::RowVector;
 pub use bitmap::Bitmap;
+pub use bitmap::MAX_U16_SELECTION_LEN;
 pub use bitmap::MutableBitmap;
+pub use bitmap::SelectionVector;
 pub use bitmap::SelectivityVector;
 pub use buffer::AlignedBuffer;
 pub use buffer::AlignedSlab;

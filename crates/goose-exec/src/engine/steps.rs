@@ -620,22 +620,30 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                         scratch,
                     );
                 }
-                let mut kept = 0usize;
-                let mut bitmap = goose_vector::MutableBitmap::with_capacity(batch.num_rows);
-                for &k in &keep {
-                    kept += usize::from(k);
-                    bitmap.push(k);
-                }
+                let selection = if batch.num_rows <= goose_vector::MAX_U16_SELECTION_LEN {
+                    let mut indices = goose_vector::MutableBuffer::<u16>::new();
+                    for (row, &k) in keep.iter().enumerate() {
+                        if k {
+                            indices.push(row as u16);
+                        }
+                    }
+                    goose_vector::SelectivityVector::from_u16_indices(
+                        batch.num_rows,
+                        indices.freeze(),
+                    )
+                } else {
+                    let mut bitmap = goose_vector::MutableBitmap::with_capacity(batch.num_rows);
+                    for &k in &keep {
+                        bitmap.push(k);
+                    }
+                    goose_vector::SelectivityVector::from_bitmap(bitmap.freeze())
+                };
+                let kept = selection.active_count();
                 if kept == 0 {
                     metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
                     return Ok(());
                 }
-                batch = batch.with_selection(goose_vector::SelectivityVector::from_bitmap(
-                    bitmap.freeze(),
-                ));
-                if kept * 2 < batch.num_rows {
-                    batch = batch.compact();
-                }
+                batch = batch.with_selection(selection);
                 metrics.add_rows_out(kept as u64);
                 metrics.add_batches_out(1);
                 metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
