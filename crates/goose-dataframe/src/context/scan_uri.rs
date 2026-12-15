@@ -43,6 +43,15 @@ impl SessionContext {
         format: Option<goose_io::TextFormat>,
         options: goose_io::TextScanOptions,
     ) -> exn::Result<Arc<dyn TableSource>, goose_io::IoError> {
+        if self
+            .runtime
+            .workspace_posture()
+            .is_some_and(|p| *p != goose_io::workspace_v2::TrustPosture::TrustedHost)
+        {
+            exn::bail!(goose_io::IoError::access_denied(
+                "Untrusted workspaces cannot use stdin"
+            ));
+        }
         let buffer = self.stdin_buffer.as_deref().ok_or_else(|| {
             goose_io::IoError::invalid_sql(
                 "Stdin data input is available to local SQL commands and scripts",
@@ -204,11 +213,8 @@ impl SessionContext {
     /// Returns the registered catalog merged with any ad-hoc URI table sources opened during
     /// SQL binding (e.g. `SELECT * FROM 's3://bucket/file.parquet'`).
     pub fn effective_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
+        let mut merged = self.registered_catalog();
         let adhoc = self.adhoc_sources.read();
-        if adhoc.is_empty() {
-            return self.catalog.clone();
-        }
-        let mut merged = self.catalog.clone();
         for (k, v) in adhoc.iter() {
             merged.entry(k.clone()).or_insert_with(|| Arc::clone(v));
         }
@@ -428,8 +434,8 @@ impl SessionContext {
             let id = params
                 .snapshot_id
                 .ok_or_else(|| goose_io::IoError::invalid_sql("Missing snapshot ID"))?;
-            let table = match self.catalog.get(&params.uri) {
-                Some(source) => source.clone(),
+            let table = match self.registered_source(&params.uri) {
+                Some(source) => source,
                 None => self.mounted_table(&params.uri)?.ok_or_else(|| {
                     goose_io::IoError::table_not_found(format!("Unknown table '{}'", params.uri))
                 })?,

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +31,57 @@ use super::SessionContext;
 use super::TableStorageOwnership;
 use crate::error::DataFrameError;
 
+// Bound both retained export paths and the work under the shared catalog lock.
+const MAX_STORAGE_REVISIONS: usize = 4096;
+
+#[derive(Clone)]
+pub(super) enum SinkOrigin {
+    Mounted(String),
+    Explicit,
+}
+
+impl SinkOrigin {
+    pub(super) fn mount(&self) -> Option<&str> {
+        match self {
+            Self::Mounted(alias) => Some(alias),
+            Self::Explicit => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CommittedTable {
+    pub source: Arc<dyn TableSource>,
+    pub target: SinkTableTarget,
+    pub origin: SinkOrigin,
+}
+
+#[derive(Default)]
+pub struct StorageRevisions {
+    paths: BTreeMap<String, u64>,
+    floor: u64,
+}
+
+impl StorageRevisions {
+    /// Cursors older than retained history must conservatively refresh every source.
+    pub fn changed_since(&self, cursor: u64, matches: impl Fn(&str) -> bool) -> bool {
+        cursor < self.floor
+            || self
+                .paths
+                .iter()
+                .any(|(path, revision)| *revision > cursor && matches(path))
+    }
+
+    pub fn record(&mut self, path: String, revision: u64) {
+        if self.paths.len() == MAX_STORAGE_REVISIONS && !self.paths.contains_key(&path) {
+            // Compact a whole generation. Older cursors must discard every mounted reader.
+            self.paths.clear();
+            self.floor = revision;
+        }
+        self.paths.insert(path, revision);
+    }
+}
+
 impl SessionContext {
     pub fn register_parquet_locations(
         &mut self,
@@ -38,19 +91,6 @@ impl SessionContext {
     ) -> exn::Result<(), DataFrameError> {
         let _context = self.enter_context();
         let name_s = name.into();
-        let sink_path = if locations.len() == 1 {
-            Some(locations[0].clone())
-        } else {
-            locations.first().and_then(|first| {
-                if goose_io::is_remote_uri(first) {
-                    first.rsplit_once('/').map(|(dir, _)| dir.to_owned())
-                } else {
-                    goose_io::local_path_from_location(first)
-                        .ok()
-                        .and_then(|p| p.parent().map(|dir| dir.to_string_lossy().into_owned()))
-                }
-            })
-        };
         let src = Arc::new(
             ParquetTableSource::open_locations(name_s.clone(), locations.clone(), credentials)
                 .map_err(DataFrameError::from_io)?,
@@ -62,8 +102,8 @@ impl SessionContext {
         self.register_parquet_source(
             name_s,
             src,
-            sink_path.map(|path| SinkTableTarget {
-                path,
+            directory.map(|root| SinkTableTarget {
+                path: root.to_owned(),
                 format: SinkFormat::Parquet,
                 partition_by: Vec::new(),
                 options: Default::default(),
@@ -82,6 +122,18 @@ impl SessionContext {
         directory_root: Option<&str>,
     ) {
         let ownership = parquet_storage_ownership(&source, directory_root);
+        // A file list or glob grants no write authority over its parent.
+        let target = target.filter(|target| match &ownership {
+            TableStorageOwnership::Directory { location } => goose_io::same_storage_location(location, &target.path),
+            TableStorageOwnership::Files { paths } => matches!(paths.as_slice(), [file] if goose_io::same_storage_location(file, &target.path)),
+            // Explicit registration permits appending to a directory of named files.
+            // It does not establish exclusive ownership for replacement or purge.
+            TableStorageOwnership::PinnedOrExternal { .. } => directory_root.is_some_and(|root| {
+                goose_io::same_storage_location(root, &target.path)
+                    && goose_io::is_parquet_layout(root, source.keys()).unwrap_or(false)
+            }),
+            TableStorageOwnership::Memory => false,
+        });
         self.register_source(name.into(), source, target, ownership);
     }
 
@@ -145,15 +197,42 @@ impl SessionContext {
             return;
         }
         for (name, previous) in std::mem::take(&mut self.inherited_tables) {
-            if self
-                .catalog
-                .get(&name)
-                .is_some_and(|v| Arc::ptr_eq(v, &previous))
+            // External tables follow the bound runtime, including on a fork.
+            if self.external_locations(&name).is_none()
+                && self
+                    .catalog
+                    .get(&name)
+                    .is_some_and(|v| Arc::ptr_eq(v, &previous))
             {
                 self.unregister_table(&name);
             }
         }
+        if self.storage_revision < shared.storage_revision {
+            let history = &shared.storage_revisions;
+            if self.storage_revision < history.floor {
+                for name in self.mounted_sinks().cloned().collect::<Vec<_>>() {
+                    self.unregister_table(&name);
+                }
+            }
+            // Inherited readers were removed above. Private SQL names can also
+            // point at a destination written from another session.
+            let affected = self.detach_readers(|target| {
+                history.changed_since(self.storage_revision, |path| {
+                    Self::reader_covers(target, path)
+                })
+            });
+            self.refresh_detached(affected);
+            self.clear_adhoc_sources();
+            self.storage_revision = shared.storage_revision;
+        }
         for (name, source) in &shared.catalog {
+            if shared.pending_tables.read().contains_key(name)
+                || shared.external_locations(name).is_some()
+                || (shared.sink_mount(name).is_some()
+                    && shared.runtime_mount_for_table(name) != self.runtime_mount_for_table(name))
+            {
+                continue;
+            }
             if !self.catalog.contains_key(name) {
                 self.copy_registration(shared, name);
                 self.inherited_tables.insert(name.clone(), source.clone());
@@ -162,23 +241,219 @@ impl SessionContext {
         self.inherited_revision = Some(shared.catalog_revision);
     }
 
+    pub(super) fn note_storage_commit(&self, location: &str) {
+        if let Some(locations) = &self.committed_locations {
+            locations.lock().push(location.to_owned());
+        }
+        self.clear_adhoc_sources();
+    }
+
+    pub(super) fn storage_committed(&mut self, location: &str) {
+        let affected = self.detach_committed_readers(location);
+        self.refresh_detached(affected);
+    }
+
+    pub(super) fn sink_origin(&self, name: &str) -> Option<SinkOrigin> {
+        match self.pending_tables.read().get(name) {
+            Some(table) => table.as_ref().map(|t| t.origin.clone()),
+            None => self.sink_origins.get(name).cloned(),
+        }
+    }
+
+    pub(super) fn sink_mount(&self, name: &str) -> Option<String> {
+        match self.sink_origin(name)? {
+            SinkOrigin::Mounted(alias) => Some(alias),
+            SinkOrigin::Explicit => None,
+        }
+    }
+
+    pub(super) fn mounted_sinks(&self) -> impl Iterator<Item = &String> {
+        self.sink_origins
+            .iter()
+            .filter_map(|(name, origin)| origin.mount().map(|_| name))
+    }
+
+    pub(super) fn registered_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+        match self.pending_tables.read().get(name) {
+            Some(table) => table.as_ref().map(|t| t.source.clone()),
+            None => self.catalog.get(name).cloned(),
+        }
+    }
+
+    pub(super) fn registered_target(&self, name: &str) -> Option<SinkTableTarget> {
+        match self.pending_tables.read().get(name) {
+            Some(table) => table.as_ref().map(|t| t.target.clone()),
+            None => self.sink_targets.get(name).cloned(),
+        }
+    }
+
+    pub(super) fn registered_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
+        let mut catalog = self.catalog.clone();
+        for (name, table) in self.pending_tables.read().iter() {
+            if let Some(table) = table {
+                catalog.insert(name.clone(), table.source.clone());
+            } else {
+                catalog.remove(name);
+            }
+        }
+        catalog
+    }
+
+    fn reader_covers(target: &SinkTableTarget, location: &str) -> bool {
+        super::location_within_directory(&target.path, location)
+            || goose_io::same_storage_location(&target.path, location)
+    }
+
+    fn affected_mounts<'a>(&'a self, location: &'a str) -> impl Iterator<Item = String> + 'a {
+        self.mounted_sinks()
+            .filter(move |name| {
+                self.sink_targets
+                    .get(*name)
+                    .is_some_and(|target| Self::reader_covers(target, location))
+            })
+            .cloned()
+    }
+
+    // Hide old snapshots before reopening any reader. Mounted names can be
+    // rediscovered, explicit destinations must retain their original mapping.
+    pub(super) fn detach_committed_readers(
+        &self,
+        location: &str,
+    ) -> Vec<(String, SinkTableTarget)> {
+        self.note_storage_commit(location);
+        self.detach_readers(|target| Self::reader_covers(target, location))
+    }
+
+    fn detach_readers(
+        &self,
+        affected: impl Fn(&SinkTableTarget) -> bool,
+    ) -> Vec<(String, SinkTableTarget)> {
+        let mut reopen = Vec::new();
+        let mut pending = self.pending_tables.write();
+        for (name, target) in &self.sink_targets {
+            if pending.contains_key(name) {
+                continue;
+            }
+            let origin = self.sink_origins.get(name);
+            if (origin.is_some() || target.format == SinkFormat::Goose) && affected(target) {
+                if !matches!(origin, Some(SinkOrigin::Mounted(_))) {
+                    reopen.push((name.clone(), target.clone()));
+                }
+                pending.insert(name.clone(), None);
+            }
+        }
+        for (name, table) in pending.iter_mut() {
+            if let Some(t) = table
+                && affected(&t.target)
+            {
+                if matches!(t.origin, SinkOrigin::Explicit) {
+                    reopen.push((name.clone(), t.target.clone()));
+                }
+                *table = None;
+            }
+        }
+        reopen
+    }
+
+    // Publishing a new registration or dropping a name already removed its
+    // pending entry. Reopen only aliases hidden from the writing session.
+    fn refresh_detached(&mut self, affected: Vec<(String, SinkTableTarget)>) {
+        for (name, target) in affected {
+            if matches!(self.pending_tables.get_mut().get(&name), Some(None))
+                && let Err(error) = self.reopen_sink(&name, target, SinkOrigin::Explicit)
+            {
+                // A stale snapshot must stay hidden even if storage was removed.
+                if error.code != goose_ir::ErrorCode::TableNotFound {
+                    goose_io::execution_log::warn_message(
+                        "catalog_refresh_failed",
+                        &goose_io::redact_uri_in_text(&error.message),
+                    );
+                }
+            }
+        }
+        self.flush_pending_tables();
+    }
+
+    pub(crate) fn flush_pending_tables(&mut self) {
+        for (name, table) in std::mem::take(self.pending_tables.get_mut()) {
+            if let Some(table) = table {
+                self.register_table_with_sink_target(&name, table.source, Some(table.target));
+                self.sink_origins.insert(name, table.origin);
+            } else {
+                self.unregister_table(&name);
+            }
+        }
+    }
+
+    pub(super) fn invalidate_mounted_readers(&mut self, location: &str) {
+        for name in self.affected_mounts(location).collect::<Vec<_>>() {
+            self.unregister_table(&name);
+        }
+    }
+
     fn catalog_changed(&mut self) {
-        self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        self.catalog_revision += 1;
         self.inherited_revision = None;
     }
 
-    fn copy_registration(&mut self, other: &Self, name: &str) {
+    pub(super) fn copy_registration(&mut self, other: &Self, name: &str) {
         self.register_source(
             name.into(),
             other.catalog[name].clone(),
             other.sink_targets.get(name).cloned(),
             other.table_storage[name].clone(),
         );
+        if let Some(owner) = other.sink_origins.get(name) {
+            self.sink_origins.insert(name.into(), owner.clone());
+        }
+    }
+
+    /// Report physical publications even when a later catalog refresh fails.
+    #[doc(hidden)]
+    pub fn track_storage_commits<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<String>) {
+        let previous = self.committed_locations.replace(Default::default());
+        let result = run(self);
+        let paths = std::mem::replace(&mut self.committed_locations, previous)
+            .unwrap_or_default()
+            .into_inner();
+        if let Some(parent) = &mut self.committed_locations {
+            parent.get_mut().extend(paths.iter().cloned());
+        }
+        (result, paths)
+    }
+
+    /// Record committed destinations even if opening a replacement reader fails.
+    pub(crate) fn execute_shared_statement(
+        &mut self,
+        shared: &mut Self,
+        statement: goose_sql::SqlStatement,
+    ) -> exn::Result<super::SqlOutput, DataFrameError> {
+        let previous = self.fork();
+        let (output, paths) =
+            self.track_storage_commits(|ctx| ctx.execute_bound_etl_statement(statement));
+        let mut affected = Vec::new();
+        for path in paths {
+            affected.extend(shared.detach_committed_readers(&path));
+            shared.catalog_changed();
+            shared.storage_revision = shared.catalog_revision;
+            shared
+                .storage_revisions
+                .record(path, shared.storage_revision);
+        }
+        self.storage_revision = shared.storage_revision;
+        if output.is_ok() {
+            self.publish_catalog_changes(shared, &previous);
+        }
+        shared.refresh_detached(affected);
+        output
     }
 
     /// Publish only names changed by this statement. Private credentials, mounts and
     /// memory tables belong to the session that created them.
-    pub(crate) fn publish_catalog_changes(&mut self, shared: &mut Self, previous: &Self) {
+    fn publish_catalog_changes(&mut self, shared: &mut Self, previous: &Self) {
         for (name, old) in &previous.catalog {
             if !self.catalog.contains_key(name)
                 && shared
@@ -191,21 +466,22 @@ impl SessionContext {
             }
         }
         for (name, current) in &self.catalog {
-            if matches!(
-                self.table_storage.get(name),
-                None | Some(TableStorageOwnership::Memory)
-            ) || previous
-                .catalog
-                .get(name)
-                .is_some_and(|v| Arc::ptr_eq(v, current))
+            if shared.external_locations(name).is_some()
+                || matches!(
+                    self.table_storage.get(name),
+                    None | Some(TableStorageOwnership::Memory)
+                )
+                || previous
+                    .catalog
+                    .get(name)
+                    .is_some_and(|v| Arc::ptr_eq(v, current))
             {
                 continue;
             }
             // A previously private source stays private across workspace changes.
             // Only an inherited source or a new name may enter the shared catalog.
             if previous.catalog.get(name).is_some_and(|old| {
-                shared
-                    .catalog
+                self.inherited_tables
                     .get(name)
                     .is_none_or(|source| !Arc::ptr_eq(old, source))
             }) {
@@ -214,8 +490,7 @@ impl SessionContext {
             let Some(target) = self.sink_targets.get(name) else {
                 continue;
             };
-            let mount = |ctx: &Self| ctx.runtime_mount_for_table(name).map(|(m, _, _)| m.clone());
-            if mount(self) != mount(shared) {
+            if self.runtime_mount_for_table(name) != shared.runtime_mount_for_table(name) {
                 continue;
             }
             let Ok(local) = self.credentials_for_sink(&target.path, Some(name)) else {
@@ -236,6 +511,8 @@ impl SessionContext {
         if self.catalog.remove(name).is_some() {
             self.catalog_changed();
         }
+        self.pending_tables.get_mut().remove(name);
+        self.sink_origins.remove(name);
         self.sink_targets.remove(name);
         self.table_storage.remove(name);
     }
@@ -263,6 +540,8 @@ impl SessionContext {
         target: Option<SinkTableTarget>,
         ownership: TableStorageOwnership,
     ) {
+        self.pending_tables.get_mut().remove(&name);
+        self.sink_origins.remove(&name);
         match target {
             Some(t) => {
                 self.sink_targets.insert(name.clone(), t);
@@ -366,19 +645,23 @@ impl SessionContext {
         let source = db
             .open_table(name_s.clone(), table)
             .map_err(DataFrameError::from_io)?;
-        let mut options = source.write_options().to_sink_options();
-        options.goose_table = table.map(str::to_owned);
-        self.register_table_with_sink_target(
-            name_s,
-            Arc::new(source),
-            Some(SinkTableTarget {
-                path: location,
-                format: SinkFormat::Goose,
-                partition_by: Vec::new(),
-                options,
-            }),
-        );
+        let target = goose_sink_target(location, &source);
+        self.register_table_with_sink_target(name_s, Arc::new(source), Some(target));
         Ok(())
+    }
+}
+
+pub(super) fn goose_sink_target(
+    path: String,
+    source: &goose_io::GooseTableSource,
+) -> SinkTableTarget {
+    let mut options = source.write_options().to_sink_options();
+    options.goose_table = Some(source.physical_table_name().to_owned());
+    SinkTableTarget {
+        path,
+        format: SinkFormat::Goose,
+        partition_by: Vec::new(),
+        options,
     }
 }
 
@@ -388,6 +671,11 @@ pub(super) fn infer_storage_ownership(
 ) -> TableStorageOwnership {
     if source.as_any().is::<MemoryTableSource>() {
         return TableStorageOwnership::Memory;
+    }
+    if source.as_any().is::<goose_io::GooseTableSource>() {
+        return TableStorageOwnership::PinnedOrExternal {
+            reason: "a Goose database registration. Mount the database and drop its named table",
+        };
     }
     if let Some(pq) = source.as_any().downcast_ref::<ParquetTableSource>() {
         return parquet_storage_ownership(pq, sink.map(|target| target.path.as_str()));
@@ -421,6 +709,11 @@ fn parquet_storage_ownership(
     if let Some(location) =
         directory_root.filter(|root| goose_io::is_dedicated_dir_location(root, source.keys()))
     {
+        if !goose_io::is_parquet_dataset(location, source.keys()).unwrap_or(false) {
+            return TableStorageOwnership::PinnedOrExternal {
+                reason: "a directory spanning multiple datasets",
+            };
+        }
         TableStorageOwnership::Directory {
             location: location.to_owned(),
         }
@@ -436,6 +729,9 @@ pub(super) fn directory_sink_target(
     table: &super::MountedTable,
 ) -> exn::Result<Option<SinkTableTarget>, goose_io::IoError> {
     let source = table.source.as_any();
+    if let Some(goose) = source.downcast_ref::<goose_io::GooseTableSource>() {
+        return Ok(Some(goose_sink_target(table.location.clone(), goose)));
+    }
     let (format, partition_by, options) =
         if let Some(iceberg) = source.downcast_ref::<IcebergTableSource>() {
             if table.location.trim_end_matches('/').ends_with(".json") {
@@ -470,6 +766,30 @@ pub(super) fn directory_sink_target(
 #[cfg(test)]
 mod revision_tests {
     use super::*;
+    #[test]
+    fn compacted_storage_history_invalidates_lagging_private_mounts() {
+        let mut shared = SessionContext::new();
+        let mut local = shared.fork();
+        local.register_memory("private", Schema::empty(), vec![]);
+        local
+            .sink_origins
+            .insert("private".into(), SinkOrigin::Mounted("files".into()));
+        local.register_memory("independent", Schema::empty(), vec![]);
+        for i in 0..=MAX_STORAGE_REVISIONS {
+            shared.catalog_changed();
+            shared.storage_revision = shared.catalog_revision;
+            shared
+                .storage_revisions
+                .record(format!("export-{i}"), shared.storage_revision);
+        }
+        assert!(shared.storage_revisions.paths.len() <= MAX_STORAGE_REVISIONS);
+        assert!(shared.storage_revisions.floor > local.storage_revision);
+        local.refresh_shared_catalog(&shared);
+        assert!(!local.catalog.contains_key("private"));
+        assert!(local.catalog.contains_key("independent"));
+        assert_eq!(local.storage_revision, shared.storage_revision);
+    }
+
     #[test]
     fn refreshing_an_unchanged_catalog_keeps_local_shadows_and_reveals_removed_shadows() {
         let mut baseline = SessionContext::new();

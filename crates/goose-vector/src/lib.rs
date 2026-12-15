@@ -26,6 +26,7 @@ pub use deadline::QueryDeadline;
 pub use scan_budget::FragmentAttempt;
 pub use scan_budget::NO_FLOW_OP;
 pub use scan_budget::QueryCpuScope;
+pub use scan_budget::ReadLimiter;
 pub use scan_budget::ReadLimits;
 pub use scan_budget::RemoteScanCharge;
 pub use scan_budget::ScanBudgetScope;

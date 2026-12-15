@@ -618,6 +618,8 @@ pub(super) fn decompress_raw_page<'a>(
             "Invalid DataPageV2 level prefix length",
         )));
     }
+    // All native paths converge here after page pruning, including prefetch hits.
+    goose_vector::ScanByteBudget::current().charge(uncompressed_size)?;
     if !is_compressed || compression == Compression::UNCOMPRESSED {
         if compressed.len() != uncompressed_size {
             return Err(exn::Exn::new(IoError::data_corruption(format!(

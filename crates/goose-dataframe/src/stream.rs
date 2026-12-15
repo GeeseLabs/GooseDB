@@ -213,7 +213,7 @@ impl SessionContext {
         analyze: bool,
     ) -> exn::Result<(Vec<PricedSubset>, Option<CardinalitySummary>), DataFrameError> {
         let _context = self.enter_context();
-        let plan = self.query_logical_plan(sql)?;
+        let crate::context::StatementPlan { plan, state } = self.query_logical_plan(sql)?;
         if matches!(plan, LogicalPlan::Sink { .. }) {
             exn::bail!(DataFrameError::invalid_sql(
                 "Join assessment requires a read-only query"
@@ -224,7 +224,9 @@ impl SessionContext {
         let summary = if analyze {
             let (physical, catalog) = self.plan_optimized(&result.plan, false)?;
             let estimates = goose_exec::CardinalityProfile::new(&result.plan, self);
-            let (_, profile) = self.execute_physical_with_catalog(&physical, catalog)?;
+            let (_, profile) = self.with_statement_config(state.as_deref(), None, |config| {
+                self.execute_physical_with_catalog(config, &physical, catalog)
+            })?;
             Some(estimates.summary(&profile))
         } else {
             None
@@ -292,7 +294,7 @@ impl PlannedQuery<'_> {
     }
 
     pub fn explain(&self) -> exn::Result<String, DataFrameError> {
-        let opt = self.ctx.optimize_logical(&self.plan)?;
+        let opt = self.ctx.optimize_owned_plan(self.plan.clone())?;
         let phys = self.explain_physical(&opt)?;
         Ok(format!(
             "== Optimized Logical Plan ==\n{}\n== Physical Plan ==\n{}",
@@ -315,30 +317,28 @@ impl PlannedQuery<'_> {
 
     pub fn collect_with_profile(
         self,
+        state: Option<&crate::context::StatementState>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         let _context = self.ctx.enter_context();
-        let is_sink = if let LogicalPlan::Sink { spec, input } = &self.plan {
-            self.ctx.validate_sink_write(spec, &input.schema())?;
-            true
-        } else {
-            false
-        };
-        let logical = self.ctx.optimize_owned_plan(self.plan)?;
-        let (phys, catalog) = self.ctx.plan_optimized(&logical, false)?;
-        let res = self.ctx.execute_physical_with_catalog(&phys, catalog)?;
-        if is_sink {
-            self.ctx.clear_adhoc_sources();
-        }
-        Ok(res)
+        let sink = crate::context::logical_sink(&self.plan);
+        self.ctx.with_statement_config(state, sink, |config| {
+            let logical = self.ctx.optimize_owned_plan(self.plan)?;
+            let (phys, catalog) = self.ctx.plan_optimized(&logical, false)?;
+            self.ctx
+                .execute_physical_with_catalog(config, &phys, catalog)
+        })
     }
 
     /// Executes the query and pulls output batches from the physical plan.
     pub fn execute_stream(self) -> exn::Result<RecordBatchStream, DataFrameError> {
         let _context = self.ctx.enter_context();
-        let opt = self.ctx.optimize_owned_plan(self.plan)?;
-        let schema = opt.schema();
-        let (physical, catalog) = self.ctx.plan_optimized(&opt, false)?;
-        self.ctx.execute_physical_stream(physical, schema, catalog)
+        self.ctx.with_execution_config(None, |config| {
+            let opt = self.ctx.optimize_owned_plan(self.plan)?;
+            let schema = opt.schema();
+            let (physical, catalog) = self.ctx.plan_optimized(&opt, false)?;
+            self.ctx
+                .execute_physical_stream(config, physical, schema, catalog)
+        })
     }
 
     pub(crate) fn explain_analyze_with_trace(
@@ -351,14 +351,17 @@ impl PlannedQuery<'_> {
             let search = result.take_join_search();
             (result.plan, search)
         } else {
-            (self.ctx.optimize_logical(&self.plan)?, Default::default())
+            (
+                self.ctx.optimize_owned_plan(self.plan.clone())?,
+                Default::default(),
+            )
         };
         let (phys, catalog) = self.ctx.plan_optimized(&logical, false)?;
         let estimates = goose_exec::CardinalityProfile::new(&logical, self.ctx);
-        let (batches, profile) = self.ctx.execute_physical_with_catalog(&phys, catalog)?;
-        if matches!(&self.plan, LogicalPlan::Sink { .. }) {
-            self.ctx.clear_adhoc_sources();
-        }
+        let (batches, profile) = self.ctx.with_execution_config(None, |config| {
+            self.ctx
+                .execute_physical_with_catalog(config, &phys, catalog)
+        })?;
         let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
         let mut text = String::new();
         if verbose {

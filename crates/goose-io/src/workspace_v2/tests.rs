@@ -240,6 +240,7 @@ profiles:
         r#"version = 2
 include = ["config/base.yaml"]
 defaults = {use = "a"}
+catalogs.a = {type = "sample", dataset = "tpch"}
 limits = {max_inflight_reads = 3}
 tables.main = {uri = "data.csv", auth = "g"}
 profiles.prod.auth.api.token = {file = "override"}
@@ -596,4 +597,45 @@ fn yaml_edge_cases_flow_sniff_large_toml_bytes_and_diff_includes_profiles() {
     assert!(d.lines().any(|l| l == "~ include.0"), "{d}");
     assert!(d.lines().any(|l| l == "+ include.1"), "{d}");
     assert!(d.lines().any(|l| l == "+ profiles.prod"), "{d}");
+}
+
+#[test]
+fn structural_errors_identify_the_invalid_view_field_without_values() {
+    for (view, field) in [
+        ("{sql: 42}", "sql"),
+        ("{description: private-value}", "sql"),
+        (
+            "{sql: 'SELECT 1', description: [private-value]}",
+            "description",
+        ),
+    ] {
+        let src = format!("version: 2\nviews:\n  good: {{sql: 'SELECT 1'}}\n  报表: {view}");
+        let error = parse_str(&src, Yaml).unwrap_err();
+        assert!(
+            error.message.contains(&format!("views.报表.{field}")),
+            "{error}"
+        );
+        assert!(!error.message.contains("private-value"));
+        assert!(!error.message.contains("42"));
+    }
+    let error = parse_str(r#"{"version":2,"views":{"report":{"sql":false}}}"#, Json).unwrap_err();
+    assert!(error.message.contains("views.report.sql"), "{error}");
+}
+
+#[test]
+fn profile_view_errors_include_the_active_declaration_path() {
+    for base in ["", "views: {report: {sql: 'SELECT 1'}}"] {
+        let src = format!(
+            "version: 2\n{base}\nprofiles:\n  prod:\n    views:\n      report:\n        sql: 42"
+        );
+        let error = parse_str(&src, Yaml)
+            .unwrap()
+            .resolve_profile(Some("prod"))
+            .unwrap_err();
+        assert!(
+            error.message.contains("profiles.prod.views.report.sql"),
+            "{error}"
+        );
+        assert!(!error.message.contains("42"));
+    }
 }

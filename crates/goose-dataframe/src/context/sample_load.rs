@@ -14,8 +14,12 @@
 
 //! Shared preflight and input planning for built-in sample imports.
 
+use std::collections::HashMap;
+
+use goose_io::TableSource;
 use goose_io::sample::DEFAULT_SAMPLE_SEED;
 use goose_io::sample::SampleDataset;
+use goose_io::sample::SampleTableSource;
 use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
@@ -33,6 +37,13 @@ use super::runtime::context_rows;
 use super::runtime::safe_child;
 use crate::DataFrameError;
 
+#[derive(Eq, Hash, PartialEq)]
+enum Destination {
+    Location(String),
+    #[cfg(unix)]
+    File(u64, u64),
+}
+
 pub struct SampleLoadTable {
     pub sink: SinkSpec,
     pub skipped: bool,
@@ -41,6 +52,11 @@ pub struct SampleLoadTable {
 
 impl SampleLoadTable {
     pub fn plan(&self, session: &SessionContext) -> exn::Result<LogicalPlan, DataFrameError> {
+        if self.skipped {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Cannot plan a skipped sample table"
+            ));
+        }
         let source = session
             .resolve_adhoc_uri_source_checked(&self.input_uri)
             .map_err(DataFrameError::from_io)?
@@ -124,7 +140,13 @@ impl SessionContext {
             self.runtime.database()
         });
 
+        let schema = spec.schema.as_deref().or_else(|| {
+            self.runtime
+                .namespace()
+                .filter(|_| catalog == self.runtime.database())
+        });
         let single = selected.len() == 1;
+        let mut destinations = HashMap::with_capacity(selected.len());
         let mut tables = Vec::with_capacity(selected.len());
         for table in selected {
             let leaf = format!(
@@ -132,21 +154,69 @@ impl SessionContext {
                 spec.prefix.as_deref().unwrap_or_default(),
                 spec.suffix.as_deref().unwrap_or_default(),
             );
-            let name = sample_target_name(catalog, spec.schema.as_deref(), &leaf)?;
+            let name = sample_target_name(catalog, schema, &leaf)?;
+            if spec.if_not_exists
+                && provider
+                    .catalog_table_exists(&name)
+                    .map_err(DataFrameError::from_sql)?
+            {
+                // Only the name and format are used in the summary. A skipped
+                // relation may have no storage destination at all.
+                let format = if let Some(target) = self.registered_target(&name) {
+                    target.format
+                } else {
+                    let source = match self.registered_source(&name) {
+                        Some(source) => Some(source),
+                        None if self.view_schema(&name).is_some() => None,
+                        None => self.mounted_table(&name).map_err(DataFrameError::from_io)?,
+                    };
+                    source
+                        .as_deref()
+                        .and_then(|source| {
+                            SinkFormat::from_str_name(goose_io::source_format_name(source)).ok()
+                        })
+                        .or_else(|| spec.format.clone())
+                        .or_else(|| provider.default_table_format_for(&name))
+                        .unwrap_or(SinkFormat::Memory)
+                };
+                let mut sink = SinkSpec::new(String::new(), format, SinkWriteMode::ErrorIfExists);
+                sink.table_name = Some(name);
+                tables.push(SampleLoadTable {
+                    sink,
+                    skipped: true,
+                    input_uri: String::new(),
+                });
+                continue;
+            }
+            self.validate_workspace_write(&name)?;
             if !temporary || catalog.is_some() {
                 self.validate_write_mount(Some(&name))?;
             }
             let sink = self.sample_sink(spec, provider, &name, &leaf, single)?;
-            self.validate_sink_location(&sink)?;
+            let sample = SampleTableSource::new(&name, dataset, table, sf, seed)
+                .map_err(DataFrameError::from_io)?;
+            if spec.overwrite {
+                self.validate_sink_write(&sink, sample.schema())?;
+                for column in &sink.partition_by {
+                    if sample.schema().field_by_name(column).is_none() {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Sample table '{name}' lacks partition column '{column}'"
+                        )));
+                    }
+                }
+            } else {
+                self.validate_sink_location(&sink)?;
+            }
             let path_exists = if sink.format == SinkFormat::Memory {
                 false
             } else {
-                self.sample_sink_exists(&sink, &name, &leaf, spec.overwrite)?
+                self.sample_sink_exists(&sink, &name)?
             };
             let exists = path_exists
-                || provider
-                    .catalog_table_exists(&name)
-                    .map_err(DataFrameError::from_sql)?;
+                || (!spec.if_not_exists
+                    && provider
+                        .catalog_table_exists(&name)
+                        .map_err(DataFrameError::from_sql)?);
 
             if exists {
                 if !spec.overwrite && !spec.if_not_exists {
@@ -166,9 +236,14 @@ impl SessionContext {
                     )));
                 }
             }
+            let skipped = exists && spec.if_not_exists;
+            if !skipped {
+                self.preflight_sample_write(&sink, &sample)?;
+                Self::reserve_sample_destination(&mut destinations, &name, &sink)?;
+            }
             tables.push(SampleLoadTable {
                 sink,
-                skipped: exists && spec.if_not_exists,
+                skipped,
                 input_uri: format!(
                     "goose_scan://sample?dataset={}&table={table}&sf={sf}&seed={seed}",
                     dataset.as_str()
@@ -176,6 +251,52 @@ impl SessionContext {
             });
         }
         Ok(tables)
+    }
+
+    fn preflight_sample_write(
+        &self,
+        sink: &SinkSpec,
+        sample: &SampleTableSource,
+    ) -> exn::Result<(), DataFrameError> {
+        if matches!(sink.format, SinkFormat::Memory | SinkFormat::Custom(_)) {
+            return Ok(());
+        }
+        let path = &sink.target_path;
+        let credentials = self
+            .credentials_for_sink(path, sink.table_name.as_deref())
+            .map_err(DataFrameError::from_io)?;
+        let mut config = goose_io::sink::sink_spec_to_config(sink).with_credentials(credentials);
+        if !goose_io::is_remote_uri(path) {
+            config.target_path =
+                goose_io::local_path_from_location(path).map_err(DataFrameError::from_io)?;
+        }
+        goose_io::sink::validate_sample_target(&config, sample.schema(), sample.generated_rows())
+            .map_err(DataFrameError::from_io)
+    }
+
+    fn reserve_sample_destination(
+        destinations: &mut HashMap<(Destination, Option<String>), String>,
+        name: &str,
+        sink: &SinkSpec,
+    ) -> exn::Result<(), DataFrameError> {
+        let mut reserve = |destination| -> exn::Result<(), DataFrameError> {
+            let key = (destination, sink.options.goose_table.clone());
+            if let Some(previous) = destinations.insert(key, name.to_owned()) {
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "Sample tables '{previous}' and '{name}' resolve to the same physical destination"
+                )));
+            }
+            Ok(())
+        };
+        let location = Self::canonical_sink_location(sink)?;
+        #[cfg(unix)]
+        if sink.format != SinkFormat::Memory
+            && let Some((device, inode)) =
+                super::runtime::local_file_identity(&location).map_err(DataFrameError::from_io)?
+        {
+            reserve(Destination::File(device, inode))?;
+        }
+        reserve(Destination::Location(location))
     }
 
     fn sample_sink(
@@ -187,8 +308,39 @@ impl SessionContext {
         single: bool,
     ) -> exn::Result<SinkSpec, DataFrameError> {
         let temporary = spec.temporary || spec.format == Some(SinkFormat::Memory);
+        let mut options = goose_ir::SinkOptions {
+            explicit_location: spec.location.is_some(),
+            ..Default::default()
+        };
+        let mut partition_by = Vec::new();
+        let catalog_destination =
+            self.runtime_mount_for_table(name)
+                .is_some_and(|(mount, _, _)| {
+                    mount.kind == goose_io::mounts::MountKind::IcebergDirectory
+                });
         let (location, format) = if temporary {
             (format!("memory://{name}"), SinkFormat::Memory)
+        } else if (spec.location.is_none() || catalog_destination)
+            && (spec.overwrite || self.registered_source(name).is_some())
+            && let Some(target) = provider
+                .resolve_write_target(name)
+                .and_then(|resolved| resolved.implicit_target(name))
+                .map_err(DataFrameError::from_sql)?
+        {
+            require_compatible_format(spec.format.as_ref(), &target.format)?;
+            // Keep the physical table and the catalog revision together with its write settings.
+            options = target.options;
+            if let Some(root) = spec.location.as_deref() {
+                let requested = sample_child(root.trim(), leaf, &target.format)?;
+                if !goose_io::same_storage_location(&requested, &target.path) {
+                    exn::bail!(DataFrameError::invalid_sql(format!(
+                        "Sample location does not match the catalog location for '{name}'"
+                    )));
+                }
+                options.explicit_location = true;
+            }
+            partition_by = target.partition_by;
+            (target.path, target.format)
         } else if let Some(location) = spec.location.as_deref().map(str::trim) {
             if let Some(inferred) = self.sample_file_format(location, spec.format.as_ref()) {
                 if inferred != SinkFormat::Goose && !single {
@@ -242,8 +394,23 @@ impl SessionContext {
             },
         );
         sink.table_name = Some(name.to_owned());
-        if sink.format == SinkFormat::Goose {
-            sink.options.goose_table = Some(leaf.to_owned());
+        sink.options = options;
+        sink.partition_by = partition_by;
+        if sink.format == SinkFormat::Goose && sink.options.goose_table.is_none() {
+            if spec.overwrite {
+                sink.options.goose_table = provider
+                    .goose_table_for_overwrite(name, &sink.target_path)
+                    .map_err(DataFrameError::from_sql)?;
+            }
+            sink.options
+                .goose_table
+                .get_or_insert_with(|| leaf.to_owned());
+        }
+        if !temporary && sink.format != SinkFormat::Memory && sink.options.iceberg_catalog.is_none()
+        {
+            sink.options.iceberg_catalog = provider
+                .iceberg_catalog_for_create(name, &sink.target_path, &sink.format, spec.overwrite)
+                .map_err(DataFrameError::from_sql)?;
         }
         Ok(sink)
     }
@@ -270,13 +437,8 @@ impl SessionContext {
         }
     }
 
-    fn sample_sink_exists(
-        &self,
-        sink: &SinkSpec,
-        name: &str,
-        leaf: &str,
-        overwrite: bool,
-    ) -> exn::Result<bool, DataFrameError> {
+    fn sample_sink_exists(&self, sink: &SinkSpec, name: &str) -> exn::Result<bool, DataFrameError> {
+        let overwrite = sink.write_mode == SinkWriteMode::Overwrite;
         let path = &sink.target_path;
         if !goose_io::is_remote_uri(path) {
             let local =
@@ -338,7 +500,7 @@ impl SessionContext {
         }
         let result = match sink.format {
             SinkFormat::Goose => goose_io::GooseDb::inspect_location(path, credentials)
-                .and_then(|db| db.open_table(name, Some(leaf)))
+                .and_then(|db| db.open_table(name, sink.options.goose_table.as_deref()))
                 .map(|_| ()),
             _ => goose_io::open_with_format(
                 name,

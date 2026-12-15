@@ -135,18 +135,21 @@ impl SqlBinder<'_> {
         mut opts: EtlOptionBuilder,
     ) -> exn::Result<SinkSpec, SqlError> {
         opts.resolve_columns(schema)?;
-        let target_path = self.resolve_ctas_path(
-            &table_name,
-            opts.location,
-            or_replace || opts.write_mode == SinkWriteMode::Overwrite,
-            opts.write_mode,
-        )?;
+        let target_path = self.resolve_ctas_path(&table_name, &mut opts, or_replace)?;
         opts.options.iceberg_catalog = self.provider.iceberg_catalog_for_create(
             &table_name,
             &target_path,
             &opts.format,
             or_replace,
         )?;
+        if opts.format == SinkFormat::Goose
+            && opts.options.goose_table.is_none()
+            && (or_replace || opts.write_mode == SinkWriteMode::Overwrite)
+        {
+            opts.options.goose_table = self
+                .provider
+                .goose_table_for_overwrite(&table_name, &target_path)?;
+        }
         validate_goose_sink(
             &opts.format,
             &target_path,
@@ -200,18 +203,18 @@ impl SqlBinder<'_> {
     fn resolve_ctas_path(
         &self,
         table_name: &str,
-        location: Option<String>,
+        opts: &mut EtlOptionBuilder,
         replace: bool,
-        write_mode: SinkWriteMode,
     ) -> exn::Result<String, SqlError> {
-        if write_mode == SinkWriteMode::ErrorIfExists
+        if opts.write_mode == SinkWriteMode::ErrorIfExists
             && self.provider.catalog_table_exists(table_name)?
         {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Table '{table_name}' already exists"
             )));
         }
-        if let Some(path) = location.filter(|path| !path.trim().is_empty()) {
+        if let Some(path) = opts.location.take().filter(|path| !path.trim().is_empty()) {
+            opts.options.explicit_location = true;
             return Ok(path);
         }
         // A warehouse name supplies one child component. Explicit locations are
@@ -221,20 +224,30 @@ impl SqlBinder<'_> {
                 "Invalid table name for an implicit warehouse path"
             ));
         }
-        let prior_target = if replace {
-            self.provider
-                .sink_target_checked(table_name)?
-                .map(|target| target.path)
-        } else {
-            None
-        };
-        prior_target
-            .or_else(|| self.provider.default_table_location(table_name))
-            .ok_or_else(|| {
+        if (replace || opts.write_mode == SinkWriteMode::Overwrite)
+            && let Some(target) = self
+                .provider
+                .resolve_write_target(table_name)?
+                .implicit_target(table_name)?
+        {
+            if !opts.format_explicit && target.format == SinkFormat::Goose {
+                opts.format = SinkFormat::Goose;
+            }
+            opts.options.explicit_location = target.options.explicit_location;
+            return Ok(target.path);
+        }
+        let mut path = self.provider.default_table_location(table_name).ok_or_else(|| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
                     "CREATE TABLE '{table_name}' needs a storage target. Open goose <file.goose>, configure --warehouse <dir>, specify LOCATION '<path>', or use CREATE TEMP TABLE"
                 )))
-            })
+            })?;
+        // Directory mounts rediscover native files by extension.
+        if opts.format == SinkFormat::Goose
+            && self.provider.default_table_format_for(table_name).is_none()
+        {
+            path.push_str(".goose");
+        }
+        Ok(path)
     }
 
     pub(super) fn bind_insert(
@@ -257,14 +270,13 @@ impl SqlBinder<'_> {
 
     fn resolve_insert_target(&self, name: &str) -> exn::Result<SinkTableTarget, SqlError> {
         self.provider.validate_table_write(name, false)?;
-        if let Some(target) = self.provider.sink_target_checked(name)? {
+        if let Some(target) = self
+            .provider
+            .resolve_write_target(name)?
+            .implicit_target(name)?
+        {
             self.validate_registered_format(&target.format)?;
             return Ok(target);
-        }
-        if self.provider.catalog_table_exists(name)? {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "Table '{name}' does not have a writable sink target"
-            )));
         }
         exn::bail!(SqlError::table_not_found(
             self.provider.missing_table_message(name)
@@ -327,6 +339,7 @@ impl SqlBinder<'_> {
                 "COPY TABLE option requires FORMAT GOOSE"
             ));
         }
+        // Leave an omitted COPY TABLE unresolved until storage publication.
         validate_goose_sink(
             &options.format,
             &target_path,

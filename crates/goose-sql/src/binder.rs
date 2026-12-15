@@ -76,6 +76,40 @@ pub struct SinkTableTarget {
     pub options: goose_ir::SinkOptions,
 }
 
+/// Only an absent relation may use a default storage destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SinkResolution {
+    Absent,
+    ExistingWritable(Box<SinkTableTarget>),
+    ExistingNonWritable,
+}
+
+impl SinkResolution {
+    pub fn existing(target: Option<SinkTableTarget>) -> Self {
+        match target {
+            Some(target) => Self::ExistingWritable(Box::new(target)),
+            None => Self::ExistingNonWritable,
+        }
+    }
+
+    pub fn into_target(self) -> Option<SinkTableTarget> {
+        match self {
+            Self::ExistingWritable(target) => Some(*target),
+            Self::Absent | Self::ExistingNonWritable => None,
+        }
+    }
+
+    pub fn implicit_target(self, name: &str) -> exn::Result<Option<SinkTableTarget>, SqlError> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::ExistingWritable(target) => Ok(Some(*target)),
+            Self::ExistingNonWritable => exn::bail!(SqlError::invalid_sql(format!(
+                "Table '{name}' does not have a writable sink target"
+            ))),
+        }
+    }
+}
+
 pub trait SchemaProvider {
     /// Checks permission to read a query source before resolving its schema.
     fn validate_source_read(&self) -> exn::Result<(), SqlError> {
@@ -144,6 +178,15 @@ pub trait SchemaProvider {
         self.table_schema_checked(name)
     }
 
+    /// Expand catalog views after binding, sharing the statement clock across definitions.
+    fn expand_views(
+        &self,
+        _plan: &mut LogicalPlan,
+        _binder: &SqlBinder<'_>,
+    ) -> exn::Result<(), SqlError> {
+        Ok(())
+    }
+
     fn discover_pivot_values(
         &self,
         _plan: LogicalPlan,
@@ -163,6 +206,15 @@ pub trait SchemaProvider {
         Ok(self.sink_target(name))
     }
 
+    fn resolve_write_target(&self, name: &str) -> exn::Result<SinkResolution, SqlError> {
+        let target = self.sink_target_checked(name)?;
+        if target.is_some() || self.catalog_table_exists(name)? {
+            Ok(SinkResolution::existing(target))
+        } else {
+            Ok(SinkResolution::Absent)
+        }
+    }
+
     /// Resolves a default storage path for `CREATE [OR REPLACE] TABLE <name> AS <query>` when
     /// `LOCATION` is omitted.
     fn default_table_format(&self) -> Option<SinkFormat> {
@@ -172,6 +224,15 @@ pub trait SchemaProvider {
     /// Resolves the storage format for an implicit target, including a qualified mount name.
     fn default_table_format_for(&self, _name: &str) -> Option<SinkFormat> {
         self.default_table_format()
+    }
+
+    /// Resolve the physical table selected by a named overwrite.
+    fn goose_table_for_overwrite(
+        &self,
+        _name: &str,
+        _location: &str,
+    ) -> exn::Result<Option<String>, SqlError> {
+        Ok(None)
     }
 
     /// Pins the publication authority for a named write to a mounted Iceberg directory.
@@ -237,6 +298,7 @@ pub struct SqlBinder<'a> {
     explain_only: bool,
     sample_fallback_dataset: Option<String>,
     statement_time: std::rc::Rc<std::cell::Cell<Option<i64>>>,
+    folded_relation: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl<'a> SqlBinder<'a> {
@@ -250,6 +312,7 @@ impl<'a> SqlBinder<'a> {
             explain_only: false,
             sample_fallback_dataset: None,
             statement_time: Default::default(),
+            folded_relation: Default::default(),
         }
     }
 
@@ -263,6 +326,7 @@ impl<'a> SqlBinder<'a> {
             explain_only: self.explain_only,
             sample_fallback_dataset: self.sample_fallback_dataset.clone(),
             statement_time: std::rc::Rc::clone(&self.statement_time),
+            folded_relation: self.folded_relation.clone(),
         }
     }
 
@@ -274,6 +338,37 @@ impl<'a> SqlBinder<'a> {
 
     pub fn sql_to_statement(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
         self.statement_time.set(None);
+        self.folded_relation.set(false);
+        let mut statement = self.bind_sql(sql)?;
+        let plan = match &mut statement {
+            SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } => plan,
+            SqlStatement::DynamicPivot(pivot) => &mut pivot.input,
+            _ => return Ok(statement),
+        };
+        self.provider.expand_views(plan, self)?;
+        Ok(statement)
+    }
+
+    /// Bind a view in an independent scope. Its dependencies remain named scans
+    /// so the caller can share one expansion across all references.
+    pub fn bind_view(
+        &self,
+        sql: &str,
+        provider: &dyn SchemaProvider,
+    ) -> exn::Result<SqlStatement, SqlError> {
+        let mut binder = SqlBinder::new(provider);
+        binder.statement_time = self.statement_time.clone();
+        binder.folded_relation = self.folded_relation.clone();
+        binder.bind_sql(sql)
+    }
+
+    /// A folded lookup depends on the absence of the exact spelling. Rebind
+    /// such views so their dependency identities are checked on every use.
+    pub fn view_plan_cacheable(&self) -> bool {
+        self.statement_time.get().is_none() && !self.folded_relation.get()
+    }
+
+    fn bind_sql(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
         self.bind_statement_inner(crate::syntax::parser::parse(sql)?, false)
             .map_err(|error| locate_error(sql, error))
     }

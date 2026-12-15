@@ -640,10 +640,10 @@ fn credit_windowed_pipeline_overlap_zero_disk_tight_inbox() {
     let nested_plan = overlap_ctx
         .physical_query_plan(&overlap_ctx.query_logical_plan(nested).unwrap())
         .unwrap();
-    let gather = goose_exec::PhysicalPlan::Exchange {
-        input: Box::new(nested_plan),
+    let gather = nested_plan.map_plan(|plan| goose_exec::PhysicalPlan::Exchange {
+        input: Box::new(plan),
         partitioning: goose_ir::Partitioning::Single,
-    };
+    });
     let (actual, nested_profile) = overlap_ctx.execute_physical(&gather).unwrap();
     let (expected, _) = run_sql_with_profile(&oracle, nested).unwrap();
     assert_eq!(
@@ -759,7 +759,9 @@ fn short_direct_exchange_retains_its_successful_input_after_observed_overrun() {
         };
         let budget = goose_vector::ScanByteBudget::tracked(None);
         let _scope = budget.enter();
-        let (rows, profile) = ctx.execute_physical(&plan).unwrap();
+        let (rows, profile) = ctx
+            .execute_physical(goose_dataframe::context::StatementPlan::standalone(&plan))
+            .unwrap();
         assert_eq!(
             sorted_canonical_rows(&rows),
             sorted_canonical_rows(&[batch.clone(), batch])

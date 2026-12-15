@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod v2;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -38,6 +41,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_sql::ContextStatement;
 use goose_vector::TableSource;
+pub use v2::workspace_limits;
 
 use super::SessionContext;
 use super::SqlOutput;
@@ -52,6 +56,7 @@ pub struct RuntimeContext {
     settings: BTreeMap<String, String>,
     stage_mode: Option<goose_ir::StageExecutionMode>,
     workspace: WorkspaceSpec,
+    v2: Option<Arc<v2::BoundWorkspace>>,
 }
 
 impl std::fmt::Debug for RuntimeContext {
@@ -68,7 +73,9 @@ impl std::fmt::Debug for RuntimeContext {
 
 impl RuntimeContext {
     pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, goose_io::IoError> {
-        self.workspace.read_limits()
+        let mut limits = self.workspace.read_limits()?;
+        limits.intersect(self.read_limits_v2());
+        Ok(limits)
     }
 
     pub fn mounts(&self) -> &MountRegistry {
@@ -95,12 +102,27 @@ impl RuntimeContext {
         self.settings.get(key).map(String::as_str)
     }
 
-    fn name_parts<'a>(
+    pub(super) fn name_parts<'a>(
         &'a self,
         name: &'a str,
     ) -> Option<(&'a MountSpec, Option<&'a str>, &'a str)> {
         if name.contains(['/', '\\', ':']) {
             return None;
+        }
+        // A directory namespace can span several child directories. Keep
+        // the full prefix so reads and implicit write locations agree.
+        if let Some((prefix, leaf)) = name.rsplit_once('.')
+            && let Some((first, namespace)) = prefix.split_once('.')
+        {
+            if let Some(mount) = self.mounts.resolve(first) {
+                if mount.kind == MountKind::Directory {
+                    return Some((mount, Some(namespace), leaf));
+                }
+            } else if let Some(mount) = self.mounts.resolve(self.database()?)
+                && mount.kind == MountKind::Directory
+            {
+                return Some((mount, Some(prefix), leaf));
+            }
         }
         self.qualified_name_parts(name.split('.'))
     }
@@ -129,6 +151,10 @@ impl RuntimeContext {
     }
 }
 
+pub(super) fn native_namespace(namespace: Option<&str>) -> bool {
+    namespace.is_none_or(|ns| matches!(ns, "main" | "default"))
+}
+
 pub(super) fn directory_table_id(namespace: Option<&str>, name: &str) -> TableIdentifier {
     TableIdentifier {
         namespace: namespace
@@ -153,11 +179,13 @@ impl SessionContext {
         self.runtime.clone()
     }
 
+    /// Install the snapshot's workspace sources. Independent registrations in this
+    /// session keep precedence over external tables with the same name.
     pub fn with_runtime_context(mut self, runtime: Arc<RuntimeContext>) -> Self {
         self.workspace_baseline = None;
-        self.config.stage_execution_mode = runtime.stage_mode.unwrap_or(self.base_stage_mode);
-        self.runtime = runtime;
-        self.clear_adhoc_sources();
+        if !Arc::ptr_eq(&self.runtime, &runtime) {
+            self.replace_runtime(runtime);
+        }
         self
     }
 
@@ -188,6 +216,16 @@ impl SessionContext {
         location: &str,
         restricted: bool,
     ) -> exn::Result<StorageCredentials, IoError> {
+        use goose_io::workspace_v2::TrustPosture;
+        match self.runtime.workspace_posture() {
+            Some(TrustPosture::UntrustedProject { .. }) if goose_io::is_remote_uri(location) => {
+                exn::bail!(IoError::access_denied("Projects may only read local files"));
+            }
+            Some(TrustPosture::RemoteUntrusted | TrustPosture::UntrustedProject { .. }) => {
+                return Ok(self.default_credentials());
+            }
+            _ => {}
+        }
         let credentials = self
             .runtime
             .secrets
@@ -324,7 +362,7 @@ impl SessionContext {
                 (Arc::new(source), location, StorageCredentials::default())
             }
             MountKind::Goose => {
-                if namespace.is_some_and(|ns| ns != "main" && ns != "default") {
+                if !native_namespace(namespace) {
                     return Ok(None);
                 }
                 let credentials = self.mount_credentials(mount, &mount.source)?;
@@ -398,6 +436,73 @@ impl SessionContext {
         }))
     }
 
+    pub(super) fn active_directory_namespace(&self, mount: &MountSpec) -> Option<&str> {
+        self.runtime.namespace().filter(|_| {
+            mount.kind == MountKind::Directory
+                && self.runtime.database() == Some(mount.alias.as_str())
+        })
+    }
+
+    pub(super) fn is_active_namespace_root(
+        &self,
+        mount: &MountSpec,
+        location: &str,
+    ) -> exn::Result<bool, IoError> {
+        let Some(namespace) = self.active_directory_namespace(mount) else {
+            return Ok(false);
+        };
+        let root = namespace_root(&mount.source, namespace)?;
+        Ok(location_within_directory(location, &root))
+    }
+
+    pub(super) fn read_only_mount_overlaps(&self, location: &str) -> exn::Result<bool, IoError> {
+        for mount in self.runtime.mounts().iter().filter(|mount| mount.read_only) {
+            if location_within_directory(&mount.source, location) {
+                return Ok(true);
+            }
+            #[cfg(unix)]
+            if mount.kind == MountKind::Goose
+                && let Some(identity) = local_file_identity(location)?
+                && local_file_identity(&mount.source)? == Some(identity)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Validate the physical destination even when lookup hid a namespace,
+    /// or a registration supplied a path under a different mount alias.
+    pub(super) fn validate_table_boundary(&self, location: &str) -> exn::Result<(), IoError> {
+        if self.sink_targets.values().any(|target| {
+            !goose_io::same_storage_location(location, &target.path)
+                && location_within_directory(location, &target.path)
+        }) {
+            exn::bail!(IoError::invalid_sql(
+                "Cannot modify a directory containing another table"
+            ));
+        }
+        for mount in self
+            .runtime
+            .mounts()
+            .iter()
+            .filter(|mount| mount.kind == MountKind::Directory)
+        {
+            if self.is_active_namespace_root(mount, location)?
+                || location_within_directory(location, &mount.source)
+            {
+                exn::bail!(IoError::invalid_sql(
+                    "Cannot modify a mount or active namespace root"
+                ));
+            }
+        }
+        // Remote inspection needs the per-table credentials selected for publication.
+        if !goose_io::is_remote_uri(location) {
+            goose_io::validate_dataset_ancestors(location, &self.default_credentials())?;
+        }
+        Ok(())
+    }
+
     fn open_directory_table(
         &self,
         mount: &MountSpec,
@@ -422,19 +527,46 @@ impl SessionContext {
             })
         };
         let root = namespace
-            .map(|ns| safe_child(&mount.source, ns))
+            .map(|ns| namespace_root(&mount.source, ns))
             .transpose()?;
         let location = safe_child(root.as_deref().unwrap_or(&mount.source), table)?;
+        let open_dataset = || -> exn::Result<Option<MountedTable>, IoError> {
+            if self.is_active_namespace_root(mount, &location)? {
+                return Ok(None);
+            }
+            if !goose_io::is_remote_uri(&location) {
+                check(&location)?;
+                let path = goose_io::local_path_from_location(&location)?;
+                if path.is_dir() && contains_child_tables(&path)? {
+                    return Ok(None);
+                }
+            }
+            let resolved = open(&location)?;
+            if let Some(parquet) = resolved
+                .source
+                .as_any()
+                .downcast_ref::<goose_io::ParquetTableSource>()
+                && goose_io::is_dedicated_dir_location(&location, parquet.keys())
+                && !goose_io::is_parquet_layout(&location, parquet.keys())?
+            {
+                return Ok(None);
+            }
+            Ok(Some(resolved))
+        };
         if !goose_io::is_remote_uri(&location) {
             self.location_policy().check_read_path(&location)?;
-            if goose_io::local_path_from_location(&location)?.exists() {
-                return open(&location).map(Some);
+            let path = goose_io::local_path_from_location(&location)?;
+            if path.exists()
+                && let Some(resolved) = open_dataset()?
+            {
+                return Ok(Some(resolved));
             }
         } else {
             // Opening a remote directory already discovers the schema and reads
             // the file footers. Keep that exact source for the rest of this bind.
-            match open(&location) {
-                Ok(resolved) => return Ok(Some(resolved)),
+            match open_dataset() {
+                Ok(Some(resolved)) => return Ok(Some(resolved)),
+                Ok(None) => {}
                 Err(err) if err.code == ErrorCode::TableNotFound => {}
                 Err(err) => return Err(err),
             }
@@ -467,10 +599,38 @@ impl SessionContext {
         Ok(None)
     }
 
+    // An independent registration can share a name or even a location with
+    // a mounted table. Deduplicate only readers of the same physical table.
+    pub(super) fn registration_matches_mount(
+        &self,
+        name: &str,
+        alias: &str,
+        resolved: &MountedTable,
+    ) -> bool {
+        let physical = resolved
+            .source
+            .as_any()
+            .downcast_ref::<goose_io::GooseTableSource>()
+            .map(|source| source.physical_table_name());
+        let matches = |target: &goose_sql::SinkTableTarget| {
+            goose_io::same_storage_location(&target.path, &resolved.location)
+                && target.options.goose_table.as_deref() == physical
+        };
+        self.sink_mount(name).as_deref() == Some(alias)
+            && self.registered_target(name).as_ref().is_some_and(matches)
+    }
+
+    pub(super) fn metadata_namespaces(
+        &self,
+        mount: &MountSpec,
+    ) -> impl Iterator<Item = Option<&str>> {
+        std::iter::once(None).chain(self.active_directory_namespace(mount).map(Some))
+    }
+
     pub(crate) fn catalog_metadata(&self) -> crate::CatalogMetadata {
         let _context = self.enter_context();
         let mut metadata = crate::CatalogMetadata::default();
-        let mut registered = self.catalog.clone();
+        let mut registered = self.registered_catalog();
         registered.retain(|name, _| self.visible_table(name));
         for mount in self
             .runtime
@@ -479,47 +639,57 @@ impl SessionContext {
             .filter(|m| self.visible_mount(m))
         {
             metadata.databases.push(mount.alias.clone());
-            let Ok(tables) = self.list_mounted_tables(&mount.alias, None) else {
-                continue;
-            };
-            for (table, namespace) in tables {
-                let namespace = (matches!(
-                    mount.kind,
-                    MountKind::IcebergRest | MountKind::IcebergDirectory
-                ) || namespace != "main")
-                    .then_some(namespace.as_str());
-                let mut parts = vec![mount.alias.clone()];
-                if let Some(ns) = namespace {
-                    parts.extend(ns.split('\x1f').map(str::to_owned));
-                }
-                parts.push(table.clone());
-                let full = parts.join(".");
-                let Ok(Some(resolved)) =
-                    self.inspect_mount_table(&mount.alias, namespace, &table, &full)
-                else {
+            let mut seen = BTreeSet::new();
+            for active in self.metadata_namespaces(mount) {
+                let Ok(tables) = self.list_mounted_tables(&mount.alias, active) else {
                     continue;
                 };
-                // A write through an active mount can also register its underlying
-                // table in the session. Retain independent TEMP and explicit-location tables.
-                for key in [&full, &table] {
-                    if self.sink_targets.get(key).is_some_and(|target| {
-                        target.path == resolved.location
-                            && target
-                                .options
-                                .goose_table
-                                .as_ref()
-                                .is_none_or(|t| t == &table)
-                    }) {
-                        registered.remove(key);
+                for (table, namespace) in tables {
+                    let namespace = (matches!(
+                        mount.kind,
+                        MountKind::IcebergRest | MountKind::IcebergDirectory
+                    ) || active.is_some()
+                        || namespace != "main")
+                        .then_some(namespace.as_str());
+                    let mut parts = vec![mount.alias.clone()];
+                    if let Some(ns) = namespace {
+                        let separator = if mount.kind == MountKind::Directory {
+                            '.'
+                        } else {
+                            '\x1f'
+                        };
+                        parts.extend(ns.split(separator).map(str::to_owned));
                     }
+                    parts.push(table.clone());
+                    let full = parts.join(".");
+                    let Ok(Some(resolved)) =
+                        self.inspect_mount_table(&mount.alias, namespace, &table, &full)
+                    else {
+                        continue;
+                    };
+                    let relative = parts[1..].join(".");
+                    for key in [&full, &relative, &table] {
+                        if self.registration_matches_mount(key, &mount.alias, &resolved) {
+                            registered.remove(key);
+                        }
+                    }
+                    if mount.kind == MountKind::Directory
+                        && let Some(path) = relative_location(&mount.source, &resolved.location)
+                        && !seen.insert(path)
+                    {
+                        continue;
+                    }
+                    metadata
+                        .tables
+                        .insert(parts, resolved.source.schema().clone());
                 }
-                metadata
-                    .tables
-                    .insert(parts, resolved.source.schema().clone());
             }
         }
         for (name, source) in registered {
             metadata.tables.insert(vec![name], source.schema().clone());
+        }
+        for (name, schema) in self.views().filter(|(name, _)| self.visible_table(name)) {
+            metadata.tables.insert(vec![name.clone()], schema.clone());
         }
         metadata
     }
@@ -567,7 +737,7 @@ impl SessionContext {
                 }
             }
             MountKind::Goose => {
-                if namespace.is_some_and(|ns| ns != "main" && ns != "default") {
+                if !native_namespace(namespace) {
                     return Ok(Vec::new());
                 }
                 for (name, _) in GooseDb::inspect_location(
@@ -581,7 +751,7 @@ impl SessionContext {
             }
             MountKind::Directory => {
                 let root = namespace
-                    .map(|ns| safe_child(&mount.source, ns))
+                    .map(|ns| namespace_root(&mount.source, ns))
                     .transpose()?;
                 let root = root.as_deref().unwrap_or(&mount.source);
                 self.location_policy().check_read_path(root)?;
@@ -614,6 +784,9 @@ impl SessionContext {
                             async move { store.list_entries(&root_owned, false).await },
                         )?
                     {
+                        if entry.is_dir && self.is_active_namespace_root(mount, &entry.uri)? {
+                            continue;
+                        }
                         if let Some(name) = entry.uri.trim_end_matches('/').rsplit('/').next() {
                             add(name, entry.is_dir);
                         }
@@ -630,6 +803,16 @@ impl SessionContext {
                         let file_type = entry
                             .file_type()
                             .map_err(|err| goose_io::local_access_error(&path, err))?;
+                        if entry.file_name().to_string_lossy().starts_with(['.', '_']) {
+                            continue;
+                        }
+                        if file_type.is_dir()
+                            && (self
+                                .is_active_namespace_root(mount, &entry.path().to_string_lossy())?
+                                || contains_child_tables(&entry.path())?)
+                        {
+                            continue;
+                        }
                         add(&entry.file_name().to_string_lossy(), file_type.is_dir());
                     }
                 }
@@ -766,7 +949,7 @@ impl SessionContext {
         statement: ContextStatement,
     ) -> exn::Result<SqlOutput, DataFrameError> {
         let _context = self.enter_context();
-        if self.read_only && !statement.allowed_read_only() {
+        if self.is_read_only() && !statement.allowed_read_only() {
             exn::bail!(DataFrameError::invalid_sql("Read-only SQL session"));
         }
         let schema = statement.result_schema();
@@ -883,25 +1066,36 @@ impl SessionContext {
             runtime.database = Some(db.to_owned());
             runtime.namespace = ns.map(str::to_owned);
         }
-        let previous = self.runtime.clone();
         runtime.stage_mode = spec
             .stage_execution_mode()
             .map_err(DataFrameError::from_io)?
             .or(runtime.stage_mode);
-        self.config.stage_execution_mode = runtime.stage_mode.unwrap_or(self.base_stage_mode);
         runtime.workspace = spec.clone();
-        self.runtime = Arc::new(runtime);
-        for mount in previous.mounts.iter() {
-            if self.runtime.mounts.get(&mount.alias) != Some(mount) {
-                self.unregister_sinks_at(|p| {
-                    goose_io::same_storage_location(&mount.source, p)
-                        || (mount.kind == MountKind::Directory
-                            && location_within_directory(&mount.source, p))
-                });
-            }
-        }
-        self.clear_adhoc_sources();
+        self.replace_runtime(Arc::new(runtime));
         Ok(())
+    }
+
+    fn retains_mount(&self, name: &str, runtime: &RuntimeContext) -> bool {
+        self.runtime.name_parts(name) == runtime.name_parts(name)
+    }
+
+    fn replace_runtime(&mut self, runtime: Arc<RuntimeContext>) {
+        self.flush_pending_tables();
+        // The same shared revision can expose different names under a new default.
+        self.inherited_revision = None;
+        self.remove_workspace_tables();
+        self.config.stage_execution_mode = runtime.stage_mode.unwrap_or(self.base_stage_mode);
+        let removed: Vec<_> = self
+            .mounted_sinks()
+            .filter(|name| !self.retains_mount(name, &runtime))
+            .cloned()
+            .collect();
+        for name in removed {
+            self.unregister_table(&name);
+        }
+        self.runtime = runtime;
+        self.install_workspace_tables();
+        self.clear_adhoc_sources();
     }
 
     pub(super) fn unregister_sinks_at(&mut self, matches: impl Fn(&str) -> bool) {
@@ -916,41 +1110,102 @@ impl SessionContext {
         }
     }
 
+    pub(super) fn is_workspace_relation(&self, name: &str) -> bool {
+        self.external_locations(name).is_some() || self.view_schema(name).is_some()
+    }
+
     /// Identifies the attached mount, optional namespace, and physical table name.
     pub fn runtime_mount_for_table<'a>(
         &'a self,
         name: &'a str,
     ) -> Option<(&'a MountSpec, Option<&'a str>, &'a str)> {
+        if self.is_workspace_relation(name) {
+            return None;
+        }
         self.runtime.name_parts(name)
     }
 }
 
+/// Path canonicalization does not collapse hard links to the same local file.
+#[cfg(unix)]
+pub(super) fn local_file_identity(location: &str) -> exn::Result<Option<(u64, u64)>, IoError> {
+    if goose_io::is_remote_uri(location) {
+        return Ok(None);
+    }
+    let path = goose_io::local_path_from_location(location)?;
+    match path.metadata() {
+        Ok(meta) if meta.is_file() => Ok(Some((meta.dev(), meta.ino()))),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(goose_io::local_access_error(&path, e).into()),
+    }
+}
+
 pub fn location_within_directory(root: &str, location: &str) -> bool {
+    relative_location(root, location).is_some()
+}
+
+pub(super) fn relative_location(root: &str, location: &str) -> Option<String> {
     match (
         goose_io::is_remote_uri(root),
         goose_io::is_remote_uri(location),
     ) {
         (true, true) => {
-            // Compare the keys the object store addresses, so a scheme alias, letter case,
-            // repeated slashes or percent-encoding cannot name a location outside the root.
             let canonical = |uri: &str| {
                 goose_io::canonicalize_remote_uri(uri).unwrap_or_else(|_| uri.to_owned())
             };
             let (root, location) = (canonical(root), canonical(location));
-            location
-                .strip_prefix(root.trim_end_matches('/'))
-                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+            let suffix = location.strip_prefix(root.trim_end_matches('/'))?;
+            if suffix.is_empty() {
+                Some(String::new())
+            } else {
+                suffix.strip_prefix('/').map(str::to_owned)
+            }
         }
         (false, false) => {
             let resolve = |location: &str| {
                 goose_io::local_path_from_location(location)
                     .and_then(|path| goose_io::LocalPathPolicy::resolve_path(&path))
+                    .ok()
             };
-            resolve(root)
-                .is_ok_and(|root| resolve(location).is_ok_and(|path| path.starts_with(root)))
+            let path = resolve(location)?;
+            let relative = path.strip_prefix(resolve(root)?).ok()?;
+            Some(
+                relative
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+            )
         }
-        _ => false,
+        _ => None,
     }
+}
+
+// Reject namespace directories before recursive discovery opens child table files.
+fn contains_child_tables(path: &Path) -> exn::Result<bool, IoError> {
+    let access_error = |err| goose_io::local_access_error(path, err);
+    for entry in std::fs::read_dir(path).map_err(access_error)? {
+        let entry = entry.map_err(access_error)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if goose_io::glob_hive::hidden_entry(&name) {
+            continue;
+        }
+        let dir = entry.file_type().map_err(access_error)?.is_dir();
+        if (dir
+            && !goose_io::hive_partition(&name)
+            && !matches!(name.as_ref(), "data" | "metadata"))
+            || (!dir && goose_io::goose_db::is_goose_location(&name))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn namespace_root(root: &str, namespace: &str) -> exn::Result<String, IoError> {
+    namespace
+        .split('.')
+        .try_fold(root.to_owned(), |parent, part| safe_child(&parent, part))
 }
 
 pub(super) fn safe_child(root: &str, child: &str) -> exn::Result<String, IoError> {

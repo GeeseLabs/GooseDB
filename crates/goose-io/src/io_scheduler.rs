@@ -29,7 +29,7 @@ pub(crate) enum ObjectIoPermit {
 pub(crate) struct HostTransfer {
     _slot: OwnedSemaphorePermit,
     weighted: WeightedIoPermit<'static>,
-    _read_limits: [Option<WeightedIoPermit<'static>>; 2],
+    _read_limits: [Vec<WeightedIoPermit<'static>>; 2],
 }
 
 impl ObjectIoPermit {
@@ -84,9 +84,9 @@ pub(crate) async fn acquire_wire(
     tenant: &TenantTag,
     estimate: u64,
     inherited: Option<&AdmittedRead>,
-    limits: &[Option<Arc<WeightedIoLimiter>>; 2],
+    limits: &[Option<Arc<goose_vector::ReadLimiter>>; 2],
 ) -> ObjectIoPermit {
-    let mut read_permits = [None, None];
+    let mut read_permits = [Vec::new(), Vec::new()];
     if limits.iter().any(Option::is_some) {
         // Avoid holding a wrapper's pre-granted host credit while waiting on a query cap.
         if let Some(parent) = inherited {
@@ -94,7 +94,7 @@ pub(crate) async fn acquire_wire(
         }
         for (permit, limit) in read_permits.iter_mut().zip(limits) {
             if let Some(limit) = limit {
-                *permit = Some(limit.acquire_owned(tenant, estimate).await);
+                *permit = limit.acquire_owned(tenant, estimate).await;
             }
         }
     }
@@ -129,7 +129,7 @@ async fn acquire_host(
     weighted.set_service(Some(estimate));
     ObjectIoPermit::Host(Some(HostTransfer {
         weighted,
-        _read_limits: [None, None],
+        _read_limits: Default::default(),
         _slot: slot,
     }))
 }
@@ -237,8 +237,11 @@ mod tests {
         let host = Arc::new(WeightedIoLimiter::new(3));
         let slots = Arc::new(Semaphore::new(3));
         let tag = TenantTag::default();
-        let query = Some(Arc::new(WeightedIoLimiter::new(2)));
-        let limited = [Some(Arc::new(WeightedIoLimiter::new(1))), query.clone()];
+        let query = Some(Arc::new(goose_vector::ReadLimiter::new(2)));
+        let limited = [
+            Some(Arc::new(goose_vector::ReadLimiter::new(1))),
+            query.clone(),
+        ];
         let other_store = [None, query];
         let unrestricted = [None, None];
         let first = acquire_wire(&host, &slots, &tag, 64, None, &limited).await;
@@ -258,8 +261,8 @@ mod tests {
         let host = Arc::new(WeightedIoLimiter::new(4));
         let slots = Arc::new(Semaphore::new(4));
         let tag = TenantTag::default();
-        let query = Arc::new(WeightedIoLimiter::new(2));
-        let bucket = Arc::new(WeightedIoLimiter::new(3));
+        let query = Arc::new(goose_vector::ReadLimiter::new(2));
+        let bucket = Arc::new(goose_vector::ReadLimiter::new(3));
         let limits = [Some(bucket.clone()), Some(query.clone())];
         let first = acquire_wire(&host, &slots, &tag, 1, None, &limits).await;
         let second = acquire_wire(&host, &slots, &tag, 1, None, &limits).await;

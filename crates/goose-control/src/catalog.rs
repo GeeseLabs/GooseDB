@@ -62,6 +62,7 @@ pub enum TableKind {
     Custom,
     Sample,
     Temp,
+    View,
 }
 
 impl TableKind {
@@ -78,6 +79,7 @@ impl TableKind {
             TableKind::Custom => "custom",
             TableKind::Sample => "sample",
             TableKind::Temp => "temp",
+            TableKind::View => "view",
         }
     }
 }
@@ -132,6 +134,9 @@ pub(crate) enum Registration {
 pub struct TableRecord {
     #[serde(skip)]
     pub(crate) registration: Registration,
+    // Workspace readers need their grants even when catalog refresh is disabled.
+    #[serde(skip)]
+    external_credentials: Option<StorageCredentials>,
     #[serde(skip)]
     pub(crate) sink_options: goose_ir::SinkOptions,
     #[serde(skip)]
@@ -208,6 +213,7 @@ impl TableRecord {
         Self {
             revision: goose_io::new_run_id(),
             registration,
+            external_credentials: None,
             sink_options: Default::default(),
             delegated_table: None,
             name,
@@ -344,6 +350,7 @@ impl TableRecord {
         Self {
             revision: String::new(),
             registration,
+            external_credentials: None,
             sink_options: Default::default(),
             name,
             kind,
@@ -390,7 +397,7 @@ impl TableRecord {
             | Registration::Text { credentials, .. }
             | Registration::Custom { credentials }
             | Registration::Goose { credentials } => credentials.clone(),
-            Registration::Other => Default::default(),
+            Registration::Other => self.external_credentials.clone().unwrap_or_default(),
         }
     }
 }
@@ -479,6 +486,7 @@ impl std::fmt::Debug for TableMaintenanceReport {
 #[derive(Clone)]
 pub(crate) struct RegistrationStamp {
     pub(crate) location: String,
+    explicit_location: bool,
     pub(crate) revision: String,
     pub(crate) registration: Registration,
 }
@@ -490,11 +498,31 @@ pub(crate) struct CatalogState {
 }
 
 impl CatalogState {
+    fn import_sources(&mut self, staged: &ControlCatalog, records: Vec<TableRecord>) {
+        let src = staged.state.read();
+        for mut record in records {
+            // Storage metadata does not encode SQL LOCATION. A refresh of
+            // the same path retains its binding even if it has a mount alias.
+            record.sink_options.explicit_location |=
+                self.registrations.get(&record.name).is_some_and(|stamp| {
+                    stamp.explicit_location
+                        && goose_io::same_storage_location(&stamp.location, &record.location)
+                });
+            self.session.import_refreshed_table(
+                &record.name,
+                &src.session,
+                record.sink_options.explicit_location,
+            );
+            self.remember_registration(&record);
+        }
+    }
+
     fn remember_registration(&mut self, record: &TableRecord) {
         self.registrations.insert(
             record.name.clone(),
             RegistrationStamp {
                 location: record.location.clone(),
+                explicit_location: record.sink_options.explicit_location,
                 revision: record.revision.clone(),
                 registration: record.registration.clone(),
             },
@@ -502,13 +530,23 @@ impl CatalogState {
     }
 
     pub(crate) fn table_record(&self, name: &str) -> Option<TableRecord> {
+        if let Some(schema) = self.session.view_schema(name) {
+            return Some(TableRecord::new(
+                name.into(),
+                TableKind::View,
+                String::new(),
+                vec![],
+                Registration::Other,
+                schema,
+            ));
+        }
         let (name, source) = self.session.catalog().get_key_value(name)?;
         let stamp = self.registrations.get(name);
         let target = self.session.sink_target(name);
         let location = if let Some(stamp) = stamp {
             stamp.location.clone()
-        } else if let Some(target) = &target {
-            target.path.clone()
+        } else if let Some(path) = self.session.registered_table_location(name) {
+            path.to_owned()
         } else if let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() {
             iceberg.table_location().to_owned()
         } else {
@@ -519,6 +557,11 @@ impl CatalogState {
             .with_location_policy(self.session.location_policy().clone());
         let mut record =
             TableRecord::from_source(name.clone(), location, source.as_ref(), credentials.clone());
+        if self.session.external_locations(name).is_some() {
+            record.registration = Registration::Other;
+            record.external_credentials = Some(credentials);
+            return Some(record);
+        }
         if let Some(stamp) = stamp {
             record.revision.clone_from(&stamp.revision);
             record.registration.clone_from(&stamp.registration);
@@ -547,6 +590,7 @@ impl CatalogState {
         self.session
             .catalog()
             .keys()
+            .chain(self.session.views().map(|(name, _)| name))
             .filter_map(|name| self.table_record(name).map(|record| (name.clone(), record)))
             .collect()
     }
@@ -706,15 +750,43 @@ impl ControlCatalog {
         self.state.read().session.clear_adhoc_sources();
     }
 
-    pub(crate) fn sync_adhoc_epoch(&self, epoch: u64) {
-        if self.state.read().adhoc_epoch == epoch {
-            return;
+    pub(crate) fn sync_adhoc_epoch(
+        &self,
+        epoch: u64,
+        history: &RwLock<goose_dataframe::context::StorageRevisions>,
+    ) -> exn::Result<(), ControlError> {
+        let cursor = self.state.read().adhoc_epoch;
+        if cursor >= epoch {
+            return Ok(());
         }
+        let staged = Self::from_session(self.read_session().registration_context());
+        let changes = self.refresh_goose_readers(
+            &staged,
+            |location| {
+                history.read().changed_since(cursor, |path| {
+                    goose_io::same_storage_location(path, location)
+                })
+            },
+            None,
+        )?;
+        self.install_storage_changes(&staged, changes, epoch);
+        Ok(())
+    }
+
+    pub(crate) fn install_storage_changes(
+        &self,
+        staged: &Self,
+        changes: crate::catalog_refresh::StorageChanges,
+        epoch: u64,
+    ) {
         let mut state = self.state.write();
-        if state.adhoc_epoch != epoch {
-            state.session.clear_adhoc_sources();
-            state.adhoc_epoch = epoch;
+        for name in changes.removed {
+            state.session.unregister_table(&name);
+            state.registrations.remove(&name);
         }
+        state.session.clear_adhoc_sources();
+        state.import_sources(staged, changes.records);
+        state.adhoc_epoch = epoch;
     }
 
     pub fn set_default_storage_credentials(
@@ -763,14 +835,8 @@ impl ControlCatalog {
         self.state.read().session.config().clone()
     }
 
-    pub(crate) fn install_refreshed_sources(&self, staged: &Self, records: &[TableRecord]) {
-        let mut dst = self.state.write();
-        let src = staged.state.read();
-        for r in records {
-            let n = &r.name;
-            dst.session.import_session_table(n, &src.session);
-            dst.remember_registration(r);
-        }
+    pub(crate) fn install_refreshed_sources(&self, staged: &Self, records: Vec<TableRecord>) {
+        self.state.write().import_sources(staged, records);
     }
 
     pub fn list_tables(&self) -> Vec<TableRecord> {
@@ -929,8 +995,9 @@ impl ControlPlane {
             control.authorize_table(TableAccess::Show, name, alias, Some(&record.location))?;
             return Ok(ResolvedCatalogTable {
                 source: state.session.catalog().get(&record.name).cloned(),
+                read_only: record.kind == TableKind::View
+                    || state.session.external_locations(name).is_some(),
                 record,
-                read_only: false,
             });
         }
         let mut session = state.session.fork();

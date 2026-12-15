@@ -269,19 +269,49 @@ async fn results(
 }
 
 pub(super) fn validate_workspace(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
-    let Ok(value) = serde_json::from_slice::<Value>(&req.body) else {
+    let Ok(value) = serde_json::from_slice::<&serde_json::value::RawValue>(&req.body) else {
         return error(400, "Expected workspace text or object");
     };
-    let dsl = value.as_str().map(str::to_owned);
+    let dsl = serde_json::from_str::<String>(value.get()).ok();
     match crate::jobs::parse_remote_workspace(value) {
         Ok(spec) => {
-            if let Err(err) = control.authorize_workspace(&spec) {
+            if let Err(err) = spec.authorize(control) {
                 return HttpOut::error(&err);
             }
+            let overlay = control.session_overlay();
+            let session = overlay.catalog.read_session();
+            let mut mode = session.config().stage_execution_mode.as_str();
+            let declarations = match &spec {
+                crate::jobs::RemoteWorkspace::Legacy(spec) => {
+                    match spec.stage_execution_mode() {
+                        Ok(Some(submitted)) => mode = submitted.as_str(),
+                        Ok(None) => {}
+                        Err(error) => return HttpOut::error(&ControlError::from_io(error)),
+                    }
+                    spec.mounts.len() + spec.secrets.len()
+                }
+                crate::jobs::RemoteWorkspace::V2(spec) => {
+                    if let Err(error) = session.validate_workspace_v2(
+                        spec,
+                        &goose_io::workspace_v2::TrustPosture::RemoteUntrusted,
+                    ) {
+                        return HttpOut::error(&ControlError::from_dataframe(error));
+                    }
+                    mode = spec
+                        .defaults
+                        .stage_execution_mode
+                        .as_deref()
+                        .unwrap_or(mode);
+                    spec.catalogs.len() + spec.auth.len() + spec.tables.len() + spec.views.len()
+                }
+            };
             let mut body = serde_json::json!({
-                "declarations": spec.mounts.len() + spec.secrets.len(),
-                "default_stage_execution_mode": control.catalog.read_session().config().stage_execution_mode.as_str(),
+                "declarations": declarations,
+                "default_stage_execution_mode": mode,
             });
+            if let crate::jobs::RemoteWorkspace::V2(spec) = &spec {
+                body["digest"] = json!(spec.canonical_digest());
+            }
             if let Some(source) = dsl
                 && let Ok(inspection) = goose_io::workspace::document::Document::inspect(
                     &source,
@@ -311,15 +341,12 @@ pub(super) async fn route(
     if path.is_empty() {
         match req.method.as_str() {
             "POST" => {
-                let mut q: JobRequest = match serde_json::from_slice(&req.body) {
+                let Ok(wire) = serde_json::from_slice::<crate::jobs::JobEnvelope>(&req.body) else {
+                    return error(400, "Invalid job request");
+                };
+                let mut q = match JobRequest::try_from(wire) {
                     Ok(q) => q,
-                    Err(reason) => {
-                        let details = reason.to_string();
-                        if let Some(detail) = details.strip_prefix("Invalid workspace: ") {
-                            return error(400, detail);
-                        }
-                        return error(400, "Invalid job request");
-                    }
+                    Err(e) => return HttpOut::error(&e),
                 };
                 if wrong_coordinator && !q.inputs.is_empty() {
                     return error(409, "Job inputs belong to another coordinator");

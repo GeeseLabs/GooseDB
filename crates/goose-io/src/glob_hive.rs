@@ -36,7 +36,12 @@ use crate::opendal_store::redact_uri;
 use crate::stats::ColumnStats;
 use crate::stats::can_prune_with_filters;
 
-const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
+pub(crate) const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
+
+/// Entries skipped during recursive dataset discovery, including staging paths.
+pub fn hidden_entry(name: &str) -> bool {
+    name.starts_with(['.', '_']) && name != HIVE_DEFAULT_PARTITION
+}
 
 /// One concrete file URI/path produced by glob or directory expansion, paired with the scan root
 /// used to extract relative `key=value` Hive partition directory segments.
@@ -499,7 +504,7 @@ where
                     let Some(rel) = entry.uri.strip_prefix(&prefix) else {
                         continue;
                     };
-                    if rel.split('/').any(|seg| seg.starts_with('.')) {
+                    if rel.split('/').any(hidden_entry) {
                         continue;
                     }
                     if glob_matches(&rel_pat, rel) {
@@ -551,7 +556,7 @@ where
                             continue;
                         }
                         if let Some(rel) = entry.uri.strip_prefix(&prefix)
-                            && rel.split('/').any(|seg| seg.starts_with('.'))
+                            && rel.split('/').any(hidden_entry)
                         {
                             continue;
                         }
@@ -660,7 +665,7 @@ fn collect_local_glob_matches(
     for entry in entries {
         let entry = entry.map_err(|e| crate::local_access_error(dir, e))?;
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
+        if hidden_entry(&name.to_string_lossy()) {
             continue;
         }
         let path = entry.path();
@@ -697,7 +702,7 @@ where
     for entry in entries {
         let entry = entry.map_err(|e| crate::local_access_error(dir, e))?;
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
+        if hidden_entry(&name.to_string_lossy()) {
             continue;
         }
         let path = entry.path();
@@ -771,7 +776,7 @@ pub fn discover_hive_partitions(
                 continue;
             };
             let key_decoded = crate::percent::decode_lossy(raw_k);
-            if key_decoded.is_empty() || key_decoded.starts_with('.') {
+            if key_decoded.is_empty() || hidden_entry(&key_decoded) {
                 continue;
             }
             let lower = key_decoded.to_ascii_lowercase();

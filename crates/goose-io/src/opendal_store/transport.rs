@@ -67,7 +67,7 @@ pub(super) struct ScheduledTransport {
     tenant: TenantTag,
     metrics: Arc<crate::ObjectStoreMetrics>,
     wire_reads: Arc<crate::object_store::WireReads>,
-    read_limits: [Option<Arc<WeightedIoLimiter>>; 2],
+    read_limits: [Option<Arc<goose_vector::ReadLimiter>>; 2],
     expiry: Option<i64>,
     inherited: Option<Arc<AdmittedRead>>,
     wait: Mutex<Option<RetryWindow>>,

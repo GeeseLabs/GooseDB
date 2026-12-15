@@ -33,6 +33,7 @@ use std::time::UNIX_EPOCH;
 use goose_io::IcebergTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
+#[cfg(test)]
 use goose_io::workspace::WorkspaceSpec;
 use serde::Deserialize;
 use serde::Serialize;
@@ -170,7 +171,7 @@ struct PutNotebookBody {
 #[derive(Deserialize)]
 struct CheckVersionsBody {
     #[serde(default)]
-    workspace: Option<serde_json::Value>,
+    workspace: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     versions: Vec<SourceVersionDto>,
 }
@@ -445,39 +446,26 @@ fn version_for_source(
     }
 }
 
-/// Collects data-source version fingerprints for non-cell-input tables referenced by `sql`.
+/// Fingerprint non-input tables from all bound statements before optimization.
 pub(crate) fn collect_source_versions(
     control: &ControlPlane,
-    sql: &str,
+    referenced_tables: &[String],
     exclude_aliases: &BTreeSet<String>,
 ) -> Vec<SourceVersionDto> {
     let excluded: BTreeSet<String> = exclude_aliases
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    let mut table_names = BTreeSet::new();
-    for statement in goose_sql::split_sql_statements(sql) {
-        for name in control.query_source_names(&statement) {
-            if !excluded.contains(&name.to_ascii_lowercase()) {
-                table_names.insert(name);
-            }
-        }
-    }
+    let table_names: BTreeSet<_> = referenced_tables
+        .iter()
+        .filter(|name| !excluded.contains(&name.to_ascii_lowercase()))
+        .cloned()
+        .collect();
 
     // Snapshot the sources, then stat and hash them without holding the catalog lock.
     let resolved: Vec<_> = {
         let state = control.catalog.read_state();
         let effective = state.session.effective_catalog();
-        if table_names.is_empty() {
-            for name in effective.keys() {
-                if excluded.contains(&name.to_ascii_lowercase()) {
-                    continue;
-                }
-                if sql_mentions_ident(sql, name) {
-                    table_names.insert(name.clone());
-                }
-            }
-        }
         table_names
             .into_iter()
             .filter(|name| {
@@ -526,42 +514,19 @@ pub(crate) fn collect_source_versions(
     out
 }
 
-fn sql_mentions_ident(sql: &str, name: &str) -> bool {
-    let lower_sql = sql.to_ascii_lowercase();
-    let leaf = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
-    if leaf.is_empty() {
-        return false;
-    }
-    let bytes = lower_sql.as_bytes();
-    let needle = leaf.as_bytes();
-    let mut start = 0;
-    while let Some(pos) = lower_sql[start..].find(&leaf) {
-        let abs = start + pos;
-        let left_ok =
-            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        let end = abs + needle.len();
-        let right_ok =
-            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    false
-}
-
 /// Checks recorded source versions against live server-known catalog/workspace sources.
 /// Never trusts client-supplied `location` paths.
 /// Stops between tables once `cancel` is set or the current inspection deadline expires.
 pub(crate) fn check_source_versions(
     control: &ControlPlane,
-    workspace: Option<&WorkspaceSpec>,
+    workspace: Option<&crate::jobs::RemoteWorkspace>,
     previous: &[SourceVersionDto],
     cancel: &AtomicBool,
 ) -> exn::Result<Vec<SourceVersionDriftDto>, ControlError> {
     let probe = control.session_overlay();
     if let Some(spec) = workspace {
-        probe.apply_workspace(spec, goose_io::workspace::WorkspacePosture::RemoteUntrusted)?;
+        spec.authorize(&probe)?;
+        spec.apply(&probe)?;
     }
 
     let mut drifts = Vec::new();
@@ -884,7 +849,7 @@ pub(crate) async fn route(
             return HttpOut::error(&e);
         }
         let spec = match body.workspace {
-            Some(val) => match crate::jobs::parse_remote_workspace(val) {
+            Some(val) => match crate::jobs::parse_remote_workspace(&val) {
                 Ok(s) => Some(s),
                 Err(e) => return HttpOut::error(&e),
             },
@@ -1034,3 +999,7 @@ pub(crate) async fn route(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/it/common/mock_s3.rs"]
+pub mod mock_s3;

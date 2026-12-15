@@ -241,3 +241,21 @@ fn queued_publishers_reacquire_the_current_inode() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     std::fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn commit_rechecks_enclosing_table_after_sink_preparation() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("data/snapshot");
+    let config = SinkConfig::new(&target);
+    let schema = Schema::new(vec![goose_ir::Field::new("id", DataType::Int64, false)]);
+    prepare_remote_sink(&config, &schema).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let part = target.join("part.parquet");
+    std::fs::write(&part, b"preserve").unwrap();
+    let metadata = root.path().join("metadata");
+    std::fs::create_dir(&metadata).unwrap();
+    std::fs::write(metadata.join("v1.metadata.json"), b"{}").unwrap();
+    let error = commit_sink(&config, &schema, Vec::new()).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(std::fs::read(part).unwrap(), b"preserve");
+}

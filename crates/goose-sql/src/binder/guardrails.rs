@@ -63,7 +63,7 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
 }
 
 #[stacksafe::stacksafe]
-fn is_read_only_query(query: &Query) -> bool {
+pub(super) fn is_read_only_query(query: &Query) -> bool {
     query.with.as_ref().is_none_or(|with| {
         with.cte_tables
             .iter()

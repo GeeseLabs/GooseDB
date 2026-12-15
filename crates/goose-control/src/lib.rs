@@ -239,6 +239,9 @@ pub struct ExplainResponse {
 
 #[derive(Debug, Clone)]
 pub struct QueryExecutionResponse {
+    // Executed statements supply bound inputs, including an empty list for constants
+    // and catalog listings. Responses reconstructed from job history may omit them.
+    pub(crate) referenced_tables: Option<Vec<String>>,
     pub(crate) committed: bool,
     pub query_id: String,
     pub routing_mode: RoutingMode,
@@ -265,6 +268,7 @@ pub struct QueryExecutionResponse {
 impl QueryExecutionResponse {
     fn empty(query_id: &str, routing_mode: RoutingMode, wall_ms: f64) -> Self {
         Self {
+            referenced_tables: None,
             committed: false,
             query_id: query_id.into(),
             routing_mode,
@@ -358,6 +362,8 @@ pub struct ControlPlane {
 
 #[derive(Default)]
 struct CatalogGate {
+    // Shared by every overlay. Publish destination revisions under the snapshot gate.
+    storage: parking_lot::RwLock<goose_dataframe::context::StorageRevisions>,
     // Serialize binding and execution of mutations while staged output is private.
     writer: parking_lot::Mutex<()>,
     // Readers hold a consistent view across storage publication and catalog refresh.
@@ -674,17 +680,29 @@ impl ControlPlane {
         })
     }
 
-    pub(crate) fn sync_adhoc_epoch(&self) {
-        self.catalog.sync_adhoc_epoch(
-            self.adhoc_write_epoch
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
+    // Call under the reader or writer gate so no publication can race binding.
+    fn sync_adhoc_epoch(&self) -> exn::Result<(), ControlError> {
+        let epoch = self
+            .adhoc_write_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.catalog
+            .sync_adhoc_epoch(epoch, &self.catalog_update.storage)
     }
 
-    pub(crate) fn invalidate_adhoc_epoch(&self) {
+    fn invalidate_adhoc_epoch(&self) {
+        self.publish_storage_changes(std::iter::empty());
+    }
+
+    fn publish_storage_changes(&self, paths: impl IntoIterator<Item = String>) {
         self.catalog.clear_adhoc_sources();
-        self.adhoc_write_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let mut history = self.catalog_update.storage.write();
+        let epoch = self
+            .adhoc_write_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release)
+            + 1;
+        for path in paths {
+            history.record(path, epoch);
+        }
     }
 
     /// Creates an isolated SQL session using the current operator baseline.
@@ -750,7 +768,7 @@ impl ControlPlane {
         limits.intersect(
             self.catalog
                 .read_session()
-                .workspace()
+                .runtime_context()
                 .read_limits()
                 .map_err(ControlError::from_io)?,
         );
@@ -856,6 +874,30 @@ impl ControlPlane {
             None
         };
         Limits(deadline, budget)
+    }
+
+    fn apply_remote_workspace_v2(
+        &self,
+        spec: &goose_io::workspace_v2::WorkspaceSpec,
+    ) -> exn::Result<(), ControlError> {
+        self.authorize_workspace_override()?;
+        if !self.principal.scopes.contains("query:read")
+            && (!spec.tables.is_empty() || !spec.views.is_empty())
+        {
+            exn::bail!(ControlError::access_denied(
+                "Binding workspace relations requires query:read"
+            ));
+        }
+        let mut state = self.catalog.write_state();
+        for (name, table) in &spec.tables {
+            for uri in table.uri.as_ref() {
+                self.check_resource(&state.session, name, None, uri, TableAccess::Select)?;
+            }
+        }
+        state
+            .session
+            .apply_workspace_v2(spec, goose_io::workspace_v2::TrustPosture::RemoteUntrusted)
+            .map_err(ControlError::from_dataframe)
     }
 
     pub fn apply_workspace(

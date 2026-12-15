@@ -28,7 +28,6 @@ use super::SinkConfig;
 use super::SinkFormat;
 use super::SinkWriteMode;
 use super::StagedDataFile;
-use super::text::text_sink_matches_extension;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
 use crate::error::IoError;
@@ -49,6 +48,20 @@ pub fn new_run_id() -> String {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     format!("{:x}-{:x}-{}", std::process::id(), nanos, seq)
+}
+
+/// Check the canonical representation produced by `new_run_id`. Caller-supplied
+/// staging IDs can be more permissive and do not establish dataset ownership.
+pub(crate) fn is_generated_run_id(id: &str) -> bool {
+    let Some((pid, rest)) = id.split_once('-') else {
+        return false;
+    };
+    let Some((nanos, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    u32::from_str_radix(pid, 16).is_ok_and(|n| format!("{n:x}") == pid)
+        && u64::from_str_radix(nanos, 16).is_ok_and(|n| format!("{n:x}") == nanos)
+        && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
 }
 
 pub fn validate_sink_run_id(run_id: &str) -> exn::Result<(), IoError> {
@@ -158,6 +171,13 @@ fn lock_entry_matches(_file: &File, _path: &Path) -> std::io::Result<bool> {
         std::io::ErrorKind::Unsupported,
         "Sink lock identity is unavailable",
     ))
+}
+
+/// Recheck the resolved destination after acquiring the publication lock.
+pub(super) fn lock_dataset_target(config: &SinkConfig) -> exn::Result<SinkTargetLock, IoError> {
+    let guard = lock_sink_target(&config.target_path)?;
+    config.validate_dataset_target(&config.target_location())?;
+    Ok(guard)
 }
 
 pub(crate) fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
@@ -483,7 +503,7 @@ pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::R
         Err(error) => return Err(crate::local_access_error(&target, error).into()),
     }
     let custom = config.resolve_custom_driver()?;
-    let mut dirs = vec![target];
+    let mut dirs = vec![target.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in
             crate::local_io::read_dir(&dir).map_err(|e| crate::local_access_error(&dir, e))?
@@ -494,12 +514,17 @@ pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::R
                 .file_type()
                 .map_err(|e| crate::local_access_error(&path, e))?;
             let name = entry.file_name();
-            let name = name.to_str().unwrap_or("");
-            if kind.is_dir()
-                && name
-                    .split_once('=')
-                    .is_some_and(|(key, _)| !key.is_empty() && !key.starts_with('.'))
-            {
+            let unrelated = || {
+                IoError::cas_conflict(format!(
+                    "Cannot overwrite dataset directory containing '{}'",
+                    path.display()
+                ))
+            };
+            let name = name
+                .to_str()
+                .filter(|name| !crate::glob_hive::hidden_entry(name))
+                .ok_or_else(unrelated)?;
+            if kind.is_dir() && crate::location::dataset::hive_partition(name) {
                 dirs.push(path);
                 continue;
             }
@@ -511,18 +536,15 @@ pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::R
                             .iter()
                             .any(|ext| e.eq_ignore_ascii_case(ext))
                 })
-            } else if config.format == SinkFormat::Parquet {
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
             } else {
-                text_sink_matches_extension(name, config.format)
+                crate::location::dataset::dataset_file(
+                    name,
+                    dir != target,
+                    config.part_file_extension(),
+                )
             };
             if !kind.is_file() || !matching {
-                exn::bail!(IoError::cas_conflict(format!(
-                    "Cannot overwrite dataset directory containing '{}'",
-                    path.display()
-                )));
+                exn::bail!(unrelated());
             }
         }
     }
@@ -626,7 +648,7 @@ pub fn commit_custom_single_file(
             .credentials
             .location_policy()
             .check_contained_write_path(&owned.target_path)?;
-        let _lock = lock_sink_target(&owned.target_path)?;
+        let _lock = lock_dataset_target(&owned)?;
         return commit_local_single_file(&owned, files, label, |path| {
             let bytes = write_empty()?;
             crate::local_io::AdmittedFile::write_file(path, &bytes)
@@ -736,7 +758,7 @@ pub fn commit_custom_local_directory(
         .credentials
         .location_policy()
         .check_contained_write_path(&local.target_path)?;
-    let _lock = lock_sink_target(&local.target_path)?;
+    let _lock = lock_dataset_target(&local)?;
     if local.write_mode == SinkWriteMode::ErrorIfExists && local.target_path.exists() {
         exn::bail!(IoError::cas_conflict("Custom sink target already exists"));
     }

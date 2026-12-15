@@ -627,6 +627,11 @@ impl CustomMorsel for GooseMorsel {
 }
 
 impl GooseTableSource {
+    /// The table stored in the database, independent of its registration name.
+    pub fn physical_table_name(&self) -> &str {
+        &self.table_name
+    }
+
     /// The settings persisted for future appends and compaction.
     pub fn write_options(&self) -> &GooseWriteOptions {
         &self.write_options

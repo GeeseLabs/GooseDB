@@ -254,7 +254,7 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
     )
     .await;
     let credentials = StorageCredentials::from_properties(
-        format!("s3://{BUCKET}/lake"),
+        format!("s3://{BUCKET}"),
         HashMap::from([
             ("s3.access-key-id".into(), EXPECTED_AK.into()),
             ("s3.secret-access-key".into(), EXPECTED_SK.into()),
@@ -331,18 +331,30 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
             );
 
             let dir = format!("s3://{BUCKET}/lake/dataset-{ext}");
-            let old = format!("lake/dataset-{ext}/old.{ext}");
-            state
-                .objects
-                .write()
-                .unwrap()
-                .insert(old.clone(), b"prior data".to_vec());
-            state.deny_delete.write().unwrap().insert(old.clone());
             let config = SinkConfig {
                 format,
                 credentials: credentials.clone(),
                 ..SinkConfig::new(&dir)
             };
+            {
+                let foreign = format!("lake/dataset-{ext}/old.{ext}");
+                state.insert(&foreign, b"prior data".to_vec());
+                for table_name in [Some("events".into()), None] {
+                    let target = SinkConfig {
+                        table_name,
+                        ..config.clone()
+                    };
+                    let error = commit_sink(&target, &schema, Vec::new()).unwrap_err();
+                    assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+                    assert!(!goose_vector::IoError::sink_output_published(&error));
+                    assert_eq!(state.objects.read().unwrap()[&foreign], b"prior data");
+                }
+                state.objects.write().unwrap().remove(&foreign);
+            }
+            let run = goose_io::new_run_id();
+            let old = format!("lake/dataset-{ext}/part-{run}-w0-d0-00000.{ext}");
+            state.insert(&old, b"prior data".to_vec());
+            state.deny_delete.write().unwrap().insert(old.clone());
             let err = commit_sink(&config, &schema, Vec::new()).unwrap_err();
             assert!(goose_vector::IoError::sink_output_published(&err));
             assert_eq!(err.code, goose_ir::ErrorCode::AuthRequired);

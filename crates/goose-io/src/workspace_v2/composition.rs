@@ -262,6 +262,8 @@ impl WorkspaceLimits {
 }
 
 fn patch<T: Serialize + DeserializeOwned>(
+    profile: &str,
+    section: &str,
     resources: &mut BTreeMap<String, T>,
     changes: BTreeMap<String, ResourcePatch>,
     allow_auth_clear: fn(&Map<String, Value>) -> bool,
@@ -288,7 +290,9 @@ fn patch<T: Serialize + DeserializeOwned>(
         if allow_auth_clear(&base) && base.get("auth").is_some_and(|auth| auth == "none") {
             base.remove("auth");
         }
-        resources.insert(name, codec::decode(Value::Object(base))?);
+        let resource =
+            codec::decode_at(Value::Object(base), &["profiles", profile, section, &name])?;
+        resources.insert(name, resource);
     }
     Ok(())
 }
@@ -330,12 +334,16 @@ impl WorkspaceSpec {
             })?;
             self.defaults.overlay(overlay.defaults);
             self.limits.overlay(overlay.limits);
-            patch(&mut self.auth, overlay.auth, |_| false)?;
-            patch(&mut self.catalogs, overlay.catalogs, |obj| {
-                obj.get("type").and_then(Value::as_str) != Some("sample")
-            })?;
-            patch(&mut self.tables, overlay.tables, |_| true)?;
-            patch(&mut self.views, overlay.views, |_| false)?;
+            patch(name, "auth", &mut self.auth, overlay.auth, |_| false)?;
+            patch(
+                name,
+                "catalogs",
+                &mut self.catalogs,
+                overlay.catalogs,
+                |obj| obj.get("type").and_then(Value::as_str) != Some("sample"),
+            )?;
+            patch(name, "tables", &mut self.tables, overlay.tables, |_| true)?;
+            patch(name, "views", &mut self.views, overlay.views, |_| false)?;
         }
         Ok(self)
     }

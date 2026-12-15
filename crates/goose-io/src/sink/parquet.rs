@@ -57,7 +57,7 @@ fn collect_parquet_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> exn::Result<
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
+        if crate::glob_hive::hidden_entry(&name_str) {
             continue;
         }
         let file_type = entry.file_type().map_err(|e| {

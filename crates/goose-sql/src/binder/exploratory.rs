@@ -47,7 +47,7 @@ use crate::syntax::exploratory::Exploratory;
 const PIVOT_MAX_VALUES: usize = 1024;
 #[derive(Debug, Clone)]
 pub struct DynamicPivot {
-    input: LogicalPlan,
+    pub(super) input: LogicalPlan,
     on: Expr,
     aggregate: Expr,
     groups: Vec<Expr>,
@@ -244,6 +244,7 @@ impl SqlBinder<'_> {
                 body: Box::new(plan),
             };
         }
+        self.provider.expand_views(&mut plan, self)?;
         Ok(self
             .provider
             .discover_pivot_values(plan)?

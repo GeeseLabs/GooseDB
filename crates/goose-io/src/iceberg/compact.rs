@@ -34,6 +34,7 @@ pub use execute::execute_managed_compaction_group;
 use goose_ir::ScalarValue;
 pub use maintenance::expire_snapshots;
 pub use maintenance::expire_snapshots_location;
+pub(crate) use maintenance::purge_files;
 pub use maintenance::remove_orphan_files;
 pub use maintenance::remove_orphan_files_location;
 pub use plan::plan_data_compaction;

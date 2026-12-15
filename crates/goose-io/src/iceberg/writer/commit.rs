@@ -219,7 +219,7 @@ impl IcebergTableWriter {
             let bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
             // Publication may succeed before its response is lost.
             artifacts.paths.clear();
-            catalog.publish(&commit_id, bytes)?;
+            catalog.publish(&commit_id, next_ver, bytes)?;
         } else {
             write_metadata_and_hint(&meta_dir, next_ver, &metadata, prior_log)?;
             artifacts.paths.clear();

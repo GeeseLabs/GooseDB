@@ -4,6 +4,45 @@ Declare catalog mounts, scoped credentials, default namespaces, and session sett
 
 > **Tip:** Looking for copy-paste cloud storage and catalog recipes? See [Data Sources & Catalogs](../guide/data-sources.md) for S3, GCS, Cloudflare R2, Alibaba Cloud OSS, and Apache Iceberg configurations.
 
+## Workspace views in version 2
+
+Each entry under `views` defines a named relation with a single read-only SQL query. Use a query such as `SELECT` or `WITH`. A procedure call such as `CALL tpch(1)` cannot define a view. A pivot in a view requires an explicit list of values so validation and preview can determine the columns without running a discovery query.
+
+```yaml
+version: 2
+views:
+  stamp:
+    sql: SELECT CURRENT_TIMESTAMP AS observed_at
+  report:
+    sql: SELECT observed_at, CURRENT_DATE AS observed_on FROM stamp
+```
+
+Direct and nested views share the timestamp of the statement that reads them. Dates use UTC. SQL diagnostics identify the declaration by its path, such as `views.report.sql`. Line and column numbers refer to that view's SQL text. A malformed field in a selected profile includes the profile name, as in `profiles.prod.views.report.sql`.
+
+Validation and application reject a view name that conflicts with a table the session will retain. A session checks the current shared catalog before applying a workspace. If a session registers a table after applying the workspace, the table shadows the view in queries and metadata until the session unregisters it. The same precedence applies when installing a runtime snapshot.
+
+A view keeps the dependency names it resolved when the workspace was applied. For example, if `Base` resolved to `base`, registering a table named `Base` makes the view fail until you remove that table or reapply the workspace.
+
+Workspace views and external tables are read-only SQL targets. A writable alias cannot change or drop a native table if an external table uses the same database file. On Unix this protection includes hard links. A sample load checks every destination before writing its first table. It rejects names that resolve to the same physical table and destinations that overlap an external table's files or directories.
+
+An implicit overwrite follows the visible table's writable destination. If the table has no writable destination, the statement fails. Registering a list of Parquet files grants no write access to their parent directory. Register a dedicated directory to replace a complete dataset.
+
+For directory mounts, `information_schema` lists the root schema and the active namespace together. Root tables use the schema name `default` unless the active directory namespace is itself named `default`. In that case, the root schema is the empty string and the subdirectory keeps its literal name.
+
+Replacing a workspace removes its external tables and any directory registrations whose mount or namespace changes. Unqualified reads and writes follow the new default catalog. Independently registered tables remain available.
+
+Sessions in the same embedded database see committed writes through every directory alias and SQL table at the destination. This includes tables created with an explicit `LOCATION` and writes from a session with a different default catalog. Independently registered Parquet readers keep their snapshots.
+
+A registered native table keeps its physical name when you replace it. For a directory mount, the namespace and file name determine which names refer to the same table. For example, with `defaults.use` set to `files.ns`, both `events` and `ns.events` refer to the table in `ns/events.goose`. An anonymous native `COPY` checks the destination at commit time. If the file contains several tables or an unrelated table, select the physical name with the `TABLE` option.
+
+The catalog in `defaults.use` must be declared in the workspace or visible to the session. An untrusted project can use its own catalogs and the built-in sample catalog.
+
+The workspace scan limit covers binding, planning, and execution of a statement. Dynamic pivots share that allowance with the final query, including when you prepare and execute a plan in separate calls. Each scan also consumes the remaining byte allowance of the host and any enclosing query. A shared allowance is charged once. Each scan of buffered standard input charges the bytes it reads during execution. Discovery queries use the strictest read limit set by the host, workspace, or enclosing query.
+
+Prepare a new plan after changing the workspace definition or a source's column order, names, types, or nullability. GooseDB rejects stale prepared plans before execution. In Rust, use `map_plan` or `try_map_plan` to transform a plan while retaining its bindings and scan allowance. Use `StatementPlan::standalone` for independently constructed plans.
+
+Notebook jobs record the physical sources of a view for both `SELECT` and `DESCRIBE`, including statements that precede the final query.
+
 ## Inspect and format a Goosefile
 
 Run these commands next to the Goosefile or give a file path after the subcommand.
@@ -209,7 +248,7 @@ AS SELECT * FROM lake.sales.clicks;
 
 Each write publishes a single table revision. A concurrent writer that loses the commit receives a conflict. Submit the SQL again to use the new revision.
 
-Use a table directory to discover its current revision or supply an exact `*.metadata.json` file to pin one. Registration returns the table name and Iceberg UUID, and leaves the data files in place. Coordinate the handover with the previous writer before registration. Subsequent changes by an independent writer do not advance the catalog pointer. Repeating registration for the same name, location and UUID preserves the published revision.
+Use a table directory to discover its current revision or supply an exact `*.metadata.json` file to pin one. Registration returns the table name and Iceberg UUID, and leaves the data files in place. Coordinate the handover with the previous writer before registration. A catalog write builds on the pinned revision and publishes a higher metadata version than any already present in the directory. Subsequent changes by an independent writer do not advance the catalog pointer. Repeating registration for the same name, location and UUID preserves the published revision.
 
 Every session mounts `sample` (`sample.tpch.*`, `sample.telemetry.*`, `sample.market.*` at `sf = 0.01`) unless shadowed by `mount sample ...`. Unquoted SQL names resolve catalog tables only; use `'path'` or `read_*()` for file scans.
 

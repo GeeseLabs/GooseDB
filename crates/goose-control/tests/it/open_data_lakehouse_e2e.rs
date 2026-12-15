@@ -29,6 +29,8 @@ use std::sync::atomic::Ordering;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
+use goose_dataframe::SessionContext;
+use goose_dataframe::SqlOutput;
 use goose_io::OpenDalObjectStore;
 use goose_io::credentials::StorageCredentials;
 use goose_io::write_parquet_file;
@@ -75,6 +77,101 @@ fn embedded_coordinator_resolves_relative_copy_outputs_before_routing() {
         "{}",
         plan.logical_plan
     );
+}
+
+#[tokio::test]
+async fn anonymous_copy_preserves_remote_iceberg_storage() {
+    let s3 = Arc::new(MockS3Server::default());
+    let (addr, shutdown, task) = common::mock_s3::start(
+        Arc::clone(&s3),
+        "bucket",
+        Some((EXPECTED_AK, EXPECTED_TOKEN)),
+    )
+    .await;
+    tokio::task::spawn_blocking(move || {
+        let bucket = "s3://bucket";
+        let events = "s3://bucket/lake/events";
+        let data = "s3://bucket/lake/events/data";
+        let extra = "s3://bucket/lake/events/extra";
+        let session =
+            |prefix| SessionContext::new().with_storage_credentials(s3_credentials(addr, prefix));
+        session(bucket)
+            .execute_etl_sql(&format!(
+                "CREATE TABLE events USING ICEBERG LOCATION '{events}' AS SELECT 42 AS id"
+            ))
+            .unwrap();
+        let before = s3.objects.read().unwrap().clone();
+        let puts = s3.put_requests.load(Ordering::SeqCst);
+        let deletes = s3.delete_requests.load(Ordering::SeqCst);
+        let conflict = ErrorCode::CasConflict;
+        let nested = ErrorCode::InvalidSql;
+        for (prefix, target, options, expected) in [
+            (bucket, events, "PARQUET, OVERWRITE true", conflict),
+            (bucket, events, "CSV, OVERWRITE true", conflict),
+            (bucket, events, "JSONL, OVERWRITE true", conflict),
+            (bucket, events, "PARQUET, MODE APPEND", conflict),
+            (bucket, events, "CSV, MODE APPEND", conflict),
+            (bucket, events, "JSONL, MODE APPEND", conflict),
+            (bucket, data, "PARQUET, OVERWRITE true", nested),
+            (data, data, "PARQUET, OVERWRITE true", nested),
+            (bucket, data, "PARQUET, OVERWRITE false", nested),
+            (bucket, data, "PARQUET, MODE APPEND", nested),
+            (extra, extra, "PARQUET, MODE APPEND", nested),
+            (extra, extra, "PARQUET, OVERWRITE false", nested),
+        ] {
+            let sql = format!("COPY (SELECT 99 AS id) TO '{target}' (FORMAT {options})");
+            let error = session(prefix).execute_etl_sql(&sql).unwrap_err();
+            assert_eq!(error.code, expected, "{prefix}, {sql}: {error}");
+            assert_eq!(s3.put_requests.load(Ordering::SeqCst), puts);
+            assert_eq!(s3.delete_requests.load(Ordering::SeqCst), deletes);
+            assert_eq!(*s3.objects.read().unwrap(), before);
+            let SqlOutput::Rows { batches, .. } = session(bucket)
+                .execute_etl_sql(&format!("SELECT id FROM read_iceberg('{events}')"))
+                .unwrap()
+            else {
+                panic!("expected rows")
+            };
+            assert_eq!(batches[0].get_row(0), vec![ScalarValue::Int64(42)]);
+        }
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn anonymous_text_overwrite_preserves_nested_remote_tables() {
+    let s3 = Arc::new(MockS3Server::default());
+    let (addr, shutdown, task) = common::mock_s3::start(
+        Arc::clone(&s3),
+        "bucket",
+        Some((EXPECTED_AK, EXPECTED_TOKEN)),
+    )
+    .await;
+    tokio::task::spawn_blocking(move || {
+        for format in ["CSV", "JSONL"] {
+            let key = format!("lake/sales/orders.{}", format.to_ascii_lowercase());
+            s3.insert(&key, b"prior data".to_vec());
+            let before = s3.objects.read().unwrap().clone();
+            let sql = format!(
+                "COPY (SELECT 99 AS id) TO 's3://bucket/lake' (FORMAT {format}, OVERWRITE true)"
+            );
+            let error = SessionContext::new()
+                .with_storage_credentials(s3_credentials(addr, "s3://bucket"))
+                .execute_etl_sql(&sql)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::CasConflict, "{sql}: {error}");
+            assert_eq!(s3.put_requests.load(Ordering::SeqCst), 0);
+            assert_eq!(s3.delete_requests.load(Ordering::SeqCst), 0);
+            assert_eq!(*s3.objects.read().unwrap(), before);
+            s3.objects.write().unwrap().remove(&key);
+        }
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    task.await.unwrap();
 }
 
 #[tokio::test]

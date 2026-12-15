@@ -1235,6 +1235,7 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
 }
 
 const SINK_FORMAT_CUSTOM_TAG: u8 = 7;
+const SINK_EXPLICIT_LOCATION: u8 = 0x10;
 const SINK_CATALOG_OPTION: u8 = 0x20;
 const SINK_FORMAT_OPTIONS_OPTION: u8 = 0x40;
 const SINK_COLUMN_OPTIONS_OPTION: u8 = 0x80;
@@ -1251,6 +1252,9 @@ pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
         SinkFormat::Memory => 6,
         SinkFormat::Custom(_) => SINK_FORMAT_CUSTOM_TAG,
     };
+    if spec.options.explicit_location {
+        tag |= SINK_EXPLICIT_LOCATION;
+    }
     if spec.options.iceberg_catalog.is_some() {
         tag |= SINK_CATALOG_OPTION;
     }
@@ -1307,7 +1311,10 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
     let table_name = r.opt_str()?;
     let tag = r.u8()?;
     let format = match tag
-        & !(SINK_COLUMN_OPTIONS_OPTION | SINK_FORMAT_OPTIONS_OPTION | SINK_CATALOG_OPTION)
+        & !(SINK_EXPLICIT_LOCATION
+            | SINK_COLUMN_OPTIONS_OPTION
+            | SINK_FORMAT_OPTIONS_OPTION
+            | SINK_CATALOG_OPTION)
     {
         0 => SinkFormat::Parquet,
         1 => SinkFormat::Iceberg,
@@ -1443,6 +1450,7 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
         write_mode,
         partition_by,
         options: SinkOptions {
+            explicit_location: tag & SINK_EXPLICIT_LOCATION != 0,
             profile,
             target_row_group_bytes,
             target_column_chunk_bytes,

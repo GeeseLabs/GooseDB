@@ -1173,3 +1173,51 @@ fn notebook_reads_stop_at_the_size_limit_even_if_the_file_grows() {
     let error = read_notebook_text(grown.as_slice(), "n").unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
 }
+
+#[tokio::test]
+async fn workspace_reader_grants_stamp_replaced_objects_at_the_same_uri() {
+    let store = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, service) =
+        mock_s3::start(store.clone(), "fixture", Some(("reader", "fixture-token"))).await;
+    tokio::task::spawn_blocking(move || {
+        use goose_io::workspace_v2::{TrustPosture, WorkspaceFormat, parse_str};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.parquet");
+        let replace = |id| {
+            write_parquet_file(&path, &[id], &[10]);
+            store.objects.write().unwrap().insert("events.parquet".into(), std::fs::read(&path).unwrap());
+        };
+        replace(1);
+        let workspace = json!({
+            "version":2,
+            "auth":{"reader":{
+                "type":"s3","endpoint":format!("http://{addr}"),"region":"us-east-1","url_style":"path",
+                "scope":"s3://fixture/","access_key_id":{"literal":"reader"},
+                "secret_access_key":{"literal":"fixture-secret"},"session_token":{"literal":"fixture-token"}
+            }},
+            "tables":{"events":{"uri":"s3://fixture/events.parquet","format":"parquet","auth":"reader"}}
+        });
+        let spec = parse_str(&workspace.to_string(), WorkspaceFormat::Json).unwrap();
+        let control = ControlPlane::new(ControlPlaneConfig {
+            allow_local_paths: true, mode: "sql".into(), ..Default::default()
+        });
+        control.catalog.write_state().session.apply_workspace_v2(&spec, TrustPosture::TrustedHost).unwrap();
+        let record = control.catalog.get_table("events").unwrap();
+        assert!(matches!(record.registration, crate::catalog::Registration::Other));
+        assert!(!serde_json::to_string(&record).unwrap().contains("fixture-secret"));
+        let inspect = || {
+            let before = store.signed_with_session_token.load(Ordering::Relaxed);
+            let versions = collect_source_versions(&control, &["events".into()], &BTreeSet::new());
+            assert!(store.signed_with_session_token.load(Ordering::Relaxed) > before);
+            assert_eq!(versions.len(), 1);
+            assert!(versions[0].etag.is_some());
+            versions[0].fingerprint.clone()
+        };
+        let first = inspect();
+        replace(2);
+        assert_ne!(first, inspect());
+    }).await.unwrap();
+    shutdown.request_shutdown();
+    service.await.unwrap();
+}

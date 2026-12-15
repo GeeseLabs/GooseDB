@@ -180,6 +180,9 @@ fn unpivot_suffix(i: Grammar<'_>) -> Parsed<'_, RelationSuffix> {
         }),
     ))
 }
+// Check before trying the relation alternatives, including a named leaf at
+// the bottom of a deeply nested query.
+#[stacksafe::stacksafe]
 fn relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     let (rest, mut table) = primary_relation(i)?;
     let sample_start = rest;

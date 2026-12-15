@@ -33,6 +33,8 @@ COPY orders FROM './custom/batch.bcol' (FORMAT bcol);
 
 - `INSERT INTO` appends rows and `INSERT OVERWRITE` replaces the target data. An optional column list must cover every target column and casts or reorders expressions to match the target schema.
 - `COPY ... TO` defaults to `MODE OVERWRITE` and infers the output format from `.goose`, `.jsonl` / `.ndjson`, or `.csv`, falling back to `Parquet`. `COPY ... FROM` invokes a registered custom format plugin (use `INSERT INTO ... SELECT * FROM read_<fmt>(...)` for built-in formats).
+- Target the enclosing table when writing Hive partitions or Iceberg data. All `COPY` modes reject writes inside these datasets. Every remote write requires access to check each ancestor for Iceberg metadata.
+- Parquet, CSV and JSONL directory overwrites check the format and ownership of every entry, including hidden files and directories. Discovery skips names beginning with a dot or underscore. Choose partition column names without these prefixes.
 - `EXPLAIN [ANALYZE] [VERBOSE]` accepts `INSERT`, `COPY`, and `CREATE TABLE ... AS` (rejected for column-only `CREATE TABLE` or sample loads). Executing a data sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
 
 ## Storage & Sink Options
@@ -90,7 +92,11 @@ OPTIMIZE DATABASE [main] [(DRY_RUN)];
 OPTIMIZE TABLE './warehouse/events' (ALL, TARGET_FILE_SIZE_MB 128, SORT_BY (event_date, id), RETAIN_LAST 5);
 ```
 
-- `DROP TABLE` unlinks catalog metadata (`PURGE` or Workspace DSL `unmount` is required for raw directory-mounted files; `PURGE` deletes owned table files while refusing mount roots, warehouse roots, shared `.goose` files, and unowned locations).
+- `DROP TABLE` removes a catalog entry. A directory mount discovers tables directly from storage, so use `PURGE` to delete owned files or unmount the directory to keep them. Mount roots, warehouse roots and unowned locations are protected.
+- Directory `PURGE` checks the full directory before deleting files. A Parquet dataset can contain writer parts and populated Hive partition directories such as `year=2026/`. A directory of independently named files such as `orders.parquet` and `customers.parquet` cannot be purged or replaced as one table. An Iceberg table can contain only its metadata and referenced files under `metadata/` and `data/`. A child table, unrelated file, symbolic link or native database file blocks the operation.
+- A directory mount protects active namespaces, Iceberg snapshot directories and Hive partitions from table replacement and `PURGE`. When a directory contains writer-generated Parquet parts or visible Hive partition directories, Parquet files at its root also contribute rows. You cannot purge one of those files as a separate table.
+- For a dedicated local file such as `events.goose` under a writable directory mount, `DROP TABLE files.events PURGE` deletes the file after verifying that it contains only the matching table. For shared or remote files, mount the file as a Goose database and drop the named table there.
+- `OPTIMIZE TABLE` checks the native namespace and the physical table before compacting the database file. This check also applies to registered aliases and tables rediscovered after reopening a directory mount. Use `OPTIMIZE DATABASE` to compact a whole database by mount name.
 - `OPTIMIZE` runs locally or fans out Iceberg data compaction across workers on `goose serve`, returning `(target UTF8, kind UTF8, files_before INT64, files_after INT64, bytes_before INT64, bytes_after INT64, dry_run BOOLEAN)`:
 
 | Option | Default | Description |
@@ -104,7 +110,7 @@ OPTIMIZE TABLE './warehouse/events' (ALL, TARGET_FILE_SIZE_MB 128, SORT_BY (even
 | `sort_by` | none | Clustering sort columns (`(c1, c2)` or `'c1,c2'`) |
 | `retain_last` / `older_than_secs` | `5` / none | Snapshot and orphan retention. Remote orphan cleanup defaults to 24 hours and enforces a 1-hour minimum. |
 
-Named Iceberg directory and REST catalog tables require catalog-aware maintenance; GooseDB rejects path-style `OPTIMIZE` on those catalog names.
+Named Iceberg directory and REST catalog tables require catalog-aware maintenance. GooseDB rejects `OPTIMIZE` on those catalog names.
 
 ## Catalog Introspection
 

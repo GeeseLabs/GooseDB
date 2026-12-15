@@ -53,6 +53,14 @@ pub(super) fn ident_parts(name: &ast::ObjectName) -> Vec<IdentRef<'_>> {
     name.0.iter().map(IdentRef::from).collect()
 }
 
+/// SQL relation lookup tries the original spelling first, then folds only unquoted parts.
+pub(super) fn relation_candidates<'a>(
+    exact: &'a str,
+    folded: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::once(exact).chain((exact != folded).then_some(folded))
+}
+
 pub(super) fn fold_unquoted_parts(name: &ast::ObjectName) -> String {
     ident_parts(name)
         .into_iter()

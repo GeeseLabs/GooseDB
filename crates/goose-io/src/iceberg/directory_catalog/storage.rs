@@ -143,6 +143,27 @@ impl CatalogStorage {
         Ok(())
     }
 
+    pub fn highest_metadata_version(&self, root: &str) -> exn::Result<u64, IoError> {
+        use super::super::metadata;
+
+        let dir = child_location(root, "metadata")?;
+        self.credentials.location_policy().check_read_path(&dir)?;
+        let names = if crate::is_remote_uri(root) {
+            let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+            metadata::remote_metadata_names(&store, &format!("{dir}/"))?
+        } else {
+            let policy = LocalPathPolicy::Confined {
+                roots: vec![PathBuf::from(&dir)],
+            };
+            metadata::local_metadata_names(Path::new(&dir), &policy)?
+        };
+        Ok(names
+            .iter()
+            .filter_map(|name| metadata::physical_metadata_version(name))
+            .max()
+            .unwrap_or(0))
+    }
+
     pub fn discover_metadata(
         &self,
         root: &str,
@@ -203,7 +224,10 @@ impl CatalogStorage {
     }
 
     pub fn get_for_update(&self, relative: &str) -> exn::Result<Option<Object>, IoError> {
-        let key = self.object(relative)?;
+        self.read_for_update(self.object(relative)?)
+    }
+
+    fn read_for_update(&self, key: String) -> exn::Result<Option<Object>, IoError> {
         self.credentials.location_policy().check_read_path(&key)?;
         if crate::is_remote_uri(&key) {
             let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
@@ -228,7 +252,50 @@ impl CatalogStorage {
         expected: Option<&Object>,
         bytes: Vec<u8>,
     ) -> exn::Result<(), IoError> {
-        let key = self.object(relative)?;
+        self.replace_object(self.object(relative)?, expected, bytes)
+    }
+
+    pub fn publish_hint(
+        &self,
+        root: &str,
+        filename: &str,
+        version: u64,
+    ) -> exn::Result<(), IoError> {
+        let key = child_location(root, "metadata/version-hint.text")?;
+        if canonical(&key)? != key {
+            exn::bail!(IoError::access_denied("Invalid Iceberg version hint path"));
+        }
+        // A later catalog commit may finish its hint first. Retry a race only
+        // while the object is advancing, never a persistent precondition failure.
+        let mut current = self.read_for_update(key.clone())?;
+        loop {
+            if let Some(previous) = current
+                .as_ref()
+                .and_then(|object| std::str::from_utf8(&object.bytes).ok())
+                .and_then(super::super::metadata::catalog_metadata_version)
+                && previous >= version
+            {
+                return Ok(());
+            }
+            match self.replace_object(key.clone(), current.as_ref(), filename.as_bytes().to_vec()) {
+                Err(error) if error.code == goose_ir::ErrorCode::CasConflict => {
+                    let observed = self.read_for_update(key.clone())?;
+                    if observed.as_ref().map(|o| &o.bytes) == current.as_ref().map(|o| &o.bytes) {
+                        return Err(error);
+                    }
+                    current = observed;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn replace_object(
+        &self,
+        key: String,
+        expected: Option<&Object>,
+        bytes: Vec<u8>,
+    ) -> exn::Result<(), IoError> {
         self.credentials.location_policy().check_write_path(&key)?;
         if crate::is_remote_uri(&key) {
             let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
@@ -249,7 +316,10 @@ impl CatalogStorage {
             .parent()
             .ok_or_else(|| IoError::invalid_sql("Missing catalog parent directory"))?;
         fs::create_dir_all(parent).map_err(io_error)?;
-        let lock_path = PathBuf::from(self.object(&format!("{relative}.lock"))?);
+        let lock_path = format!("{key}.lock");
+        if canonical(&lock_path)? != lock_path {
+            exn::bail!(IoError::access_denied("Invalid Iceberg lock path"));
+        }
         let lock = OpenOptions::new()
             .read(true)
             .write(true)

@@ -575,26 +575,44 @@ impl CatalogCommit {
                         &head.metadata_location,
                     ))?
                 };
-                let version = head
-                    .generation
-                    .checked_add(1)
-                    .ok_or_else(|| IoError::overflow("Iceberg catalog generation exhausted"))?;
-                Ok((version, uri, meta))
+                let filename = uri.rsplit('/').next().unwrap_or_default();
+                // The catalog may pin an older snapshot. Keep its contents and lineage,
+                // but allocate the next filename above every physical revision.
+                let pinned = super::metadata::physical_metadata_version(filename)
+                    .unwrap_or(head.generation.saturating_add(1));
+                let highest = self.catalog.store.highest_metadata_version(&self.root)?;
+                Ok((pinned.max(highest), uri, meta))
             })
             .transpose()
     }
 
-    pub fn publish(&self, commit_id: &str, bytes: Vec<u8>) -> exn::Result<String, IoError> {
+    pub fn publish(
+        &self,
+        commit_id: &str,
+        version: u64,
+        bytes: Vec<u8>,
+    ) -> exn::Result<String, IoError> {
         check_id(commit_id)?;
-        let key = child_location(
-            &self.root,
-            &format!("metadata/catalog-{commit_id}.metadata.json"),
-        )?;
+        let filename = format!("catalog-v{version}-{commit_id}.metadata.json");
+        let key = child_location(&self.root, &format!("metadata/{filename}"))?;
         self.catalog.store.write_immutable_metadata(&key, bytes)?;
         if let Some((entry, head)) = &self.previous {
             self.catalog.commit(entry, head, &key, commit_id)?;
         } else {
             self.catalog.register(self.identifier.clone(), &key)?;
+        }
+        // A losing writer must never expose its staged metadata to path readers.
+        // The catalog commit is durable. Reporting a failed write now could
+        // cause a retry to append the same rows twice.
+        if let Err(error) = self
+            .catalog
+            .store
+            .publish_hint(&self.root, &filename, version)
+        {
+            log::warn!(
+                "Iceberg catalog committed but the directory hint update failed ({})",
+                error.code
+            );
         }
         Ok(key)
     }

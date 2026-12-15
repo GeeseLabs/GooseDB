@@ -46,27 +46,102 @@ impl ReadLimits {
     }
 }
 
+/// Independent admission queues for a single scope, in a consistent lock order.
+pub struct ReadLimiter(Vec<Arc<WeightedIoLimiter>>);
+
+impl ReadLimiter {
+    pub fn new(capacity: usize) -> Self {
+        Self(vec![Arc::new(WeightedIoLimiter::new(capacity))])
+    }
+
+    fn intersect<'a>(
+        limit: NonZeroU32,
+        parents: impl Iterator<Item = (NonZeroU32, &'a Arc<Self>)>,
+    ) -> Arc<Self> {
+        let mut queues = Vec::new();
+        let mut inherited = false;
+        for (ceiling, parent) in parents {
+            inherited |= ceiling == limit;
+            super::append_unique(&mut queues, &parent.0);
+        }
+        if !inherited {
+            queues.push(Arc::new(WeightedIoLimiter::new(limit.get() as usize)));
+        }
+        queues.sort_unstable_by_key(Arc::as_ptr);
+        Arc::new(Self(queues))
+    }
+
+    pub fn available(&self) -> usize {
+        self.0
+            .iter()
+            .map(|q| q.available())
+            .min()
+            .unwrap_or_default()
+    }
+
+    pub fn try_acquire(
+        &self,
+        tenant: &goose_ir::TenantTag,
+        bytes: u64,
+    ) -> Option<Vec<crate::io_scheduler::WeightedIoPermit<'_>>> {
+        self.0
+            .iter()
+            .map(|q| q.try_acquire(tenant, bytes))
+            .collect()
+    }
+
+    pub async fn acquire_owned(
+        &self,
+        tenant: &goose_ir::TenantTag,
+        bytes: u64,
+    ) -> Vec<crate::io_scheduler::WeightedIoPermit<'static>> {
+        let mut permits = Vec::with_capacity(self.0.len());
+        for queue in &self.0 {
+            permits.push(queue.acquire_owned(tenant, bytes).await);
+        }
+        permits
+    }
+}
+
 pub(super) struct ReadAdmission {
     pub(super) limits: ReadLimits,
-    query: Option<Arc<WeightedIoLimiter>>,
-    stores: BTreeMap<String, Arc<WeightedIoLimiter>>,
+    query: Option<Arc<ReadLimiter>>,
+    stores: BTreeMap<String, Arc<ReadLimiter>>,
 }
 
 impl ReadAdmission {
     pub(super) fn new(limits: ReadLimits) -> Self {
-        let limiter = |limit: NonZeroU32| Arc::new(WeightedIoLimiter::new(limit.get() as usize));
+        Self::inherited(limits, std::iter::empty())
+    }
+
+    pub(super) fn inherited<'a>(
+        limits: ReadLimits,
+        parents: impl Iterator<Item = &'a Self> + Clone,
+    ) -> Self {
         Self {
-            query: limits.max_inflight.map(limiter),
+            query: limits.max_inflight.map(|n| {
+                ReadLimiter::intersect(
+                    n,
+                    parents
+                        .clone()
+                        .filter_map(|p| Some((p.limits.max_inflight?, p.query.as_ref()?))),
+                )
+            }),
             stores: limits
                 .stores
                 .iter()
-                .map(|(id, n)| (id.clone(), limiter(*n)))
+                .map(|(id, n)| {
+                    let queues = parents
+                        .clone()
+                        .filter_map(|p| Some((*p.limits.stores.get(id)?, p.stores.get(id)?)));
+                    (id.clone(), ReadLimiter::intersect(*n, queues))
+                })
                 .collect(),
             limits,
         }
     }
 
-    pub(super) fn for_store(&self, key: &str) -> [Option<Arc<WeightedIoLimiter>>; 2] {
+    pub(super) fn for_store(&self, key: &str) -> [Option<Arc<ReadLimiter>>; 2] {
         // A throttled bucket must not reserve query-wide credits while it waits.
         [self.stores.get(key).cloned(), self.query.clone()]
     }

@@ -427,10 +427,13 @@ fn optional_fanout_prices_sql_join_spellings_equally() {
     }
     let normalized = |sql| {
         let bound = ctx.query_logical_plan(sql).unwrap();
-        ctx.optimizer()
-            .optimize_pre_routing(bound, Some(&Rows), false)
+        bound
+            .try_map_plan(|plan| {
+                ctx.optimizer()
+                    .optimize_pre_routing(plan, Some(&Rows), false)
+                    .map(|result| result.plan)
+            })
             .unwrap()
-            .plan
     };
     let price = |plan: &LogicalPlan| {
         goose_exec::planner::FanoutEstimate::new(

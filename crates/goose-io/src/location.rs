@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod dataset;
 use std::path::PathBuf;
+
+pub use dataset::hive_partition;
+pub use dataset::is_parquet_dataset;
+pub use dataset::is_parquet_layout;
+pub use dataset::purge_dataset_directory;
+pub use dataset::validate_dataset_ancestors;
 
 pub fn is_dedicated_dir_location(root: &str, keys: &[String]) -> bool {
     if crate::contains_glob(root) {
@@ -45,7 +52,9 @@ pub fn same_storage_location(a: &str, b: &str) -> bool {
         return false;
     }
     if a_rem {
-        return a.trim_end_matches('/') == b.trim_end_matches('/');
+        return a.trim_end_matches('/') == b.trim_end_matches('/')
+            || matches!((crate::canonicalize_remote_uri(a), crate::canonicalize_remote_uri(b)),
+                (Ok(left), Ok(right)) if left == right);
     }
     let pa = crate::local_path_from_location(a).unwrap_or_else(|_| PathBuf::from(a));
     let pb = crate::local_path_from_location(b).unwrap_or_else(|_| PathBuf::from(b));

@@ -102,6 +102,8 @@ use stripe::StripeWriter;
 pub use write::GooseAutoCompactPolicy;
 pub use write::GooseColumnWriteOptions;
 pub use write::GooseCompactionReport;
+pub use write::GooseCompactionTarget;
+pub(crate) use write::GooseDestination;
 pub use write::GooseFileWriter;
 pub(crate) use write::GooseFragment;
 pub use write::GooseSortKey;
@@ -112,6 +114,7 @@ pub use write::GooseWriteSummary;
 pub(crate) use write::commit_goose_local;
 pub(crate) use write::commit_goose_remote;
 pub use write::compact_goose_db;
+pub use write::compact_goose_db_for_target;
 pub use write::compact_goose_db_if_needed;
 use write::create_empty_local_locked;
 use write::drop_table_local_locked;
@@ -520,7 +523,9 @@ impl GooseDb {
                 exn::bail!(IoError::invalid_sql(if names.is_empty() {
                     "Goose database has no tables".into()
                 } else {
-                    format!("Select a Goose table explicitly. Available tables: {names}")
+                    format!(
+                        "Shared Goose file. Mount it as a Goose database and select a table explicitly. Available tables: {names}"
+                    )
                 }));
             }
         };
@@ -561,6 +566,32 @@ impl GooseDb {
         drop_table_local_locked(path, name)
     }
 
+    /// Recheck exclusive table ownership under the same lock used by local writers.
+    pub fn purge_table_file(
+        location: &str,
+        table: &str,
+        credentials: StorageCredentials,
+    ) -> Result<(), IoError> {
+        credentials.location_policy().check_write_path(location)?;
+        if is_remote_uri(location) {
+            exn::bail!(IoError::invalid_sql(
+                "Cannot safely purge a remote Goose file. Mount it as a Goose database and drop the named table"
+            ));
+        }
+        let path = local_path_from_location(location)?;
+        let _lock = lock_sink_target(&path)?;
+        crate::validate_dataset_ancestors(location, &credentials)?;
+        let db = Self::inspect_location(location, credentials)?;
+        if db.catalog.tables.len() != 1 || !db.catalog.tables.contains_key(table) {
+            exn::bail!(IoError::invalid_sql(
+                "Cannot purge a shared or changed Goose file. Mount it as a Goose database and drop the named table"
+            ));
+        }
+        drop(db);
+        std::fs::remove_file(&path).map_err(|err| crate::local_access_error(&path, err))?;
+        Ok(())
+    }
+
     /// Creates or replaces an empty table with persistent write settings.
     pub fn create_table_at_with_options(
         location: &str,
@@ -592,6 +623,7 @@ impl GooseDb {
         credentials: StorageCredentials,
     ) -> Result<(), IoError> {
         credentials.location_policy().check_write_path(location)?;
+        crate::validate_dataset_ancestors(location, &credentials)?;
         if is_remote_uri(location) {
             let store = OpenDalObjectStore::from_uri(location, credentials)?;
             publish_remote_drop(&store, location, name)

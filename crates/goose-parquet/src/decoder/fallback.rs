@@ -39,6 +39,14 @@ use crate::schema::ScalarEncoding;
 use crate::schema::int96_to_micros;
 use crate::schema::scalar_encoding;
 
+/// Readers without a page callback admit the entire selected column chunk.
+pub fn charge_column(group: &RowGroupMetaData, index: usize) -> exn::Result<(), IoError> {
+    let bytes = usize::try_from(group.column(index).uncompressed_size())
+        .map_err(|_| IoError::data_corruption("Invalid Parquet uncompressed column size"))?;
+    goose_vector::ScanByteBudget::current().charge(bytes)?;
+    Ok(())
+}
+
 /// Decodes a single Parquet leaf column slice `[start_row .. start_row + num_rows]` from a
 /// `RowGroupReader` without touching any other columns in the file (safe for schema evolution
 /// and Iceberg position/equality delete files containing extra or nested columns).
@@ -49,6 +57,7 @@ pub fn decode_rg_column_slice(
     start_row: usize,
     num_rows: usize,
 ) -> exn::Result<Vector, IoError> {
+    charge_column(rg_reader.metadata(), col_idx)?;
     let descr = rg_reader.metadata().column(col_idx).column_descr();
     let reader = rg_reader
         .get_column_reader(col_idx)

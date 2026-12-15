@@ -36,6 +36,7 @@ use super::scope::BindScope;
 use super::scope::ScopeCol;
 use super::scope::fold_unquoted_parts;
 use super::scope::ident_parts;
+use super::scope::relation_candidates;
 use crate::error::SqlError;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
@@ -680,17 +681,14 @@ impl SqlBinder<'_> {
                 }
 
                 self.provider.validate_source_read()?;
-                let (resolved_name, schema) = if let Some(s) =
-                    self.provider.table_schema_checked(&raw_name)?
-                {
-                    (raw_name.clone(), s)
-                } else if let Some(s) = (lower != raw_name)
-                    .then(|| self.provider.table_schema_checked(&lower))
-                    .transpose()?
-                    .flatten()
-                {
-                    (lower, s)
-                } else {
+                let mut resolved = None;
+                for candidate in relation_candidates(&raw_name, &lower) {
+                    if let Some(schema) = self.provider.table_schema_checked(candidate)? {
+                        resolved = Some((candidate.to_owned(), schema));
+                        break;
+                    }
+                }
+                let Some((resolved_name, schema)) = resolved else {
                     let missing = || {
                         let path_literal = name.0.iter().any(|part| part.quote_style == Some('\''));
                         SqlError::table_not_found(if path_literal {
@@ -719,6 +717,9 @@ impl SqlBinder<'_> {
                     return self.bind_source_scan(name, schema.len(), alias.as_ref(), lower);
                 };
                 let folded = resolved_name != raw_name;
+                if folded {
+                    self.folded_relation.set(true);
+                }
                 let (plan, mut scope) = self.bind_source_scan(
                     resolved_name.clone(),
                     schema.len(),

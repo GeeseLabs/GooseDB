@@ -154,6 +154,7 @@ pub struct IoStorageProvider {
     spill_dir: Option<PathBuf>,
     format_registry: Option<Arc<FormatRegistry>>,
     committer: Option<Arc<dyn SinkCommitter>>,
+    goose_aliases: Option<Arc<[String]>>,
 }
 
 impl IoStorageProvider {
@@ -168,6 +169,12 @@ impl IoStorageProvider {
     /// Resolves custom stage sources against this registry before checking the host registry.
     pub fn with_format_registry(mut self, registry: Arc<FormatRegistry>) -> Self {
         self.format_registry = Some(registry);
+        self
+    }
+
+    /// Restrict anonymous native writes to the sole table matching this destination.
+    pub fn with_goose_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.goose_aliases = Some(aliases.into());
         self
     }
 
@@ -205,6 +212,7 @@ impl IoStorageProvider {
     fn sink_config(&self, spec: &SinkSpec) -> SinkConfig {
         let mut config = sink_spec_to_config(spec).with_credentials(self.credentials.clone());
         config.format_registry.clone_from(&self.format_registry);
+        config.goose_aliases.clone_from(&self.goose_aliases);
         config
     }
 

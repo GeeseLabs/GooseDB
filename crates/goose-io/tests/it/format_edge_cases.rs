@@ -5122,8 +5122,8 @@ mod iceberg_tables {
     fn append_overwrite_delete_compact_cycle_preserves_every_snapshot() {
         use DataType::*;
         for format_version in [2u8, 3] {
-            let fx = Fixture::new("lifecycle");
-            let dir = fx.dir.clone();
+            let root = crate::common::TestDir::new("iceberg-lifecycle");
+            let dir = root.join("table");
             let schema = Arc::new(Schema::new(vec![
                 Field::new("id", Int64, false),
                 Field::new("region", Utf8, true),

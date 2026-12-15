@@ -29,6 +29,7 @@ pub use binder::DynamicPivot;
 pub use binder::OptimizeKind;
 pub use binder::SampleLoadSpec;
 pub use binder::SchemaProvider;
+pub use binder::SinkResolution;
 pub use binder::SinkTableTarget;
 pub use binder::SqlBinder;
 pub use binder::SqlStatement;

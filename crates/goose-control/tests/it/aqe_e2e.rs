@@ -539,7 +539,9 @@ fn aqe_elides_probe_exchange_and_repeated_queries_keep_the_same_plan() {
     let phys = PhysicalPlanner::new(&dist_cfg, &dist_cat)
         .plan(&opt)
         .unwrap();
-    let (batches, prof) = dist.execute_physical(&phys).unwrap();
+    let (batches, prof) = dist
+        .execute_physical(goose_dataframe::context::StatementPlan::standalone(&phys))
+        .unwrap();
     let trace = take_trace(&job);
     trace.assert_healthy("aqe_elide");
     assert_eq!(prof.aqe.broadcast_promotions, 1);

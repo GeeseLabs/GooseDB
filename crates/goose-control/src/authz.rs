@@ -174,6 +174,10 @@ impl ControlPlane {
         if spec == &WorkspaceSpec::default() {
             return Ok(());
         }
+        self.authorize_workspace_override()
+    }
+
+    pub(super) fn authorize_workspace_override(&self) -> exn::Result<(), ControlError> {
         if self.jobs.options.read_only {
             exn::bail!(ControlError::access_denied(
                 "Server is running in read-only mode; workspace overrides are disabled"

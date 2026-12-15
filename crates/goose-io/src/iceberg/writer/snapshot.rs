@@ -178,16 +178,12 @@ pub(super) fn build_snapshot_artifacts(
 ) -> exn::Result<(IcebergTableMetadata, IcebergCommitResult), IoError> {
     let is_v3 = state.effective_format_version >= 3;
     let snapshot_first_row_id = is_v3.then_some(state.metadata.next_row_id.unwrap_or(0));
-    let mut cursor_row_id = state.metadata.next_row_id.unwrap_or(0);
     let mut manifest_entries = Vec::with_capacity(staged.len());
     let mut total_added_rows = 0i64;
     let mut total_added_bytes = 0i64;
 
     for item in staged {
         let stats = item.footer_stats;
-        cursor_row_id = cursor_row_id
-            .checked_add(stats.record_count)
-            .ok_or_else(|| IoError::overflow("Iceberg row ID overflow"))?;
         total_added_rows = total_added_rows
             .checked_add(stats.record_count)
             .ok_or_else(|| IoError::overflow("Iceberg added row count overflow"))?;
@@ -214,6 +210,7 @@ pub(super) fn build_snapshot_artifacts(
         ));
     }
 
+    let new_next_row_id = state.next_row_id_after(total_added_rows)?;
     let mut manifest_list_entries = state.prior_manifests;
     if !manifest_entries.is_empty() {
         let manifest_rel = format!(
@@ -281,7 +278,6 @@ pub(super) fn build_snapshot_artifacts(
         total_added_bytes,
         totals,
     );
-    let new_next_row_id = is_v3.then_some(cursor_row_id);
     apply_snapshot_to_metadata(
         &mut state.metadata,
         state.next_snapshot_id,

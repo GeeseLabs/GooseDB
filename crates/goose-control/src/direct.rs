@@ -101,13 +101,24 @@ impl ControlPlane {
         }
         validate_optimize_record(&table.record)?;
         let format = match table.record.kind {
-            TableKind::Goose => SinkFormat::Goose,
+            TableKind::Goose => {
+                let target = snapshot
+                    .catalog
+                    .read_session()
+                    .resolve_optimize_location(
+                        goose_sql::OptimizeKind::Table,
+                        Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
+                    )
+                    .map_err(ControlError::from_dataframe)?;
+                return snapshot.run_optimize(&target, options, None);
+            }
             TableKind::Iceberg => SinkFormat::Iceberg,
             _ => exn::bail!(ControlError::invalid_sql(
                 "OPTIMIZE requires a Goose or Iceberg table"
             )),
         };
         let target = goose_dataframe::context::OptimizeLocation {
+            goose_target: None,
             format,
             credentials: table
                 .record
@@ -162,7 +173,7 @@ impl ControlPlane {
             result
         };
         if !options.dry_run {
-            self.invalidate_adhoc_epoch();
+            self.publish_storage_changes(committed.then(|| target.location.clone()));
             let refreshed = self.catalog.refresh_optimized_target(target);
             match (&result, refreshed) {
                 (Ok(counts), Err(error)) if counts.committed => {
@@ -207,7 +218,20 @@ impl ControlPlane {
         t0: Instant,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
-        self.validate_statement_output(&self.catalog.read_session(), &stmt)?;
+        let session = self.catalog.read_session();
+        self.validate_statement_output(&session, &stmt)?;
+        let referenced_tables = match &stmt {
+            SqlStatement::DescribeTable { table_name } => session.relation_sources(table_name),
+            SqlStatement::Context(command) => match command.as_ref() {
+                goose_sql::ContextStatement::Optimize {
+                    target: Some(goose_sql::ContextTarget::Name(parts)),
+                    ..
+                } => session.relation_sources(&parts.join(".")),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        drop(session);
         let (schema, batches, label, workers_used, committed) = match stmt {
             SqlStatement::Context(statement) => {
                 let (output, workers_used, committed) =
@@ -235,24 +259,24 @@ impl ControlPlane {
                     _ => "NoOp",
                 };
                 self.validate_purge(&state, &direct)?;
-                let output = state
-                    .session
-                    .execute_direct_ddl_or_metadata(direct, |_| None)
-                    .map_err(ControlError::from_dataframe)?;
+                let (output, paths) = state.session.track_storage_commits(|session| {
+                    session.execute_direct_ddl_or_metadata(direct, |_| None)
+                });
+                if let Some(name) = changed.as_ref().filter(|_| output.is_ok()) {
+                    // Registration stamps belong to the previous source.
+                    state.registrations.remove(name);
+                }
+                drop(state);
+                if changed.is_some() {
+                    self.publish_storage_changes(paths);
+                }
+                let output = output.map_err(ControlError::from_dataframe)?;
                 let goose_dataframe::SqlOutput::Rows {
                     schema, batches, ..
                 } = output
                 else {
                     unreachable!("Direct DDL and metadata return rows");
                 };
-                if let Some(name) = changed {
-                    // Registration stamps for durable sources belong to the current registration.
-                    state.registrations.remove(&name);
-                }
-                drop(state);
-                if matches!(label, "CreateTable" | "DropTable") {
-                    self.invalidate_adhoc_epoch();
-                }
                 (schema, batches, label, 0, false)
             }
         };
@@ -265,6 +289,7 @@ impl ControlPlane {
             label.into(),
             None,
         )?;
+        response.referenced_tables = Some(referenced_tables);
         response.committed = committed;
         if workers_used != 0 {
             response.routing_mode = RoutingMode::DistributedCluster;

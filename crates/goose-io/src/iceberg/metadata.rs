@@ -517,6 +517,10 @@ pub(crate) fn child_mapping_key(parent: i32, name: &str) -> String {
     format!("\0{parent}/{name}")
 }
 
+pub(crate) fn is_metadata_marker(name: &str) -> bool {
+    name == "version-hint.text" || name.ends_with(".metadata.json")
+}
+
 /// Returns `true` if `dir` looks like a local Apache Iceberg table directory
 /// (contains `metadata/version-hint.text` or any `metadata/*.metadata.json` file).
 pub fn is_iceberg_table_dir(dir: &Path) -> bool {
@@ -539,11 +543,7 @@ pub fn try_is_iceberg_table_dir(dir: &Path) -> exn::Result<bool, IoError> {
     };
     for entry in entries {
         let entry = entry.map_err(|error| crate::local_access_error(&meta_dir, error))?;
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name == "version-hint.text" || name.ends_with(".metadata.json"))
-        {
+        if entry.file_name().to_str().is_some_and(is_metadata_marker) {
             return Ok(true);
         }
     }
@@ -575,6 +575,20 @@ pub fn parse_metadata_filename_version(name: &str) -> Option<u64> {
     None
 }
 
+// Catalog metadata is staged before the conditional commit. Its version is
+// eligible for directory discovery only when the winning commit names it.
+pub(super) fn catalog_metadata_version(name: &str) -> Option<u64> {
+    let stem = name
+        .strip_prefix("catalog-v")?
+        .strip_suffix(".metadata.json")?;
+    stem.split_once('-')?.0.parse().ok()
+}
+
+/// A staged catalog file reserves its number even before it becomes readable.
+pub(super) fn physical_metadata_version(name: &str) -> Option<u64> {
+    parse_metadata_filename_version(name).or_else(|| catalog_metadata_version(name))
+}
+
 /// Select by numeric version first. A hint can identify a file within a version
 /// or supply a candidate if the listing is empty.
 fn select_metadata_file(
@@ -599,18 +613,18 @@ fn select_metadata_file(
     }
     let mut candidates: Vec<_> = names
         .filter_map(|name| {
-            let version = parse_metadata_filename_version(&name)
-                .or_else(|| hinted.contains(&name).then_some(0))?;
+            let version = parse_metadata_filename_version(&name).or_else(|| {
+                hinted
+                    .contains(&name)
+                    .then(|| catalog_metadata_version(&name).unwrap_or(0))
+            })?;
             Some((version, name))
         })
         .collect();
     if candidates.is_empty() {
         for name in hinted {
             if exists(&name)? {
-                return Ok(Some((
-                    parse_metadata_filename_version(&name).unwrap_or(0),
-                    name,
-                )));
+                return Ok(Some((physical_metadata_version(&name).unwrap_or(0), name)));
             }
         }
         return Ok(None);
@@ -636,20 +650,14 @@ fn select_metadata_file(
     Ok(latest.map(|(_, name)| (version, name)))
 }
 
-pub(super) fn discover_local_metadata(
-    meta_dir: &Path,
-) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
-    discover_local_metadata_checked(meta_dir, &crate::LocalPathPolicy::Unrestricted)
-}
-
-pub(super) fn discover_local_metadata_checked(
+pub(super) fn local_metadata_names(
     meta_dir: &Path,
     policy: &crate::LocalPathPolicy,
-) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
+) -> exn::Result<Vec<String>, IoError> {
     policy.check_path(meta_dir)?;
     let entries = match crate::local_io::read_dir(meta_dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => exn::bail!(IoError::internal(format!(
             "Failed to list {}: {e}",
             meta_dir.display()
@@ -663,6 +671,41 @@ pub(super) fn discover_local_metadata_checked(
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
+    Ok(names)
+}
+
+pub(super) fn remote_metadata_names(
+    store: &crate::OpenDalObjectStore,
+    prefix: &str,
+) -> exn::Result<Vec<String>, IoError> {
+    let entries = {
+        let store = store.clone();
+        let prefix = prefix.to_owned();
+        match crate::run_io(async move { store.list_entries(&prefix, false).await }) {
+            Ok(entries) => entries,
+            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
+            Err(e) => return Err(e),
+        }
+    };
+    let names: Vec<String> = entries
+        .into_iter()
+        .filter(|e| !e.is_dir)
+        .filter_map(|e| e.uri.rsplit('/').next().map(str::to_owned))
+        .collect();
+    Ok(names)
+}
+
+pub(super) fn discover_local_metadata(
+    meta_dir: &Path,
+) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
+    discover_local_metadata_checked(meta_dir, &crate::LocalPathPolicy::Unrestricted)
+}
+
+pub(super) fn discover_local_metadata_checked(
+    meta_dir: &Path,
+    policy: &crate::LocalPathPolicy,
+) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
+    let names = local_metadata_names(meta_dir, policy)?;
     let hint_path = meta_dir.join("version-hint.text");
     let hint = match crate::local_io::AdmittedFile::open(&hint_path).and_then(|mut file| {
         let mut hint = String::new();
@@ -728,38 +771,24 @@ pub fn find_latest_metadata_location_in_store(
         let ver = trimmed
             .rsplit('/')
             .next()
-            .and_then(parse_metadata_filename_version)
+            .and_then(physical_metadata_version)
             .unwrap_or(1);
         return Ok(Some((ver, trimmed.to_owned(), parse(&bytes, trimmed)?)));
     }
     let prefix = format!("{trimmed}/metadata/");
-    let entries = {
-        let store = store.clone();
-        let prefix = prefix.clone();
-        match crate::run_io(async move { store.list_entries(&prefix, false).await }) {
-            Ok(entries) => entries,
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
-            Err(e) => return Err(e),
-        }
-    };
-    let names: Vec<String> = entries
-        .into_iter()
-        .filter(|e| !e.is_dir)
-        .filter_map(|e| e.uri.rsplit('/').next().map(str::to_owned))
-        .collect();
-    // The hint decides between entries that share the highest version, and it is
-    // the only way to resolve names that carry no version. When a single entry
-    // has the highest version, reading the hint cannot change the outcome.
+    let names = remote_metadata_names(store, &prefix)?;
+    // A catalog writer publishes a filename hint only after its commit succeeds.
     let versions: Vec<u64> = names
         .iter()
         .filter_map(|name| parse_metadata_filename_version(name))
         .collect();
     let highest = versions.iter().copied().max();
     let highest_ties = versions.iter().filter(|v| Some(**v) == highest).count();
-    let hint_is_load_bearing = versions.is_empty() || highest_ties > 1;
-    // Highest version wins, so the hint can only matter when no entry carries a
-    // version in its name: reading it otherwise would be a round trip that
-    // cannot change the result.
+    let hint_is_load_bearing = versions.is_empty()
+        || highest_ties > 1
+        || names
+            .iter()
+            .any(|name| catalog_metadata_version(name).is_some());
     let hinted = if hint_is_load_bearing {
         read(&format!("{prefix}version-hint.text"))?
     } else {
