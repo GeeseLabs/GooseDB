@@ -185,22 +185,27 @@ WithCtesExec
                   ProjectExec
                     HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+5), build=right
                       FilterExec
-                        CteRefExec 1
+                        ProjectExec
+                          CteRefExec 1
                       ProjectExec
                         FilterExec
                           CteRefExec 1
                   ProjectExec
                     FilterExec
-                      CteRefExec 1
+                      ProjectExec
+                        CteRefExec 1
                 ProjectExec
                   FilterExec
-                    CteRefExec 1
+                    ProjectExec
+                      CteRefExec 1
               ProjectExec
                 FilterExec
-                  CteRefExec 1
+                  ProjectExec
+                    CteRefExec 1
             ProjectExec
               FilterExec
-                CteRefExec 1
+                ProjectExec
+                  CteRefExec 1
 
 === DS04 w=16 ===
 WithCtesExec
@@ -261,21 +266,26 @@ WithCtesExec
                       HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+2), build=right
                         ProjectExec
                           FilterExec
-                            CteRefExec 1
+                            ProjectExec
+                              CteRefExec 1
                         FilterExec
-                          CteRefExec 1
+                          ProjectExec
+                            CteRefExec 1
                     ProjectExec
                       FilterExec
-                        CteRefExec 1
+                        ProjectExec
+                          CteRefExec 1
                   ProjectExec
                     FilterExec
                       CteRefExec 1
                 ProjectExec
                   FilterExec
-                    CteRefExec 1
+                    ProjectExec
+                      CteRefExec 1
               ProjectExec
                 FilterExec
-                  CteRefExec 1
+                  ProjectExec
+                    CteRefExec 1
 
 === DS05 w=1 ===
 TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
@@ -569,7 +579,8 @@ WithCtesExec
           HashJoinExec (LeftSemi): on=[], build=right
             HashAggExec (Single): keys=[], aggs=[COUNT(*)]
               MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 1 AND 20)]
-            CteRefExec 1
+            ProjectExec
+              CteRefExec 1
   SharedCteExec 3:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_1, build=right
@@ -603,13 +614,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 3
+                        ProjectExec
+                          CteRefExec 3
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 3
+                      ProjectExec
+                        CteRefExec 3
             FilterExec
-              CteRefExec 3
+              ProjectExec
+                CteRefExec 3
   SharedCteExec 5:
     ProjectExec
       HashJoinExec (Single): on=[], filter=true, build=right
@@ -618,7 +632,8 @@ WithCtesExec
           HashJoinExec (LeftSemi): on=[], build=right
             HashAggExec (Single): keys=[], aggs=[COUNT(*)]
               MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 21 AND 40)]
-            CteRefExec 4
+            ProjectExec
+              CteRefExec 4
   SharedCteExec 6:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_8, build=right
@@ -632,13 +647,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 5
+                        ProjectExec
+                          CteRefExec 5
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 5
+                      ProjectExec
+                        CteRefExec 5
             FilterExec
-              CteRefExec 5
+              ProjectExec
+                CteRefExec 5
   SharedCteExec 7:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_11, build=right
@@ -652,13 +670,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 6
+                        ProjectExec
+                          CteRefExec 6
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 6
+                      ProjectExec
+                        CteRefExec 6
             FilterExec
-              CteRefExec 6
+              ProjectExec
+                CteRefExec 6
   SharedCteExec 8:
     ProjectExec
       HashJoinExec (Single): on=[], filter=true, build=right
@@ -667,7 +688,8 @@ WithCtesExec
           HashJoinExec (LeftSemi): on=[], build=right
             HashAggExec (Single): keys=[], aggs=[COUNT(*)]
               MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 41 AND 60)]
-            CteRefExec 7
+            ProjectExec
+              CteRefExec 7
   SharedCteExec 9:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_15, build=right
@@ -681,13 +703,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 8
+                        ProjectExec
+                          CteRefExec 8
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 8
+                      ProjectExec
+                        CteRefExec 8
             FilterExec
-              CteRefExec 8
+              ProjectExec
+                CteRefExec 8
   SharedCteExec 10:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_18, build=right
@@ -701,13 +726,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 9
+                        ProjectExec
+                          CteRefExec 9
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 9
+                      ProjectExec
+                        CteRefExec 9
             FilterExec
-              CteRefExec 9
+              ProjectExec
+                CteRefExec 9
   SharedCteExec 11:
     ProjectExec
       HashJoinExec (Single): on=[], filter=true, build=right
@@ -716,7 +744,8 @@ WithCtesExec
           HashJoinExec (LeftSemi): on=[], build=right
             HashAggExec (Single): keys=[], aggs=[COUNT(*)]
               MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 61 AND 80)]
-            CteRefExec 10
+            ProjectExec
+              CteRefExec 10
   SharedCteExec 12:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_22, build=right
@@ -730,13 +759,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 11
+                        ProjectExec
+                          CteRefExec 11
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 11
+                      ProjectExec
+                        CteRefExec 11
             FilterExec
-              CteRefExec 11
+              ProjectExec
+                CteRefExec 11
   SharedCteExec 13:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_25, build=right
@@ -750,13 +782,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 12
+                        ProjectExec
+                          CteRefExec 12
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 12
+                      ProjectExec
+                        CteRefExec 12
             FilterExec
-              CteRefExec 12
+              ProjectExec
+                CteRefExec 12
   SharedCteExec 14:
     ProjectExec
       HashJoinExec (Single): on=[], filter=true, build=right
@@ -765,7 +800,8 @@ WithCtesExec
           HashJoinExec (LeftSemi): on=[], build=right
             HashAggExec (Single): keys=[], aggs=[COUNT(*)]
               MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 81 AND 100)]
-            CteRefExec 13
+            ProjectExec
+              CteRefExec 13
   SharedCteExec 15:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_29, build=right
@@ -779,13 +815,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 14
+                        ProjectExec
+                          CteRefExec 14
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 14
+                      ProjectExec
+                        CteRefExec 14
             FilterExec
-              CteRefExec 14
+              ProjectExec
+                CteRefExec 14
   Body:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_32, build=right
@@ -799,13 +838,16 @@ WithCtesExec
                   LimitExec: skip=0, fetch=1
                     ProjectExec
                       FilterExec
-                        CteRefExec 15
+                        ProjectExec
+                          CteRefExec 15
                 LimitExec: skip=0, fetch=1
                   ProjectExec
                     FilterExec
-                      CteRefExec 15
+                      ProjectExec
+                        CteRefExec 15
             FilterExec
-              CteRefExec 15
+              ProjectExec
+                CteRefExec 15
 
 === DS09 w=16 ===
 WithCtesExec
@@ -823,7 +865,8 @@ WithCtesExec
                   HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
                     MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 1 AND 20)]
               ShuffleExchangeExec: Broadcast
-                CteRefExec 1
+                ProjectExec
+                  CteRefExec 1
   SharedCteExec 3:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_1, build=right
@@ -873,17 +916,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 3
+                                    ProjectExec
+                                      CteRefExec 3
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 3
+                                  ProjectExec
+                                    CteRefExec 3
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 3
+                  ProjectExec
+                    CteRefExec 3
   SharedCteExec 5:
     ProjectExec
       HashJoinExec (Single): on=[], filter=true, build=right
@@ -896,7 +942,8 @@ WithCtesExec
                   HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
                     MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 21 AND 40)]
               ShuffleExchangeExec: Broadcast
-                CteRefExec 4
+                ProjectExec
+                  CteRefExec 4
   SharedCteExec 6:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_8, build=right
@@ -916,17 +963,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 5
+                                    ProjectExec
+                                      CteRefExec 5
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 5
+                                  ProjectExec
+                                    CteRefExec 5
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 5
+                  ProjectExec
+                    CteRefExec 5
   SharedCteExec 7:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_11, build=right
@@ -946,17 +996,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 6
+                                    ProjectExec
+                                      CteRefExec 6
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 6
+                                  ProjectExec
+                                    CteRefExec 6
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 6
+                  ProjectExec
+                    CteRefExec 6
   SharedCteExec 8:
     ProjectExec
       HashJoinExec (Single): on=[], filter=true, build=right
@@ -969,7 +1022,8 @@ WithCtesExec
                   HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
                     MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 41 AND 60)]
               ShuffleExchangeExec: Broadcast
-                CteRefExec 7
+                ProjectExec
+                  CteRefExec 7
   SharedCteExec 9:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_15, build=right
@@ -989,17 +1043,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 8
+                                    ProjectExec
+                                      CteRefExec 8
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 8
+                                  ProjectExec
+                                    CteRefExec 8
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 8
+                  ProjectExec
+                    CteRefExec 8
   SharedCteExec 10:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_18, build=right
@@ -1019,17 +1076,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 9
+                                    ProjectExec
+                                      CteRefExec 9
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 9
+                                  ProjectExec
+                                    CteRefExec 9
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 9
+                  ProjectExec
+                    CteRefExec 9
   SharedCteExec 11:
     ProjectExec
       HashJoinExec (Single): on=[], filter=true, build=right
@@ -1042,7 +1102,8 @@ WithCtesExec
                   HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
                     MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 61 AND 80)]
               ShuffleExchangeExec: Broadcast
-                CteRefExec 10
+                ProjectExec
+                  CteRefExec 10
   SharedCteExec 12:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_22, build=right
@@ -1062,17 +1123,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 11
+                                    ProjectExec
+                                      CteRefExec 11
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 11
+                                  ProjectExec
+                                    CteRefExec 11
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 11
+                  ProjectExec
+                    CteRefExec 11
   SharedCteExec 13:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_25, build=right
@@ -1092,17 +1156,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 12
+                                    ProjectExec
+                                      CteRefExec 12
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 12
+                                  ProjectExec
+                                    CteRefExec 12
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 12
+                  ProjectExec
+                    CteRefExec 12
   SharedCteExec 14:
     ProjectExec
       HashJoinExec (Single): on=[], filter=true, build=right
@@ -1115,7 +1182,8 @@ WithCtesExec
                   HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
                     MorselScanExec: store_sales projection=[], filters=[(ss_quantity BETWEEN 81 AND 100)]
               ShuffleExchangeExec: Broadcast
-                CteRefExec 13
+                ProjectExec
+                  CteRefExec 13
   SharedCteExec 15:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_29, build=right
@@ -1135,17 +1203,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 14
+                                    ProjectExec
+                                      CteRefExec 14
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 14
+                                  ProjectExec
+                                    CteRefExec 14
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 14
+                  ProjectExec
+                    CteRefExec 14
   Body:
     ProjectExec
       HashJoinExec (Single): on=[], filter=__subquery_32, build=right
@@ -1165,17 +1236,20 @@ WithCtesExec
                               LimitExec: skip=0, fetch=1
                                 ProjectExec
                                   FilterExec
-                                    CteRefExec 15
+                                    ProjectExec
+                                      CteRefExec 15
                       ShuffleExchangeExec: Broadcast
                         LimitExec: skip=0, fetch=1
                           ShuffleExchangeExec: Single
                             LimitExec: skip=0, fetch=1
                               ProjectExec
                                 FilterExec
-                                  CteRefExec 15
+                                  ProjectExec
+                                    CteRefExec 15
               ShuffleExchangeExec: Broadcast
                 FilterExec
-                  CteRefExec 15
+                  ProjectExec
+                    CteRefExec 15
 
 === DS10 w=1 ===
 TopNExec: fetch=100, [cd_gender ASC NULLS LAST, cd_marital_status ASC NULLS LAST, cd_education_status ASC NULLS LAST, cd_purchase_estimate ASC NULLS LAST, cd_credit_rating ASC NULLS LAST, cd_dep_count ASC NULLS LAST, cd_dep_employed_count ASC NULLS LAST, cd_dep_college_count ASC NULLS LAST]
@@ -1280,16 +1354,19 @@ WithCtesExec
               ProjectExec
                 HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+5), build=right
                   FilterExec
-                    CteRefExec 1
+                    ProjectExec
+                      CteRefExec 1
                   ProjectExec
                     FilterExec
                       CteRefExec 1
               ProjectExec
                 FilterExec
-                  CteRefExec 1
+                  ProjectExec
+                    CteRefExec 1
             ProjectExec
               FilterExec
-                CteRefExec 1
+                ProjectExec
+                  CteRefExec 1
 
 === DS11 w=16 ===
 WithCtesExec
@@ -1335,13 +1412,16 @@ WithCtesExec
                       FilterExec
                         CteRefExec 1
                     FilterExec
-                      CteRefExec 1
+                      ProjectExec
+                        CteRefExec 1
                 ProjectExec
                   FilterExec
-                    CteRefExec 1
+                    ProjectExec
+                      CteRefExec 1
               ProjectExec
                 FilterExec
-                  CteRefExec 1
+                  ProjectExec
+                    CteRefExec 1
 
 === DS12 w=1 ===
 TopNExec: fetch=100, [i_category ASC NULLS LAST, i_class ASC NULLS LAST, i_item_id ASC NULLS LAST, i_item_desc ASC NULLS LAST, revenueratio ASC NULLS LAST]
@@ -2014,15 +2094,17 @@ TopNExec: fetch=100, [qoh ASC NULLS FIRST, i_product_name ASC NULLS FIRST, i_bra
                   MorselScanExec: item projection=[i_item_sk, i_brand, i_class, i_category, i_product_name]
           Body:
             UnionExec
-              HashAggExec (Rollup): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
-                ExpandExec: 3 grouping sets
-                  ShuffleExchangeExec: Hash([i_product_name, i_brand], 16)
-                    CteRefExec 1
-              HashAggExec (Final): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
-                ShuffleExchangeExec: Hash([i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], 16)
-                  HashAggExec (RollupPartial): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
-                    ExpandExec: 2 grouping sets
+              ProjectExec
+                HashAggExec (Rollup): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                  ExpandExec: 3 grouping sets
+                    ShuffleExchangeExec: Hash([i_product_name, i_brand], 16)
                       CteRefExec 1
+              ProjectExec
+                HashAggExec (Final): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                  ShuffleExchangeExec: Hash([i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], 16)
+                    HashAggExec (RollupPartial): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                      ExpandExec: 2 grouping sets
+                        CteRefExec 1
 
 === DS23 w=1 ===
 WithCtesExec
@@ -2058,30 +2140,32 @@ WithCtesExec
   Body:
     TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, sales ASC NULLS FIRST]
       UnionExec
-        ProjectExec
-          HashAggExec (Single): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(cs_quantity AS Decimal(19,0)) * cs_list_price))]
-            HashJoinExec (Inner): on=[c_customer_sk = cs_bill_customer_sk], pruned_cols=(2+2), build=right
-              MorselScanExec: customer projection=[c_customer_sk, c_first_name, c_last_name]
-              HashJoinExec (RightSemi): on=[__subquery_0 = cs_item_sk], pruned_cols=(0+3), build=right
-                ProjectExec
-                  CteRefExec 1
-                HashJoinExec (Inner): on=[c_customer_sk = cs_bill_customer_sk], pruned_cols=(0+4), build=right
-                  CteRefExec 2
-                  HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(4+0), build=right
-                    MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk, cs_quantity, cs_list_price]
-                    MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000), (d_moy = 2)]
-        ProjectExec
-          HashAggExec (Single): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(ws_quantity AS Decimal(19,0)) * ws_list_price))]
-            HashJoinExec (Inner): on=[c_customer_sk = ws_bill_customer_sk], pruned_cols=(2+2), build=right
-              MorselScanExec: customer projection=[c_customer_sk, c_first_name, c_last_name]
-              HashJoinExec (RightSemi): on=[__subquery_1 = ws_item_sk], pruned_cols=(0+3), build=right
-                ProjectExec
-                  CteRefExec 1
-                HashJoinExec (Inner): on=[c_customer_sk = ws_bill_customer_sk], pruned_cols=(0+4), build=right
-                  CteRefExec 2
-                  HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(4+0), build=right
-                    MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk, ws_quantity, ws_list_price]
-                    MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000), (d_moy = 2)]
+        TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, sales ASC NULLS FIRST]
+          ProjectExec
+            HashAggExec (Single): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(cs_quantity AS Decimal(19,0)) * cs_list_price))]
+              HashJoinExec (Inner): on=[c_customer_sk = cs_bill_customer_sk], pruned_cols=(2+2), build=right
+                MorselScanExec: customer projection=[c_customer_sk, c_first_name, c_last_name]
+                HashJoinExec (RightSemi): on=[__subquery_0 = cs_item_sk], pruned_cols=(0+3), build=right
+                  ProjectExec
+                    CteRefExec 1
+                  HashJoinExec (Inner): on=[c_customer_sk = cs_bill_customer_sk], pruned_cols=(0+4), build=right
+                    CteRefExec 2
+                    HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(4+0), build=right
+                      MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk, cs_quantity, cs_list_price]
+                      MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000), (d_moy = 2)]
+        TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, sales ASC NULLS FIRST]
+          ProjectExec
+            HashAggExec (Single): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(ws_quantity AS Decimal(19,0)) * ws_list_price))]
+              HashJoinExec (Inner): on=[c_customer_sk = ws_bill_customer_sk], pruned_cols=(2+2), build=right
+                MorselScanExec: customer projection=[c_customer_sk, c_first_name, c_last_name]
+                HashJoinExec (RightSemi): on=[__subquery_1 = ws_item_sk], pruned_cols=(0+3), build=right
+                  ProjectExec
+                    CteRefExec 1
+                  HashJoinExec (Inner): on=[c_customer_sk = ws_bill_customer_sk], pruned_cols=(0+4), build=right
+                    CteRefExec 2
+                    HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(4+0), build=right
+                      MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk, ws_quantity, ws_list_price]
+                      MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000), (d_moy = 2)]
 
 === DS23 w=16 ===
 WithCtesExec
@@ -2127,44 +2211,47 @@ WithCtesExec
                             MorselScanExec: customer projection=[c_customer_sk]
   Body:
     TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, sales ASC NULLS FIRST]
-      ShuffleExchangeExec: Single
-        UnionExec
-          ProjectExec
-            HashAggExec (Final): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(cs_quantity AS Decimal(19,0)) * cs_list_price))]
-              ShuffleExchangeExec: Hash([c_last_name, c_first_name], 16)
-                HashAggExec (Partial): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(cs_quantity AS Decimal(19,0)) * cs_list_price))]
-                  HashJoinExec (Inner): on=[c_customer_sk = cs_bill_customer_sk], pruned_cols=(2+2), build=right
-                    MorselScanExec: customer projection=[c_customer_sk, c_first_name, c_last_name]
-                    ShuffleExchangeExec: Broadcast
-                      HashJoinExec (RightSemi): on=[__subquery_0 = cs_item_sk], pruned_cols=(0+3), build=right
-                        ProjectExec
-                          CteRefExec 1
-                        ShuffleExchangeExec: Hash([cs_item_sk], 16)
-                          HashJoinExec (Inner): on=[c_customer_sk = cs_bill_customer_sk], pruned_cols=(0+4), build=right
-                            CteRefExec 2
-                            ShuffleExchangeExec: Hash([cs_bill_customer_sk], 16)
-                              HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(4+0), build=right
-                                MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk, cs_quantity, cs_list_price]
-                                ShuffleExchangeExec: Broadcast
-                                  MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000), (d_moy = 2)]
-          ProjectExec
-            HashAggExec (Final): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(ws_quantity AS Decimal(19,0)) * ws_list_price))]
-              ShuffleExchangeExec: Hash([c_last_name, c_first_name], 16)
-                HashAggExec (Partial): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(ws_quantity AS Decimal(19,0)) * ws_list_price))]
-                  HashJoinExec (Inner): on=[c_customer_sk = ws_bill_customer_sk], pruned_cols=(2+2), build=right
-                    MorselScanExec: customer projection=[c_customer_sk, c_first_name, c_last_name]
-                    ShuffleExchangeExec: Broadcast
-                      HashJoinExec (RightSemi): on=[__subquery_1 = ws_item_sk], pruned_cols=(0+3), build=right
-                        ProjectExec
-                          CteRefExec 1
-                        ShuffleExchangeExec: Hash([ws_item_sk], 16)
-                          HashJoinExec (Inner): on=[c_customer_sk = ws_bill_customer_sk], pruned_cols=(0+4), build=right
-                            CteRefExec 2
-                            ShuffleExchangeExec: Hash([ws_bill_customer_sk], 16)
-                              HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(4+0), build=right
-                                MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk, ws_quantity, ws_list_price]
-                                ShuffleExchangeExec: Broadcast
-                                  MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000), (d_moy = 2)]
+      UnionExec
+        TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, sales ASC NULLS FIRST]
+          ShuffleExchangeExec: Single
+            ProjectExec
+              HashAggExec (Final): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(cs_quantity AS Decimal(19,0)) * cs_list_price))]
+                ShuffleExchangeExec: Hash([c_last_name, c_first_name], 16)
+                  HashAggExec (Partial): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(cs_quantity AS Decimal(19,0)) * cs_list_price))]
+                    HashJoinExec (Inner): on=[c_customer_sk = cs_bill_customer_sk], pruned_cols=(2+2), build=right
+                      MorselScanExec: customer projection=[c_customer_sk, c_first_name, c_last_name]
+                      ShuffleExchangeExec: Broadcast
+                        HashJoinExec (RightSemi): on=[__subquery_0 = cs_item_sk], pruned_cols=(0+3), build=right
+                          ProjectExec
+                            CteRefExec 1
+                          ShuffleExchangeExec: Hash([cs_item_sk], 16)
+                            HashJoinExec (Inner): on=[c_customer_sk = cs_bill_customer_sk], pruned_cols=(0+4), build=right
+                              CteRefExec 2
+                              ShuffleExchangeExec: Hash([cs_bill_customer_sk], 16)
+                                HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(4+0), build=right
+                                  MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk, cs_quantity, cs_list_price]
+                                  ShuffleExchangeExec: Broadcast
+                                    MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000), (d_moy = 2)]
+        TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, sales ASC NULLS FIRST]
+          ShuffleExchangeExec: Single
+            ProjectExec
+              HashAggExec (Final): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(ws_quantity AS Decimal(19,0)) * ws_list_price))]
+                ShuffleExchangeExec: Hash([c_last_name, c_first_name], 16)
+                  HashAggExec (Partial): keys=[c_last_name, c_first_name], aggs=[SUM((CAST(ws_quantity AS Decimal(19,0)) * ws_list_price))]
+                    HashJoinExec (Inner): on=[c_customer_sk = ws_bill_customer_sk], pruned_cols=(2+2), build=right
+                      MorselScanExec: customer projection=[c_customer_sk, c_first_name, c_last_name]
+                      ShuffleExchangeExec: Broadcast
+                        HashJoinExec (RightSemi): on=[__subquery_1 = ws_item_sk], pruned_cols=(0+3), build=right
+                          ProjectExec
+                            CteRefExec 1
+                          ShuffleExchangeExec: Hash([ws_item_sk], 16)
+                            HashJoinExec (Inner): on=[c_customer_sk = ws_bill_customer_sk], pruned_cols=(0+4), build=right
+                              CteRefExec 2
+                              ShuffleExchangeExec: Hash([ws_bill_customer_sk], 16)
+                                HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(4+0), build=right
+                                  MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk, ws_quantity, ws_list_price]
+                                  ShuffleExchangeExec: Broadcast
+                                    MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000), (d_moy = 2)]
 
 === DS24 w=1 ===
 WithCtesExec
@@ -2350,10 +2437,14 @@ WithCtesExec
   Body:
     TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
       UnionExec
-        ProjectExec
-          CteRefExec 2
-        ProjectExec
-          CteRefExec 2
+        TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
+          UnionExec
+            TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
+              ProjectExec
+                CteRefExec 2
+            TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
+              ProjectExec
+                CteRefExec 2
         ProjectExec
           HashAggExec (Single): keys=[], aggs=[AVG(agg1), AVG(agg2), AVG(agg3), AVG(agg4)]
             CteRefExec 1
@@ -2384,18 +2475,24 @@ WithCtesExec
           CteRefExec 1
   Body:
     TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
-      ShuffleExchangeExec: Single
+      UnionExec
         TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
           UnionExec
-            ProjectExec
-              CteRefExec 2
-            ProjectExec
-              CteRefExec 2
-            ProjectExec
-              HashAggExec (Final): keys=[], aggs=[AVG(agg1), AVG(agg2), AVG(agg3), AVG(agg4)]
-                ShuffleExchangeExec: Single
-                  HashAggExec (Partial): keys=[], aggs=[AVG(agg1), AVG(agg2), AVG(agg3), AVG(agg4)]
-                    CteRefExec 1
+            TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
+              ShuffleExchangeExec: Single
+                TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
+                  ProjectExec
+                    CteRefExec 2
+            TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
+              ShuffleExchangeExec: Single
+                TopNExec: fetch=100, [i_item_id ASC NULLS FIRST, s_state ASC NULLS FIRST]
+                  ProjectExec
+                    CteRefExec 2
+        ProjectExec
+          HashAggExec (Final): keys=[], aggs=[AVG(agg1), AVG(agg2), AVG(agg3), AVG(agg4)]
+            ShuffleExchangeExec: Single
+              HashAggExec (Partial): keys=[], aggs=[AVG(agg1), AVG(agg2), AVG(agg3), AVG(agg4)]
+                CteRefExec 1
 
 === DS28 w=1 ===
 LimitExec: skip=0, fetch=100
@@ -4619,7 +4716,8 @@ WithCtesExec
             CteRefExec 1
           ProjectExec
             FilterExec
-              CteRefExec 1
+              ProjectExec
+                CteRefExec 1
 
 === DS64 w=16 ===
 WithCtesExec
@@ -4717,7 +4815,8 @@ WithCtesExec
               CteRefExec 1
             ProjectExec
               FilterExec
-                CteRefExec 1
+                ProjectExec
+                  CteRefExec 1
 
 === DS65 w=1 ===
 WithCtesExec
@@ -5294,14 +5393,17 @@ WithCtesExec
             HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+3), build=right
               ProjectExec
                 FilterExec
-                  CteRefExec 1
+                  ProjectExec
+                    CteRefExec 1
               ProjectExec
                 HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+2), build=right
                   ProjectExec
                     FilterExec
-                      CteRefExec 1
+                      ProjectExec
+                        CteRefExec 1
                   FilterExec
-                    CteRefExec 1
+                    ProjectExec
+                      CteRefExec 1
 
 === DS74 w=16 ===
 WithCtesExec

@@ -185,6 +185,11 @@ fn required_for<'a>(
     keys
 }
 
+// Positional consumers still need a common row layout under COUNT(*).
+fn narrowest_slot(schema: &Schema) -> Option<usize> {
+    (0..schema.len()).min_by_key(|&i| schema.field(i).data_type.nominal_byte_width())
+}
+
 fn narrow_union_indices(
     inputs: &[LogicalPlan],
     all: bool,
@@ -194,7 +199,10 @@ fn narrow_union_indices(
     if !all {
         return None;
     }
-    let keep = schema.required_indices(required);
+    let mut keep = schema.required_indices(required);
+    if keep.is_empty() {
+        keep.push(narrowest_slot(schema)?);
+    }
     let valid = !keep.is_empty()
         && keep.len() < schema.len()
         && inputs.iter().all(|p| {
@@ -374,6 +382,15 @@ fn collect_cte_uses(
         LogicalPlan::WithCtes { ctes, body } => {
             collect_cte_uses(body, required, found)?;
             for cte in ctes.iter().rev() {
+                // Resolve the carrier once, after combining every use, so
+                // dependencies see the same demand as the pruning pass.
+                let schema = cte.plan.schema_ref();
+                if let Some(keys) = found.get_mut(&cte.id)
+                    && keys.is_empty()
+                    && let Some(i) = narrowest_slot(&schema)
+                {
+                    keys.insert(schema.field(i).key());
+                }
                 let wanted = found.get(&cte.id).cloned().unwrap_or_else(|| {
                     cte.plan
                         .schema_ref()
@@ -674,27 +691,38 @@ fn prune(
             let (new_right, rc) = prune_join_input(right.take(), &right_req, uses)?;
             let ls = new_left.schema();
             let rs = new_right.schema();
-            if *join_type == JoinType::Left
-                && required
-                    .iter()
-                    .all(|k| ls.index_of_key(k).is_some() && rs.index_of_key(k).is_none())
-                && filter.as_ref().is_none_or(goose_ir::Expr::is_infallible)
+            if matches!(join_type, JoinType::Left | JoinType::Right)
+                && filter.as_ref().is_none_or(Expr::is_infallible)
             {
-                let keys = on
+                let preserve_left = *join_type == JoinType::Left;
+                let (kept, other, nullable) = if preserve_left {
+                    (&ls, &rs, &new_right)
+                } else {
+                    (&rs, &ls, &new_left)
+                };
+                if required
                     .iter()
-                    .map(|(l, r)| {
-                        if !l.is_infallible() || l.data_type(&ls).ok()? != r.data_type(&rs).ok()? {
-                            return None;
-                        }
-                        super::bindings::slot(r, &rs)
-                    })
-                    .collect::<Option<Vec<_>>>();
-                if keys.is_some_and(|k| {
-                    let facts = LogicalProperties::in_scope(&new_right, &uses.facts);
-                    facts.infallible && facts.unique_on(&k)
-                }) {
-                    // Required solely for the former join, the left keys may now be pruned.
-                    return Ok((prune(new_left, required, uses)?.0, true));
+                    .all(|k| kept.index_of_key(k).is_some() && other.index_of_key(k).is_none())
+                {
+                    let keys = on
+                        .iter()
+                        .map(|(l, r)| {
+                            let (key, unique) = if preserve_left { (l, r) } else { (r, l) };
+                            if may_fail(key, kept)
+                                || key.data_type(kept).ok()? != unique.data_type(other).ok()?
+                            {
+                                return None;
+                            }
+                            super::bindings::slot(unique, other)
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if keys.is_some_and(|k| {
+                        let facts = LogicalProperties::in_scope(nullable, &uses.facts);
+                        facts.infallible && facts.unique_on(&k)
+                    }) {
+                        let preserved = if preserve_left { new_left } else { new_right };
+                        return Ok((prune(preserved, required, uses)?.0, true));
+                    }
                 }
             }
             let mut fields = join_type.output_columns(ls.fields, rs.fields, |f| f.nullable = true);
@@ -864,5 +892,64 @@ mod tests {
             panic!()
         };
         assert_eq!(scan.projection, Some(vec![]));
+    }
+
+    #[test]
+    fn count_uses_the_same_narrow_slot_across_branches_and_shared_inputs() {
+        let schema = Schema::new(vec![
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("flag", DataType::Boolean, true),
+        ]);
+        let scan = || LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
+        let reference = || LogicalPlan::CteRef {
+            id: 1,
+            schema: schema.clone(),
+        };
+        for body in [
+            reference(),
+            LogicalPlan::Union {
+                inputs: vec![reference(), scan()],
+                all: true,
+                schema: schema.clone(),
+            },
+        ] {
+            let plan = LogicalPlan::WithCtes {
+                ctes: vec![goose_ir::CteDef {
+                    id: 1,
+                    materialized: true,
+                    plan: scan(),
+                }],
+                body: Box::new(body),
+            };
+            let (out, changed) = prune_node(plan, &HashSet::new(), false).unwrap();
+            assert!(changed);
+            assert_eq!(out.schema(), schema.project(&[1]).unwrap());
+            assert!(!prune_node(out, &HashSet::new(), false).unwrap().1);
+        }
+    }
+
+    #[test]
+    fn right_join_requires_a_unique_infallible_left_key() {
+        let left = Schema::new(vec![Field::new("l", DataType::Int64, false)]);
+        let right = Schema::new(vec![Field::new("r", DataType::Int64, false)]);
+        for rows in [1, 2] {
+            let plan = LogicalPlan::Join {
+                left: Box::new(LogicalPlan::Values {
+                    schema: left.clone(),
+                    rows: vec![vec![goose_ir::ScalarValue::Int64(1)]; rows],
+                }),
+                right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                    "t",
+                    right.clone(),
+                ))),
+                join_type: JoinType::Right,
+                on: vec![(col("l"), col("r"))],
+                filter: None,
+                schema: left.merge(&right),
+            };
+            let (plan, _) =
+                prune_node(plan, &HashSet::from([right.field(0).key()]), false).unwrap();
+            assert_eq!(matches!(plan, LogicalPlan::TableScan(_)), rows == 1);
+        }
     }
 }

@@ -123,6 +123,9 @@ fn trim_union(
 ) -> PhysicalPlan {
     use goose_ir::properties::column_slot;
     use goose_ir::properties::direct_slot;
+    // This local fallback budgets concurrent heaps against a finite pool.
+    // Logical branch bounds already participate in distributed planning,
+    // including the worker-local heap and gather required by each branch.
     let Some(limit) = config.memory_limit_bytes.filter(|&b| b != usize::MAX) else {
         return child;
     };
@@ -206,6 +209,9 @@ fn trim_union(
         return child;
     }
     'branches: for (branch, plan) in inputs.iter_mut().zip(plans) {
+        if sizes.row_bound(plan).is_some_and(|n| n <= fetch as u64) {
+            continue;
+        }
         let estimate = sizes.size(plan);
         if estimate.est_rows <= fetch as f64 || estimate.est_bytes <= heap as u64 {
             continue;
@@ -235,4 +241,58 @@ fn trim_union(
         };
     }
     child
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExecutionMode;
+    use crate::distributed::verify_plan_layouts;
+
+    #[test]
+    fn bounded_union_inputs_preserve_local_and_distributed_layouts() {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+        let top = |input| LogicalPlan::TopN {
+            input: Box::new(input),
+            exprs: vec![SortExpr::new(col("k"), true, false)],
+            fetch: 5,
+        };
+        let branch = |name| {
+            top(LogicalPlan::TableScan(TableScanSpec::new(
+                name,
+                schema.clone(),
+            )))
+        };
+        let logical = top(LogicalPlan::Union {
+            inputs: vec![branch("a"), branch("b")],
+            schema,
+            all: true,
+        });
+        let catalog = HashMap::new();
+        for workers in [1, 4] {
+            for limit in [None, Some(64 << 20)] {
+                let mut config = ExecutionConfig::default().with_memory_limit_bytes(limit);
+                if workers > 1 {
+                    config = config.with_execution_mode(ExecutionMode::DistributedInProcess {
+                        num_workers: workers,
+                    });
+                }
+                let plan = PhysicalPlanner::new(&config, &catalog)
+                    .plan_for_workers(&logical, workers)
+                    .unwrap();
+                verify_plan_layouts(&plan, workers, &catalog).unwrap();
+                let mut unions = 0;
+                plan.visit(&mut |p| {
+                    if let PhysicalPlan::Union { inputs, .. } = p {
+                        unions += 1;
+                        assert_eq!(inputs.len(), 2);
+                    }
+                    if let PhysicalPlan::TopN { input, .. } = p {
+                        assert!(!matches!(input.as_ref(), PhysicalPlan::TopN { .. }));
+                    }
+                });
+                assert_eq!(unions, 1);
+            }
+        }
+    }
 }

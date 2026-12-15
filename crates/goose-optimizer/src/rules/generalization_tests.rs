@@ -437,7 +437,7 @@ fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {
 fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
     let base = scan("t", &["k"]);
     let w = WindowExpr {
-        func: WindowFunc::Sum,
+        func: WindowFunc::Max,
         args: vec![col("k")],
         partition_by: vec![],
         order_by: vec![SortExpr::new(col("k"), true, true)],
@@ -446,17 +446,21 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
         output_name: "s".into(),
         data_type: DataType::Int64,
     };
-    for future in [true, false] {
-        let mut sum = w.clone();
+    for (func, future, expected) in [
+        (WindowFunc::Max, false, true),
+        (WindowFunc::Max, true, false),
+        (WindowFunc::Sum, false, false),
+    ] {
+        let mut aggregate = WindowExpr { func, ..w.clone() };
         if future {
-            sum.frame = Some(WindowFrame {
+            aggregate.frame = Some(WindowFrame {
                 units: WindowFrameUnits::Rows,
                 start: WindowFrameBound::CurrentRow,
                 end: WindowFrameBound::Following(1),
             });
         }
         let windows = vec![
-            sum,
+            aggregate,
             WindowExpr {
                 func: WindowFunc::DenseRank,
                 args: vec![],
@@ -499,7 +503,7 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
             let (out, changed) = WindowTopNPushdown
                 .optimize(filter(p.clone(), predicate))
                 .unwrap();
-            assert_eq!(changed, !future);
+            assert_eq!(changed, expected);
             assert_eq!(
                 count_nodes(&out, |p| matches!(
                     p,
@@ -508,7 +512,7 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
                         ..
                     }
                 )),
-                usize::from(!future)
+                usize::from(expected)
             );
         }
     }

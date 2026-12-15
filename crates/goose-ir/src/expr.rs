@@ -30,6 +30,7 @@ use crate::types::DataType;
 use crate::types::Field;
 use crate::types::ScalarValue;
 use crate::types::Schema;
+use crate::types::TemporalUnit;
 
 #[derive(Debug)]
 pub enum Expr {
@@ -447,7 +448,22 @@ impl Expr {
         };
         let cast_is_total = |expr: &Expr, dest: &DataType| {
             let src = ty(expr);
+            use DataType::*;
+            // Null is also the placeholder for an unresolved column. Only trust
+            // it when the input schema confirms the type or the value is literal.
             src.widens_to(dest)
+                || (src == Null && schema.is_some_and(|s| matches!(expr.data_type(s), Ok(Null))))
+                || matches!(
+                    (&src, dest),
+                    (TimestampMicros, Date32 | Int64)
+                        | (Date32, Int32 | Int64)
+                        | (Int32, Date32)
+                        | (Int64, TimestampMicros)
+                        | (Boolean, Float32 | Float64)
+                )
+                || (src == Boolean && dest.is_integer())
+                || (*dest == Utf8
+                    && (src.is_numeric() || matches!(src, Boolean | Date32 | TimestampMicros)))
                 || (src.is_numeric() && *dest == DataType::Float64)
                 || matches!(expr, Self::Literal(v) if v.is_null()
                     || (src.is_numeric() && dest.is_numeric() && v.cast_to(dest).is_ok()))
@@ -564,7 +580,15 @@ impl Expr {
                 }) && safe(expr)
             }
             Self::InList { expr, list, .. } => {
-                safe(expr) && list.iter().all(|v| safe(v) && ty(v) == ty(expr))
+                let value = ty(expr);
+                safe(expr)
+                    && list.iter().all(|item| {
+                        let t = ty(item);
+                        safe(item)
+                            && (t == value
+                                || t == DataType::Null
+                                || (t.is_numeric() && value.is_numeric()))
+                    })
             }
             Self::Case {
                 operand,
@@ -587,7 +611,33 @@ impl Expr {
                         let output = ty(self);
                         args.iter().all(|arg| cast_is_total(arg, &output))
                     });
+                let literal_total = match (func, args.as_slice()) {
+                    (ScalarFunc::DatePart, [Self::Literal(ScalarValue::Utf8(unit)), date])
+                        if ty(date) == DataType::Date32 =>
+                    {
+                        TemporalUnit::parse(unit).is_some()
+                            || ["isodow", "dow", "dayofweek", "doy", "dayofyear"]
+                                .iter()
+                                .any(|p| unit.trim().eq_ignore_ascii_case(p))
+                    }
+                    (ScalarFunc::DateTrunc, [Self::Literal(ScalarValue::Utf8(unit)), date])
+                        if ty(date) == DataType::Date32 && ty(self) == DataType::Date32 =>
+                    {
+                        // Earlier calendar boundaries can precede Date32::MIN.
+                        // A timestamp converted to days has ample headroom.
+                        TemporalUnit::parse(unit).is_some_and(|u| u == TemporalUnit::Day ||
+                            (u.is_calendar() && matches!(date, Self::Cast { expr, .. } if ty(expr) == DataType::TimestampMicros)))
+                    }
+                    (
+                        ScalarFunc::JsonExtractScalar,
+                        [value, Self::Literal(ScalarValue::Utf8(path))],
+                    ) if ty(value) == DataType::Variant => {
+                        crate::VariantPath::parse_strict_json_path(path).is_ok()
+                    }
+                    _ => false,
+                };
                 (total
+                    || literal_total
                     || (matches!(func, ScalarFunc::Length | ScalarFunc::OctetLength)
                         && matches!(args.as_slice(), [Self::Literal(v)] if match v {
                             ScalarValue::Binary(bytes) => i32::try_from(bytes.len()).is_ok(),
@@ -961,5 +1011,74 @@ impl Expr {
             }
         }
         Ok(field)
+    }
+}
+
+#[cfg(test)]
+mod totality_tests {
+    use super::*;
+
+    fn column(ty: DataType) -> Expr {
+        col_typed(None, "v", ty)
+    }
+
+    #[test]
+    fn primitive_casts_and_numeric_membership_are_total() {
+        use DataType::*;
+        for (src, dst) in [
+            (Int32, Date32),
+            (Date32, Int32),
+            (TimestampMicros, Date32),
+            (Int64, TimestampMicros),
+            (TimestampMicros, Int64),
+        ] {
+            assert!(cast(column(src), dst).is_infallible());
+        }
+        for dst in [
+            Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Utf8,
+        ] {
+            assert!(cast(column(Boolean), dst.clone()).is_infallible());
+            assert!(cast(column(dst), Utf8).is_infallible());
+        }
+        for src in [Date32, TimestampMicros, Decimal(38, 5)] {
+            assert!(cast(column(src), Utf8).is_infallible());
+        }
+        assert!(!cast(column(Binary), Utf8).is_infallible());
+        assert!(!cast(column(Date32), TimestampMicros).is_infallible());
+        assert!(!cast(col("unknown"), Int32).is_infallible());
+        let null = Schema::new(vec![Field::new("v", Null, true)]);
+        assert!(cast(col("v"), Date32).is_infallible_with(Some(&null), false, &|_| false, None));
+        let membership = |v| Expr::InList {
+            expr: Box::new(column(Int32)),
+            list: vec![lit(1_i64), lit(ScalarValue::Null(Null)), v],
+            negated: true,
+        };
+        assert!(membership(lit(2_i64)).is_infallible());
+        assert!(!membership(cast(column(Utf8), Int32)).is_infallible());
+    }
+
+    #[test]
+    fn units_and_paths_must_be_valid_for_the_entire_input_range() {
+        use DataType::*;
+        let temporal = |func, unit: &str, date| {
+            scalar_fn(func, vec![lit(unit.to_owned()), date]).is_infallible()
+        };
+        assert!(temporal(ScalarFunc::DatePart, " ISOdow ", column(Date32)));
+        assert!(temporal(ScalarFunc::DatePart, "months", column(Date32)));
+        assert!(!temporal(ScalarFunc::DatePart, "invalid", column(Date32)));
+        assert!(temporal(ScalarFunc::DateTrunc, "day", column(Date32)));
+        assert!(!temporal(ScalarFunc::DateTrunc, "year", column(Date32)));
+        assert!(temporal(
+            ScalarFunc::DateTrunc,
+            "year",
+            cast(column(TimestampMicros), Date32)
+        ));
+        let extract = |ty, path| {
+            scalar_fn(ScalarFunc::JsonExtractScalar, vec![column(ty), path]).is_infallible()
+        };
+        assert!(extract(Variant, lit("$.x")));
+        assert!(!extract(Variant, lit("bad")));
+        assert!(!extract(Variant, column(Utf8)));
+        assert!(!extract(Utf8, lit("$.x")));
     }
 }
