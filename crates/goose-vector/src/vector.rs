@@ -185,11 +185,6 @@ impl VariantVectorBuilder {
         self.append_variant_bytes(value.as_bytes())
     }
 
-    pub fn append_builder(&mut self, builder: &mut VariantBuilder) {
-        self.try_append_builder(builder)
-            .expect("validated Variant arena")
-    }
-
     /// Finalizes a reusable builder directly into the vector arena.
     pub fn try_append_builder(
         &mut self,

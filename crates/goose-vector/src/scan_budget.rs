@@ -328,7 +328,7 @@ impl ScanByteBudget {
         [done, rows, bytes, self.stage_progress().2]
     }
 
-    pub fn merge_worker_progress(&self, previous: &mut [u64; 4], sample: [u64; 4]) {
+    fn merge_worker_progress(&self, previous: &mut [u64; 4], sample: [u64; 4]) {
         if let Some(p) = &self.1 {
             for ((counter, last), value) in [&p.completed, &p.rows, &p.bytes, &p.spilled]
                 .into_iter()
@@ -340,20 +340,6 @@ impl ScanByteBudget {
                     v.saturating_add(delta)
                 });
                 *last = (*last).max(value);
-            }
-        }
-    }
-
-    /// Remove an abandoned stage attempt before its claimed splits are reassigned.
-    pub fn discard_worker_progress(&self, sample: [u64; 4]) {
-        if let Some(p) = &self.1 {
-            for (counter, value) in [&p.completed, &p.rows, &p.bytes, &p.spilled]
-                .into_iter()
-                .zip(sample)
-            {
-                counter.update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    v.saturating_sub(value)
-                });
             }
         }
     }
