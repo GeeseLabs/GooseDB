@@ -494,14 +494,14 @@ impl HostIoScheduler {
     }
 
     /// Local disks have low latency, so their queue capacity stays tightly bounded.
-    pub fn default_disk_capacity(cores: usize) -> usize {
+    fn default_disk_capacity(cores: usize) -> usize {
         cores
             .max(1)
             .saturating_mul(Self::DISK_CAPACITY_PER_CORE)
             .clamp(Self::MIN_DISK_CAPACITY, Self::MAX_DISK_CAPACITY)
     }
 
-    pub fn default_network_capacity(cores: usize) -> usize {
+    fn default_network_capacity(cores: usize) -> usize {
         cores
             .max(1)
             .saturating_mul(Self::NETWORK_CAPACITY_PER_CORE)

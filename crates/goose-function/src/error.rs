@@ -49,10 +49,6 @@ impl FunctionError {
         Self::new(ErrorCode::TypeMismatch, msg)
     }
 
-    pub fn division_by_zero(msg: impl Into<String>) -> Self {
-        Self::new(ErrorCode::DivisionByZero, msg)
-    }
-
     pub fn overflow(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Overflow, msg)
     }
@@ -69,16 +65,6 @@ impl FunctionError {
         let code = err.code;
         let message = err.message.clone();
         err.raise(Self::new(code, message))
-    }
-
-    pub fn into_ir_error(self) -> IrError {
-        match self.code {
-            ErrorCode::InvalidSql => IrError::InvalidSql(self.message),
-            ErrorCode::TypeMismatch => IrError::TypeMismatch(self.message),
-            ErrorCode::DivisionByZero => IrError::DivisionByZero(self.message),
-            ErrorCode::Overflow => IrError::Overflow(self.message),
-            _ => IrError::InvalidPlan(self.message),
-        }
     }
 }
 

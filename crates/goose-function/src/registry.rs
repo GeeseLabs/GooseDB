@@ -1164,31 +1164,6 @@ impl FuncRegistry {
         (entry.eval_range)(args, out_type)
     }
 
-    /// Evaluates a scalar binary operation with the same kernel used by the constant folder.
-    pub fn eval_scalar_binary(
-        &self,
-        op: BinaryOp,
-        lhs: &ScalarValue,
-        rhs: &ScalarValue,
-        out_type: &DataType,
-    ) -> exn::Result<ScalarValue, FunctionError> {
-        let lv = Vector::new_constant(lhs.clone(), 1);
-        let rv = Vector::new_constant(rhs.clone(), 1);
-        let out = self.eval_binary(op, &lv, &rv, None, out_type)?;
-        Ok(out.get_scalar(0))
-    }
-
-    pub fn eval_scalar_unary(
-        &self,
-        op: UnaryOp,
-        arg: &ScalarValue,
-        out_type: &DataType,
-    ) -> exn::Result<ScalarValue, FunctionError> {
-        let v = Vector::new_constant(arg.clone(), 1);
-        let out = self.eval_unary(op, &v, None, out_type)?;
-        Ok(out.get_scalar(0))
-    }
-
     pub fn eval_scalar_cast(
         &self,
         arg: &ScalarValue,

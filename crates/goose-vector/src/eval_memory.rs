@@ -69,7 +69,7 @@ impl EvalMemoryScope {
     }
 
     /// Releases all unabsorbed bytes currently held by this scope back to the tracker.
-    pub fn release_all(&self) {
+    fn release_all(&self) {
         let bytes = self.current.held.swap(0, Ordering::AcqRel);
         if bytes > 0 {
             self.current.tracker.release(bytes);

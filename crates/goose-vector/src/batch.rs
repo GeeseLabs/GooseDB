@@ -422,63 +422,6 @@ impl RowVector {
                 .map(|c| vector_logical_bytes(c))
                 .sum::<usize>()
     }
-
-    pub fn pretty_format(&self) -> String {
-        let compact = self.compact();
-        let headers: Vec<String> = compact
-            .schema
-            .fields
-            .iter()
-            .map(|f| f.name.clone())
-            .collect();
-        let mut rows_str = Vec::with_capacity(compact.num_rows);
-        for r in 0..compact.num_rows {
-            rows_str.push(
-                compact
-                    .columns
-                    .iter()
-                    .map(|c| c.get_scalar(r).to_string())
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-        for row in &rows_str {
-            for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(cell.len());
-            }
-        }
-        let sep = format!(
-            "+-{}-+",
-            widths
-                .iter()
-                .map(|w| "-".repeat(*w))
-                .collect::<Vec<_>>()
-                .join("-+-")
-        );
-        let mut out = String::new();
-        out.push_str(&sep);
-        out.push('\n');
-        let hdr_line = headers
-            .iter()
-            .enumerate()
-            .map(|(i, h)| format!("{:width$}", h, width = widths[i]))
-            .collect::<Vec<_>>()
-            .join(" | ");
-        out.push_str(&format!("| {hdr_line} |\n"));
-        out.push_str(&sep);
-        out.push('\n');
-        for row in rows_str {
-            let line = row
-                .iter()
-                .enumerate()
-                .map(|(i, c)| format!("{:width$}", c, width = widths[i]))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            out.push_str(&format!("| {line} |\n"));
-        }
-        out.push_str(&sep);
-        out
-    }
 }
 
 #[cfg(test)]

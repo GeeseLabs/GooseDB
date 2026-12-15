@@ -252,13 +252,6 @@ impl RuntimeFilter {
         self
     }
 
-    /// Marks an `Int32` runtime filter as targeting a `Date32` column so zone-map
-    /// pruning emits `ScalarValue::Date32` bounds directly.
-    pub fn with_date32(mut self) -> Self {
-        self.logical_type = Some(DataType::Date32);
-        self
-    }
-
     /// Attaches a logical type (e.g. `Date32`, `TimestampMicros`) for typed zone-map bounds.
     pub fn with_logical_type(mut self, dt: DataType) -> Self {
         self.logical_type = Some(dt);
@@ -320,7 +313,7 @@ impl RuntimeFilter {
     }
 
     pub fn from_date32_keys(column_name: impl Into<String>, keys: &[i32]) -> Self {
-        Self::from_i32_keys(column_name, keys).with_date32()
+        Self::from_i32_keys(column_name, keys).with_logical_type(DataType::Date32)
     }
 
     /// Returns true if this filter has zero false positives and zero false negatives
