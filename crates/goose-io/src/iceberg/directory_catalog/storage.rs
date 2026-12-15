@@ -264,7 +264,8 @@ impl CatalogStorage {
         filename: &str,
         version: u64,
     ) -> exn::Result<(), IoError> {
-        let key = child_location(root, "metadata/version-hint.text")?;
+        let root = canonical(root)?;
+        let key = child_location(&root, "metadata/version-hint.text")?;
         if canonical(&key)? != key {
             exn::bail!(IoError::access_denied("Invalid Iceberg version hint path"));
         }
