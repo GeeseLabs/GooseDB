@@ -235,9 +235,9 @@ pub struct ExecutionContext<'a> {
     pub spill_runtime: Option<Arc<dyn goose_vector::SpillRuntime>>,
     /// Optional worker shard `(worker_id, num_workers)` for partitioned distributed table scans.
     pub worker_shard: Option<(usize, usize)>,
-    /// Optional `(num_virtual_buckets, assigned_buckets)` for stages consuming virtual-bucketed
-    /// hash shuffles (used to synthesize missing `GROUPING SETS` default rows on exact owners).
-    pub virtual_bucket_assignment: Option<(usize, Arc<Vec<u16>>)>,
+    /// `(num_virtual_buckets, assigned_buckets)` of each non-broadcast incoming exchange, keyed
+    /// by exchange ID (used to synthesize missing `GROUPING SETS` default rows on exact owners).
+    pub virtual_bucket_assignments: Arc<HashMap<u64, (usize, Vec<u16>)>>,
     /// Two sealed inputs with the same virtual bucket ownership and no skew slices.
     pub(crate) paired_exchanges: Option<[u64; 2]>,
     /// Every worker derives this from the common stage plan, before a join can spill.
@@ -304,7 +304,7 @@ impl<'a> ExecutionContext<'a> {
             shared_cancelled: None,
             cte_results: None,
             worker_shard: None,
-            virtual_bucket_assignment: None,
+            virtual_bucket_assignments: Arc::default(),
             paired_exchanges: None,
 
             stage_can_subdivide_scan_ranges: false,

@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 use super::ActiveTaskGuard;
 use super::exchange_stream::StageStreamParams;
 use super::exchange_stream::build_stage_exchange_stream_override;
-use super::exchange_stream::virtual_bucket_assignment_for_stage;
+use super::exchange_stream::virtual_bucket_assignments;
 use super::open_worker_shuffle_store;
 use super::open_worker_spill_runtime;
 use crate::config::ExecutionConfig;
@@ -1377,7 +1377,7 @@ struct PreparedWorkerStageEnv {
     stage_catalog: HashMap<String, Arc<dyn TableSource>>,
     local_cfg: ExecutionConfig,
     stage_spill: Option<Arc<dyn goose_vector::SpillRuntime>>,
-    virtual_bucket_assignment: Option<(usize, Arc<Vec<u16>>)>,
+    virtual_bucket_assignments: Arc<HashMap<u64, (usize, Vec<u16>)>>,
 }
 
 struct WorkerStageEnvParams<'a> {
@@ -1551,7 +1551,8 @@ fn prepare_worker_stage_env(
     state
         .inbox
         .register_stage_resources(params.job_id, &pool, stage_spill.as_ref());
-    let virtual_bucket_assignment = virtual_bucket_assignment_for_stage(params.incoming_exchanges);
+    let virtual_bucket_assignments =
+        Arc::new(virtual_bucket_assignments(params.incoming_exchanges));
     Ok(PreparedWorkerStageEnv {
         replay_spill_bytes,
         shuffle_writer_store,
@@ -1562,7 +1563,7 @@ fn prepare_worker_stage_env(
         stage_catalog,
         local_cfg,
         stage_spill,
-        virtual_bucket_assignment,
+        virtual_bucket_assignments,
     })
 }
 
@@ -1689,7 +1690,7 @@ fn execute_worker_stage(
     ctx.memory_pool = Some(env.operator_pool.clone());
     ctx.spill_runtime = env.stage_spill.clone();
     ctx.worker_shard = Some((worker_id, num_workers));
-    ctx.virtual_bucket_assignment = env.virtual_bucket_assignment.clone();
+    ctx.virtual_bucket_assignments = env.virtual_bucket_assignments.clone();
     if let [a, b] = incoming_exchanges.as_slice()
         && !a.is_broadcast
         && !b.is_broadcast

@@ -19,7 +19,6 @@ use goose_vector::Vector;
 use super::super::stage_layout::Layouts;
 use super::*;
 use crate::planner::PhysicalPlan as P;
-use crate::planner::properties::Distribution;
 pub(super) type Row = Vec<ScalarValue>;
 
 pub(super) fn rows(batches: &[RowVector]) -> Vec<Row> {
@@ -53,7 +52,7 @@ pub(super) fn install(
         has_filter_or_reduction: false,
         estimated_base_rows: None,
     };
-    layouts.publish(id, part, &source, Distribution::Any);
+    layouts.publish(id, part, &source);
     if *part == Partitioning::Broadcast {
         local.state.replicated.lock().insert(id);
     }

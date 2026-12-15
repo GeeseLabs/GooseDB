@@ -94,6 +94,57 @@ fn iceberg_join_merges_shared_and_worker_local_file_pruning() {
 }
 
 #[test]
+fn union_branches_complete_default_groups_on_their_own_exchange_owners() {
+    ensure_wire_chunk_compression();
+    let config = ExecutionConfig {
+        num_drivers: 1,
+        aqe_enabled: false,
+        ..ExecutionConfig::default()
+    };
+    let mut workers: Vec<_> = (0..4).map(|_| local_worker(config.clone())).collect();
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, true),
+    ]);
+    let table = |rows: i64| {
+        let column = |m| (0..rows).map(|i| ScalarValue::Int64(i % m)).collect();
+        vec![make_batch(&schema, [column(7), column(5)])]
+    };
+    // The union stage reads a gathered exchange and a hash exchange. Only the
+    // owner of each empty grouping set's hash bucket may add its default row.
+    let total = "SELECT COUNT(*) AS a, COUNT(*) AS c FROM t1";
+    let sets = "SELECT a, COUNT(*) AS c FROM t2 GROUP BY GROUPING SETS ((a), (), (), (), ())";
+    let queries = [
+        format!("{total} UNION ALL {sets}"),
+        format!("{sets} UNION ALL {total}"),
+    ];
+    for t2_rows in [40, 0] {
+        let mut local = SessionContext::with_config(config.clone());
+        let mut dist = SessionContext::with_config(config.clone().with_execution_mode(
+            ExecutionMode::DistributedTcp {
+                worker_addrs: workers.iter().map(|w| w.addr()).collect(),
+            },
+        ));
+        for ctx in [&mut local, &mut dist] {
+            ctx.register_memory("t1", schema.clone(), table(30));
+            ctx.register_memory("t2", schema.clone(), table(t2_rows));
+        }
+        for sql in &queries {
+            let (expected, _) = run_sql_with_profile(&local, sql).unwrap();
+            let (actual, _) = run_sql_with_profile(&dist, sql).unwrap();
+            assert_eq!(
+                sorted_canonical_rows(&actual),
+                sorted_canonical_rows(&expected),
+                "{sql} over {t2_rows} rows"
+            );
+        }
+    }
+    for w in &mut workers {
+        w.stop();
+    }
+}
+
+#[test]
 fn spillable_shuffle_queue_and_exchange_stream_under_tight_inbox_limit() {
     ensure_wire_chunk_compression();
     let dir = TestDir::new("inbox_spill");

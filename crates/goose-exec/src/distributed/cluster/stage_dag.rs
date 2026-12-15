@@ -1021,7 +1021,12 @@ impl StageDag {
                 ) {
                     None
                 } else {
-                    Some(Partitioning::RoundRobin(build.workers))
+                    // Write a hash-distributed definition to its virtual buckets, so a
+                    // consumer stage of another width still co-locates each key.
+                    Some(
+                        crate::planner::hash_partitioning(node)
+                            .unwrap_or(Partitioning::RoundRobin(build.workers)),
+                    )
                 };
                 let stage = self.emit(node, inputs, extra, Vec::new(), None, None, true, build)?;
                 self.definitions[id] = Definition::Shared(stage, node.clone());
@@ -1238,6 +1243,7 @@ impl StageDag {
         shared: bool,
         build: &Build<'_>,
     ) -> Result<usize, DistributedError> {
+        let implicit = extra.is_some();
         let (input, part) = if let Some(part) = extra {
             (&mut *node, part)
         } else {
@@ -1261,9 +1267,7 @@ impl StageDag {
         }
         let source = build.state.source(exchange, input);
         let mut inputs = Inputs::default();
-        let preserve_hash = shared
-            && matches!(part, Partitioning::RoundRobin(_))
-            && crate::planner::hash_partitioning(input).is_some();
+        let preserve_hash = shared && implicit && matches!(part, Partitioning::Hash(..));
         self.cut(input, &mut inputs, preserve_hash, build)?;
         let plan = input.take();
         *node = source;
@@ -1309,13 +1313,10 @@ impl StageDag {
             &|_, _| true,
             &|mut stage, _| {
                 crate::planner::build_side::prepare(&mut stage.plan, state.catalog);
-                let layout = layouts.check_fragment(
-                    &mut stage.plan,
-                    workers,
-                    state,
-                    &mut |p, id, part| run(p, id, part),
-                )?;
-                layouts.publish(stage.exchange, &stage.partitioning, &stage.plan, layout);
+                layouts.check_fragment(&mut stage.plan, workers, state, &mut |p, id, part| {
+                    run(p, id, part)
+                })?;
+                layouts.publish(stage.exchange, &stage.partitioning, &stage.plan);
                 run(&stage.plan, stage.exchange, stage.partitioning)?;
                 Ok(Output::Materialized)
             },
@@ -1782,8 +1783,8 @@ impl StageDag {
                     return Ok(Output::Inline(plan));
                 }
                 let mut pipeline = stage.pipeline;
-                let layout = layouts.check(&mut plan, &mut pipeline, env)?;
-                layouts.publish(stage.exchange, &stage.partitioning, &plan, layout);
+                layouts.check(&mut plan, &mut pipeline, env)?;
+                layouts.publish(stage.exchange, &stage.partitioning, &plan);
                 if pipelines.contains(&stage.exchange) {
                     return Ok(Output::Pipeline(PipelineEdge {
                         plan,

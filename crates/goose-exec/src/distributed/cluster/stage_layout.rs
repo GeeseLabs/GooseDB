@@ -21,7 +21,6 @@ use parking_lot::Mutex;
 
 use super::Coordinator;
 use super::FragmentSources;
-use super::SHARED_EXCHANGE;
 use super::StageExchanges;
 use super::TcpExecEnv;
 use super::stage_dag::PipelineEdge;
@@ -57,16 +56,8 @@ impl Layouts {
         self.sources.lock().insert(id, Distribution::Broadcast);
     }
 
-    pub(super) fn publish(&self, id: u64, part: &Partitioning, plan: &P, input: Distribution) {
-        let layout = if id & SHARED_EXCHANGE != 0
-            && matches!(part, Partitioning::RoundRobin(_))
-            && matches!(input, Distribution::Hash(..))
-        {
-            // Shared stage consumers read the bucket of the same producer shard.
-            input
-        } else {
-            Distribution::from_partition(part, &plan.schema_ref())
-        };
+    pub(super) fn publish(&self, id: u64, part: &Partitioning, plan: &P) {
+        let layout = Distribution::from_partition(part, &plan.schema_ref());
         self.sources.lock().insert(id, layout);
     }
 
@@ -126,7 +117,7 @@ impl Layouts {
             }
             run(input, id, partition.clone())?;
             *input = state.source(id, input);
-            self.publish(id, &partition, input, Distribution::Any);
+            self.publish(id, &partition, input);
             Ok(())
         };
         let layout = self.walk(plan, workers, &mut repair)?;
@@ -432,17 +423,12 @@ mod tests {
             let catalog = HashMap::new();
             let state = StageExchanges::new(&catalog, None);
             let mut run = |_: &P, _: u64, _: Partitioning| panic!("unexpected dispatch");
-            layouts.publish(1, &Partitioning::RoundRobin(4), &source, Distribution::Any);
+            layouts.publish(1, &Partitioning::RoundRobin(4), &source);
             let error = layouts
                 .check_fragment(&mut plan, 4, &state, &mut run)
                 .unwrap_err();
             assert!(error.message.starts_with(operator), "{}", error.message);
-            layouts.publish(
-                1,
-                &Partitioning::Hash(vec![col("k")], 4),
-                &source,
-                Distribution::Any,
-            );
+            layouts.publish(1, &Partitioning::Hash(vec![col("k")], 4), &source);
             layouts
                 .check_fragment(&mut plan, 4, &state, &mut run)
                 .unwrap();
@@ -471,13 +457,8 @@ mod tests {
         };
         let layouts = Layouts::new(None, 0);
         let part = Partitioning::Hash(vec![col("k")], 4);
-        layouts.publish(
-            1,
-            &Partitioning::RoundRobin(4),
-            &source(1),
-            Distribution::Any,
-        );
-        layouts.publish(2, &part, &source(2), Distribution::Any);
+        layouts.publish(1, &Partitioning::RoundRobin(4), &source(1));
+        layouts.publish(2, &part, &source(2));
         let catalog = HashMap::new();
         let state = StageExchanges::new(&catalog, None);
         let mut run = |_: &P, _: u64, _: Partitioning| panic!("debug validation must not dispatch");
@@ -489,7 +470,7 @@ mod tests {
                 .message
                 .contains("Join requires an additional distributed exchange Hash")
         );
-        layouts.publish(1, &part, &source(1), Distribution::Any);
+        layouts.publish(1, &part, &source(1));
         layouts
             .check_fragment(&mut join, 4, &state, &mut run)
             .unwrap();
@@ -525,7 +506,7 @@ mod tests {
         let mut run = |_: &P, _: u64, _: Partitioning| panic!("unexpected dispatch");
 
         // 1. Pre-exchange partial Window passes over unpartitioned RoundRobin input.
-        layouts.publish(1, &Partitioning::RoundRobin(4), &source, Distribution::Any);
+        layouts.publish(1, &Partitioning::RoundRobin(4), &source);
         let win_expr = WindowExpr {
             func: WindowFunc::Rank,
             args: vec![],
@@ -602,7 +583,6 @@ mod tests {
             1,
             &Partitioning::Hash(vec![col("k0"), col("k1")], 4),
             &source,
-            Distribution::Any,
         );
         layouts
             .check_fragment(&mut lower_rollup, 4, &state, &mut run)
@@ -719,7 +699,7 @@ mod tests {
             has_filter_or_reduction: false,
             estimated_base_rows: None,
         };
-        layouts.publish(1, &Partitioning::RoundRobin(4), &rr_src, Distribution::Any);
+        layouts.publish(1, &Partitioning::RoundRobin(4), &rr_src);
         let err = layouts
             .check_fragment(&mut pruned_rollup, 4, &state, &mut run)
             .unwrap_err();
