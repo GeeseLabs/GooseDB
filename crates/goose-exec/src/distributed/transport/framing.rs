@@ -413,15 +413,26 @@ impl TimeoutCache {
         deadline: Instant,
         written: &mut usize,
     ) -> io::Result<()> {
+        // Cap each socket write so cancellation and deadlines are observed on platforms
+        // (notably Windows Winsock) that otherwise buffer an entire large single send().
+        const MAX_WRITE_CHUNK: usize = 256 << 10;
         while !a.is_empty() || !b.is_empty() {
             let remaining = time_remaining(deadline)?;
             self.ensure_write_within(stream, remaining)?;
             let result = if a.is_empty() {
-                stream.write(b)
+                let len = b.len().min(MAX_WRITE_CHUNK);
+                stream.write(&b[..len])
             } else if b.is_empty() {
-                stream.write(a)
+                let len = a.len().min(MAX_WRITE_CHUNK);
+                stream.write(&a[..len])
             } else {
-                stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
+                let a_len = a.len().min(MAX_WRITE_CHUNK);
+                let b_len = b.len().min(MAX_WRITE_CHUNK.saturating_sub(a_len));
+                if b_len == 0 {
+                    stream.write(&a[..a_len])
+                } else {
+                    stream.write_vectored(&[IoSlice::new(&a[..a_len]), IoSlice::new(&b[..b_len])])
+                }
             };
             match result {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),

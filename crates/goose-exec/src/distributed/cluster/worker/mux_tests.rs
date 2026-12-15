@@ -1095,7 +1095,10 @@ fn a_stream_that_expires_before_its_write_fails_alone() {
     let (addr, acked) = unacknowledging_peer(cost, key(0));
     let sibling = MuxStream::open(&addr, key(84), 1, 1 << 20).unwrap();
     assert!(sibling.offer(&frame).unwrap());
-    until(|| acked.load(Ordering::Relaxed) == 1);
+    // Wait for the acknowledgement too so the sibling's write has released its admission permit
+    // before we drain every permit from the scheduler.
+    until(|| !sibling.outstanding().unwrap());
+    assert_eq!(acked.load(Ordering::Relaxed), 1);
     // With admission held, the expiring stream's frame waits for admission past its deadline.
     let held = hold_send_admission(&scheduler);
     let expiring = {

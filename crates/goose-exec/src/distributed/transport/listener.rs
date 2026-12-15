@@ -15,6 +15,7 @@
 //! Worker TCP listener loops, bounded request queues, and stage/control lane dispatching.
 
 use std::collections::VecDeque;
+use std::io::Read;
 use std::io::Write;
 use std::io::{self};
 use std::net::Shutdown;
@@ -138,6 +139,27 @@ fn write_terminal_reply(stream: &mut TcpStream, timeouts: &mut TimeoutCache, rep
     let _cleanup = goose_vector::QueryDeadline::default().replace();
     let _no_interrupt = InterruptScope::isolate();
     let _ = timeouts.write_frame_before(stream, reply, Instant::now() + TERMINAL_REPLY_TIMEOUT);
+}
+
+/// Writes a terminal error reply on a connection whose request body was not fully read, then
+/// half-closes the write side and briefly drains unread bytes so closing sends a clean FIN
+/// rather than a TCP RST that would discard the reply on Windows.
+fn close_after_terminal_reply(
+    stream: &mut TcpStream,
+    timeouts: &mut TimeoutCache,
+    reply: &WireMessage,
+) {
+    write_terminal_reply(stream, timeouts, reply);
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut discard = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline {
+        match stream.read(&mut discard) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// The scope of `job`'s current generation. With `scopes` configured, an absent job yields a
@@ -269,7 +291,7 @@ fn serve_connection(
             Ok(scope) => scope,
             Err(reply) => {
                 // The body is unread, so the connection closes after the reply.
-                write_terminal_reply(&mut stream, &mut timeouts, &reply);
+                close_after_terminal_reply(&mut stream, &mut timeouts, &reply);
                 return;
             }
         };
@@ -610,11 +632,19 @@ pub(crate) fn start_stage_listener(
                                         Ok(reply) => Ok(reply),
                                         Err(reply) => {
                                             drop((_job_interrupt, _job_deadline));
-                                            write_terminal_reply(
-                                                &mut stream,
-                                                &mut timeouts,
-                                                &reply,
-                                            );
+                                            if decoded {
+                                                write_terminal_reply(
+                                                    &mut stream,
+                                                    &mut timeouts,
+                                                    &reply,
+                                                );
+                                            } else {
+                                                close_after_terminal_reply(
+                                                    &mut stream,
+                                                    &mut timeouts,
+                                                    &reply,
+                                                );
+                                            }
                                             // Only a fully read request leaves the socket in
                                             // step for another request.
                                             Err(decoded)
