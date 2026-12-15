@@ -308,6 +308,13 @@ Run a longer sweep with `GOOSE_SQL_TEST_SEED=1000 GOOSE_SQL_TEST_CASES=1000 carg
 
 The reference evaluator and execution engine share the bound plan, so a type inference or implicit cast error introduced during binding can affect both results equally.
 
+Run `cargo test -p goose-test-utils --test sql_ecosystem_pushdown_grill` for
+the fixed layered queries and the one- and four-worker physical plans in
+`tests/optimizer/ecosystem/`. To update these plans after an intentional
+change, rerun with `UPDATE_SNAPSHOTS=1` and review the diff. A generated
+failure reports the case number and SQL. Use `generated(i)` with that case
+number to reproduce its query independently.
+
 ### Adversarial SQL and `.goose` corruption suites
 
 `cargo test -p goose-exec --test sql_adversarial_diff` compares SQL results with a reference

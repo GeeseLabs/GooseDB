@@ -621,22 +621,21 @@ impl ExecutionProfile {
         self.root.as_ref().map_or(0, |root| root.sum_metric(field))
     }
 
-    fn spill_metric(&self, recorded: u64, field: fn(&ExecutionProfileNode) -> u64) -> u64 {
-        let total = self
-            .exchange_profiles
+    // Producers below an exchange have separate trees, outside the final stage.
+    fn stage_metric(&self, field: fn(&ExecutionProfileNode) -> u64) -> u64 {
+        self.exchange_profiles
             .values()
             .fold(self.root_metric(field), |sum, node| {
                 sum.saturating_add(node.sum_metric(field))
-            });
-        recorded.max(total)
+            })
     }
 
     pub fn aggregate_pruned_row_groups(&self) -> u64 {
-        self.root_metric(|n| n.metrics.pruned_row_groups)
+        self.stage_metric(|n| n.metrics.pruned_row_groups)
     }
 
     pub fn aggregate_pruned_files(&self) -> u64 {
-        self.root_metric(|n| n.metrics.pruned_files)
+        self.stage_metric(|n| n.metrics.pruned_files)
     }
 
     pub fn aggregate_bytes_scanned(&self) -> u64 {
@@ -644,11 +643,13 @@ impl ExecutionProfile {
     }
 
     pub fn aggregate_spilled_bytes(&self) -> u64 {
-        self.spill_metric(self.spilled_bytes, |n| n.metrics.spilled_bytes)
+        self.spilled_bytes
+            .max(self.stage_metric(|n| n.metrics.spilled_bytes))
     }
 
     pub fn aggregate_spill_files(&self) -> u64 {
-        self.spill_metric(self.spill_files, |n| n.metrics.spill_files)
+        self.spill_files
+            .max(self.stage_metric(|n| n.metrics.spill_files))
     }
 }
 
