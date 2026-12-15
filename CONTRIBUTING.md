@@ -265,7 +265,7 @@ Review the design before interpreting benchmark results.
 | 1. Crate boundaries | Keep core crates pure/synchronous and isolate codecs and storage in `goose-format`, `goose-parquet`, and `goose-io`. | `xtask/src/policy.rs` (`cargo x lint`) |
 | 2. Foundational primitives | Use `fastant::Instant`, `fastrace`, `logforth`, `exn`, `asyncband`, and `cache2`. | `clippy.toml` (`disallowed-types` / `disallowed-methods`) |
 | 3. Typed errors & purity | Preserve `goose_ir::ErrorCode` end-to-end; forbid `Result<_, String>`, `println!`, and `eprintln!` in library crates. | `xtask/src/policy.rs` source policy checks |
-| 4. Single host/runtime boundary | Centralize all host OS reads (env, clock, parallelism, cgroup, host files) and shared runtime services on `goose_ir::GlobalContext`; enforce path/endpoint confinement and URI/secret redaction. | `clippy.toml` `disallowed-methods` + `xtask/src/policy.rs` `HOST_BOUNDARIES` |
+| 4. Single host/runtime boundary | Centralize all host OS reads (env, clock, entropy, parallelism, cgroup, host files) and shared runtime services on `goose_ir::GlobalContext`; enforce path/endpoint confinement and URI/secret redaction. | `clippy.toml` `disallowed-methods` + `xtask/src/policy.rs` `HOST_BOUNDARIES` and `UNMANAGED_ALLOWLIST` |
 | 5. Zero silent suppression | Fix warnings at the source; allow only reasoned `#[expect(..., reason = "...")]`; keep 13-line Apache-2.0 headers and clean dependencies. | `[workspace.lints.clippy]`, `hawkeye`, `cargo deny` |
 | 6. Interface orthogonality & ABI | Keep CLI shorthands, SQL `OVERWRITE`/mount DDL, and protocol surfaces consistent; preserve the 12-symbol C11 ABI (`crates/goose-dataframe/include/goose.h`). | `scripts/verify-release.sh` in CI |
 | 7. Principled execution | Base rewrites on relational properties and cost models; keep vector specialization under `MemoryPool`, selection-mask, deadline, and budget contracts. | Structural IDs, `MemoryPool` & spill tests |
@@ -314,6 +314,18 @@ the fixed layered queries and the one- and four-worker physical plans in
 change, rerun with `UPDATE_SNAPSHOTS=1` and review the diff. A generated
 failure reports the case number and SQL. Use `generated(i)` with that case
 number to reproduce its query independently.
+
+### Deterministic simulation
+
+A `SimRuntime` (`crates/goose-ir/src/runtime/`) installed with `GlobalContext::isolated().simulation(runtime)` replaces the monotonic clock, entropy, and table hash seeds for everything that reads the context. Under it, `MorselThreadPool` runs every logical driver of a scope on the calling thread: the seed chooses the next runnable driver, a quantum lasts a seeded number of `QuantumBudget::should_yield` calls, each call advances virtual time by one unit, and the clock jumps to the next timer when no driver can run. Credit-paced shuffle producers, blocking-root shuffle output, and result streams run as coroutines that hand control back and forth with the scheduler or consumer, so exactly one thread runs at a time and a result stream holds at most one batch. They keep a host thread for their stack only because the exchange inbox and shuffle writer wait for credit inside synchronous calls; both sides wait only on the hand-off itself, never on a timed wait or sleep, and a coroutine's checkpoints draw on its driver's quantum. Keep that strict turn-taking until those paths become resumable state machines. The first error of a scope retires its siblings, and every blocked driver looks at its source again whenever timer events run. `QueryDeadline` uses `GlobalContext::monotonic_ns`, so deadlines follow virtual time. Unfinished drivers with nothing runnable and no timer stop the run as a deadlock; an exhausted event budget stops it as a livelock. Each failure reports the seed, scenario, virtual time, last event, last injected fault, violated invariant, and trace digest. Without a runtime, the host pool, WFQ scheduling, and randomized hashing are unchanged.
+
+```sh
+GOOSE_DST_SEED=42 cargo run -p goose-test-utils --bin goose-dst
+GOOSE_DST_SEED=1000 GOOSE_DST_SEEDS=200 GOOSE_DST_SCENARIO=sql cargo run --release -p goose-test-utils --bin goose-dst
+cargo test -p goose-test-utils --bin goose-dst
+```
+
+Each passing run prints one line with its trace and result digests; the same seed prints the same line in every process. Network and storage simulations schedule `SimEvent`s on the runtime's timer wheel, draw from their own `EntropyDomain`, and ask `SimRuntime::inject` whether a `FaultPoint` fires. `cargo x policy` rejects a new production call site that reads the host clock, draws host entropy, or spawns a host thread or task outside `GlobalContext` and the runtime. Existing call sites are listed with per-file counts in `UNMANAGED_ALLOWLIST` (`xtask/src/policy.rs`); lower a count when a call site moves behind the runtime boundary.
 
 ### Adversarial SQL and `.goose` corruption suites
 

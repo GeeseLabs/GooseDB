@@ -132,6 +132,10 @@ impl PartialOutput<'_> {
         }
     }
 
+    fn is_shuffle(&self) -> bool {
+        matches!(self, Self::Shuffle(_))
+    }
+
     fn finish(self) -> exn::Result<(), ExecError> {
         match self {
             Self::Shuffle(writer) => writer.finish(),
@@ -279,12 +283,15 @@ impl<'a> DriverPartialAgg<'a> {
         self.reservation.clear();
     }
 
+    /// Emits the groups held so far. A pipeline calls this between union branches,
+    /// after their drivers returned.
     pub(in crate::engine) fn flush_groups(
         &mut self,
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<(), ExecError> {
         if self.state.has_groups() {
-            self.flush(ctx)?;
+            let shuffle = self.output.is_shuffle();
+            outside_drivers(shuffle, || self.flush(ctx))?;
         }
         Ok(())
     }
@@ -319,15 +326,34 @@ impl<'a> DriverPartialAgg<'a> {
         Ok(())
     }
 
+    /// Emits the remaining groups and closes the output once every driver returned.
     pub(in crate::engine) fn finish(
         mut self,
         emit_global_identity: bool,
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<(), ExecError> {
-        if self.state.has_groups() || emit_global_identity {
-            self.flush(ctx)?;
-        }
-        self.output.finish()
+        let shuffle = self.output.is_shuffle();
+        outside_drivers(shuffle, move || {
+            if self.state.has_groups() || emit_global_identity {
+                self.flush(ctx)?;
+            }
+            self.output.finish()
+        })
+    }
+}
+
+/// Runs a flush issued after the pipeline's drivers returned. A shuffle push waits
+/// for exchange credit, so under a simulation the flush gets its own credit
+/// continuation and suspends as a blocked driver instead of waiting on the only
+/// thread. A pull output, and every native run, flush inline.
+fn outside_drivers(
+    shuffle: bool,
+    work: impl FnOnce() -> exn::Result<(), ExecError> + Send,
+) -> exn::Result<(), ExecError> {
+    if shuffle {
+        crate::pool::credit::cooperative(work)
+    } else {
+        work()
     }
 }
 

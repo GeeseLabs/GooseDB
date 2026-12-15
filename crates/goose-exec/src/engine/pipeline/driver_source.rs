@@ -33,6 +33,7 @@ use super::sink::build_driver_sink;
 use crate::ProfileOperatorKind as Kind;
 use crate::engine::ExchangeBatchStream;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::partial::PartialSink;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
@@ -247,6 +248,26 @@ pub(super) fn run_exchange_stream_source<'a>(
     Ok(sinks)
 }
 
+/// Runs emission that happens after a pipeline's drivers returned. A streaming
+/// shuffle waits for exchange credit inside each push, so under a simulation the
+/// emission gets its own credit continuation and suspends as a blocked driver
+/// instead of waiting on the only thread. Other sinks, and every native run, run
+/// `work` inline.
+pub(super) fn emit_after_drivers<T: Send>(
+    kind: &PipelineSinkKind<'_>,
+    work: impl FnOnce() -> exn::Result<T, ExecError> + Send,
+) -> exn::Result<T, ExecError> {
+    if matches!(
+        kind.target(),
+        PipelineSinkKind::Stream(_)
+            | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
+    ) {
+        crate::pool::credit::cooperative(work)
+    } else {
+        work()
+    }
+}
+
 pub(super) fn emit_unmatched_right_rows<'a>(
     steps: &[StreamStep],
     sinks: &mut Vec<DriverSink<'a>>,
@@ -346,17 +367,20 @@ pub(super) fn emit_unmatched_right_rows<'a>(
             )?;
             sinks.splice(..0, restored);
         } else {
-            let mut scratches = (0..tail.len())
-                .map(|_| JoinProbeScratch::default())
-                .collect::<Vec<_>>();
-            table.for_each_unmatched_right(
-                probe_schema,
-                output_schema,
-                output_projection.as_ref(),
-                size,
-                || ctx.check_cancelled(),
-                |batch| apply_steps_and_feed(batch, tail, &mut scratches, &mut sinks[0], ctx),
-            )?;
+            let sink = &mut sinks[0];
+            emit_after_drivers(kind, || {
+                let mut scratches = (0..tail.len())
+                    .map(|_| JoinProbeScratch::default())
+                    .collect::<Vec<_>>();
+                table.for_each_unmatched_right(
+                    probe_schema,
+                    output_schema,
+                    output_projection.as_ref(),
+                    size,
+                    || ctx.check_cancelled(),
+                    |batch| apply_steps_and_feed(batch, tail, &mut scratches, sink, ctx),
+                )
+            })?;
         }
     }
     Ok(())

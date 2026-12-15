@@ -19,12 +19,12 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use fastant::Instant;
 use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
 use crate::distributed::shuffle::StreamingShuffle;
 use crate::engine::ExecutionContext;
+use crate::engine::ProfileStart;
 use crate::engine::steps::DriverSink;
 use crate::error::ExecError;
 use crate::metrics::OutputSchedule;
@@ -77,10 +77,10 @@ impl DriverStats {
     ) -> exn::Result<(), ExecError> {
         let host = GlobalContext::current();
         let cpu = host.thread_cpu_time_ns();
-        let start = Instant::now();
+        let start = ProfileStart::now();
         close()?;
         self.finishes += 1;
-        self.finish_wall_ns += start.elapsed().as_nanos() as u64;
+        self.finish_wall_ns += start.elapsed_ns();
         match cpu.and_then(|v| host.thread_cpu_time_ns()?.checked_sub(v)) {
             Some(ns) => self.finish_cpu_ns += ns,
             None => self.cpu_ns = None,
@@ -98,7 +98,7 @@ fn schedule<S, T>(
 ) -> exn::Result<OutputSchedule, ExecError> {
     let mut summary = admission.schedule();
     let stopped = AtomicBool::new(false);
-    let start = Instant::now();
+    let start = ProfileStart::now();
     let work = |stats: &mut DriverStats| -> exn::Result<(), ExecError> {
         let mut state = open();
         while !stopped.load(Ordering::Acquire) {
@@ -134,9 +134,11 @@ fn schedule<S, T>(
     };
     // Only retained, unordered hash output enters the pool. Its publication
     // either runs inline or has independent senders. A live stream stays on
-    // its caller and keeps any enclosing credit continuation.
+    // its caller and keeps any enclosing credit continuation. Under a simulation
+    // a lane without one gets its own, so exhausted exchange credit suspends it
+    // as a blocked driver instead of waiting on the only thread.
     let results = if summary.admitted == 1 {
-        vec![run(0)?]
+        vec![credit::cooperative(|| run(0))?]
     } else {
         let count = summary.admitted as usize;
         crate::pool::MorselThreadPool::global()
@@ -144,7 +146,7 @@ fn schedule<S, T>(
             .into_iter()
             .collect::<exn::Result<Vec<_>, ExecError>>()?
     };
-    summary.wall_ns = start.elapsed().as_nanos() as u64;
+    summary.wall_ns = start.elapsed_ns();
     for s in results {
         summary.active += u64::from(s.batches > 0 || (admission.finish_only && s.finishes > 0));
         summary.batches += s.batches;
@@ -313,6 +315,88 @@ mod tests {
             assert_eq!(stats.active == 0, units == 0);
             assert!(stats.finish_cpu_ns <= stats.cpu_ns);
         }
+    }
+
+    #[test]
+    fn simulated_single_lane_output_suspends_on_credit_instead_of_waiting() {
+        use std::sync::Arc;
+
+        use goose_ir::runtime::EventKind;
+        use goose_ir::runtime::SimConfig;
+        use goose_ir::runtime::SimEvent;
+        use goose_ir::runtime::SimRuntime;
+
+        use crate::pool::DriverSignal;
+        use crate::pool::DriverTicket;
+        use crate::pool::credit::CreditWait;
+
+        const MS: u64 = 1_000_000;
+        /// One credit, returned by the simulated consumer every millisecond.
+        #[derive(Default)]
+        struct Credit {
+            available: AtomicBool,
+            signal: Arc<DriverSignal>,
+        }
+        fn consume(runtime: &SimRuntime, credit: Arc<Credit>, left: usize) {
+            credit.available.store(true, Ordering::Release);
+            credit.signal.notify();
+            if left > 1 {
+                runtime.schedule_after(
+                    MS,
+                    SimEvent::new(EventKind::Workload, "consumer", 0),
+                    move |runtime| consume(runtime, credit, left - 1),
+                );
+            }
+        }
+
+        let runtime = SimRuntime::new(SimConfig::new(32));
+        let context = GlobalContext::isolated()
+            .simulation(runtime.clone())
+            .parallelism(2)
+            .build();
+        let _entered = context.enter();
+        let credit = Arc::new(Credit::default());
+        let units = 6;
+        runtime.schedule_at(MS, SimEvent::new(EventKind::Workload, "consumer", 0), {
+            let credit = credit.clone();
+            move |runtime| consume(runtime, credit, units)
+        });
+        let pending = Mutex::new(0..units);
+        let sent_at = Mutex::new(Vec::new());
+        // An ordered output runs on one lane, as a blocking root's does.
+        let stats = schedule(
+            Admission {
+                units,
+                ordered: true,
+                ..parallel()
+            },
+            || (),
+            || Ok(pending.lock().next()),
+            |(), _| loop {
+                let observed = credit.signal.generation();
+                if credit.available.swap(false, Ordering::AcqRel) {
+                    sent_at.lock().push(runtime.now_ns());
+                    return Ok(());
+                }
+                let ticket = DriverTicket::new(&credit.signal, observed);
+                match credit::wait_for_credit(Some(ticket)) {
+                    CreditWait::Resumed => {}
+                    CreditWait::Blocking => panic!("simulated output waited on the host"),
+                    CreditWait::Stopped => {
+                        exn::bail!(ExecError::cancelled("output stopped"))
+                    }
+                }
+            },
+            |()| Ok(()),
+        )
+        .unwrap();
+        assert_eq!((stats.admitted, stats.batches), (1, units as u64));
+        let sent_at = sent_at.into_inner();
+        for (i, at) in sent_at.iter().enumerate() {
+            let due = (i as u64 + 1) * MS;
+            assert!((due..due + MS / 10).contains(at), "{sent_at:?}");
+        }
+        assert!(runtime.failure().is_none());
     }
 
     #[test]

@@ -94,6 +94,34 @@ pub(super) fn schedule_sink_drivers<'a, S: Send>(
     more: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
     let sink_kind = sink_kind.target();
+    let pull = match sink_kind {
+        PipelineSinkKind::Pull(sink)
+        | PipelineSinkKind::GracePull(sink)
+        | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink)) => Some(sink),
+        _ => None,
+    };
+    // Checks the context only: a native query must not create the process pool here.
+    if pull.is_some() && crate::pool::simulation_active() {
+        // A simulated pool runs every driver on one thread, so no pull sink may park
+        // it on the output slot. Each driver yields to the cooperative scheduler
+        // instead, and the first error retires its siblings. Credit-paced sinks below
+        // keep their continuations, which suspend as blocked simulated drivers. A
+        // cancelled stream or query fails the driver instead of ending it as complete.
+        let result = run_driver_tasks_quanta(count, init, &|state| {
+            if let Some(sink) = pull
+                && sink.producer_retired()?
+            {
+                return Ok(false);
+            }
+            more(state)
+        });
+        if result.is_err()
+            && let Some(sink) = pull
+        {
+            sink.cancel_producer();
+        }
+        return result;
+    }
     if let PipelineSinkKind::Pull(sink)
     | PipelineSinkKind::GracePull(sink)
     | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink)) = sink_kind
@@ -104,7 +132,7 @@ pub(super) fn schedule_sink_drivers<'a, S: Send>(
             &|| sink.cancel_producer(),
             &|d| {
                 let mut state = init(d)?;
-                while !sink.producer_aborted() && more(&mut state)? {
+                while !sink.producer_retired()? && more(&mut state)? {
                     if let Some(reason) = state.blocked.take() {
                         reason.wait_local();
                     }
@@ -264,4 +292,51 @@ fn run_scoped_sink_drivers<T: Send>(
                 .ok_or_else(|| ExecError::internal(missing_msg).into())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::engine::RootOutput;
+    use crate::engine::pull::PhysicalPullSink;
+    use crate::memory_pool::MemoryPool;
+    use crate::spill_buffer::SpillableBatchBuffer;
+
+    #[test]
+    fn a_native_single_driver_pull_never_creates_the_worker_pool() {
+        let host = goose_ir::GlobalContext::isolated().build();
+        let _entered = host.enter();
+        let exec = crate::ExecGlobalContext::current();
+        let output: RootOutput = Arc::new(|_| Ok(()));
+        let sink = PhysicalPullSink::for_output(
+            output,
+            MemoryPool::new(1 << 20),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let kind = PipelineSinkKind::Pull(&sink);
+        let init = |_| {
+            Ok(SinkDriverState {
+                sink: DriverSink::Collect(SpillableBatchBuffer::new(
+                    None,
+                    None,
+                    OperatorMetrics::new_arc(),
+                    "Native pull test",
+                )),
+                scratches: Vec::new(),
+                cursor: (),
+                blocked: None,
+                has_open_claim: false,
+            })
+        };
+        let steps = AtomicUsize::new(0);
+        let more = |_: &mut SinkDriverState<'_, ()>| Ok(steps.fetch_add(1, Ordering::Relaxed) < 3);
+        let sinks = schedule_sink_drivers(&kind, 1, &init, &more).unwrap();
+        assert_eq!(sinks.len(), 1);
+        assert_eq!(steps.into_inner(), 4);
+        assert!(!exec.has_morsel_pool(), "a single native driver ran inline");
+    }
 }

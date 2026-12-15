@@ -20,7 +20,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
-use fastant::Instant;
 use goose_ir::GlobalContext;
 use goose_ir::Schema;
 use goose_ir::TenantTag;
@@ -37,6 +36,7 @@ use super::CteResults;
 use super::ExecutionContext;
 use super::PhysicalPlan;
 use super::PipelineSinkKind;
+use super::ProfileStart;
 use super::RootBatches;
 use super::SinkRuntime;
 use super::finish_physical_profile;
@@ -128,7 +128,7 @@ impl PullSlotPermit<'_> {
             return Err(ExecError::cancelled("Result stream was cancelled").into());
         }
         if let PullTarget::Output(sink) = &self.sink.target {
-            return deliver_root_chunks(batch.0, sink)
+            return deliver_root_chunks(batch.0, sink, || self.sink.check_interrupted())
                 .inspect_err(|e| self.sink.slot.fail((**e).clone()));
         }
         self.committed = true;
@@ -139,6 +139,11 @@ impl PullSlotPermit<'_> {
             self.sink.slot.close();
             return Err(ExecError::cancelled("Result stream was released").into());
         }
+        if let Some(handoff) = &self.sink.handoff {
+            // Suspend until the consumer asks for the next batch, so the producer and
+            // the consumer never run at the same time.
+            handoff.wait()?;
+        }
         Ok(())
     }
 }
@@ -148,11 +153,75 @@ enum PullStep {
     Finished(Box<ExecutionProfile>),
 }
 
+/// Strict alternation between a simulated stream's consumer and its producer, which
+/// runs as a coroutine on a result worker. The consumer grants one step and waits for
+/// the next item; the producer runs until it delivers that item, then waits for the
+/// next grant. Exactly one side runs at a time, so the interleaving is a function of
+/// the seed, and at most one charged batch is ever outstanding.
+///
+/// The producer keeps its own stack because a pipeline pushes into the sink from deep
+/// inside synchronous operator and exchange calls that cannot return to the consumer
+/// between batches. Stepping it on the consumer's thread would mean buffering its whole
+/// output, which the stream's memory bound forbids. Both sides wait only on the
+/// hand-off channels, never on a timed wait or a sleep: the only code that runs on both
+/// threads at once is the channel transfer itself, and the producer releases its plan
+/// and query scopes before its final send.
+struct PullHandoff {
+    grants: Mutex<mpsc::Receiver<Grant>>,
+    /// Set once the producer was told to stop; every later wait fails at once.
+    stopped: AtomicBool,
+}
+
+enum Grant {
+    /// Run until the next item.
+    Step,
+    /// Release everything and finish without producing another item.
+    Stop,
+}
+
+impl PullHandoff {
+    fn wait(&self) -> exn::Result<(), ExecError> {
+        let grants = self.grants.lock();
+        if !self.stopped.load(Ordering::Acquire) {
+            if let Ok(Grant::Step) = grants.recv() {
+                return Ok(());
+            }
+            self.stopped.store(true, Ordering::Release);
+        }
+        Err(ExecError::cancelled("Result stream was released").into())
+    }
+}
+
+/// The consumer's side of a simulated hand-off, shared with the stream's cancel
+/// handles.
+struct PullResume {
+    grants: mpsc::Sender<Grant>,
+    /// Disconnects once the producer job has returned and dropped everything it held.
+    finished: Mutex<mpsc::Receiver<()>>,
+}
+
+impl PullResume {
+    fn grant(&self) {
+        // A failed grant means the producer already finished; its channel reports how.
+        let _ = self.grants.send(Grant::Step);
+    }
+
+    /// Resumes a suspended producer only to retire it, and waits until it has
+    /// finished, so the caller never runs beside it. Returns at once when the
+    /// producer has already finished.
+    fn retire(&self) {
+        let _ = self.grants.send(Grant::Stop);
+        let _ = self.finished.lock().recv();
+    }
+}
+
 enum PullSource {
     Buffered {
         receiver: mpsc::Receiver<PullItem>,
         producer: ResultProducer,
         slot: Arc<PullSlot>,
+        /// Grants for a simulated producer; `None` for a host producer that runs freely.
+        resume: Option<Arc<PullResume>>,
     },
     Inline(Box<dyn FnMut() -> exn::Result<PullStep, ExecError> + Send>),
 }
@@ -162,15 +231,22 @@ enum PullSource {
 pub struct StreamCancelHandle {
     cancelled: Arc<AtomicBool>,
     slot: Option<Arc<PullSlot>>,
+    resume: Option<Arc<PullResume>>,
 }
 
 impl StreamCancelHandle {
     /// Stops the stream's producer. A producer waiting for the consumer to take its
-    /// previous batch wakes immediately, and the next pull reports cancellation.
+    /// previous batch wakes immediately, and the next pull reports cancellation. Under
+    /// a simulation, the suspended producer resumes only to release its plan, catalog
+    /// and reservations, and this call returns after it has finished. Do not call it
+    /// from inside the stream's own producer.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(slot) = &self.slot {
             slot.fail(ExecError::cancelled("Result stream was cancelled"));
+        }
+        if let Some(resume) = &self.resume {
+            resume.retire();
         }
     }
 
@@ -186,6 +262,11 @@ pub struct PhysicalPlanStream {
     source: Option<PullSource>,
     profile: Option<Box<ExecutionProfile>>,
     cancelled: Arc<AtomicBool>,
+    /// The query's cancellation and deadline, checked before every batch and before
+    /// the end of the stream.
+    parent_cancelled: Option<Arc<AtomicBool>>,
+    deadline: QueryDeadline,
+    global: Arc<GlobalContext>,
 }
 
 impl PhysicalPlanStream {
@@ -196,28 +277,73 @@ impl PhysicalPlanStream {
 
     /// Returns a handle that cancels this stream from any thread.
     pub fn cancel_handle(&self) -> StreamCancelHandle {
-        let slot = match &self.source {
-            Some(PullSource::Buffered { slot, .. }) => Some(Arc::clone(slot)),
-            _ => None,
+        let (slot, resume) = match &self.source {
+            Some(PullSource::Buffered { slot, resume, .. }) => {
+                (Some(Arc::clone(slot)), resume.clone())
+            }
+            _ => (None, None),
         };
         StreamCancelHandle {
             cancelled: Arc::clone(&self.cancelled),
             slot,
+            resume,
         }
     }
 
-    fn close(&mut self) {
+    /// Releases the producer and everything it holds. Returns an error when its worker
+    /// stopped without reporting how the stream ended.
+    fn close(&mut self) -> Option<ExecError> {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(PullSource::Buffered {
+        let Some(PullSource::Buffered {
             receiver,
             producer,
             slot,
+            resume,
         }) = self.source.take()
-        {
-            slot.close();
-            drop(receiver);
-            self.profile = producer.finish();
+        else {
+            return None;
+        };
+        if let Some(resume) = resume {
+            // A suspended simulated producer resumes only to observe the release.
+            resume.retire();
         }
+        slot.close();
+        // Dropping the receiver releases any batch still charged in the channel.
+        drop(receiver);
+        match producer.finish() {
+            Ok(profile) => {
+                self.profile = profile;
+                None
+            }
+            Err(error) => Some(error),
+        }
+    }
+
+    /// Why the stream must stop now: its own cancellation, the query's cancellation,
+    /// or the query deadline, read on the stream's clock.
+    fn interrupted(&self) -> Option<ExecError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Some(ExecError::cancelled("Result stream was cancelled"));
+        }
+        if self
+            .parent_cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Some(ExecError::cancelled("Job cancelled"));
+        }
+        if self.deadline == QueryDeadline::default() {
+            return None;
+        }
+        let _global = self.global.enter();
+        (self.deadline.remaining_ms() == Some(0))
+            .then(|| ExecError::cancelled("Query deadline expired"))
+    }
+
+    /// Ends the stream with `error`, releasing every batch still held for it.
+    fn stop(&mut self, error: ExecError) -> Option<exn::Result<RowVector, ExecError>> {
+        self.close();
+        Some(Err(error.into()))
     }
 }
 
@@ -232,30 +358,48 @@ impl Iterator for PhysicalPlanStream {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.source.as_ref()?;
-        if self.cancelled.load(Ordering::Acquire) {
+        if let Some(error) = self.interrupted() {
             // A batch buffered before the cancel must not reach the caller.
-            self.close();
-            return Some(Err(
-                ExecError::cancelled("Result stream was cancelled").into()
-            ));
+            return self.stop(error);
         }
         let result = match self.source.as_mut()? {
             PullSource::Inline(pull) => pull(),
-            PullSource::Buffered { receiver, slot, .. } => match receiver.recv() {
-                Ok(item) => item.map(|(batch, charge)| {
-                    drop(charge);
-                    slot.release();
-                    PullStep::Batch(batch)
-                }),
-                Err(_) => {
-                    self.close();
-                    return None;
+            PullSource::Buffered {
+                receiver,
+                slot,
+                resume,
+                ..
+            } => {
+                // A simulated producer runs only between this grant and its next item.
+                if let Some(resume) = resume {
+                    resume.grant();
                 }
-            },
+                match receiver.recv() {
+                    Ok(item) => item.map(|(batch, charge)| {
+                        drop(charge);
+                        slot.release();
+                        PullStep::Batch(batch)
+                    }),
+                    Err(_) => {
+                        if let Some(error) = self.interrupted() {
+                            return self.stop(error);
+                        }
+                        // A producer that ended without a profile or an error died.
+                        return self.close().map(|error| Err(error.into()));
+                    }
+                }
+            }
         };
         match result {
-            Ok(PullStep::Batch(batch)) => Some(Ok(batch)),
+            Ok(PullStep::Batch(batch)) => match self.interrupted() {
+                // Cancelled or expired while the batch was produced: it is dropped here.
+                Some(error) => self.stop(error),
+                None => Some(Ok(batch)),
+            },
             Ok(PullStep::Finished(profile)) => {
+                if let Some(error) = self.interrupted() {
+                    return self.stop(error);
+                }
                 self.profile = Some(profile);
                 self.close();
                 None
@@ -271,8 +415,13 @@ impl Iterator for PhysicalPlanStream {
 pub type RootOutput = Arc<dyn Fn(RowVector) -> exn::Result<(), ExecError> + Send + Sync>;
 
 /// Bound decoded size even for constant/dictionary columns that expand during
-/// Arrow conversion. A single indivisible row is delivered intact.
-fn deliver_root_chunks(batch: RowVector, output: &RootOutput) -> exn::Result<(), ExecError> {
+/// Arrow conversion. A single indivisible row is delivered intact. `check` runs
+/// between chunks, so a cancellation or deadline stops the rest of the batch.
+fn deliver_root_chunks(
+    batch: RowVector,
+    output: &RootOutput,
+    check: impl Fn() -> exn::Result<(), ExecError>,
+) -> exn::Result<(), ExecError> {
     let mut offset = 0;
     let mut count = batch.num_rows.min(16 << 10);
     while offset < batch.num_rows {
@@ -282,6 +431,9 @@ fn deliver_root_chunks(batch: RowVector, output: &RootOutput) -> exn::Result<(),
         }
         if count == batch.num_rows {
             return output(batch);
+        }
+        if offset != 0 {
+            check()?;
         }
         let slice = batch.slice(offset, count);
         if slice.active_rows() != 0 {
@@ -311,6 +463,8 @@ pub(super) struct PhysicalPullSink {
     schema_override: Option<Arc<Schema>>,
     send_gate: Arc<Mutex<()>>,
     slot: Arc<PullSlot>,
+    /// Set for a simulated stream: each delivered batch suspends the producer.
+    handoff: Option<Arc<PullHandoff>>,
 }
 
 impl PhysicalPullSink {
@@ -327,6 +481,7 @@ impl PhysicalPullSink {
             schema_override: None,
             send_gate: Arc::default(),
             slot: Arc::new(PullSlot::new()),
+            handoff: None,
         }
     }
 
@@ -402,8 +557,26 @@ impl PhysicalPullSink {
         }
     }
 
-    pub(super) fn producer_aborted(&self) -> bool {
-        self.abort.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+    /// Whether a driver must stop feeding this sink. A cancelled stream or query is an
+    /// error, so a direct output cannot finish as if it had delivered every row. A
+    /// sibling's failure (`cancel_producer`) only retires the driver: that failure is
+    /// reported on its own.
+    pub(super) fn producer_retired(&self) -> exn::Result<bool, ExecError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            exn::bail!(ExecError::cancelled("Result stream was cancelled"));
+        }
+        Ok(self.abort.load(Ordering::Acquire))
+    }
+
+    /// Fails once the stream or query is cancelled or the active deadline has passed.
+    fn check_interrupted(&self) -> exn::Result<(), ExecError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            exn::bail!(ExecError::cancelled("Result stream was cancelled"));
+        }
+        if QueryDeadline::current().remaining_ms() == Some(0) {
+            exn::bail!(ExecError::cancelled("Query deadline expired"));
+        }
+        Ok(())
     }
 
     pub(super) fn cancel_producer(&self) {
@@ -420,6 +593,7 @@ impl PhysicalPullSink {
             schema_override: self.schema_override.clone().or(Some(schema)),
             send_gate: Arc::clone(&self.send_gate),
             slot: Arc::clone(&self.slot),
+            handoff: self.handoff.clone(),
         }
     }
 }
@@ -437,7 +611,7 @@ fn stream_plan_into_sink(
         return Ok(run_streaming_pipeline(plan, PipelineSinkKind::Pull(sink), ctx)?.profile);
     }
     if let PhysicalPlan::Union { inputs, schema } = plan {
-        let started = Instant::now();
+        let started = ProfileStart::now();
         let union_sink = sink.with_schema_if_unset(Arc::new(schema.clone()));
         let mut children = Vec::with_capacity(inputs.len());
         let mut metrics = MetricsSnapshot::default();
@@ -450,7 +624,7 @@ fn stream_plan_into_sink(
                 .saturating_add(child.metrics.batches_out);
             children.push(child);
         }
-        metrics.wall_time_ns = started.elapsed().as_nanos() as u64;
+        metrics.wall_time_ns = started.elapsed_ns();
         return Ok(ExecutionProfileNode {
             kind: ProfileOperatorKind::Union,
             rf_meta: Default::default(),
@@ -482,7 +656,8 @@ pub(crate) fn execute_to_output(
     output: &RootOutput,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
     ctx.check_cancelled()?;
-    let started = Instant::now();
+    let started = ProfileStart::now();
+    let _deadline = ctx.config.query_deadline.enter();
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
     let (mut flow_sampler, _flow_scan, _flow_cpu, flow_registry) =
@@ -508,6 +683,8 @@ pub(crate) fn execute_to_output(
     let body = cache.register_root_ctes(plan, ctx.flow_registry.as_deref());
     let node = stream_plan_into_sink(body, &sink, &ctx, &mut summary)
         .map_err(|e| super::spill_guidance(e, &ctx))?;
+    // Drivers stop early once the output cancels the query; that is not a full result.
+    ctx.check_cancelled()?;
     let profile = finish_physical_profile(started, node, summary, &ctx, &pool);
     if let Some(sampler) = &mut flow_sampler {
         sampler.finish();
@@ -541,6 +718,13 @@ fn inline_root(mut plan: &PhysicalPlan) -> bool {
         if group_exprs.is_empty() && default_groups.is_empty())
 }
 
+/// What a result stream checks before every batch, captured when it opens.
+struct StreamGuard {
+    parent_cancelled: Option<Arc<AtomicBool>>,
+    deadline: QueryDeadline,
+    global: Arc<GlobalContext>,
+}
+
 /// Query-scoped resources captured before an owned plan and catalog enter a local result stream.
 pub struct LocalStreamContext {
     config: ExecutionConfig,
@@ -563,7 +747,9 @@ impl LocalStreamContext {
     ) -> exn::Result<T, ExecError> {
         let _global = self.global.enter();
         let _tenant = self.tenant.enter();
-        let _deadline = self.config.query_deadline.enter();
+        // The captured deadline already includes the one active at capture. An inline
+        // pull may run under another query's deadline or clock, so it is not merged.
+        let _deadline = self.config.query_deadline.replace();
         let _scan_budget = self.config.scan_byte_budget.enter();
         let _cpu = self.config.scan_byte_budget.enter_query_cpu();
         let ctx = ExecutionContext {
@@ -583,6 +769,48 @@ impl LocalStreamContext {
             )
             .map_err(|e| super::spill_guidance(e, &ctx))
     }
+
+    /// Streams the plan into `sink` and returns its profile.
+    fn produce(
+        &self,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        plan: &PhysicalPlan,
+        sink: &PhysicalPullSink,
+        flow_enabled: bool,
+    ) -> exn::Result<Box<ExecutionProfile>, ExecError> {
+        self.run(catalog, None, |ctx| {
+            let started = ProfileStart::now();
+            let mut summary = None;
+            let mut flow_sampler = if flow_enabled {
+                crate::flow::FlowSampler::start_local(
+                    plan,
+                    Arc::clone(&sink.pool),
+                    ctx.spill_runtime.clone(),
+                    self.config.scan_byte_budget.clone(),
+                    ctx.config.query_hash.as_deref(),
+                    ctx.config.build_commit.as_deref(),
+                )
+            } else {
+                None
+            };
+            let flow_registry = flow_sampler
+                .as_ref()
+                .map(crate::flow::FlowSampler::registry);
+            let exec_ctx = ExecutionContext {
+                flow_registry,
+                ..ctx.clone()
+            };
+            let body = self
+                .ctes
+                .register_root_ctes(plan, exec_ctx.flow_registry.as_deref());
+            let node = stream_plan_into_sink(body, sink, &exec_ctx, &mut summary)?;
+            let profile = finish_physical_profile(started, node, summary, &exec_ctx, &sink.pool);
+            if let Some(sampler) = &mut flow_sampler {
+                sampler.finish();
+            }
+            Ok(Box::new(profile))
+        })
+    }
 }
 
 /// Opens a local result stream using the query's catalog and execution scopes.
@@ -597,9 +825,9 @@ impl LocalStreamContext {
     /// Capture cancellation, budgets, runtimes and tenant scopes without retaining catalog borrows.
     pub fn capture(context: &ExecutionContext<'_>) -> exn::Result<Self, ExecError> {
         let mut config = context.config.clone();
-        if config.query_deadline.remaining_ms().is_none() {
-            config.query_deadline = QueryDeadline::current();
-        }
+        // The stream runs on other threads and after this call returns, so it keeps the
+        // tighter of the configured deadline and the one active here.
+        config.query_deadline = config.query_deadline.earliest(QueryDeadline::current());
         if config.scan_byte_budget.remaining().is_none() {
             config.scan_byte_budget = ScanByteBudget::current();
         }
@@ -627,9 +855,15 @@ impl LocalStreamContext {
     ) -> exn::Result<PhysicalPlanStream, ExecError> {
         let pool = Arc::clone(&self.pool);
         let cancelled = Arc::clone(&self.cancelled);
+        let guard = StreamGuard {
+            parent_cancelled: self.parent_cancelled.clone(),
+            deadline: self.config.query_deadline,
+            global: Arc::clone(&self.global),
+        };
+        let simulated = self.global.simulation().is_some();
         let flow_enabled = {
             let _global = self.global.enter();
-            crate::flow::resolve_config().is_some()
+            super::flow_sampling_enabled()
         };
         if flow_enabled {
             if !self.config.scan_byte_budget.tracks_progress() {
@@ -652,7 +886,7 @@ impl LocalStreamContext {
                 self.run(&catalog, existing_reg, |ctx| {
                     ctx.check_cancelled()?;
                     if output.is_none() {
-                        let started = Instant::now();
+                        let started = ProfileStart::now();
                         let mut summary = None;
                         if flow_enabled && flow_sampler.is_none() {
                             flow_sampler = crate::flow::FlowSampler::start_local(
@@ -699,6 +933,27 @@ impl LocalStreamContext {
         } else {
             let (sender, receiver) = mpsc::sync_channel(1);
             let slot = Arc::new(PullSlot::new());
+            // A simulated producer is a coroutine: it waits for the consumer's first
+            // pull, and again after every batch it delivers.
+            let (resume, handoff, finished) = if simulated {
+                let (grants, granted) = mpsc::channel();
+                let (finished, retired) = mpsc::channel::<()>();
+                let resume = PullResume {
+                    grants,
+                    finished: Mutex::new(retired),
+                };
+                let handoff = PullHandoff {
+                    grants: Mutex::new(granted),
+                    stopped: AtomicBool::new(false),
+                };
+                (
+                    Some(Arc::new(resume)),
+                    Some(Arc::new(handoff)),
+                    Some(finished),
+                )
+            } else {
+                (None, None, None)
+            };
             let sink = PhysicalPullSink {
                 target: PullTarget::Channel(sender.clone()),
                 pool,
@@ -707,71 +962,65 @@ impl LocalStreamContext {
                 schema_override: None,
                 send_gate: Arc::new(Mutex::new(())),
                 slot: Arc::clone(&slot),
+                handoff,
             };
             let workers = self
                 .global
                 .extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
+            let produce = move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    if let Some(handoff) = &sink.handoff {
+                        handoff.wait()?;
+                    }
+                    let result = self.produce(&catalog, &plan, &sink, flow_enabled);
+                    // Release the plan, catalog and query scopes before the consumer can
+                    // resume: it resumes on the last sender or the error below, so under
+                    // a simulation none of this stream's teardown runs beside it. A
+                    // panicking drop is an execution error like any other panic here.
+                    drop((self, catalog, plan));
+                    result
+                }))
+                .unwrap_or_else(|_| {
+                    Err(ExecError::internal("Physical result producer panicked").into())
+                });
+                match result {
+                    Ok(profile) => Some(profile),
+                    Err(error) => {
+                        sink.slot.close();
+                        // A cancelled consumer reports the cancellation itself and may
+                        // never drain a full channel.
+                        if sink.cancelled.load(Ordering::Acquire) {
+                            let _ = sender.try_send(Err(error));
+                        } else {
+                            let _ = sender.send(Err(error));
+                        }
+                        None
+                    }
+                }
+            };
             let producer = workers
                 .start(move || {
-                    let result = self.run(&catalog, None, |ctx| {
-                        let started = Instant::now();
-                        let mut summary = None;
-                        let mut flow_sampler = if flow_enabled {
-                            crate::flow::FlowSampler::start_local(
-                                &plan,
-                                Arc::clone(&sink.pool),
-                                ctx.spill_runtime.clone(),
-                                self.config.scan_byte_budget.clone(),
-                                ctx.config.query_hash.as_deref(),
-                                ctx.config.build_commit.as_deref(),
-                            )
-                        } else {
-                            None
-                        };
-                        let flow_registry = flow_sampler
-                            .as_ref()
-                            .map(crate::flow::FlowSampler::registry);
-                        let exec_ctx = ExecutionContext {
-                            flow_registry,
-                            ..ctx.clone()
-                        };
-                        let body = self
-                            .ctes
-                            .register_root_ctes(&plan, exec_ctx.flow_registry.as_deref());
-                        let node = stream_plan_into_sink(body, &sink, &exec_ctx, &mut summary)?;
-                        let profile =
-                            finish_physical_profile(started, node, summary, &exec_ctx, &sink.pool);
-                        if let Some(sampler) = &mut flow_sampler {
-                            sampler.finish();
-                        }
-                        Ok(Box::new(profile))
-                    });
-                    match result {
-                        Ok(profile) => Some(profile),
-                        Err(error) => {
-                            sink.slot.close();
-                            // A cancelled consumer reports the cancellation itself and
-                            // may never drain a full channel.
-                            if sink.cancelled.load(Ordering::Acquire) {
-                                let _ = sender.try_send(Err(error));
-                            } else {
-                                let _ = sender.send(Err(error));
-                            }
-                            None
-                        }
-                    }
+                    let profile = produce();
+                    // A cancel handle retiring this producer resumes only after the job
+                    // has dropped everything it captured.
+                    drop(finished);
+                    profile
                 })
                 .map_err(|e| ExecError::internal(format!("Could not start result stream: {e}")))?;
             PullSource::Buffered {
                 receiver,
                 producer,
                 slot,
+                resume,
             }
         };
         Ok(PhysicalPlanStream {
             source: Some(source),
             profile: None,
             cancelled,
+            parent_cancelled: guard.parent_cancelled,
+            deadline: guard.deadline,
+            global: guard.global,
         })
     }
 }
@@ -845,6 +1094,7 @@ mod tests {
             schema_override: None,
             send_gate: Arc::default(),
             slot: Arc::clone(&slot),
+            handoff: None,
         };
         // The consumer has not taken the previous batch yet.
         let (ready, waiting) = mpsc::channel();
@@ -864,6 +1114,7 @@ mod tests {
         let handle = StreamCancelHandle {
             cancelled,
             slot: Some(slot),
+            resume: None,
         };
         handle.cancel();
         assert!(handle.is_cancelled());
@@ -872,5 +1123,579 @@ mod tests {
             Err(goose_ir::ErrorCode::Cancelled)
         );
         producer.join().unwrap();
+    }
+
+    mod simulated {
+        use goose_ir::DataType;
+        use goose_ir::Field;
+        use goose_ir::ScalarValue;
+        use goose_ir::TableScanSpec;
+        use goose_ir::runtime::SimRuntime;
+        use goose_vector::CustomMorsel;
+        use goose_vector::IoError;
+        use goose_vector::IoMorsel;
+        use goose_vector::MemoryTableSource;
+        use goose_vector::MorselBatchCursor;
+        use goose_vector::MorselPoll;
+        use goose_vector::ScanPlanStats;
+        use goose_vector::Vector;
+
+        use super::*;
+
+        const ROWS: usize = 64;
+
+        fn simulation(seed: u64) -> (Arc<SimRuntime>, Arc<GlobalContext>) {
+            let runtime = SimRuntime::from_seed(seed);
+            let context = GlobalContext::isolated()
+                .simulation(runtime.clone())
+                .parallelism(4)
+                .build();
+            (runtime, context)
+        }
+
+        fn batch(schema: &Arc<Schema>, first: usize) -> RowVector {
+            let values: Vec<_> = (first..first + ROWS)
+                .map(|v| ScalarValue::Int64(v as i64))
+                .collect();
+            let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+            RowVector::new_with_rows(Arc::clone(schema), vec![Arc::new(column)], ROWS).unwrap()
+        }
+
+        fn values(batch: &RowVector) -> Vec<i64> {
+            let batch = batch.compact();
+            (0..batch.num_rows)
+                .map(|row| match batch.column(0).get_scalar(row) {
+                    ScalarValue::Int64(value) => value,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        }
+
+        /// 64K rows (512 KiB of values) in 64-row batches.
+        fn large_table() -> (PhysicalPlan, HashMap<String, Arc<dyn TableSource>>) {
+            let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+            let shared = Arc::new(schema.clone());
+            let batches = (0..1024).map(|b| batch(&shared, b * ROWS)).collect();
+            let source = MemoryTableSource::new("t", schema.clone(), batches);
+            let catalog =
+                HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
+            let plan = PhysicalPlan::Scan {
+                spec: TableScanSpec::new("t", schema),
+            };
+            (plan, catalog)
+        }
+
+        #[test]
+        fn a_simulated_stream_stays_bounded_by_its_pool() {
+            let (_runtime, context) = simulation(21);
+            let _entered = context.enter();
+            let (plan, catalog) = large_table();
+            let config = ExecutionConfig::default()
+                .with_num_drivers(4)
+                .with_batch_size(ROWS);
+            let pool = MemoryPool::new(192 * 1024);
+            let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
+            let mut seen = Vec::new();
+            for batch in execute_physical_plan_stream(&plan, &ctx).unwrap() {
+                seen.extend(values(&batch.unwrap()));
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, (0..1024 * ROWS as i64).collect::<Vec<_>>());
+            assert!(pool.peak_bytes() <= 192 * 1024);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+
+        #[derive(Debug)]
+        struct OneMorsel;
+
+        impl CustomMorsel for OneMorsel {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn estimated_rows(&self) -> usize {
+                4 * ROWS
+            }
+        }
+
+        /// Three batches, then a storage error.
+        struct FailingCursor {
+            schema: Arc<Schema>,
+            emitted: usize,
+        }
+
+        impl MorselBatchCursor for FailingCursor {
+            fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+                if self.emitted == 3 {
+                    exn::bail!(IoError::internal("storage failed after three batches"));
+                }
+                self.emitted += 1;
+                Ok(MorselPoll::Batch(batch(
+                    &self.schema,
+                    (self.emitted - 1) * ROWS,
+                )))
+            }
+        }
+
+        struct FailingSource {
+            schema: Schema,
+        }
+
+        impl TableSource for FailingSource {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn name(&self) -> &str {
+                "failing"
+            }
+            fn schema(&self) -> &Schema {
+                &self.schema
+            }
+            fn estimated_size_bytes(&self) -> Option<u64> {
+                Some(4096)
+            }
+            fn plan_morsels(
+                &self,
+                _projection: Option<&[usize]>,
+                _filters: &[goose_ir::Expr],
+                _morsel_size: usize,
+            ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+                Ok((vec![IoMorsel::custom(OneMorsel)], ScanPlanStats::default()))
+            }
+            fn open_morsel_cursor(
+                &self,
+                _morsel: &IoMorsel,
+                _batch_size: usize,
+                _max_window_bytes: usize,
+            ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+                Ok(Some(Box::new(FailingCursor {
+                    schema: Arc::new(self.schema.clone()),
+                    emitted: 0,
+                })))
+            }
+            fn read_morsel(
+                &self,
+                _morsel: &IoMorsel,
+                _batch_size: usize,
+            ) -> exn::Result<Vec<RowVector>, IoError> {
+                unreachable!("the scan uses open_morsel_cursor")
+            }
+        }
+
+        #[test]
+        fn a_simulated_stream_returns_every_batch_before_a_later_error() {
+            let (_runtime, context) = simulation(22);
+            let _entered = context.enter();
+            let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+            let catalog = HashMap::from([(
+                "failing".to_owned(),
+                Arc::new(FailingSource {
+                    schema: schema.clone(),
+                }) as Arc<dyn TableSource>,
+            )]);
+            let plan = PhysicalPlan::Scan {
+                spec: TableScanSpec::new("failing", schema),
+            };
+            let config = ExecutionConfig::default()
+                .with_num_drivers(1)
+                .with_batch_size(ROWS);
+            let pool = MemoryPool::new(1 << 20);
+            let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
+            let mut stream = execute_physical_plan_stream(&plan, &ctx).unwrap();
+            let mut seen = Vec::new();
+            let error = loop {
+                match stream.next().expect("the stream ends with the error") {
+                    Ok(batch) => seen.extend(values(&batch)),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(seen, (0..3 * ROWS as i64).collect::<Vec<_>>());
+            assert!(error.to_string().contains("storage failed"), "{error}");
+            assert!(stream.next().is_none());
+            drop(stream);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+
+        /// Opens the large stream (simulated or on host threads), takes one batch, applies
+        /// `interrupt`, and returns the next pull's error.
+        fn interrupted_after_one_batch(
+            simulated: bool,
+            parent: Option<Arc<AtomicBool>>,
+            deadline_ms: Option<u64>,
+            interrupt: impl FnOnce(&SimRuntime),
+        ) -> (goose_ir::ErrorCode, String) {
+            let (runtime, context) = simulation(23);
+            let _entered = simulated.then(|| context.enter());
+            let (plan, catalog) = large_table();
+            let config = ExecutionConfig {
+                query_deadline: QueryDeadline::after_ms(deadline_ms),
+                ..ExecutionConfig::default()
+                    .with_num_drivers(2)
+                    .with_batch_size(ROWS)
+            };
+            let pool = MemoryPool::new(1 << 20);
+            let ctx = ExecutionContext {
+                shared_cancelled: parent,
+                ..ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone())
+            };
+            let mut stream = execute_physical_plan_stream(&plan, &ctx).unwrap();
+            assert!(stream.next().unwrap().is_ok());
+            interrupt(&runtime);
+            let error = stream.next().unwrap().unwrap_err();
+            assert!(stream.next().is_none());
+            drop(stream);
+            assert_eq!(pool.reserved_bytes(), 0);
+            (error.code, error.message.clone())
+        }
+
+        #[test]
+        fn parent_cancellation_between_pulls_stops_host_and_simulated_streams() {
+            for simulated in [false, true] {
+                let parent = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&parent);
+                let (code, message) =
+                    interrupted_after_one_batch(simulated, Some(parent), None, move |_| {
+                        flag.store(true, Ordering::Release)
+                    });
+                assert_eq!(code, goose_ir::ErrorCode::Cancelled, "{message}");
+                assert!(message.contains("Job cancelled"), "{message}");
+            }
+        }
+
+        /// An I/O wake signal that never fires.
+        struct SilentSignal;
+
+        impl goose_vector::IoWakeSignal for SilentSignal {
+            fn generation(&self) -> u64 {
+                0
+            }
+            fn subscribe(
+                &self,
+                _waker: Arc<dyn goose_vector::IoSignalWaker>,
+                _observed: u64,
+            ) -> bool {
+                true
+            }
+        }
+
+        /// A cursor whose I/O never completes.
+        struct ParkedCursor;
+
+        impl MorselBatchCursor for ParkedCursor {
+            fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+                Ok(MorselPoll::PendingIo {
+                    signal: Arc::new(SilentSignal),
+                    observed: 0,
+                })
+            }
+        }
+
+        struct ParkedSource {
+            schema: Schema,
+        }
+
+        impl TableSource for ParkedSource {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn name(&self) -> &str {
+                "parked"
+            }
+            fn schema(&self) -> &Schema {
+                &self.schema
+            }
+            fn estimated_size_bytes(&self) -> Option<u64> {
+                Some(4096)
+            }
+            fn plan_morsels(
+                &self,
+                _projection: Option<&[usize]>,
+                _filters: &[goose_ir::Expr],
+                _morsel_size: usize,
+            ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+                Ok((vec![IoMorsel::custom(OneMorsel)], ScanPlanStats::default()))
+            }
+            fn open_morsel_cursor(
+                &self,
+                _morsel: &IoMorsel,
+                _batch_size: usize,
+                _max_window_bytes: usize,
+            ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+                Ok(Some(Box::new(ParkedCursor)))
+            }
+            fn read_morsel(
+                &self,
+                _morsel: &IoMorsel,
+                _batch_size: usize,
+            ) -> exn::Result<Vec<RowVector>, IoError> {
+                unreachable!("the scan uses open_morsel_cursor")
+            }
+        }
+
+        #[test]
+        fn a_configured_deadline_wakes_a_scan_parked_on_unsignalled_io() {
+            for drivers in [1, 2] {
+                let (runtime, context) = simulation(24);
+                let _entered = context.enter();
+                assert_eq!(QueryDeadline::current(), QueryDeadline::default());
+                let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+                let catalog = HashMap::from([(
+                    "parked".to_owned(),
+                    Arc::new(ParkedSource {
+                        schema: schema.clone(),
+                    }) as Arc<dyn TableSource>,
+                )]);
+                let plan = PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("parked", schema),
+                };
+                // Only the configuration carries the deadline; nothing is active.
+                let config = ExecutionConfig {
+                    query_deadline: QueryDeadline::after_ms(Some(5)),
+                    ..ExecutionConfig::default()
+                        .with_num_drivers(drivers)
+                        .with_batch_size(ROWS)
+                };
+                let ctx = ExecutionContext::local(&config, &catalog);
+                let error = crate::engine::execute_physical_plan(&plan, &ctx).unwrap_err();
+                assert_eq!(error.code, goose_ir::ErrorCode::Cancelled, "{error:?}");
+                assert!(error.message.contains("deadline"), "{error:?}");
+                assert!(runtime.failure().is_none());
+                let now = runtime.now_ns();
+                assert!((5_000_000..5_100_000).contains(&now), "{drivers}: {now}");
+            }
+        }
+
+        #[test]
+        fn a_stream_keeps_a_tighter_ambient_deadline_than_its_configuration() {
+            let (runtime, context) = simulation(25);
+            let _entered = context.enter();
+            let _ambient = QueryDeadline::after_ms(Some(5)).enter();
+            let (plan, catalog) = large_table();
+            let config = ExecutionConfig {
+                query_deadline: QueryDeadline::after_ms(Some(60_000)),
+                ..ExecutionConfig::default()
+                    .with_num_drivers(2)
+                    .with_batch_size(ROWS)
+            };
+            let pool = MemoryPool::new(1 << 20);
+            let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
+            let mut stream = execute_physical_plan_stream(&plan, &ctx).unwrap();
+            assert!(stream.next().unwrap().is_ok());
+            runtime.advance_by(5_000_000);
+            let error = stream.next().unwrap().unwrap_err();
+            assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+            assert!(error.message.contains("deadline"), "{error:?}");
+            drop(stream);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+
+        #[test]
+        fn a_deadline_expiring_between_pulls_stops_a_simulated_stream() {
+            let (code, message) = interrupted_after_one_batch(true, None, Some(5), |runtime| {
+                runtime.advance_by(5_000_000);
+            });
+            assert_eq!(code, goose_ir::ErrorCode::Cancelled);
+            assert!(message.contains("deadline"), "{message}");
+        }
+
+        #[test]
+        fn direct_output_cancelled_by_its_callback_fails_on_host_and_simulated_pools() {
+            for simulated in [false, true] {
+                let (_runtime, context) = simulation(26);
+                let _entered = simulated.then(|| context.enter());
+                let (plan, catalog) = large_table();
+                let config = ExecutionConfig::default()
+                    .with_num_drivers(2)
+                    .with_batch_size(ROWS);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let output: RootOutput = {
+                    let cancelled = Arc::clone(&cancelled);
+                    let delivered = Arc::clone(&delivered);
+                    Arc::new(move |_| {
+                        delivered.fetch_add(1, Ordering::Relaxed);
+                        cancelled.store(true, Ordering::Release);
+                        Ok(())
+                    })
+                };
+                let ctx = ExecutionContext {
+                    shared_cancelled: Some(cancelled),
+                    ..ExecutionContext::local(&config, &catalog)
+                };
+                let error = execute_to_output(&plan, &ctx, &output).unwrap_err();
+                assert_eq!(error.code, goose_ir::ErrorCode::Cancelled, "{error:?}");
+                let delivered = delivered.load(Ordering::Relaxed);
+                assert!((1..1024).contains(&delivered), "{simulated}: {delivered}");
+            }
+        }
+
+        #[test]
+        fn root_chunks_stop_between_chunks_on_cancellation_or_deadline() {
+            let (runtime, context) = simulation(27);
+            let _entered = context.enter();
+            let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+            let rows = 40_000;
+            let values: Vec<_> = (0..rows).map(ScalarValue::Int64).collect();
+            let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+            let large =
+                RowVector::new_with_rows(schema, vec![Arc::new(column)], rows as usize).unwrap();
+            for expire in [false, true] {
+                let _deadline = QueryDeadline::after_ms(Some(1)).enter();
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let output: RootOutput = {
+                    let cancelled = Arc::clone(&cancelled);
+                    let calls = Arc::clone(&calls);
+                    let runtime = Arc::clone(&runtime);
+                    Arc::new(move |_| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        if expire {
+                            runtime.advance_by(1_000_000);
+                        } else {
+                            cancelled.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    })
+                };
+                let sink = PhysicalPullSink::for_output(
+                    Arc::clone(&output),
+                    MemoryPool::new(1 << 20),
+                    cancelled,
+                );
+                let error =
+                    deliver_root_chunks(large.clone(), &output, || sink.check_interrupted())
+                        .unwrap_err();
+                assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+                let expected = if expire { "deadline" } else { "cancelled" };
+                assert!(error.message.contains(expected), "{error:?}");
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+            }
+        }
+
+        /// An empty table whose last release panics.
+        struct PanicOnDrop {
+            schema: Schema,
+        }
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("injected catalog release failure");
+            }
+        }
+
+        impl TableSource for PanicOnDrop {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn name(&self) -> &str {
+                "panic_on_drop"
+            }
+            fn schema(&self) -> &Schema {
+                &self.schema
+            }
+            fn estimated_size_bytes(&self) -> Option<u64> {
+                Some(0)
+            }
+            fn plan_morsels(
+                &self,
+                _projection: Option<&[usize]>,
+                _filters: &[goose_ir::Expr],
+                _morsel_size: usize,
+            ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+                Ok((Vec::new(), ScanPlanStats::default()))
+            }
+            fn read_morsel(
+                &self,
+                _morsel: &IoMorsel,
+                _batch_size: usize,
+            ) -> exn::Result<Vec<RowVector>, IoError> {
+                unreachable!("the table has no morsels")
+            }
+        }
+
+        #[test]
+        fn a_panicking_catalog_release_fails_host_and_simulated_streams() {
+            for simulated in [false, true] {
+                let (_runtime, context) = simulation(28);
+                let _entered = simulated.then(|| context.enter());
+                let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+                let plan = PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("panic_on_drop", schema.clone()),
+                };
+                // Only the stream owns the table, so its producer releases it last.
+                let catalog = HashMap::from([(
+                    "panic_on_drop".to_owned(),
+                    Arc::new(PanicOnDrop { schema }) as Arc<dyn TableSource>,
+                )]);
+                let config = ExecutionConfig::default().with_num_drivers(2);
+                let empty = HashMap::new();
+                let ctx = ExecutionContext::local(&config, &empty);
+                let mut stream = LocalStreamContext::capture(&ctx)
+                    .unwrap()
+                    .open(plan, catalog)
+                    .unwrap();
+                let error = stream.next().unwrap().unwrap_err();
+                assert_eq!(error.code, goose_ir::ErrorCode::Internal, "{error:?}");
+                assert!(error.message.contains("panicked"), "{error:?}");
+                assert!(stream.next().is_none());
+            }
+        }
+
+        #[test]
+        fn a_result_worker_that_stops_without_reporting_fails_the_stream() {
+            let (_runtime, context) = simulation(29);
+            let workers = Arc::new(ResultWorkers::new(1));
+            let (sender, receiver) = mpsc::sync_channel::<PullItem>(1);
+            let producer = workers
+                .start(move || {
+                    let _sender = sender;
+                    panic!("injected result worker failure")
+                })
+                .unwrap();
+            let mut stream = PhysicalPlanStream {
+                source: Some(PullSource::Buffered {
+                    receiver,
+                    producer,
+                    slot: Arc::new(PullSlot::new()),
+                    resume: None,
+                }),
+                profile: None,
+                cancelled: Arc::default(),
+                parent_cancelled: None,
+                deadline: QueryDeadline::default(),
+                global: context,
+            };
+            let error = stream.next().unwrap().unwrap_err();
+            assert_eq!(error.code, goose_ir::ErrorCode::Internal, "{error:?}");
+            assert!(error.message.contains("stopped"), "{error:?}");
+            assert!(stream.next().is_none());
+        }
+
+        #[test]
+        fn cancelling_a_simulated_stream_retires_its_suspended_producer() {
+            let (_runtime, context) = simulation(30);
+            let _entered = context.enter();
+            let (plan, catalog) = large_table();
+            let table = Arc::downgrade(&catalog["t"]);
+            let config = ExecutionConfig::default()
+                .with_num_drivers(2)
+                .with_batch_size(ROWS);
+            let pool = MemoryPool::new(1 << 20);
+            let empty = HashMap::new();
+            let ctx = ExecutionContext::local(&config, &empty).with_memory_pool(pool.clone());
+            let mut stream = LocalStreamContext::capture(&ctx)
+                .unwrap()
+                .open(plan, catalog)
+                .unwrap();
+            assert!(stream.next().unwrap().is_ok());
+            // The producer is suspended after its first batch and still owns the table.
+            assert!(table.upgrade().is_some());
+            stream.cancel_handle().cancel();
+            // Without another pull, the producer has finished and released everything.
+            assert!(table.upgrade().is_none());
+            assert_eq!(pool.reserved_bytes(), 0);
+            let error = stream.next().unwrap().unwrap_err();
+            assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+            assert!(stream.next().is_none());
+        }
     }
 }

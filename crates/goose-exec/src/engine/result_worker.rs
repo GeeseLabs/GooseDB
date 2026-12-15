@@ -19,6 +19,7 @@ use std::thread;
 
 use parking_lot::Mutex;
 
+use crate::error::ExecError;
 use crate::metrics::ExecutionProfile;
 
 type Profile = Option<Box<ExecutionProfile>>;
@@ -105,18 +106,25 @@ pub(super) struct ResultProducer {
 }
 
 impl ResultProducer {
-    pub(super) fn finish(self) -> Profile {
+    /// Waits for the job and returns what it reported. A worker that stopped before
+    /// reporting, because its job panicked outside every panic boundary, is an error.
+    pub(super) fn finish(self) -> Result<Profile, ExecError> {
         let Self { worker, pool } = self;
-        let completed = worker.results.recv();
-        if completed.is_ok() {
+        let Ok(profile) = worker.results.recv() else {
+            worker.stop();
+            return Err(ExecError::internal(
+                "Result producer stopped without reporting its outcome",
+            ));
+        };
+        {
             let mut idle = pool.idle.lock();
             if idle.len() < pool.max_idle {
                 idle.push(worker);
-                return completed.ok().flatten();
+                return Ok(profile);
             }
         }
         worker.stop();
-        completed.ok().flatten()
+        Ok(profile)
     }
 }
 
@@ -144,11 +152,11 @@ mod tests {
                     None
                 })
                 .unwrap();
-            producer.finish();
+            producer.finish().unwrap();
         }
         assert_eq!(observed.recv().unwrap(), observed.recv().unwrap());
         release.send(()).unwrap();
-        parked.finish();
+        parked.finish().unwrap();
         assert_eq!(pool.idle.lock().len(), 1);
     }
 
@@ -156,9 +164,10 @@ mod tests {
     fn a_panicked_producer_is_discarded() {
         let pool = Arc::new(ResultWorkers::new(1));
         let failed = pool.start(|| panic!("injected producer failure")).unwrap();
-        assert!(failed.finish().is_none());
+        let error = failed.finish().unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::Internal);
         assert!(pool.idle.lock().is_empty());
-        pool.start(|| None).unwrap().finish();
+        pool.start(|| None).unwrap().finish().unwrap();
         assert_eq!(pool.idle.lock().len(), 1);
     }
 }

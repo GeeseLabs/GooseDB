@@ -14,8 +14,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -85,10 +83,16 @@ pub struct WorkerEntry {
     pub(crate) offline_reason: Option<&'static str>,
     #[serde(skip, default = "Instant::now")]
     last_seen: Instant,
+    /// Liveness on the context's monotonic clock, so worker timeouts follow virtual
+    /// time under a simulation runtime. `last_seen` orders load samples only.
+    #[serde(skip, default = "monotonic_now_ns")]
+    seen_ns: u64,
     #[serde(skip)]
     drain_sample: Option<Instant>,
+    /// When the worker last became idle, on the context's monotonic clock, so idle
+    /// eviction follows virtual time under a simulation runtime.
     #[serde(skip)]
-    idle_since: Option<Instant>,
+    idle_since_ns: Option<u64>,
     #[serde(skip)]
     maintenance_leases: usize,
 }
@@ -109,12 +113,47 @@ impl WorkerEntry {
     }
 }
 
+/// When a heartbeat arrived: `now` orders load samples, `now_ns` decides liveness.
+#[derive(Clone, Copy)]
+struct HeartbeatAt {
+    now: Instant,
+    now_ns: u64,
+}
+
+impl HeartbeatAt {
+    fn now() -> Self {
+        Self {
+            now: Instant::now(),
+            now_ns: monotonic_now_ns(),
+        }
+    }
+}
+
+/// The current reading of the context's monotonic clock.
+fn monotonic_now_ns() -> u64 {
+    goose_ir::GlobalContext::current().monotonic_ns()
+}
+
+/// Whether the current context runs under a simulation runtime.
+fn simulation_active() -> bool {
+    goose_ir::runtime::simulation_installed()
+        && goose_ir::GlobalContext::current().simulation().is_some()
+}
+
+fn duration_ns(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
 impl WorkerEntry {
-    fn stale_at(&self, now: Instant, timeout: std::time::Duration) -> bool {
+    fn silent_longer_than(&self, now_ns: u64, timeout: std::time::Duration) -> bool {
+        now_ns.saturating_sub(self.seen_ns) > duration_ns(timeout)
+    }
+
+    fn stale_at(&self, now_ns: u64, timeout: std::time::Duration) -> bool {
         matches!(
             self.state,
             WorkerLifecycleState::Healthy | WorkerLifecycleState::Draining
-        ) && now.saturating_duration_since(self.last_seen) > timeout
+        ) && self.silent_longer_than(now_ns, timeout)
     }
 }
 
@@ -187,6 +226,11 @@ pub struct ClusterState {
 
 impl goose_exec::distributed::cluster::WorkerActivityObserver for ClusterState {
     fn observe(&self, addr: &str, instance: u64, sampled_after: Instant, active: usize) {
+        // `sampled_after` is a host timestamp, so under a simulation runtime its order
+        // against heartbeats would follow host timing. Load then follows heartbeats only.
+        if simulation_active() {
+            return;
+        }
         let mut workers = self.workers.write();
         if let Some(entry) = workers.values_mut().find(|e| {
             e.rpc_addr == addr
@@ -227,7 +271,7 @@ impl Drop for WarmWorkerLease<'_> {
             {
                 entry.maintenance_leases = entry.maintenance_leases.saturating_sub(1);
                 if entry.maintenance_leases == 0 && entry.active_tasks == 0 {
-                    entry.idle_since = Some(Instant::now());
+                    entry.idle_since_ns = Some(monotonic_now_ns());
                 }
             }
         }
@@ -244,7 +288,10 @@ impl ClusterState {
             shuffle_uri: RwLock::new(None),
             scale_out_threshold_bytes: AtomicU64::new(scale_out_threshold_bytes),
             stale_timeout_ms: AtomicU64::new(DEFAULT_STALE_TIMEOUT_MS),
-            worker_generation: AtomicU64::new(RandomState::new().hash_one(0_u8)),
+            worker_generation: AtomicU64::new(
+                goose_ir::GlobalContext::current()
+                    .entropy_u64(goose_ir::runtime::EntropyDomain::Ids),
+            ),
             active_queries: AtomicUsize::new(0),
             tenant_queries: parking_lot::Mutex::new(goose_ir::WfqClock::new(0)),
             last_activity_ms: AtomicU64::new(now_epoch_ms()),
@@ -308,7 +355,7 @@ impl ClusterState {
             if let Some(e) = w.get_mut(id)
                 && e.active_tasks == 0
             {
-                e.idle_since = Some(Instant::now());
+                e.idle_since_ns = Some(monotonic_now_ns());
             }
         }
     }
@@ -318,7 +365,8 @@ impl ClusterState {
             && e.state == WorkerLifecycleState::Healthy
             && e.active_tasks == 0
             && e.maintenance_leases == 0
-            && e.idle_since.is_some_and(|t| t.elapsed() >= ttl)
+            && e.idle_since_ns
+                .is_some_and(|since| monotonic_now_ns().saturating_sub(since) >= duration_ns(ttl))
         {
             e.state = WorkerLifecycleState::Draining;
         }
@@ -431,8 +479,9 @@ impl ClusterState {
             generation,
             offline_reason: None,
             last_seen: Instant::now(),
+            seen_ns: monotonic_now_ns(),
             drain_sample: None,
-            idle_since: Some(Instant::now()),
+            idle_since_ns: Some(monotonic_now_ns()),
             maintenance_leases: 0,
         };
         live.insert(worker_id, entry.clone());
@@ -528,8 +577,9 @@ impl ClusterState {
             generation: self.worker_generation.fetch_add(1, Ordering::Relaxed),
             offline_reason: None,
             last_seen: Instant::now(),
+            seen_ns: monotonic_now_ns(),
             drain_sample: None,
-            idle_since: None,
+            idle_since_ns: None,
             maintenance_leases: 0,
         };
         live.insert(worker_id, entry.clone());
@@ -551,8 +601,10 @@ impl ClusterState {
         }
         entry.state = WorkerLifecycleState::Healthy;
         entry.offline_reason = None;
-        entry.idle_since = Some(Instant::now());
+        let now_ns = monotonic_now_ns();
+        entry.idle_since_ns = Some(now_ns);
         entry.last_seen = Instant::now();
+        entry.seen_ns = now_ns;
         entry.last_heartbeat_ms = now_epoch_ms();
         let snapshot = entry.clone();
         drop(live);
@@ -589,7 +641,7 @@ impl ClusterState {
             .values_mut()
             .filter_map(|entry| {
                 if entry.state != WorkerLifecycleState::Healthy
-                    || entry.last_seen.elapsed() > timeout
+                    || entry.silent_longer_than(monotonic_now_ns(), timeout)
                 {
                     return None;
                 }
@@ -681,7 +733,7 @@ impl ClusterState {
             active_tasks,
             cpu_cores,
             cache,
-            Instant::now(),
+            HeartbeatAt::now(),
         )
     }
 
@@ -692,8 +744,9 @@ impl ClusterState {
         active_tasks: usize,
         cpu_cores: Option<usize>,
         cache: Option<goose_io::caching::CacheStats>,
-        now: Instant,
+        at: HeartbeatAt,
     ) -> exn::Result<WorkerEntry, ControlError> {
+        let HeartbeatAt { now, now_ns } = at;
         let mut guard = self.workers.write();
         let entry = guard.get_mut(worker_id).ok_or_else(|| {
             ControlError::not_found(format!("Worker '{worker_id}' is not registered"))
@@ -704,7 +757,7 @@ impl ClusterState {
             ))
             .into());
         }
-        if entry.stale_at(now, self.stale_timeout()) {
+        if entry.stale_at(now_ns, self.stale_timeout()) {
             entry.mark_offline("heartbeat_timeout");
         }
         if entry.state == WorkerLifecycleState::Offline {
@@ -714,11 +767,12 @@ impl ClusterState {
             .into());
         }
         entry.last_seen = now;
+        entry.seen_ns = now_ns;
         entry.last_heartbeat_ms = now_epoch_ms();
         if active_tasks != 0 {
-            entry.idle_since = None;
-        } else if entry.idle_since.is_none() {
-            entry.idle_since = Some(now);
+            entry.idle_since_ns = None;
+        } else if entry.idle_since_ns.is_none() {
+            entry.idle_since_ns = Some(now_ns);
         }
         entry.cache = cache;
         entry.active_tasks = active_tasks;
@@ -757,15 +811,15 @@ impl ClusterState {
     }
 
     pub fn evict_stale_workers(&self) -> usize {
-        self.evict_stale_workers_at(Instant::now())
+        self.evict_stale_workers_at(monotonic_now_ns())
     }
 
-    fn evict_stale_workers_at(&self, now: Instant) -> usize {
+    fn evict_stale_workers_at(&self, now_ns: u64) -> usize {
         let timeout = self.stale_timeout();
         let mut evicted = 0usize;
         let mut guard = self.workers.write();
         for entry in guard.values_mut() {
-            if entry.stale_at(now, timeout) {
+            if entry.stale_at(now_ns, timeout) {
                 entry.mark_offline("heartbeat_timeout");
                 evicted += 1;
             }
@@ -778,7 +832,7 @@ impl ClusterState {
     }
 
     fn effective_worker(mut entry: WorkerEntry, timeout: std::time::Duration) -> WorkerEntry {
-        if entry.stale_at(Instant::now(), timeout) {
+        if entry.stale_at(monotonic_now_ns(), timeout) {
             entry.state = WorkerLifecycleState::Offline;
             entry.offline_reason = Some("heartbeat_timeout");
         }
@@ -801,7 +855,8 @@ impl ClusterState {
             .read()
             .values()
             .filter(|w| {
-                w.state == WorkerLifecycleState::Healthy && w.last_seen.elapsed() <= timeout
+                w.state == WorkerLifecycleState::Healthy
+                    && !w.silent_longer_than(monotonic_now_ns(), timeout)
             })
             .cloned()
             .collect()
@@ -1060,6 +1115,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_liveness_follows_virtual_time_under_a_simulation() {
+        let runtime = goose_ir::runtime::SimRuntime::from_seed(3);
+        let context = goose_ir::GlobalContext::isolated()
+            .simulation(runtime.clone())
+            .build();
+        let _entered = context.enter();
+        let state = ClusterState::new(0);
+        let worker = state
+            .start_worker_registration("w".into(), "addr".into(), None, (2, 2), 7, None)
+            .unwrap();
+        state.finish_worker_registration(&worker).unwrap();
+        assert_eq!(state.evict_stale_workers(), 0);
+        assert_eq!(state.healthy_workers().len(), 1);
+        runtime.advance_by(duration_ns(state.stale_timeout()) + 1);
+        assert!(state.healthy_workers().is_empty());
+        assert_eq!(state.evict_stale_workers(), 1);
+    }
+
+    #[test]
+    fn drain_samples_never_order_against_heartbeats_by_host_time_under_a_simulation() {
+        use goose_exec::distributed::cluster::WorkerActivityObserver;
+        let runtime = goose_ir::runtime::SimRuntime::from_seed(11);
+        let context = goose_ir::GlobalContext::isolated()
+            .simulation(runtime.clone())
+            .build();
+        let _entered = context.enter();
+        let state = ClusterState::new(0);
+        let worker = state
+            .start_worker_registration("w".into(), "addr".into(), None, (2, 2), 7, None)
+            .unwrap();
+        let worker = state.finish_worker_registration(&worker).unwrap();
+        let load = || state.healthy_workers()[0].active_tasks;
+        state
+            .heartbeat_generation("w", Some(worker.generation), 2, None)
+            .unwrap();
+        // However late on the host clock the sample started, it does not replace the
+        // heartbeat's load.
+        let late = Instant::now() + std::time::Duration::from_secs(3600);
+        state.observe("addr", 7, late, 0);
+        assert_eq!(load(), 2);
+        runtime.advance_by(1_000);
+        state
+            .heartbeat_generation("w", Some(worker.generation), 0, None)
+            .unwrap();
+        assert_eq!(load(), 0);
+        state.observe("addr", 7, late, 5);
+        assert_eq!(load(), 0);
+    }
+
+    #[test]
+    fn idle_eviction_follows_virtual_time_under_a_simulation() {
+        let runtime = goose_ir::runtime::SimRuntime::from_seed(5);
+        let context = goose_ir::GlobalContext::isolated()
+            .simulation(runtime.clone())
+            .build();
+        let _entered = context.enter();
+        let state = ClusterState::new(0);
+        let worker = state
+            .start_worker_registration("w".into(), "addr".into(), None, (2, 2), 7, None)
+            .unwrap();
+        let worker = state.finish_worker_registration(&worker).unwrap();
+        let ttl = std::time::Duration::from_millis(500);
+        let worker_state = || state.list_workers()[0].state;
+
+        runtime.advance_by(duration_ns(ttl) - 1);
+        state.drain_if_idle(&worker, ttl);
+        assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
+
+        // Busy heartbeats clear the idle stamp; becoming idle again restarts it.
+        state
+            .heartbeat_generation("w", Some(worker.generation), 1, None)
+            .unwrap();
+        runtime.advance_by(duration_ns(ttl));
+        state.drain_if_idle(&worker, ttl);
+        assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
+        state
+            .heartbeat_generation("w", Some(worker.generation), 0, None)
+            .unwrap();
+        runtime.advance_by(duration_ns(ttl) - 1);
+        state.drain_if_idle(&worker, ttl);
+        assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
+
+        runtime.advance_by(1);
+        state.drain_if_idle(&worker, ttl);
+        assert_eq!(worker_state(), WorkerLifecycleState::Draining);
+    }
+
+    #[test]
     fn routing_estimate_charges_projected_and_filter_columns_once_per_cte() {
         use goose_ir::DataType;
         use goose_ir::Field;
@@ -1221,9 +1364,20 @@ mod tests {
         state.finish_worker_registration(&entry).unwrap();
         state.drain_worker("worker").unwrap();
         let expired = Instant::now() + state.stale_timeout() + std::time::Duration::from_secs(1);
+        let expired_ns = monotonic_now_ns() + duration_ns(state.stale_timeout()) + 1_000_000_000;
         assert!(
             state
-                .heartbeat_with_cache_at("worker", Some(entry.generation), 0, None, None, expired)
+                .heartbeat_with_cache_at(
+                    "worker",
+                    Some(entry.generation),
+                    0,
+                    None,
+                    None,
+                    HeartbeatAt {
+                        now: expired,
+                        now_ns: expired_ns
+                    }
+                )
                 .is_err()
         );
     }
@@ -1285,7 +1439,17 @@ mod tests {
         let hb_at = old + std::time::Duration::from_secs(1);
         let after_hb = hb_at + std::time::Duration::from_millis(10);
         state
-            .heartbeat_with_cache_at("w", Some(worker.generation), 2, None, None, hb_at)
+            .heartbeat_with_cache_at(
+                "w",
+                Some(worker.generation),
+                2,
+                None,
+                None,
+                HeartbeatAt {
+                    now: hb_at,
+                    now_ns: monotonic_now_ns() + 1_000_000_000,
+                },
+            )
             .unwrap();
         let load = || state.healthy_workers()[0].active_tasks;
         state.observe("addr", 7, old, 0);
@@ -1382,7 +1546,7 @@ mod tests {
         assert!(state.healthy_workers().is_empty());
 
         assert_eq!(
-            state.evict_stale_workers_at(Instant::now() + std::time::Duration::from_secs(60)),
+            state.evict_stale_workers_at(monotonic_now_ns() + 60_000_000_000),
             1
         );
         assert!(

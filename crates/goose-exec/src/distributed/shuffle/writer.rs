@@ -83,8 +83,13 @@ impl DriverShuffleWriter<'_> {
 
     fn map_shuffle_err(&self, err: DistributedError) -> exn::Exn<ExecError> {
         let exec_err = ExecError::from(err.clone());
-        let s = self.shuffle;
-        record_shuffle_error(s.error, s.failed, s.outbox, err);
+        // A retired driver stops only because a sibling already failed or the scope is
+        // unwinding. That cause reaches the shared slot through the scope's result, so
+        // the administrative stop must not occupy the slot first.
+        if !crate::pool::credit::retired() {
+            let s = self.shuffle;
+            record_shuffle_error(s.error, s.failed, s.outbox, err);
+        }
         exn::Exn::new(exec_err)
     }
 

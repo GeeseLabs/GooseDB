@@ -14,6 +14,7 @@
 
 pub(crate) mod credit;
 mod profiling;
+mod sim;
 
 use std::any::Any;
 use std::cell::Cell;
@@ -192,6 +193,9 @@ enum TicketSource {
 pub struct DriverTicket {
     source: TicketSource,
     observed: u64,
+    /// A wait limit of the blocked source on the context's monotonic clock, such as a
+    /// capacity timeout. A simulated scheduler wakes the driver there to observe it.
+    until_ns: Option<u64>,
 }
 
 impl DriverTicket {
@@ -199,6 +203,7 @@ impl DriverTicket {
         Self {
             source: TicketSource::Pool(signal.clone()),
             observed,
+            until_ns: None,
         }
     }
 
@@ -206,7 +211,15 @@ impl DriverTicket {
         Self {
             source: TicketSource::Io(signal),
             observed,
+            until_ns: None,
         }
+    }
+
+    /// Wakes a simulated driver blocked on this ticket no later than `at_ns` on the
+    /// context's monotonic clock, so a timeout of the source itself is observed.
+    pub(crate) fn until_ns(mut self, at_ns: u64) -> Self {
+        self.until_ns = Some(self.until_ns.map_or(at_ns, |until| until.min(at_ns)));
+        self
     }
 
     fn subscribe(
@@ -298,6 +311,12 @@ impl DriverBlock {
         Some(goose_ir::task_path::wait(self.task_wait()))
     }
     pub(crate) fn wait_local(&self) {
+        if goose_ir::runtime::simulation_installed() {
+            let context = goose_ir::GlobalContext::current();
+            if let Some(runtime) = context.simulation() {
+                return sim::wait_local(runtime, self);
+            }
+        }
         if let Some(t) = self.ticket() {
             match &t.source {
                 TicketSource::Pool(signal) => {
@@ -369,15 +388,26 @@ pub struct QuantumBudget<'a> {
     external: bool,
     task: Option<&'a ScopeTask>,
     nested_ns: u64,
+    /// Logical work budget when the pool runs under a simulation runtime.
+    sim: Option<&'a sim::SimQuantum>,
 }
 
 impl QuantumBudget<'_> {
+    /// The simulated quantum this budget draws on, shared with a credit continuation
+    /// that runs inside it.
+    fn simulated(&self) -> Option<&sim::SimQuantum> {
+        self.sim
+    }
+
     fn elapsed_ns(&self) -> u64 {
         (self.start.elapsed().as_nanos() as u64)
             .saturating_sub(NESTED_NS.get().saturating_sub(self.nested_ns))
     }
     #[inline]
     pub fn should_yield(&self) -> bool {
+        if let Some(quantum) = self.sim {
+            return quantum.tick();
+        }
         let tenants = self.shared.active.load(Ordering::Relaxed);
         if tenants <= 1 && self.shared.outer.load(Ordering::Relaxed) <= 1 {
             return false;
@@ -643,10 +673,12 @@ struct PoolState {
     changed: Condvar,
     active: AtomicUsize,
     outer: AtomicUsize,
+    /// Runs every scope cooperatively on its calling thread under this runtime.
+    sim: Option<Arc<goose_ir::runtime::SimRuntime>>,
 }
 
 impl PoolState {
-    fn new() -> Self {
+    fn new(sim: Option<Arc<goose_ir::runtime::SimRuntime>>) -> Self {
         Self {
             queue: Mutex::new(QueueState {
                 profiling: Default::default(),
@@ -659,6 +691,7 @@ impl PoolState {
             changed: Condvar::new(),
             active: AtomicUsize::new(0),
             outer: AtomicUsize::new(0),
+            sim,
         }
     }
 
@@ -690,6 +723,13 @@ impl Drop for OuterScope<'_> {
     }
 }
 
+/// Whether the calling thread's context runs under a simulation runtime. Cheap when no
+/// runtime exists in the process, and never initializes a pool.
+pub(crate) fn simulation_active() -> bool {
+    goose_ir::runtime::simulation_installed()
+        && goose_ir::GlobalContext::current().simulation().is_some()
+}
+
 /// Persistent workers shared by all tenants attached to this host context.
 pub struct MorselThreadPool {
     state: Arc<PoolState>,
@@ -699,6 +739,11 @@ pub struct MorselThreadPool {
 
 impl MorselThreadPool {
     pub fn global() -> Arc<Self> {
+        // A simulation runtime on the current context outranks a worker node's pool:
+        // its drivers must never reach host threads.
+        if simulation_active() {
+            return crate::ExecGlobalContext::current().morsel_pool();
+        }
         NODE_POOL
             .with_borrow(Clone::clone)
             .unwrap_or_else(|| crate::ExecGlobalContext::current().morsel_pool())
@@ -735,9 +780,32 @@ impl MorselThreadPool {
         (total_work / MIN_WORK_PER_WORKER).clamp(1, max_d)
     }
 
+    /// A pool without host threads. Each scope runs its logical drivers on the calling
+    /// thread, choosing among runnable drivers with the runtime's scheduler stream.
+    /// `logical_workers` is the parallelism reported to planners.
+    pub fn simulated(runtime: Arc<goose_ir::runtime::SimRuntime>, logical_workers: usize) -> Self {
+        Self {
+            state: Arc::new(PoolState::new(Some(runtime))),
+            num_workers: logical_workers.max(1),
+            worker_node: false,
+        }
+    }
+
+    pub fn is_simulated(&self) -> bool {
+        self.state.sim.is_some()
+    }
+
+    /// Whether this pool schedules its drivers under `runtime`.
+    pub(crate) fn simulates(&self, runtime: &Arc<goose_ir::runtime::SimRuntime>) -> bool {
+        self.state
+            .sim
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, runtime))
+    }
+
     pub(crate) fn new(num_workers: usize) -> Self {
         let num_workers = num_workers.max(1);
-        let state = Arc::new(PoolState::new());
+        let state = Arc::new(PoolState::new(None));
 
         let mut spawned = 0usize;
         for worker_idx in 0..num_workers {
@@ -848,6 +916,9 @@ impl MorselThreadPool {
         if num_drivers == 0 {
             return;
         }
+        if let Some(runtime) = &self.state.sim {
+            return sim::scope_quanta(self, runtime, num_drivers, init, step);
+        }
         let path = goose_ir::task_path::Fork::detach(num_drivers);
         let branch = path.branch();
         let tenant = goose_ir::TenantTag::current();
@@ -905,6 +976,7 @@ impl MorselThreadPool {
                 external: !nested,
                 task: None,
                 nested_ns: NESTED_NS.get(),
+                sim: None,
             };
             let cpu = self.worker_node.then(CpuCharge::start);
             let result = catch_unwind(AssertUnwindSafe(|| {
@@ -1194,6 +1266,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
         external,
         task: Some(task),
         nested_ns: NESTED_NS.get(),
+        sim: None,
     };
     let cpu = task.worker_node.then(CpuCharge::start);
     // Safety: the caller observes both remaining and in_flight under completion.lock().
@@ -1740,7 +1813,7 @@ mod tests {
 
     /// A scope task on a pool without worker threads, so the test controls every claim.
     fn detached_scope(remaining: usize, in_flight: usize) -> (Arc<PoolState>, Arc<ScopeTask>) {
-        let state = Arc::new(PoolState::new());
+        let state = Arc::new(PoolState::new(None));
         let tenant = goose_ir::TenantTag::current();
         state.queue.lock().clock.activate(&tenant);
         let func: &'static (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync) =

@@ -407,6 +407,43 @@ fn spill_guidance(err: exn::Exn<ExecError>, ctx: &ExecutionContext<'_>) -> exn::
     err
 }
 
+/// Whether a local execution may start a flow sampler. The sampler is a host thread
+/// that reads host time, so no execution under a simulation runtime starts one.
+pub(crate) fn flow_sampling_enabled() -> bool {
+    !crate::pool::simulation_active() && crate::flow::resolve_config().is_some()
+}
+
+/// The start of a profiled interval. The clock is chosen before any timestamp is
+/// read: under a simulation runtime a profile reads and reports only virtual time,
+/// and the host clock is never consulted.
+#[derive(Clone, Copy)]
+pub(crate) enum ProfileStart {
+    Host(Instant),
+    Virtual(u64),
+}
+
+impl ProfileStart {
+    pub(crate) fn now() -> Self {
+        match virtual_now_ns() {
+            Some(start) => Self::Virtual(start),
+            None => Self::Host(Instant::now()),
+        }
+    }
+
+    pub(crate) fn elapsed_ns(self) -> u64 {
+        match self {
+            Self::Virtual(start) => virtual_now_ns().unwrap_or(start).saturating_sub(start),
+            Self::Host(start) => start.elapsed().as_nanos() as u64,
+        }
+    }
+}
+
+fn virtual_now_ns() -> Option<u64> {
+    goose_ir::runtime::simulation_installed()
+        .then(goose_ir::GlobalContext::current)
+        .and_then(|context| context.simulation().map(|runtime| runtime.now_ns()))
+}
+
 pub(crate) fn start_local_flow_sampler(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -416,10 +453,9 @@ pub(crate) fn start_local_flow_sampler(
     goose_vector::ScanByteBudget,
     goose_vector::QueryCpuScope,
 )> {
-    if ctx.flow_registry.is_some() || ctx.worker_shard.is_some() {
+    if ctx.flow_registry.is_some() || ctx.worker_shard.is_some() || !flow_sampling_enabled() {
         return None;
     }
-    let _cfg = crate::flow::resolve_config()?;
     let budget = if ctx.config.scan_byte_budget.tracks_progress() {
         ctx.config.scan_byte_budget.clone()
     } else {
@@ -446,7 +482,10 @@ pub fn execute_physical_plan(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
-    let t0 = Instant::now();
+    let started = ProfileStart::now();
+    // The configured deadline covers the whole execution, merged with any tighter one
+    // already active, so a driver parked on I/O still wakes when it expires.
+    let _deadline = ctx.config.query_deadline.enter();
     let mut sink_summary = None;
     let cache = CteResults::default();
     let memory_pool =
@@ -475,7 +514,7 @@ pub fn execute_physical_plan(
         execute_node_stream(plan, &ctx, &mut sink_summary).map_err(|e| spill_guidance(e, &ctx))?;
     let batches = BoundedBatchCollector::collect(&stream, &memory_pool, &|| ctx.check_cancelled())
         .map_err(|e| spill_guidance(e, &ctx))?;
-    let profile = finish_physical_profile(t0, profile_node, sink_summary, &ctx, &memory_pool);
+    let profile = finish_physical_profile(started, profile_node, sink_summary, &ctx, &memory_pool);
     if let Some(sampler) = &mut flow_sampler {
         sampler.finish();
     }
@@ -483,7 +522,7 @@ pub fn execute_physical_plan(
 }
 
 fn finish_physical_profile(
-    t0: Instant,
+    started: ProfileStart,
     profile_node: ExecutionProfileNode,
     sink_summary: Option<SinkCommitInfo>,
     ctx: &ExecutionContext<'_>,
@@ -498,7 +537,7 @@ fn finish_physical_profile(
         shuffle: None,
         task_tails: None,
         missing_shuffle_workers: Vec::new(),
-        total_wall_ns: t0.elapsed().as_nanos() as u64,
+        total_wall_ns: started.elapsed_ns(),
         query_timing: None,
         root: Some(profile_node),
         sink_summary,

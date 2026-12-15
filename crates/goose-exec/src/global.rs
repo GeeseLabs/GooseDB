@@ -25,6 +25,10 @@ use crate::pool::MorselThreadPool;
 #[derive(Default)]
 pub struct ExecGlobalContext {
     morsel_pool: OnceLock<Arc<MorselThreadPool>>,
+    /// The cooperative pool for the simulation runtime of the context that owns this
+    /// extension. It is separate from `morsel_pool`, so a preconfigured host pool never
+    /// runs simulated work.
+    simulated_pool: OnceLock<Arc<MorselThreadPool>>,
     rpc_pool: OnceLock<Arc<ConnectionPool>>,
     receive_pool: OnceLock<Arc<crate::MemoryPool>>,
 }
@@ -61,6 +65,25 @@ impl ExecGlobalContext {
     }
 
     pub(crate) fn morsel_pool(&self) -> Arc<MorselThreadPool> {
+        if goose_ir::runtime::simulation_installed() {
+            let context = GlobalContext::current();
+            if let Some(runtime) = context.simulation() {
+                let simulated = || {
+                    Arc::new(MorselThreadPool::simulated(
+                        runtime.clone(),
+                        context.available_parallelism(),
+                    ))
+                };
+                let pool = self.simulated_pool.get_or_init(simulated);
+                // An extension shared with a context under another runtime gets a pool
+                // of its own runtime rather than a cached one.
+                return if pool.simulates(runtime) {
+                    pool.clone()
+                } else {
+                    simulated()
+                };
+            }
+        }
         self.morsel_pool
             .get_or_init(|| {
                 let process = Self::process();
@@ -73,6 +96,11 @@ impl ExecGlobalContext {
                 }
             })
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_morsel_pool(&self) -> bool {
+        self.morsel_pool.get().is_some()
     }
 
     pub(crate) fn receive_pool(&self) -> Arc<crate::MemoryPool> {

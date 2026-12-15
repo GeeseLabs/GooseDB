@@ -19,7 +19,6 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use fastant::Instant;
 use goose_ir::Schema;
 use goose_vector::IoError;
 use goose_vector::IoMorsel;
@@ -33,6 +32,7 @@ use goose_vector::TableSource;
 use super::PipelineSinkKind;
 use super::scheduling::run_sink_driver_tasks_quanta;
 use crate::engine::ExecutionContext;
+use crate::engine::ProfileStart;
 use crate::engine::pipeline::scan_timer::ScanReadTimer;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::StreamStep;
@@ -475,10 +475,10 @@ pub(super) fn run_table_source<'a>(
                             });
                             let _deadline = ctx.config.query_deadline.enter();
                             let _budget = budget.enter();
-                            let started = Instant::now();
+                            let started = ProfileStart::now();
                             let claim =
                                 cursor.next(*driver, capacity, &|| ctx.check_cancelled().is_err());
-                            let ns = started.elapsed().as_nanos() as u64;
+                            let ns = started.elapsed_ns();
                             source_metrics.add_wall_ns(ns);
                             source_metrics.record_claim_ns(ns);
                             let Some((morsel, bytes)) = claim.map_err(ExecError::from_io)? else {
@@ -606,9 +606,9 @@ pub(super) fn run_table_source<'a>(
          driver: usize|
          -> exn::Result<ClaimedSplit, ExecError> {
             use std::sync::atomic::Ordering;
-            let started = Instant::now();
+            let started = ProfileStart::now();
             let next = dispatcher.pop_ready(worker, driver, |(m, _)| m.io_state());
-            source_metrics.record_claim_ns(started.elapsed().as_nanos() as u64);
+            source_metrics.record_claim_ns(started.elapsed_ns());
             let (mut morsel, mut prepaid) = match next {
                 ReadyPop::Ready(pair) => pair,
                 ReadyPop::Blocked(ticket) => return Ok(ClaimedSplit::Blocked(ticket)),

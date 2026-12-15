@@ -256,11 +256,29 @@ impl MemoryPool {
         if bytes == 0 {
             return Ok(());
         }
+        if goose_ir::runtime::simulation_installed() {
+            let context = goose_ir::GlobalContext::current();
+            if let Some(runtime) = context.simulation() {
+                // An exhausted event budget ends the run like any other simulation failure.
+                let fired = runtime
+                    .inject(goose_ir::runtime::FaultPoint::MemoryReserve)
+                    .unwrap_or_else(|failure| std::panic::panic_any(*failure));
+                if fired {
+                    exn::bail!(ExecError::memory_limit_exceeded(format!(
+                        "{operator} exceeded query memory limit (simulated memory pressure, requested {bytes} bytes)"
+                    )));
+                }
+            }
+        }
+        self.admit(bytes, operator)
+    }
+
+    fn admit(&self, bytes: usize, operator: &str) -> exn::Result<(), ExecError> {
         if let Some(parent) = &self.parent {
             // Record the peak only once every ancestor admits the bytes. A refused
             // reservation was never held, so it must not raise this pool's peak.
             let next = self.reserve_query(bytes, operator)?;
-            if let Err(error) = parent.try_reserve(bytes, operator) {
+            if let Err(error) = parent.admit(bytes, operator) {
                 self.reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
                 return Err(error);
             }
@@ -491,6 +509,27 @@ impl goose_vector::eval_memory::EvalMemoryTracker for MemoryPool {
 
     fn release(&self, bytes: usize) {
         MemoryPool::release(self, bytes);
+    }
+}
+
+/// Slab references taken for a charge that has not committed yet. Dropping the guard
+/// gives them back, so neither an error nor an unwind leaves them charged.
+struct AcquiredSlabs<'a> {
+    pool: &'a MemoryPool,
+    keys: Vec<SlabKey>,
+}
+
+impl AcquiredSlabs<'_> {
+    /// The charge now owns the references.
+    fn commit(mut self) {
+        self.keys.clear();
+    }
+}
+
+impl Drop for AcquiredSlabs<'_> {
+    fn drop(&mut self) {
+        let count = self.keys.len();
+        self.pool.release_slab_keys(self.keys.drain(..), count);
     }
 }
 
@@ -744,14 +783,17 @@ impl MemoryReservation {
         }
 
         // Fast path: increment refcounts of already-tracked slabs under shared read locks.
+        // The guard gives them back unless the charge commits, also when admission
+        // unwinds, as a simulation failure does.
         let (acquired, missing) = pool.try_acquire_existing_slabs(&slabs);
+        let acquired = AcquiredSlabs {
+            pool,
+            keys: acquired,
+        };
         if missing.is_empty() {
             let transfer = donor.as_ref().map_or(0, |d| d.bytes.min(private));
-            if let Err(err) = pool.try_reserve(private - transfer, self.label) {
-                let n = acquired.len();
-                pool.release_slab_keys(acquired, n);
-                return Err(err);
-            }
+            pool.try_reserve(private - transfer, self.label)?;
+            acquired.commit();
             if let Some(donor) = donor {
                 donor.bytes -= transfer;
             }
@@ -778,12 +820,10 @@ impl MemoryReservation {
             })
             .fold(private, |sum, (_, bytes)| sum.saturating_add(*bytes));
         let transfer = donor.as_ref().map_or(0, |d| d.bytes.min(new_bytes));
-        if let Err(err) = pool.try_reserve(new_bytes - transfer, self.label) {
-            drop(guards);
-            let n = acquired.len();
-            pool.release_slab_keys(acquired, n);
-            return Err(err);
-        }
+        // The write guards were taken after `acquired`, so they drop first on an early
+        // return or unwind and the rollback can lock the shards again.
+        pool.try_reserve(new_bytes - transfer, self.label)?;
+        acquired.commit();
         if let Some(donor) = donor {
             donor.bytes -= transfer;
         }
@@ -1259,6 +1299,58 @@ mod tests {
         assert_eq!(donor.bytes(), 20);
         drop(donor);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn an_unwinding_charge_gives_back_the_shared_slabs_it_acquired() {
+        use std::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        use goose_ir::runtime::FailureKind;
+        use goose_ir::runtime::FaultPoint;
+        use goose_ir::runtime::SimConfig;
+        use goose_ir::runtime::SimFailure;
+        use goose_ir::runtime::SimRuntime;
+
+        // The fast path holds only existing slabs; the slow path also adds a new one.
+        for extra in [None, Some(((2, 30), 30))] {
+            let pool = MemoryPool::new(1_000);
+            let shared = SharedSlabs::from_iter([((1, 40), 40)]);
+            let mut first = MemoryReservation::new(Some(pool.clone()), "first");
+            first.charge_batch(0, shared.clone(), None).unwrap();
+            assert_eq!(pool.reserved_bytes(), 40);
+
+            // Every reservation fires a fault, and recording it exhausts the event
+            // budget, so admission of the private growth unwinds with a livelock.
+            let runtime = SimRuntime::new(
+                SimConfig::new(1)
+                    .fault(FaultPoint::MemoryReserve, 1_000_000)
+                    .max_events(0),
+            );
+            let context = goose_ir::GlobalContext::isolated()
+                .simulation(runtime)
+                .build();
+            let mut slabs = shared.clone();
+            slabs.extend(extra);
+            let mut second = MemoryReservation::new(Some(pool.clone()), "second");
+            let payload = {
+                let _entered = context.enter();
+                catch_unwind(AssertUnwindSafe(|| second.charge_batch(10, slabs, None)))
+                    .expect_err("an exhausted event budget unwinds")
+            };
+            let failure = payload
+                .downcast::<SimFailure>()
+                .expect("a simulation failure");
+            assert_eq!(failure.kind, FailureKind::Livelock);
+            assert_eq!(second.bytes(), 0);
+            assert_eq!(pool.reserved_bytes(), 40, "{extra:?}");
+            assert_eq!(pool.live_slab_count(), 1, "{extra:?}");
+
+            drop(second);
+            drop(first);
+            assert_eq!(pool.reserved_bytes(), 0, "{extra:?}");
+            assert_eq!(pool.live_slab_count(), 0, "{extra:?}");
+        }
     }
 
     #[test]
