@@ -659,7 +659,8 @@ async fn job_column_stats_computes_exact_full_result_aggregates() {
     assert_eq!(cols[0]["distinct"], 2000);
     assert_eq!(cols[0]["min"], "0");
     assert_eq!(cols[0]["max"], "1999");
-    assert!((cols[0]["avg"].as_f64().unwrap() - 999.5).abs() < 1e-6);
+    // The average of 0..=1999 is exactly representable and its integer sum is exact.
+    assert_eq!(cols[0]["avg"], json!(999.5));
     let hist = cols[0]["histogram"].as_array().unwrap();
     assert_eq!(hist.len(), 12);
     let hist_sum: u64 = hist.iter().map(|b| b["count"].as_u64().unwrap()).sum();

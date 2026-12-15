@@ -1342,9 +1342,7 @@ mod tests {
         assert_eq!(got.len(), 7);
         let expect_opt = |key: &str, want: Option<f64>| match (got.get(key).unwrap(), want) {
             (ScalarValue::Null(DataType::Float64), None) => {}
-            (ScalarValue::Float64(v), Some(w)) => {
-                assert!((v - w).abs() < 1e-12, "{key}: got {v}, want {w}");
-            }
+            (ScalarValue::Float64(v), Some(w)) => assert_eq!(*v, w, "{key}"),
             (other, _) => panic!("{key}: unexpected {other:?}, want {want:?}"),
         };
         expect_opt("Utf8(\"x\")|Int32(1)|Int64(0)", None);

@@ -22,6 +22,8 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_test_utils::Comparison;
+use goose_test_utils::comparison::ColumnPolicy;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::*;
 use goose_test_utils::sql_fixture::SqlFixture;
@@ -398,16 +400,41 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
     );
     reg_iceberg(&mut ctx_tcp);
 
-    let queries = [
+    // Class 2: these float SUM and STDDEV_SAMP columns reduce in driver- and worker-dependent
+    // order. A sum of at most 5,000 positive lineitem products stays within the (n - 1)u
+    // recursive summation bound of the interpreter's serial result (4,999 * 2^-53 < 5.6e-13);
+    // moment merges stay within a few ULPs. Every other column of these queries, and every
+    // column of the remaining queries, compares exactly.
+    const SUM_ORDER: &str = "positive float products summed in driver-dependent order";
+    const MOMENT_ORDER: &str = "sample deviation merges driver moments in arbitrary order";
+    let sum = |column| ColumnPolicy {
+        column,
+        comparison: Comparison::Relative {
+            max: 5.6e-13,
+            justification: SUM_ORDER,
+        },
+    };
+    let moments = |column| ColumnPolicy {
+        column,
+        comparison: Comparison::Ulp {
+            max: 4,
+            justification: MOMENT_ORDER,
+        },
+    };
+    let float_reductions = [
         // Q6: High-selectivity filter + pruning + global agg
-        "SELECT SUM(l_extendedprice * l_discount) AS revenue, COUNT(*) AS cnt
+        (
+            "SELECT SUM(l_extendedprice * l_discount) AS revenue, COUNT(*) AS cnt
          FROM lineitem
          WHERE l_shipdate >= DATE '1994-01-01'
            AND l_shipdate < DATE '1995-01-01'
            AND l_discount BETWEEN 0.05 AND 0.07
            AND l_quantity < 24",
+            sum(0),
+        ),
         // Q1: Multi-key grouped agg with AVG/MIN/MAX/SUM/COUNT
-        "SELECT l_returnflag, l_linestatus,
+        (
+            "SELECT l_returnflag, l_linestatus,
                 SUM(l_quantity) AS sum_qty,
                 SUM(l_extendedprice * (1.0 - l_discount)) AS sum_disc_price,
                 AVG(l_quantity) AS avg_qty,
@@ -418,8 +445,11 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
          WHERE l_shipdate <= DATE '1998-09-02'
          GROUP BY l_returnflag, l_linestatus
          ORDER BY l_returnflag, l_linestatus",
+            sum(3),
+        ),
         // Q3: 3-way join + filter + group by + TopN
-        "SELECT l.l_orderkey,
+        (
+            "SELECT l.l_orderkey,
                 SUM(l.l_extendedprice * (1.0 - l.l_discount)) AS revenue,
                 o.o_orderdate,
                 o.o_shippriority
@@ -432,9 +462,19 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
          GROUP BY l.l_orderkey, o.o_orderdate, o.o_shippriority
          ORDER BY revenue DESC, o.o_orderdate ASC
          LIMIT 10",
+            sum(1),
+        ),
         // Decimal wire values, distinct sums and multi-column variance partial states.
-        "SELECT o_orderstatus, SUM(DISTINCT CAST(o_shippriority AS DECIMAL(12,2))), AVG(DISTINCT o_custkey), STDDEV_SAMP(o_custkey) FROM orders GROUP BY o_orderstatus",
-        "SELECT STDDEV_SAMP(o_custkey), AVG(CAST(o_shippriority AS DECIMAL(10,3))), SUM(CAST(o_custkey AS DECIMAL(18,4))) FROM orders",
+        (
+            "SELECT o_orderstatus, SUM(DISTINCT CAST(o_shippriority AS DECIMAL(12,2))), AVG(DISTINCT o_custkey), STDDEV_SAMP(o_custkey) FROM orders GROUP BY o_orderstatus",
+            moments(3),
+        ),
+        (
+            "SELECT STDDEV_SAMP(o_custkey), AVG(CAST(o_shippriority AS DECIMAL(10,3))), SUM(CAST(o_custkey AS DECIMAL(18,4))) FROM orders",
+            moments(0),
+        ),
+    ];
+    let queries = [
         "SELECT o_orderstatus, COUNT(*) FROM orders GROUP BY o_orderstatus ORDER BY SUM(o_custkey) DESC",
         "SELECT l.l_orderkey, o.o_orderkey FROM lineitem l FULL OUTER JOIN orders o ON CAST(l.l_orderkey AS DECIMAL(14,2))=CAST(o.o_orderkey AS DECIMAL(15,3)) AND o.o_shippriority=1",
         "SELECT CAST(o_shippriority AS DECIMAL(10,2)) FROM orders INTERSECT ALL SELECT CAST(l_quantity AS DECIMAL(10,2)) FROM lineitem",
@@ -481,6 +521,15 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
         )
         .unwrap();
     }
+    for (sql, policy) in float_reductions {
+        compare_with_oracle_under(
+            &ctx_1t,
+            &[&ctx_1t, &ctx_8t, &ctx_ice, &ctx_inproc, &ctx_tcp],
+            sql,
+            &[policy],
+        )
+        .unwrap();
+    }
 
     // Direct IR can give the two operands and their output three distinct sets of names.
     // SQL binding normally aligns the labels before either pruning or exchange planning.
@@ -516,12 +565,12 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
 
     // Verify Q6 actually pruned row groups on Parquet and files on Iceberg!
     let (_, prof_pq) = ctx_8t
-        .fixture_query(queries[0])
+        .fixture_query(float_reductions[0].0)
         .unwrap()
         .collect_with_profile()
         .unwrap();
     let (_, prof_ice) = ctx_ice
-        .fixture_query(queries[0])
+        .fixture_query(float_reductions[0].0)
         .unwrap()
         .collect_with_profile()
         .unwrap();
@@ -1071,7 +1120,6 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
         "SELECT a.id,b.id FROM t a FULL JOIN t b ON a.id=b.k INNER JOIN t c ON c.id=b.id WHERE c.id<7".to_owned(),
     ];
     for sql in [
-        "SELECT x,y,z FROM (SELECT COUNT(*) x FROM t WHERE k IS NULL) a CROSS JOIN (SELECT COUNT(DISTINCT small_amt) y,SUM(1/id) z FROM t WHERE id>0) b",
         "SELECT x,y,z FROM (SELECT COUNT(*) x FROM t WHERE id<0) a CROSS JOIN (SELECT COUNT(DISTINCT small_amt) y,SUM(1/id) z FROM t WHERE id<0) b",
         "SELECT a.c,b.c FROM (SELECT COUNT(*) c FROM t WHERE id<3) a CROSS JOIN (SELECT COUNT(*) c FROM t WHERE id>8) b",
         "SELECT id,small_amt,medium_amt,large_amt,r FROM (SELECT t.*,RANK() OVER (PARTITION BY k ORDER BY small_amt) r FROM t) q WHERE r<=1",
@@ -1139,6 +1187,18 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
     for sql in queries {
         compare_with_oracle(&oracle, &[&local, &tcp], &sql).unwrap();
     }
+    // Class 2: SUM(1/id) adds 96 positive reciprocals. Workers own different subsets and their
+    // partial sums arrive in arbitrary order, so the total stays within the (n - 1)u bound of
+    // recursive summation (95 * 2^-53 < 1.1e-14) of the interpreter's serial sum.
+    let reciprocals = "SELECT x,y,z FROM (SELECT COUNT(*) x FROM t WHERE k IS NULL) a CROSS JOIN (SELECT COUNT(DISTINCT small_amt) y,SUM(1/id) z FROM t WHERE id>0) b";
+    let reciprocal_sum = ColumnPolicy {
+        column: 2,
+        comparison: Comparison::Relative {
+            max: 1.1e-14,
+            justification: "96 positive reciprocals summed in worker-dependent order",
+        },
+    };
+    compare_with_oracle_under(&oracle, &[&local, &tcp], reciprocals, &[reciprocal_sum]).unwrap();
     let deviation = "SELECT k,GROUPING(k),STDDEV_SAMP(id),AVG(id),AVG(medium_amt),SUM(large_amt) FROM t WHERE id<=2 GROUP BY ROLLUP(k)";
     assert!(
         local
@@ -1148,7 +1208,16 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
             .unwrap()
             .contains("HashAggExec (Rollup)")
     );
-    compare_with_oracle(&oracle, &[&local, &tcp, &four], deviation).unwrap();
+    // Class 2: STDDEV_SAMP(id) merges per-worker moments in arbitrary order. The integer and
+    // DECIMAL averages are exact.
+    let id_deviation = ColumnPolicy {
+        column: 2,
+        comparison: Comparison::Ulp {
+            max: 4,
+            justification: "sample deviation merges worker moments in arbitrary order",
+        },
+    };
+    compare_with_oracle_under(&oracle, &[&local, &tcp, &four], deviation, &[id_deviation]).unwrap();
     for ctx in [&local, &tcp] {
         let rows = collect_formatted(
             ctx,
@@ -3517,10 +3586,16 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
         APPROX_COUNT_DISTINCT(ord_id, 0.05) AS acd_ord, \
         SUM(cost) FILTER (WHERE qty < 15) AS filtered_cost \
         FROM t";
-    assert_eq!(
-        collect_formatted(&tcp, mixed_global_sql),
-        collect_formatted(&local, mixed_global_sql)
-    );
+    // Class 2: STDDEV_SAMP(cost) merges per-shard moments in arbitrary order; every other
+    // column (DECIMAL sums, the DECIMAL average, counts) is exact.
+    let sd_cost = ColumnPolicy {
+        column: 6,
+        comparison: Comparison::Ulp {
+            max: 4,
+            justification: "sample deviation merges shard moments in arbitrary order",
+        },
+    };
+    assert_same_results(&local, &tcp, mixed_global_sql, &[sd_cost]);
 
     // 3. Empty-input grand total: COUNT(*), COUNT(x), COUNT(DISTINCT x), and
     //    APPROX_COUNT_DISTINCT(x) MUST return 0, while AVG/SUM/STDDEV_SAMP/MIN/MAX return NULL.
@@ -3547,10 +3622,16 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
         COUNT(DISTINCT ord_id) AS cd_ord, \
         SUM(100 / grp) FILTER (WHERE grp <> 0) AS safe_div \
         FROM t";
-    assert_eq!(
-        collect_formatted(&tcp, fallible_filter_sql),
-        collect_formatted(&local, fallible_filter_sql)
-    );
+    // Class 2: SUM(100 / grp) adds float quotients of both signs in shard-dependent order.
+    // The bound is the recursive summation error relative to the magnitude of the result.
+    let safe_div = ColumnPolicy {
+        column: 1,
+        comparison: Comparison::Relative {
+            max: 1e-14,
+            justification: "float quotients summed in shard-dependent order",
+        },
+    };
+    assert_same_results(&local, &tcp, fallible_filter_sql, &[safe_div]);
 
     // 4. All-NULL groups (`grp = 2` has all distinct columns NULL; `grp IS NULL` also present):
     //    both mixed with non-distinct aggregates and distinct-only.
@@ -3565,10 +3646,7 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
         FROM t \
         GROUP BY grp \
         ORDER BY grp NULLS FIRST";
-    assert_eq!(
-        collect_formatted(&tcp, all_null_mixed_sql),
-        collect_formatted(&local, all_null_mixed_sql)
-    );
+    assert_same_results(&local, &tcp, all_null_mixed_sql, &[sd_cost]);
 
     let all_null_distinct_only_sql = "SELECT \
         grp, \

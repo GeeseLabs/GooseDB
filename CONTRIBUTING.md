@@ -106,7 +106,7 @@ Use `--query-suite suite.json` to run SQL against an immutable local dataset. Pa
 }
 ```
 
-For an Iceberg table, supply `{"format":"iceberg","root":"events","snapshot_id":123}` as the table entry. A suite must specify its snapshot. A Parquet table can supply a `file_sizes` object mapping its declared paths to expected byte lengths; mismatches fail before timing. The throughput columns use the declared size of the whole input. The baseline records the manifest, query checksums and timings. Compare runs with the same manifest and execution settings.
+For an Iceberg table, supply `{"format":"iceberg","root":"events","snapshot_id":123}` as the table entry. A suite must specify its snapshot. A Parquet table can supply a `file_sizes` object mapping its declared paths to expected byte lengths; mismatches fail before timing. Every query result must reproduce exactly across warmup runs, measured iterations and baseline comparisons. A float column whose value depends on the order in which parallel drivers combine partial results can declare a bound under `float_tolerances`, keyed by query name: `{"columns": [1], "relative": 1e-9, "justification": "..."}` (or `"ulp"`). Built-in workloads declare theirs in [suite.rs](crates/goose-bench/src/suite.rs). The throughput columns use the declared size of the whole input. The baseline records the manifest, query checksums and timings. Compare runs with the same manifest and execution settings.
 
 ```sh
 cargo x bench --query-suite suite.json --save-baseline before.json
@@ -291,6 +291,22 @@ Put `--layer` first after `test`. Append a name filter or `-- --list` to narrow 
 Use a barrier, notification, or controlled clock for scheduling and latency. Set timeouts to bound waits for progress. Verify cache hits, admission, cleanup and work saved with returned data, counters or observed state. Use benchmarks for throughput comparisons.
 
 The SQL runner discovers top-level `.slt` files and gives each file its own session and scratch directory. Keep related setup and queries in one file. Behavior tests run standard suites with one and four local drivers. Integration tests repeat them under memory pressure and on TCP workers. The plan expectations in `rbo.slt` run with one driver. Each `query` declares one type character per output column, including for empty results. Use `rowsort` when order is unspecified and `nosort` to check an explicit order.
+
+### Numerical result comparisons
+
+Every result column compares exactly unless the test names a bound for it. Tests and verification harnesses compare typed values through [`ResultPolicy`](crates/goose-test-utils/src/comparison.rs). Each column takes `Comparison::Exact`, `Comparison::Ulp { max, justification }`, or `Comparison::Relative { max, justification }`.
+
+| Class | Values | Comparison |
+| --- | --- | --- |
+| 0 | Integers, decimals, strings, binaries, booleans, temporal values, NULL, `COUNT`, `MIN`, `MAX`, single-threaded float results, and codec round trips | Exact |
+| 1 | Float reductions with a fixed partition and merge topology | Bit-exact, or `Ulp` with the reason the order varies |
+| 2 | Float `SUM`, `AVG`, `STDDEV`, `VARIANCE`, `COVAR` and `CORR` merged in arbitrary parallel order, and platform transcendental functions | `Ulp` or `Relative` with a justification |
+
+A bound applies only to a floating-point column. `Relative` takes a finite `max` in (0, 1) and has no absolute floor near zero. `R` columns of a `.slt` query compare exactly: floats as their shortest round-trip text (`NaN`, `inf`, `-inf`, and `0` for either zero) and decimals with their full scale. A `query` or `query_oracle` takes a bound from a directive placed immediately before it, one per column: `policy <column> ulp <max> <justification>` or `policy <column> relative <max> <justification>`. The column is 1-based and must be a float column (type `R` in a `query`). The justification needs at least three words.
+
+Float values follow SQL semantics by default: every `NaN` equals `NaN` and `-0.0` equals `0.0`. Codec, wire and spill round trips use `ResultPolicy::bitwise()` to require identical bit patterns.
+
+`python3 scripts/check-test-tolerances.py` rejects absolute-difference comparisons, approximate-equality helpers, precision-limited formatting used for comparison, float coercion in comparison functions, module-level tolerance constants, unjustified bounds, and malformed `policy` lines. It checks Rust test code, `crates/goose-bench/src`, `crates/goose-test-utils/src`, Python scripts and tests, and `.slt` files. Estimator, sampling, data generator and timing checks that must stay approximate are listed in [scripts/test-tolerance-allowlist.json](scripts/test-tolerance-allowlist.json). Each entry names the path, rule and enclosing function and gives a justification. The check fails on an entry that matches no finding. Pass file paths to check only those files.
 
 ### Distributed layout property tests
 

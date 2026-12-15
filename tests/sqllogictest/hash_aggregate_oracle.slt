@@ -14,15 +14,20 @@ SELECT COUNT(k_i64), COUNT(k_str), COUNT(v_i32), COUNT(v_f64), COUNT(v_dec) FROM
 ----
 116 102 118 120 121
 
+# STDDEV_SAMP is the only inexact column: the interpreter takes two passes over the rows while
+# drivers merge running moments in arbitrary order. Observed differences stay within two ULPs.
+policy 8 ulp 4 two-pass reference STDDEV_SAMP versus driver moment partials merged in arbitrary order
 query_oracle
 SELECT COUNT(*), COUNT(v_i32), COUNT(DISTINCT v_i32), SUM(v_i32), AVG(v_f64), MIN(v_i32), MAX(v_i32), STDDEV_SAMP(v_f64), SUM(v_dec), AVG(v_dec) FROM agg_t
 
+policy 7 ulp 4 two-pass reference STDDEV_SAMP versus driver moment partials merged in arbitrary order
 query_oracle
 SELECT k_i64, COUNT(*), COUNT(DISTINCT v_i32), SUM(v_i32), MIN(v_f64), MAX(v_f64), STDDEV_SAMP(v_f64), SUM(v_dec) FROM agg_t GROUP BY k_i64
 
 query_oracle
 SELECT k_str, COUNT(*), SUM(v_i32), AVG(v_f64), MIN(v_dec), MAX(v_dec) FROM agg_t GROUP BY k_str
 
+policy 6 ulp 4 two-pass reference STDDEV_SAMP versus driver moment partials merged in arbitrary order
 query_oracle
 SELECT k_i64, k_str, COUNT(*), COUNT(DISTINCT v_i32), SUM(v_i32), STDDEV_SAMP(v_f64), SUM(v_dec), AVG(v_dec) FROM agg_t GROUP BY k_i64, k_str
 
@@ -41,7 +46,7 @@ query RI
 WITH v(x) AS (VALUES ('99999999999999999999999999999999999999'), ('-99999999999999999999999999999999999998'))
 SELECT AVG(CAST(x AS DECIMAL(38,0))),COUNT(*) FROM v
 ----
-0.5000 2
+0.5 2
 
 # Repeated integral keys cross batch boundaries and revisit earlier groups.
 query IR rowsort

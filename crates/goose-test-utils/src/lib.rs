@@ -15,6 +15,7 @@
 //! Differential row-by-row reference oracle, `.slt` SQL logic test runner, and deterministic
 //! TPC-H dataset fixtures for verifying SQL and execution parity.
 
+pub mod comparison;
 pub mod data_gen;
 pub mod error;
 pub mod fixtures;
@@ -24,6 +25,8 @@ pub mod slt;
 pub mod sql_fixture;
 mod test_dir;
 
+pub use comparison::Comparison;
+pub use comparison::ResultPolicy;
 pub use data_gen::TpchPaths;
 pub use data_gen::customer_schema;
 pub use data_gen::generate_customer_batches;

@@ -200,7 +200,7 @@ query IIR
 WITH fanout AS (SELECT src, COUNT(*) AS n FROM cte_edges GROUP BY src)
 SELECT COUNT(*), MAX(n), AVG(n) FROM fanout WHERE n >= (SELECT MIN(n) FROM fanout)
 ----
-4 2 1.2500
+4 2 1.25
 
 statement ok
 DROP TABLE describe_types

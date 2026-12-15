@@ -23,13 +23,24 @@ use goose_ir::ScalarValue;
 use goose_vector::RowVector;
 
 use crate::TestUtilError;
+use crate::comparison::ColumnPolicy;
+use crate::comparison::Comparison;
+use crate::comparison::FloatIdentity;
+use crate::comparison::canonical_text;
+use crate::comparison::compare_values;
 use crate::sql_fixture::SqlFixture;
 
 /// Runs declarative `.slt` SQL logic test files supporting:
 /// - `statement ok` (including `CREATE TABLE name AS <query>`)
 /// - `statement error [code] [message substring]`
-/// - `query <types> [rowsort|nosort]` (`B` verifies Binary, `U` verifies unsigned integer)
-/// - `query_oracle` (compare to the row interpreter, preserving explicit ordering)
+/// - `query <types> [rowsort|nosort]` (`B` verifies Binary, `U` verifies unsigned integer, `R`
+///   verifies a numeric column). Every value compares exactly: floats as their shortest round-trip
+///   text (`NaN`, `inf`, `-inf`, and `0` for either zero), decimals with their full scale.
+///   `rowsort` compares the rows as a multiset.
+/// - `policy <column> ulp|relative <max> <justification>` (bounds one 1-based float column of the
+///   next `query` or `query_oracle`; only for arbitrary-order parallel float reductions or platform
+///   math functions)
+/// - `query_oracle` (compare typed rows to the row interpreter, preserving explicit ordering)
 /// - `query_schema` (one `name:type[:null|notnull]` per field, in order)
 /// - `plan_logical`, `plan_optimized`, `trace_rbo`, `plan_physical`, `plan_analyzed` (prefix a
 ///   substring with `! ` to exclude it)
@@ -47,6 +58,7 @@ pub fn run_slt_str(
 ) -> exn::Result<(), TestUtilError> {
     let lines: Vec<&str> = content.lines().collect();
     let mut i = 0usize;
+    let mut pending: Vec<SltPolicy> = Vec::new();
 
     while i < lines.len() {
         let line = lines[i].trim();
@@ -60,7 +72,22 @@ pub fn run_slt_str(
         let directive = parts[0];
         i += 1;
 
+        if !pending.is_empty() && !matches!(directive, "policy" | "query" | "query_oracle") {
+            exn::bail!(TestUtilError::internal(format!(
+                "{label}:{start_line}: a policy must precede query or query_oracle, got '{directive}'"
+            )));
+        }
+        let policies = if matches!(directive, "query" | "query_oracle") {
+            std::mem::take(&mut pending)
+        } else {
+            Vec::new()
+        };
         match directive {
+            "policy" => {
+                pending.push(SltPolicy::parse(&parts).map_err(|message| {
+                    TestUtilError::internal(format!("{label}:{start_line}: {message}"))
+                })?);
+            }
             "statement" | "query_oracle" => {
                 let begin = i;
                 while i < lines.len() && !lines[i].trim().is_empty() {
@@ -73,11 +100,14 @@ pub fn run_slt_str(
                     )));
                 }
                 if directive == "query_oracle" {
-                    crate::fixtures::compare_with_oracle(ctx, &[ctx], &sql).map_err(|err| {
-                        err.raise(TestUtilError::internal(format!(
-                            "{label}:{start_line}: {sql}"
-                        )))
-                    })?;
+                    let columns: Vec<_> = policies.iter().map(SltPolicy::column_policy).collect();
+                    crate::fixtures::compare_with_oracle_under(ctx, &[ctx], &sql, &columns)
+                        .map_err(|err| {
+                            err.raise(TestUtilError::internal(format!(
+                                "{label}:{start_line}: {sql}{}",
+                                describe_policies(&policies)
+                            )))
+                        })?;
                     continue;
                 }
                 let expectation = match parts.as_slice() {
@@ -147,6 +177,11 @@ pub fn run_slt_str(
                     let msg = format!("{label}:{start_line}: SQL bind error: {e}\nSQL: {sql}");
                     e.raise(TestUtilError::invalid_sql(msg))
                 })?;
+                if !policies.is_empty() && directive != "query" {
+                    exn::bail!(TestUtilError::internal(format!(
+                        "{label}:{start_line}: a policy cannot apply to {directive}"
+                    )));
+                }
                 if !matches!(directive, "query" | "query_schema") {
                     if expected_lines.is_empty() {
                         exn::bail!(TestUtilError::internal(format!(
@@ -227,18 +262,34 @@ pub fn run_slt_str(
                     let expected = match kind {
                         b'B' => "Binary",
                         b'U' => "unsigned integer",
+                        b'R' => "numeric",
                         _ => continue,
                     };
                     let data_type = schema.fields.get(index).map(|field| &field.data_type);
                     if !data_type.is_some_and(|dt| match kind {
                         b'B' => *dt == DataType::Binary,
                         b'U' => dt.is_unsigned_integer(),
+                        b'R' => dt.is_numeric(),
                         _ => unreachable!(),
                     }) {
                         exn::bail!(TestUtilError::type_mismatch(format!(
                             "{label}:{start_line}: result column {} must be {expected}, got {data_type:?}",
                             index + 1,
                         )));
+                    }
+                }
+                let mut bounds = vec![Comparison::Exact; schema.fields.len()];
+                for policy in &policies {
+                    let index = policy.column - 1;
+                    match schema.fields.get(index) {
+                        Some(field) if field.data_type.is_float() => {
+                            bounds[index] = policy.comparison();
+                        }
+                        field => exn::bail!(TestUtilError::type_mismatch(format!(
+                            "{label}:{start_line}: policy column {} must be a float column, got {:?}",
+                            policy.column,
+                            field.map(|f| &f.data_type)
+                        ))),
                     }
                 }
                 let batches = df.collect().map_err(|e| {
@@ -249,25 +300,41 @@ pub fn run_slt_str(
                 let combined =
                     RowVector::concat(schema, &batches).map_err(TestUtilError::from_vector)?;
 
-                let mut actual_rows = Vec::with_capacity(combined.num_rows);
-                for r in 0..combined.num_rows {
-                    let row = combined.get_row(r);
-                    actual_rows.push(format_slt_row(&row, types_str));
-                }
-                if sort_mode == "rowsort" {
-                    actual_rows.sort_by_cached_key(|row| row.join(" "));
-                    expected_lines.sort();
-                }
-                if actual_rows.len() != expected_lines.len()
-                    || !actual_rows
+                let actual_rows: Vec<_> = (0..combined.num_rows)
+                    .map(|r| combined.get_row(r))
+                    .collect();
+                let rendered: Vec<Vec<String>> = actual_rows
+                    .iter()
+                    .map(|row| format_slt_row(row, types_str))
+                    .collect();
+                let matches = |row: usize, expected: &str| {
+                    row_matches(&actual_rows[row], &rendered[row], expected, &bounds)
+                };
+                let mismatch = if actual_rows.len() != expected_lines.len() {
+                    true
+                } else if sort_mode == "rowsort" {
+                    crate::comparison::unmatched_expected(
+                        expected_lines.len(),
+                        actual_rows.len(),
+                        |e, a| matches(a, &expected_lines[e]),
+                    )
+                    .is_some()
+                } else {
+                    !expected_lines
                         .iter()
-                        .zip(&expected_lines)
-                        .all(|(row, expected)| row_matches(row, expected, types_str))
-                {
-                    let actual_lines: Vec<_> =
-                        actual_rows.iter().map(|row| row.join(" ")).collect();
+                        .enumerate()
+                        .all(|(row, expected)| matches(row, expected))
+                };
+                if mismatch {
+                    let mut actual_lines: Vec<_> =
+                        rendered.iter().map(|row| row.join(" ")).collect();
+                    if sort_mode == "rowsort" {
+                        actual_lines.sort();
+                        expected_lines.sort();
+                    }
                     return Err(TestUtilError::internal(format!(
-                        "{label}:{start_line}: query mismatch:\nSQL: {sql}\nExpected ({}):\n{}\nActual ({}):\n{}",
+                        "{label}:{start_line}: query mismatch:\nSQL: {sql}{}\nExpected ({}):\n{}\nActual ({}):\n{}",
+                        describe_policies(&policies),
                         expected_lines.len(),
                         expected_lines.join("\n"),
                         actual_lines.len(),
@@ -345,73 +412,258 @@ fn exec_slt_statement(ctx: &mut SessionContext, sql: &str) -> exn::Result<(), Te
     }
 }
 
+/// Text of one row for exact comparison and diagnostics. `R` floats use the lossless
+/// canonical form; every other value uses its SQL display text.
 fn format_slt_row(row: &[ScalarValue], types_str: &str) -> Vec<String> {
     row.iter()
         .enumerate()
-        .map(|(idx, sv)| {
-            if sv.is_null() {
-                "NULL".to_string()
-            } else {
-                let tc = types_str.as_bytes().get(idx).copied().unwrap_or(b'T');
-                match (tc, sv) {
-                    (b'R', ScalarValue::Float64(f)) => format!("{f:.4}"),
-                    (b'R', ScalarValue::Float32(f)) => format!("{f:.4}"),
-                    _ => sv.to_string(),
-                }
-            }
+        .map(|(idx, sv)| match types_str.as_bytes().get(idx) {
+            _ if sv.is_null() => "NULL".to_string(),
+            Some(b'R') => canonical_text(sv),
+            _ => sv.to_string(),
         })
         .collect()
 }
 
-// Keep the actual column boundaries. A text field can contain spaces and numeric-looking
-// words, so splitting the whole line could apply the next column's tolerance to text.
-fn row_matches(actual: &[String], mut expected: &str, types: &str) -> bool {
-    for (index, value) in actual.iter().enumerate() {
+/// Keep the actual column boundaries. A text field can contain spaces and numeric-looking
+/// words, so splitting the whole line could apply the next column's bound to text. Columns
+/// without a declared policy must match their exact text.
+fn row_matches(
+    values: &[ScalarValue],
+    rendered: &[String],
+    mut expected: &str,
+    bounds: &[Comparison],
+) -> bool {
+    for (index, (value, text)) in values.iter().zip(rendered).enumerate() {
         if index != 0 {
             let Some(rest) = expected.strip_prefix(' ') else {
                 return false;
             };
             expected = rest;
         }
-        if types.as_bytes()[index] == b'R' {
-            let token = expected.split(' ').next().unwrap_or_default();
-            if token != value {
-                let (Ok(a), Ok(e)) = (value.parse::<f64>(), token.parse::<f64>()) else {
-                    return false;
-                };
-                if !a.is_finite() || !e.is_finite() || (a - e).abs() > 1e-3 * e.abs().max(1.0) {
-                    return false;
-                }
-            }
-            expected = &expected[token.len()..];
-        } else if let Some(rest) = expected.strip_prefix(value) {
+        let bound = bounds.get(index).copied().unwrap_or(Comparison::Exact);
+        if bound.is_exact() || value.is_null() {
+            let Some(rest) = expected.strip_prefix(text.as_str()) else {
+                return false;
+            };
             expected = rest;
-        } else {
+            continue;
+        }
+        let token = expected.split(' ').next().unwrap_or_default();
+        let parsed = match value {
+            ScalarValue::Float64(_) => token.parse::<f64>().map(ScalarValue::Float64).ok(),
+            ScalarValue::Float32(_) => token.parse::<f32>().map(ScalarValue::Float32).ok(),
+            _ => None,
+        };
+        let Some(parsed) = parsed else {
+            return false;
+        };
+        if compare_values(&parsed, value, bound, FloatIdentity::Sql).is_err() {
             return false;
         }
+        expected = &expected[token.len()..];
     }
     expected.is_empty()
+}
+
+/// A bound declared by a `policy` line for one column of the next query.
+#[derive(Debug, Clone, PartialEq)]
+struct SltPolicy {
+    column: usize,
+    kind: SltBound,
+    justification: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SltBound {
+    Ulp(u32),
+    Relative(f64),
+}
+
+/// `Comparison` carries a static justification; the directive's own text is reported with
+/// every mismatch.
+const SLT_POLICY: &str = "declared by an .slt policy directive";
+
+impl SltPolicy {
+    fn parse(parts: &[&str]) -> Result<Self, String> {
+        let [_, column, kind, max, justification @ ..] = parts else {
+            return Err("expected 'policy <column> ulp|relative <max> <justification>'".to_owned());
+        };
+        let column = column
+            .parse::<usize>()
+            .ok()
+            .filter(|&c| c > 0)
+            .ok_or_else(|| format!("policy column must be a 1-based index, got '{column}'"))?;
+        if justification.len() < 3 {
+            return Err(
+                "policy justification must explain the bound in at least three words".to_owned(),
+            );
+        }
+        let kind = match *kind {
+            "ulp" => SltBound::Ulp(
+                max.parse::<u32>()
+                    .ok()
+                    .filter(|&m| m > 0)
+                    .ok_or_else(|| format!("ulp bound must be a positive integer, got '{max}'"))?,
+            ),
+            "relative" => SltBound::Relative(
+                max.parse::<f64>()
+                    .map_err(|_| format!("relative bound must be a number, got '{max}'"))?,
+            ),
+            other => return Err(format!("unknown policy kind '{other}'")),
+        };
+        let policy = Self {
+            column,
+            kind,
+            justification: justification.join(" "),
+        };
+        policy.comparison().validate().map_err(|err| err.message)?;
+        Ok(policy)
+    }
+
+    fn comparison(&self) -> Comparison {
+        match self.kind {
+            SltBound::Ulp(max) => Comparison::Ulp {
+                max,
+                justification: SLT_POLICY,
+            },
+            SltBound::Relative(max) => Comparison::Relative {
+                max,
+                justification: SLT_POLICY,
+            },
+        }
+    }
+
+    fn column_policy(&self) -> ColumnPolicy {
+        ColumnPolicy {
+            column: self.column - 1,
+            comparison: self.comparison(),
+        }
+    }
+}
+
+fn describe_policies(policies: &[SltPolicy]) -> String {
+    policies
+        .iter()
+        .map(|p| {
+            let bound = match p.kind {
+                SltBound::Ulp(max) => format!("ulp {max}"),
+                SltBound::Relative(max) => format!("relative {max:e}"),
+            };
+            format!(
+                "\nPolicy: column {} {bound} ({})",
+                p.column, p.justification
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_real_columns_allow_numeric_tolerance() {
-        let row = ["value 1.0001".to_owned(), "2.0001".to_owned()];
-        assert!(row_matches(&row, "value 1.0001 2", "TR"));
-        assert!(!row_matches(&row, "value 1.0001 2", "TT"));
-        assert!(!row_matches(&row, "value 1.0 2.0001", "TR"));
-        assert!(!row_matches(&row, "value  1.0001 2", "TR"));
-        assert!(!row_matches(&row, "value 1.0001 2 more", "TR"));
+    fn run(sql: &str) -> exn::Result<(), TestUtilError> {
+        run_slt_str(&mut SessionContext::new(), sql, "case")
     }
 
     #[test]
-    fn nonfinite_reals_require_an_exact_match() {
-        assert!(!row_matches(&["1".into()], "inf", "R"));
-        assert!(!row_matches(&["-inf".into()], "inf", "R"));
-        assert!(row_matches(&["inf".into()], "inf", "R"));
+    fn real_columns_compare_exactly_by_default() {
+        // 0.1 + 0.2 must be spelled with every round-trip digit; four places no longer pass.
+        assert!(run("query R\nSELECT CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE)\n----\n0.30000000000000004").is_ok());
+        for wrong in ["0.3000", "0.3", "0.30000000000000003"] {
+            let input =
+                format!("query R\nSELECT CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE)\n----\n{wrong}");
+            let err = run(&input).unwrap_err();
+            assert!(err.message.contains("0.30000000000000004"), "{err}");
+        }
+        // Decimals keep their scale and never pass through a float.
+        assert!(run("query R\nSELECT CAST(1.5 AS DECIMAL(10, 2))\n----\n1.50").is_ok());
+        assert!(run("query R\nSELECT CAST(1.5 AS DECIMAL(10, 2))\n----\n1.5").is_err());
+        assert!(run("query R\nSELECT CAST(1.5 AS DECIMAL(10, 2))\n----\n1.5001").is_err());
+        // Wide integers stay exact.
+        assert!(run("query R\nSELECT 9007199254740993\n----\n9007199254740992").is_err());
+        assert!(run("query R\nSELECT 'text'\n----\ntext").is_err());
+    }
+
+    #[test]
+    fn real_columns_follow_sql_nan_and_signed_zero_equality() {
+        assert!(
+            run("query RR\nSELECT CAST('NaN' AS DOUBLE), CAST(-0.0 AS DOUBLE)\n----\nNaN 0")
+                .is_ok()
+        );
+        assert!(run("query R\nSELECT CAST('inf' AS DOUBLE)\n----\ninf").is_ok());
+        assert!(run("query R\nSELECT CAST('-inf' AS DOUBLE)\n----\ninf").is_err());
+    }
+
+    #[test]
+    fn policies_bound_only_named_float_columns_of_the_next_query() {
+        let sum = "SELECT 'a b', CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE)";
+        let policy = "policy 2 ulp 1 partial sums merge in arbitrary order";
+        assert!(run(&format!("{policy}\nquery TR\n{sum}\n----\na b 0.3")).is_ok());
+        // The bound is inclusive and does not leak into the next query.
+        assert!(
+            run(&format!(
+                "{policy}\nquery TR\n{sum}\n----\na b 0.3\n\nquery TR\n{sum}\n----\na b 0.3"
+            ))
+            .is_err()
+        );
+        // 0.29999999999999993 lies two ULPs below the computed 0.30000000000000004.
+        assert!(
+            run(&format!(
+                "{policy}\nquery TR\n{sum}\n----\na b 0.29999999999999993"
+            ))
+            .is_err()
+        );
+        // Text columns keep their exact boundaries.
+        assert!(run(&format!("{policy}\nquery TR\n{sum}\n----\na  0.3")).is_err());
+        for (bad, reason) in [
+            (
+                "policy 1 ulp 1 partial sums merge in arbitrary order\nquery R\nSELECT 1\n----\n1",
+                "float column",
+            ),
+            (
+                "policy 1 ulp 1 partial sums merge in arbitrary order\nquery R\nSELECT CAST(1.5 AS DECIMAL(4, 1))\n----\n1.5",
+                "float column",
+            ),
+            (
+                "policy 1 ulp 0 partial sums merge\nquery R\nSELECT 1.0\n----\n1",
+                "positive integer",
+            ),
+            (
+                "policy 1 relative -1e-9 sums merge arbitrarily\nquery R\nSELECT 1.0\n----\n1",
+                "(0, 1)",
+            ),
+            (
+                "policy 1 relative inf sums merge arbitrarily\nquery R\nSELECT 1.0\n----\n1",
+                "(0, 1)",
+            ),
+            (
+                "policy 1 ulp 4 because\nquery R\nSELECT 1.0\n----\n1",
+                "three words",
+            ),
+            (
+                "policy 0 ulp 4 partial sums merge\nquery R\nSELECT 1.0\n----\n1",
+                "1-based",
+            ),
+            (
+                "policy 1 ulp 4 partial sums merge\nstatement ok\nSELECT 1",
+                "must precede",
+            ),
+            (
+                "policy 1 fuzzy 4 partial sums merge\nquery R\nSELECT 1.0\n----\n1",
+                "unknown policy kind",
+            ),
+        ] {
+            let err = run(bad).unwrap_err();
+            assert!(err.message.contains(reason), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn rowsort_matches_rows_one_to_one_with_duplicates() {
+        let sql = "query I rowsort\nSELECT * FROM (VALUES (1), (1), (2)) t(x)\n----";
+        assert!(run(&format!("{sql}\n2\n1\n1")).is_ok());
+        assert!(run(&format!("{sql}\n2\n2\n1")).is_err());
     }
 
     #[test]

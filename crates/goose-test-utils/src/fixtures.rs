@@ -28,6 +28,12 @@ use goose_vector::Vector;
 use goose_vector::VectorError;
 use goose_vector::WorkerStorageProvider;
 
+use crate::comparison::ColumnPolicy;
+use crate::comparison::ResultPolicy;
+use crate::comparison::RowOrder;
+use crate::comparison::canonical_text;
+use crate::comparison::compare_rows;
+use crate::comparison::compare_schemas;
 use crate::sql_fixture::SqlFixture;
 pub use crate::test_dir::TestDir;
 
@@ -111,17 +117,11 @@ pub fn concat_batches_to_rows(
         .collect())
 }
 
+/// Lossless canonical text of each value (see [`canonical_text`]). Equal text means equal
+/// SQL values of the same column, so callers may compare it exactly; it is never rounded.
 pub fn format_rows(rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<String>> {
-    rows.into_iter()
-        .map(|r| {
-            r.into_iter()
-                .map(|sv| match sv {
-                    ScalarValue::Float64(f) => format!("{f:.4}"),
-                    ScalarValue::Float32(f) => format!("{f:.4}"),
-                    other => other.to_string(),
-                })
-                .collect()
-        })
+    rows.iter()
+        .map(|r| r.iter().map(canonical_text).collect())
         .collect()
 }
 
@@ -153,41 +153,119 @@ pub fn normalize_for_plan(
 }
 
 pub fn collect_formatted(ctx: &SessionContext, sql: &str) -> Vec<Vec<String>> {
-    formatted_rows(ctx, sql).unwrap()
+    let rows = collect_rows(ctx, sql);
+    if rows.order == RowOrder::Ordered {
+        format_rows(rows.rows)
+    } else {
+        normalize_rows(rows.rows)
+    }
 }
 
-fn formatted_rows(
-    ctx: &SessionContext,
-    sql: &str,
-) -> exn::Result<Vec<Vec<String>>, crate::TestUtilError> {
+/// Typed rows of one query with the schema and row order its plan guarantees.
+#[derive(Debug, Clone)]
+pub struct QueryRows {
+    pub schema: Schema,
+    pub rows: Vec<Vec<ScalarValue>>,
+    pub order: RowOrder,
+}
+
+impl QueryRows {
+    /// The exact policy for this result: positional when the plan orders rows, otherwise a
+    /// typed multiset.
+    pub fn policy(&self) -> ResultPolicy {
+        ResultPolicy::new(self.order)
+    }
+}
+
+pub fn plan_order(plan: &LogicalPlan) -> RowOrder {
+    if plan_is_ordered(plan) {
+        RowOrder::Ordered
+    } else {
+        RowOrder::Unordered
+    }
+}
+
+pub fn collect_rows(ctx: &SessionContext, sql: &str) -> QueryRows {
+    match query_rows(ctx, sql) {
+        Ok(rows) => rows,
+        Err(err) => panic!("{sql}: {err}"),
+    }
+}
+
+fn query_rows(ctx: &SessionContext, sql: &str) -> exn::Result<QueryRows, crate::TestUtilError> {
     let df = ctx
         .fixture_query(sql)
         .map_err(crate::TestUtilError::from_dataframe)?;
+    let schema = df.schema();
     let batches = df.collect().map_err(crate::TestUtilError::from_dataframe)?;
-    let rows = concat_batches_to_rows(Arc::new(df.schema()), &batches)
+    let rows = concat_batches_to_rows(Arc::new(schema.clone()), &batches)
         .map_err(crate::TestUtilError::from_vector)?;
-    Ok(normalize_for_plan(df.logical_plan(), rows))
+    Ok(QueryRows {
+        schema,
+        rows,
+        order: plan_order(df.logical_plan()),
+    })
 }
 
-/// Compare each execution to the row interpreter on the original logical plan.
+/// Panics unless both contexts return the same schema and exactly equal rows for `sql`,
+/// except for the bounded columns of `columns`.
+#[track_caller]
+pub fn assert_same_results(
+    expected: &SessionContext,
+    actual: &SessionContext,
+    sql: &str,
+    columns: &[ColumnPolicy],
+) {
+    let (expected, actual) = (collect_rows(expected, sql), collect_rows(actual, sql));
+    let policy = with_columns(expected.policy(), columns);
+    let checked = compare_schemas(&expected.schema, &actual.schema)
+        .and_then(|()| compare_rows(&expected.rows, &actual.rows, &policy));
+    if let Err(err) = checked {
+        panic!("result mismatch for {sql}: {err}");
+    }
+}
+
+fn with_columns(policy: ResultPolicy, columns: &[ColumnPolicy]) -> ResultPolicy {
+    columns.iter().fold(policy, |policy, column| {
+        policy.with_column(column.column, column.comparison)
+    })
+}
+
+/// Compare each execution to the row interpreter on the original logical plan with exact
+/// typed equality.
 pub fn compare_with_oracle(
     reference: &SessionContext,
     contexts: &[&SessionContext],
     sql: &str,
 ) -> exn::Result<(), crate::TestUtilError> {
+    compare_with_oracle_under(reference, contexts, sql, &[])
+}
+
+/// [`compare_with_oracle`] with explicit bounded comparisons for the listed float columns.
+pub fn compare_with_oracle_under(
+    reference: &SessionContext,
+    contexts: &[&SessionContext],
+    sql: &str,
+    columns: &[ColumnPolicy],
+) -> exn::Result<(), crate::TestUtilError> {
     let query = reference
         .fixture_query(sql)
         .map_err(crate::TestUtilError::from_dataframe)?;
     let plan = query.logical_plan();
-    let expected = normalize_for_plan(plan, crate::eval_oracle(plan, reference)?);
+    let expected = crate::eval_oracle(plan, reference)?;
+    let policy = with_columns(ResultPolicy::new(plan_order(plan)), columns);
     for ctx in contexts {
-        let actual = formatted_rows(ctx, sql)?;
-        if actual != expected {
-            exn::bail!(crate::TestUtilError::internal(format!(
-                "Oracle mismatch with {:?} and {} drivers for {sql}\nExpected: {expected:?}\nActual: {actual:?}",
-                ctx.config().execution_mode,
-                ctx.config().num_drivers
-            )));
+        let actual = query_rows(ctx, sql)?;
+        if let Err(err) = compare_rows(&expected, &actual.rows, &policy) {
+            exn::bail!(crate::TestUtilError::new(
+                err.code,
+                format!(
+                    "Oracle mismatch with {:?} and {} drivers for {sql}\n{}",
+                    ctx.config().execution_mode,
+                    ctx.config().num_drivers,
+                    err.message
+                )
+            ));
         }
     }
     Ok(())

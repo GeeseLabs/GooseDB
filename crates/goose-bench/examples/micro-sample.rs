@@ -34,6 +34,7 @@ use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
+use goose_test_utils::comparison::canonical_text;
 use serde_json::json;
 
 type Res<T> = Result<T, Box<dyn Error>>;
@@ -116,8 +117,10 @@ fn checksum(batches: &[goose_vector::RowVector]) -> (usize, String) {
         for row in 0..batch.num_rows {
             let cells: Vec<String> = (0..batch.columns.len())
                 .map(|c| match batch.column(c).get_scalar(row) {
-                    ScalarValue::Float64(v) => format!("{v:.9e}"),
-                    ScalarValue::Float32(v) => format!("{v:.6e}"),
+                    // Lossless: a float that changes with the plan changes the checksum.
+                    float @ (ScalarValue::Float64(_) | ScalarValue::Float32(_)) => {
+                        format!("{}::{}", canonical_text(&float), float.data_type())
+                    }
                     other => format!("{other:?}"),
                 })
                 .collect();

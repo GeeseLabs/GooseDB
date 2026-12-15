@@ -29,6 +29,9 @@ use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::count_star;
 use goose_ir::sum;
+use goose_test_utils::comparison::Comparison;
+use goose_test_utils::comparison::FloatIdentity;
+use goose_test_utils::comparison::compare_values;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -2816,19 +2819,24 @@ fn centered_int_stddev_partial_spills_under_tight_pool_and_matches_exact() {
         .collect();
     rows.sort_by_key(|(k, _)| k.as_integer().unwrap());
     assert_eq!(rows.len(), GROUPS as usize);
-    let expected = (20.0_f64 / 3.0).sqrt();
+    // Three drivers and the spill replay merge each group's partial moments in an arbitrary
+    // order. Enumerating every split of BASE + [0, 2, 4, 6] into ordered partial states and
+    // every merge order yields sqrt(20 / 3) or its lower neighbour, never further.
+    let merge_order = Comparison::Ulp {
+        max: 1,
+        justification: "centered STDDEV_SAMP merges partial moments from three drivers and \
+                        spilled partitions in arbitrary order; every order of these four \
+                        values ends within one ULP of sqrt(20 / 3)",
+    };
+    let expected = ScalarValue::Float64((20.0_f64 / 3.0).sqrt());
     for (k, val) in rows {
-        match k.as_integer().unwrap() {
-            0 | 1 => assert_eq!(val, ScalarValue::Null(DataType::Float64)),
-            key => {
-                let ScalarValue::Float64(got) = val else {
-                    panic!("expected Float64 for key {key}, got {val:?}");
-                };
-                assert!(
-                    (got - expected).abs() < 1e-12,
-                    "key {key}: got {got}, expected {expected}"
-                );
-            }
+        let key = k.as_integer().unwrap();
+        let (want, comparison) = match key {
+            0 | 1 => (ScalarValue::Null(DataType::Float64), Comparison::Exact),
+            _ => (expected.clone(), merge_order),
+        };
+        if let Err(err) = compare_values(&want, &val, comparison, FloatIdentity::Sql) {
+            panic!("key {key}: {err}");
         }
     }
 }

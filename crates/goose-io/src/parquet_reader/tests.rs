@@ -323,7 +323,7 @@ fn same_column_cmp_bounds_match_between_selectivity() {
         super::filter::collect_early_stages(&[0], &schema, &group, None, &[], &split_bounds);
     let between_stages =
         super::filter::collect_early_stages(&[0], &schema, &group, None, &[], &between_bound);
-    assert!((split_stages[0].est_selectivity - 0.10).abs() < 1e-12);
+    assert_eq!(split_stages[0].est_selectivity, 0.10);
     assert_eq!(
         split_stages[0].est_selectivity,
         between_stages[0].est_selectivity
@@ -410,7 +410,7 @@ fn same_column_cmp_bounds_match_between_selectivity() {
     let half_sel =
         super::filter::collect_early_stages(&[0], &big_schema, &big_rg, None, &[], &half_pred)[0]
             .est_selectivity;
-    assert!((half_sel - 0.5).abs() < 1e-6, "got {half_sel}");
+    assert_eq!(half_sel, 0.5);
     let in_pred = [goose_ir::Expr::InList {
         expr: Box::new(goose_ir::col("big")),
         list: vec![
@@ -422,7 +422,7 @@ fn same_column_cmp_bounds_match_between_selectivity() {
     let in_sel =
         super::filter::collect_early_stages(&[0], &big_schema, &big_rg, None, &[], &in_pred)[0]
             .est_selectivity;
-    assert!((in_sel - 1e-6).abs() < 1e-12, "got {in_sel}");
+    assert_eq!(in_sel, 1e-6);
 }
 
 #[test]
@@ -436,12 +436,12 @@ fn rg_stats_refine_range_rf_and_inequality_selectivity() {
     // Narrow theta-join range RF (0..99 out of 0..999) refines default 0.25 -> 0.10.
     let narrow_rf = RuntimeFilter::from_i64_range("qty", i64::MIN, 99, 0.25);
     let narrow_sel = estimate_rf_rg_selectivity(&narrow_rf, Some(&stats));
-    assert!((narrow_sel - 0.10).abs() < 1e-6, "got {narrow_sel}");
+    assert_eq!(narrow_sel, 0.10);
 
     // Wide range RF covering 99% of RG refines default 0.25 -> 0.99.
     let wide_rf = RuntimeFilter::from_i64_range("qty", i64::MIN, 989, 0.25);
     let wide_sel = estimate_rf_rg_selectivity(&wide_rf, Some(&stats));
-    assert!((wide_sel - 0.99).abs() < 1e-6, "got {wide_sel}");
+    assert_eq!(wide_sel, 0.99);
 
     // Disjoint range RF yields 0.0.
     let empty_rf = RuntimeFilter::from_i64_range("qty", 1000, 2000, 0.25);
@@ -450,7 +450,7 @@ fn rg_stats_refine_range_rf_and_inequality_selectivity() {
     // Static inequality Cmp uses RG bounds rather than hardcoded 0.5.
     let lt_sel =
         estimate_cmp_rg_selectivity(BinaryOp::Lt, &ScalarValue::Int64(50), Some(&stats)).unwrap();
-    assert!((lt_sel - 0.05).abs() < 1e-6, "got {lt_sel}");
+    assert_eq!(lt_sel, 0.05);
 }
 
 #[test]

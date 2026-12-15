@@ -41,6 +41,9 @@ use goose_ir::VariantValue;
 use goose_ir::hash::Xxh3_64;
 use goose_ir::parse_date32;
 use goose_ir::variant::parse_json_into;
+use goose_test_utils::comparison::Comparison;
+use goose_test_utils::comparison::FloatIdentity;
+use goose_test_utils::comparison::compare_values;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::plan_is_ordered;
 use goose_vector::RowVector;
@@ -744,9 +747,191 @@ pub fn benchmark_workloads() -> &'static [WorkloadDef<'static>] {
     ]
 }
 
+/// A bound on the floating-point result columns of one built-in workload whose values depend on
+/// the order in which parallel drivers combine partial results. Every other result column, and
+/// every column of a workload without an entry, must reproduce exactly across warmup runs,
+/// measured iterations and baseline comparisons: integers, decimals, strings and temporal
+/// values by their text, and floats bit for bit under SQL equality (all NaNs equal and
+/// `-0.0 == 0.0`).
+#[derive(Debug, Clone, Copy)]
+pub struct FloatTolerance<'a> {
+    pub workload: &'a str,
+    /// Zero-based result columns that share the bound.
+    pub columns: &'a [usize],
+    pub comparison: Comparison,
+}
+
+/// SUM and AVG over DOUBLE inputs. For n terms, every summation order lies within
+/// (n - 1) * 2^-53 * sum(|x|) of the exact sum, so two orders of same-signed terms differ by at
+/// most 2 * (n - 1) * 2^-53 of the result: below 1e-9 up to 4.5 million input rows.
+const PARALLEL_FLOAT_SUM: Comparison = Comparison::Relative {
+    max: 1e-9,
+    justification: "parallel drivers add DOUBLE partial sums in a nondeterministic order; two \
+                    orders of n same-signed terms differ by at most 2(n-1)*2^-53 of the sum, \
+                    below 1e-9 up to 4.5 million rows",
+};
+
+/// STDDEV_SAMP and CORR. Drivers merge partial counts, means and centered moments in a
+/// nondeterministic order, and each merge rounds the shifted moments.
+const PARALLEL_MOMENTS: Comparison = Comparison::Relative {
+    max: 1e-9,
+    justification: "parallel drivers merge DOUBLE partial moments in a nondeterministic order; \
+                    each merge rounds the shifted mean and centered sums",
+};
+
+/// Sums of POWER, EXP and LOG10 results. The platform math library rounds each term, and
+/// drivers add the partial sums in a nondeterministic order.
+const PARALLEL_TRANSCENDENTAL_SUM: Comparison = Comparison::Relative {
+    max: 1e-9,
+    justification: "platform math library results are added by parallel drivers in a \
+                    nondeterministic order; two orders of n positive terms differ by at most \
+                    2(n-1)*2^-53 of the sum",
+};
+
+/// Bounded columns of [`benchmark_workloads`].
+pub const CORE_FLOAT_TOLERANCES: &[FloatTolerance<'static>] = &[
+    // disc_rev
+    FloatTolerance {
+        workload: "q01_scan_filter_prune",
+        columns: &[0],
+        comparison: PARALLEL_FLOAT_SUM,
+    },
+    // sum_price, sum_disc_price, sum_charge and avg_price
+    FloatTolerance {
+        workload: "q02_hash_agg_low_ndv",
+        columns: &[3, 4, 5, 7],
+        comparison: PARALLEL_FLOAT_SUM,
+    },
+    // net_rev
+    FloatTolerance {
+        workload: "q04_join_3way_bitset_topn",
+        columns: &[2],
+        comparison: PARALLEL_FLOAT_SUM,
+    },
+];
+
+/// Bounded columns of the blindspot suite's workloads.
+pub const BLINDSPOT_FLOAT_TOLERANCES: &[FloatTolerance<'static>] = &[
+    sum_columns("z01_agg_uniform_control", &[2, 3]),
+    sum_columns("z02_agg_zipf12", &[2, 3]),
+    sum_columns("z03_agg_zipf20_extreme", &[2, 3]),
+    sum_columns("z04_agg_null_heavy_50pct", &[2]),
+    sum_columns("z05_agg_zipf_str_high_ndv", &[2]),
+    sum_columns("z06_join_probe_uniform_control", &[2]),
+    sum_columns("z07_join_probe_zipf15", &[2]),
+    sum_columns("z08_join_probe_zipf20_left_residual", &[2]),
+    sum_columns("z09_join_many_to_many_zipf", &[2]),
+    sum_columns("z10_join_null_heavy_anti", &[1]),
+    sum_columns("z12_window_zipf15_giant_part", &[1]),
+    sum_columns("p01_asof_join_zipf_inner", &[1]),
+    sum_columns("p02_asof_join_zipf_left", &[2]),
+    sum_columns("p03_range_join_between", &[1]),
+    sum_columns("p04_unnest_split_agg", &[2]),
+    sum_columns("p05_grouping_sets_cube", &[4]),
+    FloatTolerance {
+        workload: "p08_approx_distinct_and_moments",
+        columns: &[2, 3],
+        comparison: PARALLEL_MOMENTS,
+    },
+    sum_columns("p09_qualify_topk_per_group", &[1]),
+    sum_columns("p10_window_sliding_rows_frame", &[0]),
+    sum_columns("p11_window_first_last_value", &[1]),
+    sum_columns("p12_large_in_list_64", &[1]),
+    sum_columns("p13_correlated_scalar_subquery", &[1]),
+    sum_columns("p15_pivot_static", &[1, 2, 3, 4, 5, 6, 7, 8]),
+    FloatTolerance {
+        workload: "f08_math_transcendental_greatest",
+        columns: &[0, 1, 2, 3],
+        comparison: PARALLEL_TRANSCENDENTAL_SUM,
+    },
+];
+
+const fn sum_columns(workload: &'static str, columns: &'static [usize]) -> FloatTolerance<'static> {
+    FloatTolerance {
+        workload,
+        columns,
+        comparison: PARALLEL_FLOAT_SUM,
+    }
+}
+
+/// The tolerances of the suite a report ran: a built-in table, or those an external query
+/// suite manifest declares.
+fn report_tolerances(report: &BenchReport) -> Vec<FloatTolerance<'_>> {
+    if let Some(suite) = &report.query_suite {
+        suite.tolerances()
+    } else if report.suite_kind.as_deref() == Some(BenchSuiteKind::Blindspot.as_str()) {
+        BLINDSPOT_FLOAT_TOLERANCES.to_vec()
+    } else {
+        CORE_FLOAT_TOLERANCES.to_vec()
+    }
+}
+
+fn tolerance_for<'a>(
+    tolerances: &'a [FloatTolerance<'a>],
+    workload: &str,
+) -> Option<&'a FloatTolerance<'a>> {
+    tolerances.iter().find(|t| t.workload == workload)
+}
+
+/// Rejects a tolerance that names an unknown or repeated workload, no column, or no bound.
+fn validate_tolerances(
+    workloads: &[WorkloadDef<'_>],
+    tolerances: &[FloatTolerance<'_>],
+) -> exn::Result<(), BenchError> {
+    for (index, tolerance) in tolerances.iter().enumerate() {
+        let name = tolerance.workload;
+        if !workloads.iter().any(|w| w.name == name) {
+            exn::bail!(BenchError::internal(format!(
+                "Float tolerance names unknown workload {name}"
+            )));
+        }
+        if tolerances[..index].iter().any(|t| t.workload == name) {
+            exn::bail!(BenchError::internal(format!(
+                "Workload {name} has more than one float tolerance"
+            )));
+        }
+        if tolerance.columns.is_empty() || tolerance.comparison.is_exact() {
+            exn::bail!(BenchError::internal(format!(
+                "Float tolerance for {name} must name columns and a bound"
+            )));
+        }
+        tolerance
+            .comparison
+            .validate()
+            .map_err(|err| BenchError::internal(format!("Float tolerance for {name}: {err}")))?;
+    }
+    Ok(())
+}
+
+/// Marks the result columns a tolerance bounds, after checking that each holds floats.
+fn bounded_columns(
+    workload: &str,
+    schema: &Schema,
+    tolerance: Option<&FloatTolerance<'_>>,
+) -> exn::Result<Vec<bool>, BenchError> {
+    let mut bounded = vec![false; schema.fields.len()];
+    for &column in tolerance.map_or(&[][..], |t| t.columns) {
+        match schema.fields.get(column) {
+            Some(field) if field.data_type.is_float() => bounded[column] = true,
+            Some(field) => exn::bail!(BenchError::internal(format!(
+                "Float tolerance for {workload} names column {column} ({}: {}), which is not \
+                 floating-point",
+                field.name, field.data_type
+            ))),
+            None => exn::bail!(BenchError::internal(format!(
+                "Float tolerance for {workload} names column {column}, but the result has {} \
+                 columns",
+                schema.fields.len()
+            ))),
+        }
+    }
+    Ok(bounded)
+}
+
 const MAX_RESULT_FLOATS: usize = 65_536;
 const MAX_REPORT_FLOATS: usize = 4_096;
 
+/// A finite value of a bounded float column, kept outside the exact checksum.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum FloatCell {
@@ -755,44 +940,41 @@ pub enum FloatCell {
 }
 
 impl FloatCell {
-    fn value(self) -> f64 {
+    fn scalar(self) -> ScalarValue {
         match self {
-            Self::Float64 { f64 } => f64,
-            Self::Float32 { f32 } => f64::from(f32),
+            Self::Float64 { f64 } => ScalarValue::Float64(f64),
+            Self::Float32 { f32 } => ScalarValue::Float32(f32),
         }
-    }
-
-    fn agrees(self, other: Self) -> bool {
-        let (relative, absolute) = match (self, other) {
-            (Self::Float64 { .. }, Self::Float64 { .. }) => (1e-9, 1e-12),
-            (Self::Float32 { .. }, Self::Float32 { .. }) => (1e-5, 1e-6),
-            _ => return false,
-        };
-        let (a, b) = (self.value(), other.value());
-        a.is_finite()
-            && b.is_finite()
-            && (a - b).abs() <= (relative * a.abs().max(b.abs())).max(absolute)
     }
 }
 
-fn float_cells_agree(a: &[FloatCell], b: &[FloatCell]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| a.agrees(b))
+/// Pairs the bounded cells of two results in order. Both must have the same type and agree
+/// under `comparison`.
+fn float_cells_agree(a: &[FloatCell], b: &[FloatCell], comparison: Comparison) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            compare_values(&a.scalar(), &b.scalar(), comparison, FloatIdentity::Sql).is_ok()
+        })
 }
 
 struct ResultSignature {
     rows_out: usize,
+    /// Every cell, floats by their canonical bits.
     checksum: u64,
+    /// Every cell except the finite values of bounded columns, which `float_cells` holds.
     exact_checksum: u64,
+    /// `None` when no column is bounded, or when the cells cannot be paired exactly.
     float_cells: Option<Vec<FloatCell>>,
     report_floats: bool,
 }
 
 impl ResultSignature {
-    fn agrees(&self, other: &Self) -> bool {
+    /// Exact agreement, except that bounded cells may differ within `comparison`.
+    fn agrees(&self, other: &Self, comparison: Option<Comparison>) -> bool {
         self.rows_out == other.rows_out
             && self.exact_checksum == other.exact_checksum
-            && match (&self.float_cells, &other.float_cells) {
-                (Some(a), Some(b)) => float_cells_agree(a, b),
+            && match (comparison, &self.float_cells, &other.float_cells) {
+                (Some(comparison), Some(a), Some(b)) => float_cells_agree(a, b, comparison),
                 _ => self.checksum == other.checksum,
             }
     }
@@ -806,31 +988,23 @@ struct EncodedResultRow {
 }
 
 impl EncodedResultRow {
-    fn encode(&mut self, batch: &RowVector, row: usize, keep_floats: bool) {
+    /// Encodes one row. With `split`, the finite values of bounded columns move to `floats`
+    /// and leave only a marker in `exact`.
+    fn encode(&mut self, batch: &RowVector, row: usize, bounded: &[bool], split: bool) {
         self.exact.clear();
         self.floats.clear();
-        for column in &batch.columns {
-            let value = column.get_scalar(row);
-            match value {
+        for (column, values) in batch.columns.iter().enumerate() {
+            let keep = split && bounded[column];
+            match values.get_scalar(row) {
                 ScalarValue::Float64(value) => {
                     let value = if value == 0.0 { 0.0 } else { value };
                     self.exact.push(1);
-                    Self::encode_float(
-                        &mut self.exact,
-                        &mut self.floats,
-                        FloatCell::Float64 { f64: value },
-                        keep_floats,
-                    );
+                    self.encode_float(FloatCell::Float64 { f64: value }, keep);
                 }
                 ScalarValue::Float32(value) => {
                     let value = if value == 0.0 { 0.0 } else { value };
                     self.exact.push(2);
-                    Self::encode_float(
-                        &mut self.exact,
-                        &mut self.floats,
-                        FloatCell::Float32 { f32: value },
-                        keep_floats,
-                    );
+                    self.encode_float(FloatCell::Float32 { f32: value }, keep);
                 }
                 ScalarValue::Null(_) => {
                     self.exact.push(3);
@@ -854,28 +1028,39 @@ impl EncodedResultRow {
         }
     }
 
-    fn encode_float(exact: &mut Vec<u8>, floats: &mut Vec<FloatCell>, cell: FloatCell, keep: bool) {
-        let value = cell.value();
-        if value.is_nan() {
-            exact.push(1);
-        } else if value.is_infinite() {
-            exact.push(if value.is_sign_negative() { 2 } else { 3 });
+    /// Every NaN shares one marker and zeros arrive with a positive sign (SQL equality).
+    fn encode_float(&mut self, cell: FloatCell, keep: bool) {
+        let (nan, infinite, negative, bits) = match cell {
+            FloatCell::Float64 { f64 } => (
+                f64.is_nan(),
+                f64.is_infinite(),
+                f64.is_sign_negative(),
+                f64.to_bits(),
+            ),
+            FloatCell::Float32 { f32 } => (
+                f32.is_nan(),
+                f32.is_infinite(),
+                f32.is_sign_negative(),
+                u64::from(f32.to_bits()),
+            ),
+        };
+        if nan {
+            self.exact.push(1);
+        } else if infinite {
+            self.exact.push(if negative { 2 } else { 3 });
         } else {
-            exact.push(0);
+            self.exact.push(0);
             if keep {
-                floats.push(cell);
+                self.floats.push(cell);
             } else {
-                exact.extend_from_slice(&value.to_bits().to_le_bytes());
+                self.exact.extend_from_slice(&bits.to_le_bytes());
             }
         }
     }
 
-    fn hash_exact(&self, hash: &mut Xxh3_64, floats: &mut Option<Vec<FloatCell>>) {
+    fn hash_into(&self, hash: &mut Xxh3_64) {
         hash.update(&(self.exact.len() as u64).to_le_bytes());
         hash.update(&self.exact);
-        if let Some(floats) = floats {
-            floats.extend_from_slice(&self.floats);
-        }
     }
 }
 
@@ -891,33 +1076,32 @@ fn hash_result_schema(schema: &Schema) -> Xxh3_64 {
 
 struct OrderedResultSignature {
     rows_out: usize,
-    float_columns: usize,
-    exact_values: Xxh3_64,
-    exact_markers: Xxh3_64,
+    bounded: Vec<bool>,
+    bounded_columns: usize,
+    full: Xxh3_64,
+    split: Xxh3_64,
     float_cells: Option<Vec<FloatCell>>,
     scratch: EncodedResultRow,
 }
 
 impl OrderedResultSignature {
-    fn new(schema: &Schema) -> Self {
-        let exact = hash_result_schema(schema);
+    fn new(schema: &Schema, bounded: &[bool]) -> Self {
+        let hash = hash_result_schema(schema);
+        let bounded_columns = bounded.iter().filter(|&&b| b).count();
         Self {
             rows_out: 0,
-            float_columns: schema
-                .fields
-                .iter()
-                .filter(|field| field.data_type.is_float())
-                .count(),
-            exact_values: exact.clone(),
-            exact_markers: exact,
-            float_cells: Some(Vec::new()),
+            bounded: bounded.to_vec(),
+            bounded_columns,
+            full: hash.clone(),
+            split: hash,
+            float_cells: (bounded_columns != 0).then(Vec::new),
             scratch: EncodedResultRow::default(),
         }
     }
 
     fn push(&mut self, batch: &RowVector) {
         self.rows_out += batch.active_rows();
-        if self.rows_out.saturating_mul(self.float_columns) > MAX_RESULT_FLOATS {
+        if self.rows_out.saturating_mul(self.bounded_columns) > MAX_RESULT_FLOATS {
             self.float_cells = None;
         }
         for row in 0..batch.num_rows {
@@ -928,28 +1112,28 @@ impl OrderedResultSignature {
             {
                 continue;
             }
-            self.scratch.encode(batch, row, false);
-            self.scratch.hash_exact(&mut self.exact_values, &mut None);
-            if self.float_columns != 0 && self.float_cells.is_some() {
-                self.scratch.encode(batch, row, true);
-                self.scratch
-                    .hash_exact(&mut self.exact_markers, &mut self.float_cells);
+            self.scratch.encode(batch, row, &self.bounded, false);
+            self.scratch.hash_into(&mut self.full);
+            if let Some(cells) = &mut self.float_cells {
+                self.scratch.encode(batch, row, &self.bounded, true);
+                self.scratch.hash_into(&mut self.split);
+                cells.extend_from_slice(&self.scratch.floats);
             }
         }
     }
 
     fn finish(self) -> ResultSignature {
-        let exact = if self.float_columns == 0 || self.float_cells.is_none() {
-            &self.exact_values
-        } else {
-            &self.exact_markers
-        };
+        let checksum = self.full.digest();
         ResultSignature {
             rows_out: self.rows_out,
-            checksum: self.exact_values.digest(),
-            exact_checksum: exact.digest(),
+            checksum,
+            exact_checksum: if self.float_cells.is_some() {
+                self.split.digest()
+            } else {
+                checksum
+            },
+            report_floats: self.rows_out.saturating_mul(self.bounded_columns) <= MAX_REPORT_FLOATS,
             float_cells: self.float_cells,
-            report_floats: self.rows_out.saturating_mul(self.float_columns) <= MAX_REPORT_FLOATS,
         }
     }
 }
@@ -958,22 +1142,24 @@ fn consume_benchmark_result(
     mut stream: QueryStream,
     plan: &LogicalPlan,
     started: Instant,
-    spill_workload: bool,
+    workload: &WorkloadDef<'_>,
+    tolerance: Option<&FloatTolerance<'_>>,
 ) -> exn::Result<(ResultSignature, ExecutionProfile, f64), BenchError> {
     let schema = stream.schema().clone();
-    if !spill_workload || !plan_is_ordered(plan) {
+    let bounded = bounded_columns(workload.name, &schema, tolerance)?;
+    if !workload.spill_workload || !plan_is_ordered(plan) {
         let (batches, profile) = stream
             .collect_with_profile()
             .map_err(BenchError::from_dataframe)?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         return Ok((
-            compute_result_signature(plan, &schema, &batches),
+            compute_result_signature(plan, &schema, &batches, &bounded),
             profile,
             elapsed_ms,
         ));
     }
 
-    let mut signature = OrderedResultSignature::new(&schema);
+    let mut signature = OrderedResultSignature::new(&schema, &bounded);
     for batch in stream.by_ref() {
         let batch = batch.map_err(BenchError::from_dataframe)?;
         signature.push(&batch);
@@ -985,71 +1171,76 @@ fn consume_benchmark_result(
     Ok((signature.finish(), profile, elapsed_ms))
 }
 
+/// Signs a result. Ordered results hash rows in order. Unordered results hash rows sorted by
+/// their exact encoding, so the order is a total order over exact values. Bounded cells are
+/// paired by the rows' remaining exact cells; when two rows differ only in bounded columns the
+/// pairing would depend on an approximate order, so the signature keeps no cells and the
+/// result must match exactly.
 fn compute_result_signature(
     plan: &LogicalPlan,
     schema: &Schema,
     batches: &[RowVector],
+    bounded: &[bool],
 ) -> ResultSignature {
     if plan_is_ordered(plan) {
-        let mut signature = OrderedResultSignature::new(schema);
+        let mut signature = OrderedResultSignature::new(schema, bounded);
         for batch in batches {
             signature.push(batch);
         }
         return signature.finish();
     }
-    let rows_out = batches.iter().map(RowVector::active_rows).sum::<usize>();
-    let float_columns = schema
-        .fields
+    let rows: Vec<(&RowVector, usize)> = batches
         .iter()
-        .filter(|field| field.data_type.is_float())
-        .count();
-    let float_count = rows_out.saturating_mul(float_columns);
-    let mut float_cells =
-        (float_count <= MAX_RESULT_FLOATS).then(|| Vec::with_capacity(float_count));
-    let keep = float_cells.is_some();
-    let mut full = hash_result_schema(schema);
-    let mut exact = hash_result_schema(schema);
-    let rows = batches.iter().flat_map(|batch| {
-        (0..batch.num_rows)
-            .filter(move |&row| batch.selection.as_ref().is_none_or(|s| s.is_selected(row)))
-            .map(move |row| (batch, row))
-    });
-    let mut encoded: Vec<_> = rows
-        .map(|(batch, i)| {
-            let mut result = EncodedResultRow::default();
-            result.encode(batch, i, keep);
-            (result, batch, i)
+        .flat_map(|batch| {
+            (0..batch.num_rows)
+                .filter(move |&row| batch.selection.as_ref().is_none_or(|s| s.is_selected(row)))
+                .map(move |row| (batch, row))
         })
         .collect();
-    encoded.sort_unstable_by(|(a, _, _), (b, _, _)| {
-        a.exact.cmp(&b.exact).then_with(|| {
-            a.floats
-                .iter()
-                .zip(&b.floats)
-                .map(|(a, b)| a.value().total_cmp(&b.value()))
-                .find(|order| order.is_ne())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
-    let mut scratch = EncodedResultRow::default();
-    for (row, batch, i) in encoded {
-        row.hash_exact(&mut exact, &mut float_cells);
-        if keep && float_columns != 0 {
-            scratch.encode(batch, i, false);
-            scratch.hash_exact(&mut full, &mut None);
-        }
-    }
-    let checksum = if !keep || float_columns == 0 {
-        exact.digest()
-    } else {
-        full.digest()
+    let rows_out = rows.len();
+    let encode_sorted = |split: bool| {
+        let mut encoded: Vec<EncodedResultRow> = rows
+            .iter()
+            .map(|&(batch, row)| {
+                let mut result = EncodedResultRow::default();
+                result.encode(batch, row, bounded, split);
+                result
+            })
+            .collect();
+        encoded.sort_unstable_by(|a, b| a.exact.cmp(&b.exact));
+        encoded
     };
+    let digest = |encoded: &[EncodedResultRow]| {
+        let mut hash = hash_result_schema(schema);
+        for row in encoded {
+            row.hash_into(&mut hash);
+        }
+        hash.digest()
+    };
+    let checksum = digest(&encode_sorted(false));
+    let float_count = rows_out.saturating_mul(bounded.iter().filter(|&&b| b).count());
+    if float_count == 0 || float_count > MAX_RESULT_FLOATS {
+        return ResultSignature {
+            rows_out,
+            checksum,
+            exact_checksum: checksum,
+            float_cells: None,
+            report_floats: false,
+        };
+    }
+    let split = encode_sorted(true);
+    let paired = split.windows(2).all(|pair| pair[0].exact != pair[1].exact);
     ResultSignature {
         rows_out,
         checksum,
-        exact_checksum: exact.digest(),
-        float_cells,
-        report_floats: float_count <= MAX_REPORT_FLOATS,
+        exact_checksum: digest(&split),
+        float_cells: paired.then(|| {
+            split
+                .iter()
+                .flat_map(|row| row.floats.iter().copied())
+                .collect()
+        }),
+        report_floats: paired && float_count <= MAX_REPORT_FLOATS,
     }
 }
 
@@ -1133,14 +1324,16 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         .map(QuerySuite::load)
         .transpose()?;
     let mut external_workloads = Vec::new();
+    let mut external_tolerances = Vec::new();
     let temp_guard;
-    let (normal_ctx, spill_ctx, rows, total_bytes, cache_reused, workloads) =
+    let (normal_ctx, spill_ctx, rows, total_bytes, cache_reused, workloads, tolerances) =
         if let Some((suite, root)) = &external {
             external_workloads.extend(suite.queries.iter().map(|(name, sql)| WorkloadDef {
                 name,
                 sql,
                 spill_workload: false,
             }));
+            external_tolerances.extend(suite.tolerances());
             let ctx = suite.context(root, spill_dir, cfg.threads)?;
             (
                 ctx,
@@ -1149,6 +1342,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                 suite.input_bytes,
                 true,
                 external_workloads.as_slice(),
+                external_tolerances.as_slice(),
             )
         } else {
             temp_guard = if cfg.data_dir.is_none() {
@@ -1199,6 +1393,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                         dataset.total_bytes,
                         dataset.cache_reused,
                         benchmark_workloads(),
+                        CORE_FLOAT_TOLERANCES,
                     )
                 }
                 BenchSuiteKind::Blindspot => {
@@ -1217,10 +1412,12 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                         dataset.total_bytes,
                         dataset.cache_reused,
                         blindspot::blindspot_workloads(),
+                        BLINDSPOT_FLOAT_TOLERANCES,
                     )
                 }
             }
         };
+    validate_tolerances(workloads, tolerances)?;
     let mut results = Vec::new();
     let iterations = cfg.iterations.max(1);
 
@@ -1247,15 +1444,17 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                 ..Default::default()
             })
             .map_err(BenchError::from_dataframe)?;
+        let tolerance = tolerance_for(tolerances, wl.name);
+        let comparison = tolerance.map(|t| t.comparison);
         let mut expected: Option<ResultSignature> = None;
         for _ in 0..cfg.warmup {
             let started = Instant::now();
             let stream = session
                 .query(wl.sql, &[])
                 .map_err(BenchError::from_dataframe)?;
-            let (sig, _, _) = consume_benchmark_result(stream, &plan, started, wl.spill_workload)?;
+            let (sig, _, _) = consume_benchmark_result(stream, &plan, started, wl, tolerance)?;
             if let Some(prev) = &expected {
-                if !prev.agrees(&sig) {
+                if !prev.agrees(&sig, comparison) {
                     exn::bail!(BenchError::internal(format!(
                         "Non-deterministic warmup result on {} ({} rows vs {}, checksums {:#018x} vs {:#018x})",
                         wl.name, prev.rows_out, sig.rows_out, prev.checksum, sig.checksum
@@ -1275,9 +1474,9 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                 .query(wl.sql, &[])
                 .map_err(BenchError::from_dataframe)?;
             let (sig, profile, elapsed_ms) =
-                consume_benchmark_result(stream, &plan, t0, wl.spill_workload)?;
+                consume_benchmark_result(stream, &plan, t0, wl, tolerance)?;
             if let Some(prev) = &expected {
-                if !prev.agrees(&sig) {
+                if !prev.agrees(&sig, comparison) {
                     exn::bail!(BenchError::internal(format!(
                         "Checksum drift across iterations on {} ({} rows vs {}, checksums {:#018x} vs {:#018x})",
                         wl.name, prev.rows_out, sig.rows_out, prev.checksum, sig.checksum
@@ -1403,13 +1602,17 @@ pub fn compare_reports(
     compare_reports_with_options(baseline, current, max_regression_pct, false)
 }
 
-fn reports_agree(base: &WorkloadResult, current: &WorkloadResult) -> bool {
-    if base.rows_out != current.rows_out {
-        return false;
-    }
-    base.exact_checksum == current.exact_checksum
-        && match (&base.float_values, &current.float_values) {
-            (Some(a), Some(b)) => float_cells_agree(a, b),
+/// Exact agreement, except that the cells of a workload's bounded columns may differ within
+/// its declared comparison.
+fn reports_agree(
+    base: &WorkloadResult,
+    current: &WorkloadResult,
+    comparison: Option<Comparison>,
+) -> bool {
+    base.rows_out == current.rows_out
+        && base.exact_checksum == current.exact_checksum
+        && match (comparison, &base.float_values, &current.float_values) {
+            (Some(comparison), Some(a), Some(b)) => float_cells_agree(a, b, comparison),
             _ => base.checksum == current.checksum,
         }
 }
@@ -1466,7 +1669,9 @@ pub fn compare_reports_with_options(
                 } else {
                     0.0
                 };
-                let verdict = if checksum_enforced && !reports_agree(base, curr) {
+                let comparison =
+                    tolerance_for(&report_tolerances(current), &curr.name).map(|t| t.comparison);
+                let verdict = if checksum_enforced && !reports_agree(base, curr, comparison) {
                     passed = false;
                     ComparisonVerdict::ChecksumMismatch
                 } else if delta_pct > max_regression_pct {
@@ -1613,54 +1818,160 @@ pub fn print_comparison_table(summary: &ComparisonSummary) {
 mod signature_tests {
     use super::*;
 
-    fn signature(id: i64, values: &[f64]) -> ResultSignature {
-        let schema = Arc::new(Schema::new(vec![
+    /// A bound used only by these tests.
+    const TWO_ULPS: Comparison = Comparison::Ulp {
+        max: 2,
+        justification: "test bound for two parallel partial sums",
+    };
+
+    const VALUES: [f64; 4] = [320_000_000.0, f64::NAN, f64::INFINITY, 0.01];
+
+    fn schema() -> Schema {
+        Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("amount", DataType::Float64, false),
-        ]));
-        let rows = RowVector::new(
+        ])
+    }
+
+    /// Signs an unordered result with one row per `(id, amount)` pair.
+    fn signature(rows: &[(i64, f64)], bound_amount: bool) -> ResultSignature {
+        let schema = Arc::new(schema());
+        let column = |data_type: &DataType, values: Vec<ScalarValue>| {
+            Arc::new(Vector::from_scalars(data_type, &values).unwrap())
+        };
+        let batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Int64(id), values.len())),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Float64,
-                        &values
-                            .iter()
-                            .copied()
-                            .map(ScalarValue::Float64)
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
+                column(
+                    &DataType::Int64,
+                    rows.iter().map(|&(id, _)| ScalarValue::Int64(id)).collect(),
+                ),
+                column(
+                    &DataType::Float64,
+                    rows.iter().map(|&(_, v)| ScalarValue::Float64(v)).collect(),
                 ),
             ],
         )
         .unwrap();
-        let context = SessionContext::new();
-        let plan = context.query_logical_plan("SELECT 1").unwrap();
-        compute_result_signature(&plan, &schema, &[rows])
+        let plan = SessionContext::new()
+            .query_logical_plan("SELECT 1")
+            .unwrap();
+        compute_result_signature(&plan, &schema, &[batch], &[false, bound_amount])
+    }
+
+    fn rows(values: &[f64]) -> Vec<(i64, f64)> {
+        values
+            .iter()
+            .copied()
+            .zip(0..)
+            .map(|(v, id)| (id, v))
+            .collect()
+    }
+
+    fn shifted(value: f64, ulps: i64) -> f64 {
+        f64::from_bits(value.to_bits().checked_add_signed(ulps).unwrap())
     }
 
     #[test]
-    fn result_signatures_tolerate_rounding_drift_and_check_exact_cells() {
-        let base = signature(7, &[320_000_000.0, f64::NAN, f64::INFINITY, 0.01]);
-        let close = signature(7, &[0.01, f64::INFINITY, f64::NAN, 320_000_000.000_01]);
-        assert_ne!(base.checksum, close.checksum);
-        assert!(base.agrees(&close));
-        assert!(!base.agrees(&signature(
-            7,
-            &[320_000_001.0, f64::NAN, f64::INFINITY, 0.01]
-        )));
-        assert!(!base.agrees(&signature(
-            7,
-            &[320_000_000.0, f64::NAN, f64::NEG_INFINITY, 0.01]
-        )));
-        assert!(!base.agrees(&signature(
-            8,
-            &[320_000_000.0, f64::NAN, f64::INFINITY, 0.01]
-        )));
-        assert!(!base.agrees(&signature(7, &[320_000_000.0, f64::NAN, f64::INFINITY])));
-        assert!(FloatCell::Float32 { f32: 100.0 }.agrees(FloatCell::Float32 { f32: 100.0005 }));
-        assert!(!FloatCell::Float32 { f32: 100.0 }.agrees(FloatCell::Float32 { f32: 100.005 }));
+    fn result_signatures_reject_one_ulp_drift_by_default() {
+        let base = signature(&rows(&VALUES), false);
+        assert!(base.float_cells.is_none());
+        assert_eq!(base.exact_checksum, base.checksum);
+        // Row order, NaN payloads and the sign of zero are not drift.
+        let mut reordered = rows(&[VALUES[0], -f64::NAN, VALUES[2], VALUES[3]]);
+        reordered.reverse();
+        assert!(base.agrees(&signature(&reordered, false), None));
+        let zero = signature(&rows(&[0.0]), false);
+        assert!(zero.agrees(&signature(&rows(&[-0.0]), false), None));
+
+        let mut drifted = VALUES;
+        drifted[0] = shifted(VALUES[0], 1);
+        let drifted = signature(&rows(&drifted), false);
+        assert_ne!(base.checksum, drifted.checksum);
+        assert!(!base.agrees(&drifted, None));
+        // A bound applies only to columns a workload declares, so it cannot loosen this one.
+        assert!(!base.agrees(&drifted, Some(TWO_ULPS)));
+        assert!(!base.agrees(&signature(&rows(&VALUES[..3]), false), None));
+    }
+
+    #[test]
+    fn declared_ulp_bound_accepts_only_drift_within_the_bound() {
+        let base = signature(&rows(&VALUES), true);
+        assert_ne!(base.exact_checksum, base.checksum);
+        let within = signature(
+            &rows(&[
+                shifted(VALUES[0], 2),
+                VALUES[1],
+                VALUES[2],
+                shifted(VALUES[3], -2),
+            ]),
+            true,
+        );
+        assert_eq!(base.exact_checksum, within.exact_checksum);
+        assert!(base.agrees(&within, Some(TWO_ULPS)));
+        // Without the declared bound the same drift fails.
+        assert!(!base.agrees(&within, None));
+        let beyond = signature(
+            &rows(&[shifted(VALUES[0], 3), VALUES[1], VALUES[2], VALUES[3]]),
+            true,
+        );
+        assert!(!base.agrees(&beyond, Some(TWO_ULPS)));
+
+        // Exact cells, NaN, infinities and row counts stay exact under the bound.
+        let mut ids = rows(&VALUES);
+        ids[3].0 = 9;
+        for other in [
+            ids,
+            rows(&[VALUES[0], VALUES[1], f64::NEG_INFINITY, VALUES[3]]),
+            rows(&[VALUES[0], 1.0, VALUES[2], VALUES[3]]),
+            rows(&VALUES[..3]),
+        ] {
+            assert!(
+                !base.agrees(&signature(&other, true), Some(TWO_ULPS)),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_that_differ_only_in_bounded_cells_must_match_exactly() {
+        // Pairing these rows would need an approximate order, so no drift is accepted.
+        let base = signature(&[(1, 1.0), (1, 2.0)], true);
+        assert!(base.float_cells.is_none());
+        assert!(base.agrees(&signature(&[(1, 2.0), (1, 1.0)], true), Some(TWO_ULPS)));
+        let drifted = signature(&[(1, shifted(1.0, 1)), (1, 2.0)], true);
+        assert!(!base.agrees(&drifted, Some(TWO_ULPS)));
+    }
+
+    #[test]
+    fn tolerances_name_float_columns_of_known_workloads() {
+        validate_tolerances(benchmark_workloads(), CORE_FLOAT_TOLERANCES).unwrap();
+        validate_tolerances(blindspot::blindspot_workloads(), BLINDSPOT_FLOAT_TOLERANCES).unwrap();
+        let unknown = [FloatTolerance {
+            workload: "missing",
+            columns: &[0],
+            comparison: TWO_ULPS,
+        }];
+        assert!(validate_tolerances(benchmark_workloads(), &unknown).is_err());
+        let exact = [FloatTolerance {
+            workload: "q01_scan_filter_prune",
+            columns: &[0],
+            comparison: Comparison::Exact,
+        }];
+        assert!(validate_tolerances(benchmark_workloads(), &exact).is_err());
+
+        let schema = schema();
+        let bound = |columns: &'static [usize]| FloatTolerance {
+            workload: "w",
+            columns,
+            comparison: TWO_ULPS,
+        };
+        assert_eq!(
+            bounded_columns("w", &schema, Some(&bound(&[1]))).unwrap(),
+            [false, true]
+        );
+        assert!(bounded_columns("w", &schema, Some(&bound(&[0]))).is_err());
+        assert!(bounded_columns("w", &schema, Some(&bound(&[2]))).is_err());
+        assert_eq!(bounded_columns("w", &schema, None).unwrap(), [false, false]);
     }
 }

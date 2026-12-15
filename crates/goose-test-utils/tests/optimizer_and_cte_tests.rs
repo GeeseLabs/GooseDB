@@ -332,7 +332,7 @@ fn eager_grouping_uses_parquet_key_domains() {
     }
     let grouped =
         "SELECT d.dk,(SELECT AVG(row_id) FROM fact WHERE fk=d.dk) a FROM dim d WHERE d.label=17";
-    assert_eq!(collect_formatted(&ctx, grouped), [["17", "2033.0000"]]);
+    assert_eq!(collect_formatted(&ctx, grouped), [["17", "2033"]]);
     let profile = ctx
         .fixture_query(grouped)
         .unwrap()
@@ -407,10 +407,7 @@ fn eager_grouping_uses_parquet_key_domains() {
             expected,
             "{sql}"
         );
-        assert_eq!(
-            collect_formatted(&ctx, &sql),
-            normalize_rows(eval_oracle(frame.logical_plan(), &ctx).unwrap())
-        );
+        compare_with_oracle(&ctx, &[&ctx], &sql).unwrap();
     }
     let sql = "SELECT alias_c FROM (SELECT DISTINCT dim.label AS alias_c FROM fact JOIN dim ON fk=dk) AS d ORDER BY alias_c";
     let plan = ctx
@@ -444,10 +441,7 @@ fn eager_grouping_uses_parquet_key_domains() {
             .contains("HashAggExec"),
         "{plan}"
     );
-    assert_eq!(
-        collect_formatted(&ctx, duplicates),
-        normalize_rows(eval_oracle(frame.logical_plan(), &ctx).unwrap())
-    );
+    compare_with_oracle(&ctx, &[&ctx], duplicates).unwrap();
 }
 
 #[test]
@@ -607,7 +601,7 @@ fn column_id_self_join_without_renames_and_sum_collision() {
     assert_eq!(sum_schema.field(1).data_type, DataType::Float64);
     assert_eq!(
         collect_formatted(&ctx, sum_sql),
-        vec![vec!["3".to_string(), "3.0000".to_string()]]
+        vec![vec!["3".to_string(), "3".to_string()]]
     );
 }
 
@@ -802,11 +796,11 @@ fn nan_zone_map_and_zero_row_const_guards() {
     ctx.register_parquet("nan_vals", vec![pq]).unwrap();
     assert_eq!(
         collect_formatted(&ctx, "SELECT x FROM nan_vals WHERE ABS(x) = 100.0"),
-        vec![vec!["100.0000".to_string()]]
+        vec![vec!["100".to_string()]]
     );
     assert_eq!(
         collect_formatted(&ctx, "SELECT x FROM nan_vals WHERE -x = -100.0"),
-        vec![vec!["100.0000".to_string()]]
+        vec![vec!["100".to_string()]]
     );
 
     // 2. Empty 0-row table must not trigger fallible constant evaluation errors.
@@ -1112,11 +1106,7 @@ fn column_id_flip_join_agg_subquery_orderby_insert_dataframe() {
         c.register_memory("dim", dim_schema.clone(), vec![dim_batch.clone()]);
     }
     let agg_sql = "SELECT d1.name, d2.name, COUNT(*) FROM fact JOIN dim d1 ON fact.k1 = d1.id JOIN dim d2 ON fact.k2 = d2.id GROUP BY d1.name, d2.name";
-    let expected_agg = normalize_rows(
-        eval_oracle(local.fixture_query(agg_sql).unwrap().logical_plan(), &local).unwrap(),
-    );
-    assert_eq!(collect_formatted(&local, agg_sql), expected_agg);
-    assert_eq!(collect_formatted(&dist, agg_sql), expected_agg);
+    compare_with_oracle(&local, &[&local, &dist], agg_sql).unwrap();
 
     // 3. Correlated EXISTS over a join with duplicate inner column names.
     register_i32_columns(&mut local, "t1", &[("id", [1, 2]), ("x", [10, 20])]);

@@ -253,7 +253,9 @@ mod tests {
         let partial = Moments::decode(&right.encode()).unwrap();
         assert!(merged.merge(&partial));
         assert_eq!(merged.finish(AggFunc::VarPop), Some(0.25));
-        assert!((merged.finish(AggFunc::Corr).unwrap() + 1.0).abs() < 1e-15);
+        // The two points are perfectly anti-correlated; the fixed two-state merge and
+        // `xy / sqrt(xx) / sqrt(yy)` round to one ULP above -1.
+        assert_eq!(merged.finish(AggFunc::Corr), Some(-0.9999999999999999));
         let mut floating = Moments::default();
         floating.add(1.0, 2.0);
         let bytes = floating.encode();
@@ -272,6 +274,6 @@ mod tests {
         right.add(8e153, 8e153);
         assert!(left.merge(&right));
         let variance = left.finish(AggFunc::VarPop).unwrap();
-        assert!((variance / 6.4e307 - 1.0).abs() < 1e-15);
+        assert_eq!(variance, 6.4e307);
     }
 }

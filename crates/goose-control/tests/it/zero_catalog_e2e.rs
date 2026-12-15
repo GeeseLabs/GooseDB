@@ -28,6 +28,10 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_test_utils::Comparison;
+use goose_test_utils::ResultPolicy;
+use goose_test_utils::comparison::compare_batches;
+use goose_test_utils::comparison::compare_schemas;
 use serde_json::Value;
 use serde_json::json;
 
@@ -160,24 +164,17 @@ fn spawn_two_workers(control: &ControlPlane, prefix: &str) -> Vec<goose_exec::Wo
         .collect()
 }
 
-fn equal_analytic_value(left: &serde_json::Value, right: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    match (left, right) {
-        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
-            let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
-            (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal_analytic_value(a, b))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|other| equal_analytic_value(v, other)))
-        }
-        _ => left == right,
-    }
-}
+/// Position of `std` in the SUMMARIZE result.
+const SUMMARIZE_STD_COLUMN: usize = 6;
+
+/// SUMMARIZE `std` is a STDDEV_SAMP whose partial moments merge across workers and drivers in
+/// an arbitrary order. Enumerating every split and merge order of the five-row `id` and `amount`
+/// columns gives results at most two ULPs apart. Every other column is exact.
+const SUMMARIZE_STD: Comparison = Comparison::Ulp {
+    max: 2,
+    justification: "STDDEV_SAMP partial moments merge across workers and drivers in arbitrary \
+                    order; every order over these five rows lies within two ULPs",
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn builtin_sample_queries_run_on_workers_without_table_registration() {
@@ -526,44 +523,26 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
         format!("PIVOT {events} ON (id % 2) USING SUM(amount)"),
         format!("UNPIVOT {events} ON id,amount INTO NAME field VALUE measure"),
     ] {
-        let mut distributed = run_sql(&control, &sql).await;
-        let mut standalone = run_sql(&local, &sql).await;
+        let distributed = run_sql(&control, &sql).await;
+        let standalone = run_sql(&local, &sql).await;
         assert_eq!(
             distributed.routing_mode,
             RoutingMode::DistributedCluster,
             "{sql}"
         );
         assert!(!distributed.rows.is_empty(), "{sql}");
-        distributed
-            .rows
-            .sort_by_key(|row| serde_json::to_string(row).unwrap());
-        standalone
-            .rows
-            .sort_by_key(|row| serde_json::to_string(row).unwrap());
-        assert!(
-            equal_analytic_value(
-                &serde_json::json!(distributed.rows),
-                &serde_json::json!(standalone.rows)
-            ),
-            "{sql}: {:?} vs {:?}",
-            distributed.rows,
-            standalone.rows
-        );
-        assert_eq!(
-            distributed
-                .schema
-                .fields
-                .iter()
-                .map(|field| &field.name)
-                .collect::<Vec<_>>(),
-            standalone
-                .schema
-                .fields
-                .iter()
-                .map(|field| &field.name)
-                .collect::<Vec<_>>(),
-            "{sql}",
-        );
+        // Rows compare as typed multisets: schemas, row counts and every value exactly, apart
+        // from the one order-dependent float statistic.
+        let policy = if sql.starts_with("SUMMARIZE") {
+            ResultPolicy::unordered().with_column(SUMMARIZE_STD_COLUMN, SUMMARIZE_STD)
+        } else {
+            ResultPolicy::unordered()
+        };
+        if let Err(err) = compare_schemas(&standalone.schema, &distributed.schema)
+            .and_then(|()| compare_batches(&standalone.batches, &distributed.batches, &policy))
+        {
+            panic!("{sql}: {err}");
+        }
     }
 
     // 5. Directory auto-detection + Hive partition pruning -> DistributedCluster.

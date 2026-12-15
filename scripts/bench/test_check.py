@@ -146,12 +146,9 @@ class CompareOracleTests(unittest.TestCase):
         eps = 2**-30
         large_x = {float("nan"): 2 * i * eps for i in range(1024)}
         large_y = {float("nan"): (2 * i + 1) * eps for i in range(1024)}
-        self.assertAlmostEqual(compare([[large_x]], [[large_y]]), eps, places=15)
-        self.assertAlmostEqual(
-            compare([[large_x]], [[dict(reversed(large_y.items()))]]),
-            eps,
-            places=15,
-        )
+        # Every paired difference is the dyadic eps, so the worst delta is exactly eps.
+        self.assertEqual(compare([[large_x]], [[large_y]]), eps)
+        self.assertEqual(compare([[large_x]], [[dict(reversed(large_y.items()))]]), eps)
 
     def test_nan_inf_and_huge_ints(self) -> None:
         self.assertEqual(compare([[float("nan")]], [[float("nan")]]), 0.0)

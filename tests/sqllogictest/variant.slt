@@ -62,8 +62,8 @@ FROM v_events
 WHERE id <= 3
 ORDER BY id
 ----
-1 12.5000 1 NULL
-2 12.5000 1 NULL
+1 12.5 1 NULL
+2 12.5 1 NULL
 3 NULL 2 NULL
 
 # CanonicalNum cross-domain equality (1 == 1.0) in WHERE, DISTINCT, GROUP BY, ORDER BY, JOIN
@@ -81,8 +81,8 @@ WHERE doc->'qty' IS NOT NULL
 GROUP BY doc->'qty'
 ORDER BY doc->'qty'
 ----
-1.0000 2
-2.0000 1
+1 2
+2 1
 
 statement ok
 CREATE TABLE v_lookup AS

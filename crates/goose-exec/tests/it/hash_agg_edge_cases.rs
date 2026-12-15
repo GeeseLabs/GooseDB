@@ -178,27 +178,22 @@ fn execute(logical: &LogicalPlan, catalog: &Catalog, mode: Mode) -> Outcome {
     }
 }
 
-/// Order-insensitive row key. SQL treats -0.0 and +0.0 as equal and all NaNs as
-/// one value, so both render the same way. Floats compare to 12 significant
-/// digits because parallel modes add partial sums in a different order.
+/// Lossless, typed row key for an order-insensitive comparison. Each value renders with its
+/// type and exact value: SQL treats -0.0 and +0.0 as equal and all NaNs as one value, so those
+/// render alike, and every other float renders with its shortest round-trip digits. Every float
+/// aggregate here adds small dyadic values (halves and quarters) whose partial sums are exact
+/// in any order, so parallel modes must match the serial reference bit for bit.
 fn render(value: &ScalarValue) -> String {
-    let float = |v: f64| {
-        if v.is_nan() {
-            "F(NaN)".into()
-        } else if v == 0.0 {
-            "F(0)".into()
-        } else if v.is_infinite() {
-            format!("F({v})")
-        } else {
-            format!("F({v:.11e})")
-        }
-    };
     match value {
-        ScalarValue::Float64(v) => float(*v),
-        ScalarValue::Float32(v) => float(f64::from(*v)),
-        ScalarValue::Decimal128(..) => format!("D({value})"),
+        ScalarValue::Float64(v) if v.is_nan() => "F64(NaN)".into(),
+        ScalarValue::Float64(v) if *v == 0.0 => "F64(0)".into(),
+        ScalarValue::Float64(v) => format!("F64({v:?})"),
+        ScalarValue::Float32(v) if v.is_nan() => "F32(NaN)".into(),
+        ScalarValue::Float32(v) if *v == 0.0 => "F32(0)".into(),
+        ScalarValue::Float32(v) => format!("F32({v:?})"),
         ScalarValue::Variant(v) => format!("V({v})"),
         ScalarValue::Null(_) => "NULL".into(),
+        // Decimals keep their coefficient, precision and scale.
         other => format!("{other:?}"),
     }
 }

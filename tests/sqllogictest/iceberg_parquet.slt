@@ -5,14 +5,14 @@ SELECT COUNT(*), SUM(val)
 FROM pq_events
 WHERE dt >= DATE '1994-01-01' AND dt < DATE '1995-01-01'
 ----
-2 30.0000
+2 30
 
 query IR nosort
 SELECT COUNT(*), SUM(val)
 FROM ice_events
 WHERE dt >= DATE '1994-01-01' AND dt < DATE '1995-01-01'
 ----
-2 30.0000
+2 30
 
 # Iceberg table with 1 positional delete (row 0 of 1994 deleted -> count=1, sum=20.0)
 query IR nosort
@@ -20,7 +20,7 @@ SELECT COUNT(*), SUM(val)
 FROM ice_events_deleted
 WHERE dt >= DATE '1994-01-01' AND dt < DATE '1995-01-01'
 ----
-1 20.0000
+1 20
 
 query TIR nosort
 SELECT tag, COUNT(*), SUM(val)
@@ -28,8 +28,8 @@ FROM ice_events
 GROUP BY tag
 ORDER BY tag
 ----
-A 3 45.0000
-B 3 75.0000
+A 3 45
+B 3 75
 
 # Resolve nested fields by Iceberg ID after a rename, retaining list/map children
 # and defaults. The first physical row is position-deleted in each fixture.

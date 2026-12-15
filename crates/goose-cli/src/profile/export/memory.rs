@@ -295,7 +295,7 @@ mod tests {
 
         let report = build_report(capture, 42, 30_000.0, &trace_path).unwrap();
         assert!(report.between_samples_warning);
-        assert!((report.vm_hwm_gap_pct.unwrap() - 10.0).abs() < 1e-6);
+        assert_eq!(report.vm_hwm_gap_pct, Some(10.0));
         let peak = report.peak_rss.as_ref().unwrap();
         assert_eq!(peak.t_us, 15_000.0);
         let bd = peak.breakdown.as_ref().unwrap();

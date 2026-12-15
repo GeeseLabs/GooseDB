@@ -555,7 +555,7 @@ mod domain_tests {
             ],
             None,
         );
-        assert!((inner.est_rows - 6_000_000.).abs() < 1.0);
+        assert_eq!(inner.est_rows, 6_000_000.);
 
         // Composite LeftAnti join: store_sales (288M) LeftAnti store_returns (28.8M)
         // on (item: 204K, ticket: 24M/17M) must use max(comp_l, comp_r) = 288M for
@@ -579,7 +579,7 @@ mod domain_tests {
             ],
             None,
         );
-        assert!((anti.est_rows - 259_200_000.).abs() < 1.0);
+        assert_eq!(anti.est_rows, 259_200_000.);
     }
 
     #[test]
@@ -729,11 +729,7 @@ mod domain_tests {
             None,
         );
         let expected_1yr = 288_000_000. * 365. / 1_823.;
-        assert!(
-            (forward.est_rows - expected_1yr).abs() < 1.0,
-            "got {}, expected {expected_1yr}",
-            forward.est_rows
-        );
+        assert_eq!(forward.est_rows, expected_1yr);
 
         // Symmetric orientation (filtered PK dimension on the left).
         let reverse = estimate_join_cardinality_with_ndvs(
@@ -744,7 +740,7 @@ mod domain_tests {
             &[(Some(73_049), Some(1_823))],
             None,
         );
-        assert!((reverse.est_rows - expected_1yr).abs() < 1.0);
+        assert_eq!(reverse.est_rows, expected_1yr);
 
         // Semi-join coverage reflects the active domain (~20%, not ~0.5%).
         let semi = estimate_join_cardinality_with_ndvs(
@@ -755,7 +751,8 @@ mod domain_tests {
             &[(Some(1_823), Some(73_049))],
             None,
         );
-        assert!((semi.est_rows - expected_1yr).abs() < 1.0);
+        // Fact rows times the 365 / 1,823 active-domain coverage.
+        assert_eq!(semi.est_rows, 288_000_000. * (365. / 1_823.));
 
         // Unfiltered PK dimension preserves full fact row count.
         let full = estimate_join_cardinality_with_ndvs(
@@ -766,7 +763,7 @@ mod domain_tests {
             &[(Some(1_823), Some(73_049))],
             None,
         );
-        assert!((full.est_rows - 288_000_000.).abs() < 1.0);
+        assert_eq!(full.est_rows, 288_000_000.);
 
         // Equal-domain FK-PK join (orders x filtered customer) is unchanged.
         let orders = CardinalityEstimate {
@@ -785,6 +782,6 @@ mod domain_tests {
             &[(Some(1_500_000), Some(1_500_000))],
             None,
         );
-        assert!((eq_domain.est_rows - 214_000.).abs() < 1.0);
+        assert_eq!(eq_domain.est_rows, 214_000.);
     }
 }

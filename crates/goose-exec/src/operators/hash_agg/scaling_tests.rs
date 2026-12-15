@@ -1415,10 +1415,9 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
                     } else {
                         0.5_f64.sqrt()
                     };
-                    let ScalarValue::Float64(v) = value else {
-                        panic!("missing standard deviation")
-                    };
-                    assert!((v - expected).abs() < 1e-12);
+                    // Every merged moment state holds small dyadic values, so each merge
+                    // order yields the same sqrt(m2 / (n - 1)).
+                    assert_eq!(value, ScalarValue::Float64(expected), "key {key}");
                 }
             }
         }

@@ -509,7 +509,8 @@ mod tests {
         let frequencies = |_: &Field, _: &ScalarValue| Some(0.1);
         let (fraction, _) =
             disjoint_branch_fraction(&expr(2), &schema, &column, &frequencies).unwrap();
-        assert!((fraction - 0.11).abs() < 1e-12);
+        // P(a = 1) + P(a = 2) * P(b = 1) over disjoint arms: 0.1 + 0.1 * 0.1.
+        assert_eq!(fraction, 0.11000000000000001);
         assert_eq!(
             disjoint_branch_fraction(&expr(1), &schema, &column, &frequencies),
             None
@@ -534,7 +535,7 @@ mod tests {
             |_| 0.5,
         )
         .unwrap();
-        assert!((combined - 0.011).abs() < 1e-12);
+        assert_eq!(combined, 0.011000000000000003);
         // Overlapping outer column does not double-count via disjoint_branch_fraction.
         let overlapping = with_frequency(
             &[eq(&a, 1), expr(2)],
@@ -544,7 +545,7 @@ mod tests {
             |_| 0.5,
         )
         .unwrap();
-        assert!((overlapping - 0.05).abs() < 1e-12);
+        assert_eq!(overlapping, 0.05);
         // Two disjoint OR terms sharing a column do not multiply both via
         // disjoint_branch_fraction; the second falls back to avoid double-counting `a`.
         let second_or = binary(
@@ -560,7 +561,7 @@ mod tests {
             |_| 0.5,
         )
         .unwrap();
-        assert!((shared_ors - 0.055).abs() < 1e-12);
+        assert_eq!(shared_ors, 0.05500000000000001);
         // Nullable OR arm (a = 1 OR a IS NULL) cannot prove disjointness.
         let nullable_arm = binary(eq(&a, 1), BinaryOp::Or, Expr::IsNull(Box::new(col_ref(&a))));
         let with_nullable = binary(nullable_arm, BinaryOp::Or, arm(2));
@@ -674,7 +675,10 @@ mod tests {
             )
         };
         let bound = col.clone().gte(formats(3));
-        assert!((est(&[bound.clone(), col.clone().lte(formats(5)), bound]) - 0.24).abs() < 1e-12);
+        assert_eq!(
+            est(&[bound.clone(), col.clone().lte(formats(5)), bound]),
+            0.24
+        );
         assert_eq!(
             est(&[col.clone().gte(formats(5)), col.clone().lt(formats(5))]),
             0.0
@@ -684,20 +688,20 @@ mod tests {
             BinaryOp::Or,
             col.clone().gte(formats(8)),
         );
-        assert!((est(&[union]) - 0.32).abs() < 1e-12);
+        assert_eq!(est(&[union]), 0.32000000000000006);
         let null_or_high = binary(
             Expr::IsNull(Box::new(col.clone())),
             BinaryOp::Or,
             col.clone().gte(formats(8)),
         );
-        assert!((est(&[null_or_high]) - 0.36).abs() < 1e-12);
+        assert_eq!(est(&[null_or_high]), 0.36000000000000004);
         let not_between = Expr::Between {
             expr: Box::new(col.clone()),
             negated: true,
             low: Box::new(formats(2)),
             high: Box::new(Expr::Literal(ScalarValue::Null(DataType::Int64))),
         };
-        assert!((est(&[not_between]) - 0.16).abs() < 1e-12);
+        assert_eq!(est(&[not_between]), 0.16000000000000003);
         assert_eq!(est(&[Expr::IsNull(Box::new(col))]), 0.2);
     }
 
@@ -729,13 +733,13 @@ mod tests {
                 ScalarValue::Float64(hi),
                 0,
             );
-            assert!((est - 0.5).abs() < 1e-12);
+            assert_eq!(est, 0.5);
         }
         let text = Field::new("s", DataType::Utf8, false);
         let val = |tail| ScalarValue::Utf8(format!("prefix-shared-by-every-key-{tail}"));
         let filter = col_ref(&text).lt(Expr::Literal(val("m")));
         let est = estimate(&[filter], &text, val("a"), val("z"), 0);
-        assert!((est - 0.48).abs() < 1e-12);
+        assert_eq!(est, 0.48);
     }
 
     fn distribution(

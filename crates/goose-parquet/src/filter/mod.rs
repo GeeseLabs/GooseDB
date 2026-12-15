@@ -950,6 +950,6 @@ mod tests {
         let EarlyPredicate::Runtime(first) = &stages[0].preds[0] else {
             panic!("expected runtime filter first");
         };
-        assert!((first.estimated_selectivity - 0.04).abs() < 1e-6);
+        assert_eq!(first.estimated_selectivity, 0.04);
     }
 }
