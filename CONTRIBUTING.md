@@ -241,7 +241,7 @@ The policy also checks normal dependencies against the crate boundaries below. `
    - `goose-ir` (`LogicalPlan`, `Expr`, `ErrorCode`, `Variant`, `GlobalContext`) -> `goose-vector` (columns, `GooseFrame`, storage traits) -> `goose-function` (registry, `type_check`, kernels) -> `goose-sql` | `goose-optimizer` | `goose-exec` (morsel engine, `MemoryPool`, WFQ, shuffle/AQE).
    - `goose-io` supplies storage and scheduling to `goose-format` and `goose-parquet` through range readers and loaders. Core crates and `goose-cli` never depend on `IO_ONLY`, `arrow-*`, or `parquet`.
    - `goose-dataframe` exposes embedded `Database`/`Session` and the 12-symbol C11 ABI; `goose-control` runs stateless HTTP coordinators, active-active workers, and the single-file air-gapped Console; `goose-cli` provides the single `goose` binary.
-5. **Single Host Boundary & Foundational Stack**: Route all OS/env/clock/parallelism/cgroup reads through `goose_ir::GlobalContext` (`crates/goose-ir/src/global.rs`). Use `fastant::Instant`, `fastrace`, `logforth`, `exn::Result<T, CrateError>`, `asyncband`, `parking_lot`, and `cache2` (`std::time::Instant`, `tokio::sync::*`, `std::sync::{Mutex, RwLock, Condvar}` outside the dependency-free `goose-ir` and `goose-vector`, library `println!`/`eprintln!`, `Result<_, String>`, and `#[allow(...)]` are denied; use `#[expect(..., reason = "...")]` only when unavoidable).
+5. **Single Host Boundary & Foundational Stack**: Route all OS/env/clock/parallelism/cgroup reads through `goose_ir::GlobalContext` (`crates/goose-ir/src/global.rs`). Use `fastant::Instant`, `jiff`, `fastrace`, `logforth`, `exn::Result<T, CrateError>`, `asyncband`, `parking_lot`, and `cache2` (`chrono`, `std::time::Instant`, `tokio::sync::*`, `std::sync::{Mutex, RwLock, Condvar}` outside the dependency-free `goose-ir` and `goose-vector`, library `println!`/`eprintln!`, `Result<_, String>`, and `#[allow(...)]` are denied; use `#[expect(..., reason = "...")]` only when unavoidable).
 6. **Strict Resource & Failure Governance**: Account every operator, exchange, and cache under `MemoryPool`, `ScanByteBudget`, `QueryDeadline`, 3-layer WFQ (`TenantTag`), and `DiskSpillRuntime`. Distinguish pipelined `interactive` pre-publication whole-query retry (`ScanCheckpoint`) from materialized `batch` stage-fragment replay.
 7. **Clean-Sheet Repository Discipline**: Keep source, docs, tests, and commit messages self-contained—zero external engine/product names, comparative wording, `"inspired"` phrasing, or `docs/rfcs`. Keep external cross-engine harnesses outside the repository.
 
@@ -263,7 +263,7 @@ Review the design before interpreting benchmark results.
 | Pillar | Standard | Mechanical Gate |
 | --- | --- | --- |
 | 1. Crate boundaries | Keep core crates pure/synchronous and isolate codecs and storage in `goose-format`, `goose-parquet`, and `goose-io`. | `xtask/src/policy.rs` (`cargo x lint`) |
-| 2. Foundational primitives | Use `fastant::Instant`, `fastrace`, `logforth`, `exn`, `asyncband`, and `cache2`. | `clippy.toml` (`disallowed-types` / `disallowed-methods`) |
+| 2. Foundational primitives | Use `fastant::Instant`, `jiff`, `fastrace`, `logforth`, `exn`, `asyncband`, and `cache2` (no `chrono`). | `clippy.toml` (`disallowed-types` / `disallowed-methods`) + `xtask/src/policy.rs` |
 | 3. Typed errors & purity | Preserve `goose_ir::ErrorCode` end-to-end; forbid `Result<_, String>`, `println!`, and `eprintln!` in library crates. | `xtask/src/policy.rs` source policy checks |
 | 4. Single host/runtime boundary | Centralize all host OS reads (env, clock, entropy, parallelism, cgroup, host files) and shared runtime services on `goose_ir::GlobalContext`; enforce path/endpoint confinement and URI/secret redaction. | `clippy.toml` `disallowed-methods` + `xtask/src/policy.rs` `HOST_BOUNDARIES` and `UNMANAGED_ALLOWLIST` |
 | 5. Zero silent suppression | Fix warnings at the source; allow only reasoned `#[expect(..., reason = "...")]`; keep 13-line Apache-2.0 headers and clean dependencies. | `[workspace.lints.clippy]`, `hawkeye`, `cargo deny` |
@@ -274,7 +274,9 @@ Review the design before interpreting benchmark results.
 
 ## Rust changes and regression tests
 
-Name types for their role. Use `Options` for unvalidated caller input and `Config` for resolved settings. Logical and physical query plans have distinct engine contracts. Keep module interfaces small, put imports at the top, and let [rustfmt.toml](rustfmt.toml) determine import grouping. Use the narrowest visibility that serves a production caller.
+Name types for their role. Use `Options` for unvalidated caller input and `Config` for resolved settings. Logical and physical query plans have distinct engine contracts. Keep module interfaces small, avoid single-entry nested module directories (`foo/mod.rs` with one child), put imports at the top, and let [rustfmt.toml](rustfmt.toml) determine import grouping. Use the narrowest visibility that serves a production caller.
+
+Place new integration, behavior, differential, and snapshot tests under each crate's `tests/` directory rather than growing inline `#[cfg(test)]` blocks inside `src/`. Any performance-sensitive PR (fast-path additions/removals, shuffle/exchange, memory/spill, or I/O scheduling) must include fixed-hardware before/after benchmark evidence in the PR description (reporting workload, scale, thread count, and latency/throughput delta) before merge.
 
 ### Test layers
 
