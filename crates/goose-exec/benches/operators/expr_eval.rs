@@ -202,7 +202,7 @@ fn unnest_outer_on_filter(bencher: Bencher) {
             let id = (b * rows_per_batch + r) as i64;
             ids.push(ScalarValue::Int64(id));
             let elems = [
-                format!("tag_{}", (id + 0) % 12),
+                format!("tag_{}", id % 12),
                 format!("tag_{}", (id + 1) % 12),
                 format!("tag_{}", (id + 2) % 12),
                 format!("tag_{}", (id + 3) % 12),
