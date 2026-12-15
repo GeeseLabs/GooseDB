@@ -83,17 +83,14 @@ fn slice_partition_rows(batch: &RowVector, rows: &[u32]) -> RowVector {
 
 fn partition_batch_by_leading_keys(
     batch: &RowVector,
-    num_keys: usize,
+    key_types: &[DataType],
     seed: u64,
     hash_buf: &mut Vec<u64>,
     parts: usize,
 ) -> Vec<Vec<u32>> {
     let n = batch.num_rows;
-    let key_types: Vec<_> = batch.columns[..num_keys]
-        .iter()
-        .map(|c| c.data_type())
-        .collect();
-    if !super::packed::fill_static_hashes(&key_types, &batch.columns[..num_keys], hash_buf) {
+    let num_keys = key_types.len();
+    if !super::packed::fill_static_hashes(key_types, &batch.columns[..num_keys], hash_buf) {
         hash_buf.resize(n, 0);
         for (ki, col) in batch.columns[..num_keys].iter().enumerate() {
             goose_vector::hash_key_column(col, hash_buf, ki, num_keys);
@@ -396,8 +393,13 @@ impl AggSpillCoordinator {
     ) -> exn::Result<(), ExecError> {
         self.exec
             .check_payloads(&batch.columns, batch, "spill partial")?;
-        let buckets =
-            partition_batch_by_leading_keys(batch, num_keys, seed, hash_buf, self.writers.len());
+        let buckets = partition_batch_by_leading_keys(
+            batch,
+            &self.exec.key_types[..num_keys],
+            seed,
+            hash_buf,
+            self.writers.len(),
+        );
         let start = self.next_start.fetch_add(1, Ordering::Relaxed) % buckets.len().max(1);
         let mut buckets: Vec<_> = buckets.into_iter().enumerate().collect();
         buckets.rotate_left(start);
@@ -627,8 +629,13 @@ impl AggSpillCoordinator {
             if batch.num_rows == 0 {
                 continue;
             }
-            let buckets =
-                partition_batch_by_leading_keys(&batch, num_keys, seed, &mut hash_buf, parts);
+            let buckets = partition_batch_by_leading_keys(
+                &batch,
+                &self.exec.key_types[..num_keys],
+                seed,
+                &mut hash_buf,
+                parts,
+            );
             for (part, rows) in buckets.into_iter().enumerate() {
                 if !rows.is_empty() {
                     let sub_batch = slice_partition_rows(&batch, &rows);

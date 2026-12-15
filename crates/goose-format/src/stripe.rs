@@ -579,6 +579,17 @@ impl StripeDeltaCollector {
     }
 }
 
+/// Checks whether a physical column vector type is compatible with a Goose table field.
+///
+/// Mirrors physical-vs-logical decimal narrowing (`Int64` backing `Decimal(p <= 18, _)`)
+/// and untyped `DataType::Null` constant columns for nullable fields, which `RowVector::concat`
+/// widens to the target table schema on stripe flush.
+fn column_type_compatible(actual: &DataType, dst: &Field) -> bool {
+    *actual == dst.data_type
+        || (*actual == DataType::Null && dst.nullable)
+        || matches!((actual, &dst.data_type), (DataType::Int64, DataType::Decimal(p, _)) if *p <= 18)
+}
+
 pub struct StripeWriter {
     schema: Arc<Schema>,
     pending: Vec<RowVector>,
@@ -651,7 +662,7 @@ impl StripeWriter {
                 .columns
                 .iter()
                 .zip(&self.schema.fields)
-                .any(|(col, dst)| col.data_type() != dst.data_type)
+                .any(|(col, dst)| !column_type_compatible(&col.data_type(), dst))
         {
             exn::bail!(IoError::type_mismatch(
                 "Batch schema does not match Goose table"
@@ -825,5 +836,23 @@ mod tests {
         });
         assert!(unwound.is_err());
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn column_type_compatible_allows_narrow_decimal_and_nullable_null() {
+        use goose_ir::DataType;
+        use goose_ir::Field;
+
+        let dec18 = Field::new("d18", DataType::Decimal(18, 2), false);
+        let dec19 = Field::new("d19", DataType::Decimal(19, 2), false);
+        let opt_i64 = Field::new("opt", DataType::Int64, true);
+        let req_i64 = Field::new("req", DataType::Int64, false);
+
+        assert!(super::column_type_compatible(&DataType::Int64, &dec18));
+        assert!(!super::column_type_compatible(&DataType::Int64, &dec19));
+        assert!(super::column_type_compatible(&DataType::Null, &opt_i64));
+        assert!(!super::column_type_compatible(&DataType::Null, &req_i64));
+        assert!(super::column_type_compatible(&DataType::Int64, &req_i64));
+        assert!(!super::column_type_compatible(&DataType::Utf8, &req_i64));
     }
 }
