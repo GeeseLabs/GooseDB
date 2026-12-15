@@ -116,18 +116,15 @@ pub(super) fn build_commit_summary(
     summary.insert("total-data-files".to_string(), totals.files.to_string());
     summary.insert("total-records".to_string(), totals.records.to_string());
     summary.insert("total-files-size".to_string(), totals.bytes.to_string());
-    summary.insert(
-        "total-delete-files".to_string(),
-        totals.delete_files.to_string(),
-    );
-    summary.insert(
-        "total-position-deletes".to_string(),
-        totals.pos_deletes.to_string(),
-    );
-    summary.insert(
-        "total-equality-deletes".to_string(),
-        totals.eq_deletes.to_string(),
-    );
+    for (key, total) in [
+        ("total-delete-files", totals.delete_files),
+        ("total-position-deletes", totals.pos_deletes),
+        ("total-equality-deletes", totals.eq_deletes),
+    ] {
+        if let Some(total) = total {
+            summary.insert(key.to_owned(), total.to_string());
+        }
+    }
     summary
 }
 

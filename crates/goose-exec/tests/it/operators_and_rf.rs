@@ -609,10 +609,9 @@ fn custom_morsel_table_source_executes_without_goose_io() {
                 morsels,
                 ScanPlanStats {
                     total_files: 1,
-                    pruned_files: 0,
                     total_row_groups: 1,
-                    pruned_row_groups: 0,
                     bytes_scanned: self.estimated_size_bytes().unwrap_or(0),
+                    ..Default::default()
                 },
             ))
         }

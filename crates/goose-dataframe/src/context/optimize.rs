@@ -549,7 +549,7 @@ pub fn execute_optimize_target_with_cancel(
         counts.files_before =
             (plan.total_data_files_before + plan.total_delete_files_before) as u64;
         counts.files_after = counts.files_before;
-        counts.bytes_before = plan.groups.iter().map(|group| group.input_bytes).sum();
+        counts.bytes_before = plan.total_data_bytes_before;
         counts.bytes_after = counts.bytes_before;
         if !options.dry_run && !plan.groups.is_empty() {
             let mut config = options.data_config.clone();

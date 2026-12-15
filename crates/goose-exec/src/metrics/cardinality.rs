@@ -26,6 +26,7 @@ use super::ExecutionProfile;
 use super::ExecutionProfileNode;
 use super::ProfileHashAggMode;
 use super::ProfileOperatorKind;
+use crate::planner::ScanPruning;
 
 /// Compare actual and estimated rows only when the operator and its input relations
 /// uniquely identify both ends. Physical splits, fused operators and repeated scans
@@ -195,16 +196,17 @@ impl CardinalityProfile {
     }
 
     pub fn format_tree(self, profile: &ExecutionProfile, verbose: bool) -> String {
-        self.format_with_search(profile, verbose, |_, _| {})
+        self.format_with_search(profile, verbose, &ScanPruning::default(), |_, _| {})
     }
 
     pub fn format_with_search(
         mut self,
         profile: &ExecutionProfile,
         verbose: bool,
+        pruning: &ScanPruning<'_>,
         write_search: impl FnOnce(&mut String, &HashMap<String, Option<usize>>),
     ) -> String {
-        let (summary, by_node) = self.assess(profile);
+        let (summary, by_node) = self.assess(profile, pruning);
         let mut scans = HashMap::new();
         let mut out = super::analysis_tree::render(profile, &by_node, verbose, &mut scans);
         writeln!(out, "bound_violations={}", summary.bound_violations).unwrap();
@@ -225,12 +227,13 @@ impl CardinalityProfile {
         out
     }
     pub fn summary(mut self, profile: &ExecutionProfile) -> CardinalitySummary {
-        self.assess(profile).0
+        self.assess(profile, &ScanPruning::default()).0
     }
 
     fn assess(
         &mut self,
         profile: &ExecutionProfile,
+        pruning: &ScanPruning<'_>,
     ) -> (CardinalitySummary, super::analysis_tree::Estimates<'_>) {
         let mut records = Vec::new();
         let mut counts = HashMap::new();
@@ -276,7 +279,11 @@ impl CardinalityProfile {
             let detail = logical
                 .and_then(|_| self.details.get(key))
                 .map(String::as_str);
-            by_node.insert(std::ptr::from_ref(*node), (estimate, detail));
+            let files = match &node.kind {
+                ProfileOperatorKind::Scan { table_name } => pruning.for_profile(table_name),
+                _ => None,
+            };
+            by_node.insert(std::ptr::from_ref(*node), (estimate, detail, files));
         }
         (
             CardinalitySummary {

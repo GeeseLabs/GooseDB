@@ -50,11 +50,56 @@ use crate::common::mock_s3::MockS3Server;
 use crate::parquet_fixture::rows_from_columns;
 use crate::worker_fixture::local_worker;
 
+#[path = "../../../goose-dataframe/tests/common/iceberg.rs"]
+mod checks;
+
 const EXPECTED_ACCESS_KEY: &str = "vended-ak-id";
 const EXPECTED_SECRET_KEY: &str = "vended-sk-secret";
 const EXPECTED_SESSION_TOKEN: &str = "vended-session-token-xyz";
 const ROTATED_SESSION_TOKEN: &str = "vended-session-token-v2";
 const TEST_BUCKET: &str = "test-bucket";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_pruning_and_compaction_diagnostics_over_opendal() {
+    let (_, objects) = build_remote_s3_iceberg_v3_objects("diagnostics/orders");
+    let store = Arc::new(MockS3Server::new(objects));
+    let (addr, shutdown, handle) = common::mock_s3::start(store.clone(), TEST_BUCKET, None).await;
+    tokio::task::spawn_blocking(move || {
+        let root = format!("s3://{TEST_BUCKET}/diagnostics");
+        let credentials = StorageCredentials::from_properties(
+            format!("s3://{TEST_BUCKET}"),
+            HashMap::from([
+                ("s3.endpoint".into(), format!("http://{addr}")),
+                ("s3.access-key-id".into(), EXPECTED_ACCESS_KEY.into()),
+                ("s3.secret-access-key".into(), EXPECTED_SECRET_KEY.into()),
+                ("s3.region".into(), "us-east-1".into()),
+                ("s3.path-style-access".into(), "true".into()),
+            ]),
+        )
+        .unwrap();
+        let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1))
+            .with_storage_credentials(credentials.clone());
+        checks::create_readings(&mut ctx, &format!("{root}/readings"));
+        store.clear_get_log();
+        checks::check_pruning(&mut ctx, || {
+            let reads = store.recorded_gets();
+            assert!(reads.iter().any(|key| key.ends_with(".avro")), "{reads:?}");
+            assert!(
+                reads.iter().all(|key| key.contains("/metadata/")),
+                "{reads:?}"
+            );
+        });
+        checks::check_codec(&mut ctx, &format!("{root}/samples"));
+        let orders = format!("{root}/orders");
+        ctx.register_iceberg_location("orders", &orders, None, credentials)
+            .unwrap();
+        checks::check_delete_compaction(&mut ctx, &orders);
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    handle.await.unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {

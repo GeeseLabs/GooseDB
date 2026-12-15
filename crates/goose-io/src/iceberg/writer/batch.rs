@@ -336,9 +336,9 @@ impl IcebergTableWriter {
             files: manifest_entries.len() as i64,
             records: total_rows,
             bytes: total_bytes,
-            delete_files: delete_entries.len() as i64,
-            pos_deletes: total_pos_deletes,
-            eq_deletes: 0,
+            delete_files: Some(delete_entries.len() as i64),
+            pos_deletes: Some(total_pos_deletes),
+            eq_deletes: Some(0),
         };
         let summary = build_commit_summary(
             IcebergCommitMode::Append,

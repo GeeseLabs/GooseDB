@@ -340,40 +340,6 @@ impl PlannedQuery<'_> {
                 .execute_physical_stream(config, physical, schema, catalog)
         })
     }
-
-    pub(crate) fn explain_analyze_with_trace(
-        &self,
-        verbose: bool,
-    ) -> exn::Result<String, DataFrameError> {
-        let _context = self.ctx.enter_context();
-        let (logical, trace) = if verbose {
-            let mut result = self.optimization_trace()?;
-            let search = result.take_join_search();
-            (result.plan, search)
-        } else {
-            (
-                self.ctx.optimize_owned_plan(self.plan.clone())?,
-                Default::default(),
-            )
-        };
-        let (phys, catalog) = self.ctx.plan_optimized(&logical, false)?;
-        let estimates = goose_exec::CardinalityProfile::new(&logical, self.ctx);
-        let (batches, profile) = self.ctx.with_execution_config(None, |config| {
-            self.ctx
-                .execute_physical_with_catalog(config, &phys, catalog)
-        })?;
-        let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
-        let mut text = String::new();
-        if verbose {
-            text = format!("== Physical Plan ==\n{}\n", phys.display_tree());
-        }
-        text.push_str(
-            &estimates
-                .format_with_search(&profile, verbose, |out, scans| trace.append_to(out, scans)),
-        );
-        text.push_str(&format!("Output rows: {total_rows}\n"));
-        Ok(text)
-    }
 }
 
 #[cfg(test)]

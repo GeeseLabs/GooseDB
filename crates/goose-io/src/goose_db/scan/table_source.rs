@@ -331,6 +331,10 @@ impl TableSource for GooseTableSource {
         true
     }
 
+    fn split_scan_bytes_from_ranges(&self) -> bool {
+        true
+    }
+
     fn plan_morsels_with_runtime_filters(
         &self,
         projection: Option<&[usize]>,
@@ -1334,8 +1338,12 @@ impl GooseTableSource {
                     let frac_pages = p_end - p_start;
                     let sub_rows =
                         ((s.num_rows as u128 * frac_pages as u128) / p_cnt as u128).max(1) as usize;
-                    let sub_bytes =
-                        ((u128::from(s.est_bytes) * frac_pages as u128) / p_cnt as u128) as u64;
+                    let sub_bytes = crate::table_source::ParquetMorsel::projected_range_bytes(
+                        s.est_bytes,
+                        p_cnt,
+                        p_start,
+                        frac_pages,
+                    );
                     morsel_slot_ids.push(slot_id);
                     let raw_preds: Vec<_> = stripe_stages
                         .iter()
@@ -1542,5 +1550,60 @@ mod worker_stripe_tests {
         assert_eq!((total, pruned), (STRIPES as usize, STRIPES as usize - 1));
         assert_eq!(planned.len(), 1);
         assert_eq!(ids, vec![ScalarValue::Int64(802)]);
+    }
+
+    #[test]
+    fn sub_stripe_planned_bytes_conserve_non_divisible_stripe_total() {
+        let total = 1_001_u64;
+        let pages = 12_usize;
+        let stride = 3_usize;
+        let mut sum = 0_u64;
+        let mut p_start = 0_usize;
+        while p_start < pages {
+            let p_end = (p_start + stride).min(pages);
+            sum += crate::table_source::ParquetMorsel::projected_range_bytes(
+                total,
+                pages,
+                p_start,
+                p_end - p_start,
+            );
+            p_start = p_end;
+        }
+        assert_eq!(sum, total);
+
+        // End-to-end check on an actual multi-page Goose stripe split across sub-morsels.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("split_bytes.goose");
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("note", DataType::Utf8, false),
+        ]);
+        let rows = 64_000_usize;
+        let ids: Vec<_> = (0..rows as i64).map(ScalarValue::Int64).collect();
+        let notes: Vec<_> = (0..rows)
+            .map(|i| ScalarValue::Utf8(format!("row-{i:06}-payload")))
+            .collect();
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &notes).unwrap()),
+            ],
+        )
+        .unwrap();
+        GooseDb::append_batches(&path, "split_bytes", &schema, std::slice::from_ref(&batch))
+            .unwrap();
+        let db = GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
+            .unwrap();
+        let src = db.open_table("split_bytes", None).unwrap();
+        let (morsels, stats) = src
+            .plan_morsels_for_drivers(None, &[], &[], 8_192, 8)
+            .unwrap();
+        assert!(morsels.len() > 1, "expected sub-stripe split");
+        let range_sum: u64 = morsels
+            .iter()
+            .map(|m| m.planned_scan_bytes().unwrap())
+            .sum();
+        assert_eq!(range_sum, stats.bytes_scanned);
     }
 }

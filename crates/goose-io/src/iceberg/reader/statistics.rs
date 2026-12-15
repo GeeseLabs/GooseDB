@@ -23,8 +23,10 @@ use datasketches::common::NumStdDev;
 use datasketches::theta::CompactThetaSketch;
 use goose_ir::ColumnStatistics;
 use goose_ir::ErrorCode;
+use goose_ir::Expr;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
+use goose_vector::source::PlannedFilePruning;
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -39,8 +41,69 @@ use crate::iceberg::metadata::resolve_iceberg_location;
 const THETA: &str = "apache-datasketches-theta-v1";
 // Limit each compressed and decompressed metadata allocation during preparation.
 const MAX_BYTES: usize = 8 << 20;
-// An unpartitioned manifest this small can provide ranges without opening any data file.
+// Limit cold manifest reads for statistics and for each explained scan.
 const PLANNING_MANIFEST_BYTES: i64 = 256 * 1024;
+
+impl IcebergTableSource {
+    pub(super) fn manifest_file_pruning(
+        &self,
+        filters: &[Expr],
+    ) -> exn::Result<Option<PlannedFilePruning>, IoError> {
+        // An empty table has no snapshot statistics yet. Worker payloads and
+        // compaction sources can represent only part of an existing snapshot.
+        if self.statistics.is_none() {
+            let empty = self.current_snapshot_id.is_none_or(|id| id < 0)
+                && self.manifest_list.is_empty()
+                && self.allowed_keys.is_none();
+            return Ok(empty.then_some(PlannedFilePruning::default()));
+        }
+
+        // Check the complete budget first. Repeating EXPLAIN must not incrementally
+        // warm a large snapshot until the answer changes.
+        let mut counts = PlannedFilePruning::default();
+        let mut remaining = PLANNING_MANIFEST_BYTES;
+        let mut surviving = Vec::new();
+        let may_mix_deletes = self.data_manifests_may_mix_deletes();
+        for &idx in &self.data_manifest_indices {
+            let entry = &self.manifest_list[idx];
+            // An append may inherit an incomplete total-data-files summary. Use
+            // list counts or cached data for manifests the scan needn't parse.
+            let pruned = self.can_prune_data_manifest(entry, filters);
+            if pruned || filters.is_empty() {
+                let Some(files) = self.live_data_file_count(idx, may_mix_deletes) else {
+                    return Ok(None);
+                };
+                counts.total_files += files;
+                if pruned {
+                    counts.pruned_files += files;
+                }
+                continue;
+            }
+            if !self.manifest_cache.read().contains_key(&idx) {
+                if !(1..=remaining).contains(&entry.manifest_length) {
+                    return Ok(None);
+                }
+                remaining -= entry.manifest_length;
+            }
+            surviving.push(idx);
+        }
+        for idx in surviving {
+            check_cancelled()?;
+            let parsed = match self.load_manifest_cached(idx) {
+                Ok(parsed) => parsed,
+                Err(err) if interrupted(err.code) => return Err(err),
+                Err(_) => return Ok(None),
+            };
+            counts.total_files += parsed.data.len();
+            counts.pruned_files += parsed
+                .data
+                .iter()
+                .filter(|(file, _)| self.is_data_file_pruned(file, filters))
+                .count();
+        }
+        Ok(Some(counts))
+    }
+}
 
 pub(super) struct SnapshotStatistics {
     snapshot: i64,

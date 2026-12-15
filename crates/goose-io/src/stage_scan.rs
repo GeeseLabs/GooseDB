@@ -482,6 +482,8 @@ pub(crate) struct IcebergStageScan {
     pub(crate) applicable_eq_deletes: Vec<WireTrackedFile>,
     #[serde(default)]
     pub(crate) pre_pruned_files: usize,
+    #[serde(default)]
+    pub(crate) file_counts_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

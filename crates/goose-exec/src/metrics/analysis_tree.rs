@@ -19,6 +19,7 @@ use std::fmt::Write;
 
 use goose_ir::stats::Estimate;
 use goose_ir::timeline::OperatorCost;
+use goose_vector::source::PlannedFilePruning;
 
 use super::ExecutionProfile;
 use super::ExecutionProfileNode;
@@ -26,8 +27,14 @@ use super::MetricsSnapshot;
 use super::ProfileOperatorKind;
 use super::cardinality::q_error;
 
-pub(super) type Estimates<'a> =
-    HashMap<*const ExecutionProfileNode, (Option<Estimate<f64>>, Option<&'a str>)>;
+pub(super) type Estimates<'a> = HashMap<
+    *const ExecutionProfileNode,
+    (
+        Option<Estimate<f64>>,
+        Option<&'a str>,
+        Option<PlannedFilePruning>,
+    ),
+>;
 
 fn count(n: u64) -> String {
     let digits = n.to_string();
@@ -247,7 +254,7 @@ impl Tree<'_, '_> {
                 .and_modify(|id| *id = None)
                 .or_insert(Some(id));
         }
-        let (estimate, detail) = self
+        let (estimate, detail, planned) = self
             .estimates
             .get(&std::ptr::from_ref(node))
             .copied()
@@ -317,14 +324,34 @@ impl Tree<'_, '_> {
             )
             .unwrap();
         }
+        if matches!(node.kind, ProfileOperatorKind::Scan { .. }) {
+            write!(self.out, "{prefix}    ").unwrap();
+            if let Some(files) = planned {
+                write!(
+                    self.out,
+                    "planned_pruned_files={}/{}   ",
+                    files.pruned_files, files.total_files
+                )
+                .unwrap();
+            }
+            if m.file_counts_incomplete {
+                self.out.push_str("executed_pruned_files=unknown");
+            } else {
+                write!(self.out, "executed_pruned_files={}", m.pruned_files).unwrap();
+            }
+            writeln!(
+                self.out,
+                "   executed_pruned_row_groups={}",
+                m.pruned_row_groups
+            )
+            .unwrap();
+        }
         if self.verbose {
             writeln!(
                 self.out,
-                "{prefix}    batches in {}   out {}   pruned files {}   row groups {}",
+                "{prefix}    batches in {}   out {}",
                 count(m.batches_in),
-                count(m.batches_out),
-                count(m.pruned_files),
-                count(m.pruned_row_groups)
+                count(m.batches_out)
             )
             .unwrap();
         }
@@ -402,6 +429,36 @@ impl Tree<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_file_count_survives_merge_without_hiding_row_groups() {
+        let mut metrics = MetricsSnapshot {
+            pruned_files: 1,
+            pruned_row_groups: 2,
+            ..Default::default()
+        };
+        metrics.merge_from(&MetricsSnapshot {
+            file_counts_incomplete: true,
+            ..Default::default()
+        });
+        let profile = ExecutionProfile {
+            root: Some(ExecutionProfileNode {
+                kind: ProfileOperatorKind::Scan {
+                    table_name: "t".into(),
+                },
+                rf_meta: Default::default(),
+                operator: "scan".into(),
+                metrics,
+                children: vec![],
+            }),
+            ..Default::default()
+        };
+        let text = render(&profile, &Default::default(), false, &mut HashMap::new());
+        assert!(
+            text.contains("executed_pruned_files=unknown   executed_pruned_row_groups=2"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn sums_only_observed_instances_and_preserves_missing_cpu() {

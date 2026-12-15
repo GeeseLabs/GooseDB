@@ -1651,21 +1651,16 @@ impl SessionContext {
                 verbose,
                 analyze,
             } => {
-                let (plan, temp) = if analyze {
-                    Self::split_temp_sink(plan)
+                let result = if analyze {
+                    self.explain_analyze_with_trace(plan, verbose)
                 } else {
-                    (plan, None)
+                    let df = PlannedQuery { ctx: self, plan };
+                    if verbose {
+                        df.explain_verbose()
+                    } else {
+                        df.explain()
+                    }
                 };
-                if let Some(spec) = temp {
-                    let tree = plan.display_tree();
-                    let (_, profile) = self.execute_temp_input(plan, &spec)?;
-                    return Ok(SqlOutput::Explain(goose_io::redact_uri_in_text(&format!(
-                        "{tree}\n{}",
-                        profile.format_tree()
-                    ))));
-                }
-                let df = PlannedQuery { ctx: self, plan };
-                let result = explain_dataframe(&df, verbose, analyze);
                 self.flush_pending_tables();
                 let text = result?;
                 Ok(SqlOutput::Explain(goose_io::redact_uri_in_text(&text)))
@@ -1690,6 +1685,55 @@ impl SessionContext {
             scan_byte_budget: goose_vector::ScanByteBudget::current(),
             ..self.config.clone()
         })
+    }
+
+    fn explain_analyze_with_trace(
+        &mut self,
+        plan: LogicalPlan,
+        verbose: bool,
+    ) -> exn::Result<String, DataFrameError> {
+        let _context = self.enter_context();
+        let (plan, temp) = Self::split_temp_sink(plan);
+        let query = PlannedQuery { ctx: self, plan };
+        let (logical, trace) = if verbose {
+            let mut result = query.optimization_trace()?;
+            let search = result.take_join_search();
+            (result.plan, search)
+        } else {
+            (
+                self.optimize_owned_plan(query.plan.clone())?,
+                Default::default(),
+            )
+        };
+        let plan = query.plan;
+        let sink = logical_sink(&plan);
+        let (phys, catalog) = self.plan_optimized(&logical, false)?;
+        let estimates = goose_exec::CardinalityProfile::new(&logical, self);
+        let pruning = phys
+            .scan_pruning(&catalog)
+            .map_err(DataFrameError::from_exec)?;
+        let (batches, mut profile) = self.with_statement_config(None, sink, |config| {
+            self.execute_physical_with_catalog(config, &phys, catalog)
+        })?;
+        let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
+        if let Some(spec) = temp {
+            let (_, info) = self.commit_temp_sink(&spec, plan.schema(), batches)?;
+            profile.sink_summary = Some(info);
+        }
+        let mut text = String::new();
+        if verbose {
+            text = format!(
+                "== Physical Plan ==\n{}\n",
+                phys.display_tree_with_pruning(&pruning)
+            );
+        }
+        text.push_str(
+            &estimates.format_with_search(&profile, verbose, &pruning, |out, scans| {
+                trace.append_to(out, scans)
+            }),
+        );
+        text.push_str(&format!("Output rows: {total_rows}\n"));
+        Ok(text)
     }
 
     pub(crate) fn execute_physical_stream(
@@ -1831,20 +1875,6 @@ impl SessionContext {
             catalog,
             runtime: Arc::new(runtime),
         })
-    }
-}
-
-fn explain_dataframe(
-    df: &PlannedQuery<'_>,
-    verbose: bool,
-    analyze: bool,
-) -> exn::Result<String, DataFrameError> {
-    if analyze {
-        df.explain_analyze_with_trace(verbose)
-    } else if verbose {
-        df.explain_verbose()
-    } else {
-        df.explain()
     }
 }
 

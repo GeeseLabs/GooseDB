@@ -31,12 +31,14 @@ use super::open_run_lock;
 use super::remote_compaction_staging_dir;
 use super::validate_compaction_staging;
 use super::validate_maintenance_layout;
+use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::goose_db::GooseFragment;
 use crate::goose_db::GooseWriteOptions;
+use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
@@ -273,6 +275,19 @@ fn goose_options(task: &CompactionGroupTask) -> GooseWriteOptions {
     })
 }
 
+fn parquet_options(task: &CompactionGroupTask, field_ids: &[i32]) -> AdaptiveEncoderConfig {
+    let mut encoder = task.encoder.clone();
+    // Rewrites materialize v3 row IDs that inserts can inherit from the manifest.
+    // IDs are unique and usually consecutive, so a dictionary stores every value.
+    if field_ids.contains(&ROW_ID) {
+        encoder
+            .column_encodings
+            .entry("_row_id".into())
+            .or_insert_with(|| "delta_binary_packed".into());
+    }
+    encoder
+}
+
 impl PartOutputSink<'_> {
     fn task(&self) -> &CompactionGroupTask {
         match self {
@@ -301,7 +316,7 @@ impl PartOutputSink<'_> {
                 let w = AdaptiveParquetWriter::new_with_field_ids(
                     &staged_path,
                     schema,
-                    task.encoder.clone(),
+                    parquet_options(task, field_ids),
                     Some(field_ids),
                 )?;
                 CompactionPartWriter::Parquet(Box::new(w.require_new_file()))
@@ -309,7 +324,7 @@ impl PartOutputSink<'_> {
             (Self::Remote { task, .. }, IcebergDataFormat::Parquet) => {
                 CompactionPartWriter::Parquet(Box::new(AdaptiveParquetWriter::new_in_memory(
                     schema,
-                    task.encoder.clone(),
+                    parquet_options(task, field_ids),
                     Some(field_ids),
                 )?))
             }

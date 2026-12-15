@@ -94,29 +94,47 @@ impl Placements {
         }))
     }
 
+    /// Keep this shard's splits and count its storage groups with no surviving split.
+    /// A subdivided group can have several owners, so it cannot be counted here.
     pub(super) fn retain(
         mut self,
         splits: &mut Vec<IoMorsel>,
         ring: &[u64],
         shard: usize,
         shared_cache: bool,
-    ) -> exn::Result<(), ExecError> {
+    ) -> exn::Result<usize, ExecError> {
         assign(&mut self.ranges, ring, shared_cache);
         self.ranges.sort_unstable_by_key(|&(key, _)| key);
+        // Use the first unused owner slot to mark an owned group seen at least once.
+        // A local filter can change the number and offsets of splits within a group.
+        let retained = ring.len() as u128;
         let mut unknown = false;
         splits.retain(|s| {
-            let owner = key(s, self.subdivide)
+            let Some(idx) = key(s, self.subdivide)
                 .and_then(|key| self.ranges.binary_search_by_key(&key, |&(k, _)| k).ok())
-                .map(|idx| self.ranges[idx].1);
-            unknown |= owner.is_none();
-            owner == Some(shard as u128)
+            else {
+                unknown = true;
+                return false;
+            };
+            let owner = &mut self.ranges[idx].1;
+            if *owner == shard as u128 {
+                *owner = retained;
+            }
+            *owner == retained
         });
         if unknown {
             exn::bail!(ExecError::internal(
                 "Filtered scan range is absent from the shared affinity inventory"
             ));
         }
-        Ok(())
+        if self.subdivide {
+            return Ok(0);
+        }
+        Ok(self
+            .ranges
+            .iter()
+            .filter(|&&(_, owner)| owner == shard as u128)
+            .count())
     }
 }
 

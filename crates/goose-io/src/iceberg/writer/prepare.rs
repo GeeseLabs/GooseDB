@@ -42,14 +42,25 @@ use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::object_store::ObjectStore;
 
 /// Running totals that a snapshot summary reports for the whole table.
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct SnapshotTotals {
     pub(super) files: i64,
     pub(super) records: i64,
     pub(super) bytes: i64,
-    pub(super) delete_files: i64,
-    pub(super) pos_deletes: i64,
-    pub(super) eq_deletes: i64,
+    pub(super) delete_files: Option<i64>,
+    pub(super) pos_deletes: Option<i64>,
+    pub(super) eq_deletes: Option<i64>,
+}
+
+impl SnapshotTotals {
+    const EMPTY: Self = Self {
+        files: 0,
+        records: 0,
+        bytes: 0,
+        delete_files: Some(0),
+        pos_deletes: Some(0),
+        eq_deletes: Some(0),
+    };
 }
 
 /// The metadata and identifiers a commit builds its snapshot on. An append carries the
@@ -130,7 +141,7 @@ fn read_prior_append_state(
     prev_meta: &IcebergTableMetadata,
 ) -> exn::Result<(Vec<ManifestListEntry>, SnapshotTotals), IoError> {
     let Some(cur_snap) = prev_meta.resolve_snapshot(None)? else {
-        return Ok((Vec::new(), SnapshotTotals::default()));
+        return Ok((Vec::new(), SnapshotTotals::EMPTY));
     };
     let ml_key = resolve_iceberg_location(
         table_dir,
@@ -141,7 +152,9 @@ fn read_prior_append_state(
     // A v1 manifest list may omit row counts. An append must populate the
     // required counters before carrying that manifest into a new v2/v3 list.
     for manifest in &mut mlist {
-        if manifest.added_rows_count.is_some() && manifest.existing_rows_count.is_some() {
+        if manifest.added_rows_count.is_some_and(|n| n >= 0)
+            && manifest.existing_rows_count.is_some_and(|n| n >= 0)
+        {
             continue;
         }
         let key = resolve_iceberg_location(
@@ -174,12 +187,14 @@ fn read_prior_append_state(
         manifest.added_rows_count = Some(added);
         manifest.existing_rows_count = Some(existing);
     }
-    let records = if let Some(total) = cur_snap
-        .summary
-        .get("total-records")
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|&n| n >= 0)
-    {
+    let parse_sum = |key: &str| {
+        cur_snap
+            .summary
+            .get(key)
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&n| n >= 0)
+    };
+    let records = if let Some(total) = parse_sum("total-records") {
         total
     } else {
         mlist
@@ -191,17 +206,11 @@ fn read_prior_append_state(
             })
             .ok_or_else(|| IoError::overflow("Iceberg snapshot row count overflow"))?
     };
-    let parse_sum = |k: &str| {
-        cur_snap
-            .summary
-            .get(k)
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-    };
     let totals = SnapshotTotals {
-        files: parse_sum("total-data-files"),
+        files: parse_sum("total-data-files").unwrap_or_default(),
         records,
-        bytes: parse_sum("total-files-size"),
+        bytes: parse_sum("total-files-size").unwrap_or_default(),
+        // A data append carries forward any embedded deletes in inherited manifests.
         delete_files: parse_sum("total-delete-files"),
         pos_deletes: parse_sum("total-position-deletes"),
         eq_deletes: parse_sum("total-equality-deletes"),
@@ -301,7 +310,7 @@ pub(super) fn prepare_commit_state(
             active_part_spec: part_spec,
             prior_manifests: Vec::new(),
             prior_meta_log_entry: None,
-            prior_totals: SnapshotTotals::default(),
+            prior_totals: SnapshotTotals::EMPTY,
         });
     };
 
@@ -337,7 +346,7 @@ pub(super) fn prepare_commit_state(
     let (prior_manifests, prior_totals) = if mode == IcebergCommitMode::Append {
         read_prior_append_state(store, table_dir, &prev_meta)?
     } else {
-        (Vec::new(), SnapshotTotals::default())
+        (Vec::new(), SnapshotTotals::EMPTY)
     };
 
     let prev_meta_ts = prev_meta.last_updated_ms;

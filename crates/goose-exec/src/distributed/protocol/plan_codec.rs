@@ -1968,6 +1968,7 @@ pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
     w.u64(p.metrics.bytes_scanned);
     w.u64(p.metrics.pruned_row_groups);
     w.u64(p.metrics.pruned_files);
+    w.bool(p.metrics.file_counts_incomplete);
     w.u64(p.metrics.spilled_bytes);
     w.u64(p.metrics.spill_files);
     w.write_opt(p.metrics.output_schedule.as_deref(), |w, t| {
@@ -2065,6 +2066,7 @@ fn decode_profile_node_body(
         bytes_scanned: r.u64()?,
         pruned_row_groups: r.u64()?,
         pruned_files: r.u64()?,
+        file_counts_incomplete: r.bool()?,
         spilled_bytes: r.u64()?,
         spill_files: r.u64()?,
         output_schedule: r.read_opt(|r| {

@@ -211,8 +211,8 @@ fn commit_data_compaction_with_backend(
             delete_files_before: plan.total_delete_files_before,
             delete_files_after: plan.total_delete_files_before,
             delete_files_absorbed: 0,
-            bytes_before: 0,
-            bytes_after: 0,
+            bytes_before: plan.total_data_bytes_before,
+            bytes_after: plan.total_data_bytes_before,
             rows_rewritten: 0,
             encode_reports: Vec::new(),
             wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -264,14 +264,10 @@ fn commit_data_compaction_with_backend(
     let (ir_schema, _) = iceberg_schema_to_ir(&active_schema)?;
     let partition_specs = partition_specs_map(metadata);
 
-    let loaded = backend.load_snapshot_entries(&metadata.location, &prev_snap)?;
+    let mut loaded = backend.load_snapshot_entries(&metadata.location, &prev_snap)?;
     let data_files_before = loaded.data.len();
     let delete_files_before = loaded.deletes.len();
-    let bytes_before: u64 = loaded
-        .data
-        .iter()
-        .map(|d| d.entry.data_file.file_size_in_bytes.max(0) as u64)
-        .sum();
+    let bytes_before = backend.data_file_bytes(&metadata.location, &mut loaded.data)?;
 
     let mut outcome_by_group = validate_group_outcomes(plan.groups.len(), outcomes)?;
     let compacted_keys: HashSet<FileRefKey> = plan
@@ -402,10 +398,7 @@ fn commit_data_compaction_with_backend(
     let mut all_data = untouched_data;
     all_data.extend(added_data);
     let data_files_after = all_data.len();
-    let bytes_after: u64 = all_data
-        .iter()
-        .map(|d| d.entry.data_file.file_size_in_bytes.max(0) as u64)
-        .sum();
+    let bytes_after = backend.data_file_bytes(&base_uri, &mut all_data)?;
     let total_records: i64 = all_data
         .iter()
         .map(|d| d.entry.data_file.record_count)

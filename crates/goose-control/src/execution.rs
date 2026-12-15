@@ -538,6 +538,7 @@ impl ControlPlane {
             bytes_scanned: response.map_or(0, |r| r.bytes_scanned),
             pruned_row_groups: response.map_or(0, |r| r.pruned_row_groups),
             pruned_files: response.map_or(0, |r| r.pruned_files),
+            file_counts_incomplete: response.is_some_and(|r| r.file_counts_incomplete),
             logical_plan: response.map(|r| r.logical_plan.clone()),
             optimized_plan: response.map(|r| r.optimized_plan.clone()),
             rbo_trace: response.map(|r| r.rbo_trace.clone()).unwrap_or_default(),
@@ -1104,6 +1105,14 @@ impl ControlPlane {
             )
         };
 
+        let pruning = if explain_mode.is_some() {
+            phys_plan
+                .scan_pruning(&catalog_snapshot)
+                .map_err(ControlError::from_exec)?
+        } else {
+            Default::default()
+        };
+
         // Format only when emitting a successful public response. Admission,
         // execution errors and internal sample imports do not need these trees.
         let render_plans = || {
@@ -1113,7 +1122,7 @@ impl ControlPlane {
             let optimized = temp_opt_tree
                 .unwrap_or_else(|| goose_io::redact_uri_in_text(&opt_plan.display_tree()));
             let physical = goose_io::redact_uri_in_text(&PhysicalPlanner::display_choices(
-                &phys_plan, &choices,
+                &phys_plan, &choices, &pruning,
             ));
             (logical, optimized, physical)
         };
@@ -1295,6 +1304,7 @@ impl ControlPlane {
             spilled_bytes,
             pruned_row_groups,
             pruned_files,
+            file_counts_incomplete: profile.aggregate_file_counts_incomplete(),
             logical_plan: logical_tree,
             optimized_plan: opt_tree,
             physical_plan: phys_tree,
@@ -1313,7 +1323,7 @@ impl ControlPlane {
             }
             text.push_str(&cardinality.map_or_else(
                 || profile.format_tree(),
-                |c| c.format_with_search(&profile, verbose, write_search),
+                |c| c.format_with_search(&profile, verbose, &pruning, write_search),
             ));
 
             response.explain_text = Some(goose_io::redact_uri_in_text(&text));

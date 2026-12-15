@@ -23,10 +23,16 @@ use goose_ir::lit;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_vector::RowVector;
+use goose_vector::RuntimeFilter;
 use goose_vector::Vector;
+use goose_vector::source::PlannedFilePruning;
 
 use super::IcebergTableSource;
 use crate::ParquetTableSource;
+use crate::iceberg::manifest::read_manifest_file;
+use crate::iceberg::manifest::write_manifest_file;
+use crate::iceberg::manifest::write_manifest_list_with_meta;
+use crate::iceberg::metadata::resolve_iceberg_path;
 use crate::iceberg::writer::IcebergTableWriter;
 use crate::iceberg::writer::PartitionConfig;
 use crate::iceberg::writer::PartitionTransform;
@@ -147,6 +153,17 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     // Query filtering strictly to region = 'eu': must prune BOTH the 'us' data manifest and
     // the 'us' delete manifest Avro files, loading zero delete files!
     let eu_filter = vec![col("region").eq(lit("eu"))];
+    let planned = src.planned_file_pruning(&eu_filter).unwrap();
+    assert_eq!(
+        planned,
+        Some(PlannedFilePruning {
+            pruned_files: 1,
+            total_files: 2
+        })
+    );
+    assert_eq!(src.loaded_manifest_count(), 1);
+    assert_eq!(src.loaded_delete_file_count(), 0);
+    assert_eq!(src.parquet_footer_reads(), 0);
     let (morsels, stats) = src.plan_morsels(None, &eu_filter, 1024).unwrap();
     assert_eq!(stats.pruned_files, 1);
     assert_eq!(morsels.len(), 1);
@@ -205,6 +222,15 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
         }
     }
     assert_eq!(us_ids, vec![1, 3]);
+
+    // A missing delete-manifest count leaves the data manifests ambiguous
+    // until their entries or the separate deletes are available.
+    let mut unknown = IcebergTableSource::open("parted", &dir, None).unwrap();
+    unknown.manifest_list[unknown.delete_manifest_indices[0]].added_files_count = -1;
+    assert_eq!(unknown.planned_file_pruning(&[]).unwrap(), None);
+    assert_eq!(unknown.loaded_manifest_count(), 0);
+    unknown.active_snapshot_summary.remove("total-delete-files");
+    assert_eq!(unknown.try_delete_file_count().unwrap(), 1);
 
     // Omit optional writer statistics to exercise readers of older snapshots.
     // Asking for a costing value must never populate the manifest cache.
@@ -1584,13 +1610,404 @@ fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
 }
 
 fn integer_snapshot() -> tempfile::TempDir {
+    write_integers(&[2, 7], None)
+}
+
+fn partitioned_integers() -> tempfile::TempDir {
+    write_integers(
+        &[2, 7, 10],
+        Some(PartitionConfig {
+            source_col: "x".into(),
+            partition_field_name: "x".into(),
+            transform: PartitionTransform::Identity,
+        }),
+    )
+}
+
+fn write_integers(values: &[i32], partition: Option<PartitionConfig>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
-    let values = [ScalarValue::Int32(2), ScalarValue::Int32(7)];
+    let values: Vec<_> = values.iter().copied().map(ScalarValue::Int32).collect();
     let column = Vector::from_scalars(&DataType::Int32, &values).unwrap();
     let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
-    IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 1024, &[]).unwrap();
+    IcebergTableWriter::write_table(dir.path(), &schema, &[batch], partition, 1024, &[]).unwrap();
     dir
+}
+
+#[test]
+fn snapshot_file_count_uses_manifests_when_summary_is_missing_or_stale() {
+    let dir = partitioned_integers();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let expected = Some(PlannedFilePruning {
+        total_files: 3,
+        pruned_files: 0,
+    });
+    table.active_snapshot_summary.remove("total-data-files");
+    assert_eq!(table.planned_file_pruning(&[]).unwrap(), expected);
+    table
+        .active_snapshot_summary
+        .insert("total-data-files".into(), "1".into());
+    assert_eq!(table.planned_file_pruning(&[]).unwrap(), expected);
+    assert_eq!(table.loaded_manifest_count(), 0);
+    assert_eq!(table.parquet_footer_reads(), 0);
+}
+
+#[test]
+fn missing_v1_counts_remain_unknown_until_the_manifest_is_loaded() {
+    let dir = partitioned_integers();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let idx = table.data_manifest_indices[0];
+    let filter = [col("x").gt(lit(20_i32))];
+    let empty = [RuntimeFilter::empty("x")];
+    for (added, existing) in [(-1, 0), (3, -1), (-1, -1)] {
+        table.manifest_list[idx].added_files_count = added;
+        table.manifest_list[idx].existing_files_count = existing;
+        assert_eq!(table.planned_file_pruning(&[]).unwrap(), None);
+        assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
+        let (tasks, stats) = table
+            .plan_morsels_with_runtime_filters(None, &[], &empty, 1024)
+            .unwrap();
+        assert!(tasks.is_empty());
+        assert!(stats.file_counts_incomplete);
+    }
+    let wire = table.encode_stage_source(&filter).unwrap().unwrap();
+    let (crate::stage_scan::IoStageScanPayload::Iceberg(scan), _, _) =
+        crate::stage_scan::decode_io_stage_scan(&wire).unwrap()
+    else {
+        panic!("expected Iceberg stage scan");
+    };
+    let worker =
+        IcebergTableSource::from_stage_scan("t", table.schema.clone(), scan, Default::default())
+            .unwrap();
+    let (_, stats) = worker.plan_morsels(None, &[], 1024).unwrap();
+    assert!(stats.file_counts_incomplete);
+    assert_eq!(table.loaded_manifest_count(), 0);
+
+    table.load_manifest_cached(idx).unwrap();
+    assert_eq!(
+        table.planned_file_pruning(&filter).unwrap(),
+        Some(PlannedFilePruning {
+            total_files: 3,
+            pruned_files: 3,
+        })
+    );
+    let (_, stats) = table
+        .plan_morsels_with_runtime_filters(None, &[], &empty, 1024)
+        .unwrap();
+    assert!(!stats.file_counts_incomplete);
+    assert_eq!((stats.pruned_files, stats.total_files), (3, 3));
+    assert_eq!(table.parquet_footer_reads(), 0);
+}
+
+#[test]
+fn empty_manifest_has_known_zero_live_files() {
+    let dir = integer_snapshot();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let idx = table.data_manifest_indices[0];
+    let manifest = &mut table.manifest_list[idx];
+    let path = resolve_iceberg_path(dir.path(), &manifest.manifest_path);
+    write_manifest_file(&path, &table.all_schemas[0], None, &[]).unwrap();
+    manifest.manifest_length = path.metadata().unwrap().len() as i64;
+    manifest.added_files_count = 0;
+    manifest.added_rows_count = Some(0);
+    assert_eq!(
+        table.planned_file_pruning(&[]).unwrap(),
+        Some(PlannedFilePruning::default())
+    );
+    let (_, stats) = table
+        .plan_morsels_with_runtime_filters(None, &[], &[RuntimeFilter::empty("x")], 1024)
+        .unwrap();
+    assert!(!stats.file_counts_incomplete);
+    assert_eq!((stats.pruned_files, stats.total_files), (0, 0));
+    assert_eq!(table.loaded_manifest_count(), 0);
+    assert!(table.load_manifest_cached(idx).unwrap().data.is_empty());
+}
+
+fn embed_legacy_deletes(table: &mut IcebergTableSource, contents: &[i32]) {
+    let idx = table.data_manifest_indices[0];
+    let manifest = &mut table.manifest_list[idx];
+    let path = resolve_iceberg_path(&table.table_dir, &manifest.manifest_path);
+    let mut entries = read_manifest_file(&path).unwrap();
+    for &content in contents {
+        let mut delete = entries[0].clone();
+        delete.data_file.content = content;
+        delete.data_file.file_path = format!("data/delete-{content}.parquet");
+        delete.data_file.record_count = 1;
+        if content == 2 {
+            delete.data_file.equality_ids = vec![table.ice_fields[0].id];
+        }
+        entries.push(delete);
+    }
+    write_manifest_file(
+        &path,
+        &table.all_schemas[0],
+        table.partition_specs.get(&manifest.partition_spec_id),
+        &entries,
+    )
+    .unwrap();
+    manifest.manifest_length = path.metadata().unwrap().len() as i64;
+    manifest.added_files_count = entries.len() as i32;
+    manifest.added_rows_count = Some(entries.iter().map(|e| e.data_file.record_count).sum());
+}
+
+#[test]
+fn legacy_mixed_manifest_counts_only_live_data_after_parsing() {
+    let dir = partitioned_integers();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    embed_legacy_deletes(&mut table, &[1, 2]);
+    let idx = table.data_manifest_indices[0];
+    table
+        .active_snapshot_summary
+        .insert("total-delete-files".into(), "2".into());
+    let filter = [col("x").gt(lit(20_i32))];
+    assert_eq!(table.planned_file_pruning(&[]).unwrap(), None);
+    assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
+    let (_, stats) = table.plan_morsels(None, &filter, 1024).unwrap();
+    assert!(stats.file_counts_incomplete);
+    assert_eq!(table.loaded_manifest_count(), 0);
+
+    let parsed = table.load_manifest_cached(idx).unwrap();
+    assert_eq!((parsed.pos_deletes.len(), parsed.eq_deletes.len()), (1, 1));
+    assert_eq!(
+        table.planned_file_pruning(&[]).unwrap(),
+        Some(PlannedFilePruning {
+            total_files: 3,
+            pruned_files: 0,
+        })
+    );
+    assert_eq!(
+        table.planned_file_pruning(&filter).unwrap(),
+        Some(PlannedFilePruning {
+            total_files: 3,
+            pruned_files: 3,
+        })
+    );
+    let (_, stats) = table
+        .plan_morsels_with_runtime_filters(None, &[], &[RuntimeFilter::empty("x")], 1024)
+        .unwrap();
+    assert!(!stats.file_counts_incomplete);
+    assert_eq!((stats.pruned_files, stats.total_files), (3, 3));
+}
+
+#[test]
+fn contradictory_zero_file_count_with_positive_rows_is_incomplete_until_parsed() {
+    let dir = partitioned_integers();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let idx = table.data_manifest_indices[0];
+    table.manifest_list[idx].added_files_count = 0;
+    table.manifest_list[idx].existing_files_count = 0;
+    table.manifest_list[idx].added_rows_count = Some(3);
+    let filter = [col("x").gt(lit(20_i32))];
+
+    assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
+    let (_, cold) = table.plan_morsels(None, &filter, 1024).unwrap();
+    assert!(cold.file_counts_incomplete);
+    assert_eq!(table.loaded_manifest_count(), 0);
+
+    let parsed = table.load_manifest_cached(idx).unwrap();
+    assert_eq!(parsed.data.len(), 3);
+    assert_eq!(
+        table.planned_file_pruning(&filter).unwrap(),
+        Some(PlannedFilePruning {
+            total_files: 3,
+            pruned_files: 3,
+        })
+    );
+    let (_, warm) = table.plan_morsels(None, &filter, 1024).unwrap();
+    assert!(!warm.file_counts_incomplete);
+    assert_eq!((warm.pruned_files, warm.total_files), (3, 3));
+}
+
+#[test]
+fn negative_manifest_row_counts_round_trip_through_avro_as_incomplete_until_parsed() {
+    let dir = partitioned_integers();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let idx = table.data_manifest_indices[0];
+    table.manifest_list[idx].added_files_count = 0;
+    table.manifest_list[idx].existing_files_count = 0;
+    table.manifest_list[idx].added_rows_count = Some(-1);
+    let metadata = crate::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
+    let snapshot = &metadata.snapshots[0];
+    write_manifest_list_with_meta(
+        &resolve_iceberg_path(dir.path(), &snapshot.manifest_list),
+        &table.manifest_list,
+        2,
+        snapshot.snapshot_id,
+        snapshot.parent_snapshot_id,
+        snapshot.sequence_number,
+    )
+    .unwrap();
+
+    let reopened = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    assert_eq!(reopened.manifest_list[idx].added_rows_count, Some(-1));
+    let filter = [col("x").gt(lit(20_i32))];
+    assert_eq!(reopened.planned_file_pruning(&filter).unwrap(), None);
+    let (_, cold) = reopened.plan_morsels(None, &filter, 1024).unwrap();
+    assert!(cold.file_counts_incomplete);
+    assert_eq!(reopened.loaded_manifest_count(), 0);
+
+    let parsed = reopened.load_manifest_cached(idx).unwrap();
+    assert_eq!(parsed.data.len(), 3);
+    assert_eq!(
+        reopened.planned_file_pruning(&filter).unwrap(),
+        Some(PlannedFilePruning {
+            total_files: 3,
+            pruned_files: 3,
+        })
+    );
+    let (_, warm) = reopened.plan_morsels(None, &filter, 1024).unwrap();
+    assert!(!warm.file_counts_incomplete);
+    assert_eq!((warm.pruned_files, warm.total_files), (3, 3));
+}
+
+#[test]
+fn append_preserves_unknown_delete_totals_for_inherited_mixed_manifest() {
+    let dir = integer_snapshot();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    embed_legacy_deletes(&mut table, &[1, 2]);
+    let mut metadata = crate::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
+    let snapshot = &mut metadata.snapshots[0];
+    let keys = [
+        "total-delete-files",
+        "total-position-deletes",
+        "total-equality-deletes",
+    ];
+    for key in keys {
+        snapshot.summary.remove(key);
+    }
+    write_manifest_list_with_meta(
+        &resolve_iceberg_path(dir.path(), &snapshot.manifest_list),
+        &table.manifest_list,
+        2,
+        snapshot.snapshot_id,
+        snapshot.parent_snapshot_id,
+        snapshot.sequence_number,
+    )
+    .unwrap();
+    std::fs::write(
+        table.metadata_location.as_ref().unwrap(),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+
+    let mut config = SinkConfig::new(dir.path());
+    config.format = SinkFormat::Iceberg;
+    config.write_mode = SinkWriteMode::Append;
+    let stage = staging_dir_for(dir.path(), &crate::new_run_id());
+    let schema = &table.schema;
+    let mut writer = DriverSinkWriter::new(config.clone(), schema.clone(), stage, 0, 0).unwrap();
+    let column = Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(11)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    writer.write_batch(&batch).unwrap();
+    commit_sink(&config, schema, vec![writer.finish().unwrap()]).unwrap();
+
+    let appended = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    for key in keys {
+        assert!(!appended.active_snapshot_summary.contains_key(key), "{key}");
+    }
+    assert_eq!(appended.planned_file_pruning(&[]).unwrap(), None);
+    let (_, stats) = appended
+        .plan_morsels_with_runtime_filters(None, &[], &[RuntimeFilter::empty("x")], 1024)
+        .unwrap();
+    assert!(stats.file_counts_incomplete);
+    assert_eq!(appended.try_delete_file_count().unwrap(), 2);
+    assert_eq!(
+        appended.planned_file_pruning(&[]).unwrap(),
+        Some(PlannedFilePruning {
+            total_files: 2,
+            pruned_files: 0,
+        })
+    );
+}
+
+fn snapshot_with_position_delete() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
+    let column = Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(7)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 1024, &[(0, vec![0])])
+        .unwrap();
+    dir
+}
+
+#[test]
+fn delete_count_ignores_understated_manifest_list_counts_before_and_after_caching() {
+    let dir = snapshot_with_position_delete();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    table.active_snapshot_summary.remove("total-delete-files");
+    let manifest = &mut table.manifest_list[table.delete_manifest_indices[0]];
+    manifest.added_files_count = 0;
+    manifest.existing_files_count = 0;
+    assert_eq!(table.loaded_manifest_count(), 0);
+    let cold = table.try_delete_file_count().unwrap();
+    assert_eq!(cold, 1);
+    assert_eq!(table.loaded_manifest_count(), 2);
+    assert_eq!(table.try_delete_file_count().unwrap(), cold);
+}
+
+#[test]
+fn delete_count_includes_embedded_and_separate_deletes_before_and_after_caching() {
+    let dir = snapshot_with_position_delete();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    embed_legacy_deletes(&mut table, &[2]);
+    table.active_snapshot_summary.remove("total-delete-files");
+    table.manifest_list[table.delete_manifest_indices[0]].added_files_count = -1;
+    assert_eq!(table.loaded_manifest_count(), 0);
+    for _ in 0..2 {
+        assert_eq!(table.try_delete_file_count().unwrap(), 2);
+        assert_eq!(table.loaded_manifest_count(), 2);
+    }
+}
+
+#[test]
+fn worker_local_empty_filter_counts_only_owned_files() {
+    let dir = partitioned_integers();
+    let table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let filter = [col("x").gte(lit(7_i32))];
+    let empty = [RuntimeFilter::empty("x")];
+    for (worker, local) in [&[][..], &empty[..]].into_iter().enumerate() {
+        let (tasks, stats) = table
+            .plan_worker_files(None, &filter, local, 0, 1024, 1, &mut |files| {
+                assert_eq!(files.len(), 2);
+                Some(vec![worker == 0, worker == 1])
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(tasks.is_empty(), worker == 1);
+        assert!(!stats.file_counts_incomplete);
+        assert_eq!(stats.total_files, 2 - worker);
+        assert_eq!(stats.pruned_files, 1);
+    }
+    assert_eq!(table.parquet_footer_reads(), 1);
+}
+
+#[test]
+fn iceberg_planned_pruning_omits_incomplete_metadata_without_opening_data() {
+    let dir = integer_snapshot();
+    let mut table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let filter = [col("x").eq(lit(7_i32))];
+    let index = table.data_manifest_indices[0];
+    let original = table.manifest_list[index].clone();
+    for length in [0, i64::MAX] {
+        table.manifest_list[index].manifest_length = length;
+        assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
+    }
+    table.manifest_list[index] = original.clone();
+    table.manifest_list[index]
+        .manifest_path
+        .push_str(".unavailable");
+    assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
+    assert_eq!(table.loaded_manifest_count(), 0);
+    table.manifest_list[index] = original;
+    assert_eq!(
+        table.planned_file_pruning(&filter).unwrap(),
+        Some(PlannedFilePruning {
+            pruned_files: 0,
+            total_files: 1
+        })
+    );
+    assert_eq!(table.loaded_manifest_count(), 1);
+    assert_eq!(table.parquet_footer_reads(), 0);
 }
 
 // Model a second live file in a rewritten manifest, before either statistics

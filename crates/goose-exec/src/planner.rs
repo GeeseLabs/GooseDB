@@ -19,6 +19,7 @@ mod order;
 mod physical;
 mod prune;
 use aggregate::plan_distinct;
+pub use display::ScanPruning;
 pub(crate) use join::swap_build_side;
 pub use physical::PhysicalCteDef;
 pub use physical::PhysicalPlan;
@@ -153,12 +154,17 @@ impl<'a> PhysicalPlanner<'a> {
         target_workers: usize,
     ) -> exn::Result<String, ExecError> {
         let (physical, choices) = self.plan_with_choices(logical, target_workers, true)?;
-        Ok(Self::display_choices(&physical, &choices))
+        let pruning = physical.scan_pruning(self.catalog)?;
+        Ok(Self::display_choices(&physical, &choices, &pruning))
     }
 
     /// Format the plan and its optional optimizer cost trace without replanning.
-    pub fn display_choices(physical: &PhysicalPlan, choices: &[String]) -> String {
-        let mut tree = physical.display_tree();
+    pub fn display_choices(
+        physical: &PhysicalPlan,
+        choices: &[String],
+        pruning: &ScanPruning<'_>,
+    ) -> String {
+        let mut tree = physical.display_tree_with_pruning(pruning);
         if !choices.is_empty() {
             tree.push_str("\n== Physical alternatives ==\n");
             tree.push_str(&choices.join("\n"));

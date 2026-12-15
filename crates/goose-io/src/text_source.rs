@@ -958,9 +958,7 @@ impl TextTableSource {
         let mut stats = ScanPlanStats {
             total_files: self.files.len() + self.pre_pruned_files,
             pruned_files: self.pre_pruned_files,
-            total_row_groups: 0,
-            pruned_row_groups: 0,
-            bytes_scanned: 0,
+            ..Default::default()
         };
         let mut morsels = Vec::new();
         let implicit;

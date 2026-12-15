@@ -10,6 +10,18 @@ A complete filter pushed into a scan that is uniquely identified keeps that scan
 
 The text renderer numbers the executed nodes. Join-search output refers to leaves by these numbers. A repeated scan has no number unless the execution identifies it uniquely.
 
+### Iceberg file pruning
+
+On an Iceberg scan, `planned_pruned_files=2/3` means the pushed filters rule out two of the snapshot's three live data files. Calculating this count reads only snapshot and manifest metadata. `EXPLAIN` omits the count when the metadata is incomplete or the uncached manifests needed for the scan exceed 256 KiB. If you enable `GOOSE_MICRO_SAMPLE`, the embedded optimizer can independently sample data rows during planning.
+
+`EXPLAIN ANALYZE` captures the plan before execution. A join scan might show `planned_pruned_files=1/3   executed_pruned_files=2   executed_pruned_row_groups=3`. The two skipped files include the one ruled out at planning time and another excluded by a runtime filter. The scan also skipped three row groups in the remaining file.
+
+Each scan reports aggregate counts for files and row groups across workers. The file total combines manifest, partition and file statistics pruning without a breakdown by stage. When workers share a file, only shared filters can count it as pruned. A worker's local filter counts only the row groups it skips in its assigned ranges. A file that passes file pruning can still emit no rows if the scan skips all its row groups.
+
+Execution counts appear even when the planned count is unavailable. If a skipped manifest lacks a reliable count of live data files, the scan reports `executed_pruned_files=unknown` alongside the measured row group count. When repeated scans of the same table have different planned counts, the physical plan in `EXPLAIN ANALYZE VERBOSE` shows each scan separately.
+
+In structured profiles and query history, `file_counts_incomplete=true` means `pruned_files` is a lower bound. The query total carries this flag if any scan reports incomplete counts.
+
 ## Measured cost per node
 
 A local capture records exclusive thread CPU time and waits for each physical operator instance. The renderer sums the instances behind each plan node. It divides CPU time by input rows, or by output rows for sources.

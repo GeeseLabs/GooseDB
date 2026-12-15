@@ -2387,6 +2387,10 @@ impl TableSource for ParquetTableSource {
         true
     }
 
+    fn split_scan_bytes_from_ranges(&self) -> bool {
+        true
+    }
+
     fn plan_morsels(
         &self,
         projection: Option<&[usize]>,
