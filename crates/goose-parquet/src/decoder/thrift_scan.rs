@@ -42,13 +42,13 @@ pub(super) struct RawPage<'a> {
 }
 
 #[derive(Debug)]
-pub(super) enum FastPageError {
+pub(crate) enum FastPageError {
     Fallback,
     Invalid(String),
 }
 
 #[inline(always)]
-pub(super) fn read_thrift_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64, FastPageError> {
+pub(crate) fn read_thrift_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64, FastPageError> {
     let mut shift = 0u32;
     let mut result = 0u64;
     loop {
@@ -80,7 +80,7 @@ pub(super) fn read_thrift_i32(data: &[u8], pos: &mut usize) -> Result<i32, FastP
 }
 
 #[inline(always)]
-pub(super) fn read_thrift_field_header(
+pub(crate) fn read_thrift_field_header(
     data: &[u8],
     pos: &mut usize,
     last_field_id: i16,
@@ -114,7 +114,7 @@ pub(super) fn read_thrift_field_header(
     Ok((ftype, fid))
 }
 
-pub(super) fn skip_thrift_value(
+pub(crate) fn skip_thrift_value(
     data: &[u8],
     pos: &mut usize,
     ftype: u8,

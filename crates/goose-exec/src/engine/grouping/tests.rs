@@ -15,6 +15,7 @@
 //! Grouping strategy gating tests.
 
 mod deferred_keys;
+mod extrema;
 mod standard;
 mod streaming;
 

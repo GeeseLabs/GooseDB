@@ -40,6 +40,19 @@ use crate::batch::RowVector;
 use crate::error::VectorError;
 use crate::runtime_filter::RuntimeFilter;
 
+/// The values of one column proven from metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnEndpoints {
+    /// The column holds no non-NULL value, including when the source has no rows.
+    NoValue,
+    /// The smallest and the largest non-NULL value. Both occur in the column; neither is
+    /// merely a bound.
+    Range {
+        min: goose_ir::ScalarValue,
+        max: goose_ir::ScalarValue,
+    },
+}
+
 /// Structured storage, scan, sink, and cache error carrying a typed [`ErrorCode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IoError {
@@ -682,6 +695,23 @@ pub trait TableSource: Send + Sync {
     /// Marginal statistics from resident metadata. Planning must never open a file here.
     fn column_stats(&self, _column: &str) -> Option<goose_ir::ColumnStatistics> {
         None
+    }
+
+    /// Proves the values of `column` over every row an unfiltered scan returns from
+    /// metadata alone, without decoding data pages. Returns `Ok(None)` when any part of the
+    /// source lacks that proof, including when deletes or other row-level changes hide rows
+    /// from the scan. `interrupt` is polled while the metadata is traversed; its error, and
+    /// any storage or schema error, ends the proof and is returned to the caller.
+    ///
+    /// Before copying variable-width endpoint values, the source calls `reserve` with their
+    /// size and declines the proof when it returns `false`.
+    fn exact_column_endpoints(
+        &self,
+        _column: &str,
+        _interrupt: &(dyn Fn() -> exn::Result<(), IoError> + Sync),
+        _reserve: &mut dyn FnMut(usize) -> bool,
+    ) -> exn::Result<Option<ColumnEndpoints>, IoError> {
+        Ok(None)
     }
 
     /// Estimated matching rows for an equality, using only resident split statistics.

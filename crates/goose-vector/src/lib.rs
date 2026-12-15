@@ -145,6 +145,7 @@ pub use serialize::encode_row_vector_chunk;
 pub use serialize::encode_row_vector_chunk_compressed;
 pub use serialize::row_vector_chunk_decode_reservation;
 pub use serialize::try_encode_row_vector_chunk_compressed;
+pub use source::ColumnEndpoints;
 pub use source::CustomMorsel;
 pub use source::IoError;
 pub use source::IoMorsel;

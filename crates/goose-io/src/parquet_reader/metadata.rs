@@ -57,7 +57,14 @@ pub(super) fn load_remote_files<'a>(
     let entries: Vec<(&'a str, Option<u64>)> = keys
         .map(|key| (key, listed_sizes.get(key).copied()))
         .collect();
-    load_remote_files_with_known_sizes(store, entries, options, footer_only, None)
+    load_remote_files_with_known_sizes(
+        store,
+        entries,
+        options,
+        footer_only,
+        None,
+        &super::uninterrupted,
+    )
 }
 
 pub(super) fn load_remote_files_with_known_sizes(
@@ -66,6 +73,7 @@ pub(super) fn load_remote_files_with_known_sizes(
     options: &crate::ObjectStoreScanOptions,
     footer_only: bool,
     table_schema: Option<&Schema>,
+    interrupt: super::Interrupt<'_>,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -114,16 +122,17 @@ pub(super) fn load_remote_files_with_known_sizes(
             })
         },
         |(key, listed_len), raw| {
+            interrupt()?;
             let (size, meta, footer, tail) = decode_parquet_footer_metadata(key, *listed_len, raw)?;
-            build_cached_parquet_file(
+            build_cached_parquet_file_with(
                 PathBuf::from(key),
                 key.clone(),
-                None,
                 None,
                 meta,
                 Some((footer, tail)),
                 table_schema,
                 size,
+                interrupt,
             )
         },
     )
@@ -136,6 +145,15 @@ pub(super) fn load_local_files_parallel(
     keys: &[String],
     table_schema: Option<&Schema>,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
+    load_local_files_parallel_with(keys, table_schema, &super::uninterrupted)
+}
+
+/// Opens local footers, polling `interrupt` before each file and while decoding it.
+pub(super) fn load_local_files_parallel_with(
+    keys: &[String],
+    table_schema: Option<&Schema>,
+    interrupt: super::Interrupt<'_>,
+) -> exn::Result<Vec<CachedParquetFile>, IoError> {
     let workers = if keys.len() < LOCAL_PARALLEL_OPEN_MIN_FILES {
         1
     } else {
@@ -145,7 +163,10 @@ pub(super) fn load_local_files_parallel(
         let mut scratch = Vec::new();
         return keys
             .iter()
-            .map(|key| load_local_parquet_file(key, table_schema, &mut scratch))
+            .map(|key| {
+                interrupt()?;
+                load_local_parquet_file(key, table_schema, &mut scratch, interrupt)
+            })
             .collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -167,7 +188,10 @@ pub(super) fn load_local_files_parallel(
             if idx >= keys.len() {
                 break;
             }
-            match load_local_parquet_file(&keys[idx], table_schema, &mut scratch) {
+            let opened = interrupt().and_then(|()| {
+                load_local_parquet_file(&keys[idx], table_schema, &mut scratch, interrupt)
+            });
+            match opened {
                 Ok(cf) => {
                     let _ = slots[idx].set(cf);
                 }
@@ -296,25 +320,36 @@ fn load_local_parquet_file(
     key: &str,
     table_schema: Option<&Schema>,
     scratch: &mut Vec<u8>,
+    interrupt: super::Interrupt<'_>,
 ) -> exn::Result<CachedParquetFile, IoError> {
     let path = crate::local_path_from_location(key)?;
     let pread = PreadFile::open(&path)?;
     let file_size = parquet::file::reader::Length::len(&pread);
-    let meta = read_local_parquet_metadata_with_scratch(&pread, &path, scratch)?;
-    build_cached_parquet_file(
+    // The exactness flags come from the same footer bytes as the metadata.
+    let (meta, exactness) = goose_parquet::metadata::read_with_scratch_and_exactness(
+        &pread,
+        path.display(),
+        scratch,
+        LOCAL_FOOTER_PREFETCH_BYTES,
+        |offset, buf| pread.read_exact_at(offset, buf),
+        interrupt,
+    )?;
+    let mut file = build_cached_parquet_file(
         path,
         key.to_owned(),
         Some(pread),
         None,
-        meta,
+        Arc::new(meta),
         None,
         table_schema,
         file_size,
-    )
+    )?;
+    file.exactness = exactness.map(Arc::new);
+    Ok(file)
 }
 
-/// Loads one file's footer. With a store, a `known_size` recorded by planning addresses the
-/// tail directly, so the read needs no size probe.
+/// [`load_single_parquet_file_with`] without interrupts.
+#[cfg(test)]
 pub(super) fn load_single_parquet_file(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
@@ -322,23 +357,64 @@ pub(super) fn load_single_parquet_file(
     table_schema: Option<&Schema>,
     footer_only: bool,
 ) -> exn::Result<CachedParquetFile, IoError> {
+    load_single_parquet_file_with(
+        key,
+        store,
+        known_size,
+        table_schema,
+        footer_only,
+        &super::uninterrupted,
+    )
+}
+
+/// Loads one file's footer, polling `interrupt` while decoding it. With a store, a
+/// `known_size` recorded by planning addresses the tail directly, so the read needs no size
+/// probe.
+pub(super) fn load_single_parquet_file_with(
+    key: &str,
+    store: Option<&Arc<dyn ObjectStore>>,
+    known_size: Option<u64>,
+    table_schema: Option<&Schema>,
+    footer_only: bool,
+    interrupt: super::Interrupt<'_>,
+) -> exn::Result<CachedParquetFile, IoError> {
     if let Some(st) = store {
         let (file_size, meta, raw_footer, tail) =
             load_parquet_metadata_and_tail_with_len(st, key, footer_only, known_size)?;
-        return build_cached_parquet_file(
+        return build_cached_parquet_file_with(
             PathBuf::from(key),
             key.to_owned(),
-            None,
             None,
             meta,
             Some((raw_footer, tail)),
             table_schema,
             file_size,
+            interrupt,
         );
     }
 
     let mut scratch = Vec::new();
-    load_local_parquet_file(key, table_schema, &mut scratch)
+    load_local_parquet_file(key, table_schema, &mut scratch, interrupt)
+}
+
+/// Statistics exactness flags of the `FileMetaData` that ends `footer`, the bytes the
+/// metadata was decoded from.
+fn footer_exactness(
+    footer: &[u8],
+    interrupt: super::Interrupt<'_>,
+) -> exn::Result<Option<goose_parquet::endpoints::FooterExactness>, IoError> {
+    let Some(trailer) = footer.len().checked_sub(8) else {
+        return Ok(None);
+    };
+    let (len, magic) = footer[trailer..].split_at(4);
+    let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
+    let Some(start) = trailer.checked_sub(len).filter(|_| magic == b"PAR1") else {
+        return Ok(None);
+    };
+    goose_parquet::endpoints::FooterExactness::decode_interruptible(
+        &footer[start..trailer],
+        interrupt,
+    )
 }
 
 #[expect(
@@ -355,6 +431,37 @@ pub(super) fn build_cached_parquet_file(
     table_schema: Option<&Schema>,
     file_size: u64,
 ) -> exn::Result<CachedParquetFile, IoError> {
+    let mut file = build_cached_parquet_file_with(
+        path,
+        key,
+        pread,
+        metadata,
+        footer_and_tail,
+        table_schema,
+        file_size,
+        &super::uninterrupted,
+    )?;
+    file.reader = reader;
+    Ok(file)
+}
+
+/// [`build_cached_parquet_file`] without a decoded reader, polling `interrupt` while the
+/// retained footer's exactness flags are decoded.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CachedParquetFile construction aggregates file paths, handles, metadata, and stats"
+)]
+fn build_cached_parquet_file_with(
+    path: PathBuf,
+    key: String,
+    pread: Option<PreadFile>,
+    metadata: Arc<ParquetMetaData>,
+    footer_and_tail: Option<(bytes::Bytes, bytes::Bytes)>,
+    table_schema: Option<&Schema>,
+    file_size: u64,
+    interrupt: super::Interrupt<'_>,
+) -> exn::Result<CachedParquetFile, IoError> {
+    let reader = None;
     let (file_schema, unsupported) =
         crate::parquet_variant::top_level_parquet_schema_lenient(&metadata)?;
     let root_leaf_ranges = crate::parquet_variant::root_leaf_ranges(&metadata);
@@ -367,6 +474,10 @@ pub(super) fn build_cached_parquet_file(
             validate_chunk_range(column, file_size)?;
         }
     }
+    let exactness = match &footer_and_tail {
+        Some((footer, _)) => footer_exactness(footer, interrupt)?.map(Arc::new),
+        None => None,
+    };
     let (footer_bytes, tail_bytes) = footer_and_tail
         .map(|(footer, tail)| (Some(footer), Some(tail)))
         .unwrap_or_default();
@@ -385,6 +496,7 @@ pub(super) fn build_cached_parquet_file(
         col_map: Vec::new(),
         root_leaf_ranges,
         unsupported,
+        exactness,
         stats_types: Arc::from([]),
         col_rg_stats: Arc::from([]),
         total_rows,

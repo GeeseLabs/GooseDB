@@ -20,11 +20,13 @@
 //! - [`streaming`] streams a child grouping directly into its parent.
 //! - [`unique_bypass`] skips final hashing when the input group key is proven unique.
 //! - [`deferred_keys`] defers functionally dependent join keys until after grouping.
+//! - [`extrema`] answers an ungrouped MIN/MAX from endpoints the scanned table proves.
 //! - [`semi_filter`] inserts a group-key semi-filter when it cannot hide an error.
 
 mod deferred_keys;
 pub(super) mod dictionary;
 mod execute;
+mod extrema;
 pub(super) mod partial;
 mod ranges;
 mod semi_filter;
