@@ -21,16 +21,23 @@ use std::path::Path;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::plan::IcebergTemporalType;
 use goose_vector::RowVector;
+use parquet::basic::ConvertedType;
+use parquet::basic::LogicalType;
+use parquet::basic::TimeUnit;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
+use parquet::schema::types::ColumnDescriptor;
 
 use crate::error::IoError;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::manifest::encode_iceberg_bound;
 use crate::iceberg::metadata::IcebergDataFormat;
+use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::partition::MICROS_PER_DAY;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
 use crate::pread::PreadFile;
@@ -38,6 +45,9 @@ use crate::stats::ColumnStats;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParquetFooterStats {
+    // Keep the logical types validated by the worker across commit retries.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    temporal_types: HashMap<i32, String>,
     pub(crate) column_sizes: HashMap<i32, i64>,
     pub(crate) value_counts: HashMap<i32, i64>,
     pub(crate) null_value_counts: HashMap<i32, i64>,
@@ -49,10 +59,23 @@ pub struct ParquetFooterStats {
     pub(crate) record_count: i64,
 }
 
+fn temporal_types(schema: &IcebergSchema) -> HashMap<i32, String> {
+    schema
+        .fields
+        .iter()
+        .filter_map(|field| Some((field.id, field.temporal_type()?.as_str().to_owned())))
+        .collect()
+}
+
 pub(crate) fn validate_precomputed_footer_stats(
     stats: &ParquetFooterStats,
     ice_schema: &IcebergSchema,
 ) -> exn::Result<(), IoError> {
+    if stats.temporal_types != temporal_types(ice_schema) {
+        exn::bail!(IoError::data_corruption(
+            "Precomputed Iceberg footer stats do not match the temporal column types"
+        ));
+    }
     let valid_ids: HashSet<i32> = ice_schema.fields.iter().map(|f| f.id).collect();
     for &id in stats
         .column_sizes
@@ -140,6 +163,8 @@ fn compute_parquet_footer_stats_from_metadata(
                 &schema.fields[col_idx].data_type,
                 Some(meta.file_metadata().column_order(file_idx)),
             );
+            // A missing bound in just one group leaves its time values unverified.
+            validate_time_bounds(&ice_schema.fields[col_idx], rg.num_rows(), column.as_ref())?;
             let nan_count = column.as_ref().and_then(|cs| cs.nan_count);
             nans[col_idx] =
                 nans[col_idx].and_then(|n| n.checked_add(i64::try_from(nan_count?).ok()?));
@@ -207,6 +232,7 @@ fn compute_parquet_footer_stats_from_metadata(
     }
 
     Ok(ParquetFooterStats {
+        temporal_types: temporal_types(ice_schema),
         column_sizes,
         value_counts,
         null_value_counts: null_map,
@@ -274,6 +300,7 @@ pub(crate) fn goose_file_stats(
     }
     let mut covered = vec![false; ice_schema.fields.len()];
     let mut stats = ParquetFooterStats {
+        temporal_types: temporal_types(ice_schema),
         column_sizes: HashMap::new(),
         value_counts: HashMap::new(),
         null_value_counts: HashMap::new(),
@@ -313,6 +340,7 @@ pub(crate) fn goose_file_stats(
                 field.name
             )));
         }
+        validate_time_bounds(&ice_schema.fields[index], record_count, Some(column))?;
         stats
             .column_sizes
             .insert(id, i64::try_from(*storage_bytes).unwrap_or(i64::MAX));
@@ -354,6 +382,72 @@ pub(crate) fn goose_file_stats(
     Ok(stats)
 }
 
+fn validate_time_bounds(
+    field: &IcebergField,
+    rows: i64,
+    column: Option<&ColumnStats>,
+) -> exn::Result<(), IoError> {
+    if field.temporal_type() != Some(IcebergTemporalType::Time) || rows == 0 {
+        return Ok(());
+    }
+    let valid = column.is_some_and(|stats| match (&stats.min, &stats.max) {
+        (None, None) => stats.null_count.and_then(|n| i64::try_from(n).ok()) == Some(rows),
+        (Some(ScalarValue::Int64(lo)), Some(ScalarValue::Int64(hi))) => {
+            0 <= *lo && lo <= hi && *hi < MICROS_PER_DAY
+        }
+        _ => false,
+    });
+    if !valid {
+        exn::bail!(IoError::data_corruption(format!(
+            "Staged Iceberg TIME column '{}' requires bounds within one day",
+            field.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_temporal_annotation(
+    column: &ColumnDescriptor,
+    target: Option<IcebergTemporalType>,
+) -> exn::Result<(), IoError> {
+    let logical = column.logical_type_ref();
+    let converted = column.converted_type();
+    let compatible = if let Some(ty) = target {
+        // A legacy annotation alone does not specify the required UTC adjustment flag.
+        let expected = match ty {
+            IcebergTemporalType::Time => LogicalType::time(false, TimeUnit::MICROS),
+            IcebergTemporalType::Timestamp => LogicalType::timestamp(false, TimeUnit::MICROS),
+            IcebergTemporalType::Timestamptz => LogicalType::timestamp(true, TimeUnit::MICROS),
+        };
+        logical == Some(&expected)
+            && (converted == ConvertedType::NONE
+                || converted == ConvertedType::from(Some(expected)))
+    } else {
+        !matches!(
+            logical,
+            Some(LogicalType::Time(_) | LogicalType::Timestamp(_))
+        ) && !matches!(
+            converted,
+            ConvertedType::TIME_MILLIS
+                | ConvertedType::TIME_MICROS
+                | ConvertedType::TIMESTAMP_MILLIS
+                | ConvertedType::TIMESTAMP_MICROS
+        )
+    };
+    if !compatible {
+        let expected = target.map_or(
+            "no time or timestamp annotation",
+            IcebergTemporalType::as_str,
+        );
+        exn::bail!(IoError::data_corruption(format!(
+            "Incorrect Parquet logical type for staged Iceberg column '{}': \
+             expected {expected}, got {logical:?} ({converted:?})",
+            column.name()
+        )));
+    }
+    Ok(())
+}
+
 /// Maps each field of `ice_schema` to its leaf column position in a staged Parquet file.
 ///
 /// Columns match by Parquet field ID when the file carries IDs, and otherwise by position and
@@ -378,6 +472,7 @@ fn staged_column_indices(
                 )));
             }
             if matches!(info.id(), ROW_ID | LAST_UPDATED_SEQUENCE) {
+                validate_temporal_annotation(col, None)?;
                 if map_parquet_type(col)? != DataType::Int64 {
                     return Err(exn::Exn::new(IoError::internal(
                         "Iceberg row lineage columns must have type long",
@@ -396,6 +491,7 @@ fn staged_column_indices(
         .ok_or_else(|| {
             IoError::internal(format!("Unexpected staged Iceberg column '{}'", col.name()))
         })?;
+        validate_temporal_annotation(col, ice_schema.fields[index].temporal_type())?;
         let actual_dt = map_parquet_type(col)?;
         let expected_dt = &schema.fields[index].data_type;
         let compatible = actual_dt == *expected_dt

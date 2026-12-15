@@ -17,8 +17,10 @@ mod execute;
 mod maintenance;
 mod plan;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,6 +51,7 @@ use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::manifest::normalize_partition_value;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
 use crate::iceberg::manifest::write_manifest_file_to_bytes;
@@ -61,6 +64,7 @@ use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
 use crate::iceberg::reader::TrackedFile;
@@ -499,6 +503,15 @@ pub(super) struct LoadedTable {
     pub(super) metadata: IcebergTableMetadata,
 }
 
+fn validate_maintenance_version(metadata: &IcebergTableMetadata) -> exn::Result<(), IoError> {
+    if metadata.format_version < 2 {
+        exn::bail!(IoError::invalid_sql(
+            "Iceberg maintenance requires format version 2 or 3, found v1"
+        ));
+    }
+    Ok(())
+}
+
 impl CompactBackend {
     /// Resolve unrecorded lengths before grouping files or publishing a replacement
     /// snapshot. Untouched entries carry the resolved size into the new manifest.
@@ -556,7 +569,7 @@ impl CompactBackend {
     }
 
     pub(super) fn load_metadata(&self, missing_prefix: &str) -> exn::Result<LoadedTable, IoError> {
-        match self {
+        let (prev_ver, prev_meta_uri, metadata) = match self {
             Self::Local(table_dir) => {
                 validate_maintenance_layout(table_dir)?;
                 let Some((prev_ver, prev_meta_path, metadata)) =
@@ -567,35 +580,21 @@ impl CompactBackend {
                         table_dir.display()
                     ))));
                 };
-                let prev_meta_uri = path_to_file_uri(&prev_meta_path)?;
-                let prev_meta_ts = metadata.last_updated_ms;
-                Ok(LoadedTable {
-                    prev_ver,
-                    prev_meta_uri,
-                    prev_meta_ts,
-                    metadata,
-                })
+                (prev_ver, path_to_file_uri(&prev_meta_path)?, metadata)
             }
             Self::Remote {
                 base_uri, store, ..
-            } => {
-                let Some((prev_ver, prev_meta_uri, metadata)) =
-                    find_latest_metadata_location_in_store(store, base_uri)?
-                else {
-                    return Err(exn::Exn::new(IoError::table_not_found(format!(
-                        "{missing_prefix} at '{}'",
-                        redact_uri(base_uri)
-                    ))));
-                };
-                let prev_meta_ts = metadata.last_updated_ms;
-                Ok(LoadedTable {
-                    prev_ver,
-                    prev_meta_uri,
-                    prev_meta_ts,
-                    metadata,
-                })
-            }
-        }
+            } => find_latest_metadata_location_in_store(store, base_uri)?.ok_or_else(|| {
+                IoError::table_not_found(format!("{missing_prefix} at '{}'", redact_uri(base_uri)))
+            })?,
+        };
+        validate_maintenance_version(&metadata)?;
+        Ok(LoadedTable {
+            prev_ver,
+            prev_meta_uri,
+            prev_meta_ts: metadata.last_updated_ms,
+            metadata,
+        })
     }
 
     pub(super) fn normalize_local_location(
@@ -645,15 +644,27 @@ impl CompactBackend {
 
     pub(super) fn load_snapshot_entries(
         &self,
-        table_location: &str,
+        metadata: &IcebergTableMetadata,
         snapshot: &IcebergSnapshot,
     ) -> exn::Result<LoadedSnapshotEntries, IoError> {
+        let table_location = &metadata.location;
+        let schema = metadata.current_schema()?;
         let store = self.store_ref();
         let ml_key = self.resolve_key(table_location, &snapshot.manifest_list)?;
         let mlist = read_manifest_list_at(store, &ml_key)?;
         let mut data = Vec::new();
         let mut deletes = Vec::new();
         for manifest in &mlist {
+            // Group old and new files by the same typed tuple, including delete files.
+            let spec = partition_spec(metadata, manifest.partition_spec_id)?;
+            let targets: Vec<_> = spec
+                .fields
+                .iter()
+                .filter_map(|field| {
+                    let (_, _, ty) = field.resolve(&schema.fields)?;
+                    Some((&field.name, ty))
+                })
+                .collect();
             let m_key = self.resolve_key(table_location, &manifest.manifest_path)?;
             for mut entry in read_snapshot_manifest_at(store, &m_key, manifest, None)? {
                 if entry.status == 2 {
@@ -664,6 +675,13 @@ impl CompactBackend {
                         "Invalid manifest entry status {}",
                         entry.status
                     ))));
+                }
+                for (name, target) in &targets {
+                    if let Some(Some(value)) = entry.data_file.partition.get_mut(*name)
+                        && let Cow::Owned(promoted) = normalize_partition_value(value, target)?
+                    {
+                        *value = promoted;
+                    }
                 }
                 let effective_seq = entry.sequence_number.unwrap_or(manifest.sequence_number);
                 if entry.snapshot_id.is_none() {
@@ -733,6 +751,40 @@ impl CompactBackend {
     }
 }
 
+fn partition_spec(
+    metadata: &IcebergTableMetadata,
+    id: i32,
+) -> exn::Result<&PartitionSpec, IoError> {
+    metadata
+        .partition_specs
+        .iter()
+        .find(|spec| spec.spec_id == id)
+        .ok_or_else(|| {
+            IoError::data_corruption(format!("Missing Iceberg partition spec {id}")).into()
+        })
+}
+
+fn validate_output_spec(metadata: &IcebergTableMetadata, id: i32) -> exn::Result<(), IoError> {
+    // Workers also load their own table metadata independently of planning.
+    validate_maintenance_version(metadata)?;
+    let schema = metadata.current_schema()?;
+    reject_nested_fields(&schema.fields)?;
+    partition_spec(metadata, id)?.validate_for_write(schema)
+}
+
+fn validate_output_specs(
+    metadata: &IcebergTableMetadata,
+    spec_ids: impl IntoIterator<Item = i32>,
+) -> exn::Result<(), IoError> {
+    let mut checked = HashSet::new();
+    for spec_id in spec_ids {
+        if checked.insert(spec_id) {
+            validate_output_spec(metadata, spec_id)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn canonical_partition_key(
     part: &HashMap<String, Option<ScalarValue>>,
 ) -> BTreeMap<String, Option<ScalarValue>> {
@@ -770,7 +822,7 @@ impl SnapshotVersionIds {
         let next_ver = prev_ver
             .checked_add(1)
             .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
-        let eff_ver = metadata.format_version.max(2) as u8;
+        let eff_ver = metadata.format_version as u8;
         Ok(Self {
             next_snap,
             next_seq,
@@ -1008,6 +1060,30 @@ pub(super) fn write_snapshot_manifests(
             by_spec.entry(item.spec_id).or_default().push(item);
         }
         for (spec_id, group) in by_spec {
+            let spec = ctx.partition_specs.get(&spec_id).ok_or_else(|| {
+                IoError::data_corruption(format!("Missing Iceberg partition spec {spec_id}"))
+            })?;
+            spec.validate_for_write(ctx.active_schema)?;
+            if content == 1 && !spec.fields.is_empty() {
+                for item in &group {
+                    if item.legacy_mixed_manifest
+                        && item.entry.data_file.content == 1
+                        && spec.fields.iter().any(|f| {
+                            !item.entry.data_file.partition.contains_key(&f.name)
+                                || item
+                                    .entry
+                                    .data_file
+                                    .partition
+                                    .get(&f.name)
+                                    .is_some_and(Option::is_none)
+                        })
+                    {
+                        exn::bail!(IoError::invalid_sql(
+                            "Cannot rewrite legacy mixed-manifest position deletes with unset partition tuples on a partitioned table"
+                        ));
+                    }
+                }
+            }
             let chunk_size = ctx.max_entries_per_manifest.unwrap_or(group.len()).max(1);
             for chunk in group.chunks(chunk_size) {
                 let entries: Vec<ManifestEntry> = chunk.iter().map(|g| g.entry.clone()).collect();
@@ -1027,7 +1103,7 @@ pub(super) fn write_snapshot_manifests(
                     }
                 };
                 m_idx += 1;
-                let ps = ctx.partition_specs.get(&spec_id);
+                let ps = Some(spec);
                 let (manifest_uri, manifest_len) = guard.write_manifest(
                     ctx.base_uri,
                     &manifest_rel,
@@ -1053,7 +1129,7 @@ pub(super) fn write_snapshot_manifests(
                     .map(|g| g.effective_seq)
                     .min()
                     .unwrap_or(ctx.next_seq);
-                let part_summaries = compute_partition_summaries(ps, &entries);
+                let part_summaries = compute_partition_summaries(ctx.active_schema, ps, &entries)?;
                 manifest_list_entries.push(ManifestListEntry {
                     manifest_path: manifest_uri,
                     manifest_length: manifest_len,

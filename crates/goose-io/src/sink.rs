@@ -42,12 +42,14 @@ use goose_ir::Schema;
 use goose_ir::SinkFormat as IrSinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode as IrSinkWriteMode;
+use goose_ir::plan::IcebergTemporalType;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
 use goose_vector::SinkMemoryReservation;
 use goose_vector::SinkMemoryReservations;
 use hive::format_hive_relative_path;
+use hive::partition_columns;
 use hive::scalar_to_partition_string;
 use hive::staged_files_to_iceberg;
 use lock::STAGING_DIR_PREFIX;
@@ -85,12 +87,11 @@ use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::partition::transform_value;
 use crate::iceberg::writer::DEFAULT_ICEBERG_FORMAT_VERSION;
 use crate::iceberg::writer::IcebergCommitMode;
 use crate::iceberg::writer::IcebergTableWriter;
 use crate::iceberg::writer::ParquetFooterStats;
-use crate::iceberg::writer::iceberg_schema_for_write;
-use crate::iceberg::writer::resolve_iceberg_write_field_ids_location;
 use crate::iceberg::writer::resolve_iceberg_write_layout_location;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
@@ -141,6 +142,35 @@ pub struct CatalogPublication(
     #[serde(with = "IcebergCatalogWriteFields")] pub goose_ir::plan::IcebergCatalogWrite,
 );
 
+mod temporal_columns {
+    use std::collections::BTreeMap;
+
+    use goose_ir::plan::IcebergTemporalType;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+
+    pub(super) fn serialize<S: Serializer>(
+        columns: &BTreeMap<String, IcebergTemporalType>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(columns.iter().map(|(name, ty)| (name, ty.as_str())))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, IcebergTemporalType>, D::Error> {
+        BTreeMap::<String, String>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(name, ty)| {
+                let ty = IcebergTemporalType::parse(&ty)
+                    .ok_or_else(|| serde::de::Error::custom("Invalid Iceberg temporal type"))?;
+                Ok((name, ty))
+            })
+            .collect()
+    }
+}
+
 /// Configuration for sharded streaming writes and atomic commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SinkConfig {
@@ -153,6 +183,22 @@ pub struct SinkConfig {
     pub format: SinkFormat,
     pub write_mode: SinkWriteMode,
     pub partition_by: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::iceberg::partition::serde_fields"
+    )]
+    pub iceberg_partitions: Vec<goose_ir::PartitionConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iceberg_base_spec_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iceberg_base_table_uuid: Option<Box<str>>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "temporal_columns"
+    )]
+    pub iceberg_temporal_columns: BTreeMap<String, IcebergTemporalType>,
     pub max_file_size_bytes: u64,
     pub encoder: AdaptiveEncoderConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +228,10 @@ impl SinkConfig {
             format: SinkFormat::Parquet,
             write_mode: SinkWriteMode::Overwrite,
             partition_by: Vec::new(),
+            iceberg_partitions: Vec::new(),
+            iceberg_base_spec_id: None,
+            iceberg_base_table_uuid: None,
+            iceberg_temporal_columns: BTreeMap::new(),
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             encoder: AdaptiveEncoderConfig::default(),
             goose_options: None,
@@ -200,7 +250,20 @@ impl SinkConfig {
             .to_sink_options()
             .with_format_version(self.format_version)
             .with_max_file_size_bytes(self.max_file_size_bytes);
-        options.iceberg_catalog = self.iceberg_catalog.as_ref().map(|value| value.0.clone());
+        options
+            .iceberg_partitions
+            .clone_from(&self.iceberg_partitions);
+        options.iceberg_base_spec_id = self.iceberg_base_spec_id;
+        options
+            .iceberg_base_table_uuid
+            .clone_from(&self.iceberg_base_table_uuid);
+        options
+            .iceberg_temporal_columns
+            .clone_from(&self.iceberg_temporal_columns);
+        options.iceberg_catalog = self
+            .iceberg_catalog
+            .as_ref()
+            .map(|value| Box::new(value.0.clone()));
         if let Some(value) = self.custom_options.get(WRITE_FORMAT_DEFAULT) {
             options
                 .format_options
@@ -473,6 +536,13 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
     cfg.format = match &spec.format {
         IrSinkFormat::Parquet => SinkFormat::Parquet,
         IrSinkFormat::Iceberg => {
+            cfg.iceberg_partitions
+                .clone_from(&spec.options.iceberg_partitions);
+            cfg.iceberg_base_spec_id = spec.options.iceberg_base_spec_id;
+            cfg.iceberg_base_table_uuid
+                .clone_from(&spec.options.iceberg_base_table_uuid);
+            cfg.iceberg_temporal_columns
+                .clone_from(&spec.options.iceberg_temporal_columns);
             cfg.custom_options.clone_from(&spec.options.format_options);
             SinkFormat::Iceberg
         }
@@ -496,7 +566,12 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
         .goose_table
         .clone()
         .or_else(|| spec.table_name.clone());
-    cfg.iceberg_catalog = spec.options.iceberg_catalog.clone().map(CatalogPublication);
+    cfg.iceberg_catalog = spec
+        .options
+        .iceberg_catalog
+        .as_deref()
+        .cloned()
+        .map(CatalogPublication);
     cfg.partition_by = spec.partition_by.clone();
     if let Some(max_bytes) = spec.options.max_file_size_bytes {
         cfg.max_file_size_bytes = max_bytes;
@@ -729,13 +804,14 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                     redact_uri(trimmed)
                 ))));
             }
-            if config.write_mode == SinkWriteMode::Append {
-                let _ = resolve_iceberg_write_field_ids_location(
+            if config.write_mode == SinkWriteMode::Append || config.iceberg_base_spec_id.is_some() {
+                resolve_iceberg_write_layout_location(
                     trimmed,
                     schema,
                     config.write_mode,
                     &config.credentials,
-                    config.iceberg_catalog.as_ref().map(|v| &v.0),
+                    config.requested_iceberg_data_format()?,
+                    &config.iceberg_write_options(),
                 )?;
             }
         }
@@ -1135,7 +1211,7 @@ pub struct DriverSinkWriter {
     custom_driver: Option<Arc<dyn crate::FormatDriver>>,
     single_file_target: bool,
     iceberg_field_ids: Option<Vec<i32>>,
-    iceberg_write_schema: Option<IcebergSchema>,
+    iceberg_write_schema: Option<Arc<IcebergSchema>>,
     /// File format of the Iceberg data files this writer stages.
     iceberg_data_format: IcebergDataFormat,
     remote_store: Option<Arc<OpenDalObjectStore>>,
@@ -1146,7 +1222,8 @@ pub struct DriverSinkWriter {
     run_id: String,
     worker_id: usize,
     driver_id: usize,
-    partition_col_indices: Vec<usize>,
+    partitions: Vec<hive::PartitionColumn>,
+    time_indices: Vec<usize>,
     file_seq: usize,
     active_writers: HashMap<Vec<Option<String>>, ActivePartWriter>,
     completed_files: Vec<StagedDataFile>,
@@ -1164,10 +1241,13 @@ struct IcebergLayoutKey {
     target: String,
     write_mode: SinkWriteMode,
     requested: Option<IcebergDataFormat>,
+    base_spec_id: Option<i32>,
+    base_table_uuid: Option<Box<str>>,
+    temporal_columns: BTreeMap<String, IcebergTemporalType>,
     schema: Schema,
 }
 
-type IcebergWriteLayout = (Vec<i32>, IcebergDataFormat);
+type IcebergWriteLayout = (Arc<IcebergSchema>, IcebergDataFormat);
 type IcebergLayoutSlot = Arc<parking_lot::Mutex<Option<IcebergWriteLayout>>>;
 
 /// Layouts resolved for recent sink runs, oldest first. Every driver of a run opens a writer,
@@ -1234,11 +1314,7 @@ impl DriverSinkWriter {
         if custom_driver.is_none() {
             config.validate_write_options(&schema)?;
         }
-        let partition_col_indices = config
-            .partition_by
-            .iter()
-            .map(|name| hive::partition_column(&schema, name))
-            .collect::<exn::Result<_, _>>()?;
+        let partitions = partition_columns(&config, &schema)?;
         let single_file_target = custom_driver.as_ref().map_or_else(
             || config.is_single_file_target(),
             |driver| driver.is_single_file_sink_target(&target_loc),
@@ -1272,7 +1348,7 @@ impl DriverSinkWriter {
             None
         };
 
-        let (iceberg_field_ids, iceberg_data_format) =
+        let (iceberg_write_schema, iceberg_data_format) =
             if config.format == SinkFormat::Iceberg && custom_driver.is_none() {
                 let requested = config.requested_iceberg_data_format()?;
                 let key = shared_run_id.map(|run_id| IcebergLayoutKey {
@@ -1280,29 +1356,38 @@ impl DriverSinkWriter {
                     target: target_loc.clone(),
                     write_mode: config.write_mode,
                     requested,
+                    base_spec_id: config.iceberg_base_spec_id,
+                    base_table_uuid: config.iceberg_base_table_uuid.clone(),
+                    temporal_columns: config.iceberg_temporal_columns.clone(),
                     schema: schema.clone(),
                 });
-                let (ids, format) = shared_iceberg_write_layout(key, || {
-                    resolve_iceberg_write_layout_location(
+                let (resolved, format) = shared_iceberg_write_layout(key, || {
+                    let (ice_schema, format) = resolve_iceberg_write_layout_location(
                         &target_loc,
                         &schema,
                         config.write_mode,
                         &config.credentials,
-                        config.iceberg_catalog.as_ref().map(|v| &v.0),
                         requested,
-                    )
+                        &config.iceberg_write_options(),
+                    )?;
+                    Ok((Arc::new(ice_schema), format))
                 })?;
-                (Some(ids), format)
+                (Some(resolved), format)
             } else {
                 (None, IcebergDataFormat::Parquet)
             };
         if iceberg_data_format == IcebergDataFormat::Goose {
             config.goose_write_options().validate_for_schema(&schema)?;
         }
-        let iceberg_write_schema = match (&remote_store, &iceberg_field_ids) {
-            (Some(_), Some(ids)) => Some(iceberg_schema_for_write(&schema, ids)?),
-            _ => None,
-        };
+        let iceberg_field_ids = iceberg_write_schema
+            .as_ref()
+            .map(|ice| ice.fields.iter().map(|field| field.id).collect());
+        let time_indices = iceberg_write_schema
+            .iter()
+            .flat_map(|ice| ice.fields.iter())
+            .enumerate()
+            .filter_map(|(idx, field)| (field.primitive_type() == Some("time")).then_some(idx))
+            .collect();
 
         Ok(Self {
             config,
@@ -1320,7 +1405,8 @@ impl DriverSinkWriter {
             run_id,
             worker_id,
             driver_id,
-            partition_col_indices,
+            partitions,
+            time_indices,
             file_seq: 0,
             active_writers: HashMap::new(),
             completed_files: Vec::new(),
@@ -1361,24 +1447,38 @@ impl DriverSinkWriter {
             return Ok(());
         }
 
-        if self.partition_col_indices.is_empty() {
+        for &idx in &self.time_indices {
+            let column = compact.column(idx);
+            for row in 0..compact.num_rows {
+                if let goose_ir::ScalarValue::Int64(us) = column.get_scalar(row)
+                    && !(0..crate::iceberg::partition::MICROS_PER_DAY).contains(&us)
+                {
+                    exn::bail!(IoError::invalid_sql(
+                        "Iceberg TIME must be microseconds within one day"
+                    ));
+                }
+            }
+        }
+        if self.partitions.is_empty() {
             self.write_to_partition(Vec::new(), &compact)?;
             return Ok(());
         }
 
-        // Fast check: if all rows share the same partition tuple, avoid `take()`.
-        let first_key = self.extract_partition_key(&compact, 0);
-        let all_same =
-            (1..compact.num_rows).all(|r| self.extract_partition_key(&compact, r) == first_key);
-        if all_same {
-            self.write_to_partition(first_key, &compact)?;
-            return Ok(());
-        }
-
+        // Avoid a take for a single partition and compute each row's transforms only once.
+        let first_key = self.extract_partition_key(&compact, 0)?;
         let mut groups: BTreeMap<Vec<Option<String>>, Vec<u32>> = BTreeMap::new();
-        for r in 0..compact.num_rows {
-            let key = self.extract_partition_key(&compact, r);
-            groups.entry(key).or_default().push(r as u32);
+        for row in 1..compact.num_rows {
+            let key = self.extract_partition_key(&compact, row)?;
+            if groups.is_empty() {
+                if key == first_key {
+                    continue;
+                }
+                groups.insert(first_key.clone(), (0..row as u32).collect());
+            }
+            groups.entry(key).or_default().push(row as u32);
+        }
+        if groups.is_empty() {
+            return self.write_to_partition(first_key, &compact);
         }
 
         for (key, indices) in groups {
@@ -1415,12 +1515,17 @@ impl DriverSinkWriter {
         writer.prepare_shared_batch(batch)
     }
 
-    fn extract_partition_key(&self, batch: &RowVector, row: usize) -> Vec<Option<String>> {
-        self.partition_col_indices
+    fn extract_partition_key(
+        &self,
+        batch: &RowVector,
+        row: usize,
+    ) -> exn::Result<Vec<Option<String>>, IoError> {
+        self.partitions
             .iter()
-            .map(|&col_idx| {
-                let sv = batch.column(col_idx).get_scalar(row);
-                scalar_to_partition_string(&sv)
+            .map(|column| {
+                let sv = batch.column(column.source).get_scalar(row);
+                let value = transform_value(column.transform, sv)?;
+                Ok(scalar_to_partition_string(&value))
             })
             .collect()
     }
@@ -1603,10 +1708,14 @@ impl DriverSinkWriter {
             "part-{}-w{}-d{}-{seq:05}.{ext}",
             self.run_id, self.worker_id, self.driver_id
         );
-        let (relative_path, partition_values) =
-            format_hive_relative_path(&self.config.partition_by, key, filename);
+        let (relative_path, partition_values) = format_hive_relative_path(
+            &self.partitions,
+            key,
+            filename,
+            self.config.format == SinkFormat::Iceberg,
+        );
 
-        let writer = if let Some(driver) = &self.custom_driver {
+        let mut writer = if let Some(driver) = &self.custom_driver {
             let path = if self.remote_store.is_some() {
                 None
             } else {
@@ -1681,6 +1790,11 @@ impl DriverSinkWriter {
                 )?))
             }
         };
+        if let PartWriterInner::Parquet(parquet) = &mut writer
+            && let Some(ice) = &self.iceberg_write_schema
+        {
+            parquet.set_iceberg_types(&ice.fields)?;
+        }
         Ok(ActivePartWriter {
             writer,
             memory,
@@ -2296,7 +2410,7 @@ fn commit_iceberg_remote(
 
     dataset::validate_iceberg_overwrite(config, &staged_files)?;
     let (ice_staged, encode_reports, rows_written, bytes_written) =
-        staged_files_to_iceberg(schema, staged_files, true)?;
+        staged_files_to_iceberg(&partition_columns(config, schema)?, staged_files, true)?;
 
     // Transfer rollback ownership of worker-uploaded files into `commit_parquet_files_location`.
     precommit_guard.disarm();
@@ -2355,7 +2469,7 @@ fn commit_iceberg(
     };
     dataset::validate_iceberg_overwrite(config, &staged_files)?;
     let (ice_staged, encode_reports, rows_written, bytes_written) =
-        staged_files_to_iceberg(schema, staged_files, false)?;
+        staged_files_to_iceberg(&partition_columns(config, schema)?, staged_files, false)?;
 
     let commit_res = IcebergTableWriter::commit_parquet_files_locked(
         target,
@@ -2659,6 +2773,9 @@ mod iceberg_layout_tests {
             target: "s3://fixture/table".to_owned(),
             write_mode: SinkWriteMode::Append,
             requested: None,
+            temporal_columns: Default::default(),
+            base_spec_id: None,
+            base_table_uuid: None,
             schema: Schema::new(vec![Field::new("id", DataType::Int64, false)]),
         })
     }
@@ -2671,14 +2788,17 @@ mod iceberg_layout_tests {
         let start = Barrier::new(DRIVERS);
         let resolve = || {
             resolutions.fetch_add(1, Ordering::Relaxed);
-            Ok((vec![1], IcebergDataFormat::Goose))
+            let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+            let ice = crate::iceberg::writer::iceberg_schema_for_write(&schema, &[1])?;
+            Ok((std::sync::Arc::new(ice), IcebergDataFormat::Goose))
         };
         std::thread::scope(|scope| {
             for _ in 0..DRIVERS {
                 scope.spawn(|| {
                     start.wait();
                     let layout = shared_iceberg_write_layout(key(&run_id), resolve).unwrap();
-                    assert_eq!(layout, (vec![1], IcebergDataFormat::Goose));
+                    assert_eq!(layout.0.fields[0].id, 1);
+                    assert_eq!(layout.1, IcebergDataFormat::Goose);
                 });
             }
         });

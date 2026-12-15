@@ -22,6 +22,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkWriteMode;
+use goose_ir::plan::IcebergTemporalType;
 
 use super::*;
 
@@ -856,9 +857,19 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
         r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (PARTITION_BY (PART))"#,
         r#"CREATE TABLE parts OPTIONS (PARTITION_BY = PART) AS SELECT 1 AS "Part", 2 AS "part""#,
         r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITIONED BY (PART BIGINT)"#,
+        r#"CREATE TABLE parts PARTITIONED BY (PART BIGINT) AS SELECT 1 AS "Part", 2 AS "part""#,
     ] {
         let error = sql_to_plan(sql, &catalog).unwrap_err();
         assert_eq!(error.code, ErrorCode::AmbiguousColumn, "{sql}: {error}");
+        let start = sql.rfind("PART").unwrap();
+        assert_eq!(
+            error.span,
+            Some(SourceSpan {
+                start,
+                end: start + "PART".len()
+            }),
+            "{sql}: {error}"
+        );
     }
     let missing = sql_to_plan(
         r#"COPY (SELECT 1 AS "Part") TO '/tmp/p' (PARTITION_BY ("PART"))"#,
@@ -866,6 +877,203 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
     )
     .unwrap_err();
     assert!(missing.message.contains("not found"));
+}
+
+#[test]
+fn inferred_ctas_binds_typed_partitions_to_query_output_names() {
+    let catalog = test_catalog();
+    let statement = sql_to_plan(
+        r#"CREATE TABLE t USING ICEBERG PARTITIONED BY (clock TIME, instant TIMESTAMPTZ)
+           AS SELECT TIMESTAMP '1970-01-01 00:00:00' AS instant, CAST(-1 AS BIGINT) AS "Clock""#,
+        &catalog,
+    )
+    .unwrap();
+    let (input, spec) = sink(&statement);
+    assert_eq!(input.schema().len(), 2);
+    assert_eq!(spec.partition_by, ["Clock", "instant"]);
+    assert_eq!(
+        spec.options.iceberg_temporal_columns,
+        BTreeMap::from([
+            ("Clock".into(), IcebergTemporalType::Time),
+            ("instant".into(), IcebergTemporalType::Timestamptz),
+        ])
+    );
+}
+
+#[test]
+fn partition_diagnostics_point_to_the_submitted_expression() {
+    let catalog = test_catalog();
+    let check = |sql: &str, offending: &str, message: &str| {
+        let err = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql, "{sql}: {err:?}");
+        assert!(err.message.contains(message), "{sql}: {err:?}");
+        let start = sql.rfind(offending).unwrap();
+        assert_eq!(
+            err.span,
+            Some(SourceSpan {
+                start,
+                end: start + offending.len()
+            }),
+            "{sql}: {err:?}"
+        );
+    };
+    let create = |expr: &str| {
+        format!(
+            "CREATE TABLE t (id INT, name VARCHAR, d DATE, f FLOAT, b BOOLEAN) USING ICEBERG /* 雪 */\nPARTITIONED BY ({expr})"
+        )
+    };
+    check(
+        "CREATE TABLE t (d DATE, d_month INT) USING ICEBERG PARTITIONED BY (month(d))",
+        "month(d)",
+        "field 'd_month' conflicts with a schema column",
+    );
+    check(
+        "CREATE TABLE t USING ICEBERG PARTITIONED BY (clock TIME) AS SELECT 'noon' AS clock",
+        "TIME",
+        "Conflicting type for partition column 'clock'",
+    );
+    check(
+        r#"CREATE TABLE t USING ICEBERG PARTITIONED BY ("Clock" TIME, clock BIGINT) AS SELECT CAST(1 AS BIGINT) AS "Clock""#,
+        "clock",
+        "Duplicate partition column 'Clock'",
+    );
+    check(
+        r#"CREATE TABLE t ("Clock" TIME) USING ICEBERG PARTITIONED BY ("Clock" TIME, clock TIME NOT NULL)"#,
+        "clock",
+        "Duplicate partition column 'Clock'",
+    );
+    check(
+        r#"CREATE TABLE t ("Clock" TIME) USING ICEBERG PARTITIONED BY ("Clock" TIME, clock TIME NOT NULL) AS SELECT CAST(1 AS BIGINT) AS "Clock""#,
+        "clock",
+        "Duplicate partition column 'Clock'",
+    );
+    for sql in [
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY (id INT, ID INT)",
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY (id INT, ID INT) AS SELECT 1 AS id",
+        "CREATE TABLE t USING ICEBERG PARTITIONED BY (id BIGINT, ID BIGINT) AS SELECT 1 AS id",
+    ] {
+        check(sql, "ID", "Duplicate partition column 'id'");
+    }
+    for sql in [
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY ()",
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY () WITH (partition_by = id)",
+    ] {
+        check(
+            sql,
+            "()",
+            "PARTITIONED BY requires at least one partition field",
+        );
+    }
+    check(
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY (id) WITH (partition_by = id)",
+        "partition_by = id",
+        "Duplicate CREATE TABLE option 'partition_by'",
+    );
+    check(
+        "CREATE TABLE t (id INT) USING ICEBERG WITH (partition_by = id) PARTITIONED BY (id)",
+        "(id)",
+        "Duplicate CREATE TABLE option 'partition_by'",
+    );
+    for (declared, partition) in [("BIGINT", "TIME"), ("TIMESTAMP", "TIMESTAMPTZ")] {
+        check(
+            &format!("CREATE TABLE t (x {declared}) USING ICEBERG PARTITIONED BY (x {partition})"),
+            partition,
+            "Conflicting type for partition column 'x'",
+        );
+    }
+    for expr in [
+        "month()",
+        "month(id, d)",
+        "day()",
+        "day(d, d)",
+        "bucket(id)",
+        "bucket(16, id, d)",
+        "truncate(name)",
+        "truncate(2, name, name)",
+        "bucket()",
+        "truncate()",
+    ] {
+        check(&create(expr), expr, "argument");
+    }
+    for expr in [
+        "month(name)",
+        "day(id)",
+        "bucket(4, f)",
+        "bucket(4, b)",
+        "truncate(4, f)",
+        "truncate(4, d)",
+        "truncate(4, b)",
+    ] {
+        check(&create(expr), expr, "does not support");
+    }
+    for func in ["bucket", "truncate"] {
+        for param in [
+            "0",
+            "-4",
+            "'abc'",
+            "1.5",
+            "999999999999",
+            "2147483648",
+            "1 + 1",
+            "name",
+        ] {
+            check(
+                &create(&format!("{func}({param}, id)")),
+                param,
+                "positive 32-bit integer",
+            );
+        }
+    }
+    for expr in [
+        "missing_col",
+        "bucket(4, missing_col)",
+        "month(missing_col)",
+    ] {
+        check(&create(expr), "missing_col", "not found in table schema");
+        check(
+            &format!(
+                "CREATE TABLE t USING ICEBERG PARTITIONED BY ({expr}) AS SELECT o_orderkey FROM orders"
+            ),
+            "missing_col",
+            "not found in query output schema",
+        );
+    }
+    check(
+        r#"CREATE TABLE t (a INT) PARTITIONED BY ("Missing")"#,
+        r#""Missing""#,
+        "table schema [a]",
+    );
+    check(
+        "CREATE TABLE t USING PARQUET PARTITIONED BY (bucket(4, id)) AS SELECT 1 AS id",
+        "bucket(4, id)",
+        "require USING ICEBERG",
+    );
+    check(
+        "CREATE TABLE t USING PARQUET PARTITIONED BY (region, bucket(4, id)) AS SELECT 'a' AS region, 1 AS id",
+        "bucket(4, id)",
+        "require USING ICEBERG",
+    );
+    for parts in ["v", "v, bucket(4, id)", "bucket(4, id), v"] {
+        check(
+            &format!("CREATE TABLE t (id INT, v VARIANT) USING ICEBERG PARTITIONED BY ({parts})"),
+            "v",
+            "does not support",
+        );
+    }
+    for clause in [
+        "PARTITIONED BY 'missing'",
+        "WITH (partition_by='id, missing')",
+        "WITH (partition_by=('id', 'missing'))",
+        "WITH (partition_by='雪,  missing  , id')",
+        "WITH (partition_by=N'a''b, missing')",
+        r"WITH (partition_by=E'\u96EA,\tmissing')",
+    ] {
+        check(
+            &format!(r#"CREATE TABLE t (id INT, "雪" INT, "a'b" INT) USING ICEBERG {clause}"#),
+            "missing",
+            "not found in table schema",
+        );
+    }
 }
 
 #[test]
@@ -1322,6 +1530,29 @@ fn test_read_only_guardrail_rejects_etl_writes() {
         assert!(
             res.is_err(),
             "Expected validate_read_only_sql to REJECT: {bad}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_transform_and_empty_partition_options_are_rejected() {
+    let cat = test_catalog();
+    let dup = "CREATE TABLE t (id BIGINT) LOCATION '/tmp/t' USING ICEBERG \
+               PARTITIONED BY (bucket(8, id), bucket(8, id))";
+    let err = sql_to_plan(dup, &cat).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Duplicate Iceberg partition field"),
+        "unexpected error: {err}"
+    );
+    for empty in [
+        "CREATE TABLE t (id BIGINT) LOCATION '/tmp/t' USING ICEBERG WITH (partition_by = ())",
+        "CREATE TABLE t (id BIGINT) LOCATION '/tmp/t' USING ICEBERG WITH (partition_by = '')",
+        "CREATE TABLE t (id BIGINT) LOCATION '/tmp/t' USING ICEBERG WITH (partition_by = ' , ')",
+    ] {
+        assert!(
+            sql_to_plan(empty, &cat).is_err(),
+            "expected empty partition declaration to fail: {empty}"
         );
     }
 }

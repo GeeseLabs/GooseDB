@@ -12,16 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
+use chrono::Timelike;
 use goose_ir::DataType;
 use goose_ir::Field;
+use goose_ir::PartitionConfig;
+use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_ir::plan::IcebergTemporalType;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -43,9 +48,55 @@ pub struct IcebergField {
     pub write_default: Option<serde_json::Value>,
 }
 
+pub(super) fn temporal_columns(fields: &[IcebergField]) -> BTreeMap<String, IcebergTemporalType> {
+    fields
+        .iter()
+        .filter_map(|field| field.temporal_type().map(|ty| (field.name.clone(), ty)))
+        .collect()
+}
+
+/// Nested fields read as Variant, whose primitive encoding cannot retain their field IDs.
+pub(super) fn reject_nested_fields(fields: &[IcebergField]) -> exn::Result<(), IoError> {
+    if let Some(field) = fields.iter().find(|f| f.primitive_type().is_none()) {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Cannot write nested Iceberg column '{}' as Variant",
+            field.name
+        )));
+    }
+    Ok(())
+}
+
 impl IcebergField {
     pub fn primitive_type(&self) -> Option<&str> {
         self.field_type.as_str()
+    }
+
+    pub(super) fn temporal_type(&self) -> Option<IcebergTemporalType> {
+        IcebergTemporalType::parse(self.primitive_type()?)
+    }
+
+    /// Decode an initial or write default before losing the distinction between time and long.
+    pub fn parse_default(&self, value: &serde_json::Value) -> exn::Result<ScalarValue, IoError> {
+        if self.primitive_type() == Some("time") && !value.is_null() {
+            let invalid =
+                || IoError::data_corruption(format!("Invalid Iceberg time default {value}"));
+            let micros = if let Some(text) = value.as_str() {
+                let time = chrono::NaiveTime::parse_from_str(text, "%H:%M:%S%.f")
+                    .map_err(|_| invalid())?;
+                let nanos = time.nanosecond();
+                if nanos >= 1_000_000_000 || !nanos.is_multiple_of(1_000) {
+                    return Err(invalid().into());
+                }
+                i64::from(time.num_seconds_from_midnight()) * 1_000_000 + i64::from(nanos / 1_000)
+            } else {
+                value
+                    .as_i64()
+                    .filter(|v| (0..super::partition::MICROS_PER_DAY).contains(v))
+                    .ok_or_else(invalid)?
+            };
+            return Ok(ScalarValue::Int64(micros));
+        }
+        parse_iceberg_default_value(value, &iceberg_type_to_ir(&self.field_type)?)
     }
 }
 
@@ -65,10 +116,63 @@ fn default_struct_type() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct PartitionField {
-    pub source_id: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_ids: Option<Vec<i32>>,
     pub field_id: i32,
     pub name: String,
     pub transform: String,
+}
+
+impl PartitionField {
+    /// Only single-source transforms can be projected onto a source column.
+    pub(super) fn single_source_id(&self) -> Option<i32> {
+        self.source_id.filter(|_| self.source_ids.is_none())
+    }
+
+    pub(super) fn source<'a>(&self, sources: &'a [IcebergField]) -> Option<&'a IcebergField> {
+        let id = self.single_source_id()?;
+        sources.iter().find(|field| field.id == id)
+    }
+
+    pub(super) fn resolve<'a>(
+        &self,
+        sources: &'a [IcebergField],
+    ) -> Option<(&'a IcebergField, PartitionTransform, DataType)> {
+        let source = self.source(sources)?;
+        let transform = PartitionTransform::parse(&self.transform)?;
+        if source.primitive_type() == Some("time")
+            && matches!(transform, PartitionTransform::Truncate(_))
+        {
+            return None;
+        }
+        let result = transform
+            .result_type(&iceberg_type_to_ir(&source.field_type).ok()?)
+            .ok()?;
+        Some((source, transform, result))
+    }
+}
+
+/// V1 assigns partition field IDs by position, starting at 1000. Both table
+/// metadata and manifest headers may omit these IDs.
+fn fill_legacy_partition_field_ids(fields: &mut serde_json::Value) {
+    if let Some(items) = fields.as_array_mut() {
+        for (index, item) in items.iter_mut().enumerate() {
+            if let Some(field) = item.as_object_mut() {
+                field
+                    .entry("field-id")
+                    .or_insert_with(|| (1000 + index).into());
+            }
+        }
+    }
+}
+
+pub(super) fn legacy_partition_fields(
+    mut fields: serde_json::Value,
+) -> serde_json::Result<Vec<PartitionField>> {
+    fill_legacy_partition_field_ids(&mut fields);
+    serde_json::from_value(fields)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +180,37 @@ pub struct PartitionField {
 pub struct PartitionSpec {
     pub spec_id: i32,
     pub fields: Vec<PartitionField>,
+}
+
+impl PartitionSpec {
+    /// An empty spec is writable. A spec with even one unknown field is read-only.
+    pub(super) fn write_fields(&self, sources: &[IcebergField]) -> Option<Vec<PartitionConfig>> {
+        self.fields
+            .iter()
+            .map(|field| {
+                let (source, transform, _) = field.resolve(sources)?;
+                Some(PartitionConfig {
+                    source_col: source.name.clone(),
+                    partition_field_name: field.name.clone(),
+                    transform,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn validate_for_write(&self, schema: &IcebergSchema) -> exn::Result<(), IoError> {
+        if let Some(field) = self
+            .fields
+            .iter()
+            .find(|field| field.resolve(&schema.fields).is_none())
+        {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Cannot write unsupported Iceberg partition spec {} (field '{}', transform '{}')",
+                self.spec_id, field.name, field.transform
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +438,27 @@ pub(super) fn validate_iceberg_write_options(
 }
 
 impl IcebergTableMetadata {
+    /// A removed spec can hold the highest ID ever assigned to a partition field.
+    pub(super) fn last_partition_id(&self) -> exn::Result<i32, IoError> {
+        let recorded = self
+            .extra
+            .get("last-partition-id")
+            .map(|value| {
+                value
+                    .as_i64()
+                    .and_then(|id| i32::try_from(id).ok())
+                    .ok_or_else(|| IoError::data_corruption("Invalid Iceberg last-partition-id"))
+            })
+            .transpose()?
+            .unwrap_or(999);
+        Ok(self
+            .partition_specs
+            .iter()
+            .flat_map(|spec| &spec.fields)
+            .map(|field| field.field_id)
+            .fold(recorded.max(999), i32::max))
+    }
+
     /// The file format of new data files, from `write.format.default`.
     pub fn write_data_format(&self) -> exn::Result<IcebergDataFormat, IoError> {
         Ok(IcebergDataFormat::from_table_properties(&self.properties))
@@ -390,16 +546,24 @@ impl IcebergTableMetadata {
     fn parse_and_validate(raw: &str, label: &str) -> exn::Result<Self, IoError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "kebab-case")]
-        struct V2SpecPresence {
+        struct MetadataHeader {
+            format_version: i32,
             default_spec_id: Option<i32>,
             partition_specs: Option<serde::de::IgnoredAny>,
         }
 
-        let metadata: Self = serde_json::from_str(raw).map_err(|e| {
+        let invalid = |e: serde_json::Error| {
             IoError::data_corruption(format!(
                 "Failed to parse Iceberg TableMetadata {label}: {e}"
             ))
-        })?;
+        };
+        let header: MetadataHeader = serde_json::from_str(raw).map_err(invalid)?;
+        let metadata: Self = if header.format_version == 1 {
+            Self::parse_v1(raw)
+        } else {
+            serde_json::from_str(raw)
+        }
+        .map_err(invalid)?;
         if !(1..=3).contains(&metadata.format_version) {
             return Err(exn::Exn::new(IoError::data_corruption(format!(
                 "Unsupported Iceberg format version {}",
@@ -407,31 +571,63 @@ impl IcebergTableMetadata {
             ))));
         }
         if metadata.format_version >= 2 {
-            let presence: V2SpecPresence = serde_json::from_str(raw).map_err(|e| {
-                IoError::data_corruption(format!(
-                    "Failed to parse Iceberg TableMetadata {label}: {e}",
-                ))
-            })?;
-            if presence.default_spec_id.is_none() {
+            if header.default_spec_id.is_none() {
                 return Err(exn::Exn::new(IoError::data_corruption(format!(
                     "Iceberg v{} TableMetadata is missing required field 'default-spec-id'",
                     metadata.format_version
                 ))));
             }
-            if presence.partition_specs.is_none() {
+            if header.partition_specs.is_none() {
                 return Err(exn::Exn::new(IoError::data_corruption(format!(
                     "Iceberg v{} TableMetadata is missing required field 'partition-specs'",
                     metadata.format_version
                 ))));
             }
-            let _ = metadata.active_partition_spec()?;
         }
+        let _ = metadata.active_partition_spec()?;
         if metadata.next_row_id.is_some_and(|id| id < 0)
             || (metadata.format_version == 3 && metadata.next_row_id.is_none())
         {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "Invalid or missing Iceberg next-row-id",
             )));
+        }
+        Ok(metadata)
+    }
+
+    fn parse_v1(raw: &str) -> serde_json::Result<Self> {
+        let mut object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw)?;
+        // A v1 table without a UUID can be read but cannot supply a bound write target.
+        object.entry("table-uuid").or_insert_with(|| "".into());
+        if !object.contains_key("schemas")
+            && let Some(mut schema) = object.remove("schema")
+            && let Some(fields) = schema.as_object_mut()
+        {
+            let id = fields
+                .entry("schema-id")
+                .or_insert_with(|| 0.into())
+                .clone();
+            object.entry("current-schema-id").or_insert(id);
+            object.insert("schemas".into(), serde_json::Value::Array(vec![schema]));
+        }
+        if let Some(specs) = object
+            .get_mut("partition-specs")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for spec in specs {
+                if let Some(fields) = spec.as_object_mut().and_then(|s| s.get_mut("fields")) {
+                    fill_legacy_partition_field_ids(fields);
+                }
+            }
+        }
+        let mut metadata: Self = serde_json::from_value(serde_json::Value::Object(object))?;
+        if let Some(fields) = metadata.extra.remove("partition-spec")
+            && metadata.partition_specs.is_empty()
+        {
+            metadata.partition_specs.push(PartitionSpec {
+                spec_id: metadata.default_spec_id,
+                fields: legacy_partition_fields(fields)?,
+            });
         }
         Ok(metadata)
     }
@@ -839,7 +1035,7 @@ pub fn iceberg_type_to_ir(t: &serde_json::Value) -> exn::Result<DataType, IoErro
     match s.to_ascii_lowercase().as_str() {
         "boolean" => Ok(DataType::Boolean),
         "int" => Ok(DataType::Int32),
-        "long" => Ok(DataType::Int64),
+        "long" | "time" => Ok(DataType::Int64),
         "float" => Ok(DataType::Float32),
         "double" => Ok(DataType::Float64),
         "string" => Ok(DataType::Utf8),

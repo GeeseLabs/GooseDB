@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Write;
 use std::io::BufReader;
 use std::path::Path;
 
 use goose_ir::DataType;
+use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 
 use super::avro::AvroCodec;
@@ -25,8 +29,11 @@ use super::avro::AvroSchema;
 use super::avro::AvroValue;
 use super::avro::AvroWriter;
 use crate::error::IoError;
+use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::metadata::PartitionField;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::legacy_partition_fields;
 
 #[derive(Debug, Clone)]
 pub struct PartitionFieldSummary {
@@ -195,10 +202,33 @@ fn manifest_list_avro_schema(format_version: u8) -> AvroSchema {
     AvroSchema::parse_str(&raw).expect("valid manifest list Avro schema")
 }
 
-fn partition_field_avro_type_json(
-    pf: &crate::iceberg::metadata::PartitionField,
-    ice_schema: &IcebergSchema,
-) -> String {
+/// A manifest carries the schema that was current when it was written. Rewrites
+/// must encode and compare all tuples in the result type of the destination spec.
+pub(super) fn normalize_partition_value<'a>(
+    value: &'a ScalarValue,
+    target: &DataType,
+) -> exn::Result<Cow<'a, ScalarValue>, IoError> {
+    if value.data_type() == *target {
+        return Ok(Cow::Borrowed(value));
+    }
+    Ok(Cow::Owned(match (value, target) {
+        (ScalarValue::Int32(n), DataType::Int64) => ScalarValue::Int64(i64::from(*n)),
+        (ScalarValue::Float32(n), DataType::Float64) => ScalarValue::Float64(f64::from(*n)),
+        (ScalarValue::Decimal128(n, p, s), DataType::Decimal(precision, scale))
+            if s == scale && p <= precision =>
+        {
+            goose_ir::decimal::checked(*n, *precision, *scale).map_err(IoError::from)?
+        }
+        (ScalarValue::Int32(days), DataType::Date32) => ScalarValue::Date32(*days),
+        (ScalarValue::Date32(days), DataType::Int32) => ScalarValue::Int32(*days),
+        _ => exn::bail!(IoError::data_corruption(format!(
+            "Cannot promote Iceberg partition value from {} to {target}",
+            value.data_type()
+        ))),
+    }))
+}
+
+fn partition_field_avro_type_json(pf: &PartitionField, ice_schema: &IcebergSchema) -> String {
     let tr = pf.transform.to_ascii_lowercase();
     if tr == "year" || tr == "month" || tr == "hour" || tr.starts_with("bucket[") {
         return r#""int""#.to_string();
@@ -206,7 +236,7 @@ fn partition_field_avro_type_json(
     if tr == "day" {
         return r#"{"type": "int", "logicalType": "date"}"#.to_string();
     }
-    if let Some(f) = ice_schema.fields.iter().find(|f| f.id == pf.source_id)
+    if let Some(f) = pf.source(&ice_schema.fields)
         && let Some(pt) = f.primitive_type()
     {
         if let Ok(DataType::Decimal(p, s)) =
@@ -220,6 +250,7 @@ fn partition_field_avro_type_json(
             "int" => r#""int""#,
             "date" => r#"{"type": "int", "logicalType": "date"}"#,
             "long" => r#""long""#,
+            "time" => r#"{"type": "long", "logicalType": "time-micros"}"#,
             "timestamp" => {
                 r#"{"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": false}"#
             }
@@ -236,26 +267,55 @@ fn partition_field_avro_type_json(
     r#""string""#.to_string()
 }
 
+/// Reserve all logical names first so an escaped name cannot shadow a legal field.
+fn partition_avro_names(fields: &[PartitionField]) -> Vec<String> {
+    let mut used: HashSet<_> = fields.iter().map(|f| f.name.clone()).collect();
+    fields
+        .iter()
+        .map(|field| {
+            let mut name = String::new();
+            for ch in field.name.chars() {
+                if name.is_empty() && ch.is_ascii_digit() {
+                    name.push('_');
+                }
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    name.push(ch);
+                } else {
+                    write!(name, "_x{:02X}", u32::from(ch)).unwrap();
+                }
+            }
+            if name.is_empty() {
+                name.push('_');
+            }
+            if name != field.name && !used.insert(name.clone()) {
+                write!(name, "_{}", field.field_id.unsigned_abs()).unwrap();
+                while !used.insert(name.clone()) {
+                    name.push('_');
+                }
+            }
+            name
+        })
+        .collect()
+}
+
 fn manifest_entry_avro_schema(
     ice_schema: &IcebergSchema,
-    part_spec: Option<&PartitionSpec>,
+    fields: &[PartitionField],
+    names: &[String],
     format_version: u8,
 ) -> exn::Result<AvroSchema, IoError> {
-    let part_fields_json: Vec<String> = part_spec
-        .map(|ps| {
-            ps.fields
-                .iter()
-                .map(|pf| {
-                    let avro_t = partition_field_avro_type_json(pf, ice_schema);
-                    format!(
-                        r#"{{"name": {}, "field-id": {}, "type": ["null", {avro_t}], "default": null}}"#,
-                        serde_json::Value::String(pf.name.clone()),
-                        pf.field_id
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let part_fields_json: Vec<String> = fields.iter().zip(names).map(|(pf, name)| {
+        let avro_t = partition_field_avro_type_json(pf, ice_schema);
+        let original = if *name == pf.name {
+            String::new()
+        } else {
+            format!(r#""iceberg-field-name": {}, "#, serde_json::Value::String(pf.name.clone()))
+        };
+        format!(
+            r#"{{"name": "{name}", {original}"field-id": {}, "type": ["null", {avro_t}], "default": null}}"#,
+            pf.field_id
+        )
+    }).collect();
 
     let v3_df_fields = if format_version >= 3 {
         r#",
@@ -388,6 +448,15 @@ pub fn write_manifest_list_to_bytes(
             )
         });
 
+        if e.added_files_count < 0
+            || e.existing_files_count < 0
+            || e.deleted_files_count < 0
+            || e.deleted_rows_count < 0
+        {
+            exn::bail!(IoError::data_corruption(
+                "Unresolved negative manifest count in output manifest list"
+            ));
+        }
         let mut fields = vec![
             (
                 "manifest_path".into(),
@@ -528,7 +597,7 @@ fn parse_manifest_list_reader<R: std::io::Read>(
             deleted_files_count: get_i32(&map, "deleted_files_count").unwrap_or(-1),
             added_rows_count: get_i64(&map, "added_rows_count"),
             existing_rows_count: get_i64(&map, "existing_rows_count"),
-            deleted_rows_count: get_i64(&map, "deleted_rows_count").unwrap_or(0),
+            deleted_rows_count: get_i64(&map, "deleted_rows_count").unwrap_or(-1),
             partitions,
             first_row_id: get_i64(&map, "first_row_id"),
         });
@@ -568,12 +637,16 @@ pub fn write_manifest_file_to_bytes(
     entries: &[ManifestEntry],
     format_version: u8,
 ) -> exn::Result<Vec<u8>, IoError> {
-    let schema = manifest_entry_avro_schema(ice_schema, part_spec, format_version)?;
-    let mut writer = AvroWriter::with_codec(&schema, AvroCodec::Deflate);
-
     let fields = part_spec
         .map(|spec| spec.fields.as_slice())
         .unwrap_or_default();
+    let names = partition_avro_names(fields);
+    let result_types: Vec<_> = fields
+        .iter()
+        .map(|field| field.resolve(&ice_schema.fields).map(|(_, _, ty)| ty))
+        .collect();
+    let schema = manifest_entry_avro_schema(ice_schema, fields, &names, format_version)?;
+    let mut writer = AvroWriter::with_codec(&schema, AvroCodec::Deflate);
     let content = if entries
         .first()
         .is_some_and(|entry| entry.data_file.content != 0)
@@ -604,16 +677,39 @@ pub fn write_manifest_file_to_bytes(
     }
 
     for entry in entries {
-        let mut part_rec_fields = Vec::new();
-        if let Some(ps) = part_spec {
-            for pf in &ps.fields {
-                let sv = entry
-                    .data_file
-                    .partition
-                    .get(&pf.name)
-                    .and_then(|v| v.as_ref());
-                part_rec_fields.push((pf.name.clone(), avro_opt(sv, scalar_to_avro)));
+        if entry.data_file.partition.len() != fields.len() {
+            for pf in fields {
+                if !entry.data_file.partition.contains_key(&pf.name) {
+                    exn::bail!(IoError::invalid_sql(format!(
+                        "Missing Iceberg partition value for field '{}'",
+                        pf.name
+                    )));
+                }
             }
+            exn::bail!(IoError::invalid_sql(format!(
+                "Unexpected Iceberg partition values: expected {} fields, got {}",
+                fields.len(),
+                entry.data_file.partition.len()
+            )));
+        }
+        let mut part_rec_fields = Vec::with_capacity(fields.len());
+        for ((pf, name), ty) in fields.iter().zip(&names).zip(&result_types) {
+            let Some(raw) = entry.data_file.partition.get(&pf.name) else {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Missing Iceberg partition value for field '{}'",
+                    pf.name
+                )));
+            };
+            let sv = raw.as_ref().filter(|v| !v.is_null());
+            let value = match (sv, ty) {
+                (Some(value), Some(target)) => Some(normalize_partition_value(value, target)?),
+                (Some(_), None) => exn::bail!(IoError::invalid_sql(format!(
+                    "Cannot write unsupported Iceberg partition field '{}'",
+                    pf.name
+                ))),
+                (None, _) => None,
+            };
+            part_rec_fields.push((name.clone(), avro_opt(value.as_deref(), scalar_to_avro)));
         }
 
         let col_sizes_val = encode_i64_map_opt(&entry.data_file.column_sizes);
@@ -907,23 +1003,48 @@ fn parse_manifest_file_reader<R: std::io::Read>(
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
     let reader = AvroReader::new(reader)
         .map_err(|e| IoError::data_corruption(format!("Failed to parse manifest {label}: {e}")))?;
-    let mut decimal_partitions = HashMap::new();
-    if let (Some(schema), Some(spec)) = (
-        reader.user_metadata().get("schema"),
-        reader.user_metadata().get("partition-spec"),
-    ) {
-        let schema: IcebergSchema =
-            serde_json::from_slice(schema).map_err(|e| IoError::data_corruption(e.to_string()))?;
-        let fields: Vec<crate::iceberg::metadata::PartitionField> =
-            serde_json::from_slice(spec).map_err(|e| IoError::data_corruption(e.to_string()))?;
+    let mut partition_fields = HashMap::new();
+    if let Some(spec) = reader.user_metadata().get("partition-spec") {
+        // V1 manifest schemas can omit the schema ID.
+        #[derive(serde::Deserialize)]
+        struct ManifestSchema {
+            fields: Vec<IcebergField>,
+        }
+        let schema: Option<ManifestSchema> = reader
+            .user_metadata()
+            .get("schema")
+            .map(|raw| serde_json::from_slice(raw))
+            .transpose()
+            .map_err(|e| IoError::data_corruption(e.to_string()))?;
+        let fields: Vec<PartitionField> = if reader
+            .user_metadata()
+            .get("format-version")
+            .is_none_or(|version| version.as_slice() == b"1")
+        {
+            serde_json::from_slice(spec).and_then(legacy_partition_fields)
+        } else {
+            serde_json::from_slice(spec)
+        }
+        .map_err(|e| IoError::data_corruption(e.to_string()))?;
+        let avro_names: HashMap<_, _> = reader
+            .record_fields(&["data_file", "partition"])
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|f| Some((f.field_id?, &f.name)))
+            .collect();
         for field in fields {
-            if (field.transform == "identity" || field.transform.starts_with("truncate["))
-                && let Some(source) = schema.fields.iter().find(|s| s.id == field.source_id)
-                && let Ok(DataType::Decimal(p, s)) =
-                    crate::iceberg::metadata::iceberg_type_to_ir(&source.field_type)
-            {
-                decimal_partitions.insert(field.name, (p, s));
-            }
+            let transform = field
+                .single_source_id()
+                .and_then(|_| PartitionTransform::parse(&field.transform));
+            let result_type = schema
+                .as_ref()
+                .and_then(|s| field.resolve(&s.fields))
+                .map(|(_, _, ty)| ty);
+            let name = avro_names
+                .get(&field.field_id)
+                .copied()
+                .unwrap_or(&field.name);
+            partition_fields.insert(name.clone(), (field.name, transform, result_type));
         }
     }
     let mut out = Vec::new();
@@ -954,29 +1075,50 @@ fn parse_manifest_file_reader<R: std::io::Read>(
         let first_row_id = get_i64(&df_map, "first_row_id").or(legacy_first_row_id);
 
         let mut partition = HashMap::new();
-        if let Some(p_val) = df_map.get("partition")
-            && let AvroValue::Record(p_fields) = unwrap_union(p_val)
-        {
+        if let Some(p_val) = df_map.get("partition") {
+            let p_fields = match unwrap_union(p_val) {
+                AvroValue::Record(fields) => fields.as_slice(),
+                AvroValue::Null => &[],
+                _ => exn::bail!(IoError::data_corruption("Invalid Iceberg partition record")),
+            };
             for (k, v) in p_fields {
-                let v = unwrap_union(v);
-                let value = match v {
-                    AvroValue::Decimal(bytes) => {
-                        let (p, s) = decimal_partitions.get(k).ok_or_else(|| {
-                            IoError::data_corruption("Missing decimal partition type")
-                        })?;
-                        Some(
+                let field = partition_fields.get(k);
+                let name = field.map_or(k, |(name, _, _)| name);
+                let value = match unwrap_union(v) {
+                    AvroValue::Null => None,
+                    // Both Avro int and date encode days from the epoch. Normalize before
+                    // summary computation, partition pruning and delete indexing.
+                    AvroValue::Int(days)
+                        if matches!(field, Some((_, Some(PartitionTransform::Day), _))) =>
+                    {
+                        Some(ScalarValue::Date32(*days))
+                    }
+                    AvroValue::Decimal(bytes) => match field {
+                        Some((_, _, Some(DataType::Decimal(p, s)))) => Some(
                             goose_ir::decimal::checked(
                                 goose_ir::decimal::from_be_bytes(bytes).map_err(IoError::from)?,
                                 *p,
                                 *s,
                             )
                             .map_err(IoError::from)?,
-                        )
-                    }
-                    other => avro_to_scalar(other),
+                        ),
+                        // Keep opaque partition keys comparable for deletes. Unknown
+                        // transforms cannot supply a source type for pruning.
+                        Some((_, None, _)) => Some(ScalarValue::Binary(bytes.clone())),
+                        _ => {
+                            exn::bail!(IoError::data_corruption("Missing decimal partition type"))
+                        }
+                    },
+                    other => Some(avro_to_scalar(other).ok_or_else(|| {
+                        IoError::data_corruption(format!(
+                            "Unsupported Avro value for Iceberg partition field '{name}'"
+                        ))
+                    })?),
                 };
-                if value.is_some() || matches!(v, AvroValue::Null) {
-                    partition.insert(k.clone(), value);
+                if partition.insert(name.clone(), value).is_some() {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Duplicate Iceberg partition field '{name}'"
+                    )));
                 }
             }
         }
@@ -1220,19 +1362,16 @@ fn scalar_to_avro(sv: &ScalarValue) -> AvroValue {
 
 fn avro_to_scalar(val: &AvroValue) -> Option<ScalarValue> {
     match val {
-        AvroValue::Null => None,
         AvroValue::Boolean(b) => Some(ScalarValue::Boolean(*b)),
         AvroValue::Int(i) => Some(ScalarValue::Int32(*i)),
         AvroValue::Date(i) => Some(ScalarValue::Date32(*i)),
         AvroValue::Long(l) => Some(ScalarValue::Int64(*l)),
         AvroValue::TimestampMicros(l) => Some(ScalarValue::TimestampMicros(*l)),
-        AvroValue::TimestampMillis(l) => {
-            Some(ScalarValue::TimestampMicros(l.saturating_mul(1_000)))
-        }
+        AvroValue::TimestampMillis(l) => Some(ScalarValue::TimestampMicros(l.checked_mul(1_000)?)),
         AvroValue::Float(f) => Some(ScalarValue::Float32(*f)),
         AvroValue::Double(d) => Some(ScalarValue::Float64(*d)),
         AvroValue::String(s) => Some(ScalarValue::Utf8(s.clone())),
-        AvroValue::Bytes(b) => Some(ScalarValue::Binary(b.clone())),
+        AvroValue::Bytes(b) | AvroValue::Fixed(_, b) => Some(ScalarValue::Binary(b.clone())),
         _ => None,
     }
 }
@@ -1287,8 +1426,161 @@ fn get_i64(map: &HashMap<&str, &AvroValue>, key: &str) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod lineage_tests {
+mod tests {
     use super::*;
+    use crate::iceberg::reader::TrackedFile;
+    use crate::iceberg::reader::eq_delete_applies;
+
+    #[test]
+    fn fixed_keys_scope_equality_deletes_under_an_unknown_transform() {
+        let spec: PartitionSpec = serde_json::from_value(serde_json::json!({
+            "spec-id": 5,
+            "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "key", "transform": "unknown[2]"}
+            ]
+        }))
+        .unwrap();
+        let schema = AvroSchema::parse_str(
+            r#"{"name":"entry","type":"record","fields":[
+                {"name":"data_file","type":{"name":"file","type":"record","fields":[
+                    {"name":"file_path","type":"string"},
+                    {"name":"content","type":"int"},
+                    {"name":"partition","type":{"name":"part","type":"record","fields":[
+                        {"name":"key","field-id":1000,"type":["null",
+                            {"type":"fixed","name":"token","size":2},
+                            {"type":"array","items":"int"}]}
+                    ]}}
+                ]}}
+            ]}"#,
+        )
+        .unwrap();
+        let specs = HashMap::from([(spec.spec_id, spec)]);
+        let decode = |content, key| {
+            let mut writer = AvroWriter::new(&schema);
+            writer.add_user_metadata("format-version".into(), "3");
+            writer.add_user_metadata(
+                "partition-spec".into(),
+                serde_json::to_vec(&specs[&5].fields).unwrap(),
+            );
+            let file = AvroValue::Record(vec![
+                ("file_path".into(), AvroValue::String("file.parquet".into())),
+                ("content".into(), AvroValue::Int(content)),
+                (
+                    "partition".into(),
+                    AvroValue::Record(vec![("key".into(), key)]),
+                ),
+            ]);
+            writer
+                .append_value(AvroValue::Record(vec![("data_file".into(), file)]))
+                .unwrap();
+            let bytes = writer.into_inner().unwrap();
+            parse_manifest_file_reader(bytes.as_slice(), "opaque partition")
+        };
+        let tracked = |content, byte, sequence_number| {
+            let key = AvroValue::Union(1, Box::new(AvroValue::Fixed(2, vec![0, byte])));
+            let entry = decode(content, key).unwrap().pop().unwrap();
+            TrackedFile {
+                file: entry.data_file,
+                spec_id: 5,
+                sequence_number,
+                legacy_mixed_manifest: false,
+            }
+        };
+        let delete = tracked(2, 1, 2);
+        assert_eq!(
+            delete.file.partition["key"],
+            Some(ScalarValue::Binary(vec![0, 1]))
+        );
+        assert!(eq_delete_applies(&delete, &tracked(0, 1, 1), &specs));
+        assert!(!eq_delete_applies(&delete, &tracked(0, 2, 1), &specs));
+
+        let array = AvroValue::Union(2, Box::new(AvroValue::Array(vec![AvroValue::Int(1)])));
+        let error = decode(0, array).unwrap_err();
+        assert!(error.message.contains("partition field 'key'"), "{error}");
+    }
+
+    #[test]
+    fn partition_avro_names_are_valid_and_distinct_even_when_escapes_collide() {
+        let names = [
+            "event date_month",
+            "event_x20date_month",
+            "a-b",
+            "1雪",
+            "_1_x96EA",
+        ];
+        let fields: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| PartitionField {
+                source_id: Some(i as i32 + 1),
+                source_ids: None,
+                field_id: i as i32 + 1000,
+                name: (*name).into(),
+                transform: "month".into(),
+            })
+            .collect();
+        let spec = PartitionSpec { spec_id: 0, fields };
+        let schema = IcebergSchema {
+            schema_id: 0,
+            schema_type: "struct".into(),
+            fields: spec
+                .fields
+                .iter()
+                .map(|f| crate::iceberg::metadata::IcebergField {
+                    id: f.source_id.unwrap(),
+                    name: format!("date_{}", f.source_id.unwrap()),
+                    required: true,
+                    field_type: "date".into(),
+                    initial_default: None,
+                    write_default: None,
+                })
+                .collect(),
+        };
+        let mut data_file = test_data_file();
+        for field in &spec.fields {
+            data_file.partition.insert(
+                field.name.clone(),
+                Some(ScalarValue::Int32(field.source_id.unwrap())),
+            );
+        }
+        let entry = ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file,
+        };
+        let bytes =
+            write_manifest_file_to_bytes(&schema, Some(&spec), std::slice::from_ref(&entry), 2)
+                .unwrap();
+        let reader = AvroReader::new(bytes.as_slice()).unwrap();
+        let physical = reader.record_fields(&["data_file", "partition"]).unwrap();
+        assert_eq!(physical.len(), names.len());
+        let mut used = HashSet::new();
+        for (field, original) in physical.iter().zip(&spec.fields) {
+            assert_eq!(field.field_id, Some(original.field_id));
+            assert!(used.insert(&field.name));
+            assert!(
+                field
+                    .name
+                    .starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+            );
+            assert!(
+                field
+                    .name
+                    .chars()
+                    .all(|c| c == '_' || c.is_ascii_alphanumeric())
+            );
+        }
+        assert_eq!(physical[1].name, "event_x20date_month");
+        let logical: Vec<PartitionField> =
+            serde_json::from_slice(&reader.user_metadata()["partition-spec"]).unwrap();
+        assert!(logical.iter().map(|f| f.name.as_str()).eq(names));
+        let decoded = parse_manifest_file_reader(bytes.as_slice(), "escaped names").unwrap();
+        assert_eq!(decoded[0].data_file.partition, entry.data_file.partition);
+    }
+
     #[test]
     fn optional_v1_manifest_list_counts_distinguish_zero_from_missing() {
         let schema = AvroSchema::parse_str(r#"{"name":"legacy","type":"record","fields":[{"name":"manifest_path","type":"string"},{"name":"added_rows_count","type":["null","long"]}]}"#).unwrap();
@@ -1319,9 +1611,8 @@ mod lineage_tests {
         assert!(entries.iter().all(|m| m.existing_rows_count.is_none()));
     }
 
-    #[test]
-    fn inherited_ids_include_deleted_predecessors_and_skip_already_assigned_files() {
-        let data = DataFileEntry {
+    fn test_data_file() -> DataFileEntry {
+        DataFileEntry {
             content: 0,
             file_path: String::new(),
             file_format: "PARQUET".into(),
@@ -1339,7 +1630,12 @@ mod lineage_tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
-        };
+        }
+    }
+
+    #[test]
+    fn inherited_ids_include_deleted_predecessors_and_skip_already_assigned_files() {
+        let data = test_data_file();
         let mut entries =
             [(2, None), (0, Some(3)), (1, None), (0, None)].map(|(status, first_row_id)| {
                 ManifestEntry {

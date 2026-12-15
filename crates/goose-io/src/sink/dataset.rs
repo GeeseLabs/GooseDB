@@ -112,7 +112,7 @@ fn check_iceberg_directory(
     let location = config.target_location();
     let mut occupied = false;
     crate::location::dataset::visit_directory(&location, &config.credentials, |name, dir| {
-        if !dir || !matches!(name, "metadata" | "data") {
+        if !dir || !matches!(name, "metadata" | "data" | ".goose-compaction") {
             exn::bail!(IoError::cas_conflict(
                 "Cannot overwrite Iceberg directory containing unrelated entries"
             ));

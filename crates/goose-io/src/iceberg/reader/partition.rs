@@ -17,6 +17,7 @@ use std::cmp::Ordering;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::PartitionTransform as Transform;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::types::days_from_civil_wide;
@@ -24,128 +25,100 @@ use goose_vector::DataRange;
 
 use crate::iceberg::manifest::PartitionFieldSummary;
 use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::partition::MICROS_PER_DAY;
+use crate::iceberg::partition::MICROS_PER_HOUR;
+use crate::iceberg::partition::transform_value;
 
-const MICROS_PER_DAY: i64 = 86_400_000_000;
-const MICROS_PER_HOUR: i64 = 3_600_000_000;
-
-#[derive(Clone, Copy)]
-pub(super) enum Transform {
-    Identity,
-    Year,
-    Month,
-    Day,
-    Hour,
-    Bucket(u32),
-    Truncate(u32),
-}
-
-impl Transform {
-    pub(super) fn parse(name: &str) -> Option<Self> {
-        let name = name.to_ascii_lowercase();
-        Some(match name.as_str() {
-            "identity" => Self::Identity,
-            "year" => Self::Year,
-            "month" => Self::Month,
-            "day" => Self::Day,
-            "hour" => Self::Hour,
-            _ => {
-                let (kind, argument) = name.strip_suffix(']')?.split_once('[')?;
-                let width: u32 = argument.parse().ok()?;
-                if width == 0 || width > i32::MAX as u32 {
+fn source_bounds(
+    transform: Transform,
+    min: &ScalarValue,
+    max: &ScalarValue,
+    source: &DataType,
+) -> Option<(ScalarValue, ScalarValue)> {
+    match transform {
+        Transform::Identity => Some((min.cast_to(source).ok()?, max.cast_to(source).ok()?)),
+        Transform::Year | Transform::Month | Transform::Day | Transform::Hour => {
+            let partition_index = |value: &ScalarValue| match value {
+                ScalarValue::Int32(index) | ScalarValue::Date32(index) => Some(*index),
+                _ => None,
+            };
+            let min = partition_index(min)?;
+            let max = partition_index(max)?;
+            if matches!(transform, Transform::Hour) {
+                if *source != DataType::TimestampMicros {
                     return None;
                 }
-                match kind {
-                    "bucket" => Self::Bucket(width),
-                    "truncate" => Self::Truncate(width),
-                    _ => return None,
-                }
+                let start = i64::from(min) * MICROS_PER_HOUR;
+                let end = (i64::from(max) + 1) * MICROS_PER_HOUR - 1;
+                return Some((
+                    ScalarValue::TimestampMicros(start),
+                    ScalarValue::TimestampMicros(end),
+                ));
             }
-        })
-    }
-
-    fn partition_type(self, source: &DataType) -> &DataType {
-        match self {
-            Self::Identity | Self::Truncate(_) => source,
-            _ => &DataType::Int32,
+            let lo = partition_day(transform, min, false)?;
+            let hi = partition_day(transform, max, true)? - 1;
+            match source {
+                DataType::Date32 => Some((
+                    ScalarValue::Date32(i32::try_from(lo).ok()?),
+                    ScalarValue::Date32(i32::try_from(hi).ok()?),
+                )),
+                DataType::TimestampMicros => Some((
+                    ScalarValue::TimestampMicros(lo.checked_mul(MICROS_PER_DAY)?),
+                    ScalarValue::TimestampMicros(
+                        (hi + 1).checked_mul(MICROS_PER_DAY)?.checked_sub(1)?,
+                    ),
+                )),
+                _ => None,
+            }
         }
-    }
-
-    fn source_bounds(
-        self,
-        min: &ScalarValue,
-        max: &ScalarValue,
-        source: &DataType,
-    ) -> Option<(ScalarValue, ScalarValue)> {
-        match self {
-            Self::Identity => Some((min.cast_to(source).ok()?, max.cast_to(source).ok()?)),
-            Self::Year | Self::Month | Self::Day | Self::Hour => {
-                let partition_index = |value: &ScalarValue| match value {
-                    ScalarValue::Int32(index) | ScalarValue::Date32(index) => Some(*index),
-                    _ => None,
-                };
-                let min = partition_index(min)?;
-                let max = partition_index(max)?;
-                if matches!(self, Self::Hour) {
-                    if *source != DataType::TimestampMicros {
-                        return None;
-                    }
-                    let start = i64::from(min) * MICROS_PER_HOUR;
-                    let end = (i64::from(max) + 1) * MICROS_PER_HOUR - 1;
-                    return Some((
-                        ScalarValue::TimestampMicros(start),
-                        ScalarValue::TimestampMicros(end),
-                    ));
-                }
-                let lo = self.partition_day(min, false)?;
-                let hi = self.partition_day(max, true)? - 1;
-                match source {
-                    DataType::Date32 => Some((
-                        ScalarValue::Date32(i32::try_from(lo).ok()?),
-                        ScalarValue::Date32(i32::try_from(hi).ok()?),
-                    )),
-                    DataType::TimestampMicros => Some((
-                        ScalarValue::TimestampMicros(lo.checked_mul(MICROS_PER_DAY)?),
-                        ScalarValue::TimestampMicros(
-                            (hi + 1).checked_mul(MICROS_PER_DAY)?.checked_sub(1)?,
-                        ),
-                    )),
-                    _ => None,
-                }
+        Transform::Truncate(width) => {
+            // Rewriting a manifest can widen wrapped int keys to long. Even a summary
+            // ending above i32::MAX can include one of those ambiguous keys.
+            let int_max = i64::from(i32::MAX);
+            if let (ScalarValue::Int64(lo), ScalarValue::Int64(hi)) = (min, max)
+                && width > 1
+                && *lo <= int_max
+                && *hi > int_max - i64::from(width - 1)
+            {
+                return None;
             }
-            Self::Truncate(width) => Some((min.clone(), truncate_upper(max, width)?)),
-            Self::Bucket(_) => None,
+            Some((min.clone(), truncate_upper(max, width)?))
         }
+        Transform::Bucket(_) => None,
     }
+}
 
-    fn partition_day(self, index: i32, next: bool) -> Option<i64> {
-        let after = i32::from(next);
-        match self {
-            Self::Year if index < 1000 => {
-                // Early writers recorded calendar years in place of offsets. Ambiguous
-                // calendar-year bounds cannot safely constrain the source date.
-                let year = 1970i32.checked_add(index)?.checked_add(after)?;
-                Some(days_from_civil_wide(year, 1, 1))
-            }
-            Self::Month => {
-                let index = index.checked_add(after)?;
-                let year = 1970 + index.div_euclid(12);
-                let month = index.rem_euclid(12) as u32 + 1;
-                Some(days_from_civil_wide(year, month, 1))
-            }
-            Self::Day => Some(i64::from(index) + i64::from(after)),
-            _ => None,
+fn partition_day(transform: Transform, index: i32, next: bool) -> Option<i64> {
+    let after = i32::from(next);
+    match transform {
+        Transform::Year if index < 1000 => {
+            // Early writers recorded calendar years in place of offsets. Ambiguous
+            // calendar-year bounds cannot safely constrain the source date.
+            let year = 1970i32.checked_add(index)?.checked_add(after)?;
+            Some(days_from_civil_wide(year, 1, 1))
         }
+        Transform::Month => {
+            let index = index.checked_add(after)?;
+            let year = 1970 + index.div_euclid(12);
+            let month = index.rem_euclid(12) as u32 + 1;
+            Some(days_from_civil_wide(year, month, 1))
+        }
+        Transform::Day => Some(i64::from(index) + i64::from(after)),
+        _ => None,
     }
 }
 
 fn truncate_upper(value: &ScalarValue, width: u32) -> Option<ScalarValue> {
     let after = width - 1;
     Some(match value {
+        // Adding the width to an int remainder can overflow before the final subtraction.
+        // A rewritten manifest can store the resulting key as a long.
+        ScalarValue::Int32(_) | ScalarValue::Int64(_) if width > i32::MAX as u32 / 2 => {
+            return None;
+        }
         // A producer using fixed-width subtraction can wrap a bucket at the
         // signed minimum. Values close to the maximum are then ambiguous.
-        ScalarValue::Int32(n) if width <= i32::MAX as u32 / 2 => {
-            ScalarValue::Int32(n.checked_add(after as i32)?)
-        }
+        ScalarValue::Int32(n) => ScalarValue::Int32(n.checked_add(after as i32)?),
         ScalarValue::Int64(n) => ScalarValue::Int64(n.checked_add(i64::from(after))?),
         ScalarValue::Decimal128(n, precision, scale) => {
             let high = n.checked_add(i128::from(after))?;
@@ -209,15 +182,19 @@ impl<'a> PartitionPruner<'a> {
         summary: &PartitionFieldSummary,
     ) {
         let source = &self.schema.field(column).data_type;
-        let dt = transform.partition_type(source);
+        let Ok(dt) = transform.result_type(source) else {
+            return;
+        };
         if matches!(source, DataType::Float32 | DataType::Float64)
             && summary.contains_nan != Some(false)
         {
             return;
         }
         if let (Some(min), Some(max)) = (&summary.lower_bound, &summary.upper_bound)
-            && let (Some(min), Some(max)) =
-                (decode_iceberg_bound(min, dt), decode_iceberg_bound(max, dt))
+            && let (Some(min), Some(max)) = (
+                decode_iceberg_bound(min, &dt),
+                decode_iceberg_bound(max, &dt),
+            )
         {
             self.add_bounds(column, transform, min, max, summary.contains_null);
         }
@@ -255,7 +232,7 @@ impl<'a> PartitionPruner<'a> {
             return;
         }
         let dt = &self.schema.field(column).data_type;
-        if let Some((mut lo, mut hi)) = transform.source_bounds(&min, &max, dt) {
+        if let Some((mut lo, mut hi)) = source_bounds(transform, &min, &max, dt) {
             let mut contains_null = contains_null;
             if let Some(range) = &self.ranges[column] {
                 let (existing_lo, existing_hi, existing_null) = range.to_min_max();
@@ -400,20 +377,11 @@ impl ProjectedBounds {
         if value.sql_partial_cmp(literal) != Some(Ordering::Equal) {
             return false;
         }
-        let projected = match (self.transform, &value) {
-            (Transform::Bucket(count), value) if op == BinaryOp::Eq => {
-                let Some(hash) = partition_hash(value) else {
-                    return false;
-                };
-                ScalarValue::Int32(((hash & 0x7fff_ffff) % count) as i32)
-            }
-            (Transform::Truncate(width), ScalarValue::Utf8(s)) => {
-                ScalarValue::Utf8(s.chars().take(width as usize).collect())
-            }
-            (Transform::Truncate(width), ScalarValue::Binary(b)) => {
-                ScalarValue::Binary(b[..b.len().min(width as usize)].to_vec())
-            }
-            _ => return false,
+        if matches!(self.transform, Transform::Bucket(_)) && op != BinaryOp::Eq {
+            return false;
+        }
+        let Ok(projected) = transform_value(self.transform, value.clone()) else {
+            return false;
         };
         let below = projected.sql_partial_cmp(&self.min);
         let above = projected.sql_partial_cmp(&self.max);
@@ -430,57 +398,12 @@ impl ProjectedBounds {
     }
 }
 
-fn partition_hash(value: &ScalarValue) -> Option<u32> {
-    let hash = match value {
-        ScalarValue::Int32(value) | ScalarValue::Date32(value) => {
-            murmur3(&i64::from(*value).to_le_bytes())
-        }
-        ScalarValue::Int64(value) | ScalarValue::TimestampMicros(value) => {
-            murmur3(&value.to_le_bytes())
-        }
-        ScalarValue::Decimal128(value, _, _) => {
-            murmur3(&goose_ir::decimal::minimal_be_bytes(*value))
-        }
-        ScalarValue::Utf8(value) => murmur3(value.as_bytes()),
-        ScalarValue::Binary(value) => murmur3(value),
-        _ => return None,
-    };
-    Some(hash)
-}
-
-fn murmur3(input: &[u8]) -> u32 {
-    fn mix(value: u32) -> u32 {
-        value
-            .wrapping_mul(0xcc9e_2d51)
-            .rotate_left(15)
-            .wrapping_mul(0x1b87_3593)
-    }
-    let (words, tail) = input.as_chunks::<4>();
-    let mut hash = 0u32;
-    for word in words {
-        hash ^= mix(u32::from_le_bytes(*word));
-        hash = hash
-            .rotate_left(13)
-            .wrapping_mul(5)
-            .wrapping_add(0xe654_6b64);
-    }
-    let mut rest = [0; 4];
-    rest[..tail.len()].copy_from_slice(tail);
-    hash ^= mix(u32::from_le_bytes(rest));
-    hash ^= input.len() as u32;
-    hash ^= hash >> 16;
-    hash = hash.wrapping_mul(0x85eb_ca6b);
-    hash ^= hash >> 13;
-    hash = hash.wrapping_mul(0xc2b2_ae35);
-    hash ^ (hash >> 16)
-}
-
 #[cfg(test)]
 mod tests {
     use goose_ir::parse_date32;
-    use goose_ir::types::parse_iso_timestamp_micros;
 
     use super::*;
+    use crate::iceberg::partition::partition_hash;
 
     #[test]
     fn temporal_bounds_prune_manifest_summaries_and_file_partitions() {
@@ -611,28 +534,30 @@ mod tests {
 
     #[test]
     fn numeric_truncate_bounds_cannot_assume_wrapped_keys_are_positive() {
+        let limit = i32::MAX as u32 / 2;
+        for key in [ScalarValue::Int32(0), ScalarValue::Int64(0)] {
+            assert!(truncate_upper(&key, limit).is_some());
+            assert!(truncate_upper(&key, limit + 1).is_none());
+        }
         assert!(truncate_upper(&ScalarValue::Int32(2_147_483_646), 10).is_none());
         assert!(truncate_upper(&ScalarValue::Int64(i64::MAX - 2), 10).is_none());
         assert_eq!(
             truncate_upper(&ScalarValue::Int32(-10), 10),
             Some(ScalarValue::Int32(-1))
         );
-    }
-
-    #[test]
-    fn partition_hash_uses_canonical_bytes() {
-        let day = parse_date32("2017-11-16").unwrap();
-        let time = parse_iso_timestamp_micros("2017-11-16T22:31:08").unwrap();
-        for (value, expected) in [
-            (ScalarValue::Int32(34), 2_017_239_379),
-            (ScalarValue::Int64(34), 2_017_239_379),
-            (ScalarValue::Decimal128(1420, 4, 2), -500_754_589),
-            (ScalarValue::Date32(day), -653_330_422),
-            (ScalarValue::TimestampMicros(time), -2_047_944_441),
-            (ScalarValue::Utf8("iceberg".into()), 1_210_000_089),
-            (ScalarValue::Binary(vec![0, 1, 2, 3]), -188_683_207),
-        ] {
-            assert_eq!(partition_hash(&value), Some(expected as u32), "{value:?}");
-        }
+        let bounds = |lo, hi, width| {
+            source_bounds(
+                Transform::Truncate(width),
+                &ScalarValue::Int64(lo),
+                &ScalarValue::Int64(hi),
+                &DataType::Int64,
+            )
+        };
+        let end = i64::from(i32::MAX);
+        assert!(bounds(end - 8, end - 8, 10).is_none());
+        assert!(bounds(10, end + 10, 10).is_none());
+        assert!(bounds(10, end - 9, 10).is_some());
+        assert!(bounds(end + 1, end + 10, 10).is_some());
+        assert!(bounds(10, end + 10, 1).is_some());
     }
 }

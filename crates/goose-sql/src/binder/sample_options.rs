@@ -61,7 +61,7 @@ impl SampleCall {
                     SqlError::invalid_sql("Expected sample dataset name")
                         .with_span(self.arguments_span)
                 })?;
-                let OptionValue::Scalar(OptionAtom::String(name)) = &arg.value else {
+                let OptionValue::Scalar(OptionAtom::String(name, _)) = &arg.value else {
                     exn::bail!(
                         SqlError::invalid_sql("Expected a string literal for dataset")
                             .with_span(arg.span)
@@ -161,7 +161,7 @@ fn bool_value(value: &OptionValue, key: &str) -> exn::Result<bool, SqlError> {
 }
 fn atom_text<'a>(atom: &'a OptionAtom, key: &str) -> exn::Result<&'a str, SqlError> {
     match atom {
-        OptionAtom::String(s) => Ok(s),
+        OptionAtom::String(s, _) => Ok(s),
         OptionAtom::Identifier(id) => Ok(&id.value),
         _ => Err(SqlError::invalid_sql(format!("Expected a name or string for {key}")).into()),
     }
@@ -190,7 +190,7 @@ fn qualifier_option(value: &OptionValue, key: &str) -> exn::Result<String, SqlEr
 }
 fn parse_tables(value: &OptionValue) -> exn::Result<Vec<String>, SqlError> {
     let mut tables = match value {
-        OptionValue::Scalar(OptionAtom::String(s)) => s
+        OptionValue::Scalar(OptionAtom::String(s, _)) => s
             .split(',')
             .map(|n| scan_component(n.trim(), "table"))
             .collect::<exn::Result<Vec<_>, _>>()?,
@@ -276,7 +276,7 @@ fn parse_load_spec(
                     spec.format = Some(format);
                 }
                 "location" => match value {
-                    OptionValue::Scalar(OptionAtom::String(s)) if !s.trim().is_empty() => {
+                    OptionValue::Scalar(OptionAtom::String(s, _)) if !s.trim().is_empty() => {
                         spec.location = Some(s.clone());
                     }
                     _ => exn::bail!(SqlError::invalid_sql(

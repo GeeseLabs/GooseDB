@@ -232,7 +232,31 @@ impl ControlCatalog {
         table_dir: impl AsRef<Path>,
         snapshot_id: Option<i64>,
     ) -> exn::Result<TableRecord, ControlError> {
-        self.register_iceberg_with_partitions(name, table_dir, snapshot_id, Vec::new())
+        let _context = self.read_session().global_context().enter();
+        self.check_read_location(&table_dir.as_ref().to_string_lossy())?;
+        let name_s = name.into();
+        let dir_path = table_dir.as_ref().to_path_buf();
+        let metadata = metadata_stamp(&dir_path)?;
+        let src = Arc::new(
+            IcebergTableSource::open_location(
+                name_s.clone(),
+                &dir_path.to_string_lossy(),
+                snapshot_id,
+                self.scope_credentials(Default::default()),
+            )
+            .map_err(ControlError::from_io)?,
+        );
+        self.commit_iceberg_source(
+            name_s,
+            dir_path.to_string_lossy().to_string(),
+            snapshot_id,
+            Registration::Iceberg {
+                pinned: snapshot_id,
+                metadata: Some(metadata),
+                credentials: Default::default(),
+            },
+            src,
+        )
     }
 
     /// Registers an Iceberg table from a local path or remote metadata URI (`s3://`, `gs://`,
@@ -263,7 +287,6 @@ impl ControlCatalog {
             .map_err(ControlError::from_io)?,
         );
         let metadata = metadata_stamp_location(location, src.object_store(), &credentials)?;
-        let partition_by = src.partition_columns();
         self.commit_iceberg_source(
             name_s,
             location.to_owned(),
@@ -273,49 +296,20 @@ impl ControlCatalog {
                 metadata,
                 credentials,
             },
-            partition_by,
             src,
         )
     }
 
+    /// The opened table's spec is authoritative, including when a caller supplies
+    /// identity columns from an older registration.
     pub fn register_iceberg_with_partitions(
         &self,
         name: impl Into<String>,
         table_dir: impl AsRef<Path>,
         snapshot_id: Option<i64>,
-        partition_by: Vec<String>,
+        _partition_by: Vec<String>,
     ) -> exn::Result<TableRecord, ControlError> {
-        let _context = self.read_session().global_context().enter();
-        self.check_read_location(&table_dir.as_ref().to_string_lossy())?;
-        let name_s = name.into();
-        let dir_path = table_dir.as_ref().to_path_buf();
-        let metadata = metadata_stamp(&dir_path)?;
-        let src = Arc::new(
-            IcebergTableSource::open_location(
-                name_s.clone(),
-                &dir_path.to_string_lossy(),
-                snapshot_id,
-                self.scope_credentials(Default::default()),
-            )
-            .map_err(ControlError::from_io)?,
-        );
-        let effective_partitions = if partition_by.is_empty() {
-            src.partition_columns()
-        } else {
-            partition_by
-        };
-        self.commit_iceberg_source(
-            name_s,
-            dir_path.to_string_lossy().to_string(),
-            snapshot_id,
-            Registration::Iceberg {
-                pinned: snapshot_id,
-                metadata: Some(metadata),
-                credentials: Default::default(),
-            },
-            effective_partitions,
-            src,
-        )
+        self.register_iceberg(name, table_dir, snapshot_id)
     }
 
     fn commit_iceberg_source(
@@ -324,9 +318,9 @@ impl ControlCatalog {
         location: String,
         snapshot_id: Option<i64>,
         registration: Registration,
-        partition_by: Vec<String>,
         src: Arc<IcebergTableSource>,
     ) -> exn::Result<TableRecord, ControlError> {
+        let partition_by = src.partition_columns();
         let record = TableRecord::new(
             name_s.clone(),
             TableKind::Iceberg,
@@ -335,7 +329,7 @@ impl ControlCatalog {
             registration,
             src.schema(),
         )
-        .with_partitions(partition_by)
+        .with_partitions(partition_by.clone())
         .with_snapshot(
             snapshot_id.or_else(|| src.current_snapshot_id()),
             Some(src.format_version()),
@@ -346,12 +340,14 @@ impl ControlCatalog {
             if snapshot_id.is_some() || record.location.trim_end_matches('/').ends_with(".json") {
                 None
             } else {
-                Some(goose_sql::SinkTableTarget {
-                    path: record.location.clone(),
-                    format: goose_ir::SinkFormat::Iceberg,
-                    partition_by: record.partition_by.clone(),
-                    options: src.write_options().map_err(ControlError::from_io)?,
-                })
+                src.writable_options()
+                    .map_err(ControlError::from_io)?
+                    .map(|options| goose_sql::SinkTableTarget {
+                        path: record.location.clone(),
+                        format: goose_ir::SinkFormat::Iceberg,
+                        partition_by,
+                        options,
+                    })
             };
         let mut state = self.state.write();
         state.session.register_table_with_sink_target(
@@ -477,11 +473,6 @@ impl ControlCatalog {
                 options.goose_table.as_deref(),
                 credentials,
             ),
-            SinkFormat::Iceberg if !goose_io::is_remote_uri(trimmed) => {
-                let path =
-                    goose_io::local_path_from_location(trimmed).map_err(ControlError::from_io)?;
-                self.register_iceberg_with_partitions(canonical_name, path, None, partition_by)
-            }
             SinkFormat::Iceberg => {
                 self.register_iceberg_location(canonical_name, trimmed, None, credentials)
             }

@@ -21,6 +21,34 @@ CREATE [OR REPLACE] [TEMP|TEMPORARY] [ICEBERG] TABLE [IF NOT EXISTS] <name>
 - **Column modifiers**: `.goose`, Parquet, and Iceberg columns accept `ENCODING '<enc>'` and `COMPRESSION '<codec>'` (disallowed on `TEMP`, `CSV`, and `JSONL`).
 - **Session `TEMP` tables**: Stored in memory (`memory://<name>`) under `--memory-limit`, disallowing `LOCATION`, `USING`, `WITH`, and `PARTITIONED BY`. `CREATE TEMP TABLE`, `DROP TEMP TABLE`, and `CALL dbgen` / `load_sample(..., temp = true)` are rejected on `goose serve` (use `WITH` CTEs or mounted durable tables).
 
+### Iceberg partition transforms
+
+Use `PARTITIONED BY` on an Iceberg table to group rows by values derived from source columns. Queries filter the original columns, and GooseDB uses the partition values to skip files. You can mix plain column names and transforms in the same specification.
+
+```sql
+CREATE TABLE visits (
+  region VARCHAR, visited_at TIMESTAMPTZ, account_id BIGINT, code VARCHAR
+) USING ICEBERG
+PARTITIONED BY (region, day(visited_at), bucket(32, account_id), truncate(3, code))
+LOCATION './visits';
+```
+
+| Expression | Supported source types | Partition value |
+| --- | --- | --- |
+| `col` or `identity(col)` | `BOOLEAN`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `VARCHAR`, `BINARY` | The original value |
+| `year(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Years since 1970 |
+| `month(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Months since January 1970 |
+| `day(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Calendar date |
+| `hour(col)` | `TIMESTAMP`, `TIMESTAMPTZ` | Hours since midnight on 1970-01-01 |
+| `bucket(N, col)` | `INT`, `BIGINT`, `DECIMAL`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `VARCHAR`, `BINARY` | Iceberg hash bucket from 0 through N − 1 |
+| `truncate(W, col)` | `INT`, `BIGINT`, `DECIMAL`, `VARCHAR`, `BINARY` | Lower multiple of W for integers and unscaled decimals, or a prefix of up to W Unicode characters or bytes |
+
+The bucket count and truncation width must be integer literals from 1 through 2,147,483,647. Each transform takes one source column and preserves `NULL`. Temporal transforms use UTC for `TIMESTAMPTZ`.
+
+Declare Iceberg time-of-day columns as `TIME` or `TIME(6)`. SQL reads and writes them as signed 64-bit integers counting microseconds since midnight, from 0 through 86,399,999,999. For example, noon is `43200000000`.
+
+`INSERT INTO` and `INSERT OVERWRITE` use the active partition specification. Tables with unsupported transforms remain readable, but both statements fail if GooseDB cannot reproduce the layout.
+
 ## `INSERT`, `COPY TO` & `COPY FROM`
 
 ```sql

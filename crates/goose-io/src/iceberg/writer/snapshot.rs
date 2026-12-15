@@ -14,6 +14,7 @@
 
 //! Manifests, the manifest list and the snapshot entry that a commit adds.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -32,9 +33,11 @@ use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::PartitionFieldSummary;
 use crate::iceberg::manifest::encode_iceberg_bound;
+use crate::iceberg::manifest::normalize_partition_value;
 use crate::iceberg::manifest::write_manifest_file_to_bytes;
 use crate::iceberg::manifest::write_manifest_list_to_bytes;
 use crate::iceberg::metadata::IcebergDataFormat;
+use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
@@ -115,8 +118,8 @@ pub(super) fn build_commit_summary(
     summary.insert("added-files-size".to_string(), added_bytes.to_string());
     summary.insert("total-data-files".to_string(), totals.files.to_string());
     summary.insert("total-records".to_string(), totals.records.to_string());
-    summary.insert("total-files-size".to_string(), totals.bytes.to_string());
     for (key, total) in [
+        ("total-files-size", totals.bytes),
         ("total-delete-files", totals.delete_files),
         ("total-position-deletes", totals.pos_deletes),
         ("total-equality-deletes", totals.eq_deletes),
@@ -164,6 +167,125 @@ pub(super) fn apply_snapshot_to_metadata(
     });
 }
 
+/// Validates every staged file's partition map against the active spec and footer stats before
+/// moving or publishing any file, rejecting missing keys, wrong value types, mixed-null files,
+/// out-of-range buckets, and provably inconsistent tuples.
+pub(crate) fn validate_staged_partition_map(
+    partition_values: &HashMap<String, Option<ScalarValue>>,
+    active_schema: &IcebergSchema,
+    active_part_spec: Option<&PartitionSpec>,
+    footer_stats: Option<&ParquetFooterStats>,
+) -> exn::Result<(), IoError> {
+    let expected_part_fields = active_part_spec
+        .map(|spec| spec.fields.as_slice())
+        .unwrap_or_default();
+    if partition_values.len() != expected_part_fields.len()
+        || expected_part_fields
+            .iter()
+            .any(|pf| !partition_values.contains_key(&pf.name))
+    {
+        for pf in expected_part_fields {
+            if !partition_values.contains_key(&pf.name) {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Missing Iceberg partition value for field '{}'",
+                    pf.name
+                )));
+            }
+        }
+        exn::bail!(IoError::invalid_sql(format!(
+            "Unexpected Iceberg partition values: expected {} fields, got {}",
+            expected_part_fields.len(),
+            partition_values.len()
+        )));
+    }
+    for pf in expected_part_fields {
+        let raw = &partition_values[&pf.name];
+        let sv = raw.as_ref().filter(|v| !v.is_null());
+        let resolved = pf.resolve(&active_schema.fields);
+        let normalized = match (sv, &resolved) {
+            (Some(value), Some((_, _, target))) => Some(
+                crate::iceberg::manifest::normalize_partition_value(value, target)?,
+            ),
+            (Some(_), None) => exn::bail!(IoError::invalid_sql(format!(
+                "Cannot write unsupported Iceberg partition field '{}'",
+                pf.name
+            ))),
+            (None, _) => None,
+        };
+        if let (
+            Some(ScalarValue::Int32(bucket)),
+            Some((_, goose_ir::PartitionTransform::Bucket(n), _)),
+        ) = (normalized.as_deref(), &resolved)
+            && (*bucket < 0 || (*bucket as u32) >= *n)
+        {
+            exn::bail!(IoError::data_corruption(format!(
+                "Staged file bucket value {bucket} for '{}' is outside [0, {n})",
+                pf.name
+            )));
+        }
+        if let (Some(stats), Some((source_field, transform, target))) = (footer_stats, resolved)
+            && stats.record_count > 0
+        {
+            let null_count = stats.null_value_counts.get(&source_field.id).copied();
+            if normalized.is_none() {
+                if source_field.required || null_count.is_some_and(|n| n < stats.record_count) {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Staged file claims NULL for Iceberg partition field '{}' but source column '{}' contains non-null rows",
+                        pf.name, source_field.name
+                    )));
+                }
+            } else if null_count.is_some_and(|n| n > 0) {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Staged file claims non-null Iceberg partition field '{}' but source column '{}' contains NULL rows",
+                    pf.name, source_field.name
+                )));
+            } else if let (Some(claimed), Some(lo), Some(hi), Ok(src_dt)) = (
+                normalized.as_deref(),
+                stats.lower_bounds.get(&source_field.id),
+                stats.upper_bounds.get(&source_field.id),
+                crate::iceberg::metadata::iceberg_type_to_ir(&source_field.field_type),
+            ) {
+                if lo == hi {
+                    if let Some(singleton) =
+                        crate::iceberg::manifest::decode_iceberg_bound(lo, &src_dt)
+                    {
+                        let computed =
+                            crate::iceberg::partition::transform_value(transform, singleton)?;
+                        let expected = crate::iceberg::manifest::normalize_partition_value(
+                            &computed, &target,
+                        )?;
+                        if expected.as_ref() != claimed {
+                            exn::bail!(IoError::data_corruption(format!(
+                                "Staged file partition value for '{}' ({claimed:?}) disagrees with file bounds ({expected:?})",
+                                pf.name
+                            )));
+                        }
+                    }
+                } else if !matches!(transform, goose_ir::PartitionTransform::Bucket(_))
+                    && let (Some(lo_val), Some(hi_val)) = (
+                        crate::iceberg::manifest::decode_iceberg_bound(lo, &src_dt),
+                        crate::iceberg::manifest::decode_iceberg_bound(hi, &src_dt),
+                    )
+                {
+                    let raw_lo = crate::iceberg::partition::transform_value(transform, lo_val)?;
+                    let raw_hi = crate::iceberg::partition::transform_value(transform, hi_val)?;
+                    let t_lo =
+                        crate::iceberg::manifest::normalize_partition_value(&raw_lo, &target)?;
+                    let t_hi =
+                        crate::iceberg::manifest::normalize_partition_value(&raw_hi, &target)?;
+                    if claimed < t_lo.as_ref() || claimed > t_hi.as_ref() {
+                        exn::bail!(IoError::data_corruption(format!(
+                            "Staged file partition value for '{}' ({claimed:?}) lies outside file transformed bounds [{t_lo:?}, {t_hi:?}]",
+                            pf.name
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build_snapshot_artifacts(
     mut state: PreparedCommitState,
     mode: IcebergCommitMode,
@@ -181,6 +303,12 @@ pub(super) fn build_snapshot_artifacts(
 
     for item in staged {
         let stats = item.footer_stats;
+        validate_staged_partition_map(
+            item.partition_values,
+            &state.active_schema,
+            state.active_part_spec.as_ref(),
+            Some(&stats),
+        )?;
         total_added_rows = total_added_rows
             .checked_add(stats.record_count)
             .ok_or_else(|| IoError::overflow("Iceberg added row count overflow"))?;
@@ -222,8 +350,11 @@ pub(super) fn build_snapshot_artifacts(
             state.effective_format_version,
         )?;
         let manifest_len = write_metadata_blob(&manifest_rel, manifest_bytes)?;
-        let part_summaries =
-            compute_partition_summaries(state.active_part_spec.as_ref(), &manifest_entries);
+        let part_summaries = compute_partition_summaries(
+            &state.active_schema,
+            state.active_part_spec.as_ref(),
+            &manifest_entries,
+        )?;
 
         manifest_list_entries.push(ManifestListEntry {
             manifest_path: manifest_uri,
@@ -265,7 +396,7 @@ pub(super) fn build_snapshot_artifacts(
     let totals = SnapshotTotals {
         files: state.prior_totals.files + manifest_entries.len() as i64,
         records: state.prior_totals.records + total_added_rows,
-        bytes: state.prior_totals.bytes + total_added_bytes,
+        bytes: state.prior_totals.bytes.map(|b| b + total_added_bytes),
         ..state.prior_totals
     };
     let summary = build_commit_summary(
@@ -302,44 +433,50 @@ pub(super) fn build_snapshot_artifacts(
 }
 
 pub(crate) fn compute_partition_summaries(
+    schema: &IcebergSchema,
     part_spec: Option<&PartitionSpec>,
     entries: &[ManifestEntry],
-) -> Option<Vec<PartitionFieldSummary>> {
-    let ps = part_spec?;
-    if ps.fields.is_empty() {
-        return Some(Vec::new());
-    }
+) -> exn::Result<Option<Vec<PartitionFieldSummary>>, IoError> {
+    let Some(ps) = part_spec else {
+        return Ok(None);
+    };
     let mut summaries = Vec::with_capacity(ps.fields.len());
     for pf in &ps.fields {
+        let Some((_, _, target)) = pf.resolve(&schema.fields) else {
+            // An unknown result type cannot supply trustworthy bounds.
+            return Ok(None);
+        };
         let mut contains_null = false;
         let mut contains_nan = false;
-        let mut min_v: Option<ScalarValue> = None;
-        let mut max_v: Option<ScalarValue> = None;
+        let mut min_v: Option<Cow<'_, ScalarValue>> = None;
+        let mut max_v: Option<Cow<'_, ScalarValue>> = None;
         for entry in entries {
-            match entry.data_file.partition.get(&pf.name) {
-                // NaN is unordered, so it is reported through `contains_nan` only.
-                Some(Some(sv)) if is_nan_scalar(sv) => contains_nan = true,
-                Some(Some(sv)) if !sv.is_null() => {
-                    min_v = Some(match min_v {
-                        Some(prev) if prev <= *sv => prev,
-                        _ => sv.clone(),
-                    });
-                    max_v = Some(match max_v {
-                        Some(prev) if prev >= *sv => prev,
-                        _ => sv.clone(),
-                    });
-                }
-                _ => {
-                    contains_null = true;
-                }
+            let Some(Some(value)) = entry.data_file.partition.get(&pf.name) else {
+                contains_null = true;
+                continue;
+            };
+            if value.is_null() {
+                contains_null = true;
+                continue;
+            }
+            let value = normalize_partition_value(value, &target)?;
+            if is_nan_scalar(&value) {
+                contains_nan = true;
+                continue;
+            }
+            if min_v.as_ref().is_none_or(|min| value < *min) {
+                min_v = Some(value.clone());
+            }
+            if max_v.as_ref().is_none_or(|max| value > *max) {
+                max_v = Some(value);
             }
         }
         summaries.push(PartitionFieldSummary {
             contains_null,
             contains_nan: Some(contains_nan),
-            lower_bound: min_v.as_ref().and_then(encode_iceberg_bound),
-            upper_bound: max_v.as_ref().and_then(encode_iceberg_bound),
+            lower_bound: min_v.as_deref().and_then(encode_iceberg_bound),
+            upper_bound: max_v.as_deref().and_then(encode_iceberg_bound),
         });
     }
-    Some(summaries)
+    Ok(Some(summaries))
 }

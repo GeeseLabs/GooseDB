@@ -31,6 +31,7 @@ mod publish;
 mod remote;
 mod schema;
 mod snapshot;
+pub(crate) use snapshot::validate_staged_partition_map;
 mod stats;
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,8 @@ mod tests;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub use goose_ir::PartitionConfig;
+pub use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 
 pub(crate) use self::prepare::preflight_existing_overwrite;
@@ -47,9 +50,9 @@ pub(crate) use self::publish::load_existing_metadata_version;
 pub(crate) use self::publish::move_file;
 pub(crate) use self::publish::write_metadata_and_hint;
 pub(crate) use self::publish::write_remote_metadata_and_hint;
+#[cfg(test)]
 pub(crate) use self::schema::iceberg_schema_for_write;
 pub use self::schema::resolve_existing_iceberg_write_format;
-pub(crate) use self::schema::resolve_iceberg_write_field_ids_location;
 pub(crate) use self::schema::resolve_iceberg_write_layout_location;
 pub(crate) use self::snapshot::compute_partition_summaries;
 pub use self::stats::ParquetFooterStats;
@@ -116,19 +119,6 @@ pub const DEFAULT_ICEBERG_FORMAT_VERSION: u8 = 3;
 /// Reserved Apache Iceberg field IDs for v2 positional delete Parquet files.
 pub const POS_DELETE_FILE_PATH_FIELD_ID: i32 = 2_147_483_546;
 pub const POS_DELETE_POS_FIELD_ID: i32 = 2_147_483_545;
-
-#[derive(Debug, Clone)]
-pub enum PartitionTransform {
-    Identity,
-    Year,
-}
-
-#[derive(Debug, Clone)]
-pub struct PartitionConfig {
-    pub source_col: String,
-    pub partition_field_name: String,
-    pub transform: PartitionTransform,
-}
 
 /// Pre-written data file staged for atomic commit into an Apache Iceberg snapshot. A
 /// `relative_name` ending in `.goose` marks a `.goose` data file; any other name is Parquet.

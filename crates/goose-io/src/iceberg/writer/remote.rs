@@ -180,7 +180,7 @@ impl IcebergTableWriter {
         };
         let catalog = options
             .iceberg_catalog
-            .as_ref()
+            .as_deref()
             .map(|target| {
                 crate::iceberg::directory_catalog::CatalogCommit::open(
                     target,
@@ -412,12 +412,12 @@ fn prepare_uploaded_entries<'a>(
 ) -> exn::Result<Vec<PreparedStagedEntry<'a>>, IoError> {
     let mut prepared = Vec::with_capacity(uploaded_files.len());
     for uf in uploaded_files {
-        let footer_stats = match &uf.staged.precomputed_stats {
-            Some(pre) => {
+        let footer_stats = match (&uf.staged.remote_uri, &uf.staged.precomputed_stats) {
+            (Some(_), Some(pre)) => {
                 validate_precomputed_footer_stats(pre, active_schema)?;
                 pre.clone()
             }
-            None => compute_data_file_stats(&uf.staged.staged_path, schema, active_schema)?,
+            _ => compute_data_file_stats(&uf.staged.staged_path, schema, active_schema)?,
         };
         validate_claimed_row_count(uf.staged.rows_written, footer_stats.record_count)?;
         prepared.push(PreparedStagedEntry {

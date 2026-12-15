@@ -162,12 +162,14 @@ impl SessionContext {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| location.to_owned())
             };
-            Some(SinkTableTarget {
-                path,
-                format: SinkFormat::Iceberg,
-                partition_by: src.partition_columns(),
-                options: src.write_options().map_err(DataFrameError::from_io)?,
-            })
+            src.writable_options()
+                .map_err(DataFrameError::from_io)?
+                .map(|options| SinkTableTarget {
+                    path,
+                    format: SinkFormat::Iceberg,
+                    partition_by: src.partition_columns(),
+                    options,
+                })
         };
         let ownership = if is_pinned_meta {
             TableStorageOwnership::PinnedOrExternal {
@@ -737,11 +739,10 @@ pub(super) fn directory_sink_target(
             if table.location.trim_end_matches('/').ends_with(".json") {
                 return Ok(None);
             }
-            (
-                SinkFormat::Iceberg,
-                iceberg.partition_columns(),
-                iceberg.write_options()?,
-            )
+            let Some(options) = iceberg.writable_options()? else {
+                return Ok(None);
+            };
+            (SinkFormat::Iceberg, iceberg.partition_columns(), options)
         } else {
             let Some(parquet) = source.downcast_ref::<ParquetTableSource>() else {
                 return Ok(None);

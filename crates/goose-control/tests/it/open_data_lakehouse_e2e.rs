@@ -45,6 +45,9 @@ use crate::common;
 use crate::common::mock_s3::MockS3Server;
 use crate::parquet_fixture::batch_from_columns;
 
+#[path = "../../../goose-test-utils/tests/it/iceberg_partitions.rs"]
+mod iceberg_partitions;
+
 const EXPECTED_AK: &str = "open-data-ak";
 const EXPECTED_SK: &str = "open-data-sk";
 const EXPECTED_TOKEN: &str = "open-data-session-token";
@@ -172,6 +175,21 @@ async fn anonymous_text_overwrite_preserves_nested_remote_tables() {
     .unwrap();
     shutdown.request_shutdown();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn iceberg_partition_transforms_round_trip_on_object_storage() {
+    let s3 = Arc::new(MockS3Server::new(Default::default()));
+    let (addr, shutdown, server) =
+        common::mock_s3::start(s3, BUCKET, Some((EXPECTED_AK, EXPECTED_TOKEN))).await;
+    let bucket = format!("s3://{BUCKET}");
+    let root = format!("{bucket}/transforms");
+    let credentials = s3_credentials(addr, &bucket);
+    tokio::task::spawn_blocking(move || iceberg_partitions::check_transforms(&root, credentials))
+        .await
+        .unwrap();
+    shutdown.request_shutdown();
+    server.await.unwrap();
 }
 
 #[tokio::test]

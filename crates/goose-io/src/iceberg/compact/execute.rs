@@ -31,6 +31,7 @@ use super::open_run_lock;
 use super::remote_compaction_staging_dir;
 use super::validate_compaction_staging;
 use super::validate_maintenance_layout;
+use super::validate_output_spec;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::child_uri;
@@ -42,6 +43,7 @@ use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::data_file_key;
@@ -114,6 +116,7 @@ pub fn execute_compaction_group(
             task.table_dir.display()
         ))));
     };
+    validate_output_spec(&meta, task.partition_spec_id)?;
     let allowed_keys: HashSet<PathBuf> = task
         .input_file_paths
         .iter()
@@ -183,6 +186,7 @@ pub fn execute_compaction_group_location(
             redact_uri(&location)
         ))));
     };
+    validate_output_spec(&meta, task.partition_spec_id)?;
     let active_schema = meta.current_schema()?.clone();
     let allowed_keys: HashSet<String> = task
         .input_file_paths
@@ -297,12 +301,13 @@ impl PartOutputSink<'_> {
 
     fn open_writer(
         &self,
-        schema: &goose_ir::Schema,
+        src: &IcebergTableSource,
         field_ids: &[i32],
         format: IcebergDataFormat,
         seq: usize,
     ) -> exn::Result<(CompactionPartWriter, String), IoError> {
         let task = self.task();
+        let schema = src.schema();
         let rel = format!(
             "part-{}-w{}-g{}-{seq:05}.{}",
             task.run_id,
@@ -310,7 +315,7 @@ impl PartOutputSink<'_> {
             task.group_id,
             format.extension()
         );
-        let writer = match (self, format) {
+        let mut writer = match (self, format) {
             (Self::Local { task }, IcebergDataFormat::Parquet) => {
                 let staged_path = task.staging_dir.join(&rel);
                 let w = AdaptiveParquetWriter::new_with_field_ids(
@@ -359,6 +364,9 @@ impl PartOutputSink<'_> {
                 )?)
             }
         };
+        if let CompactionPartWriter::Parquet(parquet) = &mut writer {
+            parquet.set_iceberg_types(src.iceberg_fields())?;
+        }
         Ok((writer, rel))
     }
 
@@ -453,7 +461,7 @@ impl PartOutputSink<'_> {
 }
 
 struct RollingPartWriter<'a, 's> {
-    schema: &'a goose_ir::Schema,
+    src: &'a IcebergTableSource,
     field_ids: &'a [i32],
     format: IcebergDataFormat,
     target_file_size_bytes: u64,
@@ -467,7 +475,7 @@ struct RollingPartWriter<'a, 's> {
 
 impl<'a, 's> RollingPartWriter<'a, 's> {
     fn new(
-        schema: &'a goose_ir::Schema,
+        src: &'a IcebergTableSource,
         field_ids: &'a [i32],
         format: IcebergDataFormat,
         target_file_size_bytes: u64,
@@ -482,7 +490,7 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
             _ => target_file_size_bytes,
         };
         Self {
-            schema,
+            src,
             field_ids,
             format,
             target_file_size_bytes,
@@ -502,7 +510,7 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
         if self.active.is_none() {
             let opened =
                 self.sink
-                    .open_writer(self.schema, self.field_ids, self.format, self.file_seq)?;
+                    .open_writer(self.src, self.field_ids, self.format, self.file_seq)?;
             self.file_seq += 1;
             self.active = Some(opened);
         }
@@ -545,19 +553,16 @@ fn execute_compaction_pipeline(
     sink: &mut PartOutputSink<'_>,
     t0: Instant,
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
-    let schema = src.schema().clone();
+    // Opening the source reloads metadata after the worker validates the output spec.
+    reject_nested_fields(src.iceberg_fields())?;
+    let schema = src.schema();
     let field_ids = src.field_ids();
     // Compacted files take the table's current `write.format.default`, whatever mix of
     // formats the inputs use.
     let format = src.write_data_format()?;
     let (morsels, _) = src.plan_morsels(None, &[], 65_536)?;
-    let mut rolling = RollingPartWriter::new(
-        &schema,
-        &field_ids,
-        format,
-        task.target_file_size_bytes,
-        sink,
-    );
+    let mut rolling =
+        RollingPartWriter::new(src, &field_ids, format, task.target_file_size_bytes, sink);
 
     if task.sort_by.is_empty() {
         for morsel in &morsels {

@@ -413,7 +413,8 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
     let part_spec = PartitionSpec {
         spec_id: 0,
         fields: vec![PartitionField {
-            source_id: 6,
+            source_id: Some(6),
+            source_ids: None,
             field_id: 1000,
             name: "region".into(),
             transform: "identity".into(),

@@ -13,6 +13,61 @@
 // limitations under the License.
 
 use super::*;
+use crate::iceberg::partition::MICROS_PER_DAY;
+use crate::iceberg::writer::compute_data_file_stats;
+use crate::iceberg::writer::iceberg_schema_for_write;
+
+#[test]
+fn staged_goose_time_requires_complete_bounds_within_one_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![Field::new("clock", DataType::Int64, true)]);
+    let long = iceberg_schema_for_write(&schema, &[1]).unwrap();
+    let mut time = long.clone();
+    time.fields[0].field_type = "time".into();
+    let stage = |name: &str, values| {
+        let path = dir.path().join(name);
+        GooseDb::append_batches(&path, "t", &schema, &[batch(&schema, &[values])]).unwrap();
+        path
+    };
+    let reject = |path: &Path| {
+        compute_data_file_stats(path, &schema, &long).unwrap();
+        let error = compute_data_file_stats(path, &schema, &time).unwrap_err();
+        assert_eq!(error.code, ErrorCode::DataCorruption);
+        assert!(error.message.contains("within one day"), "{error}");
+    };
+    reject(&stage("negative.goose", vec![ScalarValue::Int64(-1)]));
+    reject(&stage(
+        "next.goose",
+        vec![ScalarValue::Int64(MICROS_PER_DAY)],
+    ));
+
+    let null = ScalarValue::Null(DataType::Int64);
+    let all_null = stage("null.goose", vec![null.clone()]);
+    let stats = compute_data_file_stats(&all_null, &schema, &time).unwrap();
+    assert_eq!(stats.null_value_counts[&1], 1);
+
+    let path = stage(
+        "bounds.goose",
+        vec![
+            ScalarValue::Int64(0),
+            null,
+            ScalarValue::Int64(MICROS_PER_DAY - 1),
+        ],
+    );
+    let stats = compute_data_file_stats(&path, &schema, &time).unwrap();
+    assert_eq!(stats.lower_bounds[&1], 0_i64.to_le_bytes());
+    assert_eq!(stats.upper_bounds[&1], (MICROS_PER_DAY - 1).to_le_bytes());
+
+    // Keep the non-null rows and omit one or both bounds from the staged catalog.
+    let mut catalog = inspect(&path).catalog.materialize_owned().unwrap();
+    for (min_missing, max_missing) in [(true, false), (false, true), (true, true)] {
+        let summary = &mut catalog.tables.get_mut("t").unwrap().column_summaries[0];
+        summary.min_incomplete = min_missing;
+        summary.max_incomplete = max_missing;
+        publish_next_generation(&path, &encode_snapshot(&catalog).unwrap());
+        reject(&path);
+    }
+}
 
 #[test]
 fn fuzz_corrupted_rkyv_catalog_never_panics() {

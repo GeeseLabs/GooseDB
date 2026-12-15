@@ -25,6 +25,7 @@ use super::CompactBackend;
 use super::ExpireSnapshotsReport;
 use super::OrphanFilesReport;
 use super::validate_maintenance_layout;
+use super::validate_maintenance_version;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
@@ -334,6 +335,7 @@ pub fn remove_orphan_files(
         ))));
     };
 
+    validate_maintenance_version(&metadata)?;
     let canon_root = table_dir.canonicalize().map_err(|e| {
         IoError::internal(format!(
             "Failed to canonicalize {}: {e}",

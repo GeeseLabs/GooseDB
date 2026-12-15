@@ -37,6 +37,7 @@ use super::assign_compaction_manifest_row_ids;
 use super::partition_specs_map;
 use super::validate_compaction_staging;
 use super::validate_maintenance_layout;
+use super::validate_output_specs;
 use super::write_snapshot_manifests;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
@@ -256,6 +257,7 @@ fn commit_data_compaction_with_backend(
     };
 
     let metadata = &mut loaded_table.metadata;
+    validate_output_specs(metadata, plan.groups.iter().map(|g| g.partition_spec_id))?;
     let prev_snap = metadata
         .resolve_snapshot(Some(plan.base_snapshot_id))?
         .ok_or_else(|| IoError::internal("Base snapshot missing during compaction commit"))?
@@ -264,7 +266,7 @@ fn commit_data_compaction_with_backend(
     let (ir_schema, _) = iceberg_schema_to_ir(&active_schema)?;
     let partition_specs = partition_specs_map(metadata);
 
-    let mut loaded = backend.load_snapshot_entries(&metadata.location, &prev_snap)?;
+    let mut loaded = backend.load_snapshot_entries(metadata, &prev_snap)?;
     let data_files_before = loaded.data.len();
     let delete_files_before = loaded.deletes.len();
     let bytes_before = backend.data_file_bytes(&metadata.location, &mut loaded.data)?;
@@ -332,6 +334,12 @@ fn commit_data_compaction_with_backend(
                 &mut guard,
                 out_file,
                 &mut encode_reports,
+            )?;
+            crate::iceberg::writer::validate_staged_partition_map(
+                &group.partition_values,
+                &active_schema,
+                partition_specs.get(&group.partition_spec_id),
+                Some(&footer_stats),
             )?;
 
             rows_rewritten += footer_stats.record_count.max(0) as u64;
@@ -707,7 +715,7 @@ fn rewrite_manifests_with_backend(
         });
     };
 
-    let loaded = backend.load_snapshot_entries(&metadata.location, &prev_snap)?;
+    let loaded = backend.load_snapshot_entries(metadata, &prev_snap)?;
     let manifests_before = loaded.manifest_count;
     let active_schema = metadata.current_schema()?.clone();
     let partition_specs = partition_specs_map(metadata);

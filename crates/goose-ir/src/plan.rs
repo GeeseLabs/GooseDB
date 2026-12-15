@@ -222,11 +222,47 @@ pub struct IcebergCatalogWrite {
     pub base: Option<(String, String)>,
 }
 
+/// Logical types that share their execution representation with another Iceberg type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IcebergTemporalType {
+    Time,
+    Timestamp,
+    Timestamptz,
+}
+
+impl IcebergTemporalType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Time => "time",
+            Self::Timestamp => "timestamp",
+            Self::Timestamptz => "timestamptz",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "time" => Some(Self::Time),
+            "timestamp" => Some(Self::Timestamp),
+            "timestamptz" => Some(Self::Timestamptz),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SinkOptions {
     /// A named SQL table bound to an explicit LOCATION follows that path across writes.
     pub explicit_location: bool,
-    pub iceberg_catalog: Option<IcebergCatalogWrite>,
+    pub iceberg_catalog: Option<Box<IcebergCatalogWrite>>,
+    /// Complete spec for transformed or renamed fields. Plain identity partitions use
+    /// partition_by.
+    pub iceberg_partitions: Vec<crate::PartitionConfig>,
+    /// Active spec inherited from an existing table, including an unpartitioned spec.
+    pub iceberg_base_spec_id: Option<i32>,
+    /// Identity of the table that supplied the inherited spec.
+    pub iceberg_base_table_uuid: Option<Box<str>>,
+    /// Explicit declarations and inherited types. An inferred timestamp has no entry.
+    pub iceberg_temporal_columns: BTreeMap<String, IcebergTemporalType>,
     pub profile: ParquetEncoderProfile,
     pub target_row_group_bytes: Option<u64>,
     pub target_column_chunk_bytes: Option<u64>,

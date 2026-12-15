@@ -40,6 +40,7 @@ use goose_ir::WindowFrame;
 use goose_ir::WindowFrameBound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
+use goose_ir::plan::IcebergTemporalType;
 
 use super::buf::BufReader;
 use super::buf::BufWriter;
@@ -1235,10 +1236,25 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
 }
 
 const SINK_FORMAT_CUSTOM_TAG: u8 = 7;
+const SINK_ICEBERG_EXTRA_OPTION: u8 = 0x08;
+const SINK_ICEBERG_EXTRA_LAYOUT: u8 = 0x01;
+const SINK_ICEBERG_EXTRA_METADATA: u8 = 0x02;
 const SINK_EXPLICIT_LOCATION: u8 = 0x10;
 const SINK_CATALOG_OPTION: u8 = 0x20;
 const SINK_FORMAT_OPTIONS_OPTION: u8 = 0x40;
 const SINK_COLUMN_OPTIONS_OPTION: u8 = 0x80;
+
+tagged_codec!(
+    encode_iceberg_temporal,
+    decode_iceberg_temporal,
+    IcebergTemporalType,
+    "Iceberg temporal type",
+    {
+        0 => IcebergTemporalType::Time,
+        1 => IcebergTemporalType::Timestamp,
+        2 => IcebergTemporalType::Timestamptz,
+    }
+);
 
 pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
     w.str(&spec.target_path);
@@ -1252,6 +1268,19 @@ pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
         SinkFormat::Memory => 6,
         SinkFormat::Custom(_) => SINK_FORMAT_CUSTOM_TAG,
     };
+    let mut iceberg_extra = 0u8;
+    if !spec.options.iceberg_partitions.is_empty() {
+        iceberg_extra |= SINK_ICEBERG_EXTRA_LAYOUT;
+    }
+    if spec.options.iceberg_base_spec_id.is_some()
+        || spec.options.iceberg_base_table_uuid.is_some()
+        || !spec.options.iceberg_temporal_columns.is_empty()
+    {
+        iceberg_extra |= SINK_ICEBERG_EXTRA_METADATA;
+    }
+    if iceberg_extra != 0 {
+        tag |= SINK_ICEBERG_EXTRA_OPTION;
+    }
     if spec.options.explicit_location {
         tag |= SINK_EXPLICIT_LOCATION;
     }
@@ -1277,6 +1306,25 @@ pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
     w.opt_u64(spec.options.row_group_rows.map(|v| v as u64));
     w.opt_str(spec.options.compression.as_deref());
     w.write_opt(spec.options.format_version, BufWriter::u8);
+    if iceberg_extra != 0 {
+        w.u8(iceberg_extra);
+    }
+    if iceberg_extra & SINK_ICEBERG_EXTRA_LAYOUT != 0 {
+        w.write_slice(&spec.options.iceberg_partitions, |w, field| {
+            w.str(&field.source_col);
+            w.str(&field.partition_field_name);
+            w.str(&field.transform.to_string());
+        });
+    }
+    if iceberg_extra & SINK_ICEBERG_EXTRA_METADATA != 0 {
+        w.write_opt(spec.options.iceberg_base_spec_id, BufWriter::i32);
+        w.opt_str(spec.options.iceberg_base_table_uuid.as_deref());
+        w.u32(spec.options.iceberg_temporal_columns.len() as u32);
+        for (name, ty) in &spec.options.iceberg_temporal_columns {
+            w.str(name);
+            w.u8(encode_iceberg_temporal(ty));
+        }
+    }
     if let Some(catalog) = &spec.options.iceberg_catalog {
         w.str(&catalog.warehouse);
         w.write_slice(&catalog.namespace, |w, s| w.str(s));
@@ -1314,7 +1362,8 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
         & !(SINK_EXPLICIT_LOCATION
             | SINK_COLUMN_OPTIONS_OPTION
             | SINK_FORMAT_OPTIONS_OPTION
-            | SINK_CATALOG_OPTION)
+            | SINK_CATALOG_OPTION
+            | SINK_ICEBERG_EXTRA_OPTION)
     {
         0 => SinkFormat::Parquet,
         1 => SinkFormat::Iceberg,
@@ -1352,18 +1401,70 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
     let row_group_rows = r.opt_u64()?.map(|v| v as usize);
     let compression = r.opt_str()?;
     let format_version = r.read_opt(BufReader::u8)?;
+    let iceberg_extra = if tag & SINK_ICEBERG_EXTRA_OPTION != 0 {
+        if format != SinkFormat::Iceberg {
+            exn::bail!(DistributedError::data_corruption(
+                "Iceberg options require an Iceberg sink"
+            ));
+        }
+        let bits = r.u8()?;
+        if bits == 0 || bits & !(SINK_ICEBERG_EXTRA_LAYOUT | SINK_ICEBERG_EXTRA_METADATA) != 0 {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid Iceberg sink option flags"
+            ));
+        }
+        bits
+    } else {
+        0
+    };
+    let iceberg_partitions = if iceberg_extra & SINK_ICEBERG_EXTRA_LAYOUT != 0 {
+        r.read_vec(|r| {
+            Ok(goose_ir::PartitionConfig {
+                source_col: r.str()?,
+                partition_field_name: r.str()?,
+                transform: goose_ir::PartitionTransform::parse(&r.str()?).ok_or_else(|| {
+                    DistributedError::data_corruption("Invalid Iceberg partition transform")
+                })?,
+            })
+        })?
+    } else {
+        Vec::new()
+    };
+    let (iceberg_base_spec_id, iceberg_base_table_uuid, iceberg_temporal_columns) =
+        if iceberg_extra & SINK_ICEBERG_EXTRA_METADATA != 0 {
+            let spec_id = r.read_opt(BufReader::i32)?;
+            let uuid = r.opt_str()?.map(String::into_boxed_str);
+            if spec_id.is_some() != uuid.is_some() {
+                exn::bail!(DistributedError::data_corruption(
+                    "Incomplete Iceberg write binding"
+                ));
+            }
+            let mut columns = BTreeMap::new();
+            for _ in 0..r.collection_len()? {
+                let name = r.str()?;
+                let ty = decode_iceberg_temporal(r.u8()?)?;
+                if columns.insert(name, ty).is_some() {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Duplicate Iceberg temporal column"
+                    ));
+                }
+            }
+            (spec_id, uuid, columns)
+        } else {
+            (None, None, BTreeMap::new())
+        };
     let iceberg_catalog = if tag & SINK_CATALOG_OPTION != 0 {
         if format != SinkFormat::Iceberg {
             exn::bail!(DistributedError::data_corruption(
                 "Catalog publication requires an Iceberg sink"
             ));
         }
-        Some(goose_ir::plan::IcebergCatalogWrite {
+        Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
             warehouse: r.str()?,
             namespace: r.read_vec(BufReader::str)?,
             name: r.str()?,
             base: r.read_opt(|r| Ok((r.str()?, r.str()?)))?,
-        })
+        }))
     } else {
         None
     };
@@ -1411,11 +1512,6 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
     }
     let mut format_options = BTreeMap::new();
     if tag & SINK_FORMAT_OPTIONS_OPTION != 0 {
-        if format.custom_driver().is_none() {
-            exn::bail!(DistributedError::data_corruption(
-                "Format options require a custom sink format"
-            ));
-        }
         let count = r.collection_len()?;
         if !(1..=SinkOptions::MAX_FORMAT_OPTIONS).contains(&count)
             || count > r.remaining() / (2 * size_of::<u32>())
@@ -1443,7 +1539,7 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
             }
         }
     }
-    Ok(SinkSpec {
+    let spec = SinkSpec {
         target_path,
         table_name,
         format,
@@ -1460,10 +1556,18 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
             column_options,
             goose_table,
             iceberg_catalog,
+            iceberg_partitions,
+            iceberg_base_spec_id,
+            iceberg_base_table_uuid,
+            iceberg_temporal_columns,
             format_version,
             format_options,
         },
-    })
+    };
+    spec.options
+        .validate_format_options(&spec.format)
+        .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+    Ok(spec)
 }
 
 fn decode_sink_format_option(

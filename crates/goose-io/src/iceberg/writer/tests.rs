@@ -15,15 +15,29 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Barrier;
 
 use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::PartitionConfig;
+use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::SinkOptions;
+use goose_ir::col;
+use goose_ir::lit;
+use goose_ir::plan::IcebergTemporalType;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use parquet::data_type::Int32Type;
+use parquet::data_type::Int64Type;
+use parquet::file::properties::EnabledStatistics;
+use parquet::file::properties::WriterProperties;
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
 
 use super::CommitArtifacts;
 use super::IcebergCommitMode;
@@ -33,18 +47,30 @@ use super::allocate_snapshot_id_with;
 use super::compute_partition_summaries;
 use super::load_existing_metadata_version;
 use super::prepare::new_empty_metadata;
-use super::schema::resolve_iceberg_write_field_ids;
+use super::schema::resolve_iceberg_write_layout_location;
+use super::stats::compute_data_file_stats;
+use super::stats::validate_precomputed_footer_stats;
 use super::write_metadata_and_hint;
+use crate::IcebergTableSource;
+use crate::TableSource;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::compact::DataCompactionConfig;
+use crate::iceberg::compact::expire_snapshots;
+use crate::iceberg::compact::plan_data_compaction;
+use crate::iceberg::compact::remove_orphan_files;
+use crate::iceberg::compact::rewrite_manifests;
 use crate::iceberg::compact::rewrite_manifests_location;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
+use crate::iceberg::manifest::read_manifest_file;
+use crate::iceberg::manifest::write_manifest_file;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionField;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::partition::MICROS_PER_DAY;
 use crate::parquet_writer::write_parquet_file_with_field_ids;
 use crate::sink::SinkWriteMode;
 
@@ -266,14 +292,471 @@ fn data_entry(partition: &[(&str, Option<ScalarValue>)]) -> ManifestEntry {
 }
 
 #[test]
+fn partition_evolution_respects_ids_from_removed_specs() {
+    let schema: IcebergSchema = serde_json::from_value(serde_json::json!({
+        "schema-id": 0,
+        "fields": [
+            {"id": 1, "name": "a", "required": true, "type": "long"},
+            {"id": 2, "name": "b", "required": true, "type": "long"}
+        ]
+    }))
+    .unwrap();
+    let original = super::schema::build_partition_spec(&schema, &["a".into()], &[], 0).unwrap();
+    assert_eq!(original.fields[0].field_id, 1000);
+    let mut meta = new_empty_metadata(2, "table".into(), 0, schema.clone(), Some(original), 2);
+    meta.extra.insert("last-partition-id".into(), 1010.into());
+    let evolved = super::schema::evolve_overwrite_partition_spec(
+        &mut meta,
+        &schema,
+        &["a".into(), "b".into()],
+        &[],
+        true,
+    )
+    .unwrap();
+    assert_eq!(evolved.fields[0].field_id, 1000);
+    assert_eq!(evolved.fields[1].field_id, 1011);
+    assert_eq!(meta.last_partition_id().unwrap(), 1011);
+}
+
+#[test]
+fn promoted_partition_values_use_the_current_manifest_and_summary_types() {
+    use ScalarValue::*;
+
+    let schema = super::schema::iceberg_schema_for_write(
+        &Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("reading", DataType::Float64, true),
+            Field::new("amount", DataType::Decimal(18, 2), true),
+            Field::new("d", DataType::Date32, true),
+        ]),
+        &[1, 2, 3, 4],
+    )
+    .unwrap();
+    let spec: PartitionSpec = serde_json::from_value(serde_json::json!({
+        "spec-id": 0,
+        "fields": [
+            {"source-id":1, "field-id":1000, "name":"part", "transform":"truncate[10]"},
+            {"source-id":2, "field-id":1001, "name":"reading", "transform":"identity"},
+            {"source-id":3, "field-id":1002, "name":"amount", "transform":"identity"},
+            {"source-id":4, "field-id":1003, "name":"day", "transform":"day"}
+        ]
+    }))
+    .unwrap();
+    let entries = [
+        data_entry(&[
+            ("part", Some(Int32(100))),
+            ("reading", Some(Float32(1.5))),
+            ("amount", Some(Decimal128(125, 5, 2))),
+            ("day", Some(Int32(7))),
+        ]),
+        data_entry(&[
+            ("part", Some(Int64(-10))),
+            ("reading", Some(Float64(-2.0))),
+            ("amount", Some(Decimal128(-150, 18, 2))),
+            ("day", Some(Date32(-1))),
+        ]),
+        data_entry(&[
+            ("part", Some(Int64(200))),
+            ("reading", None),
+            ("amount", None),
+            ("day", None),
+        ]),
+    ];
+    let summaries = compute_partition_summaries(&schema, Some(&spec), &entries)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summaries[0].lower_bound,
+        Some((-10_i64).to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        summaries[0].upper_bound,
+        Some(200_i64.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        summaries[1].lower_bound,
+        Some((-2_f64).to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        summaries[1].upper_bound,
+        Some(1.5_f64.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        summaries[3].lower_bound,
+        Some((-1_i32).to_le_bytes().to_vec())
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("promoted.avro");
+    write_manifest_file(&path, &schema, Some(&spec), &entries).unwrap();
+    let rewritten = read_manifest_file(&path).unwrap();
+    let old = &rewritten[0].data_file.partition;
+    assert_eq!(old["part"], Some(Int64(100)));
+    assert_eq!(old["reading"], Some(Float64(1.5)));
+    assert_eq!(old["amount"], Some(Decimal128(125, 18, 2)));
+    assert_eq!(old["day"], Some(Date32(7)));
+}
+
+fn stage_scalar(dir: &Path, schema: &Schema, value: ScalarValue) -> IcebergStagedFile {
+    let column = Vector::from_scalars(&schema.field(0).data_type, &[value]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    stage_batch(dir, "part.parquet", &[1], &batch)
+}
+
+fn stage_batch(dir: &Path, name: &str, ids: &[i32], batch: &RowVector) -> IcebergStagedFile {
+    let staged_path = dir.join(name);
+    write_parquet_file_with_field_ids(
+        &staged_path,
+        &batch.schema,
+        ids,
+        std::slice::from_ref(batch),
+        1024,
+    )
+    .unwrap();
+    IcebergStagedFile {
+        bytes_written: std::fs::metadata(&staged_path).unwrap().len(),
+        staged_path,
+        relative_name: name.into(),
+        partition_values: HashMap::new(),
+        rows_written: batch.active_rows() as u64,
+        remote_uri: None,
+        precomputed_stats: None,
+    }
+}
+
+fn legacy_table(root: &Path) -> (PathBuf, Schema) {
+    let table = root.join("legacy");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let file = stage_scalar(root, &schema, ScalarValue::Int32(42));
+    IcebergTableWriter::commit_parquet_files(
+        &table,
+        &schema,
+        &[],
+        &[file],
+        IcebergCommitMode::Overwrite,
+        2,
+    )
+    .unwrap();
+    // Keep the live snapshot but use the singular v1 schema and spec without a UUID.
+    let (_, path, metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
+    let legacy = serde_json::json!({
+        "format-version": 1, "location": metadata.location,
+        "last-updated-ms": metadata.last_updated_ms, "last-column-id": 1,
+        "schema": metadata.current_schema().unwrap(), "partition-spec": [],
+        "current-snapshot-id": metadata.current_snapshot_id, "snapshots": metadata.snapshots
+    });
+    std::fs::write(path, legacy.to_string()).unwrap();
+    (table, schema)
+}
+
+#[test]
+fn v1_maintenance_rejects_live_tables_before_writing_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let (table, _) = legacy_table(root.path());
+    let source = IcebergTableSource::open("legacy", &table, None).unwrap();
+    assert_eq!(source.try_data_files().unwrap()[0].record_count, 1);
+    let artifacts = || {
+        ["metadata", "data"]
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(table.join(dir)).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .collect::<HashSet<_>>()
+    };
+    let before = artifacts();
+    let config = DataCompactionConfig {
+        force_rewrite_all: true,
+        ..Default::default()
+    };
+    for error in [
+        plan_data_compaction(&table, &config).unwrap_err(),
+        rewrite_manifests(&table, 1 << 20).unwrap_err(),
+        expire_snapshots(&table, 1, None).unwrap_err(),
+        remove_orphan_files(&table, None, false).unwrap_err(),
+    ] {
+        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+        assert!(error.message.contains("found v1"), "{error}");
+    }
+    assert_eq!(artifacts(), before);
+    let (version, _, metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
+    assert_eq!((version, metadata.format_version), (1, 1));
+    assert_eq!(metadata.current_snapshot_id, source.current_snapshot_id());
+}
+
+#[test]
+fn replacing_a_uuid_less_v1_table_persists_a_writable_identity() {
+    for version in [2, 3] {
+        let root = tempfile::tempdir().unwrap();
+        let (table, schema) = legacy_table(root.path());
+        let open = || IcebergTableSource::open("legacy", &table, None).unwrap();
+        assert!(open().writable_options().unwrap().is_none());
+        if version == 2 {
+            IcebergTableWriter::create_empty_table_location(
+                table.to_str().unwrap(),
+                &schema,
+                &[],
+                version,
+                true,
+                &StorageCredentials::default(),
+            )
+            .unwrap();
+        } else {
+            let file = stage_scalar(root.path(), &schema, ScalarValue::Int32(7));
+            IcebergTableWriter::commit_parquet_files(
+                &table,
+                &schema,
+                &[],
+                &[file],
+                IcebergCommitMode::Overwrite,
+                version,
+            )
+            .unwrap();
+        }
+        let (_, _, metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
+        assert_eq!(metadata.format_version, i32::from(version));
+        assert_eq!(metadata.table_uuid.len(), 36);
+        let options = open().write_options().unwrap();
+        assert_eq!(
+            options.iceberg_base_table_uuid.as_deref(),
+            Some(metadata.table_uuid.as_str())
+        );
+    }
+}
+
+#[test]
+fn promoted_wrapped_truncate_keeps_negative_rows_across_manifest_rewrite() {
+    // A fixed-width producer subtracts the remainder from INT_MIN with wraparound.
+    let wrapped = i32::MIN.wrapping_sub(i32::MIN.rem_euclid(10));
+    assert_eq!(wrapped, 2_147_483_646);
+    check_promoted_truncate_rewrite(
+        10,
+        i32::MIN,
+        wrapped,
+        3_000_000_000,
+        col("id").lt(lit(0_i64)),
+    );
+}
+
+#[test]
+fn promoted_wide_truncate_keeps_positive_rows_across_manifest_rewrite() {
+    // Adding the width to the remainder overflows and produces a negative key.
+    check_promoted_truncate_rewrite(
+        1_600_000_000,
+        1_500_000_000,
+        -1_600_000_000,
+        -3_200_000_000,
+        col("id").gt(lit(0_i64)),
+    );
+}
+
+fn check_promoted_truncate_rewrite(width: u32, id: i32, wrapped: i32, other: i64, filter: Expr) {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("table");
+    let options = SinkOptions {
+        iceberg_partitions: vec![PartitionConfig {
+            source_col: "id".into(),
+            partition_field_name: "part".into(),
+            transform: PartitionTransform::Truncate(width),
+        }],
+        ..SinkOptions::default().with_format_version(2)
+    };
+    let append = |value: ScalarValue, key| {
+        let schema = Schema::new(vec![Field::new("id", value.data_type(), false)]);
+        let mut file = stage_scalar(root.path(), &schema, value);
+        file.partition_values.insert("part".into(), Some(key));
+        IcebergTableWriter::commit_parquet_files_location_with_options(
+            table.to_str().unwrap(),
+            &schema,
+            &[],
+            &[file],
+            SinkWriteMode::Append,
+            &options,
+            &StorageCredentials::default(),
+        )
+        .unwrap();
+    };
+    let (initial_val, valid_key) = match crate::iceberg::partition::transform_value(
+        PartitionTransform::Truncate(width),
+        ScalarValue::Int32(id),
+    ) {
+        Ok(k) => (id, k),
+        Err(_) => (0, ScalarValue::Int32(0)),
+    };
+    append(ScalarValue::Int32(initial_val), valid_key.clone());
+    let (version, _, mut metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
+    if initial_val != id || valid_key != ScalarValue::Int32(wrapped) {
+        // Rewrite the manifest (and data file if `id` overflows truncate) on disk to simulate
+        // a legacy external producer that wrote the wrapped 32-bit truncate key before promotion.
+        let snap = metadata.resolve_snapshot(None).unwrap().unwrap();
+        let ml_path = crate::iceberg::metadata::resolve_iceberg_path(&table, &snap.manifest_list);
+        let mut mlist = crate::iceberg::manifest::read_manifest_list(&ml_path).unwrap();
+        let mf_path =
+            crate::iceberg::metadata::resolve_iceberg_path(&table, &mlist[0].manifest_path);
+        let mut entries = crate::iceberg::manifest::read_manifest_file(&mf_path).unwrap();
+        if initial_val != id {
+            let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+            let staged_real = stage_scalar(root.path(), &schema, ScalarValue::Int32(id));
+            let data_path = crate::iceberg::metadata::resolve_iceberg_path(
+                &table,
+                &entries[0].data_file.file_path,
+            );
+            std::fs::copy(&staged_real.staged_path, &data_path).unwrap();
+            let stats =
+                compute_data_file_stats(&data_path, &schema, metadata.current_schema().unwrap())
+                    .unwrap();
+            entries[0].data_file.file_size_in_bytes =
+                std::fs::metadata(&data_path).unwrap().len() as i64;
+            entries[0].data_file.lower_bounds = stats.lower_bounds;
+            entries[0].data_file.upper_bounds = stats.upper_bounds;
+        }
+        entries[0]
+            .data_file
+            .partition
+            .insert("part".into(), Some(ScalarValue::Int32(wrapped)));
+        crate::iceberg::manifest::write_manifest_file_with_version(
+            &mf_path,
+            metadata.current_schema().unwrap(),
+            metadata.active_partition_spec().unwrap(),
+            &entries,
+            2,
+        )
+        .unwrap();
+        mlist[0].manifest_length = std::fs::metadata(&mf_path).unwrap().len() as i64;
+        let ml_bytes = crate::iceberg::manifest::write_manifest_list_to_bytes(
+            &mlist,
+            2,
+            snap.snapshot_id,
+            snap.parent_snapshot_id,
+            snap.sequence_number,
+        )
+        .unwrap();
+        std::fs::write(&ml_path, ml_bytes).unwrap();
+    }
+    let mut promoted = metadata.current_schema().unwrap().clone();
+    promoted.schema_id += 1;
+    promoted.fields[0].field_type = "long".into();
+    metadata.current_schema_id = promoted.schema_id;
+    metadata.schemas.push(promoted);
+    write_metadata_and_hint(&table.join("metadata"), version + 1, &metadata, None).unwrap();
+
+    // Merge the wrapped key with a second manifest outside the int range.
+    append(ScalarValue::Int64(other), ScalarValue::Int64(other));
+    let filters = [filter];
+    let check = |key| {
+        let source = IcebergTableSource::open("t", &table, None).unwrap();
+        assert!(
+            source
+                .try_data_files()
+                .unwrap()
+                .iter()
+                .any(|file| file.partition["part"].as_ref() == Some(&key))
+        );
+        let (parts, _) = source.plan_morsels(None, &filters, 1024).unwrap();
+        assert_eq!(parts.len(), 1);
+        let batches = source.read_morsel(&parts[0], 1024).unwrap();
+        assert_eq!(
+            batches[0].compact().get_row(0),
+            [ScalarValue::Int64(i64::from(id))]
+        );
+    };
+    check(ScalarValue::Int32(wrapped));
+    assert!(rewrite_manifests(&table, 1 << 20).unwrap().committed);
+    check(ScalarValue::Int64(i64::from(wrapped)));
+}
+
+#[test]
+fn bound_commits_reject_purged_and_recreated_tables_with_the_same_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("table");
+    let location = table.to_str().unwrap();
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, true)]);
+    let credentials = StorageCredentials::default();
+    let create = || {
+        IcebergTableWriter::create_empty_table_location(
+            location,
+            &schema,
+            &[],
+            2,
+            false,
+            &credentials,
+        )
+        .unwrap();
+        IcebergTableSource::open("t", &table, None)
+            .unwrap()
+            .write_options()
+            .unwrap()
+    };
+    let bound = create();
+    assert_eq!(bound.iceberg_base_spec_id, Some(0));
+    let reject = |mode, partition_by: &[String], message: &str| {
+        let err = IcebergTableWriter::commit_parquet_files_location_with_options(
+            location,
+            &schema,
+            partition_by,
+            &[],
+            mode,
+            &bound,
+            &credentials,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::CasConflict);
+        assert!(err.message.contains(message), "{err}");
+    };
+    let reject_replacement = |message: &str| {
+        let err = IcebergTableWriter::create_empty_table_with_options(
+            location,
+            &schema,
+            &[],
+            &bound,
+            true,
+            &credentials,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::CasConflict);
+        assert!(err.message.contains(message), "{err}");
+    };
+    reject(
+        SinkWriteMode::Overwrite,
+        &["id".into()],
+        "partition columns do not match",
+    );
+    std::fs::remove_dir_all(&table).unwrap();
+    reject_replacement("metadata is missing");
+    for mode in [SinkWriteMode::Append, SinkWriteMode::Overwrite] {
+        reject(mode, &[], "metadata is missing");
+        assert!(!table.join("metadata").exists());
+    }
+    let replacement = create();
+    assert_eq!(replacement.iceberg_base_spec_id, Some(0));
+    assert_ne!(
+        replacement.iceberg_base_table_uuid,
+        bound.iceberg_base_table_uuid
+    );
+    reject_replacement("UUID changed");
+    for mode in [SinkWriteMode::Append, SinkWriteMode::Overwrite] {
+        reject(mode, &[], "UUID changed");
+    }
+    let (version, _, metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
+    assert_eq!(version, 1);
+    assert!(metadata.current_snapshot_id.is_none());
+}
+
+#[test]
 fn partition_summaries_report_nan_outside_bounds() {
+    let schema = super::schema::iceberg_schema_for_write(
+        &Schema::new(vec![
+            Field::new("reading", DataType::Float64, true),
+            Field::new("station", DataType::Int64, true),
+        ]),
+        &[1, 2],
+    )
+    .unwrap();
     let spec = PartitionSpec {
         spec_id: 0,
         fields: ["reading", "station"]
             .iter()
             .zip(1..)
             .map(|(name, id)| PartitionField {
-                source_id: id,
+                source_id: Some(id),
+                source_ids: None,
                 field_id: 1000 + id,
                 name: (*name).to_owned(),
                 transform: "identity".into(),
@@ -292,7 +775,9 @@ fn partition_summaries_report_nan_outside_bounds() {
             ("station", Some(ScalarValue::Int64(station))),
         ])
     });
-    let summaries = compute_partition_summaries(Some(&spec), &entries).unwrap();
+    let summaries = compute_partition_summaries(&schema, Some(&spec), &entries)
+        .unwrap()
+        .unwrap();
     let reading = &summaries[0];
     assert!(reading.contains_null);
     assert_eq!(reading.contains_nan, Some(true));
@@ -312,11 +797,291 @@ fn partition_summaries_report_nan_outside_bounds() {
         spec_id: 0,
         fields: spec.fields[..1].to_vec(),
     };
-    let summary = &compute_partition_summaries(Some(&spec), &only_nan).unwrap()[0];
+    let summary = &compute_partition_summaries(&schema, Some(&spec), &only_nan)
+        .unwrap()
+        .unwrap()[0];
     assert_eq!(summary.contains_nan, Some(true));
     assert!(!summary.contains_null);
     assert_eq!(summary.lower_bound, None);
     assert_eq!(summary.upper_bound, None);
+}
+
+#[test]
+fn bound_write_rejects_long_replaced_by_time_under_the_same_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("clocks");
+    let location = table.to_str().unwrap();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("clock", DataType::Int64, true),
+    ]);
+    let partition_by = ["id".to_owned()];
+    let credentials = StorageCredentials::default();
+    let commit = |mode, options: &SinkOptions| {
+        IcebergTableWriter::commit_parquet_files_location_with_options(
+            location,
+            &schema,
+            &partition_by,
+            &[],
+            mode,
+            options,
+            &credentials,
+        )
+    };
+    let bind = || {
+        IcebergTableSource::open("clocks", &table, None)
+            .unwrap()
+            .write_options()
+            .unwrap()
+    };
+    commit(SinkWriteMode::Overwrite, &SinkOptions::default()).unwrap();
+    let stale = bind();
+    assert!(stale.iceberg_temporal_columns.is_empty());
+    let replacement = SinkOptions {
+        iceberg_temporal_columns: [("clock".into(), IcebergTemporalType::Time)].into(),
+        ..Default::default()
+    };
+    commit(SinkWriteMode::Overwrite, &replacement).unwrap();
+    let current = bind();
+    assert_eq!(
+        current.iceberg_base_table_uuid,
+        stale.iceberg_base_table_uuid
+    );
+    assert_eq!(current.iceberg_base_spec_id, stale.iceberg_base_spec_id);
+    assert_eq!(
+        current.iceberg_temporal_columns,
+        replacement.iceberg_temporal_columns
+    );
+    let error = resolve_iceberg_write_layout_location(
+        location,
+        &schema,
+        SinkWriteMode::Append,
+        &credentials,
+        None,
+        &stale,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+    for mode in [SinkWriteMode::Append, SinkWriteMode::Overwrite] {
+        let error = commit(mode, &stale).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+        assert!(error.message.contains("temporal"), "{error}");
+    }
+    commit(SinkWriteMode::Append, &current).unwrap();
+    commit(SinkWriteMode::Overwrite, &SinkOptions::default()).unwrap();
+    let error = commit(SinkWriteMode::Append, &current).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+    assert!(error.message.contains("temporal"), "{error}");
+}
+
+#[test]
+fn worker_footer_stats_cannot_be_reused_after_a_temporal_type_change() {
+    let root = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![Field::new("clock", DataType::Int64, false)]);
+    let file = stage_scalar(root.path(), &schema, ScalarValue::Int64(1));
+    let mut target = super::schema::iceberg_schema_for_write(&schema, &[1]).unwrap();
+    let stats = compute_data_file_stats(&file.staged_path, &schema, &target).unwrap();
+    validate_precomputed_footer_stats(&stats, &target).unwrap();
+    target.fields[0].field_type = "time".into();
+    let error = validate_precomputed_footer_stats(&stats, &target).unwrap_err();
+    assert!(error.message.contains("temporal column types"), "{error}");
+}
+
+fn commit_staged_clock<T: parquet::data_type::DataType>(
+    ty: Option<IcebergTemporalType>,
+    annotation: &str,
+    stats: EnabledStatistics,
+    last: Option<T::T>,
+) -> exn::Result<(), crate::IoError> {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("clocks");
+    let dt = match ty {
+        None | Some(IcebergTemporalType::Time) => DataType::Int64,
+        Some(IcebergTemporalType::Timestamp | IcebergTemporalType::Timestamptz) => {
+            DataType::TimestampMicros
+        }
+    };
+    let schema = Schema::new(vec![Field::new("clock", dt, true)]);
+    let mut options = SinkOptions::default();
+    if let Some(ty) = ty {
+        options.iceberg_temporal_columns.insert("clock".into(), ty);
+    }
+    IcebergTableWriter::create_empty_table_with_options(
+        table.to_str().unwrap(),
+        &schema,
+        &[],
+        &options,
+        false,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    let staged_path = root.path().join("staged.parquet");
+    let message = parse_message_type(&format!(
+        "message root {{ OPTIONAL {} clock {annotation} = 1; }}",
+        T::get_physical_type()
+    ))
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(stats)
+        .build();
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(&staged_path).unwrap(),
+        Arc::new(message),
+        Arc::new(props),
+    )
+    .unwrap();
+    for value in [Some(T::T::default()), last] {
+        let mut group = writer.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        let levels = [i16::from(value.is_some())];
+        column
+            .typed::<T>()
+            .write_batch(value.as_slice(), Some(&levels), None)
+            .unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+    }
+    writer.close().unwrap();
+    let file = IcebergStagedFile {
+        bytes_written: std::fs::metadata(&staged_path).unwrap().len(),
+        staged_path: staged_path.clone(),
+        relative_name: "part.parquet".into(),
+        partition_values: HashMap::new(),
+        rows_written: 2,
+        remote_uri: None,
+        precomputed_stats: None,
+    };
+    let result = IcebergTableWriter::commit_parquet_files(
+        &table,
+        &schema,
+        &[],
+        &[file],
+        IcebergCommitMode::Append,
+        3,
+    );
+    if result.is_err() {
+        assert!(staged_path.exists());
+        let (version, _, metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
+        assert_eq!(version, 1);
+        assert!(metadata.current_snapshot_id.is_none());
+    }
+    result.map(|_| ())
+}
+
+#[test]
+fn staged_bigint_rejects_legacy_parquet_temporal_annotations() {
+    let stats = EnabledStatistics::Chunk;
+    let error =
+        commit_staged_clock::<Int32Type>(None, "(TIME_MILLIS)", stats, Some(1)).unwrap_err();
+    assert!(error.message.contains("logical type"), "{error}");
+    assert!(error.message.contains("TIME_MILLIS"), "{error}");
+    for annotation in ["TIME_MICROS", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS"] {
+        let error =
+            commit_staged_clock::<Int64Type>(None, &format!("({annotation})"), stats, Some(1))
+                .unwrap_err();
+        assert!(error.message.contains("logical type"), "{error}");
+        assert!(error.message.contains(annotation), "{error}");
+    }
+}
+
+#[test]
+fn staged_parquet_requires_matching_temporal_annotations() {
+    use IcebergTemporalType::*;
+
+    for (ty, annotation) in [
+        (Time, ""),
+        (Time, "(TIME_MICROS)"),
+        (Time, "(TIME(MICROS,true))"),
+        (Time, "(TIME(NANOS,false))"),
+        (Timestamp, "(TIMESTAMP_MICROS)"),
+        (Timestamp, "(TIMESTAMP(MICROS,true))"),
+        (Timestamptz, "(TIMESTAMP_MILLIS)"),
+        (Timestamptz, "(TIMESTAMP(MICROS,false))"),
+        (Timestamp, "(TIMESTAMP(MILLIS,false))"),
+    ] {
+        let error = commit_staged_clock::<Int64Type>(
+            Some(ty),
+            annotation,
+            EnabledStatistics::Chunk,
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("logical type"),
+            "{ty:?} {annotation}: {error}"
+        );
+    }
+}
+
+#[test]
+fn staged_time_requires_valid_bounds_in_every_non_null_row_group() {
+    let commit = |stats, last| {
+        commit_staged_clock::<Int64Type>(
+            Some(IcebergTemporalType::Time),
+            "(TIME(MICROS,false))",
+            stats,
+            last,
+        )
+    };
+    for (stats, last) in [
+        (EnabledStatistics::Chunk, -1),
+        (EnabledStatistics::Chunk, MICROS_PER_DAY),
+        (EnabledStatistics::None, 1),
+    ] {
+        let error = commit(stats, Some(last)).unwrap_err();
+        assert!(error.message.contains("within one day"), "{error}");
+    }
+    commit(EnabledStatistics::Chunk, Some(MICROS_PER_DAY - 1)).unwrap();
+    commit(EnabledStatistics::Chunk, None).unwrap();
+}
+
+#[test]
+fn append_inherits_temporal_types_and_rejects_conflicting_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clocks");
+    let location = path.to_str().unwrap();
+    let schema = Schema::new(vec![
+        Field::new("clock", DataType::Int64, true),
+        Field::new("instant", DataType::TimestampMicros, true),
+        Field::new("local_ts", DataType::TimestampMicros, true),
+    ]);
+    let declared = SinkOptions {
+        iceberg_temporal_columns: [
+            ("clock".into(), IcebergTemporalType::Time),
+            ("instant".into(), IcebergTemporalType::Timestamptz),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let credentials = StorageCredentials::default();
+    IcebergTableWriter::create_empty_table_with_options(
+        location,
+        &schema,
+        &[],
+        &declared,
+        false,
+        &credentials,
+    )
+    .unwrap();
+    let resolve = |options: &SinkOptions| {
+        resolve_iceberg_write_layout_location(
+            location,
+            &schema,
+            SinkWriteMode::Append,
+            &credentials,
+            None,
+            options,
+        )
+    };
+    let mut options = SinkOptions::default();
+    let (ice, _) = resolve(&options).unwrap();
+    assert_eq!(ice.fields[0].primitive_type(), Some("time"));
+    assert_eq!(ice.fields[1].primitive_type(), Some("timestamptz"));
+    assert_eq!(ice.fields[2].primitive_type(), Some("timestamp"));
+    options
+        .iceberg_temporal_columns
+        .insert("local_ts".into(), IcebergTemporalType::Timestamptz);
+    assert!(resolve(&options).is_err());
 }
 
 /// The overwrite schema and the field IDs embedded in staged files must agree. A nested
@@ -324,8 +1089,25 @@ fn partition_summaries_report_nan_outside_bounds() {
 /// `variant` assigns a new ID even though the IR layout is unchanged.
 #[test]
 fn overwrite_assigns_new_id_to_nested_column_rewritten_as_variant() {
-    let root = std::env::temp_dir().join(crate::new_run_id());
-    let table_dir = root.join("table");
+    let structure = serde_json::json!({
+        "type": "struct",
+        "fields": [{"id": 3, "name": "a", "required": false, "type": "long"}],
+    });
+    let list = serde_json::json!({
+        "type": "list", "element-id": 3, "element": "long", "element-required": false,
+    });
+    let map = serde_json::json!({
+        "type": "map", "key-id": 3, "key": "string",
+        "value-id": 4, "value": "long", "value-required": false,
+    });
+    check_nested_column_writes(structure, 3, r#"{"a":1}"#);
+    check_nested_column_writes(list, 3, "[1]");
+    check_nested_column_writes(map, 4, r#"{"a":1}"#);
+}
+
+fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let table_dir = root.path().join("table");
     std::fs::create_dir_all(table_dir.join("metadata")).unwrap();
     let field = |id, name: &str, field_type| IcebergField {
         id,
@@ -335,10 +1117,6 @@ fn overwrite_assigns_new_id_to_nested_column_rewritten_as_variant() {
         initial_default: None,
         write_default: None,
     };
-    let nested = serde_json::json!({
-        "type": "struct",
-        "fields": [{"id": 3, "name": "a", "required": false, "type": "long"}],
-    });
     let prior = IcebergSchema {
         schema_type: "struct".into(),
         schema_id: 0,
@@ -356,7 +1134,7 @@ fn overwrite_assigns_new_id_to_nested_column_rewritten_as_variant() {
             spec_id: 0,
             fields: Vec::new(),
         }),
-        3,
+        last_id,
     );
     write_metadata_and_hint(&table_dir.join("metadata"), 1, &metadata, None).unwrap();
 
@@ -364,11 +1142,7 @@ fn overwrite_assigns_new_id_to_nested_column_rewritten_as_variant() {
         Field::new("id", DataType::Int64, true),
         Field::new("payload", DataType::Variant, true),
     ]);
-    let field_ids =
-        resolve_iceberg_write_field_ids(&table_dir, &schema, SinkWriteMode::Overwrite).unwrap();
-    assert_eq!(field_ids, [1, 4]);
-
-    let payload = goose_ir::variant::parse_json(r#"{"a":1}"#).unwrap();
+    let payload = goose_ir::variant::parse_json(json).unwrap();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
@@ -379,17 +1153,48 @@ fn overwrite_assigns_new_id_to_nested_column_rewritten_as_variant() {
         ],
     )
     .unwrap();
-    let staged_path = root.join("staged.parquet");
-    write_parquet_file_with_field_ids(&staged_path, &schema, &field_ids, &[batch], 1024).unwrap();
-    let staged = IcebergStagedFile {
-        staged_path: staged_path.clone(),
-        relative_name: "part-0.parquet".into(),
-        partition_values: HashMap::new(),
-        rows_written: 1,
-        bytes_written: std::fs::metadata(&staged_path).unwrap().len(),
-        remote_uri: None,
-        precomputed_stats: None,
+    let location = table_dir.to_str().unwrap();
+    let credentials = StorageCredentials::default();
+    let resolve = |mode, options: &SinkOptions| {
+        resolve_iceberg_write_layout_location(location, &schema, mode, &credentials, None, options)
     };
+    let bound = IcebergTableSource::open("t", &table_dir, None)
+        .unwrap()
+        .write_options()
+        .unwrap();
+    let incompatible = stage_batch(root.path(), "nested.parquet", &[1, 2], &batch);
+    for mode in [SinkWriteMode::Append, SinkWriteMode::Overwrite] {
+        let error = resolve(mode, &bound).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+        assert!(
+            error.message.contains("nested Iceberg column 'payload'"),
+            "{error}"
+        );
+        let error = IcebergTableWriter::commit_parquet_files_location_with_options(
+            location,
+            &schema,
+            &[],
+            std::slice::from_ref(&incompatible),
+            mode,
+            &bound,
+            &credentials,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+        assert!(
+            error.message.contains("nested Iceberg column 'payload'"),
+            "{error}"
+        );
+        assert!(incompatible.staged_path.exists());
+        let (version, _, unchanged) = load_existing_metadata_version(&table_dir).unwrap().unwrap();
+        assert_eq!(version, 1);
+        assert!(unchanged.current_snapshot_id.is_none());
+    }
+
+    let (resolved, _) = resolve(SinkWriteMode::Overwrite, &SinkOptions::default()).unwrap();
+    let field_ids: Vec<_> = resolved.fields.iter().map(|f| f.id).collect();
+    assert_eq!(field_ids, [1, last_id + 1]);
+    let staged = stage_batch(root.path(), "staged.parquet", &field_ids, &batch);
     let result = IcebergTableWriter::commit_parquet_files(
         &table_dir,
         &schema,
@@ -408,7 +1213,427 @@ fn overwrite_assigns_new_id_to_nested_column_rewritten_as_variant() {
         .iter()
         .map(|f| (f.id, f.primitive_type()))
         .collect();
-    assert_eq!(fields, [(1, Some("long")), (4, Some("variant"))]);
-    assert_eq!(committed.last_column_id, 4);
-    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(fields, [(1, Some("long")), (last_id + 1, Some("variant"))]);
+    assert_eq!(committed.last_column_id, last_id + 1);
+}
+
+#[test]
+fn overwrite_rejects_redundant_partition_transforms_with_distinct_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("redundant_part");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let initial_options = SinkOptions {
+        iceberg_partitions: vec![goose_ir::PartitionConfig {
+            source_col: "id".into(),
+            partition_field_name: "a".into(),
+            transform: goose_ir::PartitionTransform::Bucket(8),
+        }],
+        ..Default::default()
+    };
+    let mut staged = stage_scalar(dir.path(), &schema, ScalarValue::Int64(7));
+    let bucket_val = crate::iceberg::partition::transform_value(
+        goose_ir::PartitionTransform::Bucket(8),
+        ScalarValue::Int64(7),
+    )
+    .unwrap();
+    staged.partition_values.insert("a".into(), Some(bucket_val));
+    IcebergTableWriter::commit_parquet_files_location_with_options(
+        &table_dir.to_string_lossy(),
+        &schema,
+        &[],
+        &[staged],
+        SinkWriteMode::Overwrite,
+        &initial_options,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    use crate::TableSource;
+    let opened = IcebergTableSource::open("redundant_part", &table_dir, None).unwrap();
+    let eq_filter = goose_ir::col("id").eq(goose_ir::lit(7_i64));
+    let (planned, _) = opened
+        .plan_morsels(None, std::slice::from_ref(&eq_filter), 1024)
+        .unwrap();
+    assert_eq!(planned.len(), 1);
+    let batches = opened.read_morsel(&planned[0], 1024).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].num_rows, 1);
+    assert_eq!(batches[0].get_row(0), vec![ScalarValue::Int64(7)]);
+    assert_eq!(opened.try_data_files().unwrap().len(), 1);
+
+    let duplicate_options = SinkOptions {
+        iceberg_partitions: vec![
+            goose_ir::PartitionConfig {
+                source_col: "id".into(),
+                partition_field_name: "a".into(),
+                transform: goose_ir::PartitionTransform::Bucket(8),
+            },
+            goose_ir::PartitionConfig {
+                source_col: "id".into(),
+                partition_field_name: "b".into(),
+                transform: goose_ir::PartitionTransform::Bucket(8),
+            },
+        ],
+        ..Default::default()
+    };
+    let second = stage_scalar(dir.path(), &schema, ScalarValue::Int64(9));
+    let error = IcebergTableWriter::commit_parquet_files_location_with_options(
+        &table_dir.to_string_lossy(),
+        &schema,
+        &[],
+        &[second],
+        SinkWriteMode::Overwrite,
+        &duplicate_options,
+        &StorageCredentials::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(
+        error.message.contains("Duplicate partition transform"),
+        "{error}"
+    );
+    let (_, _, metadata) = load_existing_metadata_version(&table_dir).unwrap().unwrap();
+    assert_eq!(metadata.partition_specs.len(), 1);
+    assert_eq!(metadata.partition_specs[0].fields.len(), 1);
+}
+
+#[test]
+fn v1_metadata_normalizes_missing_field_ids_in_partition_specs_array() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_path = dir.path().join("v1.metadata.json");
+    let raw = serde_json::json!({
+        "format-version": 1,
+        "location": "file:///tmp/v1-specs",
+        "last-updated-ms": 0,
+        "last-column-id": 2,
+        "schema": {
+            "type": "struct",
+            "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"},
+                {"id": 2, "name": "d", "required": false, "type": "date"}
+            ]
+        },
+        "default-spec-id": 0,
+        "partition-specs": [
+            {
+                "spec-id": 0,
+                "fields": [
+                    {"source-id": 1, "name": "id", "transform": "identity"},
+                    {"source-id": 2, "name": "d_day", "transform": "day"}
+                ]
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(&meta_path, raw).unwrap();
+    let meta = IcebergTableMetadata::load_from_file(&meta_path).unwrap();
+    assert_eq!(meta.partition_specs.len(), 1);
+    let ids: Vec<_> = meta.partition_specs[0]
+        .fields
+        .iter()
+        .map(|f| f.field_id)
+        .collect();
+    assert_eq!(ids, [1000, 1001]);
+}
+
+#[test]
+fn commit_rejects_missing_staged_partition_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("missing_part");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let options = SinkOptions {
+        iceberg_partitions: vec![goose_ir::PartitionConfig {
+            source_col: "id".into(),
+            partition_field_name: "a".into(),
+            transform: goose_ir::PartitionTransform::Bucket(8),
+        }],
+        ..Default::default()
+    };
+    let staged = stage_scalar(dir.path(), &schema, ScalarValue::Int64(7));
+    let error = IcebergTableWriter::commit_parquet_files_location_with_options(
+        &table_dir.to_string_lossy(),
+        &schema,
+        &[],
+        &[staged],
+        SinkWriteMode::Overwrite,
+        &options,
+        &StorageCredentials::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(
+        error.message.contains("Missing Iceberg partition value"),
+        "{error}"
+    );
+}
+
+#[test]
+fn v1_append_reconstructs_missing_manifest_file_and_row_counts() {
+    let root = tempfile::tempdir().unwrap();
+    let (table, schema) = legacy_table(root.path());
+    let (_, meta_path, mut metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
+    // Rewrite the v1 manifest list without optional file/row counters and strip snapshot totals.
+    let snap = metadata.snapshots.first_mut().unwrap();
+    snap.summary.remove("total-data-files");
+    snap.summary.remove("total-records");
+    let ml_path = crate::iceberg::metadata::resolve_iceberg_path_with_location(
+        &table,
+        Some(&metadata.location),
+        &snap.manifest_list,
+    );
+    let prior = crate::iceberg::manifest::read_manifest_list(&ml_path).unwrap();
+    assert_eq!(prior.len(), 1);
+    let v1_schema = crate::iceberg::avro::AvroSchema::parse_str(
+        r#"{
+            "type": "record",
+            "name": "manifest_file",
+            "fields": [
+                {"name": "manifest_path", "type": "string"},
+                {"name": "manifest_length", "type": "long"},
+                {"name": "partition_spec_id", "type": "int"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut avro_writer = crate::iceberg::avro::AvroWriter::new(&v1_schema);
+    avro_writer
+        .append_value(crate::iceberg::avro::AvroValue::Record(vec![
+            (
+                "manifest_path".into(),
+                crate::iceberg::avro::AvroValue::String(prior[0].manifest_path.clone()),
+            ),
+            (
+                "manifest_length".into(),
+                crate::iceberg::avro::AvroValue::Long(prior[0].manifest_length),
+            ),
+            (
+                "partition_spec_id".into(),
+                crate::iceberg::avro::AvroValue::Int(prior[0].partition_spec_id),
+            ),
+        ]))
+        .unwrap();
+    let raw_v1_list = avro_writer.into_inner().unwrap();
+    std::fs::write(&ml_path, raw_v1_list).unwrap();
+    let legacy = serde_json::json!({
+        "format-version": 1,
+        "table-uuid": "11111111-2222-3333-4444-555555555555",
+        "location": metadata.location,
+        "last-updated-ms": metadata.last_updated_ms,
+        "last-column-id": 1,
+        "schema": metadata.current_schema().unwrap(),
+        "partition-spec": [],
+        "current-snapshot-id": metadata.current_snapshot_id,
+        "snapshots": metadata.snapshots
+    });
+    std::fs::write(&meta_path, legacy.to_string()).unwrap();
+
+    let next_file = stage_scalar(root.path(), &schema, ScalarValue::Int32(99));
+    IcebergTableWriter::commit_parquet_files(
+        &table,
+        &schema,
+        &[],
+        &[next_file],
+        IcebergCommitMode::Append,
+        2,
+    )
+    .unwrap();
+
+    let (_, _, upgraded) = load_existing_metadata_version(&table).unwrap().unwrap();
+    assert_eq!(upgraded.format_version, 2);
+    let cur = upgraded.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        cur.summary.get("total-data-files").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        cur.summary.get("total-records").map(String::as_str),
+        Some("2")
+    );
+    let new_ml_path = crate::iceberg::metadata::resolve_iceberg_path_with_location(
+        &table,
+        Some(&upgraded.location),
+        &cur.manifest_list,
+    );
+    let entries = crate::iceberg::manifest::read_manifest_list(&new_ml_path).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].added_files_count, 1);
+    assert_eq!(entries[0].existing_files_count, 0);
+    assert_eq!(entries[0].deleted_files_count, 0);
+    assert_eq!(entries[0].added_rows_count, Some(1));
+    assert_eq!(entries[0].existing_rows_count, Some(0));
+    assert_eq!(entries[0].deleted_rows_count, 0);
+}
+
+#[test]
+fn commit_preserves_all_staged_files_when_any_partition_map_is_missing_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("preserve_staged");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let options = SinkOptions {
+        iceberg_partitions: vec![goose_ir::PartitionConfig {
+            source_col: "id".into(),
+            partition_field_name: "a".into(),
+            transform: goose_ir::PartitionTransform::Bucket(8),
+        }],
+        ..Default::default()
+    };
+    let mut first = stage_scalar(dir.path(), &schema, ScalarValue::Int64(7));
+    first.relative_name = "first.parquet".into();
+    let first_path = dir.path().join("first.parquet");
+    std::fs::rename(&first.staged_path, &first_path).unwrap();
+    first.staged_path = first_path.clone();
+    let bucket_val = crate::iceberg::partition::transform_value(
+        goose_ir::PartitionTransform::Bucket(8),
+        ScalarValue::Int64(7),
+    )
+    .unwrap();
+    first.partition_values.insert("a".into(), Some(bucket_val));
+
+    let second = stage_scalar(dir.path(), &schema, ScalarValue::Int64(9));
+    let second_path = second.staged_path.clone();
+
+    let error = IcebergTableWriter::commit_parquet_files_location_with_options(
+        &table_dir.to_string_lossy(),
+        &schema,
+        &[],
+        &[first, second],
+        SinkWriteMode::Overwrite,
+        &options,
+        &StorageCredentials::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(
+        first_path.exists(),
+        "first staged file must remain untouched on rejected multi-file commit"
+    );
+    assert!(
+        second_path.exists(),
+        "second staged file must remain untouched on rejected multi-file commit"
+    );
+}
+
+#[test]
+fn v1_append_reconstructs_missing_deleted_rows_count_when_deleted_files_present() {
+    let root = tempfile::tempdir().unwrap();
+    let (table, schema) = legacy_table(root.path());
+    let (_, meta_path, metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
+    let snap = metadata.snapshots.first().unwrap();
+    let ml_path = crate::iceberg::metadata::resolve_iceberg_path_with_location(
+        &table,
+        Some(&metadata.location),
+        &snap.manifest_list,
+    );
+    let prior = crate::iceberg::manifest::read_manifest_list(&ml_path).unwrap();
+    let manifest_path = crate::iceberg::metadata::resolve_iceberg_path_with_location(
+        &table,
+        Some(&metadata.location),
+        &prior[0].manifest_path,
+    );
+    let mut manifest_entries =
+        crate::iceberg::manifest::read_manifest_file(&manifest_path).unwrap();
+    let mut deleted_entry = manifest_entries[0].clone();
+    deleted_entry.status = 2;
+    deleted_entry.data_file.record_count = 5;
+    manifest_entries.push(deleted_entry);
+    let rewritten_manifest = crate::iceberg::manifest::write_manifest_file_to_bytes(
+        metadata.current_schema().unwrap(),
+        None,
+        &manifest_entries,
+        1,
+    )
+    .unwrap();
+    let manifest_len = rewritten_manifest.len() as i64;
+    std::fs::write(&manifest_path, rewritten_manifest).unwrap();
+
+    // Write a v1 manifest list with all counters present EXCEPT `deleted_rows_count`.
+    let v1_schema = crate::iceberg::avro::AvroSchema::parse_str(
+        r#"{
+            "type": "record",
+            "name": "manifest_file",
+            "fields": [
+                {"name": "manifest_path", "type": "string"},
+                {"name": "manifest_length", "type": "long"},
+                {"name": "partition_spec_id", "type": "int"},
+                {"name": "added_files_count", "type": "int"},
+                {"name": "existing_files_count", "type": "int"},
+                {"name": "deleted_files_count", "type": "int"},
+                {"name": "added_rows_count", "type": "long"},
+                {"name": "existing_rows_count", "type": "long"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut avro_writer = crate::iceberg::avro::AvroWriter::new(&v1_schema);
+    avro_writer
+        .append_value(crate::iceberg::avro::AvroValue::Record(vec![
+            (
+                "manifest_path".into(),
+                crate::iceberg::avro::AvroValue::String(prior[0].manifest_path.clone()),
+            ),
+            (
+                "manifest_length".into(),
+                crate::iceberg::avro::AvroValue::Long(manifest_len),
+            ),
+            (
+                "partition_spec_id".into(),
+                crate::iceberg::avro::AvroValue::Int(prior[0].partition_spec_id),
+            ),
+            (
+                "added_files_count".into(),
+                crate::iceberg::avro::AvroValue::Int(1),
+            ),
+            (
+                "existing_files_count".into(),
+                crate::iceberg::avro::AvroValue::Int(0),
+            ),
+            (
+                "deleted_files_count".into(),
+                crate::iceberg::avro::AvroValue::Int(1),
+            ),
+            (
+                "added_rows_count".into(),
+                crate::iceberg::avro::AvroValue::Long(1),
+            ),
+            (
+                "existing_rows_count".into(),
+                crate::iceberg::avro::AvroValue::Long(0),
+            ),
+        ]))
+        .unwrap();
+    std::fs::write(&ml_path, avro_writer.into_inner().unwrap()).unwrap();
+    let legacy = serde_json::json!({
+        "format-version": 1,
+        "table-uuid": "11111111-2222-3333-4444-555555555555",
+        "location": metadata.location,
+        "last-updated-ms": metadata.last_updated_ms,
+        "last-column-id": 1,
+        "schema": metadata.current_schema().unwrap(),
+        "partition-spec": [],
+        "current-snapshot-id": metadata.current_snapshot_id,
+        "snapshots": metadata.snapshots
+    });
+    std::fs::write(&meta_path, legacy.to_string()).unwrap();
+
+    let next_file = stage_scalar(root.path(), &schema, ScalarValue::Int32(99));
+    IcebergTableWriter::commit_parquet_files(
+        &table,
+        &schema,
+        &[],
+        &[next_file],
+        IcebergCommitMode::Append,
+        2,
+    )
+    .unwrap();
+
+    let (_, _, upgraded) = load_existing_metadata_version(&table).unwrap().unwrap();
+    let cur = upgraded.resolve_snapshot(None).unwrap().unwrap();
+    let new_ml_path = crate::iceberg::metadata::resolve_iceberg_path_with_location(
+        &table,
+        Some(&upgraded.location),
+        &cur.manifest_list,
+    );
+    let entries = crate::iceberg::manifest::read_manifest_list(&new_ml_path).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].deleted_files_count, 1);
+    assert_eq!(entries[0].deleted_rows_count, 5);
 }

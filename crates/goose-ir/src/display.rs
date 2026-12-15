@@ -667,10 +667,25 @@ impl LogicalPlan {
                     Some(t) => format!(", table={t}"),
                     None => String::new(),
                 };
-                let parts = if spec.partition_by.is_empty() {
-                    String::new()
-                } else {
+                let parts = if !spec.partition_by.is_empty() {
                     format!(", partition_by=[{}]", spec.partition_by.join(", "))
+                } else if !spec.options.iceberg_partitions.is_empty() {
+                    let entries = spec
+                        .options
+                        .iceberg_partitions
+                        .iter()
+                        .map(|p| {
+                            if p.transform == crate::PartitionTransform::Identity {
+                                p.source_col.clone()
+                            } else {
+                                format!("{}({})", p.transform, p.source_col)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(", partition_by=[{entries}]")
+                } else {
+                    String::new()
                 };
                 let comp = match &spec.options.compression {
                     Some(c) => format!(", compression={c}"),

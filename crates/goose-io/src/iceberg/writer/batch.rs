@@ -23,7 +23,6 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::civil_from_days;
 use goose_vector::RowVector;
 
 use super::IcebergCommitMode;
@@ -31,7 +30,6 @@ use super::IcebergTableWriter;
 use super::POS_DELETE_FILE_PATH_FIELD_ID;
 use super::POS_DELETE_POS_FIELD_ID;
 use super::PartitionConfig;
-use super::PartitionTransform;
 use super::allocate_snapshot_id;
 use super::commit::validate_format_version;
 use super::prepare::SnapshotTotals;
@@ -41,6 +39,7 @@ use super::publish::current_timestamp_ms;
 use super::publish::load_existing_metadata_version;
 use super::publish::local_file_len;
 use super::publish::write_metadata_and_hint;
+use super::schema::build_partition_spec;
 use super::schema::ir_schema_to_iceberg;
 use super::snapshot::apply_snapshot_to_metadata;
 use super::snapshot::build_commit_summary;
@@ -60,10 +59,9 @@ use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::write_manifest_file_with_version;
 use crate::iceberg::manifest::write_manifest_list_with_meta;
 use crate::iceberg::metadata::IcebergDataFormat;
-use crate::iceberg::metadata::PartitionField;
-use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::partition::transform_value;
 use crate::parquet_writer::write_parquet_file_with_field_ids;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
@@ -175,9 +173,14 @@ impl IcebergTableWriter {
         ensure_directories(table_dir, Path::new("metadata"))?;
         let table_uri = path_to_file_uri(table_dir)?;
 
-        let ice_schema = ir_schema_to_iceberg(schema, 0)?;
+        let ice_schema = ir_schema_to_iceberg(schema, 0, &goose_ir::SinkOptions::default())?;
         let field_ids: Vec<i32> = ice_schema.fields.iter().map(|f| f.id).collect();
-        let part_spec = Some(build_configured_partition_spec(schema, partition.as_ref())?);
+        let part_spec = Some(build_partition_spec(
+            &ice_schema,
+            &[],
+            partition.as_slice(),
+            0,
+        )?);
 
         let compact_all =
             RowVector::concat(Arc::new(schema.clone()), batches).map_err(IoError::from_vector)?;
@@ -291,7 +294,8 @@ impl IcebergTableWriter {
                 entries,
                 format_version,
             )?;
-            let part_summaries = compute_partition_summaries(part_spec.as_ref(), entries);
+            let part_summaries =
+                compute_partition_summaries(&ice_schema, part_spec.as_ref(), entries)?;
             manifests.push(ManifestListEntry {
                 manifest_path: manifest_uri,
                 manifest_length: local_file_len(&manifest_abs)?,
@@ -335,7 +339,7 @@ impl IcebergTableWriter {
         let totals = SnapshotTotals {
             files: manifest_entries.len() as i64,
             records: total_rows,
-            bytes: total_bytes,
+            bytes: Some(total_bytes),
             delete_files: Some(delete_entries.len() as i64),
             pos_deletes: Some(total_pos_deletes),
             eq_deletes: Some(0),
@@ -395,34 +399,6 @@ fn write_goose_data_file(
     goose_file_stats(rows, schema, &columns, schema, ice_schema)
 }
 
-fn build_configured_partition_spec(
-    schema: &Schema,
-    partition: Option<&PartitionConfig>,
-) -> exn::Result<PartitionSpec, IoError> {
-    let fields = match partition {
-        Some(pc) => {
-            let src_idx = schema.index_of(&pc.source_col).ok_or_else(|| {
-                IoError::internal(format!(
-                    "Unknown Iceberg partition source column '{}'",
-                    pc.source_col
-                ))
-            })?;
-            let transform = match pc.transform {
-                PartitionTransform::Identity => "identity",
-                PartitionTransform::Year => "year",
-            };
-            vec![PartitionField {
-                source_id: (src_idx + 1) as i32,
-                field_id: 1000,
-                name: pc.partition_field_name.clone(),
-                transform: transform.to_string(),
-            }]
-        }
-        None => Vec::new(),
-    };
-    Ok(PartitionSpec { spec_id: 0, fields })
-}
-
 fn group_rows_by_partition(
     schema: &Schema,
     batch: &RowVector,
@@ -438,26 +414,8 @@ fn group_rows_by_partition(
     })?;
     let col = batch.column(src_idx);
     for r in 0..batch.num_rows {
-        let sv = col.get_scalar(r);
-        let key = if sv.is_null() {
-            None
-        } else {
-            match pc.transform {
-                PartitionTransform::Identity => Some(sv),
-                PartitionTransform::Year => match sv {
-                    ScalarValue::Date32(d) => Some(ScalarValue::Int32(civil_from_days(d).0 - 1970)),
-                    ScalarValue::TimestampMicros(us) => {
-                        let d = us.div_euclid(86_400_000_000) as i32;
-                        Some(ScalarValue::Int32(civil_from_days(d).0 - 1970))
-                    }
-                    other => {
-                        return Err(exn::Exn::new(IoError::internal(format!(
-                            "Year transform requires date/ts, got {other}"
-                        ))));
-                    }
-                },
-            }
-        };
+        let value = transform_value(pc.transform, col.get_scalar(r))?;
+        let key = (!value.is_null()).then_some(value);
         groups.entry(key).or_default().push(r as u32);
     }
     Ok(groups)

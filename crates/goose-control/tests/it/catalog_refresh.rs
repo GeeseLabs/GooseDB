@@ -18,6 +18,9 @@ use std::sync::Arc;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
+use goose_dataframe::SessionContext;
+use goose_io::IcebergTableMetadata;
+use goose_io::IcebergTableSource;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -88,6 +91,68 @@ fn replacing_parquet_and_external_iceberg_commit_refresh_executable_inputs() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn iceberg_refresh_replaces_inherited_identity_columns_with_the_active_layout() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, layout) in [
+        ("bucketed", "PARTITIONED BY (bucket(4, id))"),
+        ("plain", ""),
+    ] {
+        let table = root.path().join(name);
+        let mut writer = SessionContext::new();
+        writer.execute_etl_sql(&format!(
+            "CREATE TABLE {name} (id INT) USING ICEBERG LOCATION '{}' PARTITIONED BY (id) AS SELECT 1 AS id",
+            table.display()
+        )).unwrap();
+        let plane = ControlPlane::new(ControlPlaneConfig {
+            allow_local_paths: true,
+            ..Default::default()
+        });
+        let initial = plane.catalog.register_iceberg(name, &table, None).unwrap();
+        assert_eq!(initial.partition_by, ["id"]);
+        writer.execute_etl_sql(&format!(
+            "CREATE OR REPLACE TABLE {name} (id INT) USING ICEBERG LOCATION '{}' {layout} AS SELECT 2 AS id",
+            table.display()
+        )).unwrap();
+        let query = format!("SELECT id FROM {name} ORDER BY id");
+        assert_eq!(
+            plane.execute_sql(&query, Some(10)).unwrap().rows,
+            [vec![json!(2)]]
+        );
+        assert!(
+            plane
+                .catalog
+                .get_table(name)
+                .unwrap()
+                .partition_by
+                .is_empty()
+        );
+        for (mode, value) in [("OVERWRITE", 3), ("INTO", 4)] {
+            plane
+                .execute_sql(&format!("INSERT {mode} {name} SELECT {value} AS id"), None)
+                .unwrap();
+            let metadata = IcebergTableMetadata::load_from_table_dir(&table).unwrap();
+            assert_eq!(metadata.default_spec_id, 1);
+            let source = IcebergTableSource::open(name, &table, None).unwrap();
+            for file in source.try_data_files().unwrap() {
+                if layout.is_empty() {
+                    assert!(file.partition.is_empty());
+                } else {
+                    assert!(matches!(
+                        file.partition["id_bucket_4"],
+                        Some(ScalarValue::Int32(0..=3))
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            plane.execute_sql(&query, Some(10)).unwrap().rows,
+            [vec![json!(3)], vec![json!(4)]]
+        );
+    }
+}
+
 #[test]
 fn refresh_only_probes_referenced_tables() {
     let root = std::env::temp_dir().join(goose_io::new_run_id());

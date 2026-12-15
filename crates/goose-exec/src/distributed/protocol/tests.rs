@@ -108,7 +108,7 @@ fn catalog_sink_keeps_the_pinned_base_in_the_worker_plan() {
         SinkWriteMode::Append,
     );
     spec.options.explicit_location = true;
-    spec.options.iceberg_catalog = Some(goose_ir::plan::IcebergCatalogWrite {
+    spec.options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
         warehouse: "s3://bucket/lake".into(),
         namespace: vec!["sales".into()],
         name: "t".into(),
@@ -116,12 +116,64 @@ fn catalog_sink_keeps_the_pinned_base_in_the_worker_plan() {
             "commit-1".into(),
             "s3://bucket/lake/t/metadata/v1.metadata.json".into(),
         )),
-    });
+    }));
     let mut writer = BufWriter::new();
     encode_sink_spec(&mut writer, &spec);
     let mut reader = BufReader::new(&writer.buf);
     assert_eq!(decode_sink_spec(&mut reader).unwrap(), spec);
     assert_eq!(reader.remaining(), 0);
+}
+
+#[test]
+fn iceberg_partition_layout_round_trips_in_worker_plans() {
+    use goose_ir::plan::IcebergTemporalType;
+
+    let mut spec = goose_ir::SinkSpec::new(
+        "out",
+        goose_ir::SinkFormat::Iceberg,
+        goose_ir::SinkWriteMode::Append,
+    );
+    spec.options
+        .iceberg_partitions
+        .push(goose_ir::PartitionConfig {
+            source_col: "t".into(),
+            partition_field_name: "slot".into(),
+            transform: goose_ir::PartitionTransform::Bucket(31),
+        });
+    spec.options.iceberg_base_spec_id = Some(42);
+    spec.options.iceberg_base_table_uuid = Some("table-uuid".into());
+    spec.options.iceberg_temporal_columns = [
+        ("t".into(), IcebergTemporalType::Time),
+        ("ts".into(), IcebergTemporalType::Timestamptz),
+        ("local_ts".into(), IcebergTemporalType::Timestamp),
+    ]
+    .into();
+    spec.options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
+        warehouse: "lake".into(),
+        namespace: vec!["sales".into()],
+        name: "out".into(),
+        base: Some(("commit-1".into(), "out/metadata/v1.metadata.json".into())),
+    }));
+    spec.options = spec.options.with_column_compression("t", "zstd");
+    for format in ["parquet", "goose"] {
+        spec.options.format_options = [("write.format.default".into(), format.into())].into();
+        let mut writer = BufWriter::new();
+        encode_sink_spec(&mut writer, &spec);
+        let mut reader = BufReader::new(&writer.buf);
+        assert_eq!(decode_sink_spec(&mut reader).unwrap(), spec);
+        assert_eq!(reader.remaining(), 0);
+    }
+    for (key, value) in [("unknown", "goose"), ("write.format.default", "invalid")] {
+        spec.options.format_options = [(key.into(), value.into())].into();
+        let mut writer = BufWriter::new();
+        encode_sink_spec(&mut writer, &spec);
+        assert_eq!(
+            decode_sink_spec(&mut BufReader::new(&writer.buf))
+                .unwrap_err()
+                .code,
+            goose_ir::ErrorCode::DataCorruption
+        );
+    }
 }
 
 #[test]

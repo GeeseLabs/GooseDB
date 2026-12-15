@@ -23,11 +23,11 @@ use goose_ir::SinkOptions;
 
 use super::IcebergCommitMode;
 use super::allocate_snapshot_id;
-use super::schema::build_identity_partition_spec;
+use super::schema::build_partition_spec;
 use super::schema::evolve_overwrite_partition_spec;
 use super::schema::evolve_overwrite_schema;
 use super::schema::ir_schema_to_iceberg;
-use super::schema::validate_append_schema;
+use super::schema::validate_inherited_schema;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestListEntry;
@@ -36,9 +36,9 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
-use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::metadata::temporal_columns;
 use crate::object_store::ObjectStore;
 
 /// Running totals that a snapshot summary reports for the whole table.
@@ -46,7 +46,7 @@ use crate::object_store::ObjectStore;
 pub(super) struct SnapshotTotals {
     pub(super) files: i64,
     pub(super) records: i64,
-    pub(super) bytes: i64,
+    pub(super) bytes: Option<i64>,
     pub(super) delete_files: Option<i64>,
     pub(super) pos_deletes: Option<i64>,
     pub(super) eq_deletes: Option<i64>,
@@ -56,7 +56,7 @@ impl SnapshotTotals {
     const EMPTY: Self = Self {
         files: 0,
         records: 0,
-        bytes: 0,
+        bytes: Some(0),
         delete_files: Some(0),
         pos_deletes: Some(0),
         eq_deletes: Some(0),
@@ -135,6 +135,20 @@ fn new_table_uuid() -> String {
     )
 }
 
+/// Assign missing table identity only to the metadata being published. A v1 read
+/// must not invent a different UUID each time the table is opened.
+pub(super) fn upgrade_table_format(metadata: &mut IcebergTableMetadata, requested: u8) -> u8 {
+    let version = requested.max(metadata.format_version as u8);
+    metadata.format_version = i32::from(version);
+    if metadata.table_uuid.is_empty() {
+        metadata.table_uuid = new_table_uuid();
+    }
+    if version >= 3 {
+        metadata.next_row_id.get_or_insert(0);
+    }
+    version
+}
+
 fn read_prior_append_state(
     store: Option<&Arc<dyn ObjectStore>>,
     table_dir: &Path,
@@ -149,12 +163,16 @@ fn read_prior_append_state(
         &cur_snap.manifest_list,
     );
     let mut mlist = read_manifest_list_at(store, &ml_key)?;
-    // A v1 manifest list may omit row counts. An append must populate the
-    // required counters before carrying that manifest into a new v2/v3 list.
+    // A v1 manifest list may omit file and row counts (omitted file counts decode as -1).
+    // Reconstruct every missing counter before carrying that manifest into a v2/v3 list.
     for manifest in &mut mlist {
-        if manifest.added_rows_count.is_some_and(|n| n >= 0)
-            && manifest.existing_rows_count.is_some_and(|n| n >= 0)
-        {
+        let needs_counts = manifest.added_files_count < 0
+            || manifest.existing_files_count < 0
+            || manifest.deleted_files_count < 0
+            || manifest.added_rows_count.is_none_or(|n| n < 0)
+            || manifest.existing_rows_count.is_none_or(|n| n < 0)
+            || manifest.deleted_rows_count < 0;
+        if !needs_counts {
             continue;
         }
         let key = resolve_iceberg_location(
@@ -162,13 +180,21 @@ fn read_prior_append_state(
             Some(&prev_meta.location),
             &manifest.manifest_path,
         );
-        let mut added = 0_i64;
-        let mut existing = 0_i64;
+        let mut added_files = 0_i32;
+        let mut existing_files = 0_i32;
+        let mut deleted_files = 0_i32;
+        let mut added_rows = 0_i64;
+        let mut existing_rows = 0_i64;
+        let mut deleted_rows = 0_i64;
         for entry in crate::iceberg::manifest::read_manifest_file_at(store, &key)? {
-            let counter = match entry.status {
-                0 => &mut existing,
-                1 => &mut added,
-                2 => continue,
+            let rows = entry.data_file.record_count;
+            if rows < 0 {
+                return Err(IoError::data_corruption("Negative data file record count").into());
+            }
+            let (file_counter, row_counter) = match entry.status {
+                0 => (&mut existing_files, &mut existing_rows),
+                1 => (&mut added_files, &mut added_rows),
+                2 => (&mut deleted_files, &mut deleted_rows),
                 status => {
                     return Err(IoError::data_corruption(format!(
                         "Invalid manifest entry status {status}"
@@ -176,25 +202,40 @@ fn read_prior_append_state(
                     .into());
                 }
             };
-            let rows = entry.data_file.record_count;
-            if rows < 0 {
-                return Err(IoError::data_corruption("Negative data file record count").into());
-            }
-            *counter = counter
+            *file_counter = file_counter
+                .checked_add(1)
+                .ok_or_else(|| IoError::overflow("Iceberg manifest file count overflow"))?;
+            *row_counter = row_counter
                 .checked_add(rows)
                 .ok_or_else(|| IoError::overflow("Iceberg manifest row count overflow"))?;
         }
-        manifest.added_rows_count = Some(added);
-        manifest.existing_rows_count = Some(existing);
+        if manifest.added_files_count < 0 {
+            manifest.added_files_count = added_files;
+        }
+        if manifest.existing_files_count < 0 {
+            manifest.existing_files_count = existing_files;
+        }
+        if manifest.deleted_files_count < 0 || manifest.deleted_rows_count < 0 {
+            manifest.deleted_rows_count = deleted_rows;
+        }
+        if manifest.deleted_files_count < 0 {
+            manifest.deleted_files_count = deleted_files;
+        }
+        if manifest.added_rows_count.is_none() {
+            manifest.added_rows_count = Some(added_rows);
+        }
+        if manifest.existing_rows_count.is_none() {
+            manifest.existing_rows_count = Some(existing_rows);
+        }
     }
-    let parse_sum = |key: &str| {
+    let parse_non_neg = |k: &str| {
         cur_snap
             .summary
-            .get(key)
+            .get(k)
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|&n| n >= 0)
     };
-    let records = if let Some(total) = parse_sum("total-records") {
+    let records = if let Some(total) = parse_non_neg("total-records") {
         total
     } else {
         mlist
@@ -206,14 +247,28 @@ fn read_prior_append_state(
             })
             .ok_or_else(|| IoError::overflow("Iceberg snapshot row count overflow"))?
     };
+    let sum_live_files = |content: i32| -> exn::Result<i64, IoError> {
+        mlist
+            .iter()
+            .filter(|m| m.content == content)
+            .try_fold(0_i64, |n, m| {
+                n.checked_add(i64::from(m.added_files_count))?
+                    .checked_add(i64::from(m.existing_files_count))
+            })
+            .ok_or_else(|| IoError::overflow("Iceberg snapshot file count overflow").into())
+    };
+    let files = match parse_non_neg("total-data-files") {
+        Some(total) => total,
+        None => sum_live_files(0)?,
+    };
     let totals = SnapshotTotals {
-        files: parse_sum("total-data-files").unwrap_or_default(),
+        files,
         records,
-        bytes: parse_sum("total-files-size").unwrap_or_default(),
+        bytes: parse_non_neg("total-files-size"),
         // A data append carries forward any embedded deletes in inherited manifests.
-        delete_files: parse_sum("total-delete-files"),
-        pos_deletes: parse_sum("total-position-deletes"),
-        eq_deletes: parse_sum("total-equality-deletes"),
+        delete_files: parse_non_neg("total-delete-files"),
+        pos_deletes: parse_non_neg("total-position-deletes"),
+        eq_deletes: parse_non_neg("total-equality-deletes"),
     };
     Ok((mlist, totals))
 }
@@ -229,7 +284,7 @@ pub(crate) fn preflight_existing_overwrite(
     expected_rows: u64,
 ) -> exn::Result<bool, IoError> {
     let remote = crate::is_remote_uri(location);
-    let existing = if let Some(target) = &options.iceberg_catalog {
+    let existing = if let Some(target) = options.iceberg_catalog.as_deref() {
         crate::iceberg::directory_catalog::CatalogCommit::open(target, location, credentials)?
             .existing()?
     } else if remote {
@@ -267,6 +322,50 @@ pub(crate) fn preflight_existing_overwrite(
     Ok(true)
 }
 
+/// A write bound by INSERT must still target the same table and layout when
+/// staging starts and on every attempt to publish the snapshot.
+pub(super) fn validate_bound_table(
+    metadata: Option<&IcebergTableMetadata>,
+    options: &SinkOptions,
+) -> exn::Result<(), IoError> {
+    let Some(bound) = options.iceberg_base_spec_id else {
+        if options.iceberg_base_table_uuid.is_some() {
+            exn::bail!(IoError::invalid_sql(
+                "Missing bound Iceberg partition spec ID"
+            ));
+        }
+        return Ok(());
+    };
+    let meta = metadata.ok_or_else(|| {
+        IoError::cas_conflict(
+            "Bound Iceberg table metadata is missing; the table may have been dropped",
+        )
+    })?;
+    if options.iceberg_base_table_uuid.as_deref() != Some(meta.table_uuid.as_str()) {
+        exn::bail!(IoError::cas_conflict(
+            "Iceberg table UUID changed during write; the table may have been replaced"
+        ));
+    }
+    let spec = meta
+        .active_partition_spec()?
+        .ok_or_else(|| IoError::cas_conflict("Bound Iceberg partition spec is missing"))?;
+    let schema = meta.current_schema()?;
+    spec.validate_for_write(schema)?;
+    if bound != spec.spec_id {
+        exn::bail!(IoError::cas_conflict(format!(
+            "Iceberg partition spec changed from {bound} to {} during write",
+            spec.spec_id
+        )));
+    }
+    // Binding captures every temporal column. Even an empty map distinguishes long from time.
+    if temporal_columns(&schema.fields) != options.iceberg_temporal_columns {
+        exn::bail!(IoError::cas_conflict(
+            "Iceberg temporal column types changed during write"
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Unified commit state preparation takes explicit store/location and schema arguments"
@@ -284,11 +383,17 @@ pub(super) fn prepare_commit_state(
     options: &SinkOptions,
     now_ms: i64,
 ) -> exn::Result<PreparedCommitState, IoError> {
+    validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), options)?;
     let requested_format_version = options.effective_iceberg_format_version();
     let next_snapshot_id = allocate_snapshot_id(existing.as_ref().map(|(_, _, m)| m), retry_id)?;
     let Some((version_floor, prev_meta_uri, prev_meta)) = existing else {
-        let ice_schema = ir_schema_to_iceberg(schema, 0)?;
-        let part_spec = Some(build_identity_partition_spec(schema, partition_by, 0)?);
+        let ice_schema = ir_schema_to_iceberg(schema, 0, options)?;
+        let part_spec = Some(build_partition_spec(
+            &ice_schema,
+            partition_by,
+            &options.iceberg_partitions,
+            0,
+        )?);
         let mut metadata = new_empty_metadata(
             requested_format_version,
             table_uri.to_owned(),
@@ -315,22 +420,42 @@ pub(super) fn prepare_commit_state(
     };
 
     let prev_ice_schema = prev_meta.current_schema()?.clone();
-    let (prev_ir_schema, _) = iceberg_schema_to_ir(&prev_ice_schema)?;
     let prev_part_spec = prev_meta.active_partition_spec()?;
 
-    if mode == IcebergCommitMode::Append {
-        validate_append_schema(&prev_ir_schema, schema)?;
+    let bound = options.iceberg_base_spec_id.is_some();
+    if !bound
+        && (mode == IcebergCommitMode::Append
+            || (partition_by.is_empty() && options.iceberg_partitions.is_empty()))
+    {
+        prev_part_spec
+            .ok_or_else(|| IoError::invalid_sql("Missing Iceberg partition spec"))?
+            .validate_for_write(&prev_ice_schema)?;
+    }
+
+    if mode == IcebergCommitMode::Append || bound {
+        validate_inherited_schema(&prev_ice_schema, schema, options)?;
         let fields = prev_part_spec
             .map(|spec| spec.fields.as_slice())
             .unwrap_or_default();
-        if fields.len() != partition_by.len()
-            || fields.iter().zip(partition_by).any(|(field, name)| {
-                field.name != *name || !field.transform.eq_ignore_ascii_case("identity")
-            })
+        let requested = build_partition_spec(
+            &prev_ice_schema,
+            partition_by,
+            &options.iceberg_partitions,
+            0,
+        )?;
+        if fields.len() != requested.fields.len()
+            || fields
+                .iter()
+                .zip(&requested.fields)
+                .any(|(field, incoming)| {
+                    field.source_id != incoming.source_id
+                        || field.name != incoming.name
+                        || !field.transform.eq_ignore_ascii_case(&incoming.transform)
+                })
         {
-            return Err(exn::Exn::new(IoError::internal(
-                "Iceberg APPEND partition columns do not match the current identity partition spec",
-            )));
+            exn::bail!(IoError::cas_conflict(
+                "Iceberg write partition columns do not match the current partition spec"
+            ));
         }
     }
 
@@ -354,22 +479,22 @@ pub(super) fn prepare_commit_state(
     if force_file_uri_location && !updated.location.starts_with("file://") {
         updated.location = table_uri.to_owned();
     }
-    let eff_ver = if mode == IcebergCommitMode::Append {
-        updated.format_version.max(2) as u8
+    let minimum_version = if mode == IcebergCommitMode::Append || bound {
+        2
     } else {
-        requested_format_version.max(updated.format_version.max(2) as u8)
+        requested_format_version
     };
-    updated.format_version = i32::from(eff_ver);
+    let eff_ver = upgrade_table_format(&mut updated, minimum_version);
     updated.apply_requested_data_format(options)?;
 
-    let (active_schema, active_part_spec) = if mode == IcebergCommitMode::Overwrite {
+    let (active_schema, active_part_spec) = if mode == IcebergCommitMode::Overwrite && !bound {
         updated.set_write_options(options);
-        let active_schema = evolve_overwrite_schema(&mut updated, schema, true)?;
+        let active_schema = evolve_overwrite_schema(&mut updated, schema, options, true)?;
         let active_part_spec = evolve_overwrite_partition_spec(
             &mut updated,
-            schema,
             &active_schema,
             partition_by,
+            &options.iceberg_partitions,
             true,
         )?;
         (active_schema, Some(active_part_spec))

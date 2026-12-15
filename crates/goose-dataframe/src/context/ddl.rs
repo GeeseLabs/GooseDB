@@ -237,7 +237,7 @@ impl SessionContext {
             goose_io::iceberg::writer::resolve_existing_iceberg_write_format(
                 &spec.target_path,
                 &creds,
-                spec.options.iceberg_catalog.as_ref(),
+                spec.options.iceberg_catalog.as_deref(),
             )
             .map_err(DataFrameError::from_io)?
                 == Some(goose_io::iceberg::metadata::IcebergDataFormat::Goose),

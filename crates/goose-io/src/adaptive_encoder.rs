@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::TimeUnit;
 use fastant::Instant;
 use goose_ir::DataType;
 use goose_ir::Schema;
@@ -37,6 +39,7 @@ use serde::Serialize;
 
 use crate::arrow_batch::to_record_batch;
 use crate::error::IoError;
+use crate::iceberg::metadata::IcebergField;
 use crate::local_io::AdmittedFile;
 use crate::parquet_writer::to_arrow_schema_with_field_ids;
 
@@ -573,6 +576,43 @@ pub struct AdaptiveParquetWriter {
 }
 
 impl AdaptiveParquetWriter {
+    /// Apply the Iceberg logical types before opening either a serial or a parallel writer.
+    pub(crate) fn set_iceberg_types(
+        &mut self,
+        columns: &[IcebergField],
+    ) -> exn::Result<(), IoError> {
+        if columns.len() != self.arrow_schema.fields.len() {
+            exn::bail!(IoError::internal(
+                "Iceberg and Parquet schema widths differ"
+            ));
+        }
+        if !columns
+            .iter()
+            .any(|c| matches!(c.primitive_type(), Some("time" | "timestamptz")))
+        {
+            return Ok(());
+        }
+        let schema = Arc::make_mut(&mut self.arrow_schema);
+        let mut fields = schema.fields.to_vec();
+        for (field, column) in fields.iter_mut().zip(columns) {
+            let ty = match (column.primitive_type(), field.data_type()) {
+                (Some("time"), ArrowDataType::Int64) => {
+                    ArrowDataType::Time64(TimeUnit::Microsecond)
+                }
+                (Some("timestamptz"), ArrowDataType::Timestamp(TimeUnit::Microsecond, _)) => {
+                    ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+                }
+                (Some("time" | "timestamptz"), _) => {
+                    exn::bail!(IoError::internal("Incompatible Iceberg temporal column"))
+                }
+                _ => continue,
+            };
+            *field = Arc::new(field.as_ref().clone().with_data_type(ty));
+        }
+        schema.fields = fields.into();
+        Ok(())
+    }
+
     pub fn new(
         path: impl AsRef<Path>,
         schema: &Schema,

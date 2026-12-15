@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::PartitionTransform;
+
+use super::Kind;
+use super::Token;
 use super::ast::ColumnDef;
 use super::ast::Ident;
 use super::ast::Query;
@@ -44,15 +48,65 @@ pub(crate) enum OptionValue {
 #[derive(Debug)]
 pub(crate) enum OptionAtom {
     Identifier(Ident),
-    String(String),
+    String(String, StringSource),
     Number(String),
 }
 
+/// Byte positions in a decoded option can diverge from the submitted SQL at
+/// doubled quotes and escape sequences. Store only the changes in that offset.
+#[derive(Debug)]
+pub(crate) struct StringSource {
+    pub span: SourceSpan,
+    shifts: Vec<(usize, usize)>,
+}
+
+impl StringSource {
+    pub fn offset(&self, decoded: usize) -> usize {
+        let n = self.shifts.partition_point(|&(pos, _)| pos <= decoded);
+        self.span.start + decoded + self.shifts[..n].last().map_or(0, |&(_, shift)| shift)
+    }
+}
+
 impl OptionAtom {
+    pub(super) fn string(token: Token<'_>) -> Self {
+        let prefix = if token.kind == Kind::String { 1 } else { 2 };
+        let span = SourceSpan {
+            start: token.span.start + prefix,
+            end: token.span.end - 1,
+        };
+        let mut shifts = Vec::new();
+        let value = if token.kind == Kind::EscapedString {
+            let mut text = String::new();
+            let mut shift = 0;
+            let mut record = |pos: usize, raw: usize| {
+                if raw - pos != shift {
+                    shift = raw - pos;
+                    shifts.push((pos, shift));
+                }
+            };
+            super::escape_literal(token.text, |raw, ch| {
+                record(text.len(), raw);
+                text.push(ch);
+            })
+            .expect("validated escape literal");
+            record(text.len(), span.end - span.start);
+            text
+        } else {
+            let text = token.value();
+            shifts.extend(
+                text.match_indices('\'')
+                    .enumerate()
+                    .map(|(i, (pos, _))| (pos + 1, i + 1)),
+            );
+            text
+        };
+        Self::String(value, StringSource { span, shifts })
+    }
+
     pub(crate) fn into_text(self) -> String {
         match self {
             Self::Identifier(id) => id.value,
-            Self::String(value) | Self::Number(value) => value,
+            Self::String(value, _) | Self::Number(value) => value,
         }
     }
 }
@@ -98,10 +152,29 @@ pub(crate) enum CreateSource {
 }
 
 #[derive(Debug)]
+pub(crate) struct PartitionExpr {
+    pub column: Ident,
+    pub transform: PartitionTransform,
+    pub span: Option<SourceSpan>,
+}
+
+impl From<Ident> for PartitionExpr {
+    fn from(column: Ident) -> Self {
+        Self {
+            span: column.span,
+            column,
+            transform: PartitionTransform::Identity,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct ParsedCreate {
     pub(crate) temporary: bool,
     pub(crate) table_name: super::ast::ObjectName,
     pub(crate) source: CreateSource,
+    pub(crate) partition_fields: Vec<PartitionExpr>,
+    pub(crate) partition_span: Option<SourceSpan>,
     pub(crate) partition_columns: Vec<ColumnDef>,
     pub(crate) storage_span: Option<SourceSpan>,
     pub(crate) options: Vec<SqlOption>,

@@ -320,6 +320,21 @@ impl PhysicalPlan {
                 }
                 if !spec.partition_by.is_empty() {
                     extras.push(format!("partition_by=[{}]", spec.partition_by.join(", ")));
+                } else if !spec.options.iceberg_partitions.is_empty() {
+                    let entries = spec
+                        .options
+                        .iceberg_partitions
+                        .iter()
+                        .map(|p| {
+                            if p.transform == goose_ir::PartitionTransform::Identity {
+                                p.source_col.clone()
+                            } else {
+                                format!("{}({})", p.transform, p.source_col)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    extras.push(format!("partition_by=[{entries}]"));
                 }
                 if let Some(ref codec) = spec.options.compression {
                     extras.push(format!("compression={codec}"));
