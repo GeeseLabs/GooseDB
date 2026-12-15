@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Read;
 use std::io::Seek;
@@ -20,9 +20,8 @@ use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_iceberg_spec::puffin;
 use roaring::RoaringTreemap;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::CacheHint;
 use crate::error::IoError;
@@ -30,34 +29,6 @@ use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 
 pub(super) const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
-const DV_MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
-const ROARING_COOKIE_NO_RUNS: u32 = 12346;
-const ROARING_COOKIE_WITH_RUNS: u32 = 12347;
-const ARRAY_MAX_CARDINALITY: usize = 4096;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct PuffinBlobMetadata {
-    #[serde(rename = "type")]
-    blob_type: String,
-    fields: Vec<i32>,
-    snapshot_id: i64,
-    sequence_number: i64,
-    offset: i64,
-    length: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    compression_codec: Option<String>,
-    #[serde(default)]
-    properties: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct PuffinFooter {
-    blobs: Vec<PuffinBlobMetadata>,
-    #[serde(default)]
-    properties: BTreeMap<String, String>,
-}
 
 /// Describes a single Deletion Vector blob written inside an Apache Iceberg v3 Puffin file.
 #[derive(Debug, Clone)]
@@ -78,8 +49,14 @@ pub fn write_puffin_deletion_vectors(
     deletes_by_file: &[(String, Vec<u64>)],
 ) -> exn::Result<Vec<WrittenDeletionVector>, IoError> {
     let mut references = HashSet::new();
+    let mut ordered_refs = Vec::new();
+    let mut vectors = puffin::Vectors::new();
+
     for (reference, positions) in deletes_by_file {
-        if !positions.is_empty() && !references.insert(reference) {
+        if positions.is_empty() {
+            continue;
+        }
+        if !references.insert(reference) {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "More than one deletion vector references the same data file",
             )));
@@ -89,7 +66,11 @@ pub fn write_puffin_deletion_vectors(
                 "Deletion vector row positions must fit in a non-negative i64",
             )));
         }
+        let bitmap: RoaringTreemap = positions.iter().copied().collect();
+        ordered_refs.push((reference.clone(), bitmap.len()));
+        vectors.insert(reference.clone(), bitmap);
     }
+
     // A bare file name has an empty parent; it lives in the working directory.
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -97,63 +78,24 @@ pub fn write_puffin_deletion_vectors(
         })?;
     }
 
-    // Assemble the file in memory and publish it atomically, so a failed or interrupted
-    // write never leaves a truncated Puffin file at a path a manifest may reference.
-    let mut file = PUFFIN_MAGIC.to_vec();
-
-    let mut offset: i64 = PUFFIN_MAGIC.len() as i64;
-    let mut blobs_meta = Vec::with_capacity(deletes_by_file.len());
-    let mut written = Vec::with_capacity(deletes_by_file.len());
-
-    for (ref_file, positions) in deletes_by_file {
-        let mut unique = positions.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        if unique.is_empty() {
-            continue;
-        }
-        let blob = encode_deletion_vector_v1(&unique)?;
-        let blob_len = blob.len() as i64;
-        file.extend_from_slice(&blob);
-
-        let mut props = BTreeMap::new();
-        props.insert("referenced-data-file".to_string(), ref_file.clone());
-        props.insert("cardinality".to_string(), unique.len().to_string());
-
-        blobs_meta.push(PuffinBlobMetadata {
-            blob_type: "deletion-vector-v1".to_string(),
-            fields: Vec::new(),
-            // Puffin v1 records these as unknown for deletion-vector blobs.
-            snapshot_id: -1,
-            sequence_number: -1,
-            offset,
-            length: blob_len,
-            compression_codec: None,
-            properties: props,
-        });
-
-        written.push(WrittenDeletionVector {
-            referenced_data_file: ref_file.clone(),
-            content_offset: offset,
-            content_size_in_bytes: blob_len,
-            cardinality: unique.len() as u64,
-        });
-        offset += blob_len;
+    let file = puffin::write_puffin(&vectors)
+        .map_err(|e| IoError::data_corruption(format!("Failed to encode Puffin DV file: {e}")))?;
+    let blobs = puffin::puffin_blobs(&file)
+        .map_err(|e| IoError::data_corruption(format!("Failed to index Puffin DV blobs: {e}")))?;
+    let mut by_ref: HashMap<String, (i64, i64)> = HashMap::with_capacity(blobs.len());
+    for blob in blobs {
+        let Some(ref_file) = blob.properties.get("referenced-data-file") else {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Missing referenced-data-file in encoded Puffin blob",
+            )));
+        };
+        let offset = i64::try_from(blob.offset)
+            .map_err(|_| IoError::data_corruption("Puffin DV offset exceeds i64"))?;
+        let length = i64::try_from(blob.length)
+            .map_err(|_| IoError::data_corruption("Puffin DV length exceeds i64"))?;
+        by_ref.insert(ref_file.clone(), (offset, length));
     }
 
-    let footer = PuffinFooter {
-        blobs: blobs_meta,
-        properties: BTreeMap::new(),
-    };
-    let footer_json = serde_json::to_vec(&footer)
-        .map_err(|e| IoError::data_corruption(format!("Failed to serialize Puffin footer: {e}")))?;
-    let footer_len = u32::try_from(footer_json.len())
-        .map_err(|_| IoError::data_corruption("Puffin footer exceeds u32 size"))?;
-    file.extend_from_slice(PUFFIN_MAGIC);
-    file.extend_from_slice(&footer_json);
-    file.extend_from_slice(&footer_len.to_le_bytes());
-    file.extend_from_slice(&0u32.to_le_bytes()); // flags = 0 (uncompressed footer)
-    file.extend_from_slice(PUFFIN_MAGIC);
     AdmittedFile::replace_file(path, &file).map_err(|e| {
         IoError::data_corruption(format!(
             "Failed to write Puffin DV file {}: {e}",
@@ -161,6 +103,19 @@ pub fn write_puffin_deletion_vectors(
         ))
     })?;
 
+    let mut written = Vec::with_capacity(ordered_refs.len());
+    for (ref_file, cardinality) in ordered_refs {
+        let (content_offset, content_size_in_bytes) =
+            by_ref.remove(&ref_file).ok_or_else(|| {
+                IoError::data_corruption("Encoded Puffin file missing expected deletion vector")
+            })?;
+        written.push(WrittenDeletionVector {
+            referenced_data_file: ref_file,
+            content_offset,
+            content_size_in_bytes,
+            cardinality,
+        });
+    }
     Ok(written)
 }
 
@@ -415,329 +370,25 @@ pub(super) fn validate_puffin_tail(
 /// `deletion-vector-v1` binary payload: `[be32 len][magic 0xD1D33964][Roaring64 portable][be32
 /// crc32]`.
 pub fn encode_deletion_vector_v1(sorted_positions: &[u64]) -> exn::Result<Vec<u8>, IoError> {
-    if sorted_positions.iter().any(|&pos| pos > i64::MAX as u64) {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Deletion vector row positions must fit in a non-negative i64",
-        )));
-    }
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&DV_MAGIC);
-    encode_roaring64_portable(sorted_positions, &mut payload);
-
-    let crc = crc32_ieee(&payload);
-    let size = u32::try_from(payload.len())
-        .map_err(|_| IoError::data_corruption("Deletion vector payload exceeds u32 size"))?;
-    let mut out = Vec::with_capacity(4 + payload.len() + 4);
-    out.extend_from_slice(&size.to_be_bytes());
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(&crc.to_be_bytes());
-    Ok(out)
+    let bitmap: RoaringTreemap = sorted_positions.iter().copied().collect();
+    let vectors = puffin::Vectors::from([("_".to_string(), bitmap)]);
+    let file = puffin::write_puffin(&vectors)
+        .map_err(|e| IoError::data_corruption(format!("Failed to encode deletion vector: {e}")))?;
+    let blobs = puffin::puffin_blobs(&file)
+        .map_err(|e| IoError::data_corruption(format!("Failed to index deletion vector: {e}")))?;
+    let blob = blobs
+        .first()
+        .ok_or_else(|| IoError::data_corruption("Encoded Puffin missing deletion vector blob"))?;
+    Ok(file[blob.offset..blob.offset + blob.length].to_vec())
 }
 
 /// Decodes an Apache Iceberg v3 `deletion-vector-v1` binary blob into a compact [`RoaringTreemap`].
 pub fn decode_deletion_vector_v1(blob: &[u8]) -> exn::Result<RoaringTreemap, IoError> {
-    if blob.len() < 12 {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Truncated Iceberg v3 deletion vector blob ({} bytes)",
-            blob.len()
-        ))));
-    }
-    let declared_len = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
-    if declared_len != blob.len() - 8 {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Deletion vector length does not match its payload and checksum",
-        )));
-    }
-    let crc_off = blob.len() - 4;
-    let payload = &blob[4..crc_off];
-    if !payload.starts_with(&DV_MAGIC) {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Invalid Iceberg v3 deletion-vector-v1 magic bytes",
-        )));
-    }
-    let expected = u32::from_be_bytes(blob[crc_off..].try_into().unwrap());
-    if expected != crc32_ieee(payload) {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Iceberg v3 deletion vector CRC-32 mismatch",
-        )));
-    }
-    decode_roaring64_portable(&payload[4..])
-}
-
-fn encode_roaring64_portable(sorted_positions: &[u64], dst: &mut Vec<u8>) {
-    let mut by_high: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for &pos in sorted_positions {
-        let hi = (pos >> 32) as u32;
-        let lo = pos as u32;
-        by_high.entry(hi).or_default().push(lo);
-    }
-
-    dst.extend_from_slice(&(by_high.len() as u64).to_le_bytes());
-    for (hi, lows) in by_high {
-        dst.extend_from_slice(&hi.to_le_bytes());
-        encode_roaring32_portable(&lows, dst);
-    }
-}
-
-fn encode_roaring32_portable(sorted_lows: &[u32], dst: &mut Vec<u8>) {
-    let mut containers: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
-    for &v in sorted_lows {
-        let key = (v >> 16) as u16;
-        let val = v as u16;
-        containers.entry(key).or_default().push(val);
-    }
-
-    let size = containers.len() as u32;
-    // Standard Roaring32 portable format (no run containers -> cookie 12346)
-    dst.extend_from_slice(&ROARING_COOKIE_NO_RUNS.to_le_bytes());
-    dst.extend_from_slice(&size.to_le_bytes());
-
-    let header_len = 8 + (size as usize) * 4 + (size as usize) * 4;
-    let mut cur_offset = header_len as u32;
-    let mut offsets = Vec::with_capacity(containers.len());
-    let mut container_data: Vec<Vec<u8>> = Vec::with_capacity(containers.len());
-
-    for (key, mut vals) in containers {
-        vals.sort_unstable();
-        vals.dedup();
-        let card = vals.len();
-        debug_assert!((1..=65_536).contains(&card));
-        dst.extend_from_slice(&key.to_le_bytes());
-        dst.extend_from_slice(&((card - 1) as u16).to_le_bytes());
-
-        offsets.push(cur_offset);
-        let bytes = if card <= ARRAY_MAX_CARDINALITY {
-            let mut buf = Vec::with_capacity(card * 2);
-            for v in vals {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            buf
-        } else {
-            let mut bits = [0u64; 1024];
-            for v in vals {
-                bits[(v as usize) >> 6] |= 1u64 << (v & 63);
-            }
-            let mut buf = Vec::with_capacity(8192);
-            for word in bits {
-                buf.extend_from_slice(&word.to_le_bytes());
-            }
-            buf
-        };
-        cur_offset += bytes.len() as u32;
-        container_data.push(bytes);
-    }
-
-    for off in offsets {
-        dst.extend_from_slice(&off.to_le_bytes());
-    }
-    for data in container_data {
-        dst.extend_from_slice(&data);
-    }
-}
-
-fn decode_roaring64_portable(mut buf: &[u8]) -> exn::Result<RoaringTreemap, IoError> {
-    if buf.len() < 8 {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Truncated Roaring64 header",
-        )));
-    }
-    let num_keys = usize::try_from(u64::from_le_bytes(buf[..8].try_into().unwrap()))
-        .map_err(|_| IoError::data_corruption("Roaring64 key count exceeds addressable size"))?;
-    buf = &buf[8..];
-    if num_keys > buf.len() / 8 {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Truncated Roaring64 bitmaps",
-        )));
-    }
-
-    let mut previous = None;
-    let mut out = RoaringTreemap::new();
-    for _ in 0..num_keys {
-        if buf.len() < 4 {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Truncated Roaring64 high key",
-            )));
-        }
-        let hi = u32::from_le_bytes(buf[..4].try_into().unwrap()) as u64;
-        if hi > i32::MAX as u64 || previous.is_some_and(|key| key >= hi) {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Invalid or unordered Roaring64 high key",
-            )));
-        }
-        previous = Some(hi);
-        buf = &buf[4..];
-        let consumed = decode_roaring32_portable(buf, hi << 32, &mut out)?;
-        buf = &buf[consumed..];
-    }
-    if !buf.is_empty() {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Trailing bytes after Roaring64 bitmaps",
-        )));
-    }
-    Ok(out)
-}
-
-fn decode_roaring32_portable(
-    buf: &[u8],
-    hi_base: u64,
-    out: &mut RoaringTreemap,
-) -> exn::Result<usize, IoError> {
-    if buf.len() < 4 {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Truncated Roaring32 cookie",
-        )));
-    }
-    let cookie_word = u32::from_le_bytes(buf[..4].try_into().unwrap());
-    let cookie = cookie_word & 0xFFFF;
-    let mut pos = 4usize;
-
-    let (num_containers, run_bitmap_bytes) = if cookie == ROARING_COOKIE_WITH_RUNS {
-        let size = ((cookie_word >> 16) as usize) + 1;
-        let r_bytes = size.div_ceil(8);
-        if buf.len() < pos + r_bytes {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Truncated Roaring32 run bitmap",
-            )));
-        }
-        let rb = &buf[pos..pos + r_bytes];
-        pos += r_bytes;
-        (size, Some(rb))
-    } else if cookie_word == ROARING_COOKIE_NO_RUNS {
-        if buf.len() < 8 {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Truncated Roaring32 size",
-            )));
-        }
-        let size = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
-        pos = 8;
-        (size, None)
-    } else {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Unsupported Roaring32 cookie {cookie}"
-        ))));
-    };
-
-    if num_containers > 65_536 || num_containers > (buf.len() - pos) / 4 {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Truncated Roaring32 descriptive header",
-        )));
-    }
-    let mut keys_cards = Vec::with_capacity(num_containers);
-    for _ in 0..num_containers {
-        let key = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
-        let card = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize + 1;
-        if keys_cards
-            .last()
-            .is_some_and(|&(previous, _)| previous >= key)
-        {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Roaring32 container keys must be increasing",
-            )));
-        }
-        keys_cards.push((key, card));
-        pos += 4;
-    }
-
-    // Offset header is omitted only for cookie WITH_RUNS when num_containers < 4
-    let has_offsets = run_bitmap_bytes.is_none() || num_containers >= 4;
-    let offsets = if has_offsets {
-        let end = pos + num_containers * 4;
-        let offsets = buf
-            .get(pos..end)
-            .ok_or_else(|| IoError::data_corruption("Truncated Roaring32 offset header"))?;
-        pos = end;
-        Some(offsets)
-    } else {
-        None
-    };
-
-    for (idx, (key, card)) in keys_cards.into_iter().enumerate() {
-        if offsets.is_some_and(|offsets| {
-            u32::from_le_bytes(offsets[idx * 4..idx * 4 + 4].try_into().unwrap()) as usize != pos
-        }) {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Roaring32 container offset disagrees with its position",
-            )));
-        }
-        let count_before = out.len();
-        let key_base = hi_base | ((key as u64) << 16);
-        let is_run = run_bitmap_bytes.is_some_and(|rb| (rb[idx >> 3] & (1u8 << (idx & 7))) != 0);
-        if is_run {
-            if buf.len() < pos + 2 {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Truncated Roaring32 run container count",
-                )));
-            }
-            let n_runs = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-            pos += 2;
-            if buf.len() < pos + n_runs * 4 {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Truncated Roaring32 run container entries",
-                )));
-            }
-            let mut previous_end = None;
-            for _ in 0..n_runs {
-                let start = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as u32;
-                let len = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as u32;
-                pos += 4;
-                let end = start + len;
-                if end > u16::MAX as u32 || previous_end.is_some_and(|prev| prev >= start) {
-                    return Err(exn::Exn::new(IoError::data_corruption(
-                        "Roaring32 run entries are invalid or overlapping",
-                    )));
-                }
-                previous_end = Some(end);
-                out.insert_range((key_base | u64::from(start))..=(key_base | u64::from(end)));
-            }
-        } else if card <= ARRAY_MAX_CARDINALITY {
-            let need = card * 2;
-            if buf.len() < pos + need {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Truncated Roaring32 array container",
-                )));
-            }
-            let mut previous = None;
-            for i in 0..card {
-                let v = u16::from_le_bytes([buf[pos + i * 2], buf[pos + i * 2 + 1]]) as u64;
-                if previous.is_some_and(|prev| prev >= v) {
-                    return Err(exn::Exn::new(IoError::data_corruption(
-                        "Roaring32 array entries must be increasing",
-                    )));
-                }
-                previous = Some(v);
-                out.insert(key_base | v);
-            }
-            pos += need;
-        } else {
-            let need = 8192;
-            if buf.len() < pos + need {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Truncated Roaring32 bitmap container",
-                )));
-            }
-            for w_idx in 0..1024usize {
-                let off = pos + w_idx * 8;
-                let mut word = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
-                while word != 0 {
-                    let tz = word.trailing_zeros() as u64;
-                    out.insert(key_base | ((w_idx as u64) * 64 + tz));
-                    word &= word - 1;
-                }
-            }
-            pos += need;
-        }
-        if out.len() - count_before != card as u64 {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Roaring32 container cardinality mismatch",
-            )));
-        }
-    }
-
-    Ok(pos)
-}
-
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    crc32fast::hash(bytes)
+    puffin::read_vector(blob).map_err(|e| {
+        exn::Exn::new(IoError::data_corruption(format!(
+            "Invalid Iceberg v3 deletion vector: {e}"
+        )))
+    })
 }
 
 #[cfg(test)]
@@ -761,7 +412,7 @@ mod tests {
             decode_deletion_vector_v1(&corrupted)
                 .unwrap_err()
                 .message
-                .contains("CRC-32")
+                .contains("CRC32")
         );
         let mut extended = bytes;
         extended.push(0);
@@ -820,6 +471,8 @@ mod tests {
 
     #[test]
     fn roaring_reads_a_portable_run_container() {
+        const ROARING_COOKIE_WITH_RUNS: u32 = 12347;
+        const DV_MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
         let mut bitmap = ROARING_COOKIE_WITH_RUNS.to_le_bytes().to_vec();
         bitmap.push(1); // one run container, no offsets
         bitmap.extend_from_slice(&0u16.to_le_bytes()); // key
@@ -827,16 +480,23 @@ mod tests {
         bitmap.extend_from_slice(&1u16.to_le_bytes()); // one run
         bitmap.extend_from_slice(&50u16.to_le_bytes()); // starts at row 50
         bitmap.extend_from_slice(&2u16.to_le_bytes()); // covers three positions
-        let mut decoded = RoaringTreemap::new();
-        assert_eq!(
-            decode_roaring32_portable(&bitmap, 0, &mut decoded).unwrap(),
-            bitmap.len()
-        );
+
+        let mut payload = DV_MAGIC.to_vec();
+        payload.extend_from_slice(&1u64.to_le_bytes()); // one high key
+        payload.extend_from_slice(&0u32.to_le_bytes()); // high key = 0
+        payload.extend_from_slice(&bitmap);
+        let mut blob = (payload.len() as u32).to_be_bytes().to_vec();
+        blob.extend_from_slice(&payload);
+        blob.extend_from_slice(&crc32fast::hash(&payload).to_be_bytes());
+
+        let decoded = decode_deletion_vector_v1(&blob).unwrap();
         let expected: RoaringTreemap = [50u64, 51, 52].into_iter().collect();
         assert_eq!(decoded, expected);
-        assert!(
-            decode_roaring32_portable(&bitmap[..bitmap.len() - 1], 0, &mut RoaringTreemap::new())
-                .is_err()
-        );
+
+        let truncated_payload = &payload[..payload.len() - 1];
+        let mut truncated = (truncated_payload.len() as u32).to_be_bytes().to_vec();
+        truncated.extend_from_slice(truncated_payload);
+        truncated.extend_from_slice(&crc32fast::hash(truncated_payload).to_be_bytes());
+        assert!(decode_deletion_vector_v1(&truncated).is_err());
     }
 }

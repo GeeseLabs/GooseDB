@@ -51,6 +51,7 @@ flate2 = { workspace = true }
 futures-core = { workspace = true }
 goose-format = { workspace = true }
 goose-function = { workspace = true }
+goose-iceberg-spec = { workspace = true }
 goose-ir = { workspace = true }
 goose-parquet = { workspace = true }
 goose-vector = { workspace = true }
