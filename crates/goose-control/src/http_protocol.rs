@@ -158,6 +158,19 @@ pub(super) struct ParsedHttpRequest {
     pub(crate) http_11: bool,
 }
 
+impl ParsedHttpRequest {
+    pub(crate) fn is_json_content_type(&self) -> bool {
+        self.headers.get("content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+    }
+}
+
 /// Reads one request. `refuses_credential(path, authorization)` reports whether the route
 /// rejects the presented credential without further I/O; such requests are refused before a
 /// large body is read.
@@ -383,17 +396,21 @@ pub(crate) struct HttpOut {
 }
 
 impl HttpOut {
-    pub(crate) fn json<T: Serialize>(status: u16, value: &T) -> Self {
-        let body = serde_json::to_vec(value)
-            .unwrap_or_else(|e| format!(r#"{{"error":"serialize error: {e}"}}"#).into_bytes());
+    fn bytes(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
         Self {
             status,
-            content_type: Cow::Borrowed("application/json; charset=utf-8"),
+            content_type: Cow::Borrowed(content_type),
             body,
             extra_headers: Vec::new(),
             stream: None,
             live: None,
         }
+    }
+
+    pub(crate) fn json<T: Serialize>(status: u16, value: &T) -> Self {
+        let body = serde_json::to_vec(value)
+            .unwrap_or_else(|e| format!(r#"{{"error":"serialize error: {e}"}}"#).into_bytes());
+        Self::bytes(status, "application/json; charset=utf-8", body)
     }
 
     pub(super) fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -402,24 +419,33 @@ impl HttpOut {
     }
 
     pub(super) fn html(status: u16, content: &str) -> Self {
-        Self {
+        Self::bytes(
             status,
-            content_type: Cow::Borrowed("text/html; charset=utf-8"),
-            body: content.as_bytes().to_vec(),
-            extra_headers: Vec::new(),
-            stream: None,
-            live: None,
-        }
+            "text/html; charset=utf-8",
+            content.as_bytes().to_vec(),
+        )
     }
 
     pub(super) fn text(status: u16, content: String) -> Self {
-        Self {
+        Self::bytes(
             status,
-            content_type: Cow::Borrowed("text/plain; version=0.0.4; charset=utf-8"),
-            body: content.into_bytes(),
-            extra_headers: Vec::new(),
-            stream: None,
-            live: None,
+            "text/plain; version=0.0.4; charset=utf-8",
+            content.into_bytes(),
+        )
+    }
+
+    pub(super) fn streamed(
+        content_type: &'static str,
+        stream: crate::jobs::live::Body,
+        live: Option<crate::jobs::live::LiveBody>,
+    ) -> Self {
+        Self {
+            status: 200,
+            content_type: Cow::Borrowed(content_type),
+            body: Vec::new(),
+            extra_headers: vec![("Vary".into(), "Accept".into())],
+            stream: Some(stream),
+            live,
         }
     }
 
@@ -444,14 +470,7 @@ impl HttpOut {
     }
 
     pub(crate) fn empty(status: u16) -> Self {
-        Self {
-            status,
-            content_type: Cow::Borrowed("text/plain; charset=utf-8"),
-            body: Vec::new(),
-            extra_headers: Vec::new(),
-            stream: None,
-            live: None,
-        }
+        Self::bytes(status, "text/plain; charset=utf-8", Vec::new())
     }
 }
 

@@ -536,7 +536,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
         .unwrap();
     let tenant_a = control2
         .clone()
-        .with_tenant(crate::parse_tenant(Some("tenant-a"), None).unwrap());
+        .with_tenant(crate::parse_tenant(Some("tenant-a")).unwrap());
     let ja = wait_job(
         &control2,
         control2
@@ -558,7 +558,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
 
     let tenant_b = control2
         .clone()
-        .with_tenant(crate::parse_tenant(Some("tenant-b"), None).unwrap());
+        .with_tenant(crate::parse_tenant(Some("tenant-b")).unwrap());
     let mut req_xtenant = JobRequest::sql("SELECT * FROM cell_1");
     req_xtenant
         .inputs

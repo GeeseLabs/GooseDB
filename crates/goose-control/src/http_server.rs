@@ -503,14 +503,7 @@ async fn route_authorized_request(
             && internal
             && req.path.ends_with("/drain"));
     if ((req.method == "POST" && json_post) || (req.method == "PATCH" && worker_id.is_some()))
-        && !req.headers.get("content-type").is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("application/json")
-        })
+        && !req.is_json_content_type()
     {
         return req.api_error_with_status(
             415,
@@ -530,7 +523,7 @@ async fn route_authorized_request(
             ));
         }
         if id.is_some() || auth.requires_auth() {
-            tenant = match crate::parse_tenant(id.or(Some(&principal.tenant)), None) {
+            tenant = match crate::parse_tenant(id.or(Some(&principal.tenant))) {
                 Ok(t) => t,
                 Err(e) => return req.api_error(&e),
             };

@@ -12,6 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+fn req(method: &str, path: impl Into<String>) -> ParsedHttpRequest {
+    ParsedHttpRequest {
+        method: method.into(),
+        path: path.into(),
+        query: HashMap::new(),
+        headers: HashMap::new(),
+        body: Vec::new(),
+        keep_alive: false,
+        http_11: true,
+    }
+}
+
 async fn test_request(mut req: ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
     req.headers.insert("host".into(), "localhost".into());
     req.headers
@@ -44,17 +56,12 @@ async fn read_only_blocks_workspace_and_notebook_mutations_even_for_operators() 
         ),
         ("DELETE", "/api/v1/notebooks/example.goose.sql", json!(null)),
     ] {
-        let req = ParsedHttpRequest {
-            method: method.into(),
-            path: path.into(),
-            query: Default::default(),
-            headers: HashMap::from([("authorization".into(), "Bearer fixture".into())]),
-            body: serde_json::to_vec(&body).unwrap(),
-            keep_alive: false,
-            http_11: true,
-        };
+        let mut r = req(method, path);
+        r.headers
+            .insert("authorization".into(), "Bearer fixture".into());
+        r.body = serde_json::to_vec(&body).unwrap();
         assert_eq!(
-            test_request(req, &control).await.status,
+            test_request(r, &control).await.status,
             403,
             "{method} {path}"
         );
@@ -130,17 +137,10 @@ async fn authenticated_requests_check_origin_and_json_media_type() {
         if let Some((key, value)) = extra {
             headers.insert(key.into(), value.into());
         }
-        let req = ParsedHttpRequest {
-            method: method.into(),
-            path: path.into(),
-            query: Default::default(),
-            headers,
-            body: Vec::new(),
-            keep_alive: false,
-            http_11: true,
-        };
+        let mut r = req(method, path);
+        r.headers = headers;
         assert_eq!(
-            route_request(req, ([127, 0, 0, 1], 80).into(), &control)
+            route_request(r, ([127, 0, 0, 1], 80).into(), &control)
                 .await
                 .status,
             status
@@ -151,25 +151,10 @@ async fn authenticated_requests_check_origin_and_json_media_type() {
 #[tokio::test]
 async fn api_validates_numeric_values() {
     let control = ControlPlane::new(Default::default());
-    let request = |method: &str, path: &str, query, headers| ParsedHttpRequest {
-        method: method.into(),
-        path: path.into(),
-        query,
-        headers,
-        body: Vec::new(),
-        keep_alive: false,
-        http_11: true,
-    };
-    let reply = test_request(
-        request(
-            "POST",
-            "/api/v1/jobs",
-            HashMap::new(),
-            HashMap::from([("x-goose-timeout-ms".into(), "invalid".into())]),
-        ),
-        &control,
-    )
-    .await;
+    let mut r = req("POST", "/api/v1/jobs");
+    r.headers
+        .insert("x-goose-timeout-ms".into(), "invalid".into());
+    let reply = test_request(r, &control).await;
     assert_eq!(reply.status, 400);
     let error: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(error["error_code"], "invalid_sql");
@@ -210,28 +195,14 @@ async fn http_error_and_failed_job_emit_redacted_error_detail() {
 
     let control = ControlPlane::new(Default::default());
     // Async /api/v1/jobs persists error_detail with query_id on the failed JobRecord.
-    let submit = ParsedHttpRequest {
-        method: "POST".into(),
-        path: "/api/v1/jobs".into(),
-        query: HashMap::new(),
-        headers: HashMap::new(),
-        body: serde_json::to_vec(&json!({ "sql": "SELECT 1 / 0" })).unwrap(),
-        keep_alive: false,
-        http_11: true,
-    };
+    let mut submit = req("POST", "/api/v1/jobs");
+    submit.body = serde_json::to_vec(&json!({ "sql": "SELECT 1 / 0" })).unwrap();
     let reply = test_request(submit, &control).await;
     assert_eq!(reply.status, 200);
     let submitted: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
     let job_id = submitted["job_id"].as_str().expect("job_id");
-    let poll = ParsedHttpRequest {
-        method: "GET".into(),
-        path: format!("/api/v1/jobs/{job_id}"),
-        query: HashMap::from([("wait_ms".into(), "2000".into())]),
-        headers: HashMap::new(),
-        body: Vec::new(),
-        keep_alive: false,
-        http_11: true,
-    };
+    let mut poll = req("GET", format!("/api/v1/jobs/{job_id}"));
+    poll.query.insert("wait_ms".into(), "2000".into());
     let polled = test_request(poll, &control).await;
     assert_eq!(polled.status, 200);
     let record: serde_json::Value = serde_json::from_slice(&polled.body).unwrap();
@@ -256,17 +227,13 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
             },
         )
         .unwrap();
-    let request = |path: &str, id: &str, body: serde_json::Value| ParsedHttpRequest {
-        method: "POST".into(),
-        path: path.into(),
-        query: Default::default(),
-        headers: HashMap::from([
-            ("authorization".into(), "Bearer fixture".into()),
-            ("x-goose-tenant".into(), id.into()),
-        ]),
-        body: serde_json::to_vec(&body).unwrap(),
-        keep_alive: false,
-        http_11: true,
+    let request = |path: &str, id: &str, body: serde_json::Value| {
+        let mut r = req("POST", path);
+        r.headers
+            .insert("authorization".into(), "Bearer fixture".into());
+        r.headers.insert("x-goose-tenant".into(), id.into());
+        r.body = serde_json::to_vec(&body).unwrap();
+        r
     };
     let mut tables = request("/api/v1/tables", "acme", json!(null));
     tables.method = "GET".into();
@@ -349,24 +316,22 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
 async fn duplicate_tenant_headers_are_bad_requests() {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    for name in ["X-Goose-Tenant", "X-Goose-Tenant-Weight"] {
-        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut socket, _) = listener.accept().await.unwrap();
-        client
-            .write_all(
-                format!("GET /api/v1/jobs HTTP/1.1\r\n{name}: 100\r\n{name}: 100\r\n\r\n")
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let error = read_http_request(&mut socket, &mut Vec::new(), |_, _| false)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.http_status(), 400);
-    }
+    let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut socket, _) = listener.accept().await.unwrap();
+    client
+        .write_all(
+            b"GET /api/v1/jobs HTTP/1.1\r\nHost: localhost\r\nX-Goose-Tenant: a\r\nX-Goose-Tenant: b\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let error = read_http_request(&mut socket, &mut Vec::new(), |_, _| false)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.http_status(), 400);
+    assert!(error.to_string().contains("Duplicate tenant header"));
 }
 
 #[test]
@@ -417,16 +382,10 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
 
 #[tokio::test]
 async fn cors_is_opt_in_and_health_exposes_only_probe_fields() {
-    let make_request = |method: &str, origin: &str| ParsedHttpRequest {
-        method: method.into(),
-
-        path: "/healthz".into(),
-
-        query: Default::default(),
-        headers: HashMap::from([("origin".into(), origin.into())]),
-        body: vec![],
-        keep_alive: false,
-        http_11: true,
+    let make_request = |method: &str, origin: &str| {
+        let mut r = req(method, "/healthz");
+        r.headers.insert("origin".into(), origin.into());
+        r
     };
     let default = ControlPlane::new(Default::default());
     let response = test_request(make_request("OPTIONS", "https://ui.example"), &default).await;
@@ -489,22 +448,22 @@ async fn server_ingress_enforces_local_and_http_location_policy() {
             .execute_sql(&format!("SELECT * FROM read_csv('{path}')"), None)
             .is_ok()
     );
-    let req = |sql: &str| ParsedHttpRequest {
-        method: "POST".into(),
-        path: "/api/v1/jobs".into(),
-        query: Default::default(),
-        headers: Default::default(),
-        body: serde_json::to_vec(&json!({"sql": sql})).unwrap(),
-        keep_alive: false,
-        http_11: true,
+    let sql_req = |sql: &str| {
+        let mut r = req("POST", "/api/v1/jobs");
+        r.body = serde_json::to_vec(&json!({"sql": sql})).unwrap();
+        r
     };
-    let allowed = test_request(req(&format!("SELECT * FROM read_csv('{path}')")), &control).await;
+    let allowed = test_request(
+        sql_req(&format!("SELECT * FROM read_csv('{path}')")),
+        &control,
+    )
+    .await;
     assert_eq!(allowed.status, 200);
     for sql in [
         format!("ATTACH '{}' AS parent", dir.display()),
         "ATTACH 'http://localhost' AS outside".to_owned(),
     ] {
-        assert_eq!(test_request(req(&sql), &control).await.status, 400);
+        assert_eq!(test_request(sql_req(&sql), &control).await.status, 400);
     }
     let output = dir.join("out.csv");
     assert!(
@@ -528,15 +487,8 @@ async fn job_rejects_retired_workspace_sql_before_reservation() {
         "USE main",
         "SET nested=true",
     ] {
-        let request = ParsedHttpRequest {
-            method: "POST".into(),
-            path: "/api/v1/jobs".into(),
-            query: Default::default(),
-            headers: Default::default(),
-            body: serde_json::to_vec(&json!({"sql":sql})).unwrap(),
-            keep_alive: false,
-            http_11: true,
-        };
+        let mut request = req("POST", "/api/v1/jobs");
+        request.body = serde_json::to_vec(&json!({"sql": sql})).unwrap();
         let response = test_request(request, &control).await;
         assert_eq!(response.status, 400, "{sql}");
     }
@@ -545,35 +497,22 @@ async fn job_rejects_retired_workspace_sql_before_reservation() {
 
 #[test]
 fn header_and_body_share_the_shortest_request_timeout() {
-    let req = ParsedHttpRequest {
-        method: "POST".into(),
-
-        path: String::new(),
-
-        query: Default::default(),
-        headers: HashMap::from([("x-goose-timeout-ms".into(), "7".into())]),
-        body: vec![],
-        keep_alive: false,
-        http_11: true,
-    };
-    assert_eq!(request_timeout_ms(&req, Some(2500)), Some(7));
-    assert_eq!(request_timeout_ms(&req, Some(2)), Some(2));
+    let mut r = req("POST", "");
+    r.headers.insert("x-goose-timeout-ms".into(), "7".into());
+    assert_eq!(request_timeout_ms(&r, Some(2500)), Some(7));
+    assert_eq!(request_timeout_ms(&r, Some(2)), Some(2));
 }
 
 #[tokio::test]
 async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator() {
     let control = ControlPlane::new(Default::default());
-    let request = |id: Option<&str>| ParsedHttpRequest {
-        method: "GET".into(),
-        path: "/api/v1/cluster/autoscaler".into(),
-        query: Default::default(),
-        headers: id
-            .into_iter()
-            .map(|value| ("x-goose-coordinator-id".into(), value.into()))
-            .collect(),
-        body: vec![],
-        keep_alive: false,
-        http_11: true,
+    let request = |id: Option<&str>| {
+        let mut r = req("GET", "/api/v1/cluster/autoscaler");
+        if let Some(value) = id {
+            r.headers
+                .insert("x-goose-coordinator-id".into(), value.into());
+        }
+        r
     };
     assert_eq!(test_request(request(None), &control).await.status, 409);
     let pool = control
@@ -639,16 +578,11 @@ async fn coordinator_affinity_is_checked_before_accessing_job_ids() {
             br#"{"sql":"select * from prior","inputs":{"prior":"job_1"}}"#.to_vec(),
         ),
     ] {
-        let req = ParsedHttpRequest {
-            method: method.into(),
-            path: path.into(),
-            query: Default::default(),
-            headers: HashMap::from([("x-goose-coordinator-id".into(), "other".into())]),
-            body,
-            keep_alive: false,
-            http_11: true,
-        };
-        assert_eq!(test_request(req, &control).await.status, 409);
+        let mut r = req(method, path);
+        r.headers
+            .insert("x-goose-coordinator-id".into(), "other".into());
+        r.body = body;
+        assert_eq!(test_request(r, &control).await.status, 409);
     }
 }
 
