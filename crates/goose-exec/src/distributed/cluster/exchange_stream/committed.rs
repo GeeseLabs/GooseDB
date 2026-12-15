@@ -1445,16 +1445,13 @@ fn execute_claimed_request(
             let ChunkSource::Store { segments, .. } = &inner.source else {
                 unreachable!()
             };
-            let start = peer.map(|_| fastant::Instant::now());
+            let start = peer.map(|_| crate::engine::ProfileStart::now());
             let chunks = {
                 let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
                 segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge)
             };
             if let (Some(peer), Some(start)) = (peer, start) {
-                shuffle::record(
-                    peer,
-                    &[(M::ObjectReadWaitNs, start.elapsed().as_nanos() as u64)],
-                );
+                shuffle::record(peer, &[(M::ObjectReadWaitNs, start.elapsed_ns())]);
             }
             let mut chunks = chunks?.into_iter();
             let first = chunks.next().expect("nonempty extent window");
@@ -1516,7 +1513,7 @@ fn execute_claimed_request(
 pub(super) struct TtffExchangeStream {
     inner: Arc<dyn crate::engine::ExchangeBatchStream>,
     stage_ttff_ns: Arc<AtomicU64>,
-    first_poll: std::sync::OnceLock<fastant::Instant>,
+    first_poll: std::sync::OnceLock<crate::engine::ProfileStart>,
     recorded: AtomicBool,
 }
 
@@ -1537,13 +1534,13 @@ impl TtffExchangeStream {
     }
 
     #[inline]
-    fn finish_ttff(&self, start: &fastant::Instant) {
+    fn finish_ttff(&self, start: crate::engine::ProfileStart) {
         if self
             .recorded
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            let elapsed = start.elapsed().as_nanos().min(u128::from(u64::MAX - 1)) as u64;
+            let elapsed = start.elapsed_ns().min(u64::MAX - 1);
             self.stage_ttff_ns
                 .fetch_max(elapsed.saturating_add(1), Ordering::Relaxed);
         }
@@ -1556,8 +1553,11 @@ impl crate::engine::ExchangeBatchStream for TtffExchangeStream {
     }
 
     fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
-        let start = (!self.recorded.load(Ordering::Acquire))
-            .then(|| self.first_poll.get_or_init(fastant::Instant::now));
+        let start = (!self.recorded.load(Ordering::Acquire)).then(|| {
+            *self
+                .first_poll
+                .get_or_init(crate::engine::ProfileStart::now)
+        });
         let res = self.inner.next_batch();
         if let (Some(start), Ok(_)) = (start, &res) {
             self.finish_ttff(start);
@@ -1566,8 +1566,11 @@ impl crate::engine::ExchangeBatchStream for TtffExchangeStream {
     }
 
     fn poll_batch(&self) -> exn::Result<std::task::Poll<Option<RowVector>>, ExecError> {
-        let start = (!self.recorded.load(Ordering::Acquire))
-            .then(|| self.first_poll.get_or_init(fastant::Instant::now));
+        let start = (!self.recorded.load(Ordering::Acquire)).then(|| {
+            *self
+                .first_poll
+                .get_or_init(crate::engine::ProfileStart::now)
+        });
         let res = self.inner.poll_batch();
         if let (Some(start), Ok(std::task::Poll::Ready(_))) = (start, &res) {
             self.finish_ttff(start);
