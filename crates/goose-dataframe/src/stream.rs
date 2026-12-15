@@ -28,6 +28,8 @@ use goose_exec::metrics::CardinalitySummary;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
+use goose_ir::display::ExplainFormat;
+use goose_ir::display::ExplainNode;
 use goose_optimizer::OptimizationResult;
 use goose_optimizer::PricedSubset;
 use goose_vector::RowVector;
@@ -259,28 +261,36 @@ impl PlannedQuery<'_> {
             .map_err(|e| exn::Exn::new(DataFrameError::from(e)))
     }
 
-    fn explain_physical(&self, opt: &LogicalPlan) -> exn::Result<String, DataFrameError> {
+    pub(crate) fn explain(
+        &self,
+        verbose: bool,
+        format: ExplainFormat,
+    ) -> exn::Result<String, DataFrameError> {
+        let (opt, trace) = if verbose {
+            let result = self.optimization_trace()?;
+            let trace = result.format_trace();
+            (result.plan, Some(trace))
+        } else {
+            (self.ctx.optimize_owned_plan(self.plan.clone())?, None)
+        };
         let tables = opt.referenced_tables();
         let catalog = self.ctx.catalog_for_plan_tables(&tables, true)?;
-        let mut text = PhysicalPlanner::new_with_stats(self.ctx.config(), &catalog, Some(self.ctx))
-            .explain_for_workers(opt, 1)
+        let (physical, choices) =
+            PhysicalPlanner::new_with_stats(self.ctx.config(), &catalog, Some(self.ctx))
+                .plan_with_choices(&opt, 1, true)
+                .map_err(DataFrameError::from_exec)?;
+        let pruning = physical
+            .scan_pruning(&catalog)
             .map_err(DataFrameError::from_exec)?;
 
         // Source totals precede projection and filtering. Repeated scans share one entry.
-        let mut header = true;
+        let mut text = String::new();
         for table in tables {
             let Some(stats) = self.ctx.table_stats(&table) else {
                 continue;
             };
             if stats.num_rows.is_none() && stats.total_byte_size.is_none() {
                 continue;
-            }
-            if header {
-                if !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str("\n== Source Estimates (before pushdown) ==");
-                header = false;
             }
             let _ = write!(text, "\n{table}:");
             if let Some(rows) = stats.num_rows {
@@ -290,29 +300,18 @@ impl PlannedQuery<'_> {
                 let _ = write!(text, " bytes={bytes}");
             }
         }
-        Ok(text)
-    }
-
-    pub fn explain(&self) -> exn::Result<String, DataFrameError> {
-        let opt = self.ctx.optimize_owned_plan(self.plan.clone())?;
-        let phys = self.explain_physical(&opt)?;
-        Ok(format!(
-            "== Optimized Logical Plan ==\n{}\n== Physical Plan ==\n{}",
-            opt.display_tree(),
-            phys
-        ))
-    }
-
-    pub fn explain_verbose(&self) -> exn::Result<String, DataFrameError> {
-        let trace = self.optimization_trace()?;
-        let phys = self.explain_physical(&trace.plan)?;
-        Ok(format!(
-            "== Initial Logical Plan ==\n{}\n== RBO Optimization Trace ==\n{}\n== Optimized Logical Plan ==\n{}\n== Physical Plan ==\n{}",
-            self.plan.display_tree(),
-            trace.format_trace(),
-            trace.plan.display_tree(),
-            phys
-        ))
+        let tree = ExplainNode::plans(
+            verbose.then(|| self.plan.explain_tree()),
+            opt.explain_tree(),
+            physical.explain_tree(&pruning),
+        )
+        .optional("optimization_trace", trace)
+        .optional(
+            "physical_alternatives",
+            (!choices.is_empty()).then(|| choices.join("\n")),
+        )
+        .optional("source_estimates", (!text.is_empty()).then_some(text));
+        Ok(tree.render_redacted(format, goose_io::redact_uri_in_text))
     }
 
     pub fn collect_with_profile(

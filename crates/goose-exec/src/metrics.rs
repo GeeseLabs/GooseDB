@@ -19,7 +19,8 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use goose_ir::display::TreePrefix;
+use goose_ir::display::ExplainFormat;
+use goose_ir::display::ExplainNode;
 
 /// Aggregate source-read samples and scheduling time for a local scan.
 /// CPU and wall durations cover exactly the intervals with two usable CPU readings.
@@ -50,20 +51,33 @@ impl ScanTiming {
     }
 
     pub fn summary(&self) -> String {
+        self.fields()
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn fields(&self) -> [(&'static str, String); 6] {
         let cpu = if self.cpu_samples != 0 {
             format!("{:.3}", self.sampled_cpu_ns as f64 / 1e6)
         } else {
             "unavailable".to_owned()
         };
-        format!(
-            "sampled_source_cpu_ms={cpu}, sampled_source_wall_ms={:.3}, cpu_samples={}/{}, unavailable_samples={}, claim_ms={:.3}, claims={}",
-            self.sampled_wall_ns as f64 / 1e6,
-            self.cpu_samples,
-            self.read_intervals,
-            self.unavailable_samples,
-            self.claim_ns as f64 / 1e6,
-            self.claim_calls
-        )
+        [
+            ("sampled_source_cpu_ms", cpu),
+            (
+                "sampled_source_wall_ms",
+                format!("{:.3}", self.sampled_wall_ns as f64 / 1e6),
+            ),
+            (
+                "cpu_samples",
+                format!("{}/{}", self.cpu_samples, self.read_intervals),
+            ),
+            ("unavailable_samples", self.unavailable_samples.to_string()),
+            ("claim_ms", format!("{:.3}", self.claim_ns as f64 / 1e6)),
+            ("claims", self.claim_calls.to_string()),
+        ]
     }
 }
 
@@ -109,15 +123,28 @@ impl TopNCounters {
     }
 
     pub fn summary(&self) -> String {
-        format!(
-            "topn_ingest_ms={:.3}, topn_merge_ms={:.3}, comparisons={}, replacements={}, payload_copies={}, topn_pruned_splits={}",
-            self.ingest_ns as f64 / 1e6,
-            self.merge_ns as f64 / 1e6,
-            self.comparisons,
-            self.replacements,
-            self.payload_copies,
-            self.pruned_splits
-        )
+        self.fields()
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn fields(&self) -> [(&'static str, String); 6] {
+        [
+            (
+                "topn_ingest_ms",
+                format!("{:.3}", self.ingest_ns as f64 / 1e6),
+            ),
+            (
+                "topn_merge_ms",
+                format!("{:.3}", self.merge_ns as f64 / 1e6),
+            ),
+            ("comparisons", self.comparisons.to_string()),
+            ("replacements", self.replacements.to_string()),
+            ("payload_copies", self.payload_copies.to_string()),
+            ("topn_pruned_splits", self.pruned_splits.to_string()),
+        ]
     }
 }
 
@@ -613,7 +640,14 @@ pub struct ExecutionProfile {
 impl ExecutionProfile {
     pub fn format_tree(&self) -> String {
         if self.shuffle.is_some() {
-            return analysis_tree::render(self, &Default::default(), false, &mut HashMap::new());
+            return analysis_tree::build(
+                self,
+                &Default::default(),
+                false,
+                &mut HashMap::new(),
+                None,
+            )
+            .render(ExplainFormat::Text);
         }
         let mut out = format!(
             "Execution Profile (total_wall_ms={:.3}, peak_reserved_bytes={}, spilled_bytes={}, spill_files={}):\n",
@@ -623,7 +657,24 @@ impl ExecutionProfile {
             self.spill_files
         );
         if let Some(root) = &self.root {
-            Self::format_node(root, TreePrefix::default(), &mut out);
+            Self::compact_node(root).write_tree(&mut out, &|node, pad, out| {
+                let metrics = node
+                    .metrics
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| match key.as_str() {
+                        "output_schedule" => value.clone(),
+                        "spilled" => format!("spilled={value} bytes"),
+                        _ => format!("{key}={value}"),
+                    })
+                    .collect::<Vec<_>>();
+                out.push_str(&format!(
+                    "{pad}{} [{}]\n",
+                    node.operator,
+                    metrics.join(", ")
+                ));
+            });
         }
         self.format_sink(&mut out);
         out
@@ -653,51 +704,48 @@ impl ExecutionProfile {
         }
     }
 
-    fn format_node(node: &ExecutionProfileNode, pad: TreePrefix, out: &mut String) {
+    #[stacksafe::stacksafe]
+    fn compact_node(node: &ExecutionProfileNode) -> ExplainNode {
         let m = &node.metrics;
-        let ms = m.wall_time_ns as f64 / 1_000_000.0;
-        let mut extras = Vec::new();
+        let mut result = ExplainNode::new(&node.operator);
+        result.metric("rows_in", m.rows_in);
+        result.metric("rows_out", m.rows_out);
+        result.metric("batches_in", m.batches_in);
+        result.metric("batches_out", m.batches_out);
+        result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
         if m.scan_timing.recorded() {
-            extras.push(m.scan_timing.summary());
+            for (key, value) in m.scan_timing.fields() {
+                result.metric(key, value);
+            }
         }
         if let Some(t) = &m.output_schedule {
-            extras.push(t.to_string());
+            result.metric("output_schedule", t);
         }
         if m.topn.recorded() {
-            extras.push(m.topn.summary());
+            for (key, value) in m.topn.fields() {
+                result.metric(key, value);
+            }
         }
-        if m.morsels_processed > 0 {
-            extras.push(format!("morsels={}", m.morsels_processed));
-        }
-        if m.bytes_scanned > 0 {
-            extras.push(format!("bytes={}", m.bytes_scanned));
-        }
-        if m.pruned_row_groups > 0 {
-            extras.push(format!("pruned_rgs={}", m.pruned_row_groups));
+        for (key, value) in [
+            ("morsels", m.morsels_processed),
+            ("bytes", m.bytes_scanned),
+            ("pruned_rgs", m.pruned_row_groups),
+        ] {
+            if value > 0 {
+                result.metric(key, value);
+            }
         }
         if m.file_counts_incomplete {
-            extras.push("pruned_files=unknown".into());
+            result.metric("pruned_files", "unknown");
         } else if m.pruned_files > 0 {
-            extras.push(format!("pruned_files={}", m.pruned_files));
+            result.metric("pruned_files", m.pruned_files);
         }
         if m.spilled_bytes > 0 || m.spill_files > 0 {
-            extras.push(format!(
-                "spilled={} bytes, files={}",
-                m.spilled_bytes, m.spill_files
-            ));
+            result.metric("spilled", m.spilled_bytes);
+            result.metric("files", m.spill_files);
         }
-        let extra_s = if extras.is_empty() {
-            String::new()
-        } else {
-            format!(", {}", extras.join(", "))
-        };
-        out.push_str(&format!(
-            "{pad}{} [rows_in={}, rows_out={}, batches_in={}, batches_out={}, wall_ms={ms:.3}{extra_s}]\n",
-            node.operator, m.rows_in, m.rows_out, m.batches_in, m.batches_out
-        ));
-        for (i, child) in node.children.iter().enumerate() {
-            Self::format_node(child, pad.child(i + 1 == node.children.len()), out);
-        }
+        result.children = node.children.iter().map(Self::compact_node).collect();
+        result
     }
 
     fn root_metric(&self, field: fn(&ExecutionProfileNode) -> u64) -> u64 {

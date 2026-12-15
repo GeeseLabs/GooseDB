@@ -16,6 +16,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### SQL, Types & Correctness
 
+- `EXPLAIN FORMAT JSON` returns the logical and physical plans in one document. `EXPLAIN ANALYZE FORMAT JSON` reports execution metrics for each observed operator.
+
 - Goosefile v2 workspaces support external tables and read-only views in embedded sessions and HTTP jobs. Nested views share the statement timestamp, and notebook jobs record the underlying source versions.
 - Directory overwrites and purges protect hidden files and independently named tables. All `COPY` modes reject writes inside Hive partitions and Iceberg tables.
 - Sample imports check existing Iceberg metadata and local `.goose` write access before publishing the first table.

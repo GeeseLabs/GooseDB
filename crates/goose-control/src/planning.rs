@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::display::ExplainNode;
+use goose_sql::ExplainOptions;
+
 use super::*;
 use crate::catalog::CatalogState;
 
@@ -372,8 +375,8 @@ pub(super) struct PreparedSql {
     pub(super) referenced_tables: Option<Vec<String>>,
     pub(super) admission_trace: Option<goose_optimizer::JoinTrace>,
     pub(super) discovery_snapshot: Option<Arc<CatalogState>>,
-    pub(super) explain: Option<(bool, bool)>,
-    pub(super) logical_tree: Option<String>,
+    pub(super) explain: Option<ExplainOptions>,
+    pub(super) logical_tree: Option<Box<ExplainNode>>,
     pub(super) optimized: goose_optimizer::PreRoutingPlan,
     pub(super) bytes: u64,
 }
@@ -933,7 +936,15 @@ impl ControlPlane {
                 plan,
                 verbose,
                 analyze,
-            } => (plan, Some((verbose, analyze))),
+                format,
+            } => (
+                plan,
+                Some(ExplainOptions {
+                    verbose,
+                    analyze,
+                    format,
+                }),
+            ),
             direct @ (SqlStatement::Context(_)
             | SqlStatement::LoadSample(_)
             | SqlStatement::ShowTables
@@ -979,7 +990,7 @@ impl ControlPlane {
     pub(super) fn prepare_logical_plan(
         &self,
         mut logical: LogicalPlan,
-        explain: Option<(bool, bool)>,
+        explain: Option<ExplainOptions>,
         capture: PlanCapture,
         session: &SessionContext,
     ) -> exn::Result<PreparedSql, ControlError> {
@@ -999,13 +1010,12 @@ impl ControlPlane {
                 .check_write_path(&spec.target_path)
                 .map_err(ControlError::from_io)?;
         }
-        // The optimizer takes ownership of the bound plan. Capture its original text
+        // The optimizer takes ownership of the bound plan. Capture its original tree
         // only for callers that return it, before the first rewrite.
         let referenced_tables = Some(logical.referenced_tables());
-        let logical_tree = (capture != PlanCapture::None)
-            .then(|| goose_io::redact_uri_in_text(&logical.display_tree()));
+        let logical_tree = (capture != PlanCapture::None).then(|| Box::new(logical.explain_tree()));
         let need_rbo_trace = capture == PlanCapture::Trace
-            || (capture != PlanCapture::None && explain.is_some_and(|(verbose, _)| verbose));
+            || (capture != PlanCapture::None && explain.is_some_and(|options| options.verbose));
         session
             .prepare_statistics(&logical)
             .map_err(ControlError::from_dataframe)?;
@@ -1063,7 +1073,7 @@ impl ControlPlane {
         }
         let sources = state.session.effective_catalog();
         let need = match &mut prepared {
-            PreparedStatement::Plan(p) if !p.explain.is_some_and(|(_, analyze)| !analyze) => {
+            PreparedStatement::Plan(p) if !p.explain.is_some_and(|options| !options.analyze) => {
                 let trace = p.admission_trace.take().map(std::cell::RefCell::new);
                 let demand = self.worker_demand(
                     &p.optimized.plan,

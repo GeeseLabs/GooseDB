@@ -744,3 +744,30 @@ fn workspace_check_reports_a_full_stdout_without_panicking() {
         assert!(!stderr.contains("panicked"), "{format}: {stderr}");
     }
 }
+
+#[test]
+fn explain_json_prints_one_document() {
+    let home = CliFixture::new();
+    for (options, operator) in [("", "Explain"), ("ANALYZE VERBOSE ", "Execution Profile")] {
+        let output = command(&home.0)
+            .args([
+                "sql",
+                "--no-workspace",
+                "-c",
+                &format!("EXPLAIN {options}FORMAT JSON SELECT 1"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json =
+            goose_ir::variant::parse_json(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+        assert_eq!(
+            json.as_ref().get_field("operator").unwrap().as_str(),
+            Some(operator)
+        );
+    }
+}

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::display::ExplainFormat;
+use goose_ir::display::ExplainNode;
+
 use super::*;
 use crate::planning::PlanCapture;
 use crate::planning::PreparedSql;
@@ -325,6 +328,7 @@ impl ControlPlane {
             let session = &state.session;
             let PreparedStatement::Plan(PreparedSql {
                 logical_tree,
+                explain,
                 optimized: opt_res,
                 bytes: est_bytes,
                 ..
@@ -351,17 +355,32 @@ impl ControlPlane {
                 .map_err(ControlError::from)?;
             let routed = finalized.plan;
             let rbo_trace = rbo_trace_to_dtos(&finalized.trace);
-            let opt_tree = goose_io::redact_uri_in_text(&routed.display_tree());
-            let phys = PhysicalPlanner::new_with_stats(&exec_cfg, &effective_cat, Some(session))
-                .explain_for_workers(&routed, 1)
+            let format = explain.unwrap_or_default().format;
+            let render =
+                |node: ExplainNode| node.render_redacted(format, goose_io::redact_uri_in_text);
+            let (phys, choices) =
+                PhysicalPlanner::new_with_stats(&exec_cfg, &effective_cat, Some(session))
+                    .plan_with_choices(&routed, 1, true)
+                    .map_err(ControlError::from_exec)?;
+            let pruning = phys
+                .scan_pruning(&effective_cat)
                 .map_err(ControlError::from_exec)?;
+            let physical = match format {
+                ExplainFormat::Text => goose_io::redact_uri_in_text(
+                    &PhysicalPlanner::display_choices(&phys, &choices, &pruning),
+                ),
+                ExplainFormat::Json => render(phys.explain_tree(&pruning).optional(
+                    "physical_alternatives",
+                    (!choices.is_empty()).then(|| choices.join("\n")),
+                )),
+            };
             (
-                logical_tree.expect("EXPLAIN captures the bound plan"),
-                opt_tree,
+                render(*logical_tree.expect("EXPLAIN captures the bound plan")),
+                render(routed.explain_tree()),
                 rbo_trace,
                 est_bytes,
                 routing,
-                goose_io::redact_uri_in_text(&phys),
+                physical,
             )
         };
 

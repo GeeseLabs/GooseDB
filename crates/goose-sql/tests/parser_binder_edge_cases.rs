@@ -1489,3 +1489,29 @@ fn truncated_and_token_deleted_statements_never_panic() {
     }
     assert!(failures.is_empty(), "panicked on: {failures:#?}");
 }
+
+#[test]
+fn explain_formats_and_option_spans() {
+    for (options, expected) in [
+        ("", ExplainFormat::Text),
+        ("FORMAT TEXT", ExplainFormat::Text),
+        ("format json", ExplainFormat::Json),
+        ("ANALYZE VERBOSE FORMAT JSON", ExplainFormat::Json),
+    ] {
+        let SqlStatement::Explain { format, .. } =
+            bind(&format!("EXPLAIN {options} SELECT 1")).unwrap()
+        else {
+            panic!("expected an explanation");
+        };
+        assert_eq!(format, expected);
+    }
+    for (sql, token) in [
+        ("EXPLAIN FORMAT XML SELECT 1", "XML"),
+        ("EXPLAIN FORMAT TEXT FORMAT JSON SELECT 1", "FORMAT"),
+    ] {
+        let error = rejected(sql);
+        let span = error.span.unwrap();
+        assert_eq!(span.start, sql.rfind(token).unwrap());
+        assert_eq!(&sql[span.start..span.end], token);
+    }
+}

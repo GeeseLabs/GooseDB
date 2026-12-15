@@ -2095,25 +2095,6 @@ impl JobManager {
             }
             let mut q = execute(last, max_rows, id)?;
             q.referenced_tables.get_or_insert_default().extend(sources);
-            if let Some(plan) = &q.explain_text {
-                let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
-                    "plan",
-                    goose_ir::DataType::Utf8,
-                    false,
-                )]));
-                let v = goose_vector::Vector::from_scalars(
-                    &goose_ir::DataType::Utf8,
-                    &[goose_ir::ScalarValue::Utf8(plan.clone())],
-                )
-                .map_err(|e| ControlError::internal(e.to_string()))?;
-                q.batches = vec![
-                    goose_vector::RowVector::new(schema.clone(), vec![Arc::new(v)])
-                        .map_err(|e| ControlError::internal(e.to_string()))?,
-                ];
-                q.schema = (*schema).clone();
-                q.columns = crate::catalog::schema_to_field_dtos(&schema);
-                q.total_rows = 1;
-            }
             let attempt = self
                 .active
                 .lock()

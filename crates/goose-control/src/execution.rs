@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::display::ExplainFormat;
+use goose_ir::display::ExplainNode;
+use goose_sql::ExplainOptions;
+
 use super::*;
 use crate::planning::AdmissionPlan;
 use crate::planning::PlanCapture;
@@ -303,7 +307,8 @@ impl ControlPlane {
             let stage_create = !read_only && prepared.can_stage_create();
             let _exclusive =
                 (!read_only && !stage_create).then(|| self.catalog_update.snapshot.write());
-            let (response, post_commit) = self.execute_sql_inner(
+            let json_plan = matches!(&prepared, PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json));
+            let (mut response, post_commit) = self.execute_sql_inner(
                 job_id,
                 prepared,
                 max_rows,
@@ -318,6 +323,35 @@ impl ControlPlane {
             )?;
             if let Some(update) = post_commit {
                 self.register_committed_sink(*update)?;
+            }
+            if (track_job || json_plan)
+                && let Some(plan) = &response.explain_text
+            {
+                let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+                    "plan",
+                    goose_ir::DataType::Utf8,
+                    false,
+                )]));
+                let v = goose_vector::Vector::from_scalars(
+                    &goose_ir::DataType::Utf8,
+                    &[goose_ir::ScalarValue::Utf8(plan.clone())],
+                )
+                .map_err(|e| ControlError::internal(e.to_string()))?;
+                response.batches = vec![
+                    goose_vector::RowVector::new(schema.clone(), vec![Arc::new(v)])
+                        .map_err(|e| ControlError::internal(e.to_string()))?,
+                ];
+                response.schema = (*schema).clone();
+                (
+                    response.columns,
+                    response.rows,
+                    response.total_rows,
+                    response.truncated,
+                ) = summarize_batches(
+                    &response.schema,
+                    &response.batches,
+                    if track_job { None } else { max_rows },
+                );
             }
             Ok(response)
         };
@@ -828,6 +862,7 @@ impl ControlPlane {
                 bytes: est_bytes,
                 ..
             } = prepared;
+            let dry_run = explain_mode.is_some_and(|o| !o.analyze);
             let plan = match &opt_res.plan {
                 LogicalPlan::Sink { input, spec } if spec.format == SinkFormat::Memory => {
                     input.as_ref()
@@ -845,14 +880,14 @@ impl ControlPlane {
             }
             if self.mode == "serve"
                 && matches!(&opt_res.plan, LogicalPlan::Sink { spec, .. } if spec.format == SinkFormat::Memory)
-                && !matches!(explain_mode, Some((_, false)))
+                && !dry_run
             {
                 exn::bail!(stateless_temp_error());
             }
 
             let admission_trace = admission_trace.map(std::cell::RefCell::new);
             let roster = goose_io::execution_log::enabled().then(|| self.cluster.list_workers());
-            let (routing_mode, mode) = if explain_mode.is_some_and(|(_, analyze)| !analyze) {
+            let (routing_mode, mode) = if dry_run {
                 self.preview_route(plan, est_bytes, state, guard, admission_trace.as_ref())
             } else {
                 match dispatch {
@@ -887,7 +922,7 @@ impl ControlPlane {
             // Check the final plan too. Its catalog or scan-credit support may
             // have changed while the job waited for capacity.
             if routing_mode == RoutingMode::LocalScaleUp
-                && !explain_mode.is_some_and(|(_, analyze)| !analyze)
+                && !dry_run
                 && let Some(limit) = self
                     .cluster
                     .pool
@@ -903,7 +938,7 @@ impl ControlPlane {
                 ));
             }
             let reason = match dispatch {
-                _ if explain_mode.is_some_and(|(_, analyze)| !analyze) => "explain",
+                _ if dry_run => "explain",
                 ExecutionDispatch::Auto => "automatic",
                 ExecutionDispatch::FixedWorkers { addrs, .. }
                     if !addrs.is_empty() && routing_mode == RoutingMode::LocalScaleUp =>
@@ -982,8 +1017,8 @@ impl ControlPlane {
             // remains observable unless distributed routing replaces the plan.
             let temp_opt_tree = (logical_tree.is_some()
                 && matches!(&opt_res.plan, LogicalPlan::Sink { spec, .. } if spec.format == SinkFormat::Memory))
-                .then(|| goose_io::redact_uri_in_text(&opt_res.plan.display_tree()));
-            let rbo_trace = if explain_mode.is_some_and(|(verbose, _)| verbose) {
+                .then(|| opt_res.plan.explain_tree());
+            let rbo_trace = if explain_mode.is_some_and(|o| o.verbose) {
                 rbo_trace_to_dtos(&opt_res.trace)
             } else {
                 Vec::new()
@@ -1051,11 +1086,7 @@ impl ControlPlane {
                     (None, None, None)
                 };
 
-            let catalog_snapshot = self.catalog_for_plan(
-                guard,
-                &plan,
-                explain_mode.is_some_and(|(_, analyze)| !analyze),
-            )?;
+            let catalog_snapshot = self.catalog_for_plan(guard, &plan, dry_run)?;
             if matches!(
                 dispatch,
                 ExecutionDispatch::FixedWorkers {
@@ -1070,7 +1101,7 @@ impl ControlPlane {
 
             let opt_plan = plan;
             let cardinality = explain_mode
-                .is_some_and(|(_, analyze)| analyze)
+                .is_some_and(|o| o.analyze)
                 .then(|| goose_exec::CardinalityProfile::new(&opt_plan, guard));
             let (phys_plan, choices) =
                 PhysicalPlanner::new_with_stats(&exec_cfg, &catalog_snapshot, Some(guard))
@@ -1116,15 +1147,37 @@ impl ControlPlane {
         // Format only when emitting a successful public response. Admission,
         // execution errors and internal sample imports do not need these trees.
         let render_plans = || {
-            let Some(logical) = logical_tree else {
+            let Some(mut logical) = logical_tree.map(|tree| *tree) else {
                 return Default::default();
             };
-            let optimized = temp_opt_tree
-                .unwrap_or_else(|| goose_io::redact_uri_in_text(&opt_plan.display_tree()));
-            let physical = goose_io::redact_uri_in_text(&PhysicalPlanner::display_choices(
-                &phys_plan, &choices, &pruning,
-            ));
-            (logical, optimized, physical)
+            let mut optimized = temp_opt_tree.unwrap_or_else(|| opt_plan.explain_tree());
+            let options = explain_mode.unwrap_or_default();
+            if options.format == ExplainFormat::Text {
+                return (
+                    logical.render_redacted(options.format, goose_io::redact_uri_in_text),
+                    optimized.render_redacted(options.format, goose_io::redact_uri_in_text),
+                    goose_io::redact_uri_in_text(&PhysicalPlanner::display_choices(
+                        &phys_plan, &choices, &pruning,
+                    )),
+                    None,
+                );
+            }
+            let mut physical = phys_plan.explain_tree(&pruning);
+            for tree in [&mut logical, &mut optimized, &mut physical] {
+                tree.redact(goose_io::redact_uri_in_text);
+            }
+            let logical_plan = logical.render(options.format);
+            let optimized_plan = optimized.render(options.format);
+            let physical_plan = physical.render(options.format);
+            let plans = (!options.analyze || options.verbose).then(|| {
+                ExplainNode::plans(options.verbose.then_some(logical), optimized, physical)
+                    .optional(
+                        "physical_alternatives",
+                        (!choices.is_empty())
+                            .then(|| goose_io::redact_uri_in_text(&choices.join("\n"))),
+                    )
+            });
+            (logical_plan, optimized_plan, physical_plan, plans)
         };
 
         let write_search =
@@ -1137,27 +1190,36 @@ impl ControlPlane {
                 join_trace.1.append_to(out, scans);
             };
         // Handle EXPLAIN / EXPLAIN VERBOSE without executing
-        if let Some((verbose, analyze)) = explain_mode
-            && !analyze
+        if let Some(ExplainOptions {
+            verbose,
+            analyze: false,
+            ..
+        }) = explain_mode
         {
-            let (logical_tree, opt_tree, phys_tree) = render_plans();
-            let mut explain_text = format!(
-                "== Logical Plan ==\n{logical_tree}\n== Optimized Logical Plan ==\n{opt_tree}\n== Physical Plan ({routing_mode:?}) ==\n{phys_tree}\n"
-            );
+            let (logical_tree, opt_tree, phys_tree, plans) = render_plans();
+            let mut trace = String::new();
             if verbose {
                 let mut search = String::new();
                 write_search(&mut search, &Default::default());
-                explain_text.push_str(&goose_io::redact_uri_in_text(&search));
-                explain_text.push_str("\n== RBO Rule Trace ==\n");
+                trace.push_str(&goose_io::redact_uri_in_text(&search));
+                trace.push_str("\n== RBO Rule Trace ==\n");
                 for t in &rbo_trace {
                     if t.changed {
-                        explain_text.push_str(&format!(
+                        trace.push_str(&format!(
                             "[iter {}] {} APPLIED:\n{}\n",
                             t.iteration, t.rule_name, t.plan_tree
                         ));
                     }
                 }
             }
+            let explain_text = if let Some(tree) = plans {
+                tree.optional("optimization_trace", verbose.then_some(trace))
+                    .render(ExplainFormat::Json)
+            } else {
+                format!(
+                    "== Logical Plan ==\n{logical_tree}\n== Optimized Logical Plan ==\n{opt_tree}\n== Physical Plan ({routing_mode:?}) ==\n{phys_tree}\n{trace}"
+                )
+            };
             let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
             return Ok((
                 QueryExecutionResponse {
@@ -1272,7 +1334,7 @@ impl ControlPlane {
                 vec![goose_exec::sink_summary_to_batch(&info).map_err(ControlError::from_exec)?];
             profile.sink_summary = Some(info);
         }
-        let (logical_tree, opt_tree, phys_tree) = render_plans();
+        let (logical_tree, opt_tree, phys_tree, plans) = render_plans();
         let control_post_ns = post_exec_t0.elapsed().as_nanos() as u64;
         if let Some(timing) = profile.query_timing.as_mut() {
             timing.post_exec_ns = timing.post_exec_ns.saturating_add(control_post_ns);
@@ -1313,20 +1375,33 @@ impl ControlPlane {
             sink_summary,
             ..QueryExecutionResponse::empty(query_id, routing_mode, wall_ms)
         };
-        if let Some((verbose, true)) = explain_mode {
+        if let Some(ExplainOptions {
+            verbose,
+            analyze: true,
+            format,
+        }) = explain_mode
+        {
+            let mut tree = cardinality
+                .expect("ANALYZE captures cardinalities")
+                .explain_tree(&profile, verbose, format, &pruning, write_search);
+            if format == ExplainFormat::Json {
+                tree.metric(
+                    "output_rows",
+                    batches.iter().map(|b| b.active_rows()).sum::<usize>(),
+                );
+                if let Some(plans) = plans {
+                    tree.children.insert(0, plans);
+                }
+            }
             let mut text = String::new();
-            if verbose {
+            if verbose && format == ExplainFormat::Text {
                 text = format!(
                     "== Logical Plan ==\n{}\n== Optimized Logical Plan ==\n{}\n== Physical Plan ({routing_mode:?}) ==\n{}\n",
                     response.logical_plan, response.optimized_plan, response.physical_plan,
                 );
             }
-            text.push_str(&cardinality.map_or_else(
-                || profile.format_tree(),
-                |c| c.format_with_search(&profile, verbose, &pruning, write_search),
-            ));
-
-            response.explain_text = Some(goose_io::redact_uri_in_text(&text));
+            text.push_str(&tree.render_redacted(format, goose_io::redact_uri_in_text));
+            response.explain_text = Some(text);
         } else {
             (
                 response.columns,

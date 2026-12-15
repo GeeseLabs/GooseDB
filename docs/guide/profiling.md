@@ -21,6 +21,17 @@ EXPLAIN ANALYZE VERBOSE CALL tpch(9);
 - A global `ORDER BY ... LIMIT` (`TopNExec`) reports its driver ingest time and its final merge time, including any spill preparation (`topn_ingest_ms`, `topn_merge_ms`; the operator's wall time is their sum, plus the time of a spilled sort that finishes the merge), sort-key comparisons that decide which rows are kept (`comparisons`: each threshold a row is tested against, the shared cutoff and the retained `fetch`-th row, counts separately, plus comparator calls ranking a batch's survivors, each survivor tested against the heap root, and each candidate tested while merging drivers; comparisons that only maintain heap order, sort the final candidates or run inside a spilled sort are not counted), candidates evicted by better rows (`replacements`), input rows copied into a candidate set, including copies discarded when a later memory charge is refused (`payload_copies`), and scan splits skipped because their statistics cannot reach the result (`topn_pruned_splits`). Skipped splits are accounted differently by progress and by the scan byte limit. Scan progress plans every surviving row group and counts a skipped one as completed when it is skipped, so progress still reaches 100%; the scan's `bytes_scanned` likewise reports the planned bytes, skipped row groups included. The finite `max_scan_bytes` ledger is charged only for bytes actually decompressed, so a skipped row group consumes none of it, and the scan's output rows count only the row groups actually read. Structured profiles and query history carry the same counters in a `topn` object (`ingest_ns`, `merge_ns`, `comparisons`, `replacements`, `payload_copies`, `pruned_splits`) on TopN nodes.
 - **`EXPLAIN ANALYZE VERBOSE`** adds cardinality estimate provenance, certified upper bounds alongside point estimates, join search components, and local scan CPU sampling (`sampled_source_cpu_ms` vs. `sampled_source_wall_ms`).
 
+### Choosing an output format
+
+`FORMAT TEXT` is the default. Use `FORMAT JSON` to return one row with a single UTF-8 column named `plan`. The CLI prints the document directly.
+
+```sql
+EXPLAIN FORMAT JSON SELECT 1;
+EXPLAIN ANALYZE FORMAT JSON SELECT 1;
+```
+
+The `Explain` root groups the optimized logical and physical plans. With `ANALYZE`, the `Execution Profile` root reports query totals and contains the observed operators. Each node has an `operator` name, an ordered `attributes` object and a `children` array. Measured nodes also have a `metrics` object. Attribute and metric values are strings.
+
 ## 2. Offline HTML Operator Profiles (`goose sql --profile`)
 
 Export a self-contained offline HTML operator tree from any local or remote `goose sql` execution:
