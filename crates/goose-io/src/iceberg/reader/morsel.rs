@@ -22,6 +22,8 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::ConstantVector;
+use goose_vector::MorselBatchCursor;
+use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -62,6 +64,7 @@ impl PhysicalColumns {
         morsel: &IcebergAdaptedMorsel,
         columns: &[(usize, &DataType)],
         rows: Option<&[u32]>,
+        max_bytes: usize,
     ) -> exn::Result<Vec<Arc<Vector>>, IoError> {
         if columns.is_empty() {
             return Ok(Vec::new());
@@ -100,7 +103,7 @@ impl PhysicalColumns {
                 morsel.pages.as_deref(),
                 Some(cache),
                 scan.num_rows,
-                usize::MAX,
+                max_bytes.max(1),
                 &mut |batch| {
                     batches.push(batch);
                     Ok(true)
@@ -293,12 +296,7 @@ impl<'a> ParquetTail<'a> {
         let pages = if let Some(pages) = self.existing_pages.cloned() {
             pages
         } else {
-            let Some(footer) = source
-                .footer_cache
-                .read()
-                .get(scan.file_key.as_ref())
-                .cloned()
-            else {
+            let Some(footer) = source.footer_cache.read().get(scan.file_key.as_ref()) else {
                 return Ok(None);
             };
             let file = IndexFile {
@@ -475,6 +473,58 @@ impl crate::table_source::CustomMorsel for IcebergAdaptedMorsel {
     }
 }
 
+fn adapted_window_rows(
+    morsel: &IcebergAdaptedMorsel,
+    batch_size: usize,
+    max_bytes: usize,
+) -> usize {
+    let group = morsel.physical.metadata.row_group(morsel.row_group_idx);
+    let width = morsel.full_schema.nominal_row_bytes().saturating_add(
+        (group.total_byte_size().max(0) as usize).div_ceil(group.num_rows().max(1) as usize),
+    );
+    (max_bytes / width.max(1)).max(1).min(batch_size.max(1))
+}
+
+pub(super) struct AdaptedIcebergCursor {
+    morsel: IcebergAdaptedMorsel,
+    max_bytes: usize,
+    window_rows: usize,
+    offset: usize,
+}
+
+impl AdaptedIcebergCursor {
+    pub(super) fn new(morsel: &IcebergAdaptedMorsel, batch_size: usize, max_bytes: usize) -> Self {
+        let empty = morsel
+            .runtime_filters
+            .iter()
+            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty))
+            || morsel.num_rows == 0;
+        let window_rows = adapted_window_rows(morsel, batch_size, max_bytes);
+        Self {
+            morsel: morsel.clone(),
+            max_bytes: max_bytes.max(1),
+            window_rows,
+            offset: if empty { morsel.num_rows } else { 0 },
+        }
+    }
+}
+
+impl MorselBatchCursor for AdaptedIcebergCursor {
+    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+        while self.offset < self.morsel.num_rows {
+            let len = self.window_rows.min(self.morsel.num_rows - self.offset);
+            let mut window = self.morsel.clone();
+            window.start_row_in_rg = self.morsel.start_row_in_rg + self.offset;
+            window.num_rows = len;
+            self.offset += len;
+            if let Some(batch) = adapt_window(&window, self.max_bytes)? {
+                return Ok(MorselPoll::Batch(batch));
+            }
+        }
+        Ok(MorselPoll::Done)
+    }
+}
+
 pub(super) fn stream_adapted_iceberg_morsel(
     morsel: &IcebergAdaptedMorsel,
     batch_size: usize,
@@ -489,16 +539,13 @@ pub(super) fn stream_adapted_iceberg_morsel(
     {
         return Ok(());
     }
-    let group = morsel.physical.metadata.row_group(morsel.row_group_idx);
-    let width = morsel.full_schema.nominal_row_bytes().saturating_add(
-        (group.total_byte_size().max(0) as usize).div_ceil(group.num_rows().max(1) as usize),
-    );
-    let rows = (max_bytes / width.max(1)).max(1);
+    let rows = adapted_window_rows(morsel, batch_size, max_bytes);
+    let max_bytes = max_bytes.max(1);
     let mut window = morsel.clone();
     for offset in (0..morsel.num_rows).step_by(rows) {
         window.start_row_in_rg = morsel.start_row_in_rg + offset;
         window.num_rows = rows.min(morsel.num_rows - offset);
-        if let Some(batch) = adapt_window(&window)?
+        if let Some(batch) = adapt_window(&window, max_bytes)?
             && !crate::table_source::emit_window(batch, batch_size.max(1), emit)?
         {
             break;
@@ -507,7 +554,10 @@ pub(super) fn stream_adapted_iceberg_morsel(
     Ok(())
 }
 
-fn adapt_window(morsel: &IcebergAdaptedMorsel) -> exn::Result<Option<RowVector>, IoError> {
+fn adapt_window(
+    morsel: &IcebergAdaptedMorsel,
+    max_bytes: usize,
+) -> exn::Result<Option<RowVector>, IoError> {
     let proj_indices = morsel.projected_columns();
     let proj_schema = Arc::new(
         morsel
@@ -533,7 +583,7 @@ fn adapt_window(morsel: &IcebergAdaptedMorsel) -> exn::Result<Option<RowVector>,
 
     // 3. Evaluate scan filters & runtime filters on adapted columns.
     for (col_idx, preds) in &early_preds {
-        load_table_columns(morsel, &mut loaded_cols, &[*col_idx], None)?;
+        load_table_columns(morsel, &mut loaded_cols, &[*col_idx], None, max_bytes)?;
         let vec = &loaded_cols[col_idx];
         let next_sel = eval_early_predicates(preds, vec, sel.as_ref())?;
         if next_sel.active_count() == 0 {
@@ -544,7 +594,13 @@ fn adapt_window(morsel: &IcebergAdaptedMorsel) -> exn::Result<Option<RowVector>,
 
     // 4. Evaluate equality deletes on surviving rows.
     for bound in morsel.eq_deletes.iter() {
-        load_table_columns(morsel, &mut loaded_cols, &bound.table_col_indices, None)?;
+        load_table_columns(
+            morsel,
+            &mut loaded_cols,
+            &bound.table_col_indices,
+            None,
+            max_bytes,
+        )?;
         let eq_vecs: Vec<_> = bound
             .table_col_indices
             .iter()
@@ -563,14 +619,20 @@ fn adapt_window(morsel: &IcebergAdaptedMorsel) -> exn::Result<Option<RowVector>,
             && morsel.scan_filters.is_empty()
             && morsel.runtime_filters.is_empty()
         {
-            load_table_columns(morsel, &mut loaded_cols, &proj_indices, None)?;
+            load_table_columns(morsel, &mut loaded_cols, &proj_indices, None, max_bytes)?;
         }
         loaded_cols.retain(|ci, _| proj_indices.contains(ci));
         for col in loaded_cols.values_mut() {
             *col = Arc::new(col.take(rows));
         }
     }
-    load_table_columns(morsel, &mut loaded_cols, &proj_indices, rows.as_deref())?;
+    load_table_columns(
+        morsel,
+        &mut loaded_cols,
+        &proj_indices,
+        rows.as_deref(),
+        max_bytes,
+    )?;
     let out_cols = proj_indices
         .iter()
         .map(|ci| Arc::clone(&loaded_cols[ci]))
@@ -598,6 +660,7 @@ fn load_table_columns(
     loaded: &mut HashMap<usize, Arc<Vector>>,
     indices: &[usize],
     rows: Option<&[u32]>,
+    max_bytes: usize,
 ) -> exn::Result<(), IoError> {
     let mut missing = indices
         .iter()
@@ -642,7 +705,7 @@ fn load_table_columns(
         };
         slots.push(slot);
     }
-    let vectors = morsel.physical.read(morsel, &physical, rows)?;
+    let vectors = morsel.physical.read(morsel, &physical, rows, max_bytes)?;
     for (ci, slot) in missing.into_iter().zip(slots) {
         let stored = slot.map(|index| &vectors[index]);
         let value = match &morsel.column_sources[ci] {
