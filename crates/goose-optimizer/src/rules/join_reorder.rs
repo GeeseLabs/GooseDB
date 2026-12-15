@@ -1192,7 +1192,7 @@ impl Candidate {
 }
 
 /// Each winner must justify all its delays against its own direct alternatives.
-/// Only the final round can spawn speculative searches.
+/// Defer follow-ups until direct search settles. Keep one prior round for recovery.
 fn select_bridges(
     mut best: Candidate,
     mut work: f64,
@@ -1203,7 +1203,8 @@ fn select_bridges(
     let mut protected = Vec::new();
     let mut best_safe = None;
     let mut missing = false;
-    let mut terminal_followups = Vec::new();
+    let mut terminal = Vec::new();
+    let mut previous = Vec::new();
     // Retain baseline availability and the next mask, never the losing plan.
     let mut measured = HashMap::<_, (bool, Option<BridgeMask>)>::new();
     while !best.delayed.is_empty() {
@@ -1259,40 +1260,49 @@ fn select_bridges(
                 winner = Some((key.clone(), candidate, cost));
             }
         }
-        // A direct delay-free winner needs no further validation.
-        if let Some((safe, price, _)) = best_safe.take_if(|(_, price, _)| *price <= rank.1) {
-            return Ok(Some((safe, price)));
-        }
-        let Some(next) = winner else {
-            terminal_followups = trials
-                .into_iter()
-                .filter_map(|key| measured.get_mut(&key)?.1.take())
-                .collect();
+        previous = std::mem::replace(&mut terminal, trials);
+        let Some(next) = winner else { break };
+        if best_safe
+            .as_ref()
+            .is_some_and(|(_, price, _)| *price <= rank.1)
+        {
             break;
-        };
-        (protected, best, work) = next;
+        }
+        // Prune against the current protection set before advancing. The
+        // previous round's losing branches may still need their cached edges.
         measured.retain(|mask, _| protected.iter().all(|b| mask.binary_search(b).is_ok()));
+        (protected, best, work) = next;
     }
 
-    // At most one growing chain per terminal trial. Branches share only the
-    // visited masks, so unrelated delays never enter a branch's protection set.
-    let mut seen = measured.into_keys().collect::<HashSet<_>>();
-    for mut mask in terminal_followups {
-        while mask.len() <= MAX_LEAVES && seen.insert(mask.clone()) {
-            let Some((candidate, cost)) = search(&mask.iter().copied().collect())? else {
-                break;
-            };
-            if candidate.delay_free() {
-                keep_safe(&mut best_safe, candidate, cost, mask.len());
-                break;
+    let valid = !missing && best.unknown.is_empty();
+    let mut seen = HashSet::new();
+    for frontier in [terminal, previous] {
+        // Start at each direct trial and follow cached successors without
+        // repeating searches. Each mask is walked at most once across both rounds.
+        for mut mask in frontier {
+            while mask.len() <= MAX_LEAVES && seen.insert(mask.clone()) {
+                if let Some((_, next)) = measured.get(&mask) {
+                    let Some(next) = next else { break };
+                    mask = next.clone();
+                    continue;
+                }
+                let Some((candidate, cost)) = search(&mask.iter().copied().collect())? else {
+                    break;
+                };
+                if candidate.delay_free() {
+                    keep_safe(&mut best_safe, candidate, cost, mask.len());
+                    break;
+                }
+                let Some(next) = candidate.followup(&mask) else {
+                    break;
+                };
+                mask = next;
             }
-            let Some(next) = candidate.followup(&mask) else {
-                break;
-            };
-            mask = next;
+        }
+        if valid || best_safe.is_some() {
+            break;
         }
     }
-    let valid = !missing && best.unknown.is_empty();
     if let Some((safe, cost, _)) = best_safe
         && (!valid || cost <= work)
     {

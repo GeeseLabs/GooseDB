@@ -1969,6 +1969,47 @@ fn bridge_table(
 }
 
 #[test]
+fn terminal_chain_follows_a_cached_intermediate_trial_once() {
+    let mut intermediate = 0;
+    let result = bridge_table((100, 0b0111), |mask| match mask {
+        0b0001 => Some((80, 0b0010)),
+        0b0111 => {
+            intermediate += 1;
+            Some((120, 0b1000))
+        }
+        0b0011 => Some((110, 0b0100)),
+        0b1111 => Some((60, 0)),
+        0b0010 | 0b0100 => None,
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(60.));
+    assert_eq!(intermediate, 1);
+}
+
+#[test]
+fn terminal_followup_can_beat_a_safe_direct_winner() {
+    let result = bridge_table((100, 0b011), |mask| match mask {
+        0b001 | 0b010 => Some((90, 0)),
+        0b011 => Some((110, 0b100)),
+        0b111 => Some((60, 0)),
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(60.));
+}
+
+#[test]
+fn failed_validation_recovers_the_preceding_rounds_followup() {
+    let result = bridge_table((100, 0b011), |mask| match mask {
+        0b001 => Some((80, 0b010)),
+        0b010 => Some((120, 0b100)),
+        0b011 => None,
+        0b110 | 0b111 => Some((90, 0)),
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(90.));
+}
+
+#[test]
 fn direct_descent_prices_each_new_delay_before_speculation() {
     let result = bridge_table((100, 0b001), |mask| match mask {
         0b001 => Some((90, 0b010)),
@@ -2005,7 +2046,7 @@ fn speculative_delay_cannot_displace_a_direct_winner() {
         }
     });
     assert_eq!(result, Some(80.));
-    // The losing branch is discarded as soon as the direct winner advances.
+    // A validated winner needs no recovery from the preceding round.
     assert_eq!(probes, [0b001, 0b010, 0b011]);
 
     // Only a delay on the cached terminal trial 011 should trigger 111.
