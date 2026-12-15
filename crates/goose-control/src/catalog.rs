@@ -141,8 +141,6 @@ pub struct TableRecord {
     pub(crate) sink_options: goose_ir::SinkOptions,
     #[serde(skip)]
     revision: String,
-    #[serde(skip)]
-    pub delegated_table: Option<String>,
     pub name: String,
     pub kind: TableKind,
     #[serde(serialize_with = "serialize_uri")]
@@ -215,7 +213,6 @@ impl TableRecord {
             registration,
             external_credentials: None,
             sink_options: Default::default(),
-            delegated_table: None,
             name,
             kind,
             location,
@@ -264,7 +261,6 @@ impl TableRecord {
     pub(crate) fn from_mounted_table(
         name: String,
         namespace: String,
-        delegated_table: &str,
         mount: &goose_io::mounts::MountSpec,
         resolved: goose_dataframe::context::MountedTable,
     ) -> Self {
@@ -277,7 +273,6 @@ impl TableRecord {
         } = resolved;
         let mut record = Self::from_source(name, location, &*source, credentials);
         record.namespace = Some(namespace);
-        record.delegated_table = Some(delegated_table.to_owned());
         if mount.kind == MountKind::IcebergRest {
             record.kind = TableKind::IcebergRest;
         }
@@ -291,9 +286,16 @@ impl TableRecord {
         credentials: StorageCredentials,
     ) -> Self {
         let any = source.as_any();
+        let default_paths = || {
+            if location.is_empty() || location.starts_with("memory://") {
+                Vec::new()
+            } else {
+                vec![location.clone()]
+            }
+        };
         let mut snapshot_id = None;
         let mut format_version = None;
-        let (kind, partition_by, registration) =
+        let (kind, partition_by, registration, paths) =
             if let Some(iceberg) = any.downcast_ref::<IcebergTableSource>() {
                 snapshot_id = iceberg.current_snapshot_id();
                 format_version = Some(iceberg.format_version());
@@ -303,9 +305,9 @@ impl TableRecord {
                     Registration::Iceberg {
                         pinned: None,
                         metadata: None,
-
                         credentials,
                     },
+                    default_paths(),
                 )
             } else if let Some(pq) = any.downcast_ref::<ParquetTableSource>() {
                 (
@@ -316,6 +318,7 @@ impl TableRecord {
                         files: None,
                         credentials,
                     },
+                    pq.keys().to_vec(),
                 )
             } else if let Some(text) = any.downcast_ref::<goose_io::TextTableSource>() {
                 let kind = match text.format() {
@@ -327,57 +330,45 @@ impl TableRecord {
                     kind,
                     text.partition_columns(),
                     Registration::Text { credentials },
+                    text.keys().to_vec(),
                 )
             } else if any.is::<goose_io::GooseTableSource>() {
                 (
                     TableKind::Goose,
                     Vec::new(),
                     Registration::Goose { credentials },
+                    default_paths(),
                 )
             } else if any.is::<goose_io::SampleTableSource>()
                 || any.is::<goose_io::SampleMetadataSource>()
             {
-                (TableKind::Sample, Vec::new(), Registration::Other)
+                (
+                    TableKind::Sample,
+                    Vec::new(),
+                    Registration::Other,
+                    Vec::new(),
+                )
             } else if !location.is_empty() && !location.starts_with("memory://") {
                 (
                     TableKind::Custom,
                     Vec::new(),
                     Registration::Custom { credentials },
+                    vec![location.clone()],
                 )
             } else {
-                (TableKind::Memory, Vec::new(), Registration::Other)
+                (
+                    TableKind::Memory,
+                    Vec::new(),
+                    Registration::Other,
+                    Vec::new(),
+                )
             };
-        Self {
-            revision: String::new(),
-            registration,
-            external_credentials: None,
-            sink_options: Default::default(),
-            name,
-            kind,
-            paths: if let Some(pq) = any.downcast_ref::<ParquetTableSource>() {
-                pq.keys().to_vec()
-            } else if let Some(text) = any.downcast_ref::<goose_io::TextTableSource>() {
-                text.keys().to_vec()
-            } else if kind == TableKind::Sample
-                || location.is_empty()
-                || location.starts_with("memory://")
-            {
-                Vec::new()
-            } else {
-                vec![location.clone()]
-            },
-            location,
-            partition_by,
-            namespace: None,
-            delegated_table: None,
-            snapshot_id,
-            format_version,
-            estimated_rows: source
-                .estimated_row_count()
-                .map(goose_ir::stats::Estimate::costing_value),
-            estimated_bytes: source.estimated_size_bytes(),
-            schema_fields: schema_to_field_dtos(source.schema()),
-        }
+        let mut record = Self::new(name, kind, location, paths, registration, source.schema())
+            .with_partitions(partition_by)
+            .with_snapshot(snapshot_id, format_version)
+            .with_source_stats(source);
+        record.revision.clear();
+        record
     }
 
     pub(crate) fn fingerprint_revision(&self) -> String {
@@ -878,13 +869,6 @@ impl ControlPlane {
 
     /// Resolves table metadata on demand. Unavailable mounts remain listed with no tables.
     pub fn catalog_view(&self) -> CatalogView {
-        self.catalog_view_matching_mounts(|_| true)
-    }
-
-    pub(crate) fn catalog_view_matching_mounts(
-        &self,
-        include: impl Fn(&MountSpec) -> bool,
-    ) -> CatalogView {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
         let control = self.catalog_context();
@@ -907,7 +891,7 @@ impl ControlPlane {
                 .authorize_table(TableAccess::Show, name, alias, Some(&record.location))
                 .is_ok()
         });
-        for mount in mounts.catalogs().filter(|mount| include(mount)) {
+        for mount in mounts.catalogs() {
             if control
                 .authorize_table(
                     TableAccess::Show,
@@ -1125,7 +1109,7 @@ fn mounted_table(
     )?;
     Ok(Some(ResolvedCatalogTable {
         source: Some(resolved.source.clone()),
-        record: TableRecord::from_mounted_table(name, rest_namespace, table, mount, resolved),
+        record: TableRecord::from_mounted_table(name, rest_namespace, mount, resolved),
         read_only: mount.read_only,
     }))
 }

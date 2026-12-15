@@ -23,47 +23,6 @@ struct CompactionMeta {
     snapshots: Vec<IcebergSnapshotDto>,
 }
 
-struct MaintenanceReportSpec {
-    meta: CompactionMeta,
-    file_count: usize,
-    total_bytes: u64,
-    total_rows: u64,
-    total_row_groups: usize,
-    avg_file_size_bytes: u64,
-    avg_row_group_rows: u64,
-    small_file_count: usize,
-    compaction_recommended: bool,
-    compaction_reason: String,
-    files: Vec<FileDiagnosticDto>,
-}
-
-fn build_maintenance_report(
-    record: &TableRecord,
-    spec: MaintenanceReportSpec,
-) -> TableMaintenanceReport {
-    TableMaintenanceReport {
-        table_name: record.name.clone(),
-        format: record.kind.as_str().into(),
-        format_version: spec.meta.format_version,
-        location: crate::catalog::public_location(&record.location),
-        file_count: spec.file_count,
-        total_bytes: spec.total_bytes,
-        total_rows: spec.total_rows,
-        total_row_groups: spec.total_row_groups,
-        avg_file_size_bytes: spec.avg_file_size_bytes,
-        avg_row_group_rows: spec.avg_row_group_rows,
-        small_file_count: spec.small_file_count,
-        small_file_threshold_bytes: SMALL_FILE_THRESHOLD_BYTES,
-        delete_file_count: spec.meta.delete_file_count,
-        compaction_recommended: spec.compaction_recommended,
-        compaction_reason: spec.compaction_reason,
-        current_snapshot_id: spec.meta.current_snapshot_id,
-        next_row_id: spec.meta.next_row_id,
-        snapshots: spec.meta.snapshots,
-        files: spec.files,
-    }
-}
-
 fn finish_compaction_report(
     record: &TableRecord,
     files: Vec<FileDiagnosticDto>,
@@ -92,22 +51,27 @@ fn finish_compaction_report(
         total_row_groups,
         avg_row_group_rows,
     );
-    build_maintenance_report(
-        record,
-        MaintenanceReportSpec {
-            meta,
-            file_count,
-            total_bytes,
-            total_rows,
-            total_row_groups,
-            avg_file_size_bytes,
-            avg_row_group_rows,
-            small_file_count,
-            compaction_recommended,
-            compaction_reason,
-            files,
-        },
-    )
+    TableMaintenanceReport {
+        table_name: record.name.clone(),
+        format: record.kind.as_str().into(),
+        format_version: meta.format_version,
+        location: crate::catalog::public_location(&record.location),
+        file_count,
+        total_bytes,
+        total_rows,
+        total_row_groups,
+        avg_file_size_bytes,
+        avg_row_group_rows,
+        small_file_count,
+        small_file_threshold_bytes: SMALL_FILE_THRESHOLD_BYTES,
+        delete_file_count: meta.delete_file_count,
+        compaction_recommended,
+        compaction_reason,
+        current_snapshot_id: meta.current_snapshot_id,
+        next_row_id: meta.next_row_id,
+        snapshots: meta.snapshots,
+        files,
+    }
 }
 
 impl ControlCatalog {
@@ -277,22 +241,27 @@ impl ControlCatalog {
 }
 
 fn non_compacting_report(record: &TableRecord, reason: &str) -> TableMaintenanceReport {
-    build_maintenance_report(
-        record,
-        MaintenanceReportSpec {
-            meta: CompactionMeta::default(),
-            file_count: record.paths.len(),
-            total_bytes: record.estimated_bytes.unwrap_or(0),
-            total_rows: record.estimated_rows.unwrap_or(0),
-            total_row_groups: 0,
-            avg_file_size_bytes: 0,
-            avg_row_group_rows: 0,
-            small_file_count: 0,
-            compaction_recommended: false,
-            compaction_reason: reason.to_owned(),
-            files: vec![],
-        },
-    )
+    TableMaintenanceReport {
+        table_name: record.name.clone(),
+        format: record.kind.as_str().into(),
+        format_version: None,
+        location: crate::catalog::public_location(&record.location),
+        file_count: record.paths.len(),
+        total_bytes: record.estimated_bytes.unwrap_or(0),
+        total_rows: record.estimated_rows.unwrap_or(0),
+        total_row_groups: 0,
+        avg_file_size_bytes: 0,
+        avg_row_group_rows: 0,
+        small_file_count: 0,
+        small_file_threshold_bytes: SMALL_FILE_THRESHOLD_BYTES,
+        delete_file_count: 0,
+        compaction_recommended: false,
+        compaction_reason: reason.to_owned(),
+        current_snapshot_id: None,
+        next_row_id: None,
+        snapshots: Vec::new(),
+        files: Vec::new(),
+    }
 }
 
 fn evaluate_compaction(
