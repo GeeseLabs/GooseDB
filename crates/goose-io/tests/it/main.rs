@@ -24,6 +24,7 @@ mod iceberg_rest;
 // This suite drives the simulated object store, which only `test-utils` builds export.
 #[cfg(feature = "test-utils")]
 mod object_store_io;
+mod object_tiered_spill;
 mod parquet_and_encoder_scan;
 mod parquet_hardening;
 mod remote_storage;

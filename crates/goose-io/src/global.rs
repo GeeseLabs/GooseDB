@@ -118,6 +118,7 @@ pub struct IoGlobalContext {
     uncertain_publishes: Mutex<UncertainPublishes>,
     spill_governor: Arc<crate::spill::governor::SpillGovernor>,
     spill_io_pool: OnceLock<Arc<crate::spill::async_writer::SpillIoPool>>,
+    spill_upload_slots: Arc<crate::spill::object::WorkerUploadSlots>,
 }
 
 impl Default for IoGlobalContext {
@@ -153,6 +154,9 @@ impl IoGlobalContext {
             uncertain_publishes: Mutex::default(),
             spill_governor: Arc::new(crate::spill::governor::SpillGovernor::default()),
             spill_io_pool: OnceLock::new(),
+            spill_upload_slots: Arc::new(crate::spill::object::WorkerUploadSlots::new(
+                crate::spill::object::DEFAULT_MAX_WORKER_SPILL_UPLOADS,
+            )),
         }
     }
 }
@@ -256,6 +260,10 @@ impl IoGlobalContext {
                 Arc::new(crate::spill::async_writer::SpillIoPool::new())
             })
             .clone()
+    }
+
+    pub(crate) fn spill_upload_slots(&self) -> Arc<crate::spill::object::WorkerUploadSlots> {
+        Arc::clone(&self.spill_upload_slots)
     }
 
     pub fn with_runtime(runtime: Runtime) -> Self {
