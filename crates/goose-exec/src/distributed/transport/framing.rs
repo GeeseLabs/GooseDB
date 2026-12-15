@@ -436,7 +436,7 @@ impl TimeoutCache {
         let pool = receive_pool
             .cloned()
             .unwrap_or_else(|| crate::ExecGlobalContext::current().receive_pool());
-        let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
+        let mut charge = crate::MemoryReservation::new(Some(pool.clone()), "TCP receive");
         if let Err(error) = charge.try_resize(len) {
             // Small control messages must still run when data has filled the pool.
             if len <= MAX_SPLIT_FRAME_BYTES && !is_bulk_tag(tag) {
@@ -444,7 +444,10 @@ impl TimeoutCache {
                 scratch[0] = tag;
                 self.read_exact_before(stream, &mut scratch[1..len], deadline)
                     .map_err(|e| frame_error("TCP read payload error", e))?;
-                return WireMessage::decode(&scratch[..len]);
+                // A small stage result can still describe a large membership ring.
+                let mut membership =
+                    crate::MemoryReservation::new(Some(pool), "TCP receive membership");
+                return WireMessage::decode_charged(&scratch[..len], Some(&mut membership));
             }
             self.discard_frame_body(stream, header)
                 .map_err(|e| frame_error("TCP read payload error", e))?;
@@ -468,10 +471,15 @@ impl TimeoutCache {
             Ok(bytes)
         };
         let bytes = with_scheduled_transfer(Some(tag), len, Some(deadline), receive)?;
-        WireMessage::decode_owned(ReceivedFrame {
-            bytes,
-            _charge: charge,
-        })
+        let mut membership =
+            crate::MemoryReservation::new(charge.pool().cloned(), "TCP receive membership");
+        WireMessage::decode_owned(
+            ReceivedFrame {
+                bytes,
+                _charge: charge,
+            },
+            Some(&mut membership),
+        )
     }
 
     pub(in super::super) fn read_frame_bounded(

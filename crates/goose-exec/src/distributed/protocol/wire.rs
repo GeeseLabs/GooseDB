@@ -117,6 +117,33 @@ pub struct BucketStat {
     pub output: Option<ChunkRun>,
 }
 
+impl BucketStat {
+    /// Takes the integer membership summaries reported in `stats`. Each must answer a
+    /// key in `requested`, as `(slot, words)`, with a ring no larger than its request.
+    pub(crate) fn take_key_ranges(
+        stats: &mut [BucketStat],
+        requested: &[(u32, u32)],
+    ) -> Result<Vec<(u32, KeyRange)>, DistributedError> {
+        let mut ranges = Vec::new();
+        for stat in stats {
+            for (slot, key) in std::mem::take(&mut stat.key_ranges) {
+                let Some(&(_, words)) = requested.iter().find(|(want, _)| *want == slot) else {
+                    return Err(DistributedError::data_corruption(
+                        "Unrequested integer membership summary",
+                    ));
+                };
+                if key.words.len() > words as usize {
+                    return Err(DistributedError::data_corruption(
+                        "Integer membership exceeds its requested capacity",
+                    ));
+                }
+                ranges.push((slot, key));
+            }
+        }
+        Ok(ranges)
+    }
+}
+
 /// Mergeable statistics for an ordinary signed integer equality key. The fixed mask
 /// is an exact set when the total range spans at most 64 values. The words hold an
 /// exact ring while the observed range fits it, and a blocked Bloom once `is_bloom`.
@@ -995,7 +1022,12 @@ pub(super) fn read_key_words(r: &mut BufReader<'_>) -> exn::Result<Vec<u64>, Dis
     (0..n).map(|_| r.u64()).collect()
 }
 
-fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, DistributedError> {
+// An exact ring sends only the words between its extrema, so its decoded capacity
+// can far exceed the encoded input. Charge each ring to `charge` before allocating.
+fn read_bucket_stats(
+    r: &mut BufReader<'_>,
+    mut charge: Option<&mut MemoryReservation>,
+) -> exn::Result<Vec<BucketStat>, DistributedError> {
     // Each producer summarizes its stage once across all virtual buckets.
     let mut have_summary = false;
     r.read_vec(|r| {
@@ -1058,6 +1090,11 @@ fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, Dist
                 return Err(
                     DistributedError::data_corruption("Truncated integer membership").into(),
                 );
+            }
+            if let Some(charge) = charge.as_deref_mut() {
+                charge
+                    .try_grow(capacity * 8)
+                    .map_err(DistributedError::from_exec)?;
             }
             let mut words = vec![0; capacity];
             for i in 0..count {
@@ -1567,6 +1604,7 @@ impl WireMessage {
 
     pub(crate) fn decode_owned(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
+        membership: Option<&mut MemoryReservation>,
     ) -> exn::Result<Self, DistributedError> {
         let payload = owner.as_ref();
         let tag = payload.first().copied();
@@ -1619,7 +1657,7 @@ impl WireMessage {
             tag,
             Some(Self::COMMITTED_CHUNK_TAG | Self::RESULT_BATCH_TAG)
         ) {
-            return Self::decode(payload);
+            return Self::decode_charged(payload, membership);
         }
         let mut header = BufReader::new(&payload[1..]);
         let len = header.u32()? as usize;
@@ -2150,6 +2188,15 @@ impl WireMessage {
     }
 
     pub fn decode(data: &[u8]) -> exn::Result<Self, DistributedError> {
+        Self::decode_charged(data, None)
+    }
+
+    /// Decodes like [`Self::decode`], charging decoded integer membership rings to
+    /// `membership` before they are allocated.
+    pub(crate) fn decode_charged(
+        data: &[u8],
+        membership: Option<&mut MemoryReservation>,
+    ) -> exn::Result<Self, DistributedError> {
         let mut r = BufReader::new(data);
         let message = match r.u8()? {
             Self::OPEN_SHUFFLE_MUX_TAG => Ok(Self::OpenShuffleMux),
@@ -2312,7 +2359,7 @@ impl WireMessage {
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
                 effective_memory_limit_bytes: r.opt_u64()?,
-                bucket_stats: read_bucket_stats(&mut r)?,
+                bucket_stats: read_bucket_stats(&mut r, membership)?,
                 progress: read_stage_snapshot(&mut r)?,
                 task_path: r.read_opt(read_task_path)?,
             }),

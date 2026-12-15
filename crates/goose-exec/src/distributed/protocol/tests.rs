@@ -33,7 +33,7 @@ fn optional_fields_reject_invalid_presence_bytes() {
 fn owned_committed_response_keeps_its_socket_buffer_through_forwarding() {
     let frame = vec![60, 3, 0, 0, 0, 11, 13, 17];
     let original_body = frame[5..].as_ptr();
-    let message = WireMessage::decode_owned(frame).unwrap();
+    let message = WireMessage::decode_owned(frame, None).unwrap();
     let forwarded = message.clone();
     drop(message);
     let (header, body) = forwarded.payload_parts();
@@ -1976,4 +1976,96 @@ fn coalesce_shuffle_segments_and_mixed_incoming_exchanges_roundtrip() {
         panic!("expected RunStage");
     };
     assert_eq!(incoming_object_store_exchanges, vec![7, 11]);
+}
+
+fn stage_result_with_ranges(key_ranges: Vec<(u32, KeyRange)>) -> WireMessage {
+    WireMessage::StageResult {
+        task_path: None,
+        progress: Default::default(),
+        batches_bytes: vec![],
+        profile: ExecutionProfileNode {
+            kind: ProfileOperatorKind::Other,
+            rf_meta: Default::default(),
+            operator: "source".into(),
+            metrics: Default::default(),
+            children: vec![],
+        },
+        peak_memory_bytes: 0,
+        effective_memory_limit_bytes: None,
+        bucket_stats: vec![BucketStat {
+            key_ranges,
+            bucket_id: 0,
+            rows: 1,
+            bytes: 8,
+            digest: 0,
+            output: None,
+        }],
+    }
+}
+
+#[test]
+fn sparse_membership_ring_is_charged_before_decode_allocates_it() {
+    // An exact ring sends the words between its extrema, here one word of a 128 MiB ring.
+    let mut sparse = KeyRange {
+        words: vec![0; KeyRange::MAX_WORDS],
+        ..Default::default()
+    };
+    sparse.insert(0, None);
+    let frame = stage_result_with_ranges(vec![(0, sparse.clone())]).encode();
+    assert!(frame.len() < 1024);
+
+    let small = crate::MemoryPool::new(1 << 20);
+    let mut charge = crate::MemoryReservation::new(Some(small.clone()), "membership test");
+    let error = WireMessage::decode_charged(&frame, Some(&mut charge)).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(small.reserved_bytes(), 0);
+
+    let ring_bytes = KeyRange::MAX_WORDS * 8;
+    let ample = crate::MemoryPool::new(ring_bytes);
+    let mut charge = crate::MemoryReservation::new(Some(ample.clone()), "membership test");
+    let WireMessage::StageResult { bucket_stats, .. } =
+        WireMessage::decode_charged(&frame, Some(&mut charge)).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(charge.bytes(), ring_bytes);
+    assert_eq!(bucket_stats[0].key_ranges, vec![(0, sparse)]);
+    drop(charge);
+    assert_eq!(ample.reserved_bytes(), 0);
+}
+
+#[test]
+fn stage_result_membership_must_answer_a_requested_key_within_its_words() {
+    let mut ring = KeyRange {
+        words: vec![0; 64],
+        ..Default::default()
+    };
+    ring.insert(5, None);
+    let mut bare = KeyRange::default();
+    bare.insert(5, None);
+    let stats = |key_ranges: Vec<(u32, KeyRange)>| {
+        vec![BucketStat {
+            key_ranges,
+            bucket_id: 0,
+            rows: 1,
+            bytes: 8,
+            digest: 0,
+            output: None,
+        }]
+    };
+
+    let mut accepted = stats(vec![(3, ring.clone()), (4, bare.clone())]);
+    assert_eq!(
+        BucketStat::take_key_ranges(&mut accepted, &[(3, 64), (4, 0)]).unwrap(),
+        vec![(3, ring.clone()), (4, bare.clone())]
+    );
+    assert!(accepted[0].key_ranges.is_empty());
+    // A producer that declined its ring still reports the range without words.
+    assert!(BucketStat::take_key_ranges(&mut stats(vec![(3, bare)]), &[(3, 64)]).is_ok());
+
+    for requested in [&[][..], &[(4, 64)][..], &[(3, 32)][..]] {
+        let error = BucketStat::take_key_ranges(&mut stats(vec![(3, ring.clone())]), requested)
+            .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    }
 }

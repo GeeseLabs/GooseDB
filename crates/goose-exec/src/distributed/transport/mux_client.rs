@@ -129,44 +129,44 @@ impl MuxStream {
         let pool = crate::ExecGlobalContext::current().rpc_pool();
         let owner = ConnectionScope::current(None);
         let mut peers = pool.mux.lock();
-        peers.retain(|(_, _, p)| p.state.lock().failed.is_none());
-        let peer = if let Some((_, _, p)) = peers
-            .iter()
-            .find(|(a, s, _)| a == addr && s.matches(&owner))
-        {
-            p.clone()
-        } else {
-            if peers.len() >= 256 {
-                return Err(DistributedError::memory_limit(
-                    "Too many active shuffle peers",
-                ));
-            }
-            let peer = Arc::new(Peer::default());
-            let p = peer.clone();
-            let address = addr.to_owned();
-            let auth = owner.clone();
-            thread::Builder::new()
-                .name("goose-shuffle-mux-tx".into())
-                .spawn(crate::global::with_current(move || {
-                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        p.run(&address, &auth)
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err(DistributedError::internal("Shuffle peer panicked").into())
-                    });
-                    p.fail(run.err().map_or_else(
-                        || DistributedError::transport("Shuffle peer closed"),
-                        |e| (*e).clone(),
+        // Keep this destination's peer so its state is checked under the same lock
+        // that inserts the stream. An idle peer can close at any instant before then.
+        peers.retain(|(a, s, p)| {
+            (a == addr && s.matches(&owner)) || p.state.lock().failed.is_none()
+        });
+        // A cached peer is replaced at most once: its fresh successor is final.
+        let mut peer;
+        let mut state = loop {
+            let dialed;
+            (peer, dialed) = if let Some((_, _, p)) = peers
+                .iter()
+                .find(|(a, s, _)| a == addr && s.matches(&owner))
+            {
+                (p.clone(), false)
+            } else {
+                if peers.len() >= 256 {
+                    return Err(DistributedError::memory_limit(
+                        "Too many active shuffle peers",
                     ));
-                }))
-                .map_err(|e| frame_error("Start shuffle channel", e))?;
-            peers.push((addr.to_owned(), owner, peer.clone()));
-            peer
+                }
+                let peer = Peer::spawn(addr, &owner)?;
+                peers.push((addr.to_owned(), owner.clone(), peer.clone()));
+                (peer, true)
+            };
+            let state = peer.state.lock();
+            match &state.failed {
+                None => break state,
+                // A fresh peer reports its own dial or handshake failure.
+                Some(error) if dialed => return Err(error.clone()),
+                // A cached peer closed after its last use, for example when idle.
+                // Nothing of this stream has reached it, so dial a fresh connection.
+                Some(_) => {
+                    drop(state);
+                    peers.retain(|(_, _, p)| !Arc::ptr_eq(p, &peer));
+                }
+            }
         };
-        let mut state = peer.state.lock();
-        if let Some(error) = &state.failed {
-            return Err(error.clone());
-        }
+        drop(peers);
         if state.streams.len() >= 4096 || state.streams.contains_key(&id) {
             return Err(DistributedError::internal(
                 "Duplicate or excessive shuffle streams",
@@ -362,6 +362,28 @@ impl State {
     }
 }
 impl Peer {
+    fn spawn(addr: &str, owner: &ConnectionScope) -> Result<Arc<Self>, DistributedError> {
+        let peer = Arc::new(Peer::default());
+        let p = peer.clone();
+        let address = addr.to_owned();
+        let auth = owner.clone();
+        thread::Builder::new()
+            .name("goose-shuffle-mux-tx".into())
+            .spawn(crate::global::with_current(move || {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    p.run(&address, &auth)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(DistributedError::internal("Shuffle peer panicked").into())
+                });
+                p.fail(run.err().map_or_else(
+                    || DistributedError::transport("Shuffle peer closed"),
+                    |e| (*e).clone(),
+                ));
+            }))
+            .map_err(|e| frame_error("Start shuffle channel", e))?;
+        Ok(peer)
+    }
     fn fail(&self, err: DistributedError) {
         let mut state = self.state.lock();
         for f in state.streams.values_mut() {

@@ -31,6 +31,9 @@ pub(in crate::distributed) struct ReceiveWindow {
 struct Backing {
     pool: Arc<MemoryPool>,
     grant: MemoryReservation,
+    // Credit funded after the consumer closed. Its frames are discarded on arrival,
+    // so it is never reserved from or returned to `pool`.
+    discard: usize,
     hot: usize,
     pending: Option<Demand>,
     streaming: bool,
@@ -84,6 +87,7 @@ impl ReceiveWindow {
             || queued > super::super::transport::MAX_FRAME_BYTES
             || b.pending.is_some()
             || b.grant.bytes() != 0
+            || b.discard != 0
         {
             return Err(DistributedError::data_corruption(
                 "Invalid shuffle credit request",
@@ -109,6 +113,8 @@ impl ReceiveWindow {
         let Some(b) = &self.backing else {
             return Ok(false);
         };
+        // Read before locking the window. The inbox lock is never taken under it.
+        let closed = inbox.consumer_closed(self.id.job, self.id.exchange);
         let mut b = b.lock();
         let Some(&Demand {
             first,
@@ -123,6 +129,15 @@ impl ReceiveWindow {
             return Err(DistributedError::cancelled(
                 "Shuffle job cancelled while awaiting credit",
             ));
+        }
+        if closed {
+            // The consumer finished early and admission discards every later frame.
+            // Fund the whole request without memory so the producer can drain.
+            b.pending = None;
+            b.discard = queued;
+            drop(b);
+            (self.consumed)(queued);
+            return Ok(false);
         }
         // Each grant ends at a known frame boundary. A partly funded frame cannot drain
         // and would strand capacity needed by another producer's indivisible frame.
@@ -181,6 +196,11 @@ impl ReceiveWindow {
         if let Some(b) = &self.backing {
             let mut b = b.lock();
             if b.grant.bytes() < cost {
+                if b.discard >= cost {
+                    b.discard -= cost;
+                    b.hot += cost;
+                    return Ok(MemoryReservation::new(None, "Discarded shuffle ingress"));
+                }
                 return Err(DistributedError::data_corruption(
                     "Shuffle producer exceeded funded credit",
                 ));
@@ -231,12 +251,24 @@ impl Drop for CreditReturn {
 }
 
 impl WorkerInbox {
+    // A closed consumer never drains its exchange, so its frames cannot free credit.
     fn has_live_frames(&self) -> bool {
         self.inner.lock().jobs.values().any(|job| {
             job.exchanges.values().any(|exchange| {
-                exchange.streaming_open && exchange.hot_bytes.load(Ordering::Acquire) != 0
+                exchange.streaming_open
+                    && !exchange.consumer_closed
+                    && exchange.hot_bytes.load(Ordering::Acquire) != 0
             })
         })
+    }
+
+    fn consumer_closed(&self, job: u64, exchange: u64) -> bool {
+        self.inner
+            .lock()
+            .jobs
+            .get(&job)
+            .and_then(|job| job.exchanges.get(&exchange))
+            .is_some_and(|exchange| exchange.consumer_closed)
     }
 
     #[cfg(test)]
@@ -314,6 +346,7 @@ impl WorkerInbox {
                 Mutex::new(Backing {
                     grant: MemoryReservation::new(Some(pool.clone()), "Advertised shuffle credit"),
                     pool,
+                    discard: 0,
                     hot: 0,
                     pending: None,
                     streaming: ex.streaming_open,
@@ -605,6 +638,136 @@ mod tests {
         frames.clear(1);
         assert!(!stream.fund(&inbox).unwrap());
         drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    fn retain(pool: &Arc<MemoryPool>, inbox: &WorkerInbox, bytes: usize) -> RetainedFrames {
+        let frames = RetainedFrames::new(pool.clone());
+        frames
+            .write(
+                1,
+                (1, 0, 0),
+                Arc::new(vec![1; bytes]),
+                None,
+                &inbox.flag(1).unwrap(),
+            )
+            .unwrap();
+        frames
+    }
+
+    #[test]
+    fn closed_consumer_funds_late_frames_without_memory() {
+        let pool = MemoryPool::new(1024);
+        let inbox = Arc::new(WorkerInbox::with_pool(pool.clone()));
+        inbox.open(1);
+        inbox.open_stream_exchange(1, 2, 1, 1024).unwrap();
+        let stream = inbox
+            .mux_open(
+                ShuffleStreamId {
+                    job: 1,
+                    exchange: 2,
+                    producer: 0,
+                },
+                1,
+                1024,
+                |_| {},
+            )
+            .unwrap();
+        // Sealed output holds most of the pool, so the frame cannot be funded.
+        let frames = retain(&pool, &inbox, 800);
+        let held = pool.reserved_bytes();
+        let frame = vec![3; 256];
+        let cost = wire_chunk_cost(frame.len());
+        stream.request(cost as u64, cost as u64).unwrap();
+        assert!(stream.fund(&inbox).unwrap());
+
+        // The consumer stops early. Every later frame is discarded on arrival.
+        drop(
+            inbox
+                .open_stream(1, 2, None, false, MemoryPool::unbounded())
+                .unwrap(),
+        );
+        for _ in 0..2 {
+            assert!(!stream.fund(&inbox).unwrap());
+            assert_eq!(stream.funded_bytes(), (0, 0));
+            let ingress = stream.ingress(&inbox, frame.len()).unwrap();
+            assert_eq!(stream.funded_bytes(), (0, cost));
+            inbox
+                .mux_push(
+                    &stream,
+                    0,
+                    ReceivedChunk::Bytes(frame.clone()),
+                    1024,
+                    ingress,
+                )
+                .unwrap();
+            assert_eq!(stream.funded_bytes(), (0, 0));
+            assert_eq!(pool.reserved_bytes(), held);
+            stream.request(cost as u64, cost as u64).unwrap();
+        }
+        // Discard credit is never spent twice.
+        assert!(!stream.fund(&inbox).unwrap());
+        stream.ingress(&inbox, frame.len()).unwrap();
+        assert_eq!(
+            stream.ingress(&inbox, frame.len()).unwrap_err().code,
+            goose_ir::ErrorCode::DataCorruption
+        );
+        drop(stream);
+        frames.clear(1);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn closed_consumer_frames_do_not_extend_another_streams_credit_wait() {
+        let pool = MemoryPool::new(1024);
+        let inbox = Arc::new(WorkerInbox::with_pool(pool.clone()));
+        inbox.open(1);
+        for exchange in [2, 3] {
+            inbox.open_stream_exchange(1, exchange, 1, 1024).unwrap();
+        }
+        let stream = inbox
+            .mux_open(
+                ShuffleStreamId {
+                    job: 1,
+                    exchange: 2,
+                    producer: 0,
+                },
+                1,
+                1024,
+                |_| {},
+            )
+            .unwrap();
+        let frames = retain(&pool, &inbox, 800);
+        stream.request(256, 256).unwrap();
+        assert!(stream.fund(&inbox).unwrap());
+        // Exchange 3 keeps a frame in a bucket its consumer never read before closing.
+        assert!(inbox.push_wire(1, 3, 1, vec![1; 16], 1024).unwrap());
+        drop(
+            inbox
+                .open_stream(1, 3, Some(vec![0]), false, MemoryPool::unbounded())
+                .unwrap(),
+        );
+        let expire = || {
+            stream
+                .backing
+                .as_ref()
+                .unwrap()
+                .lock()
+                .pending
+                .as_mut()
+                .unwrap()
+                .deadline = fastant::Instant::now();
+        };
+        expire();
+        assert!(stream.fund(&inbox).unwrap());
+        expire();
+        assert_eq!(
+            stream.fund(&inbox).unwrap_err().code,
+            goose_ir::ErrorCode::MemoryLimitExceeded
+        );
+        drop(stream);
+        inbox.clear(1).unwrap();
+        frames.clear(1);
         assert_eq!(pool.reserved_bytes(), 0);
     }
 }

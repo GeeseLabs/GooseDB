@@ -529,6 +529,54 @@ impl<'a> BodyMount<'a> {
         Ok(Bitmap::from_raw_words(words, bit_len))
     }
 
+    /// Mounts one view per row over `data`. Text rows also check that every slice
+    /// starts and ends on a character boundary of the validated `utf8` suffix.
+    fn mount_views<V: Copy + Default + Send + Sync + 'static>(
+        &mut self,
+        slices: &[VariantSlice],
+        data: &[u8],
+        utf8: Option<(usize, &str)>,
+        nulls: Option<&Bitmap>,
+        payload_repetitions: usize,
+        wrap: impl Fn(StringView) -> V,
+    ) -> exn::Result<(MutableBuffer<V>, bool), VectorError> {
+        let mut views = MutableBuffer::with_capacity(slices.len());
+        let mut external = false;
+        for (i, sl) in slices.iter().enumerate() {
+            if nulls.is_some_and(|n| !n.is_set(i)) {
+                views.push(V::default());
+                continue;
+            }
+            let start = sl.offset as usize;
+            let len = sl.len as usize;
+            let end = start.checked_add(len).ok_or_else(|| {
+                VectorError::data_corruption("UTF-8 slice overflow in GooseFrame")
+            })?;
+            if end > data.len() {
+                exn::bail!(VectorError::data_corruption(
+                    "UTF-8 slice out of bounds in GooseFrame"
+                ));
+            }
+            if utf8.is_some_and(|(prefix, text)| {
+                !text.is_char_boundary(start.saturating_sub(prefix))
+                    || !text.is_char_boundary(end.saturating_sub(prefix))
+            }) {
+                exn::bail!(VectorError::data_corruption(
+                    "String length splits a UTF-8 character in GooseFrame"
+                ));
+            }
+            self.charge_logical_bytes(len, payload_repetitions)?;
+            let bytes = &data[start..end];
+            views.push(wrap(if len <= StringView::INLINE_MAX {
+                StringView::new_inline(bytes)
+            } else {
+                external = true;
+                StringView::try_new_out_of_line(bytes, 0, sl.offset)?
+            }));
+        }
+        Ok((views, external))
+    }
+
     fn mount_flat(
         &mut self,
         meta: &[u8],
@@ -607,65 +655,48 @@ impl<'a> BodyMount<'a> {
                 } else {
                     None
                 };
-                let mut views = MutableBuffer::with_capacity(num_rows);
-                let mut external = false;
-                for (i, sl) in slices.as_slice().iter().enumerate() {
-                    if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                        views.push(StringView::default());
-                        continue;
-                    }
-                    let start = sl.offset as usize;
-                    let len = sl.len as usize;
-                    let end = start.checked_add(len).ok_or_else(|| {
-                        VectorError::data_corruption("UTF-8 slice overflow in GooseFrame")
-                    })?;
-                    if end > data_byte_len {
-                        exn::bail!(VectorError::data_corruption(
-                            "UTF-8 slice out of bounds in GooseFrame"
-                        ));
-                    }
-                    if utf8.is_some_and(|(prefix, text)| {
-                        !text.is_char_boundary(start.saturating_sub(prefix))
-                            || !text.is_char_boundary(end.saturating_sub(prefix))
-                    }) {
-                        exn::bail!(VectorError::data_corruption(
-                            "String length splits a UTF-8 character in GooseFrame"
-                        ));
-                    }
-                    self.charge_logical_bytes(len, payload_repetitions)?;
-                    let bytes = &data_bytes[start..end];
-                    views.push(if len <= StringView::INLINE_MAX {
-                        StringView::new_inline(bytes)
+                let slab = self.slab;
+                let buffers = |external: bool| {
+                    Arc::new(if external {
+                        vec![StringBuffer::Aligned(
+                            AlignedBuffer::from_shared_slab_bytes(
+                                slab,
+                                data_abs_offset,
+                                data_byte_len,
+                            ),
+                        )]
                     } else {
-                        external = true;
-                        StringView::try_new_out_of_line(bytes, 0, sl.offset)?
-                    });
-                }
-                let buffers = if external {
-                    let shared = AlignedBuffer::from_shared_slab_bytes(
-                        self.slab,
-                        data_abs_offset,
-                        data_byte_len,
-                    );
-                    vec![StringBuffer::Aligned(shared)]
-                } else {
-                    Vec::new()
+                        Vec::new()
+                    })
                 };
-                let buffers = Arc::new(buffers);
+                // Binary rows build their final view type directly, so a mounted column
+                // never holds two view buffers of `num_rows` entries at once.
                 if *dt == DataType::Binary {
-                    let mut binary_views = MutableBuffer::with_capacity(num_rows);
-                    for view in views.iter().copied() {
-                        binary_views.push(BinaryView(view));
-                    }
+                    let (views, external) = self.mount_views(
+                        slices.as_slice(),
+                        data_bytes,
+                        None,
+                        nulls.as_ref(),
+                        payload_repetitions,
+                        BinaryView,
+                    )?;
                     FlatVector::Binary {
-                        views: binary_views.freeze(),
-                        buffers,
+                        views: views.freeze(),
+                        buffers: buffers(external),
                         nulls,
                     }
                 } else {
+                    let (views, external) = self.mount_views(
+                        slices.as_slice(),
+                        data_bytes,
+                        utf8,
+                        nulls.as_ref(),
+                        payload_repetitions,
+                        |view| view,
+                    )?;
                     FlatVector::Utf8 {
                         views: views.freeze(),
-                        buffers,
+                        buffers: buffers(external),
                         nulls,
                     }
                 }

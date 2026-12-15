@@ -1296,3 +1296,100 @@ fn process_receive_pool_scales_with_host_memory_up_to_four_frames() {
         4 * MAX_FRAME_BYTES
     );
 }
+
+#[test]
+fn small_stage_result_charges_membership_when_receive_pool_is_full() {
+    use crate::distributed::protocol::BucketStat;
+    use crate::distributed::protocol::KeyRange;
+
+    let stage_result = |key_ranges: Vec<(u32, KeyRange)>| WireMessage::StageResult {
+        task_path: None,
+        progress: Default::default(),
+        batches_bytes: vec![],
+        profile: crate::metrics::ExecutionProfileNode {
+            kind: crate::ProfileOperatorKind::Other,
+            rf_meta: Default::default(),
+            operator: "source".into(),
+            metrics: Default::default(),
+            children: vec![],
+        },
+        peak_memory_bytes: 0,
+        effective_memory_limit_bytes: None,
+        bucket_stats: vec![BucketStat {
+            key_ranges,
+            bucket_id: 0,
+            rows: 1,
+            bytes: 8,
+            digest: 0,
+            output: None,
+        }],
+    };
+    // One encoded word of a 128 MiB exact ring.
+    let mut sparse = KeyRange {
+        words: vec![0; KeyRange::MAX_WORDS],
+        ..Default::default()
+    };
+    sparse.insert(0, None);
+    let mut bare = KeyRange::default();
+    bare.insert(0, None);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let pool = crate::MemoryPool::new(1 << 20);
+    let mut full = crate::MemoryReservation::new(Some(pool.clone()), "fill receive pool");
+    full.try_resize(pool.limit_bytes()).unwrap();
+    let mut tc = TimeoutCache::default();
+
+    write_frame(&mut client, &stage_result(vec![(0, sparse)])).unwrap();
+    let error = tc
+        .read_frame_bounded_in(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT, Some(&pool))
+        .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+
+    // A stage result without a ring still decodes on the stack.
+    write_frame(&mut client, &stage_result(vec![(0, bare.clone())])).unwrap();
+    let reply = tc
+        .read_frame_bounded_in(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT, Some(&pool))
+        .unwrap();
+    assert!(matches!(
+        reply,
+        WireMessage::StageResult { bucket_stats, .. } if bucket_stats[0].key_ranges == vec![(0, bare)]
+    ));
+    assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+}
+
+#[test]
+fn mux_stream_replaces_a_cached_peer_that_closed_while_idle() {
+    use super::mux_client::MuxStream;
+    use crate::distributed::protocol::ShuffleStreamId;
+
+    let worker =
+        crate::WorkerNode::start("127.0.0.1:0", crate::config::ExecutionConfig::default()).unwrap();
+    let addr = worker.addr();
+    let key = |job| ShuffleStreamId {
+        job,
+        exchange: 7,
+        producer: 0,
+    };
+    let pool = crate::ExecGlobalContext::current().rpc_pool();
+    let cached = || {
+        pool.mux
+            .lock()
+            .iter()
+            .find(|(a, _, _)| *a == addr)
+            .map(|(_, _, peer)| Arc::clone(peer))
+    };
+    drop(MuxStream::open(&addr, key(1), 1, 1 << 20).unwrap());
+    let idle = cached().unwrap();
+    // The pool, this test and the peer's writer thread hold the peer. The writer
+    // releases it only after closing the idle connection.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Arc::strong_count(&idle) > 2 {
+        assert!(Instant::now() < deadline, "idle shuffle peer stayed open");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // A stream opened after the idle close runs on a fresh peer.
+    let _stream = MuxStream::open(&addr, key(2), 1, 1 << 20).unwrap();
+    assert!(!Arc::ptr_eq(&idle, &cached().unwrap()));
+}

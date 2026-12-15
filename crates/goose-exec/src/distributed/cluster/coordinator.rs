@@ -1853,12 +1853,11 @@ impl Coordinator {
                     )));
                 }
             };
-            let mut worker_ranges = Vec::new();
-            for stat in &mut stats {
-                if !stat.key_ranges.is_empty() {
-                    worker_ranges.extend(std::mem::take(&mut stat.key_ranges));
-                }
-            }
+            // A summary is allocated from the response charge sized by these requests.
+            let requested = outgoing
+                .as_ref()
+                .map_or(&[][..], |out| out.filter_keys.as_slice());
+            let worker_ranges = BucketStat::take_key_ranges(&mut stats, requested)?;
             if !worker_ranges.is_empty() {
                 let mut merged = merged_keys.lock();
                 for (slot, key) in worker_ranges {

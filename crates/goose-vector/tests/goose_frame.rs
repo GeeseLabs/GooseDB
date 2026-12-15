@@ -21,6 +21,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::variant::parse_json;
 use goose_vector::AlignedBuffer;
+use goose_vector::BinaryViewBuilder;
 use goose_vector::CACHE_LINE_ALIGN;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
@@ -232,4 +233,39 @@ fn goose_frame_zero_copy_alignment_pointer_identity_dedup_and_corruption() {
     oob_meta.as_mut_slice()[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
     let err = GooseFrame::mount_slab(oob_meta.freeze()).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
+}
+
+#[test]
+fn binary_flat_mount_preserves_inline_ool_non_utf8_and_nulls() {
+    let mut builder = BinaryViewBuilder::with_capacity(5);
+    let ool_a: Vec<u8> = (0u8..24).map(|i| 0xffu8.wrapping_sub(i)).collect();
+    let ool_b: Vec<u8> = vec![
+        0x80, 0xfe, 0x00, 0x01, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x11, 0x22, 0x33,
+    ];
+    builder.try_append(&[0xff, 0xfe, 0x00]).unwrap();
+    builder.append_null();
+    builder.try_append(&ool_a).unwrap();
+    builder.try_append(&[]).unwrap();
+    builder.try_append(&ool_b).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("bin", DataType::Binary, true)]));
+    let batch = RowVector::new_with_rows(schema, vec![Arc::new(Vector::Flat(builder.finish()))], 5)
+        .unwrap();
+    let slab = GooseFrame::encode_batch_aligned(&batch);
+    let slab_len = slab.len();
+    let mounted = GooseFrame::mount_slab(slab).unwrap();
+    let Vector::Flat(FlatVector::Binary {
+        views,
+        buffers,
+        nulls,
+    }) = mounted.column(0).as_ref()
+    else {
+        panic!("expected FlatVector::Binary");
+    };
+    assert_eq!(views.len(), 5);
+    assert_eq!(nulls.as_ref().map(|n| n.is_set(1)), Some(false));
+    assert_eq!(views[0].0.as_bytes(buffers), &[0xff, 0xfe, 0x00]);
+    assert_eq!(views[2].0.as_bytes(buffers), ool_a.as_slice());
+    assert_eq!(views[3].0.as_bytes(buffers), &[][..]);
+    assert_eq!(views[4].0.as_bytes(buffers), ool_b.as_slice());
+    assert!(mounted.approx_memory_bytes() <= slab_len + views.len() * 16 + 1024);
 }

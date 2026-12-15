@@ -340,7 +340,7 @@ impl TunnelSession {
                     "Worker {addr}: tunnel reply exceeds {MAX_FRAME_BYTES} bytes"
                 )));
             }
-            let _reservation = if let Some(pool) =
+            let reservation = if let Some(pool) =
                 receive_pool.or_else(|| output.as_ref().map(|receiver| &receiver.pool))
             {
                 let mut res =
@@ -351,7 +351,11 @@ impl TunnelSession {
             } else {
                 None
             };
-            let reply = WireMessage::decode(&raw)
+            let mut membership = crate::MemoryReservation::new(
+                reservation.as_ref().and_then(|r| r.pool().cloned()),
+                "Tunnel RPC membership",
+            );
+            let reply = WireMessage::decode_charged(&raw, Some(&mut membership))
                 .map_err(|e| super::client::prefix_worker_error(addr, e))?;
             let WireMessage::StageResultBatch { bytes } = reply else {
                 let rpc_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
