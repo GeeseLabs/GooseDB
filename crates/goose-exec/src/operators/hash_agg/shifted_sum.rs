@@ -115,9 +115,7 @@ impl ShiftedSum {
         let (sum, count) = *cache.entry(index).or_insert_with(|| {
             macro_rules! reduce {
                 ($ty:ty) => {{
-                    let input = column
-                        .downcast::<$ty>()
-                        .expect("checked signed source type");
+                    let input = column.view::<$ty>().expect("checked signed source type");
                     let mut sum = 0i128;
                     let mut count = 0usize;
                     let mut add = |row| {

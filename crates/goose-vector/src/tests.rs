@@ -595,7 +595,7 @@ fn test_word_level_cmp_and_between_kernels() {
 
 #[test]
 fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
-    // Decimal128 carries (precision, scale) cleanly across Builder, ConcreteVector, and
+    // Decimal128 carries (precision, scale) cleanly across Builder, VectorView, and
     // DataRange.
     let mut dec_builder = <Decimal128Type as ConcreteType>::Builder::with_capacity_and_meta(
         3,
@@ -605,32 +605,35 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
     dec_builder.append_null();
     dec_builder.append(Decimal128(2500));
     let dec_flat = dec_builder.finish();
-    assert_eq!(dec_flat.meta(), DecimalMeta::new(12, 2));
-    let dec_vec = Vector::Flat(dec_flat.upcast());
+    assert_eq!(
+        dec_flat.view::<Decimal128Type>().unwrap().meta(),
+        DecimalMeta::new(12, 2)
+    );
+    let dec_vec = Vector::Flat(dec_flat);
     assert_eq!(dec_vec.data_type(), DataType::Decimal(12, 2));
-    let concrete_dec = dec_vec.downcast::<Decimal128Type>().unwrap();
+    let concrete_dec = dec_vec.view::<Decimal128Type>().unwrap();
     assert_eq!(concrete_dec.meta(), DecimalMeta::new(12, 2));
     assert_eq!(concrete_dec.get(0), Some(Decimal128(1050)));
     assert_eq!(concrete_dec.get(1), None);
     assert_eq!(concrete_dec.get(2), Some(Decimal128(2500)));
 
-    // Dictionary & Constant encodings downcast without eager `.to_flat()`.
+    // Dictionary & Constant encodings borrow as views without eager `.to_flat()`.
     let dict = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from_slice(&[2u32, 0, 1]),
         values: Arc::new(dec_vec.to_flat()),
         nulls: Some(Bitmap::from_bools(&[true, false, true])),
     });
-    let concrete_dict = dict.downcast::<Decimal128Type>().unwrap();
-    assert!(matches!(concrete_dict, ConcreteVector::Dictionary { .. }));
+    let concrete_dict = dict.view::<Decimal128Type>().unwrap();
+    assert!(matches!(concrete_dict, VectorView::Dictionary { .. }));
     assert_eq!(concrete_dict.meta(), DecimalMeta::new(12, 2));
     assert_eq!(concrete_dict.get(0), Some(Decimal128(2500)));
     assert_eq!(concrete_dict.get(1), None);
     assert_eq!(concrete_dict.get(2), None);
-    assert_eq!(concrete_dict.upcast().data_type(), DataType::Decimal(12, 2));
+    assert_eq!(concrete_dict.data_type(), DataType::Decimal(12, 2));
 
     let const_dec = Vector::new_constant(ScalarValue::Decimal128(999, 10, 3), 4);
-    let concrete_const = const_dec.downcast::<Decimal128Type>().unwrap();
-    assert!(matches!(concrete_const, ConcreteVector::Const { .. }));
+    let concrete_const = const_dec.view::<Decimal128Type>().unwrap();
+    assert!(matches!(concrete_const, VectorView::Const { .. }));
     assert_eq!(concrete_const.meta(), DecimalMeta::new(10, 3));
     assert_eq!(concrete_const.get(3), Some(Decimal128(999)));
 
@@ -656,7 +659,7 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
         &[v_scalar.clone(), ScalarValue::Null(DataType::Variant)],
     )
     .unwrap();
-    let concrete_v = v_vec.downcast::<VariantType>().unwrap();
+    let concrete_v = v_vec.view::<VariantType>().unwrap();
     assert_eq!(
         concrete_v.get(0).unwrap().to_json_string(),
         r#"{"a":1,"b":[true,"hi"]}"#
@@ -910,10 +913,12 @@ fn test_utf8_null_repack_dict_and_decimal_meta() {
         <Decimal128Type as ConcreteType>::default_data_type(),
         DataType::Decimal(38, 0)
     );
-    let null_dec = Vector::new_null(DataType::Null, 2)
-        .downcast::<Decimal128Type>()
-        .unwrap()
-        .upcast();
+    let untyped_null = Vector::new_null(DataType::Null, 2);
+    assert_eq!(
+        untyped_null.view::<Decimal128Type>().unwrap().data_type(),
+        DataType::Decimal(38, 0)
+    );
+    let null_dec = Vector::new_null(DataType::Decimal(38, 0), 2);
     assert_eq!(null_dec.data_type(), DataType::Decimal(38, 0));
     let dec_schema = Arc::new(Schema::new(vec![Field::new(
         "d",

@@ -12,16 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Vectorized arithmetic kernels built on [`ConcreteVector`] and the `vectorize_*` helpers.
+//! Vectorized arithmetic kernels built on [`goose_vector::VectorView`] and the `vectorize_*`
+//! helpers.
+
+use std::borrow::Cow;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
-use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteType;
-use goose_vector::ConcreteVector;
 use goose_vector::Decimal128;
 use goose_vector::Decimal128Type;
 use goose_vector::DecimalMeta;
@@ -172,13 +173,19 @@ fn eval_fixed_decimal(
     p: u8,
     s: i8,
 ) -> exn::Result<Vector, FunctionError> {
-    let l_dec = coerce_to_decimal_input(lhs, active)?;
-    let r_dec = coerce_to_decimal_input(rhs, active)?;
+    let l_vec = coerce_to_decimal_input(lhs, active)?;
+    let r_vec = coerce_to_decimal_input(rhs, active)?;
+    let l_dec = l_vec
+        .view::<Decimal128Type>()
+        .ok_or_else(|| FunctionError::type_mismatch("Expected Decimal128"))?;
+    let r_dec = r_vec
+        .view::<Decimal128Type>()
+        .ok_or_else(|| FunctionError::type_mismatch("Expected Decimal128"))?;
     let l_meta = l_dec.meta();
     let r_meta = r_dec.meta();
-    let out = vectorize_2_fallible::<Decimal128Type, Decimal128Type, Decimal128Type, _>(
-        &l_dec,
-        &r_dec,
+    vectorize_2_fallible::<Decimal128Type, Decimal128Type, Decimal128Type, _>(
+        l_dec,
+        r_dec,
         active,
         DecimalMeta::new(p, s),
         |a, b| {
@@ -192,8 +199,7 @@ fn eval_fixed_decimal(
             .map_err(FunctionError::from_ir)?;
             Ok(Decimal128(coeff))
         },
-    )?;
-    Ok(out.upcast())
+    )
 }
 
 fn mask_vector(
@@ -222,41 +228,41 @@ pub fn eval_bit_not(
         .map_err(FunctionError::from_vector)
 }
 
-fn coerce_to_decimal_input(
-    vec: &Vector,
+fn coerce_to_decimal_input<'a>(
+    vec: &'a Vector,
     active: Option<&SelectivityVector>,
-) -> exn::Result<ConcreteVector<Decimal128Type>, FunctionError> {
+) -> exn::Result<Cow<'a, Vector>, FunctionError> {
     match vec.data_type() {
-        DataType::Decimal(..) => vec
-            .downcast::<Decimal128Type>()
-            .ok_or_else(|| exn::Exn::new(FunctionError::type_mismatch("Expected Decimal128"))),
+        DataType::Decimal(..) => Ok(Cow::Borrowed(vec)),
         DataType::Int32 => {
             let c = vec
-                .downcast::<Int32Type>()
+                .view::<Int32Type>()
                 .ok_or_else(|| FunctionError::type_mismatch("Expected Int32"))?;
-            Ok(vectorize_1::<Int32Type, Decimal128Type, _>(
-                &c,
+            Ok(Cow::Owned(vectorize_1::<Int32Type, Decimal128Type, _>(
+                c,
                 active,
                 DecimalMeta::new(10, 0),
                 |v| Decimal128(i128::from(v.0)),
-            ))
+            )))
         }
         DataType::Int64 => {
             let c = vec
-                .downcast::<Int64Type>()
+                .view::<Int64Type>()
                 .ok_or_else(|| FunctionError::type_mismatch("Expected Int64"))?;
-            Ok(vectorize_1::<Int64Type, Decimal128Type, _>(
-                &c,
+            Ok(Cow::Owned(vectorize_1::<Int64Type, Decimal128Type, _>(
+                c,
                 active,
                 DecimalMeta::new(19, 0),
                 |v| Decimal128(i128::from(v.0)),
-            ))
+            )))
         }
         ref dt if dt.is_integer() => {
             let (p, s) = goose_ir::decimal::parts(dt).expect("integer precision");
-            eval_cast(vec, active, &DataType::Decimal(p, s))?
-                .downcast::<Decimal128Type>()
-                .ok_or_else(|| FunctionError::type_mismatch("Expected Decimal128").into())
+            Ok(Cow::Owned(eval_cast(
+                vec,
+                active,
+                &DataType::Decimal(p, s),
+            )?))
         }
         other => Err(exn::Exn::new(FunctionError::type_mismatch(format!(
             "Expected fixed-point numeric operand, got {other}"
@@ -577,7 +583,7 @@ fn extrema<T: ConcreteType>(
 ) -> exn::Result<Vector, FunctionError> {
     let inputs: Vec<_> = args
         .iter()
-        .map(|v| v.downcast::<T>().expect("common type"))
+        .map(|v| v.view::<T>().expect("common type"))
         .collect();
     let len = inputs[0].len();
     let mut out = T::Builder::with_capacity_and_meta(len, inputs[0].meta());
@@ -599,7 +605,7 @@ fn extrema<T: ConcreteType>(
             out.append_null();
         }
     }
-    Ok(Vector::Flat(out.finish().upcast()))
+    Ok(Vector::Flat(out.finish()))
 }
 
 fn eval_extrema(
@@ -671,34 +677,32 @@ pub(crate) fn eval_numeric_func(
     if func == Sign {
         goose_vector::with_number_types!(|T| {
             if dt == <T as ConcreteType>::default_data_type() {
-                let input = arg.downcast::<T>().ok_or_else(invalid)?;
-                return Ok(vectorize_1::<T, Int32Type, _>(&input, active, (), |x| {
+                let input = arg.view::<T>().ok_or_else(invalid)?;
+                return Ok(vectorize_1::<T, Int32Type, _>(input, active, (), |x| {
                     // Both comparisons are false for NaN and for either signed zero.
                     Int32(i32::from(x.0 > Default::default()) - i32::from(x.0 < Default::default()))
-                })
-                .upcast());
+                }));
             }
         });
-        let input = arg.downcast::<Decimal128Type>().ok_or_else(invalid)?;
-        return Ok(
-            vectorize_1::<Decimal128Type, Int32Type, _>(&input, active, (), |x| {
-                Int32(x.0.signum() as i32)
-            })
-            .upcast(),
-        );
+        let input = arg.view::<Decimal128Type>().ok_or_else(invalid)?;
+        return Ok(vectorize_1::<Decimal128Type, Int32Type, _>(
+            input,
+            active,
+            (),
+            |x| Int32(x.0.signum() as i32),
+        ));
     }
     if matches!(func, Floor | Ceil | Trunc) {
         macro_rules! round_float {
             ($ty:ident, $kind:ident) => {{
-                let input = arg.downcast::<goose_vector::$ty>().ok_or_else(invalid)?;
-                vectorize_1::<goose_vector::$ty, goose_vector::$ty, _>(&input, active, (), |x| {
+                let input = arg.view::<goose_vector::$ty>().ok_or_else(invalid)?;
+                vectorize_1::<goose_vector::$ty, goose_vector::$ty, _>(input, active, (), |x| {
                     goose_vector::$kind(match func {
                         Floor => x.0.floor(),
                         Ceil => x.0.ceil(),
                         _ => x.0.trunc(),
                     })
                 })
-                .upcast()
             }};
         }
         return Ok(match dt {
@@ -706,10 +710,10 @@ pub(crate) fn eval_numeric_func(
             DataType::Float32 => round_float!(Float32Type, Float32),
             DataType::Float64 => round_float!(Float64Type, Float64),
             DataType::Decimal(p, s) => {
-                let input = arg.downcast::<Decimal128Type>().ok_or_else(invalid)?;
+                let input = arg.view::<Decimal128Type>().ok_or_else(invalid)?;
                 let factor = 10_i128.pow(s as u32);
                 vectorize_1_fallible::<Decimal128Type, Decimal128Type, _>(
-                    &input,
+                    input,
                     active,
                     DecimalMeta::new(p, 0),
                     |x| {
@@ -725,51 +729,44 @@ pub(crate) fn eval_numeric_func(
                             .map_err(|e| FunctionError::from_ir(e).into())
                     },
                 )?
-                .upcast()
             }
             _ => exn::bail!(invalid()),
         });
     }
-    let input = arg.downcast::<Float64Type>().ok_or_else(invalid)?;
+    let input = arg.view::<Float64Type>().ok_or_else(invalid)?;
     if func == Power {
-        let exponent = args[1].downcast::<Float64Type>().ok_or_else(invalid)?;
-        return Ok(
-            vectorize_2_fallible::<Float64Type, Float64Type, Float64Type, _>(
-                &input,
-                &exponent,
-                active,
-                (),
-                |Float64(base), Float64(exp)| {
-                    if base < 0.0 && exp.is_finite() && exp.fract() != 0.0 {
-                        exn::bail!(FunctionError::invalid_sql(
-                            "POWER expects an integral exponent for a negative base"
-                        ));
-                    }
-                    Ok(Float64(base.powf(exp)))
-                },
-            )?
-            .upcast(),
+        let exponent = args[1].view::<Float64Type>().ok_or_else(invalid)?;
+        return vectorize_2_fallible::<Float64Type, Float64Type, Float64Type, _>(
+            input,
+            exponent,
+            active,
+            (),
+            |Float64(base), Float64(exp)| {
+                if base < 0.0 && exp.is_finite() && exp.fract() != 0.0 {
+                    exn::bail!(FunctionError::invalid_sql(
+                        "POWER expects an integral exponent for a negative base"
+                    ));
+                }
+                Ok(Float64(base.powf(exp)))
+            },
         );
     }
-    Ok(
-        vectorize_1_fallible::<Float64Type, Float64Type, _>(&input, active, (), |Float64(x)| {
-            Ok(Float64(match func {
-                Sqrt if x < 0.0 => exn::bail!(FunctionError::invalid_sql(
-                    "SQRT expects a non-negative argument"
-                )),
-                Ln | Log10 | Log2 if x <= 0.0 => exn::bail!(FunctionError::invalid_sql(format!(
-                    "{func} expects a positive argument"
-                ))),
-                Sqrt => x.sqrt(),
-                Exp => x.exp(),
-                Ln => x.ln(),
-                Log10 => x.log10(),
-                Log2 => x.log2(),
-                _ => exn::bail!(invalid()),
-            }))
-        })?
-        .upcast(),
-    )
+    vectorize_1_fallible::<Float64Type, Float64Type, _>(input, active, (), |Float64(x)| {
+        Ok(Float64(match func {
+            Sqrt if x < 0.0 => exn::bail!(FunctionError::invalid_sql(
+                "SQRT expects a non-negative argument"
+            )),
+            Ln | Log10 | Log2 if x <= 0.0 => exn::bail!(FunctionError::invalid_sql(format!(
+                "{func} expects a positive argument"
+            ))),
+            Sqrt => x.sqrt(),
+            Exp => x.exp(),
+            Ln => x.ln(),
+            Log10 => x.log10(),
+            Log2 => x.log2(),
+            _ => exn::bail!(invalid()),
+        }))
+    })
 }
 
 #[cfg(test)]

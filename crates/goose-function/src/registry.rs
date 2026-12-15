@@ -896,7 +896,7 @@ impl FuncRegistry {
                 |args, active, _, len| {
                     use goose_vector::Int64;
                     use goose_vector::Int64Type;
-                    let ordinals = args[0].downcast::<Int64Type>().ok_or_else(|| {
+                    let ordinals = args[0].view::<Int64Type>().ok_or_else(|| {
                         FunctionError::type_mismatch("Sampling requires integer ordinals")
                     })?;
                     if len == 0 {
@@ -912,8 +912,8 @@ impl FuncRegistry {
                     if block <= 0 {
                         exn::bail!(FunctionError::invalid_sql("Invalid sample block size"));
                     }
-                    let values = crate::vectorize::vectorize_1::<Int64Type, Int64Type, _>(
-                        &ordinals,
+                    Ok(crate::vectorize::vectorize_1::<Int64Type, Int64Type, _>(
+                        ordinals,
                         active,
                         (),
                         |ordinal| {
@@ -923,8 +923,7 @@ impl FuncRegistry {
                                     ^ (1u64 << 63)) as i64,
                             )
                         },
-                    );
-                    Ok(values.upcast())
+                    ))
                 }
             ),
             scalar_entry!(MakeMap, Map, (2, Some(2)), true, |args, active, _, len| {
@@ -1406,13 +1405,12 @@ fn eval_coalesce(
         goose_vector::with_number_types!(|T| {
             if target_dt == <T as goose_vector::ConcreteType>::default_data_type() {
                 return Ok(crate::vectorize::vectorize_2_nullable::<T, T, T, _>(
-                    &left.downcast::<T>().expect("common numeric type"),
-                    &right.downcast::<T>().expect("common numeric type"),
+                    left.view::<T>().expect("common numeric type"),
+                    right.view::<T>().expect("common numeric type"),
                     active,
                     (),
                     Option::or,
-                )
-                .upcast());
+                ));
             }
         });
     }

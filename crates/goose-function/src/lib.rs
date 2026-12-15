@@ -156,13 +156,13 @@ mod tests {
             .unwrap(),
             ScalarValue::Binary(vec![65, 66]),
         );
-        let typed = first.downcast::<Int64Type>().unwrap();
+        let typed = first.view::<Int64Type>().unwrap();
         for (active, expected_calls) in [(&selected, 1), (&SelectivityVector::empty(4), 0)] {
             let mut calls = 0;
             let out = vectorize_3_fallible::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
-                &typed,
-                &typed,
-                &typed,
+                typed,
+                typed,
+                typed,
                 Some(active),
                 (),
                 |a, b, c| {
@@ -170,8 +170,7 @@ mod tests {
                     Ok(goose_vector::Int64(a.0 + b.0 + c.0))
                 },
             )
-            .unwrap()
-            .upcast();
+            .unwrap();
             assert_eq!(calls, expected_calls);
             assert!((0..4).all(|r| out.is_null(r) != active.is_selected(r)));
         }

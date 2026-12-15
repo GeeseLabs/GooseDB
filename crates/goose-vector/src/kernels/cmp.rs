@@ -59,21 +59,21 @@ pub fn select_boolean(
         let selected = select_boolean(&d.values.to_vector(), expected, None)?;
         return Ok(map_dictionary_selection(d, rows.as_bitmap(), &selected));
     }
-    let Some(input) = input.downcast::<crate::BooleanType>() else {
+    let Some(input) = input.view::<crate::BooleanType>() else {
         exn::bail!(VectorError::type_mismatch(format!(
             "Expected Boolean predicate, got {:?}",
             input.data_type()
         )));
     };
     match input {
-        crate::ConcreteVector::Const { value, len, .. } => Ok(if value == Some(expected) {
+        crate::VectorView::Const { value, len, .. } => Ok(if value == Some(expected) {
             rows.clone()
         } else {
             SelectivityVector::empty(len)
         }),
-        crate::ConcreteVector::Flat(flat) => {
+        crate::VectorView::Flat(flat) => {
             let bits = if expected {
-                flat.values
+                flat.values.clone()
             } else {
                 flat.values.bitwise_not()
             };
@@ -83,7 +83,7 @@ pub fn select_boolean(
             };
             Ok(rows.intersect(&SelectivityVector::from_bitmap(bits)))
         }
-        crate::ConcreteVector::Dictionary { .. } => {
+        crate::VectorView::Dictionary { .. } => {
             let mut matches = MutableBitmap::new_all_unset(input.len());
             for row in rows.iter_selected() {
                 if input.get(row) == Some(expected) {
