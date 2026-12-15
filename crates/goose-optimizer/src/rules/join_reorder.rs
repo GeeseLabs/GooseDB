@@ -1299,7 +1299,7 @@ fn select_bridges(
                 mask = next;
             }
         }
-        if valid || best_safe.is_some() {
+        if valid {
             break;
         }
     }

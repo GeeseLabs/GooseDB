@@ -2010,6 +2010,19 @@ fn failed_validation_recovers_the_preceding_rounds_followup() {
 }
 
 #[test]
+fn failed_validation_recovers_preceding_followup_even_with_worse_safe_fallback() {
+    let result = bridge_table((100, 0b111), |mask| match mask {
+        0b001 => Some((80, 0b010)),
+        0b010 => Some((120, 0b100)),
+        0b100 => Some((150, 0)),
+        0b011 | 0b111 => None,
+        0b110 => Some((60, 0)),
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Some(60.));
+}
+
+#[test]
 fn direct_descent_prices_each_new_delay_before_speculation() {
     let result = bridge_table((100, 0b001), |mask| match mask {
         0b001 => Some((90, 0b010)),
