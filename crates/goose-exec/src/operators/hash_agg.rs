@@ -36,6 +36,8 @@ mod shifted_sum;
 mod slot;
 pub(crate) mod spill;
 mod table;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 

@@ -117,13 +117,33 @@ impl FallbackSlots {
         self.slots.reserve(extra);
     }
 
-    fn update(&mut self, group: usize, apply: impl FnOnce(&mut AggSlot)) {
+    /// Applies `apply` to one group's state and adjusts the tracked total by
+    /// the change in that state alone.
+    pub(in crate::operators::hash_agg) fn update(
+        &mut self,
+        group: usize,
+        apply: impl FnOnce(&mut AggSlot),
+    ) {
         let slot = &mut self.slots[group];
         let before = slot.approx_memory_bytes();
         apply(slot);
         let after = slot.approx_memory_bytes();
         let dynamic = self.dynamic.get_mut();
         *dynamic = dynamic.saturating_sub(before).saturating_add(after);
+    }
+
+    /// The tracked dynamic bytes, the bytes a full walk would count, and
+    /// whether the next measurement must walk every state.
+    #[cfg(test)]
+    pub(in crate::operators::hash_agg) fn accounting(&self) -> (usize, usize, bool) {
+        let walked = self.slots.iter().fold(0usize, |sum, slot| {
+            sum.saturating_add(slot.approx_memory_bytes())
+        });
+        (
+            self.dynamic.load(Ordering::Relaxed),
+            walked,
+            self.recount.load(Ordering::Relaxed),
+        )
     }
 
     /// Bytes the states own beyond their inline size.
