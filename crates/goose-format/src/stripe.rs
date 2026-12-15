@@ -646,13 +646,12 @@ impl StripeWriter {
         batch: &RowVector,
         mut emit: impl FnMut(StripeMeta, &[Option<TableHll>]) -> Result<(), IoError>,
     ) -> Result<(), IoError> {
-        if batch.schema.len() != self.schema.len()
+        if batch.columns.len() != self.schema.len()
             || batch
-                .schema
-                .fields
+                .columns
                 .iter()
                 .zip(&self.schema.fields)
-                .any(|(src, dst)| src.data_type != dst.data_type)
+                .any(|(col, dst)| col.data_type() != dst.data_type)
         {
             exn::bail!(IoError::type_mismatch(
                 "Batch schema does not match Goose table"

@@ -435,7 +435,8 @@ pub(super) fn slice_referenced_columns(
         return Ok(batch.clone());
     }
     let mut columns = Vec::with_capacity(batch.columns.len());
-    for (col, &used) in batch.columns.iter().zip(referenced) {
+    for (idx, col) in batch.columns.iter().enumerate() {
+        let used = referenced.get(idx).copied().unwrap_or(false);
         columns.push(Arc::new(if used {
             memory.try_grow(constant_payload_bytes(col))?;
             col.slice(start, len)

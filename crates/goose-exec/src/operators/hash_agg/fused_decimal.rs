@@ -54,6 +54,7 @@ struct ColKey {
     id: ColumnId,
     qualifier: Option<String>,
     name: String,
+    bound: Option<(usize, Option<i8>)>,
 }
 
 impl ColKey {
@@ -71,19 +72,40 @@ impl ColKey {
             id: *id,
             qualifier: qualifier.clone(),
             name: name.clone(),
+            bound: None,
         })
+    }
+
+    fn bind_schema(&mut self, schema: &goose_ir::Schema) {
+        self.bound = schema
+            .resolve_column(self.id, self.qualifier.as_deref(), &self.name)
+            .map(|idx| {
+                let narrow_scale = match schema.fields().get(idx).map(|f| &f.data_type) {
+                    Some(DataType::Decimal(p @ 1..=18, s)) if (0..=(*p as i8)).contains(s) => {
+                        Some(*s)
+                    }
+                    _ => None,
+                };
+                (idx, narrow_scale)
+            });
     }
 
     /// Resolves the column's physical coefficients and decimal scale. Rejects NULLs,
     /// a length that differs from the batch, and dictionary codes out of range.
-    fn resolve<'a>(&self, batch: &'a RowVector) -> Option<(ColInput<'a>, i8)> {
-        let idx = batch
-            .schema
-            .resolve_column(self.id, self.qualifier.as_deref(), &self.name)?;
-        // A 64-bit physical decimal takes its precision and scale from the schema.
-        let narrow_scale = match batch.schema.fields().get(idx)?.data_type {
-            DataType::Decimal(p @ 1..=18, s) if (0..=(p as i8)).contains(&s) => Some(s),
-            _ => None,
+    fn resolve<'a>(&self, batch: &'a RowVector, use_bound: bool) -> Option<(ColInput<'a>, i8)> {
+        let (idx, narrow_scale) = if use_bound {
+            self.bound?
+        } else {
+            let idx =
+                batch
+                    .schema
+                    .resolve_column(self.id, self.qualifier.as_deref(), &self.name)?;
+            // A 64-bit physical decimal takes its precision and scale from the schema.
+            let narrow_scale = match batch.schema.fields().get(idx)?.data_type {
+                DataType::Decimal(p @ 1..=18, s) if (0..=(p as i8)).contains(&s) => Some(s),
+                _ => None,
+            };
+            (idx, narrow_scale)
         };
         let rows = batch.num_rows;
         match batch.columns.get(idx)?.as_ref() {
@@ -366,6 +388,8 @@ struct Step2Target {
 
 #[derive(Clone, Debug)]
 pub(super) struct FusedDecimalPlan {
+    /// Static input schema bound at compile time, when available.
+    bound_schema: Option<std::sync::Arc<goose_ir::Schema>>,
     /// Optional primary 2-step chain `factor * adj1 * adj2`, along with any
     /// aggregates targeting `step1 = factor * adj1` and plain `factor`/`adj1`/`adj2`.
     chain2: Option<Chain2>,
@@ -438,7 +462,15 @@ fn parse_step2(expr: &Expr) -> Option<(ColKey, AdjOperand, DataType, AdjOperand,
 }
 
 impl FusedDecimalPlan {
+    #[cfg(test)]
     pub(super) fn compile(specs: &[AggSpec]) -> Option<Self> {
+        Self::compile_with_schema(specs, None)
+    }
+
+    pub(super) fn compile_with_schema(
+        specs: &[AggSpec],
+        input_schema: Option<&goose_ir::Schema>,
+    ) -> Option<Self> {
         let mut plains: Vec<PlainTarget> = Vec::new();
         let mut step1s: Vec<Step1Target> = Vec::new();
         let mut step2s: Vec<Step2Target> = Vec::new();
@@ -560,11 +592,34 @@ impl FusedDecimalPlan {
             }
         });
 
-        Some(Self {
+        let mut plan = Self {
+            bound_schema: input_schema.map(|s| std::sync::Arc::new(s.clone())),
             chain2,
             step1s,
             plains,
             count_stars,
+        };
+        if let Some(schema) = input_schema {
+            if let Some(c2) = &mut plan.chain2 {
+                c2.factor.bind_schema(schema);
+                c2.adj1.input.bind_schema(schema);
+                c2.adj2.input.bind_schema(schema);
+            }
+            for s1 in &mut plan.step1s {
+                s1.factor.bind_schema(schema);
+                s1.adj1.input.bind_schema(schema);
+            }
+            for p in &mut plan.plains {
+                p.col.bind_schema(schema);
+            }
+        }
+        Some(plan)
+    }
+
+    fn matches_bound_schema(&self, batch: &RowVector) -> bool {
+        self.bound_schema.as_ref().is_some_and(|schema| {
+            std::sync::Arc::ptr_eq(schema, &batch.schema)
+                || schema.as_ref() == batch.schema.as_ref()
         })
     }
 }
@@ -712,6 +767,8 @@ pub(super) fn try_update(
     let mut staged: Vec<(&[usize], [i128; SMALL_DECIMAL_GROUPS])> = Vec::new();
     let mut seen_opt: Option<[u64; SMALL_DECIMAL_GROUPS]> = None;
 
+    let use_bound = plan.matches_bound_schema(batch);
+
     // 1. Primary 2-step chain: `factor * adj1 * adj2`.
     // Bounds: |ep| <= 2^27, |d|, |t| <= 2^11, |k1|, |k2| <= 2^11 - 1
     // => |a1|, |a2| <= 4095, |dp| < 2^39, |ch| < 2^51, 4096 * |ch| < 2^63 - 1 = i64::MAX.
@@ -724,13 +781,13 @@ pub(super) fn try_update(
         {
             return false;
         }
-        let Some((ep_col, ep_scale)) = c2.factor.resolve(batch) else {
+        let Some((ep_col, ep_scale)) = c2.factor.resolve(batch, use_bound) else {
             return false;
         };
-        let Some((d_col, d_scale)) = c2.adj1.input.resolve(batch) else {
+        let Some((d_col, d_scale)) = c2.adj1.input.resolve(batch, use_bound) else {
             return false;
         };
-        let Some((t_col, t_scale)) = c2.adj2.input.resolve(batch) else {
+        let Some((t_col, t_scale)) = c2.adj2.input.resolve(batch, use_bound) else {
             return false;
         };
         const MAX_EP: u128 = 1 << 27;
@@ -853,10 +910,10 @@ pub(super) fn try_update(
         if !valid_numeric(&s1.agg_indices) {
             return false;
         }
-        let Some((ep_col, ep_scale)) = s1.factor.resolve(batch) else {
+        let Some((ep_col, ep_scale)) = s1.factor.resolve(batch, use_bound) else {
             return false;
         };
-        let Some((d_col, d_scale)) = s1.adj1.input.resolve(batch) else {
+        let Some((d_col, d_scale)) = s1.adj1.input.resolve(batch, use_bound) else {
             return false;
         };
         const MAX_EP: u128 = 1 << 31;
@@ -902,7 +959,7 @@ pub(super) fn try_update(
         if !valid_numeric(&plain.agg_indices) {
             return false;
         }
-        let Some((col, _)) = plain.col.resolve(batch) else {
+        let Some((col, _)) = plain.col.resolve(batch, use_bound) else {
             return false;
         };
         let mut delta = [0i128; SMALL_DECIMAL_GROUPS];

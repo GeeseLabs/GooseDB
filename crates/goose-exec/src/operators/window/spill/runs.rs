@@ -458,9 +458,9 @@ impl<'a> WindowPartitionWriters<'a> {
         let mut input_memory = stage.charge();
         input_memory.try_grow(batch.approx_memory_bytes())?;
         // Recursive partitions already passed full-input validation.
-        if depth == 0 && competing_partition_keys(keys, &batch.schema) {
+        if depth == 0 && competing_partition_keys(keys, &stage.input_schema) {
             for key in keys {
-                if sort::count_fallible_ops(key, &batch.schema) > 0 {
+                if sort::count_fallible_ops(key, &stage.input_schema) > 0 {
                     stage.validate_partition_key(
                         &batch,
                         key,
@@ -515,7 +515,7 @@ impl<'a> WindowPartitionWriters<'a> {
             let mut hashes = vec![0; slice.num_rows];
             let programs = self
                 .keys
-                .get_or_init(|| CompiledKeys::new(keys.to_vec(), &slice.schema));
+                .get_or_init(|| CompiledKeys::new(keys.to_vec(), &self.stage.input_schema));
             for (index, key) in keys.iter().enumerate() {
                 let mut charge = self.stage.charge();
                 let vector = self.stage.eval_value(

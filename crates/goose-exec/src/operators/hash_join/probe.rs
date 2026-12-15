@@ -153,6 +153,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             probe,
             assemble: AssembleSpec {
                 probe_is_identity: false,
+                build_schema: &table.build_batch.schema,
                 output_schema: spec.output_schema,
                 left_only: matches!(table.join_type, JoinType::LeftSemi | JoinType::LeftAnti),
                 can_have_null_build: matches!(table.join_type, JoinType::Left | JoinType::Full),
@@ -1079,6 +1080,7 @@ impl HashJoinTable {
         let mut emitter = ProbeEmitter::new(self, &compact_probe, spec, emit_batch);
         let cand_assemble = AssembleSpec {
             probe_is_identity: false,
+            build_schema: &self.build_batch.schema,
             output_schema: &candidate_schema,
             left_only: false,
             can_have_null_build: false,
@@ -1228,6 +1230,7 @@ impl HashJoinTable {
         };
         let assemble_spec = AssembleSpec {
             probe_is_identity: false,
+            build_schema: &self.build_batch.schema,
             output_schema: &full_or_proj_schema,
             left_only: false,
             can_have_null_build: false,

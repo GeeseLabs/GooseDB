@@ -706,7 +706,8 @@ impl PreparedArguments {
                 (left.is_some() || right.is_some()).then_some(Program::Binary { left, right })
             })
             .collect();
-        let fused_decimal = super::fused_decimal::FusedDecimalPlan::compile(specs);
+        let fused_decimal =
+            super::fused_decimal::FusedDecimalPlan::compile_with_schema(specs, input_schema);
         let mut compiled_filters = Vec::new();
         let mut compiled_ordinary_fallible = Vec::new();
         let mut compiled_ordinary_segments = Vec::new();

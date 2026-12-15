@@ -262,7 +262,14 @@ impl LiveArrow {
         Ok(())
     }
     pub fn push(&self, batch: &RowVector) -> exn::Result<(), ControlError> {
-        self.encode(&batch.schema, Some(batch))
+        self.push_with_schema(&batch.schema, batch)
+    }
+    pub fn push_with_schema(
+        &self,
+        schema: &Schema,
+        batch: &RowVector,
+    ) -> exn::Result<(), ControlError> {
+        self.encode(schema, Some(batch))
     }
     pub fn start_empty(&self, schema: &Schema) -> exn::Result<(), ControlError> {
         self.encode(schema, None)

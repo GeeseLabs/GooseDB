@@ -89,9 +89,9 @@ fn partition_batch_by_leading_keys(
     parts: usize,
 ) -> Vec<Vec<u32>> {
     let n = batch.num_rows;
-    let key_types: Vec<_> = batch.schema.fields[..num_keys]
+    let key_types: Vec<_> = batch.columns[..num_keys]
         .iter()
-        .map(|f| f.data_type.clone())
+        .map(|c| c.data_type())
         .collect();
     if !super::packed::fill_static_hashes(&key_types, &batch.columns[..num_keys], hash_buf) {
         hash_buf.resize(n, 0);
