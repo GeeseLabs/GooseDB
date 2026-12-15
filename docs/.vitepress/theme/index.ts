@@ -43,12 +43,14 @@ import ShuffleQuerySplitWidget from './components/blog/ShuffleQuerySplitWidget.v
 import ShuffleTrendWidget from './components/blog/ShuffleTrendWidget.vue'
 import ThreadHeatWidget from './components/blog/ThreadHeatWidget.vue'
 import Layout from './Layout.vue'
+import { installChunkRecovery } from './chunkRecovery'
 import './style.css'
 
 export default {
   extends: DefaultTheme,
   Layout,
-  enhanceApp({ app }) {
+  enhanceApp({ app, router }) {
+    installChunkRecovery(router)
     app.component('ArchDiagram', ArchDiagram)
     app.component('PrefetchSsdWidget', PrefetchSsdWidget)
     app.component('PrefetchLatencyWidget', PrefetchLatencyWidget)
