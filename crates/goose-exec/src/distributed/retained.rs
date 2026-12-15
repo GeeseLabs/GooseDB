@@ -210,6 +210,8 @@ impl<G> AsRef<[u8]> for ChargedPayload<G> {
 struct OwnedSpan {
     bytes: Vec<u8>,
     _reservation: MemoryReservation,
+    /// Counts the coalesced read as a live replay until its last frame is released.
+    _replay: Arc<ReplayUser>,
 }
 
 struct SpanSlice {
@@ -229,17 +231,41 @@ struct Replays {
     changed: Condvar,
 }
 
-struct ReplayLease {
-    memory: MemoryReservation,
-    replays: Arc<Replays>,
+/// One live replay. A replay that cannot reserve memory waits while another is live, because
+/// that one releases its memory when its payload is sent or decoded.
+struct ReplayUser(Arc<Replays>);
+
+impl Drop for ReplayUser {
+    fn drop(&mut self) {
+        *self.0.users.lock() -= 1;
+        self.0.changed.notify_all();
+    }
 }
 
-impl Drop for ReplayLease {
-    fn drop(&mut self) {
-        self.memory.shrink(self.memory.bytes());
-        *self.replays.users.lock() -= 1;
-        self.replays.changed.notify_all();
-    }
+/// Fields drop in order: the memory is released before the replay stops counting as live.
+struct ReplayLease {
+    memory: MemoryReservation,
+    user: ReplayUser,
+}
+
+/// How a replay that finds its memory held by other live replays proceeds.
+#[derive(Clone, Copy)]
+pub(super) enum ReplayWait<'a> {
+    /// Fail at once with a memory-limit error.
+    No,
+    /// Wait until the memory is released.
+    Yes,
+    /// Wait, but give up with [`Replayed::Yielded`] once the predicate holds. The predicate
+    /// runs without replay locks held.
+    Until(&'a (dyn Fn() -> bool + Sync)),
+}
+
+/// The outcome of reading one retained frame.
+pub(super) enum Replayed {
+    Missing,
+    Read(ChunkPayload),
+    /// The read gave up waiting for replay memory as [`ReplayWait::Until`] asked.
+    Yielded,
 }
 
 pub(crate) struct RetainedFrames {
@@ -592,6 +618,7 @@ impl RetainedFrames {
             .and_then(|frames| frames.get(&key))
             .is_none_or(|current| !Arc::ptr_eq(current, frame))
             || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+            || crate::distributed::transport::interrupted()
     }
 
     fn retry_job_reservation<T>(
@@ -605,7 +632,7 @@ impl RetainedFrames {
             return op().map_err(|e| DistributedError::from_exec_value(&e));
         };
         let check_cancelled = || {
-            if self.is_frame_cancelled(job, key, frame) {
+            if self.is_frame_cancelled(job, key, frame) || super::transport::interrupted() {
                 exn::bail!(ExecError::cancelled("Retained replay cancelled"));
             }
             Ok(())
@@ -615,13 +642,17 @@ impl RetainedFrames {
             .map_err(|e| DistributedError::from_exec_value(&e))
     }
 
+    /// Reserves replay memory for one cold frame. With `wait`, a caller waits for other
+    /// replays to release memory. A caller that already holds a lease from the same batch
+    /// must not wait: every handler could hold one and wait for another.
     fn reserve_replay(
         &self,
         job: u64,
         key: FrameKey,
         frame: &Arc<Frame>,
         peak: usize,
-    ) -> Result<ReplayLease, DistributedError> {
+        wait: ReplayWait<'_>,
+    ) -> Result<Option<ReplayLease>, DistributedError> {
         let mut users = self.replays.users.lock();
         let mut memory = MemoryReservation::new(Some(self.pool.clone()), "RetainedReplay");
         loop {
@@ -631,17 +662,19 @@ impl RetainedFrames {
             match memory.try_grow(peak) {
                 Ok(()) => {
                     *users += 1;
-                    return Ok(ReplayLease {
+                    return Ok(Some(ReplayLease {
                         memory,
-                        replays: self.replays.clone(),
-                    });
+                        user: ReplayUser(self.replays.clone()),
+                    }));
                 }
                 Err(e) if *users == 0 && peak <= self.pool.limit_bytes() => {
                     let Some(arbiter) = self.job_arbiter(job) else {
                         return Err(DistributedError::from_exec_value(&e));
                     };
                     let check_cancelled = || {
-                        if self.is_frame_cancelled(job, key, frame) {
+                        if self.is_frame_cancelled(job, key, frame)
+                            || super::transport::interrupted()
+                        {
                             exn::bail!(ExecError::cancelled("Retained replay cancelled"));
                         }
                         Ok(())
@@ -656,15 +689,28 @@ impl RetainedFrames {
                         return Err(DistributedError::cancelled("Retained replay cancelled"));
                     }
                     *users += 1;
-                    return Ok(ReplayLease {
+                    return Ok(Some(ReplayLease {
                         memory,
-                        replays: self.replays.clone(),
-                    });
+                        user: ReplayUser(self.replays.clone()),
+                    }));
                 }
                 Err(e) if *users == 0 || peak > self.pool.limit_bytes() => {
                     return Err(DistributedError::from_exec_value(&e));
                 }
+                Err(_) if matches!(wait, ReplayWait::No) => {
+                    return Err(DistributedError::memory_limit(
+                        "Retained replay memory is held by other replays",
+                    ));
+                }
                 Err(_) => {
+                    if super::transport::interrupted() {
+                        return Err(DistributedError::cancelled("Retained replay interrupted"));
+                    }
+                    if let ReplayWait::Until(give_up) = wait
+                        && MutexGuard::unlocked(&mut users, give_up)
+                    {
+                        return Ok(None);
+                    }
                     self.replays
                         .changed
                         .wait_for(&mut users, std::time::Duration::from_millis(10));
@@ -673,6 +719,7 @@ impl RetainedFrames {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn read(
         &self,
         job: u64,
@@ -687,6 +734,30 @@ impl RetainedFrames {
         key: FrameKey,
         peer: Option<&crate::metrics::shuffle::PeerCounters>,
     ) -> Result<Option<ChunkPayload>, DistributedError> {
+        match self.read_frame(job, key, peer, ReplayWait::Yes)? {
+            Replayed::Missing => Ok(None),
+            Replayed::Read(payload) => Ok(Some(payload)),
+            Replayed::Yielded => unreachable!("a replay that waits never yields"),
+        }
+    }
+
+    /// Reads one frame; a cold frame waiting for replay memory proceeds as `wait` says.
+    pub(super) fn read_waiting(
+        &self,
+        job: u64,
+        key: FrameKey,
+        wait: ReplayWait<'_>,
+    ) -> Result<Replayed, DistributedError> {
+        self.read_frame(job, key, None, wait)
+    }
+
+    fn read_frame(
+        &self,
+        job: u64,
+        key: FrameKey,
+        peer: Option<&crate::metrics::shuffle::PeerCounters>,
+        wait: ReplayWait<'_>,
+    ) -> Result<Replayed, DistributedError> {
         use crate::metrics::shuffle::ShuffleMetric as M;
         use crate::metrics::shuffle::{self};
         let Some(frame) = self
@@ -696,10 +767,10 @@ impl RetainedFrames {
             .and_then(|m| m.get(&key))
             .cloned()
         else {
-            return Ok(None);
+            return Ok(Replayed::Missing);
         };
         match frame.as_ref() {
-            Frame::Hot(bytes) => Ok(Some(bytes.clone())),
+            Frame::Hot(bytes) => Ok(Replayed::Read(bytes.clone())),
             Frame::Rows {
                 batch,
                 wire_charge,
@@ -737,10 +808,12 @@ impl RetainedFrames {
                                 })
                             })?;
                             if let Some(existing) = cached.as_ref() {
-                                return Ok(Some(ChunkPayload::from_owner(ChargedPayload {
-                                    bytes: existing.clone(),
-                                    _reservation: wire_charge.clone(),
-                                })));
+                                return Ok(Replayed::Read(ChunkPayload::from_owner(
+                                    ChargedPayload {
+                                        bytes: existing.clone(),
+                                        _reservation: wire_charge.clone(),
+                                    },
+                                )));
                             }
                         } else {
                             return Err(DistributedError::from_exec_value(&err));
@@ -749,7 +822,7 @@ impl RetainedFrames {
                     *cached = Some(bytes.clone());
                     bytes
                 };
-                Ok(Some(ChunkPayload::from_owner(ChargedPayload {
+                Ok(Replayed::Read(ChunkPayload::from_owner(ChargedPayload {
                     bytes,
                     _reservation: wire_charge.clone(),
                 })))
@@ -765,7 +838,10 @@ impl RetainedFrames {
                     .read_working_bytes(*chunk_idx)
                     .unwrap_or(len.saturating_mul(2))
                     .saturating_add(*len);
-                let mut reservation = self.reserve_replay(job, key, &frame, peak)?;
+                let Some(mut reservation) = self.reserve_replay(job, key, &frame, peak, wait)?
+                else {
+                    return Ok(Replayed::Yielded);
+                };
                 let bytes = f
                     .read_wire_chunk(*chunk_idx)
                     .map_err(|e| DistributedError::from_io_value(&e))?;
@@ -778,7 +854,7 @@ impl RetainedFrames {
                 self.retry_job_reservation(job, key, &frame, || {
                     reservation.memory.try_resize(capacity)
                 })?;
-                Ok(Some(ChunkPayload::from_owner(ChargedPayload {
+                Ok(Replayed::Read(ChunkPayload::from_owner(ChargedPayload {
                     bytes: Arc::new(bytes),
                     _reservation: reservation,
                 })))
@@ -787,13 +863,27 @@ impl RetainedFrames {
     }
 
     /// Reads multiple frames for the same job, coalescing consecutive cold frames that share one
-    /// spill file into a single sequential positional read.
+    /// spill file into a single sequential positional read. Fails with a memory-limit error
+    /// when a frame after the first does not fit without waiting.
+    #[cfg(test)]
     pub(super) fn read_batch(
         &self,
         job: u64,
         keys: &[FrameKey],
     ) -> Result<Vec<Option<ChunkPayload>>, DistributedError> {
-        self.read_batch_profiled(job, keys, None)
+        self.read_batch_profiled(job, keys, None, false, ReplayWait::Yes)
+    }
+
+    /// Like `read_batch`, but stops before the first frame after the first whose replay
+    /// memory is not available without waiting, and returns the prefix read. The first frame
+    /// waits for replay memory as `wait` says; the prefix is empty only when it yielded.
+    pub(super) fn read_batch_prefix(
+        &self,
+        job: u64,
+        keys: &[FrameKey],
+        wait: ReplayWait<'_>,
+    ) -> Result<Vec<Option<ChunkPayload>>, DistributedError> {
+        self.read_batch_profiled(job, keys, None, true, wait)
     }
 
     /// Reads a non-empty prefix of `keys` whose estimated payload stays within `max_bytes`
@@ -836,7 +926,7 @@ impl RetainedFrames {
         if take == 0 {
             return Ok(Vec::new());
         }
-        let items = self.read_batch_profiled(job, &keys[..take], peer)?;
+        let items = self.read_batch_profiled(job, &keys[..take], peer, true, ReplayWait::Yes)?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let Some(chunk) = item else {
@@ -847,17 +937,27 @@ impl RetainedFrames {
         Ok(out)
     }
 
+    /// Reads `keys` in order. With `prefix`, a frame after the first is read only if its
+    /// replay memory is available without waiting, and the result stops before the first
+    /// frame that is not; the caller sends the prefix and asks again for the rest. The first
+    /// frame waits as `first_wait` says, and the result is empty if it yielded.
     fn read_batch_profiled(
         &self,
         job: u64,
         keys: &[FrameKey],
         peer: Option<&crate::metrics::shuffle::PeerCounters>,
+        prefix: bool,
+        first_wait: ReplayWait<'_>,
     ) -> Result<Vec<Option<ChunkPayload>>, DistributedError> {
-        if keys.len() <= 1 {
-            return keys
-                .iter()
-                .map(|&k| self.read_profiled(job, k, peer))
-                .collect();
+        if let [key] = keys {
+            return match self.read_frame(job, *key, peer, first_wait)? {
+                Replayed::Missing => Ok(vec![None]),
+                Replayed::Read(payload) => Ok(vec![Some(payload)]),
+                Replayed::Yielded => Ok(Vec::new()),
+            };
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
         let frames: Vec<Option<Arc<Frame>>> = {
             let jobs = self.jobs.lock();
@@ -867,6 +967,35 @@ impl RetainedFrames {
             }
         };
         let mut out = Vec::with_capacity(keys.len());
+        // Only the first frame may wait for replay memory: a batch that already holds a lease
+        // and waits for more can deadlock against every other batch doing the same. A prefix
+        // read stops before the frame (`false`); a full read fails with a memory-limit error.
+        let read_next = |out: &mut Vec<Option<ChunkPayload>>, key: FrameKey| {
+            let first = out.is_empty();
+            let wait = if first { first_wait } else { ReplayWait::No };
+            match self.read_frame(job, key, peer, wait) {
+                Ok(Replayed::Missing) => {
+                    out.push(None);
+                    Ok(true)
+                }
+                Ok(Replayed::Read(payload)) => {
+                    out.push(Some(payload));
+                    Ok(true)
+                }
+                Ok(Replayed::Yielded) => Ok(false),
+                Err(err) if !first && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                    if prefix {
+                        Ok(false)
+                    } else {
+                        Err(DistributedError::memory_limit(
+                            "Retained replay memory is exhausted while the batch holds earlier \
+                             frames; retry the read with fewer frames",
+                        ))
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        };
         let mut i = 0;
         while i < frames.len() {
             let Some(first_frame) = frames[i].as_ref() else {
@@ -880,7 +1009,9 @@ impl RetainedFrames {
                 len: first_len,
             } = first_frame.as_ref()
             else {
-                out.push(self.read_profiled(job, keys[i], peer)?);
+                if !read_next(&mut out, keys[i])? {
+                    return Ok(out);
+                }
                 i += 1;
                 continue;
             };
@@ -908,7 +1039,9 @@ impl RetainedFrames {
                 break;
             }
             if indices.len() == 1 {
-                out.push(self.read_profiled(job, keys[i], peer)?);
+                if !read_next(&mut out, keys[i])? {
+                    return Ok(out);
+                }
                 i += 1;
                 continue;
             }
@@ -916,23 +1049,25 @@ impl RetainedFrames {
             // covering up to `indices.len() - 1` inter-chunk gaps of <= 64 KiB plus allocator
             // headroom. Fall back to single-frame reads if the pool is too tight for the batch.
             let peak = total_bytes.saturating_add(indices.len().saturating_mul(64 * 1024));
-            if peak > self.pool.limit_bytes() / 4 {
+            // A coalesced read never waits: when its memory is short, the frames are read one
+            // at a time, and only the batch's first frame may wait.
+            let lease = if peak > self.pool.limit_bytes() / 4 {
+                None
+            } else {
+                match self.reserve_replay(job, keys[i], first_frame, peak, ReplayWait::No) {
+                    Ok(lease) => lease,
+                    Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => None,
+                    Err(err) => return Err(err),
+                }
+            };
+            let Some(lease) = lease else {
                 for &k in &keys[i..end] {
-                    out.push(self.read_profiled(job, k, peer)?);
+                    if !read_next(&mut out, k)? {
+                        return Ok(out);
+                    }
                 }
                 i = end;
                 continue;
-            }
-            let mut lease = match self.reserve_replay(job, keys[i], first_frame, peak) {
-                Ok(lease) => lease,
-                Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                    for &k in &keys[i..end] {
-                        out.push(self.read_profiled(job, k, peer)?);
-                    }
-                    i = end;
-                    continue;
-                }
-                Err(err) => return Err(err),
             };
             let spans = first_reader
                 .read_wire_chunks(&indices)
@@ -943,16 +1078,24 @@ impl RetainedFrames {
                     "Invalid coalesced shuffle frame count",
                 ));
             }
+            // Every span keeps the replay live until its last frame is released, so a reader
+            // short of memory waits for these frames rather than failing.
+            let ReplayLease {
+                memory: mut lease_memory,
+                user,
+            } = lease;
+            let user = Arc::new(user);
             let mut len_iter = expected_lens.into_iter();
             for span in spans {
                 let mut res = MemoryReservation::new(Some(self.pool.clone()), "RetainedReplay");
                 let cap = span.bytes.capacity();
                 self.retry_job_reservation(job, keys[i], first_frame, || {
-                    res.take_charge(&mut lease.memory, cap)
+                    res.take_charge(&mut lease_memory, cap)
                 })?;
                 let owned = Arc::new(OwnedSpan {
                     bytes: span.bytes,
                     _reservation: res,
+                    _replay: Arc::clone(&user),
                 });
                 for range in span.ranges {
                     let expected_len = len_iter.next().expect("verified range count");
@@ -967,11 +1110,68 @@ impl RetainedFrames {
                     })));
                 }
             }
-            drop(lease);
+            drop(lease_memory);
             i = end;
         }
         Ok(out)
     }
+}
+
+/// A store of `job` whose `frames` are cold, each in its own spill file, and a pool of
+/// `limit` bytes whose ballast leaves room for one replay of any of them but not a second
+/// while the first is held.
+#[cfg(test)]
+pub(super) fn one_replay_store_of(
+    limit: usize,
+    job: u64,
+    frames: Vec<(FrameKey, Vec<u8>)>,
+) -> (
+    Arc<RetainedFrames>,
+    Arc<MemoryPool>,
+    MemoryReservation,
+    Arc<dyn SpillRuntime>,
+    std::path::PathBuf,
+) {
+    let root = std::env::temp_dir().join(goose_io::new_run_id());
+    let spill: Arc<dyn SpillRuntime> = Arc::new(goose_io::DiskSpillRuntime::new(&root));
+    let pool = MemoryPool::new(limit);
+    let store = Arc::new(RetainedFrames::new_with_force_spill(pool.clone(), true));
+    let flag = AtomicBool::new(false);
+    let keys: Vec<_> = frames.iter().map(|(key, _)| *key).collect();
+    for (key, bytes) in frames {
+        store
+            .write(job, key, Arc::new(bytes), Some(&spill), &flag)
+            .unwrap();
+        assert!(store.has_spilled_frame(job, key));
+    }
+    let base = pool.reserved_bytes();
+    let (mut peak, mut held) = (0, 0);
+    for key in keys {
+        let frame = store.jobs.lock()[&job][&key].clone();
+        let Frame::Spilled {
+            reader,
+            chunk_idx,
+            len,
+        } = frame.as_ref()
+        else {
+            panic!("expected a cold frame")
+        };
+        // The replay workspace `read_frame` reserves for one cold frame.
+        peak = reader
+            .read_working_bytes(*chunk_idx)
+            .unwrap_or(len.saturating_mul(2))
+            .saturating_add(*len)
+            .max(peak);
+        drop(frame);
+        let _payload = store.read(job, key).unwrap().unwrap();
+        held = held.max(pool.reserved_bytes() - base);
+    }
+    assert_eq!(pool.reserved_bytes(), base);
+    let mut ballast = MemoryReservation::new(Some(pool.clone()), "fixture");
+    ballast
+        .try_grow(pool.limit_bytes() - base - (held + peak - 1))
+        .unwrap();
+    (store, pool, ballast, spill, root)
 }
 
 #[cfg(test)]
@@ -1557,6 +1757,87 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_replay_frames_stay_live_until_the_last_is_released() {
+        let root = std::env::temp_dir().join(goose_io::new_run_id());
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(&root));
+        let spill: Arc<dyn SpillRuntime> = disk.clone();
+        let pool = MemoryPool::new(2 << 20);
+        let store = Arc::new(RetainedFrames::new_with_force_spill(pool.clone(), true));
+        let cancelled = AtomicBool::new(false);
+        let writer = store.begin_attempt(1, 11, 1, Some(spill.clone()), &cancelled);
+        for seq in 0..4u64 {
+            writer
+                .write(0, 0, seq, Arc::new(vec![seq as u8; 32 * 1024]))
+                .unwrap();
+        }
+        writer.seal().unwrap();
+        let keys: Vec<FrameKey> = (0..4u64).map(|seq| (11, 0, seq)).collect();
+        let single_peak = {
+            let frame = store.jobs.lock()[&1][&keys[0]].clone();
+            let Frame::Spilled {
+                reader,
+                chunk_idx,
+                len,
+            } = frame.as_ref()
+            else {
+                panic!("expected a cold frame")
+            };
+            reader
+                .read_working_bytes(*chunk_idx)
+                .unwrap_or(len.saturating_mul(2))
+                .saturating_add(*len)
+        };
+        let mut batch = store.read_batch_prefix(1, &keys, ReplayWait::Yes).unwrap();
+        assert_eq!(
+            batch.len(),
+            4,
+            "the frames share one spill file and coalesce"
+        );
+        assert_eq!(*store.replays.users.lock(), 1, "the coalesced read is live");
+        let last = batch.pop().unwrap().unwrap();
+        drop(batch);
+        assert_eq!(
+            *store.replays.users.lock(),
+            1,
+            "one frame still holds the read"
+        );
+        // Leave less than one frame's replay workspace free while the last frame is held.
+        let mut pinned = MemoryReservation::new(Some(pool.clone()), "Pin");
+        pinned
+            .try_grow(pool.limit_bytes() - pool.reserved_bytes() - (single_peak - 1))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&store);
+        let key = keys[0];
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(reader.read(1, key).map(|item| item.map(|chunk| chunk[0])));
+        });
+        // A reader short of memory waits for the live frames instead of failing.
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the reader must wait while the coalesced frames are live"
+        );
+        assert_eq!(last[0], 3);
+        drop(last);
+        let read = rx.recv_timeout(std::time::Duration::from_secs(30));
+        if read.is_err() {
+            drop(pinned);
+            store.clear(1);
+            panic!("releasing the last coalesced frame must wake the waiting reader");
+        }
+        assert_eq!(read.unwrap().unwrap(), Some(0));
+        handle.join().unwrap();
+        assert_eq!(*store.replays.users.lock(), 0);
+        drop(pinned);
+        store.clear(1);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        drop(disk);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn retained_replay_spills_registered_job_operator_instead_of_failing() {
         use goose_ir::Field;
         use goose_ir::ScalarValue;
@@ -1630,5 +1911,116 @@ mod tests {
         drop(spill);
         drop(disk);
         std::fs::remove_dir_all(root_dir).unwrap();
+    }
+
+    /// A store with two cold frames in separate spill files and a pool that fits one replay
+    /// but not a second while the first is held.
+    fn one_replay_store() -> (
+        Arc<RetainedFrames>,
+        Arc<MemoryPool>,
+        MemoryReservation,
+        Arc<dyn SpillRuntime>,
+        std::path::PathBuf,
+    ) {
+        let frames = (0..2u64)
+            .map(|seq| ((1, 0, seq), vec![seq as u8; 8192]))
+            .collect();
+        one_replay_store_of(1 << 20, 1, frames)
+    }
+
+    #[test]
+    fn a_bounded_batch_returns_its_prefix_instead_of_waiting_on_its_own_lease() {
+        let (store, pool, ballast, spill, root) = one_replay_store();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let keys = [(1, 0, 0), (1, 0, 1)];
+            let _ = tx.send(reader.read_batch_bounded(1, &keys, usize::MAX, None));
+        });
+        let prefix = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a batch holding a replay lease must not wait for memory")
+            .unwrap();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].as_ref(), vec![0; 8192]);
+        drop(prefix);
+        let rest = store
+            .read_batch_bounded(1, &[(1, 0, 1)], usize::MAX, None)
+            .unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].as_ref(), vec![1; 8192]);
+        drop(rest);
+        store.clear(1);
+        drop(ballast);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_batch_fails_instead_of_waiting_on_its_own_lease() {
+        let (store, pool, ballast, spill, root) = one_replay_store();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let keys = [(1, 0, 0), (1, 0, 1)];
+            let _ = tx.send(reader.read_batch(1, &keys).map(|items| items.len()));
+        });
+        let error = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a batch holding a replay lease must not wait for memory")
+            .expect_err("the second frame does not fit beside the first");
+        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        // The failed batch released its first lease; each frame still reads on its own.
+        for seq in 0..2u64 {
+            let item = store.read_batch(1, &[(1, 0, seq)]).unwrap();
+            assert_eq!(item[0].as_ref().unwrap().as_ref(), vec![seq as u8; 8192]);
+        }
+        store.clear(1);
+        drop(ballast);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_bounded_batches_finish_when_replay_memory_is_exhausted() {
+        const READERS: usize = 16;
+        let (store, pool, ballast, spill, root) = one_replay_store();
+        let start = Arc::new(std::sync::Barrier::new(READERS));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..READERS {
+            let (store, start, tx) = (Arc::clone(&store), Arc::clone(&start), tx.clone());
+            std::thread::spawn(move || {
+                let keys = [(1, 0, 0), (1, 0, 1)];
+                let mut read = Vec::new();
+                start.wait();
+                while read.len() < keys.len() {
+                    let batch = store.read_batch_bounded(1, &keys[read.len()..], usize::MAX, None);
+                    let batch = match batch {
+                        Ok(batch) => batch,
+                        Err(error) => {
+                            let _ = tx.send(Err(error));
+                            return;
+                        }
+                    };
+                    assert!(!batch.is_empty());
+                    read.extend(batch.iter().map(|chunk| chunk[0]));
+                }
+                let _ = tx.send(Ok(read));
+            });
+        }
+        for _ in 0..READERS {
+            let read = rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replay readers must not deadlock")
+                .unwrap();
+            assert_eq!(read, [0, 1]);
+        }
+        store.clear(1);
+        drop(ballast);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

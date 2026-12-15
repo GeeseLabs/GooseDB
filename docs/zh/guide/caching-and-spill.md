@@ -73,8 +73,8 @@ goose worker \
 | 参数（环境变量） | 裸机默认值 | Linux `cgroup`（上限 `L`）自动默认值 |
 | --- | --- | --- |
 | `--memory-limit`（`GOOSE_MEMORY_LIMIT`） | 无上限 | `goose sql` 为 `L / 2`；`serve` 与 `worker` 按 4 并发槽位每槽 `L / 8` |
-| `--cache-memory`（`GOOSE_CACHE_MEMORY`） | `256MiB` | `min(256MiB, L / 4)`（其中 `L1` 元数据内存占 `cache_memory / 8`） |
-| `--cache-disk`（`GOOSE_CACHE_DISK`） | `1GiB` | `min(1GiB, L / 8)` |
+| `--cache-memory`（`GOOSE_CACHE_MEMORY`） | 主机内存 `M` 的 `M / 16`，限定在 `256MiB`–`2GiB`（`M` ≤ `1GiB` 时为 `M / 4`；无法探测时为 `256MiB`） | `L / 16`，限定在 `256MiB`–`2GiB`（`L` ≤ `1GiB` 时为 `L / 4`；其中 `L1` 元数据内存占 `cache_memory / 8`） |
+| `--cache-disk`（`GOOSE_CACHE_DISK`） | `M / 8`，最多 `8GiB`（无法探测时为 `1GiB`） | `L / 8`，最多 `8GiB` |
 
 ## 查询级内存预留与容器包络
 

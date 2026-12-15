@@ -507,3 +507,73 @@ fn streaming_exchange_enforces_credit_window_and_waits_for_producers() {
     inbox.clear(20).unwrap();
     assert_eq!(inbox.tracked_bytes(), 0);
 }
+
+#[test]
+fn a_recovery_attempt_never_shortens_the_job_deadline() {
+    let inbox = WorkerInbox::default();
+    assert!(
+        inbox.transfer_scope(9).is_none(),
+        "an absent job has no scope"
+    );
+    inbox.open(9);
+    let remaining = |inbox: &WorkerInbox| inbox.transfer_scope(9).unwrap().1.remaining_ms();
+    assert_eq!(remaining(&inbox), None, "nothing recorded yet");
+    let query = goose_vector::QueryDeadline::after_ms(Some(600_000));
+    inbox.record_deadline(9, query);
+    // A shorter deadline, such as a recovery attempt's own, leaves the query's in place.
+    inbox.record_deadline(9, goose_vector::QueryDeadline::after_ms(Some(3_000)));
+    assert!(remaining(&inbox).is_some_and(|ms| ms > 3_000));
+    // A later expiry, such as the same deadline sent later with transmission skew, stands.
+    inbox.record_deadline(9, goose_vector::QueryDeadline::after_ms(Some(900_000)));
+    assert!(remaining(&inbox).is_some_and(|ms| ms > 600_000));
+    // A stage without a deadline belongs to a query without one.
+    inbox.record_deadline(9, goose_vector::QueryDeadline::default());
+    assert_eq!(remaining(&inbox), None);
+    inbox.record_deadline(9, query);
+    assert_eq!(remaining(&inbox), None);
+    inbox.clear(9).unwrap();
+}
+
+#[test]
+fn an_exchange_drains_in_bounded_pages_that_deliver_each_chunk_once() {
+    let pool = MemoryPool::new(1 << 20);
+    let inbox = WorkerInbox::with_pool(pool.clone());
+    inbox.open(1);
+    inbox.open_stream_exchange(1, 2, 1, 1 << 20).unwrap();
+    let mut pushed: Vec<(u16, Vec<u8>)> = (0..10u8)
+        .map(|i| (u16::from(i % 3), vec![i; 1000]))
+        .collect();
+    for (bucket, bytes) in &pushed {
+        inbox
+            .push_wire(1, 2, *bucket, bytes.clone(), 1 << 20)
+            .unwrap();
+    }
+    let mut drained = Vec::new();
+    let mut pages = 0;
+    loop {
+        let (page, more) = inbox.drain_exchange_page(1, 2, 2500).unwrap();
+        pages += 1;
+        assert!(!page.is_empty());
+        // A page stops before the chunk that would take it past its budget.
+        assert!(page.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() <= 2500);
+        drained.extend(page);
+        if pages == 1 {
+            // A chunk restored into the exchange while it drains is not drained again.
+            inbox.push_wire(1, 2, 0, vec![99; 8], 1 << 20).unwrap();
+        }
+        if !more {
+            break;
+        }
+        assert!(pages < 10, "the drain makes progress");
+    }
+    assert_eq!(pages, 5);
+    pushed.sort();
+    drained.sort();
+    assert_eq!(drained, pushed);
+    // The restored chunk is the exchange's only content now, in one unbounded page.
+    assert_eq!(
+        inbox.drain_exchange_page(1, 2, 0).unwrap(),
+        (vec![(0, vec![99; 8])], false)
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
+}

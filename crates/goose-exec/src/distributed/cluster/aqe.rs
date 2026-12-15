@@ -661,25 +661,52 @@ fn try_plan_skew_split(
     })
 }
 
-fn drain_exchange_chunks(
+type DrainPage = Vec<(u16, Vec<u8>)>;
+
+/// Drains exchange `eid` from each source worker one bounded page at a time, handing each
+/// page to `deliver` before taking the next. The coordinator holds at most one page per
+/// source, and no reply grows with the size of the exchange.
+///
+/// The first `TakeExchangeChunks` round completes on every source worker before any page is
+/// delivered so that each source has already moved its pre-drain buckets out of `job.exchanges`
+/// into `job.draining`; broadcast chunks pushed back during `deliver` then land in the fresh
+/// `job.exchanges` slot and cannot be snapshotted and re-broadcast a second time.
+fn drain_exchange_pages(
     source_workers: &[usize],
     eid: u64,
     env: &TcpExecEnv<'_>,
-) -> Result<Vec<(u16, Vec<u8>)>, DistributedError> {
-    let pieces = env.run_tasks(source_workers, |&w| {
+    deliver: impl Fn(DrainPage) -> Result<(), DistributedError> + Sync,
+) -> Result<(), DistributedError> {
+    let take_page = |w: usize| -> Result<(DrainPage, bool), DistributedError> {
         let addr = &env.worker_addrs[w];
         let request = WireMessage::TakeExchangeChunks {
             job_id: env.job_id,
             exchange_id: eid,
+            max_bytes: WireMessage::DRAIN_PAGE_BYTES as u64,
         };
         match send_rpc_typed(addr, &request).map_err(|e| (*e).clone())? {
-            WireMessage::ExchangeChunks { chunks } => Ok(chunks),
+            WireMessage::ExchangeChunks { chunks, more } => Ok((chunks, more)),
             other => Err(DistributedError::transport(format!(
                 "Unexpected TakeExchangeChunks response: {other:?}"
             ))),
         }
+    };
+    let first_pages = env.run_tasks(source_workers, |&w| {
+        let (chunks, more) = take_page(w)?;
+        Ok((w, chunks, more))
     })?;
-    Ok(pieces.into_iter().flatten().collect())
+    env.run_tasks(first_pages, |(w, mut chunks, mut more)| {
+        loop {
+            if !chunks.is_empty() {
+                deliver(chunks)?;
+            }
+            if !more {
+                return Ok(());
+            }
+            (chunks, more) = take_page(w)?;
+        }
+    })?;
+    Ok(())
 }
 
 fn redistribute_inbox_buckets(
@@ -703,29 +730,29 @@ fn redistribute_inbox_buckets(
     if workers_to_drain.is_empty() {
         return Ok(());
     }
-    let drained_chunks = drain_exchange_chunks(&workers_to_drain, eid, env)?;
-
-    let mut per_dest: BTreeMap<usize, Vec<(u16, Vec<u8>)>> = BTreeMap::new();
-    for (bid, bytes) in drained_chunks {
-        let dst = *new_owners.get(usize::from(bid)).ok_or_else(|| {
-            DistributedError::data_corruption("Drained chunk bucket_id out of bounds")
+    drain_exchange_pages(&workers_to_drain, eid, env, |page| {
+        let mut per_dest: BTreeMap<usize, Vec<(u16, Vec<u8>)>> = BTreeMap::new();
+        for (bid, bytes) in page {
+            let dst = *new_owners.get(usize::from(bid)).ok_or_else(|| {
+                DistributedError::data_corruption("Drained chunk bucket_id out of bounds")
+            })?;
+            per_dest
+                .entry(usize::from(dst))
+                .or_default()
+                .push((bid, bytes));
+        }
+        env.run_tasks(per_dest, |(dst, chunks)| {
+            restore_exchange_chunks(
+                &env.worker_addrs[dst],
+                env.job_id,
+                eid,
+                chunks,
+                &env.stages.cancelled,
+            )
+            .map_err(|e| (*e).clone())
         })?;
-        per_dest
-            .entry(usize::from(dst))
-            .or_default()
-            .push((bid, bytes));
-    }
-    env.run_tasks(per_dest, |(dst, chunks)| {
-        restore_exchange_chunks(
-            &env.worker_addrs[dst],
-            env.job_id,
-            eid,
-            chunks,
-            &env.stages.cancelled,
-        )
-        .map_err(|e| (*e).clone())
-    })?;
-    Ok(())
+        Ok(())
+    })
 }
 
 fn try_plan_bucket_coalescing(
@@ -1124,27 +1151,27 @@ pub(super) fn promote_exchange_to_broadcast(
     source_workers.sort_unstable();
     source_workers.dedup();
 
-    let drained_chunks: Vec<Vec<u8>> = drain_exchange_chunks(&source_workers, eid, env)?
-        .into_iter()
-        .map(|(_, bytes)| bytes)
-        .collect();
-
-    if !drained_chunks.is_empty() {
+    // Each drained page is broadcast before the next is taken. Pages come from a snapshot of
+    // the source exchange, so the copies pushed back into it are not drained again.
+    let drained_any = std::sync::atomic::AtomicBool::new(false);
+    drain_exchange_pages(&source_workers, eid, env, |page| {
+        drained_any.store(true, std::sync::atomic::Ordering::Relaxed);
         env.run_tasks(env.worker_addrs, |addr| {
-            for bytes in &drained_chunks {
+            for (_, bytes) in &page {
                 push_chunk_blocking(addr, env.job_id, eid, 0, bytes, Some(&env.stages.cancelled))
                     .map_err(|e| (*e).clone())?;
             }
             Ok(())
         })?;
-    }
+        Ok(())
+    })?;
 
     if let Some(ce) = env.stages.completed_exchanges.lock().get_mut(&eid) {
         ce.is_broadcast = true;
         ce.is_hash = false;
         ce.num_buckets = 1;
         ce.bucket_owners = vec![0];
-        ce.broadcast_buckets = if drained_chunks.is_empty() {
+        ce.broadcast_buckets = if !drained_any.into_inner() {
             Vec::new()
         } else {
             vec![0]

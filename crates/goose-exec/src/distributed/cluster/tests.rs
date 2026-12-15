@@ -123,6 +123,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         stage_scans: Vec::new(),
         split_policy: None,
         deadline: Default::default(),
+        query_deadline: Default::default(),
         tenant: Default::default(),
         max_scan_bytes: None,
         memory_limit_bytes: None,
@@ -710,6 +711,7 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
                 false,
                 None,
                 Some(mux),
+                None,
                 move |msg, socket| {
                     if let WireMessage::RunStage {
                         job_id,
@@ -1126,6 +1128,7 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
             false,
             None,
             None,
+            None,
             move |mut msg, stream| {
                 // Model a volatile producer with a controlled change after loss. Each
                 // evaluation keeps the same row count and duplicates, with visibly
@@ -1152,15 +1155,33 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                 };
                 if let Some((job, attempt)) = committed_pull {
                     let identity = (id, job, attempt);
-                    if first_run.get() == Some(&identity)
-                        && (case != ProducerLoss::Published
-                            || delivered.load(Ordering::Acquire) > 0)
-                    {
+                    let lost = if case == ProducerLoss::Published {
+                        // Publication barrier: a pull of a run other than the first one
+                        // served is a separate claim, which waits until the root has
+                        // published rows, so the loss always follows publication.
+                        if first_run.get().is_some_and(|first| *first != identity) {
+                            let until =
+                                fastant::Instant::now() + std::time::Duration::from_secs(30);
+                            while delivered.load(Ordering::Acquire) == 0
+                                && fastant::Instant::now() < until
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        }
+                        delivered.load(Ordering::Acquire) > 0
+                    } else {
+                        first_run.get() == Some(&identity)
+                    };
+                    if lost {
+                        // Rows may come from local replays first, so the lost pull can be
+                        // the first one served remotely; it still identifies the execution.
+                        first_run.get_or_init(|| identity);
                         failed.store(true, Ordering::Release);
                         shutting_down.store(true, Ordering::Release);
                         return WireMessage::error(goose_ir::ErrorCode::Transport, "producer lost");
                     }
-                    if first_run.get().is_none()
+                    if case != ProducerLoss::Published
+                        && first_run.get().is_none()
                         && let WireMessage::ReadCommittedChunks { keys, .. } = &mut msg
                     {
                         keys.truncate(1);

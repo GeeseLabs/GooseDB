@@ -1785,7 +1785,7 @@ impl Coordinator {
             let msg = if let Some(sink) = sink {
                 request!(RunSinkStage,run_id:sink.run_id.to_owned(),sink_credentials:sink.credentials.to_vec())
             } else {
-                request!(RunStage,outgoing:out_opt,stream_results:stream_results)
+                request!(RunStage,outgoing:out_opt,stream_results:stream_results,query_deadline:env.config.query_deadline)
             };
 
             let (actual, resp) = if materialized {

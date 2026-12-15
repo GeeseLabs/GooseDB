@@ -27,10 +27,46 @@ pub mod tunnel;
 
 use std::time::Duration;
 
+/// Accepts one connection within `limit`, so a test whose client never connects fails
+/// instead of hanging in `accept`.
+#[cfg(test)]
+pub(crate) fn accept_within(
+    listener: &std::net::TcpListener,
+    limit: Duration,
+) -> std::io::Result<std::net::TcpStream> {
+    listener.set_nonblocking(true)?;
+    let deadline = fastant::Instant::now() + limit;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false)?;
+                return Ok(socket);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if fastant::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "no connection arrived",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SPLIT_FRAME_BYTES: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bulk shuffle frames (committed chunk pulls, pushed and restored chunks, credited mux
+/// chunks) can wait behind local spill I/O on either peer. They get this budget instead of
+/// [`FRAME_TIMEOUT`], always capped by the query deadline.
+pub(super) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Once a transfer body is admitted and arriving, a wait this long for its next byte fails
+/// the transfer as stalled, well before [`TRANSFER_TIMEOUT`] runs out.
+pub(super) const TRANSFER_IDLE_TIMEOUT: Duration = FRAME_TIMEOUT;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_QUEUED_CONNECTIONS: usize = 2048;
 const MAX_QUEUED_STAGES: usize = 1024;
@@ -55,15 +91,20 @@ pub(super) use client::send_rpc_typed_timed;
 pub(super) use client::send_scan_charge;
 pub use client::spawn_rpc;
 pub(super) use framing::FrameHeader;
+pub(super) use framing::INTERRUPT_POLL;
+pub(super) use framing::InterruptScope;
 pub(super) use framing::PollHeader;
 pub(super) use framing::TimeoutCache;
 pub(super) use framing::frame_error;
 pub(super) use framing::host_cpus;
+pub(super) use framing::interrupted;
+pub(super) use framing::is_transient_failure;
 pub(super) use framing::pool_sizes;
 pub use framing::read_frame;
 pub(crate) use framing::read_frame_bounded;
 pub(super) use framing::with_scheduled_write;
 pub use framing::write_frame;
+pub(crate) use listener::TransferScopes;
 #[cfg(test)]
 pub(crate) use listener::start_listener;
 pub(crate) use listener::start_listener_with_auth;

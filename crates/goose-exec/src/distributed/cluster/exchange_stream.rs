@@ -259,7 +259,7 @@ pub(super) fn build_stage_exchange_stream_override(
                     cursor: Arc::new(Mutex::new(CommittedCursor::new(chunks))),
                     cv: Default::default(),
                     enable_prefetch,
-                    prefetch_stopped: AtomicBool::new(false),
+                    prefetch_stopped: Default::default(),
                 }),
                 prefetch_handles: Mutex::default(),
             });

@@ -29,6 +29,8 @@ use crate::distributed::packed;
 use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::ChunkRun;
 use crate::distributed::protocol::IncomingExchangeSpec;
+use crate::distributed::retained::ReplayWait;
+use crate::distributed::retained::Replayed;
 use crate::engine::ExchangeBatchStream;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
@@ -67,8 +69,52 @@ fn store_prefetch_max_bytes(pool: &MemoryPool) -> usize {
     }
 }
 
+/// The committed chunks a cursor has not claimed yet: chunks that a read returned unread, in
+/// order, ahead of the ones the source has not yielded yet. Returned chunks wait in one flat
+/// queue, so any number of partial reads costs no more than the chunks they return.
+pub(super) struct ChunkQueue {
+    unread: std::collections::VecDeque<(ChunkRun, u64)>,
+    rest: std::iter::Peekable<Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>>,
+}
+
+impl ChunkQueue {
+    pub(super) fn new(chunks: Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>) -> Self {
+        Self {
+            unread: Default::default(),
+            rest: chunks.peekable(),
+        }
+    }
+
+    pub(super) fn peek(&mut self) -> Option<&(ChunkRun, u64)> {
+        match self.unread.front() {
+            Some(front) => Some(front),
+            None => self.rest.peek(),
+        }
+    }
+
+    /// Puts chunks that a read claimed but left unread back in front, in their order.
+    pub(super) fn requeue(&mut self, unread: Vec<(ChunkRun, u64)>) {
+        for chunk in unread.into_iter().rev() {
+            self.unread.push_front(chunk);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unread_len(&self) -> usize {
+        self.unread.len()
+    }
+}
+
+impl Iterator for ChunkQueue {
+    type Item = (ChunkRun, u64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.unread.pop_front().or_else(|| self.rest.next())
+    }
+}
+
 pub(super) struct CommittedCursor {
-    pub(super) chunks: std::iter::Peekable<Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>>,
+    pub(super) chunks: ChunkQueue,
     pub(super) encoded: std::collections::VecDeque<(u32, ChunkPayload)>,
     pub(super) encoded_bytes: usize,
     pub(super) ready: std::collections::VecDeque<(RowVector, MemoryReservation)>,
@@ -83,7 +129,7 @@ pub(super) struct CommittedCursor {
 impl CommittedCursor {
     pub(super) fn new(chunks: Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>) -> Self {
         Self {
-            chunks: chunks.peekable(),
+            chunks: ChunkQueue::new(chunks),
             encoded: Default::default(),
             encoded_bytes: 0,
             ready: Default::default(),
@@ -96,7 +142,7 @@ impl CommittedCursor {
         }
     }
 
-    fn push_encoded(&mut self, fragment: u32, chunk: ChunkPayload) {
+    pub(super) fn push_encoded(&mut self, fragment: u32, chunk: ChunkPayload) {
         self.encoded_bytes = self.encoded_bytes.saturating_add(chunk.len());
         self.encoded.push_back((fragment, chunk));
     }
@@ -110,6 +156,11 @@ impl CommittedCursor {
     fn take_encoded(&mut self) -> std::collections::VecDeque<(u32, ChunkPayload)> {
         self.encoded_bytes = 0;
         std::mem::take(&mut self.encoded)
+    }
+
+    /// Puts chunks that a batch read left unread back in front of the remaining ones.
+    fn requeue(&mut self, unread: Vec<(ChunkRun, u64)>) {
+        self.chunks.requeue(unread);
     }
 }
 
@@ -217,101 +268,169 @@ pub(super) enum ChunkSource {
     },
 }
 
-impl ChunkSource {
-    fn read(
+/// Retries of an idempotent committed-chunk pull after a transient socket failure.
+pub(super) const PULL_RETRIES: u32 = 2;
+const PULL_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Runs an idempotent committed-chunk pull, retrying a transient socket failure such as a
+/// frame deadline that expired while the producer read its output back from spill files.
+///
+/// Setting any of `stop` interrupts the pull: blocked socket and admission waits wake and
+/// fail, a retry backoff ends, and a result that arrives afterwards is discarded. An error
+/// reply from the producer, a permanent local error and an expired query deadline end the
+/// pull without a retry.
+pub(super) fn pull_with_retry<T>(
+    stop: &[&Arc<AtomicBool>],
+    pull: impl FnMut() -> exn::Result<T, crate::distributed::DistributedError>,
+) -> exn::Result<T, ExecError> {
+    pull_with_backoff(stop, PULL_RETRY_BACKOFF, pull)
+}
+
+/// [`pull_with_retry`], waiting `backoff` times the retry number before each retry.
+pub(super) fn pull_with_backoff<T>(
+    stop: &[&Arc<AtomicBool>],
+    backoff: std::time::Duration,
+    mut pull: impl FnMut() -> exn::Result<T, crate::distributed::DistributedError>,
+) -> exn::Result<T, ExecError> {
+    use crate::distributed::transport;
+    let _interrupt = transport::InterruptScope::enter(stop);
+    let check = || {
+        if transport::interrupted() {
+            exn::bail!(ExecError::cancelled("Worker job cancelled"));
+        }
+        if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+            exn::bail!(ExecError::cancelled("Query deadline expired"));
+        }
+        Ok(())
+    };
+    let mut retries = 0;
+    loop {
+        check()?;
+        match pull() {
+            Ok(value) => {
+                check()?;
+                return Ok(value);
+            }
+            Err(error) if retries < PULL_RETRIES && transport::is_transient_failure(&error) => {
+                retries += 1;
+                let until = fastant::Instant::now()
+                    + goose_vector::QueryDeadline::current().cap(backoff * retries);
+                while fastant::Instant::now() < until {
+                    check()?;
+                    let left = until.saturating_duration_since(fastant::Instant::now());
+                    std::thread::sleep(left.min(transport::INTERRUPT_POLL));
+                }
+            }
+            Err(error) => {
+                check()?;
+                return Err(ExecError::from_distributed(error));
+            }
+        }
+    }
+}
+
+impl CommittedInner {
+    pub(super) fn read_chunk(
         &self,
-        job: u64,
-        route: Option<(u64, u32, u32)>,
-        peer: Option<&shuffle::PeerCounters>,
         run: ChunkRun,
         seq: u64,
-        pool: &Arc<MemoryPool>,
     ) -> exn::Result<ChunkPayload, ExecError> {
-        use crate::distributed::protocol::WireMessage;
-        use crate::distributed::transport;
-        match self {
-            Self::Store { segments } => {
+        Ok(self
+            .read_chunk_waiting(run, seq, ReplayWait::Yes)?
+            .expect("a replay that waits never yields"))
+    }
+
+    /// Whether a demand read waiting for local replay memory should give its frames back to
+    /// the cursor instead. Payloads that prefetch read, or is reading, may hold the replay
+    /// memory the read waits for, and only a consumer of this cursor releases them.
+    pub(super) fn demand_read_should_yield(&self) -> bool {
+        let cur = self.cursor.lock();
+        !cur.encoded.is_empty() || !cur.ready.is_empty() || cur.prefetch_in_flight > 0
+    }
+
+    /// Reads one chunk; a local cold frame waits for replay memory as `wait` says. Returns
+    /// `None` only when the read yielded.
+    fn read_chunk_waiting(
+        &self,
+        run: ChunkRun,
+        seq: u64,
+        wait: ReplayWait<'_>,
+    ) -> exn::Result<Option<ChunkPayload>, ExecError> {
+        match &self.source {
+            ChunkSource::Store { segments } => {
                 let segment = &segments[&(run.attempt, run.fragment)];
                 let extent = segment.extent(run, seq)?;
-                Ok(segment.read(&[extent], pool)?.pop().expect("one frame"))
+                Ok(Some(
+                    segment
+                        .read(&[extent], &self.pool)?
+                        .pop()
+                        .expect("one frame"),
+                ))
             }
-            Self::Worker {
-                reads,
-                addrs,
-                retained,
-                auth,
-            } => {
-                if let Some(bytes) = retained
-                    .read(job, (run.attempt, run.bucket, seq))
-                    .map_err(ExecError::from)?
-                {
-                    return Ok(bytes);
-                }
-                let addr = addrs
-                    .get(run.fragment as usize)
-                    .ok_or_else(|| ExecError::internal("Missing committed fragment location"))?;
-                let _auth = transport::RpcAuthScope::enter(auth.as_ref());
-                let msg = WireMessage::ReadCommittedChunk {
-                    route,
-                    job,
-                    attempt: run.attempt,
-                    bucket: run.bucket,
-                    seq,
-                    feedback: reads.take_feedback(addr),
+            ChunkSource::Worker { retained, .. } => {
+                let local = {
+                    // Waiting for replay memory stops with the stream or its job.
+                    let _interrupt = crate::distributed::transport::InterruptScope::enter(&[
+                        &self.cancelled,
+                        &self.prefetch_stopped,
+                    ]);
+                    retained.read_waiting(self.job, (run.attempt, run.bucket, seq), wait)
                 };
-                let _read = reads.begin();
-                let clock = peer.and_then(|_| shuffle::cpu_now());
-                let since = fastant::Instant::now();
-                let (response, timing) = {
-                    let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
-                    transport::send_rpc_typed_timed(addr, &msg)
-                        .map_err(ExecError::from_distributed)?
-                };
-                let elapsed_ns = since.elapsed().as_nanos() as u64;
-                match response {
-                    WireMessage::CommittedChunk { bytes } => {
-                        let payload_bytes = bytes.len() as u64;
-                        let wire_bytes = payload_bytes + 9;
-                        if let Some(peer) = peer {
-                            shuffle::record(
-                                peer,
-                                &[
-                                    (M::ReceivedFrames, 1),
-                                    (M::ReceivedBytes, payload_bytes),
-                                    (M::ReceivedWireBytes, wire_bytes),
-                                    (M::PullReadNs, elapsed_ns),
-                                    shuffle::cpu_delta(M::PullReceiveCpuNs, clock),
-                                ],
-                            );
-                        }
-                        reads.record_peer_transfer(addr, payload_bytes, wire_bytes, timing);
-                        Ok(bytes)
-                    }
-                    _ => Err(ExecError::internal(format!(
-                        "Worker {addr}: unexpected committed shuffle response"
-                    ))
-                    .into()),
+                match local.map_err(ExecError::from)? {
+                    Replayed::Read(bytes) => return Ok(Some(bytes)),
+                    Replayed::Yielded => return Ok(None),
+                    Replayed::Missing => {}
                 }
+                let mut chunks =
+                    self.read_remote_batch(run.fragment, &[(run.attempt, run.bucket, seq)])?;
+                Ok(Some(chunks.swap_remove(0)))
             }
         }
     }
 
-    fn read_remote_batch(
+    /// Reads a prefix of the local cold frames `runs`. Only the first frame waits for replay
+    /// memory, as `wait` says, so the read never holds one replay lease while waiting for
+    /// another; the caller requeues the rest. The prefix is empty only when the first frame
+    /// yielded. The wait stops with the stream or its job.
+    fn read_local_prefix(
         &self,
-        job: u64,
-        route: Option<(u64, u32, u32)>,
-        peer: Option<&shuffle::PeerCounters>,
+        runs: &[(ChunkRun, u64)],
+        wait: ReplayWait<'_>,
+    ) -> exn::Result<Vec<Option<ChunkPayload>>, ExecError> {
+        let ChunkSource::Worker { retained, .. } = &self.source else {
+            unreachable!()
+        };
+        let keys: Vec<_> = runs
+            .iter()
+            .map(|(run, seq)| (run.attempt, run.bucket, *seq))
+            .collect();
+        let _interrupt = crate::distributed::transport::InterruptScope::enter(&[
+            &self.cancelled,
+            &self.prefetch_stopped,
+        ]);
+        let items = retained
+            .read_batch_prefix(self.job, &keys, wait)
+            .map_err(ExecError::from)?;
+        debug_assert!(!items.is_empty() || matches!(wait, ReplayWait::Until(_)));
+        Ok(items)
+    }
+
+    pub(super) fn read_remote_batch(
+        &self,
         fragment: u32,
         keys: &[(u64, u16, u64)],
     ) -> exn::Result<Vec<ChunkPayload>, ExecError> {
         use crate::distributed::protocol::WireMessage;
         use crate::distributed::transport;
-        let Self::Worker {
+        let ChunkSource::Worker {
             reads, addrs, auth, ..
-        } = self
+        } = &self.source
         else {
             unreachable!()
         };
+        let job = self.job;
+        let route = Some((self.route.0, fragment, self.route.1));
+        let peer = self.peers.get(&fragment);
         let addr = addrs
             .get(fragment as usize)
             .ok_or_else(|| ExecError::internal("Missing committed fragment location"))?;
@@ -320,22 +439,24 @@ impl ChunkSource {
         let mut offset = 0usize;
         while offset < keys.len() {
             let remaining = &keys[offset..];
-            let msg = if remaining.len() == 1 {
-                let (attempt, bucket, seq) = remaining[0];
-                WireMessage::ReadCommittedChunk {
-                    route,
-                    job,
-                    attempt,
-                    bucket,
-                    seq,
-                    feedback: reads.take_feedback(addr),
-                }
-            } else {
-                WireMessage::ReadCommittedChunks {
-                    route,
-                    job,
-                    keys: remaining.to_vec(),
-                    feedback: reads.take_feedback(addr),
+            let request = || {
+                if remaining.len() == 1 {
+                    let (attempt, bucket, seq) = remaining[0];
+                    WireMessage::ReadCommittedChunk {
+                        route,
+                        job,
+                        attempt,
+                        bucket,
+                        seq,
+                        feedback: reads.take_feedback(addr),
+                    }
+                } else {
+                    WireMessage::ReadCommittedChunks {
+                        route,
+                        job,
+                        keys: remaining.to_vec(),
+                        feedback: reads.take_feedback(addr),
+                    }
                 }
             };
             let _read = reads.begin();
@@ -343,7 +464,9 @@ impl ChunkSource {
             let since = fastant::Instant::now();
             let (response, timing) = {
                 let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
-                transport::send_rpc_typed_timed(addr, &msg).map_err(ExecError::from_distributed)?
+                pull_with_retry(&[&self.cancelled, &self.prefetch_stopped], || {
+                    transport::send_rpc_typed_timed(addr, &request())
+                })?
             };
             let elapsed_ns = since.elapsed().as_nanos() as u64;
             match response {
@@ -407,7 +530,9 @@ impl ChunkSource {
 pub(super) enum ReadRequest {
     Buffered(u32, ChunkPayload),
     Single(ChunkRun, u64),
-    LocalBatch(u32, Vec<(u64, u16, u64)>),
+    /// Consecutive local cold frames. A read that stops early for memory returns the
+    /// unread ones to the cursor.
+    LocalBatch(u32, Vec<(ChunkRun, u64)>),
     RemoteBatch(u32, Vec<(u64, u16, u64)>),
     Packed(ChunkRun, Vec<std::ops::Range<u64>>, MemoryReservation),
 }
@@ -436,8 +561,8 @@ impl ChunkSource {
                     && retained.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
                     && retained.has_spilled_frame(job, (run.attempt, run.bucket, seq))
                 {
-                    let mut keys = vec![(run.attempt, run.bucket, seq)];
-                    while keys.len() < LOCAL_COALESCE_CHUNKS {
+                    let mut runs = vec![(run, seq)];
+                    while runs.len() < LOCAL_COALESCE_CHUNKS {
                         let Some(&(next_run, next_seq)) = cursor.chunks.peek() else {
                             break;
                         };
@@ -450,11 +575,11 @@ impl ChunkSource {
                         {
                             break;
                         }
-                        keys.push((next_run.attempt, next_run.bucket, next_seq));
+                        runs.push((next_run, next_seq));
                         cursor.chunks.next();
                     }
-                    if keys.len() > 1 {
-                        return Ok(Some(ReadRequest::LocalBatch(run.fragment, keys)));
+                    if runs.len() > 1 {
+                        return Ok(Some(ReadRequest::LocalBatch(run.fragment, runs)));
                     }
                 } else if run.fragment != local_worker_id
                     && pool.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
@@ -555,7 +680,8 @@ pub(super) struct CommittedInner {
     pub(super) cursor: Arc<Mutex<CommittedCursor>>,
     pub(super) cv: Arc<parking_lot::Condvar>,
     pub(super) enable_prefetch: bool,
-    pub(super) prefetch_stopped: AtomicBool,
+    /// Set when the stream is dropped. Stops prefetch and interrupts its transfers.
+    pub(super) prefetch_stopped: Arc<AtomicBool>,
 }
 
 pub(super) struct PendingStoreRange {
@@ -733,8 +859,8 @@ pub(super) fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                     if run.fragment == inner.route.1
                         && retained.has_spilled_frame(inner.job, (run.attempt, run.bucket, seq))
                     {
-                        let mut keys = vec![(run.attempt, run.bucket, seq)];
-                        while keys.len() < LOCAL_COALESCE_CHUNKS {
+                        let mut runs = vec![(run, seq)];
+                        while runs.len() < LOCAL_COALESCE_CHUNKS {
                             let Some(&(next_run, next_seq)) = cur.chunks.peek() else {
                                 break;
                             };
@@ -747,12 +873,12 @@ pub(super) fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                             {
                                 break;
                             }
-                            keys.push((next_run.attempt, next_run.bucket, next_seq));
+                            runs.push((next_run, next_seq));
                             cur.chunks.next();
                         }
-                        let count = keys.len();
+                        let count = runs.len();
                         cur.prefetch_in_flight += count;
-                        break (count, 0, ReadRequest::LocalBatch(run.fragment, keys));
+                        break (count, 0, ReadRequest::LocalBatch(run.fragment, runs));
                     } else if run.fragment != inner.route.1 && (run.fragment as usize) < addrs.len()
                     {
                         let mut keys = vec![(run.attempt, run.bucket, seq)];
@@ -784,20 +910,15 @@ pub(super) fn run_prefetch_worker(inner: Arc<CommittedInner>) {
             bytes,
         };
         match request {
-            ReadRequest::LocalBatch(fragment, keys) => {
-                let ChunkSource::Worker { retained, .. } = &inner.source else {
-                    unreachable!()
-                };
-                match retained
-                    .read_batch(inner.job, &keys)
-                    .map_err(ExecError::from)
-                {
+            ReadRequest::LocalBatch(fragment, mut runs) => {
+                match inner.read_local_prefix(&runs, ReplayWait::Yes) {
                     Ok(items) => {
                         let mut cur = inner.cursor.lock();
                         if inner.prefetch_stopped.load(Ordering::Acquire) {
                             drop(cur);
                             return;
                         }
+                        cur.requeue(runs.split_off(items.len()));
                         for (idx, item) in items.into_iter().enumerate() {
                             if let Some(chunk) = item {
                                 cur.push_encoded(fragment, chunk);
@@ -815,20 +936,17 @@ pub(super) fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                         }
                     }
                     Err(err) => {
-                        inner.cursor.lock().prefetch_error.get_or_insert(err);
+                        inner
+                            .cursor
+                            .lock()
+                            .prefetch_error
+                            .get_or_insert_with(|| (*err).clone());
                         return;
                     }
                 }
             }
             ReadRequest::RemoteBatch(fragment, keys) => {
-                let peer = inner.peers.get(&fragment);
-                match inner.source.read_remote_batch(
-                    inner.job,
-                    Some((inner.route.0, fragment, inner.route.1)),
-                    peer,
-                    fragment,
-                    &keys,
-                ) {
+                match inner.read_remote_batch(fragment, &keys) {
                     Ok(chunks) => {
                         let mut cur = inner.cursor.lock();
                         if inner.prefetch_stopped.load(Ordering::Acquire) {
@@ -863,15 +981,7 @@ pub(super) fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                         .push_back((batch, MemoryReservation::new(None, "LocalRetained")));
                     continue;
                 }
-                let peer = inner.peers.get(&run.fragment);
-                match inner.source.read(
-                    inner.job,
-                    Some((inner.route.0, run.fragment, inner.route.1)),
-                    peer,
-                    run,
-                    seq,
-                    &inner.pool,
-                ) {
+                match inner.read_chunk(run, seq) {
                     Ok(chunk) => {
                         let mut cur = inner.cursor.lock();
                         if inner.prefetch_stopped.load(Ordering::Acquire) {
@@ -1247,6 +1357,18 @@ impl ExchangeBatchStream for CommittedStream {
     }
 }
 
+/// After a demand read gave its frames back, waits briefly for prefetch to publish what it
+/// reads, so the driver drains buffered frames instead of claiming the same frame again.
+fn yield_to_buffered(
+    inner: &CommittedInner,
+    cur: &mut parking_lot::MutexGuard<'_, CommittedCursor>,
+) {
+    if cur.encoded.is_empty() && cur.ready.is_empty() {
+        let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+        inner.cv.wait_for(cur, std::time::Duration::from_millis(5));
+    }
+}
+
 fn execute_claimed_request(
     inner: &CommittedInner,
     request: ReadRequest,
@@ -1260,21 +1382,22 @@ fn execute_claimed_request(
     let peer = inner.peers.get(&fragment);
     let chunk = match request {
         ReadRequest::Buffered(_, chunk) => chunk,
-        ReadRequest::LocalBatch(fragment, keys) => {
-            let ChunkSource::Worker { retained, .. } = &inner.source else {
-                unreachable!()
-            };
-            let mut items = retained
-                .read_batch(inner.job, &keys)
-                .map_err(ExecError::from)?
-                .into_iter();
+        ReadRequest::LocalBatch(fragment, mut runs) => {
+            let give_up = || inner.demand_read_should_yield();
+            let items = inner.read_local_prefix(&runs, ReplayWait::Until(&give_up))?;
+            let mut cur = inner.cursor.lock();
+            cur.requeue(runs.split_off(items.len()));
+            if items.is_empty() {
+                yield_to_buffered(inner, &mut cur);
+                return Ok(None);
+            }
+            let mut items = items.into_iter();
             let first = items.next().flatten().ok_or_else(|| {
                 ExecError::new(
                     goose_ir::ErrorCode::Transport,
                     "Committed local producer output is unavailable",
                 )
             })?;
-            let mut cur = inner.cursor.lock();
             for item in items {
                 let chunk = item.ok_or_else(|| {
                     ExecError::new(
@@ -1287,16 +1410,7 @@ fn execute_claimed_request(
             first
         }
         ReadRequest::RemoteBatch(fragment, keys) => {
-            let mut items = inner
-                .source
-                .read_remote_batch(
-                    inner.job,
-                    Some((inner.route.0, fragment, inner.route.1)),
-                    peer,
-                    fragment,
-                    &keys,
-                )?
-                .into_iter();
+            let mut items = inner.read_remote_batch(fragment, &keys)?.into_iter();
             let first = items.next().ok_or_else(|| {
                 ExecError::new(
                     goose_ir::ErrorCode::Transport,
@@ -1316,14 +1430,16 @@ fn execute_claimed_request(
                 inner.cursor.lock().delivered += 1;
                 return Ok(Some(batch));
             }
-            inner.source.read(
-                inner.job,
-                Some((inner.route.0, fragment, inner.route.1)),
-                peer,
-                run,
-                seq,
-                &inner.pool,
-            )?
+            let give_up = || inner.demand_read_should_yield();
+            match inner.read_chunk_waiting(run, seq, ReplayWait::Until(&give_up))? {
+                Some(chunk) => chunk,
+                None => {
+                    let mut cur = inner.cursor.lock();
+                    cur.requeue(vec![(run, seq)]);
+                    yield_to_buffered(inner, &mut cur);
+                    return Ok(None);
+                }
+            }
         }
         ReadRequest::Packed(run, ranges, charge) => {
             let ChunkSource::Store { segments, .. } = &inner.source else {

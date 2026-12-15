@@ -39,6 +39,10 @@ fn key(job: u64) -> ShuffleStreamId {
     }
 }
 
+/// How long a test waits for a step that should take milliseconds, so a regression fails
+/// the test instead of hanging it.
+const TEST_STEP: Duration = Duration::from_secs(10);
+
 fn until(mut f: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !f() {
@@ -673,6 +677,8 @@ fn adaptive_lz4_distinguishes_throttled_peer_from_fast_cpu_heavy_peer_over_tcp()
         (&slow_worker, 2u64),
         (&consumer, 3u64),
     ] {
+        // The producers serve committed pulls of an open job only.
+        w.state.inbox.open(job_id);
         w.state.reads.register_exchange_targets(job_id, 7, &targets);
         w.state.reads.register_exchange_targets(job_id, 8, &targets);
         // Stage tiny (RTT) + two bulk frames so the second bulk RPC piggybacks feedback from
@@ -858,4 +864,472 @@ fn adaptive_lz4_distinguishes_throttled_peer_from_fast_cpu_heavy_peer_over_tcp()
         |frame: &[u8]| (u32::from_le_bytes(frame[..4].try_into().unwrap()) & 0x8000_0000) != 0;
     assert!(emitted[&0].iter().all(|f| !is_compressed(f)));
     assert!(emitted[&1].iter().all(|f| is_compressed(f)));
+}
+
+/// A mux receiver on raw sockets. It grants `stalled` one frame of credit and never
+/// acknowledges it, acknowledges every frame of the other streams at once, and answers
+/// heartbeats. Returns how many frames of the other streams it acknowledged.
+fn unacknowledging_peer(cost: usize, stalled: ShuffleStreamId) -> (String, Arc<AtomicU64>) {
+    let (addr, acked, _) = counting_peer(cost, stalled);
+    (addr, acked)
+}
+
+/// [`unacknowledging_peer`], also returning how many streams the peer saw open.
+fn counting_peer(
+    cost: usize,
+    stalled: ShuffleStreamId,
+) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let acked = Arc::new(AtomicU64::new(0));
+    let opened = Arc::new(AtomicU64::new(0));
+    let progress = Arc::clone(&acked);
+    let opens = Arc::clone(&opened);
+    std::thread::spawn(move || {
+        let (mut p, _) = listener.accept().unwrap();
+        assert!(matches!(
+            read_frame(&mut p).unwrap(),
+            WireMessage::OpenShuffleMux
+        ));
+        write_frame(&mut p, &WireMessage::OpenShuffleMuxAck).unwrap();
+        while let Ok(msg) = read_frame(&mut p) {
+            let reply = match msg {
+                WireMessage::MuxStreamOpen { stream, .. } => {
+                    opens.fetch_add(1, Ordering::Relaxed);
+                    let window = if stream == stalled { 1 } else { 4 };
+                    WireMessage::MuxGrantCredit {
+                        stream,
+                        credit_bytes: (window * cost) as u64,
+                        acked_seq: 0,
+                    }
+                }
+                WireMessage::MuxShuffleChunk {
+                    stream, sequence, ..
+                } if stream != stalled => {
+                    progress.fetch_add(1, Ordering::Relaxed);
+                    WireMessage::MuxGrantCredit {
+                        stream,
+                        credit_bytes: cost as u64,
+                        acked_seq: sequence + 1,
+                    }
+                }
+                WireMessage::MuxPing => WireMessage::MuxPong,
+                _ => continue,
+            };
+            if write_frame(&mut p, &reply).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, acked, opened)
+}
+
+#[test]
+fn an_unacknowledged_stream_expires_while_another_stream_keeps_the_connection_busy() {
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let cost = frame.bytes.len() + size_of::<Vec<u8>>();
+    let (addr, acked) = unacknowledging_peer(cost, key(81));
+    let liveness = Duration::from_millis(500);
+    let stalled = MuxStream::open_with_liveness(&addr, key(81), 1 << 20, liveness).unwrap();
+    let busy = MuxStream::open(&addr, key(82), 1, 1 << 20).unwrap();
+    // Taken before the offer: the stalled frame's wait starts no earlier than this, so the
+    // expiry cannot be observed sooner than `liveness` after it.
+    let started = Instant::now();
+    assert!(stalled.offer(&frame).unwrap());
+    // The busy stream's acknowledgements keep the reader from ever going idle.
+    until(|| {
+        let _ = busy.offer(&frame).unwrap();
+        stalled.outstanding().is_err()
+    });
+    assert!(started.elapsed() >= liveness);
+    let error = stalled.outstanding().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Transport);
+    assert!(error.message.contains("did not acknowledge"), "{error:?}");
+    // The busy stream and its connection stay healthy past the stalled stream's expiry.
+    let before = acked.load(Ordering::Relaxed);
+    until(|| {
+        let _ = busy.offer(&frame).unwrap();
+        acked.load(Ordering::Relaxed) > before + 8
+    });
+    assert!(busy.outstanding().is_ok());
+    drop((stalled, busy, frame));
+    until(|| pool.reserved_bytes() == 0);
+}
+
+#[test]
+fn a_mux_stream_fails_when_its_query_deadline_expires() {
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let cost = frame.bytes.len() + size_of::<Vec<u8>>();
+    let (addr, _) = unacknowledging_peer(cost, key(83));
+    let stream = {
+        let _deadline = goose_vector::QueryDeadline::after_ms(Some(300)).enter();
+        MuxStream::open(&addr, key(83), 1, 1 << 20).unwrap()
+    };
+    assert!(stream.offer(&frame).unwrap());
+    // The default liveness is the transfer budget, so only the query deadline can end it.
+    until(|| stream.outstanding().is_err());
+    assert_eq!(stream.outstanding().unwrap_err().code, ErrorCode::Cancelled);
+    drop((stream, frame));
+    until(|| pool.reserved_bytes() == 0);
+}
+
+/// Holds every send admission slot of the current host until dropped.
+fn hold_send_admission(
+    scheduler: &goose_vector::io_scheduler::HostIoScheduler,
+) -> Vec<goose_vector::io_scheduler::WeightedIoPermit<'_>> {
+    let tenant = goose_ir::TenantTag::default();
+    std::iter::from_fn(|| scheduler.network.try_acquire(&tenant, 1)).collect()
+}
+
+#[test]
+fn a_late_acknowledgement_does_not_revive_an_expired_stream() {
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let cost = frame.bytes.len() + size_of::<Vec<u8>>();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (received, chunk) = std::sync::mpsc::channel();
+    let (release, late) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut p, _) = listener.accept().unwrap();
+        assert!(matches!(
+            read_frame(&mut p).unwrap(),
+            WireMessage::OpenShuffleMux
+        ));
+        write_frame(&mut p, &WireMessage::OpenShuffleMuxAck).unwrap();
+        while let Ok(msg) = read_frame(&mut p) {
+            let reply = match msg {
+                WireMessage::MuxStreamOpen { stream, .. } => WireMessage::MuxGrantCredit {
+                    stream,
+                    credit_bytes: (4 * cost) as u64,
+                    acked_seq: 0,
+                },
+                WireMessage::MuxShuffleChunk {
+                    stream, sequence, ..
+                } if stream == key(86) => {
+                    // Acknowledge only once the test says the stream is overdue.
+                    received.send(Instant::now()).unwrap();
+                    late.recv().unwrap();
+                    WireMessage::MuxGrantCredit {
+                        stream,
+                        credit_bytes: cost as u64,
+                        acked_seq: sequence + 1,
+                    }
+                }
+                WireMessage::MuxShuffleChunk {
+                    stream, sequence, ..
+                } => WireMessage::MuxGrantCredit {
+                    stream,
+                    credit_bytes: cost as u64,
+                    acked_seq: sequence + 1,
+                },
+                WireMessage::MuxPing => WireMessage::MuxPong,
+                _ => continue,
+            };
+            if write_frame(&mut p, &reply).is_err() {
+                return;
+            }
+        }
+    });
+    let liveness = Duration::from_millis(300);
+    let late_stream = MuxStream::open_with_liveness(&addr, key(86), 1 << 20, liveness).unwrap();
+    assert!(late_stream.offer(&frame).unwrap());
+    // The stream started waiting before the peer received its frame.
+    let at = chunk.recv_timeout(Duration::from_secs(10)).unwrap();
+    until(|| at.elapsed() > liveness);
+    release.send(()).unwrap();
+    until(|| late_stream.outstanding().is_err());
+    let error = late_stream.outstanding().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Transport);
+    assert!(error.message.contains("did not acknowledge"), "{error:?}");
+    // The ignored acknowledgement left the connection healthy for another stream.
+    let other = MuxStream::open(&addr, key(87), 1, 1 << 20).unwrap();
+    assert!(other.offer(&frame).unwrap());
+    until(|| !other.outstanding().unwrap());
+    assert!(late_stream.outstanding().is_err());
+    drop((late_stream, other, frame));
+    until(|| pool.reserved_bytes() == 0);
+}
+
+#[test]
+fn a_stalled_mux_handshake_fails_its_streams_promptly() {
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        // Accept and read the request, but never answer it.
+        let mut p = crate::distributed::transport::accept_within(&listener, TEST_STEP).unwrap();
+        assert!(matches!(
+            read_frame(&mut p).unwrap(),
+            WireMessage::OpenShuffleMux
+        ));
+        let _ = finished.recv_timeout(TEST_STEP);
+        drop(p);
+    });
+    let started = Instant::now();
+    let stream =
+        MuxStream::open_with_liveness(&addr, key(88), 1 << 20, Duration::from_millis(300)).unwrap();
+    assert!(stream.offer(&frame).unwrap());
+    // Well before the control frame timeout.
+    until(|| stream.outstanding().is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(stream.outstanding().unwrap_err().code, ErrorCode::Transport);
+    drop((stream, frame));
+    until(|| pool.reserved_bytes() == 0);
+    done.send(()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_stream_that_expires_before_its_write_fails_alone() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host = host.enter();
+    let scheduler = goose_vector::io_scheduler::HostIoScheduler::current();
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let cost = frame.bytes.len() + size_of::<Vec<u8>>();
+    let (addr, acked) = unacknowledging_peer(cost, key(0));
+    let sibling = MuxStream::open(&addr, key(84), 1, 1 << 20).unwrap();
+    assert!(sibling.offer(&frame).unwrap());
+    // Wait for the acknowledgement too so the sibling's write has released its admission permit
+    // before we drain every permit from the scheduler.
+    until(|| !sibling.outstanding().unwrap());
+    assert_eq!(acked.load(Ordering::Relaxed), 1);
+    // With admission held, the expiring stream's frame waits for admission past its deadline.
+    let held = hold_send_admission(&scheduler);
+    let expiring = {
+        let _deadline = goose_vector::QueryDeadline::after_ms(Some(300)).enter();
+        MuxStream::open(&addr, key(85), 1, 1 << 20).unwrap()
+    };
+    assert!(expiring.offer(&frame).unwrap());
+    until(|| expiring.outstanding().is_err());
+    assert_eq!(
+        expiring.outstanding().unwrap_err().code,
+        ErrorCode::Cancelled
+    );
+    drop(held);
+    // The shared connection and its other stream are unaffected.
+    assert!(sibling.offer(&frame).unwrap());
+    // The peer counts a frame before its acknowledgement reaches the stream.
+    until(|| !sibling.outstanding().unwrap());
+    assert_eq!(acked.load(Ordering::Relaxed), 2);
+    drop((expiring, sibling, frame));
+    until(|| pool.reserved_bytes() == 0);
+}
+
+#[test]
+fn dropping_a_stream_frees_the_writer_from_its_admission_wait() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host = host.enter();
+    let scheduler = goose_vector::io_scheduler::HostIoScheduler::current();
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let cost = frame.bytes.len() + size_of::<Vec<u8>>();
+    let (addr, acked, opened) = counting_peer(cost, key(0));
+    let first = MuxStream::open(&addr, key(89), 1, 1 << 20).unwrap();
+    assert!(first.offer(&frame).unwrap());
+    until(|| acked.load(Ordering::Relaxed) == 1);
+    let held = hold_send_admission(&scheduler);
+    assert!(first.offer(&frame).unwrap());
+    // The writer waits for admission of the stream's second frame.
+    until(|| scheduler.network.statistics().queued == 1);
+    drop(first);
+    // It leaves that wait at once and serves the next stream while admission is still held.
+    let next = MuxStream::open(&addr, key(90), 1, 1 << 20).unwrap();
+    until(|| opened.load(Ordering::Relaxed) == 2);
+    assert_eq!(scheduler.network.statistics().queued, 0);
+    drop(held);
+    assert!(next.offer(&frame).unwrap());
+    until(|| acked.load(Ordering::Relaxed) == 2);
+    drop((next, frame));
+    until(|| pool.reserved_bytes() == 0);
+}
+
+/// A mux receiver on raw sockets that grants every stream credit for four frames and answers
+/// heartbeats. It reports the sequence of every frame it receives, never acknowledges a frame
+/// on its own, and acknowledges the first frame of a stream once the test sends `true` on
+/// the returned sender, after the stream's second frame arrived.
+fn staggered_peer(
+    cost: usize,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<u64>,
+    std::sync::mpsc::Sender<bool>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (received, frames) = std::sync::mpsc::channel();
+    let (acknowledge, decision) = std::sync::mpsc::channel::<bool>();
+    std::thread::spawn(move || {
+        let Ok(mut p) = crate::distributed::transport::accept_within(&listener, TEST_STEP) else {
+            return;
+        };
+        if !matches!(read_frame(&mut p), Ok(WireMessage::OpenShuffleMux)) {
+            return;
+        }
+        write_frame(&mut p, &WireMessage::OpenShuffleMuxAck).unwrap();
+        while let Ok(msg) = read_frame(&mut p) {
+            let reply = match msg {
+                WireMessage::MuxStreamOpen { stream, .. } => WireMessage::MuxGrantCredit {
+                    stream,
+                    credit_bytes: (4 * cost) as u64,
+                    acked_seq: 0,
+                },
+                WireMessage::MuxShuffleChunk {
+                    stream, sequence, ..
+                } => {
+                    let _ = received.send(sequence);
+                    if sequence != 1 || !decision.recv_timeout(TEST_STEP).unwrap_or(false) {
+                        continue;
+                    }
+                    WireMessage::MuxGrantCredit {
+                        stream,
+                        credit_bytes: cost as u64,
+                        acked_seq: 1,
+                    }
+                }
+                WireMessage::MuxPing => WireMessage::MuxPong,
+                _ => continue,
+            };
+            if write_frame(&mut p, &reply).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, frames, acknowledge)
+}
+
+/// Sends two frames `gap` apart on a stream that waits `liveness` for acknowledgements, and
+/// acknowledges the first at `ack_after` from the first send, if given. Returns how long after
+/// the first and the second send the stream failed.
+fn staggered_expiry(
+    liveness: Duration,
+    gap: Duration,
+    ack_after: Option<Duration>,
+) -> (Duration, Duration) {
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let cost = frame.bytes.len() + size_of::<Vec<u8>>();
+    let (addr, frames, acknowledge) = staggered_peer(cost);
+    let stream = MuxStream::open_with_liveness(&addr, key(91), 1 << 20, liveness).unwrap();
+    let first = Instant::now();
+    assert!(stream.offer(&frame).unwrap());
+    assert_eq!(frames.recv_timeout(TEST_STEP).unwrap(), 0);
+    until(|| first.elapsed() >= gap);
+    let second = Instant::now();
+    assert!(stream.offer(&frame).unwrap());
+    assert_eq!(frames.recv_timeout(TEST_STEP).unwrap(), 1);
+    if let Some(ack_after) = ack_after {
+        until(|| first.elapsed() >= ack_after);
+        acknowledge.send(true).unwrap();
+    } else {
+        acknowledge.send(false).unwrap();
+    }
+    until(|| stream.outstanding().is_err());
+    let failed = (first.elapsed(), second.elapsed());
+    let error = stream.outstanding().unwrap_err();
+    assert!(error.message.contains("did not acknowledge"), "{error:?}");
+    drop((stream, frame));
+    until(|| pool.reserved_bytes() == 0);
+    failed
+}
+
+#[test]
+fn the_oldest_unacknowledged_frame_bounds_a_stream_wait() {
+    let liveness = Duration::from_millis(1500);
+    // The first frame is never acknowledged: a second frame sent later does not extend it.
+    let (since_first, _) = staggered_expiry(liveness, Duration::from_millis(700), None);
+    assert!(since_first >= liveness, "{since_first:?}");
+    assert!(
+        since_first < Duration::from_millis(1900),
+        "the newer frame extended the wait: {since_first:?}"
+    );
+    // The first frame is acknowledged late: the second frame's own send time bounds the
+    // rest, not the acknowledgement.
+    let ack_after = Duration::from_millis(900);
+    let (since_first, since_second) =
+        staggered_expiry(liveness, Duration::from_millis(400), Some(ack_after));
+    assert!(since_second >= liveness, "{since_second:?}");
+    assert!(
+        since_first < ack_after + liveness - Duration::from_millis(200),
+        "the acknowledgement extended the wait: {since_first:?}"
+    );
+}
+
+#[test]
+fn an_answered_heartbeat_does_not_fail_a_write_waiting_for_admission() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host = host.enter();
+    let scheduler = goose_vector::io_scheduler::HostIoScheduler::current();
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let cost = frame.bytes.len() + size_of::<Vec<u8>>();
+    let (addr, acked, _) = counting_peer(cost, key(0));
+    let liveness = Duration::from_millis(600);
+    let opened = Instant::now();
+    let sibling = MuxStream::open_with_liveness(&addr, key(92), 1 << 20, liveness).unwrap();
+    let waiting = MuxStream::open(&addr, key(93), 1, 1 << 20).unwrap();
+    assert!(sibling.offer(&frame).unwrap());
+    until(|| acked.load(Ordering::Relaxed) == 1);
+    // Past the probe interval, the next queued frame first sends a heartbeat, which the
+    // peer answers at once, and then waits for admission well past that heartbeat's
+    // reply deadline.
+    until(|| opened.elapsed() >= Duration::from_millis(2100));
+    let held = hold_send_admission(&scheduler);
+    assert!(waiting.offer(&frame).unwrap());
+    until(|| scheduler.network.statistics().queued == 1);
+    // The waiting frame's stream expires alone; the answered heartbeat does not fail the
+    // connection.
+    until(|| waiting.outstanding().is_err());
+    let error = waiting.outstanding().unwrap_err();
+    assert!(!error.message.contains("heartbeat"), "{error:?}");
+    drop(held);
+    assert!(sibling.offer(&frame).unwrap());
+    until(|| acked.load(Ordering::Relaxed) == 2);
+    until(|| !sibling.outstanding().unwrap());
+    drop((waiting, sibling, frame));
+    until(|| pool.reserved_bytes() == 0);
+}
+
+#[test]
+fn cancelling_a_job_frees_a_mux_receiver_waiting_for_its_admission() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
+    host.set_extension(scheduler.clone());
+    let _host = host.enter();
+    let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let addr = worker.addr();
+    let inbox = &worker.state.inbox;
+    for job in [61, 62] {
+        inbox.open(job);
+    }
+    let pool = MemoryPool::new(1 << 20);
+    let frame = Frame::for_test(0, vec![7; 256], &pool);
+    let tenant = goose_ir::TenantTag::default();
+    let held = scheduler.network_receive.try_acquire(&tenant, 1).unwrap();
+    let stalled = MuxStream::open(&addr, key(61), 1, 1 << 20).unwrap();
+    assert!(stalled.offer(&frame).unwrap());
+    // The receiver waits to admit the frame's body.
+    until(|| scheduler.network_receive.statistics().queued == 1);
+    assert!(matches!(
+        send_rpc_typed(&addr, &WireMessage::CancelJob { job_id: 61 }).unwrap(),
+        WireMessage::Ack
+    ));
+    // Cancelling the job ends that wait while admission is still held, and fails only the
+    // job's stream.
+    until(|| scheduler.network_receive.statistics().queued == 0);
+    until(|| stalled.outstanding().is_err());
+    drop(held);
+    let next = MuxStream::open(&addr, key(62), 1, 1 << 20).unwrap();
+    assert!(next.offer(&frame).unwrap());
+    until(|| next.finish().unwrap());
+    assert_eq!(inbox.drain_exchange_wire_chunks(62, 19).unwrap().len(), 1);
+    drop((stalled, next, frame));
+    inbox.clear(62).unwrap();
+    until(|| pool.reserved_bytes() == 0 && worker.state.memory.reserved_bytes() == 0);
+    assert_eq!(scheduler.network_receive.available(), 1);
 }

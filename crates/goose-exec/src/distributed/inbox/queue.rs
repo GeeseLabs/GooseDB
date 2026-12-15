@@ -163,6 +163,17 @@ impl ReadyBatch {
 }
 
 impl Entry {
+    /// About how many wire bytes draining this entry produces.
+    pub(super) fn estimated_wire_bytes(&self) -> usize {
+        match self {
+            Self::Hot(hot) => match hot.chunk.as_ref() {
+                HotChunk::LocalBatch(batch) => batch.approx_memory_bytes(),
+                HotChunk::WireBytes(bytes) => bytes.wire_len(),
+            },
+            Self::Cold(slot) => slot.get().map_or(0, Record::estimated_wire_bytes),
+        }
+    }
+
     pub(super) fn ready(&self) -> bool {
         !matches!(self, Self::Cold(slot) if slot.get().is_none())
     }
@@ -321,6 +332,8 @@ pub(super) struct ExchangeQueue {
     pub(super) finished_producers: BTreeSet<u16>,
     pub(super) credit_window_bytes: usize,
     pub(super) consumer_closed: bool,
+    /// Set when a producer stopped before finishing its stream; consumers fail with it.
+    pub(super) failed: Option<ExecError>,
 }
 
 impl ExchangeQueue {
@@ -363,12 +376,19 @@ pub(super) struct Job {
     pub(super) scan_charge: Option<goose_vector::RemoteScanCharge>,
     pub(super) active_stages: usize,
     pub(super) cancelled: Arc<AtomicBool>,
+    /// The query deadline that this job's stages carry, which also bounds its shuffle
+    /// transfers; `None` until a stage records it. A recovery attempt's own shorter deadline
+    /// never replaces it.
+    pub(super) deadline: Option<goose_vector::QueryDeadline>,
     pub(super) spill_runtime: Option<Arc<dyn SpillRuntime>>,
     // Shared by every stage of this job on the worker, including overlapped ones.
     pub(super) spill_arbiter: Option<Arc<SpillArbiter>>,
     pub(super) stage_pools: Vec<std::sync::Weak<crate::memory_pool::MemoryPool>>,
     pub(super) stage_spills: Vec<std::sync::Weak<dyn SpillRuntime>>,
     pub(super) exchanges: HashMap<u64, ExchangeQueue>,
+    /// Exchanges that AQE drains page by page, as they were when their first page was taken.
+    /// Chunks restored into the same exchange meanwhile queue in `exchanges`, apart from these.
+    pub(super) draining: HashMap<u64, VecDeque<(u16, Entry)>>,
 }
 
 impl Job {
@@ -385,11 +405,13 @@ impl Job {
             ),
             scan_charge: None,
             cancelled,
+            deadline: None,
             spill_runtime,
             spill_arbiter: None,
             stage_pools: Vec::new(),
             stage_spills: Vec::new(),
             exchanges: HashMap::new(),
+            draining: HashMap::new(),
         }
     }
 }

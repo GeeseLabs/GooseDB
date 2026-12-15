@@ -28,8 +28,14 @@ use crate::IoGlobalContext;
 use crate::io_scheduler::WeightedIoLimiter;
 use crate::io_scheduler::WeightedIoPermit;
 
+/// The admission queue of a local device. Spill files also hold the device's reserved spill
+/// slots. Under an entered interrupt scope, a queued wait stops when the scope is
+/// interrupted.
 #[derive(Clone)]
-pub(crate) struct Device(Arc<WeightedIoLimiter>);
+pub(crate) struct Device {
+    shared: Arc<WeightedIoLimiter>,
+    spill: Option<Arc<WeightedIoLimiter>>,
+}
 
 impl std::fmt::Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -38,7 +44,7 @@ impl std::fmt::Debug for Device {
 }
 
 impl Device {
-    pub(crate) fn for_file(metadata: &Metadata) -> Self {
+    fn id(metadata: &Metadata) -> u64 {
         #[cfg(unix)]
         let id = std::os::unix::fs::MetadataExt::dev(metadata);
         #[cfg(not(unix))]
@@ -46,7 +52,25 @@ impl Device {
             let _ = metadata;
             0
         };
-        Self(IoGlobalContext::current().devices.disk(id))
+        id
+    }
+
+    pub(crate) fn for_file(metadata: &Metadata) -> Self {
+        Self {
+            shared: IoGlobalContext::current().devices.disk(Self::id(metadata)),
+            spill: None,
+        }
+    }
+
+    /// A spill file's device. Its I/O takes a shared slot when one is free and otherwise
+    /// waits for a slot reserved for spill, so other traffic cannot stall it.
+    pub(crate) fn for_spill_file(metadata: &Metadata) -> Self {
+        let devices = &IoGlobalContext::current().devices;
+        let id = Self::id(metadata);
+        Self {
+            shared: devices.disk(id),
+            spill: Some(devices.spill_reserve(id)),
+        }
     }
 
     pub(crate) fn for_parent(path: &std::path::Path) -> io::Result<Self> {
@@ -61,26 +85,50 @@ impl Device {
         bytes: u64,
     ) -> exn::Result<WeightedIoPermit<'_>, IoError> {
         crate::object_store::before_deadline(crate::object_store::io_deadline(), async {
-            Ok(self.0.acquire(&TenantTag::current(), bytes).await)
+            Ok(self.shared.acquire(&TenantTag::current(), bytes).await)
         })
         .await
     }
     pub(crate) fn acquire(&self, bytes: usize) -> exn::Result<WeightedIoPermit<'_>, IoError> {
+        let tenant = TenantTag::current();
+        if let Some(reserve) = &self.spill {
+            if let Some(permit) = self.shared.try_acquire(&tenant, bytes as u64) {
+                return Ok(permit);
+            }
+            return Self::wait(reserve, &tenant, bytes);
+        }
+        Self::wait(&self.shared, &tenant, bytes)
+    }
+
+    fn wait<'a>(
+        queue: &'a WeightedIoLimiter,
+        tenant: &TenantTag,
+        bytes: usize,
+    ) -> exn::Result<WeightedIoPermit<'a>, IoError> {
         let deadline = crate::object_store::io_deadline();
-        self.0
-            .acquire_blocking(&TenantTag::current(), bytes as u64, deadline)
+        if goose_vector::io_scheduler::interruptible() {
+            queue.acquire_blocking_interruptible(
+                tenant,
+                bytes as u64,
+                deadline,
+                goose_vector::io_scheduler::INTERRUPT_POLL,
+                goose_vector::io_scheduler::interrupted,
+            )
+        } else {
+            queue.acquire_blocking(tenant, bytes as u64, deadline)
+        }
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn try_acquire_speculative_owned(
         &self,
         bytes: usize,
     ) -> Option<WeightedIoPermit<'static>> {
-        self.0
+        self.shared
             .try_acquire_speculative_owned(&TenantTag::current(), bytes as u64)
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn try_acquire_owned(&self, bytes: usize) -> Option<WeightedIoPermit<'static>> {
-        self.0
+        self.shared
             .try_acquire_owned(&TenantTag::current(), bytes as u64)
     }
     #[cfg(target_os = "linux")]
@@ -89,7 +137,7 @@ impl Device {
         bytes: usize,
     ) -> exn::Result<WeightedIoPermit<'static>, IoError> {
         let deadline = crate::object_store::io_deadline();
-        self.0
+        self.shared
             .acquire_blocking_owned(&TenantTag::current(), bytes as u64, deadline)
     }
 }
@@ -256,6 +304,12 @@ impl AdmittedFile {
         let device = Device::for_file(&file.metadata()?);
         Ok(Self { file, device })
     }
+
+    /// A spill file, whose I/O may use the device's reserved spill slots.
+    pub(crate) fn new_spill(file: File) -> io::Result<Self> {
+        let device = Device::for_spill_file(&file.metadata()?);
+        Ok(Self { file, device })
+    }
 }
 
 impl Write for AdmittedFile {
@@ -396,13 +450,23 @@ mod tests {
         let failed_path = another.file_path().to_owned();
         let tag = TenantTag::new("disk", 100).unwrap();
         let _tenant = tag.enter();
+        let spill_device = Device::for_spill_file(&std::fs::metadata(&source).unwrap());
+        let reserve = spill_device.spill.clone().unwrap();
         {
             let _occupied = device.acquire(1).unwrap();
+            {
+                let _deadline = QueryDeadline::after_ms(Some(25)).enter();
+                assert_eq!(
+                    reader.read_exact_at(0, &mut [0; 1]).unwrap_err().code,
+                    ErrorCode::Cancelled
+                );
+            }
+            // Spill I/O keeps going on the reserved spill slots while other traffic holds
+            // every shared slot of the device.
+            assert_eq!(run.read_batch(0).unwrap().num_rows, 3);
+            // With the reserve full too, spill I/O waits like any other.
+            let _reserved: Vec<_> = std::iter::from_fn(|| reserve.try_acquire(&tag, 1)).collect();
             let _deadline = QueryDeadline::after_ms(Some(25)).enter();
-            assert_eq!(
-                reader.read_exact_at(0, &mut [0; 1]).unwrap_err().code,
-                ErrorCode::Cancelled
-            );
             assert_eq!(run.read_batch(0).unwrap_err().code, ErrorCode::Cancelled);
             assert_eq!(
                 another.finish_disk().err().unwrap().code,
@@ -414,7 +478,78 @@ mod tests {
         let mut buf = [0; 5];
         reader.read_exact_at(0, &mut buf).unwrap();
         assert_eq!(&buf, b"input");
-        assert!(device.0.snapshot().iter().all(|s| s.active_refs == 0));
+        assert!(device.shared.snapshot().iter().all(|s| s.active_refs == 0));
+        assert!(reserve.snapshot().iter().all(|s| s.active_refs == 0));
+        drop(run);
+        drop(runtime);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_queued_spill_read_stops_when_its_scope_is_interrupted() {
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let io = Arc::new(IoGlobalContext::default().with_local_io_concurrency(1));
+        host.set_extension(io);
+        let _host = host.enter();
+        let path = std::env::temp_dir().join(crate::new_run_id());
+        std::fs::create_dir(&path).unwrap();
+        let runtime = crate::DiskSpillRuntime::new(&path);
+        let mut writer = runtime.create_disk_spill_file("interrupt").unwrap();
+        let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+            "n",
+            goose_ir::DataType::Int64,
+            false,
+        )]));
+        let batch = goose_vector::RowVector::new(
+            schema,
+            vec![Arc::new(goose_vector::Vector::new_constant(
+                goose_ir::ScalarValue::Int64(7),
+                3,
+            ))],
+        )
+        .unwrap();
+        writer.write_batch(&batch).unwrap();
+        let run = writer.finish_disk().unwrap();
+        let device = Device::for_spill_file(&std::fs::metadata(&path).unwrap());
+        let reserve = device.spill.clone().unwrap();
+        let tenant = TenantTag::default();
+        // Every shared and reserved slot is held, and nothing bounds the wait but the scope.
+        let shared: Vec<_> = std::iter::from_fn(|| device.shared.try_acquire(&tenant, 1)).collect();
+        let reserved: Vec<_> = std::iter::from_fn(|| reserve.try_acquire(&tenant, 1)).collect();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        /// Interrupts the reader and frees the slots when the test ends or fails, so the
+        /// scope can always join the reader.
+        struct Release<T>(Arc<std::sync::atomic::AtomicBool>, Option<T>);
+        impl<T> Drop for Release<T> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+                self.1.take();
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let release = Release(Arc::clone(&stop), Some((shared, reserved)));
+            let host = host.clone();
+            let (run, flag) = (&run, Arc::clone(&stop));
+            scope.spawn(move || {
+                let _host = host.enter();
+                let _scope = goose_vector::io_scheduler::InterruptScope::enter(&[&flag]);
+                let _ = tx.send(run.read_batch(0).map(|batch| batch.num_rows));
+            });
+            let until = fastant::Instant::now() + std::time::Duration::from_secs(30);
+            while reserve.statistics().queued == 0 {
+                assert!(fastant::Instant::now() < until, "the read never queued");
+                std::thread::yield_now();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            let read = rx.recv_timeout(std::time::Duration::from_secs(30));
+            drop(release);
+            let error = read
+                .expect("an interrupted spill read must stop waiting")
+                .expect_err("the read was interrupted");
+            assert_eq!(error.code, ErrorCode::Cancelled);
+        });
+        assert_eq!(run.read_batch(0).unwrap().num_rows, 3);
         drop(run);
         drop(runtime);
         std::fs::remove_dir_all(path).unwrap();

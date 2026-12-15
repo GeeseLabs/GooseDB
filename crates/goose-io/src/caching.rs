@@ -63,6 +63,37 @@ mod origins;
 mod refill;
 mod suffix;
 
+/// cache2 packs a Region id into 20 bits of every index location.
+const MAX_CACHE_REGIONS: u64 = 1 << 20;
+/// cache2 packs Region offsets as 20 bits of 32-byte units, so a Region holds at most 32 MiB.
+const MAX_REGION_BYTES: u64 = 32 << 20;
+/// Sizing target, not a limit: larger caches grow their Regions instead of their Region
+/// count until Regions reach [`MAX_REGION_BYTES`]. cache2 charges managed memory and recovery
+/// metadata per Region, and a larger Region is a longer sequential write.
+const TARGET_CACHE_REGIONS: u64 = 1 << 16;
+/// The metadata tier holds footers and indexes, a small fraction of the scanned bytes.
+const MAX_HOT_DISK_BYTES: u64 = 16 << 30;
+const MIN_HOT_DISK_BYTES: u64 = 3 << 20;
+/// Host threads served by each append shard, and the most shards a tier uses.
+const THREADS_PER_APPEND_SHARD: usize = 16;
+const MAX_APPEND_SHARDS: u32 = 8;
+/// Each append shard keeps an Active Region. Leave most Regions available for eviction.
+const REGIONS_PER_APPEND_SHARD: u64 = 8;
+/// Background fill pacing for each append shard.
+const FILL_BYTES_PER_SECOND_PER_SHARD: u64 = 1 << 30;
+const FILL_RECORDS_PER_SECOND_PER_SHARD: u32 = 100_000;
+
+/// The preferred Region size for `disk_bytes`: the smallest power of two of at least two
+/// blocks and 1 MiB that keeps the Region count at or below [`TARGET_CACHE_REGIONS`], or
+/// [`MAX_REGION_BYTES`] for larger budgets.
+fn region_bytes(disk_bytes: u64, block: u64) -> u64 {
+    let mut region = (block * 2).max(1 << 20);
+    while region < MAX_REGION_BYTES && disk_bytes / region > TARGET_CACHE_REGIONS {
+        region *= 2;
+    }
+    region
+}
+
 fn is_transient_cache_error(kind: CacheErrorKind) -> bool {
     matches!(
         kind,
@@ -155,13 +186,17 @@ impl CacheSettings {
     }
 
     fn configs(&self) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
+        self.configs_for(goose_ir::GlobalContext::current().available_parallelism())
+    }
+
+    fn configs_for(&self, parallelism: usize) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
         // cache2 promotes successful L2 reads. Isolate scan pages in a zero-L1 cache
         // so even reused small blocks and EOF tails cannot evict hot metadata.
         let overhead = self
             .cache_memory_bytes
             .checked_sub(self.cache_l1_bytes)
             .ok_or_else(|| IoError::transport("L1 exceeds memory budget"))?;
-        let hot_disk = (self.cache_disk_bytes / 8).max(3 << 20);
+        let hot_disk = (self.cache_disk_bytes / 8).clamp(MIN_HOT_DISK_BYTES, MAX_HOT_DISK_BYTES);
         let hot_page = self.cache_block_bytes.min(128 << 10);
         let hot = Self {
             cache_block_bytes: hot_page,
@@ -179,19 +214,39 @@ impl CacheSettings {
             ..self.clone()
         };
         Ok((
-            hot.config(Duration::from_millis(200))?,
-            scan.config(Duration::from_secs(1))?,
+            hot.config(Duration::from_millis(200), parallelism)?,
+            scan.config(Duration::from_secs(1), parallelism)?,
         ))
     }
-    fn config(&self, read_wait: Duration) -> exn::Result<CacheConfig, IoError> {
+    /// Builds the tier with the Region size from [`region_bytes`]. Each append shard holds
+    /// two Region buffers and each reclaimer one, so when that topology does not fit the
+    /// memory budget, smaller Regions are tried down to two blocks, below the preferred
+    /// 1 MiB minimum.
+    fn config(&self, read_wait: Duration, parallelism: usize) -> exn::Result<CacheConfig, IoError> {
         let block = self.cache_block_bytes;
         if !block.is_power_of_two() || !(4096..=(16 << 20)).contains(&block) {
             return Err(exn::Exn::new(IoError::transport(
                 "Cache block size must be a power of two between 4 KiB and 16 MiB",
             )));
         }
-        let region = (block as u64 * 2).max(1 << 20);
-        let regions = self.cache_disk_bytes / region;
+        let smallest = block as u64 * 2;
+        let mut region = region_bytes(self.cache_disk_bytes, block as u64);
+        loop {
+            match self.config_with_region(read_wait, parallelism, region) {
+                Err(_) if region > smallest => region /= 2,
+                result => return result,
+            }
+        }
+    }
+
+    fn config_with_region(
+        &self,
+        read_wait: Duration,
+        parallelism: usize,
+        region: u64,
+    ) -> exn::Result<CacheConfig, IoError> {
+        let block = self.cache_block_bytes;
+        let regions = (self.cache_disk_bytes / region).min(MAX_CACHE_REGIONS);
         if regions < 3 {
             return Err(exn::Exn::new(IoError::transport(
                 "Disk budget cannot hold two cache regions and a recovery image",
@@ -224,7 +279,17 @@ impl CacheSettings {
         let mut runtime = RuntimeOptions::default();
         runtime.managed_memory_limit_bytes = self.cache_memory_bytes;
         runtime.l1_capacity_bytes = self.cache_l1_bytes;
-        runtime.append_shards = 1;
+        // Many-core hosts append through several shards, each with its own Active Region
+        // and writer, and read through more device workers.
+        let shard_room = u32::try_from(count / REGIONS_PER_APPEND_SHARD).unwrap_or(u32::MAX);
+        let mut shards = u32::try_from(parallelism / THREADS_PER_APPEND_SHARD)
+            .unwrap_or(MAX_APPEND_SHARDS)
+            .min(MAX_APPEND_SHARDS)
+            .min(shard_room)
+            .max(1);
+        let mut io = cache2::PosixIoOptions::default();
+        io.read_workers = (parallelism / 8).clamp(io.read_workers, 32);
+        io.write_workers = io.write_workers.max(shards as usize);
         // Each shard must be able to admit a whole metadata block plus its key.
         runtime.l1_shards = (self.cache_l1_bytes / (2 * block)).clamp(1, 32);
         // Wait for a resident L2 page when concurrent readers occupy the device.
@@ -233,21 +298,24 @@ impl CacheSettings {
             max_waiters: Some(1024),
         };
         runtime.l1_eviction_policy = L1EvictionPolicy::S3Fifo;
-        runtime.fill_control = FillControlOptions::Adaptive(FillLimits::new(1 << 30, 100000));
         runtime.stats.activity_counters = true;
-        // Reduce the number of cache worker stacks when the default topology
-        // would consume the tier's budget. Keep the full topology when it fits.
+        // Each append shard needs two Region buffers, and each worker a stack. Halve the
+        // shards, then the workers, until the topology fits the tier's memory budget.
         loop {
+            runtime.append_shards = shards;
+            runtime.io_engine = cache2::IoEngineOptions::Posix(io);
+            runtime.fill_control = FillControlOptions::Adaptive(FillLimits::new(
+                FILL_BYTES_PER_SECOND_PER_SHARD * u64::from(shards),
+                FILL_RECORDS_PER_SECOND_PER_SHARD * shards,
+            ));
             match CacheConfig::new(layout.clone(), runtime.clone()) {
                 Ok(config) => return Ok(config),
+                Err(_) if shards > 1 => shards = shards.div_ceil(2),
+                Err(_) if io.read_workers > 1 || io.write_workers > 1 => {
+                    io.read_workers = io.read_workers.div_ceil(2);
+                    io.write_workers = io.write_workers.div_ceil(2);
+                }
                 Err(error) => {
-                    if let cache2::IoEngineOptions::Posix(ref mut io) = runtime.io_engine
-                        && (io.read_workers > 1 || io.write_workers > 1)
-                    {
-                        io.read_workers = io.read_workers.div_ceil(2);
-                        io.write_workers = io.write_workers.div_ceil(2);
-                        continue;
-                    }
                     exn::bail!(IoError::transport(format!("Cache configuration: {error}")));
                 }
             }
@@ -835,7 +903,17 @@ impl CachingObjectStore {
         settings: &CacheSettings,
         inner: Arc<dyn ObjectStore>,
     ) -> exn::Result<Self, IoError> {
-        let (meta_config, data_config) = settings.configs()?;
+        Self::open_configured(dir, settings, settings.configs()?, inner)
+    }
+
+    /// Opens the tiers with configurations already derived from `settings`, so tests can
+    /// pick the host parallelism that shapes them.
+    fn open_configured(
+        dir: &Path,
+        settings: &CacheSettings,
+        (meta_config, data_config): (CacheConfig, CacheConfig),
+        inner: Arc<dyn ObjectStore>,
+    ) -> exn::Result<Self, IoError> {
         let refill_bytes = (data_config.runtime().managed_memory_limit_bytes / 4)
             .min(16 << 20)
             .max(settings.cache_block_bytes);

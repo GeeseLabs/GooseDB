@@ -143,6 +143,10 @@ impl ConsumingInboxStream {
                     && !ex.consumer_closed
                     && ex.finished_producers.len() < usize::from(ex.expected_producers)
                 {
+                    // A producer that stopped early will never finish; fail instead of waiting.
+                    if let Some(error) = &ex.failed {
+                        exn::bail!(error.clone());
+                    }
                     if self.in_flight_decodes.load(Ordering::Acquire) == 0
                         && ex.input_peer.is_some()
                         && ex.waiting_input.is_none()
