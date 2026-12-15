@@ -206,25 +206,6 @@ fn lakehouse(ctx: &mut SessionContext, root: &Path) {
 
 type Rows = Vec<Vec<ScalarValue>>;
 
-fn baseline(ctx: &SessionContext, sql: &str) -> Rows {
-    let bound = ctx
-        .query_logical_plan(sql)
-        .unwrap_or_else(|e| panic!("{sql}\n{e:?}"));
-    // No rewrite rules or join topology. Correlated expressions need lowering
-    // on the physical engine, so interpret those bound plans directly.
-    let plan = Optimizer::with_rules(vec![], 0).optimize(bound).unwrap();
-    if plan.any_expr(&mut Expr::contains_subquery) {
-        return eval_oracle(&plan, ctx).unwrap_or_else(|e| panic!("{sql}\n{e:?}"));
-    }
-    let physical = PhysicalPlanner::new(ctx.config(), ctx.catalog())
-        .plan(&plan)
-        .unwrap_or_else(|e| panic!("{sql}\n{e:?}"));
-    let (batches, _) = ctx
-        .execute_physical(&physical)
-        .unwrap_or_else(|e| panic!("{sql}\n{e:?}"));
-    concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap()
-}
-
 fn compare(
     local: &SessionContext,
     parallel: Option<&SessionContext>,
@@ -232,45 +213,103 @@ fn compare(
     sql: &str,
     ordered: bool,
     mut snapshot: Option<&mut String>,
-) {
-    let mut expected = baseline(local, sql);
-    if !ordered {
-        // Both physical plans can share the same set operator. Check its
-        // multiplicities independently, including NULL keys on either side.
-        let mut reference = eval_oracle(&local.query_logical_plan(sql).unwrap(), local).unwrap();
-        reference.sort();
-        expected.sort();
-        assert_eq!(expected, reference, "{id}\n{sql}");
-    }
-    for (workers, ctx) in [(1, Some(local)), (4, parallel)] {
-        let Some(ctx) = ctx else { continue };
-        let bound = ctx
-            .query_logical_plan(sql)
-            .unwrap_or_else(|e| panic!("{sql}\n{e:?}"));
-        let plan = ctx
-            .physical_query_plan(&bound)
-            .unwrap_or_else(|e| panic!("{sql}\n{e:?}"));
-        if workers > 1 {
-            verify_plan_layouts(&plan, workers, ctx.catalog()).unwrap();
-        }
-        let (batches, profile) = ctx
-            .execute_physical(&plan)
-            .unwrap_or_else(|e| panic!("{id} w={workers}\n{sql}\n{}\n{e:?}", plan.display_tree()));
-        let mut rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap();
+) -> Rows {
+    let case = format!("{id}\n{sql}");
+    let normalize = |mut rows: Rows| {
         if !ordered {
             rows.sort();
         }
+        rows
+    };
+    let bound = local.query_logical_plan(sql).expect(&case);
+    let raw = Optimizer::with_rules(vec![], 0)
+        .optimize(bound)
+        .expect(&case);
+    let expected = normalize(eval_oracle(&raw, local).expect(&case));
+
+    // The physical engine requires subquery lowering. All other cases also
+    // exercise the unoptimized physical operators against the interpreter.
+    if !raw.any_expr(&mut Expr::contains_subquery) {
+        let plan = PhysicalPlanner::new(local.config(), local.catalog())
+            .plan(&raw)
+            .expect(&case);
+        let (batches, _) = local.execute_physical(&plan).expect(&case);
+        let rows = concat_batches_to_rows(Arc::new(raw.schema()), &batches).expect(&case);
         assert_eq!(
-            rows,
+            normalize(rows),
             expected,
-            "{id} w={workers}\n{sql}\n{}",
+            "unoptimized {case}\n{}",
             plan.display_tree()
         );
+    }
+    for (workers, ctx) in [(1, Some(local)), (4, parallel)] {
+        let Some(ctx) = ctx else { continue };
+        let lane = format!("w={workers} {case}");
+        let plan = ctx.physical_query_plan(&raw).expect(&lane);
+        if workers > 1 {
+            verify_plan_layouts(&plan, workers, ctx.catalog()).expect(&lane);
+        }
+        let (batches, profile) = ctx
+            .execute_physical(&plan)
+            .unwrap_or_else(|e| panic!("{lane}\n{}\n{e:?}", plan.display_tree()));
+        let rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches).expect(&lane);
+        assert_eq!(normalize(rows), expected, "{lane}\n{}", plan.display_tree());
         if let Some(out) = snapshot.as_mut() {
-            assert!(!rows.is_empty(), "{id} w={workers}");
+            assert!(!expected.is_empty(), "{lane}");
             record_plan(out, id, workers, &plan.display_tree(), &profile);
         }
     }
+    expected
+}
+
+fn check_fixture_rows(id: &str, rows: &Rows) {
+    use ScalarValue::*;
+    let expected = match id {
+        "expanded" => vec![
+            vec![Int64(1), Int64(2)],
+            vec![Int64(1), Int64(2)],
+            vec![Int64(3), Int64(3)],
+        ],
+        "asof_boundary" => vec![
+            vec![Int64(2), Int64(-3)],
+            vec![Int64(3), Int64(1)],
+            vec![Int64(10), Int64(-3)],
+            vec![Int64(11), Int64(-3)],
+        ],
+        "pivot" => vec![
+            vec![Int64(1), Int64(9), Int64(-9)],
+            vec![Int64(2), Int64(0), Int64(-17)],
+            vec![Int64(3), Int64(-3), Int64(2)],
+        ],
+        "unpivot" => [
+            (1, 1, Some(-3)),
+            (2, 1, Some(-3)),
+            (3, 2, Some(0)),
+            (4, 3, Some(7)),
+            (5, 4, None),
+        ]
+        .into_iter()
+        .flat_map(|(i, k, v)| {
+            [
+                vec![Int64(i), Utf8("k".into()), Int64(k)],
+                vec![
+                    Int64(i),
+                    Utf8("v".into()),
+                    v.map_or(Null(DataType::Int64), Int64),
+                ],
+            ]
+        })
+        .collect(),
+        "empty_membership" => [1, 6, 9]
+            .into_iter()
+            .map(|i| vec![Int64(i), Boolean(false), Boolean(true)])
+            .collect(),
+        "shared_partitions" => (96..144)
+            .flat_map(|i| [vec![Int64(i)], vec![Int64(i)]])
+            .collect(),
+        _ => return,
+    };
+    assert_eq!(rows, &expected, "{id}");
 }
 
 fn record_plan(out: &mut String, id: &str, workers: usize, tree: &str, profile: &ExecutionProfile) {
@@ -290,6 +329,7 @@ fn record_plan(out: &mut String, id: &str, workers: usize, tree: &str, profile: 
     let groups = profile.aggregate_pruned_row_groups();
     match id {
         "row_groups" => assert_eq!((files, groups), (3, 13), "{id} w={workers}"),
+        "shared_partitions" => assert_eq!(files, 3, "{id} w={workers}"),
         "partitions" => assert_eq!(files, 6, "{id} w={workers}"),
         "manifests" => assert_eq!((files, groups), (3, 1), "{id} w={workers}"),
         "shared_accounts" => {
@@ -411,6 +451,9 @@ const ETL_CDC: &[(&str, &str)] = &[
     ("membership", "WITH base AS (SELECT c.id,c.k,a.geo FROM changes c LEFT JOIN accounts a ON c.k=a.k)
         SELECT id,geo,k IN (SELECT k FROM prior) AS seen,k NOT IN (SELECT k FROM prior) AS missing
         FROM base ORDER BY id"),
+    ("empty_membership", "SELECT id,k IN (SELECT k FROM prior WHERE id<0) AS seen,
+        k NOT IN (SELECT k FROM prior WHERE id<0) AS missing
+        FROM changes WHERE id=1 OR k IS NULL ORDER BY id"),
     ("correlated_membership", "WITH base AS (SELECT c.id,c.k,a.geo FROM changes c LEFT JOIN accounts a ON c.k=a.k)
         SELECT id,geo,k IN (SELECT k FROM prior p WHERE p.id%2=b.id%2) AS seen,
             k NOT IN (SELECT k FROM prior p WHERE p.id%2=b.id%2) AS missing
@@ -443,6 +486,13 @@ const LAKEHOUSE: &[(&str, &str)] = &[
     ("partitions", "WITH slices AS (SELECT id,year,month FROM history WHERE amount>=0
         UNION ALL SELECT id,year,month FROM history WHERE amount<0)
         SELECT id FROM slices WHERE year=2025 AND month=2 ORDER BY id"),
+    ("shared_partitions", "WITH p AS MATERIALIZED (
+        SELECT id FROM history WHERE year = 2025 AND month = 2
+    )
+    SELECT id FROM p
+    UNION ALL
+    SELECT id FROM p
+    ORDER BY id"),
     ("manifests", "WITH raw AS (SELECT id,account,amount FROM ledger),
         metrics AS (SELECT id,account,amount*2 AS score FROM raw),
         totals AS (SELECT account,SUM(score) AS metric FROM metrics
@@ -483,7 +533,11 @@ fn distinct_on_requires_explicit_window() {
     for session in [&ctx, &distributed(&ctx)] {
         let error = session.query_logical_plan(sql).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidSql);
-        assert!(error.to_string().contains("DISTINCT ON"), "{error}");
+        assert_eq!(
+            error.sql_error.as_ref().map(|e| e.message.as_str()),
+            Some("DISTINCT ON is not supported"),
+            "{error}"
+        );
     }
 }
 
@@ -501,14 +555,46 @@ fn ecosystem_plans() {
         .into_iter()
         .flatten()
     {
-        compare(&local, Some(&parallel), id, sql, true, Some(&mut plans));
+        let rows = compare(&local, Some(&parallel), id, sql, true, Some(&mut plans));
+        check_fixture_rows(id, &rows);
     }
-    for op in ["EXCEPT", "EXCEPT ALL", "INTERSECT", "INTERSECT ALL"] {
-        let sql = format!(
-            "SELECT k FROM (SELECT k,v FROM changes {op} SELECT k,v FROM prior) d
+    for (op, null_value) in [
+        ("EXCEPT", None),
+        ("EXCEPT ALL", None),
+        ("INTERSECT", Some(2)),
+        ("INTERSECT ALL", Some(2)),
+    ] {
+        let source = format!(
+            "FROM (SELECT k,v FROM changes {op} SELECT k,v FROM prior) d
             WHERE k IS NULL OR k<=4"
         );
-        compare(&local, Some(&parallel), op, &sql, false, Some(&mut plans));
+        compare(
+            &local,
+            Some(&parallel),
+            op,
+            &format!("SELECT k {source}"),
+            false,
+            Some(&mut plans),
+        );
+        let sql = format!("SELECT k,v {source}");
+        let rows = compare(
+            &local,
+            Some(&parallel),
+            &format!("{op} tuples"),
+            &sql,
+            false,
+            Some(&mut plans),
+        );
+        let null_keys: Rows = rows.into_iter().filter(|row| row[0].is_null()).collect();
+        let null = ScalarValue::Null(DataType::Int64);
+        assert_eq!(
+            null_keys,
+            [vec![
+                null.clone(),
+                null_value.map_or(null, ScalarValue::Int64)
+            ]],
+            "{sql}"
+        );
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/optimizer/ecosystem/ecosystem_plans.snap");
@@ -570,11 +656,7 @@ fn generated(i: usize) -> String {
     let depth = rng.gen_range(2, 5);
     let mut input = "pairs";
     if depth >= 3 {
-        write!(
-            sql,
-            ", selected AS (SELECT * FROM pairs WHERE x IS NULL OR x<>{cutoff})"
-        )
-        .unwrap();
+        sql = format!("{sql}, selected AS (SELECT * FROM pairs WHERE x IS NULL OR x<>{cutoff})");
         input = "selected";
     }
     if depth == 4 {
@@ -622,7 +704,7 @@ fn seeded_layers() {
     let mut queries = BTreeSet::new();
     for i in 0..160 {
         let sql = generated(i);
-        assert!(queries.insert(sql.clone()));
+        assert!(queries.insert(sql.clone()), "duplicate case {i}\n{sql}");
         // Rotate the distributed lane so each block of five exercises a
         // different join kind while keeping every input and final operator.
         let distributed = (i % 5 == (i / 5) % 5).then_some(&parallel);

@@ -449,6 +449,37 @@ SortExec: [id ASC NULLS LAST]
           ProjectExec
             MorselScanExec: prior projection=[k]
 
+=== empty_membership w=1 ===
+SortExec: [id ASC NULLS LAST]
+  ProjectExec
+    HashJoinExec (LeftMarkIn): on=[k = __subquery_2], build=right
+      HashJoinExec (LeftMarkIn): on=[k = __subquery_0], build=right
+        FilterExec
+          MorselScanExec: changes projection=[id, k], filters=[((id = 1) OR (k IS NULL))]
+        ProjectExec
+          FilterExec
+            MorselScanExec: prior projection=[id, k], filters=[(id < 0)]
+      ProjectExec
+        FilterExec
+          MorselScanExec: prior projection=[id, k], filters=[(id < 0)]
+
+=== empty_membership w=4 ===
+SortExec: [id ASC NULLS LAST]
+  ShuffleExchangeExec: Single
+    ProjectExec
+      HashJoinExec (LeftMarkIn): on=[k = __subquery_2], build=right
+        HashJoinExec (LeftMarkIn): on=[k = __subquery_0], build=right
+          FilterExec
+            MorselScanExec: changes projection=[id, k], filters=[((id = 1) OR (k IS NULL))]
+          ShuffleExchangeExec: Broadcast
+            ProjectExec
+              FilterExec
+                MorselScanExec: prior projection=[id, k], filters=[(id < 0)]
+        ShuffleExchangeExec: Broadcast
+          ProjectExec
+            FilterExec
+              MorselScanExec: prior projection=[id, k], filters=[(id < 0)]
+
 === correlated_membership w=1 ===
 SortExec: [id ASC NULLS LAST]
   ProjectExec
@@ -644,6 +675,27 @@ SortExec: [id ASC NULLS LAST]
       MorselScanExec: history projection=[id], filters=[(amount >= 0), (year = 2025), (month = 2)]
       MorselScanExec: history projection=[id], filters=[(amount < 0), (year = 2025), (month = 2)]
 
+=== shared_partitions w=1 ===
+WithCtesExec
+  SharedCteExec 1:
+    MorselScanExec: history projection=[id], filters=[(year = 2025), (month = 2)]
+  Body:
+    SortExec: [id ASC NULLS LAST]
+      UnionExec
+        CteRefExec 1
+        CteRefExec 1
+
+=== shared_partitions w=4 ===
+WithCtesExec
+  SharedCteExec 1:
+    MorselScanExec: history projection=[id], filters=[(year = 2025), (month = 2)]
+  Body:
+    SortExec: [id ASC NULLS LAST]
+      ShuffleExchangeExec: Single
+        UnionExec
+          CteRefExec 1
+          CteRefExec 1
+
 === manifests w=1 ===
 TopNExec: fetch=5, [metric DESC NULLS LAST, account ASC NULLS LAST]
   ProjectExec
@@ -797,6 +849,25 @@ ProjectExec
               ShuffleExchangeExec: Broadcast
                 MorselScanExec: prior projection=[k, v]
 
+=== EXCEPT tuples w=1 ===
+FilterExec
+  DistinctExec
+    ProjectExec
+      HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+        MorselScanExec: changes projection=[k, v]
+        MorselScanExec: prior projection=[k, v]
+
+=== EXCEPT tuples w=4 ===
+FilterExec
+  DistinctExec
+    ShuffleExchangeExec: Hash([k, v], 4)
+      DistinctExec
+        ProjectExec
+          HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+            MorselScanExec: changes projection=[k, v]
+            ShuffleExchangeExec: Broadcast
+              MorselScanExec: prior projection=[k, v]
+
 === EXCEPT ALL w=1 ===
 ProjectExec
   FilterExec
@@ -812,6 +883,20 @@ ProjectExec
         MorselScanExec: changes projection=[k, v]
       ShuffleExchangeExec: Hash([k, v], 4)
         MorselScanExec: prior projection=[k, v]
+
+=== EXCEPT ALL tuples w=1 ===
+FilterExec
+  ExceptExec (all=true)
+    MorselScanExec: changes projection=[k, v]
+    MorselScanExec: prior projection=[k, v]
+
+=== EXCEPT ALL tuples w=4 ===
+FilterExec
+  ExceptExec (all=true)
+    ShuffleExchangeExec: Hash([k, v], 4)
+      MorselScanExec: changes projection=[k, v]
+    ShuffleExchangeExec: Hash([k, v], 4)
+      MorselScanExec: prior projection=[k, v]
 
 === INTERSECT w=1 ===
 ProjectExec
@@ -834,6 +919,25 @@ ProjectExec
               ShuffleExchangeExec: Broadcast
                 MorselScanExec: prior projection=[k, v]
 
+=== INTERSECT tuples w=1 ===
+FilterExec
+  DistinctExec
+    ProjectExec
+      HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+        MorselScanExec: changes projection=[k, v]
+        MorselScanExec: prior projection=[k, v]
+
+=== INTERSECT tuples w=4 ===
+FilterExec
+  DistinctExec
+    ShuffleExchangeExec: Hash([k, v], 4)
+      DistinctExec
+        ProjectExec
+          HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+            MorselScanExec: changes projection=[k, v]
+            ShuffleExchangeExec: Broadcast
+              MorselScanExec: prior projection=[k, v]
+
 === INTERSECT ALL w=1 ===
 ProjectExec
   FilterExec
@@ -849,3 +953,17 @@ ProjectExec
         MorselScanExec: changes projection=[k, v]
       ShuffleExchangeExec: Hash([k, v], 4)
         MorselScanExec: prior projection=[k, v]
+
+=== INTERSECT ALL tuples w=1 ===
+FilterExec
+  IntersectExec (all=true)
+    MorselScanExec: changes projection=[k, v]
+    MorselScanExec: prior projection=[k, v]
+
+=== INTERSECT ALL tuples w=4 ===
+FilterExec
+  IntersectExec (all=true)
+    ShuffleExchangeExec: Hash([k, v], 4)
+      MorselScanExec: changes projection=[k, v]
+    ShuffleExchangeExec: Hash([k, v], 4)
+      MorselScanExec: prior projection=[k, v]
