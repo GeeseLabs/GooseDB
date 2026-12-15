@@ -549,6 +549,42 @@ fn prune_join_node_outputs(
         prune(right, &right_req, state);
         return;
     }
+    let old_ls_len = left.schema_ref().len();
+    let old_rs_len = right.schema_ref().len();
+    let (old_left_fields, old_right_fields): (Vec<Field>, Vec<Field>) = match join_type {
+        JoinType::RightSemi if schema.len() == old_rs_len => (Vec::new(), schema.fields.clone()),
+        JoinType::LeftSemi | JoinType::LeftAnti if schema.len() == old_ls_len => {
+            (schema.fields.clone(), Vec::new())
+        }
+        _ if schema.len() == old_ls_len + old_rs_len => {
+            let (l, r) = schema.fields.split_at(old_ls_len);
+            (l.to_vec(), r.to_vec())
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    let preserve_qualifier = |mut field: Field, i: usize, post_len: usize, old_side: &[Field]| {
+        if field.qualifier.is_none() && !old_side.is_empty() {
+            field.qualifier = if post_len == old_side.len() && old_side[i].name == field.name {
+                old_side[i].qualifier.clone()
+            } else if let Some(id) = field.id {
+                old_side
+                    .iter()
+                    .find(|f| f.id == Some(id))
+                    .and_then(|f| f.qualifier.clone())
+            } else {
+                let mut matches = old_side
+                    .iter()
+                    .filter(|f| f.name == field.name)
+                    .map(|f| &f.qualifier);
+                match matches.next() {
+                    Some(first) if matches.all(|q| q == first) => first.clone(),
+                    _ => None,
+                }
+            };
+        }
+        field
+    };
+
     let (left_req, right_req) = join_type.input_columns(
         (&left.schema_ref(), &right.schema_ref()),
         on,
@@ -567,7 +603,12 @@ fn prune_join_node_outputs(
         if r_idxs.is_empty() && !rs.fields.is_empty() {
             r_idxs.push(0);
         }
-        *schema = Schema::new(r_idxs.iter().map(|&i| rs.field(i).clone()).collect());
+        *schema = Schema::new(
+            r_idxs
+                .iter()
+                .map(|&i| preserve_qualifier(rs.field(i).clone(), i, rs.len(), &old_right_fields))
+                .collect(),
+        );
         *output_projection = Some((Vec::new(), r_idxs));
         return;
     }
@@ -583,8 +624,13 @@ fn prune_join_node_outputs(
     }
 
     let fields = join_type.output_columns(
-        l_idxs.iter().map(|&i| ls.field(i).clone()).collect(),
-        r_idxs.iter().map(|&i| rs.field(i).clone()),
+        l_idxs
+            .iter()
+            .map(|&i| preserve_qualifier(ls.field(i).clone(), i, ls.len(), &old_left_fields))
+            .collect(),
+        r_idxs
+            .iter()
+            .map(|&i| preserve_qualifier(rs.field(i).clone(), i, rs.len(), &old_right_fields)),
         |f| f.nullable = true,
     );
     *schema = Schema::new(fields);

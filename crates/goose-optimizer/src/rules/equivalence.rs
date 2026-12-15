@@ -1572,7 +1572,8 @@ fn substitute_constant_columns(
                     let in_schema = input.schema();
                     let mut changed = false;
                     for (expr, field) in exprs.iter_mut().zip(&schema.fields) {
-                        let res = transform_expr_up(expr.take(), &mut |e| {
+                        let orig = expr.take();
+                        let res = transform_expr_up(orig.clone(), &mut |e| {
                             if let Expr::Column { .. } = &e
                                 && let Some(slot) = super::bindings::slot(&e, &in_schema)
                                 && let Some(val) = in_consts.get(&slot)
@@ -1587,7 +1588,13 @@ fn substitute_constant_columns(
                             }
                             Ok(Transformed::no(e))
                         })?;
-                        if res.transformed {
+                        // Skip substitutions that alter the expression's inferred return type
+                        // (e.g. replacing a dynamic scale column in ROUND(decimal, n) with a
+                        // literal).
+                        if res.transformed
+                            && res.data.data_type(&in_schema).ok().as_ref()
+                                == Some(&field.data_type)
+                        {
                             changed = true;
                             *expr = if res.data.output_name() == field.name {
                                 res.data
@@ -1595,7 +1602,7 @@ fn substitute_constant_columns(
                                 res.data.alias(&field.name)
                             };
                         } else {
-                            *expr = res.data;
+                            *expr = orig;
                         }
                     }
                     Transformed {

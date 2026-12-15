@@ -2956,7 +2956,7 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
     // or a division-by-zero on a low-ranked row would be silently swallowed.
     let proj_schema = out_schema.merge(&Schema::new(vec![Field::new(
         "ratio",
-        DataType::Int64,
+        DataType::Float64,
         true,
     )]));
     let fallible_proj = L::Project {

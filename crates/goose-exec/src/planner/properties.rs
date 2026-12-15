@@ -752,6 +752,86 @@ pub(crate) fn distribution_from_children(
     }
 }
 
+/// Layout a unary operator needs from its input to complete its groups or
+/// partitions on one worker, whether a key subset suffices, and its name.
+pub(crate) fn input_layout_requirement(
+    plan: &P,
+    workers: usize,
+) -> Option<(Partitioning, bool, &'static str)> {
+    match plan {
+        // Distributed `Rollup` is sound when every Expand projection retains a
+        // non-empty common key prefix and its input is hash-partitioned by that
+        // prefix (or a subset). Full rollups containing grand-total rows require
+        // `Single`; `RollupPartial` feeds an ordinary `Final`.
+        P::HashAgg {
+            mode: HashAggMode::Rollup,
+            input,
+            group_exprs,
+            default_groups,
+            ..
+        } => {
+            let part = if default_groups.is_empty() {
+                if let P::Expand { projections, .. } = input.as_ref() {
+                    let common: Vec<Expr> = (0..group_exprs.len())
+                        .filter(|&i| {
+                            projections.first().is_some_and(|first| {
+                                matches!(first.get(i), Some(Expr::Column { .. }))
+                                    && projections.iter().all(|s| s.get(i) == first.get(i))
+                            })
+                        })
+                        .map(|i| group_exprs[i].clone())
+                        .collect();
+                    if common.is_empty() {
+                        Partitioning::Single
+                    } else {
+                        Partitioning::Hash(common, workers)
+                    }
+                } else {
+                    Partitioning::Single
+                }
+            } else {
+                Partitioning::Single
+            };
+            Some((part, default_groups.is_empty(), "Rollup"))
+        }
+        P::HashAgg {
+            mode: HashAggMode::Final,
+            group_exprs,
+            default_groups,
+            default_key_positions,
+            ..
+        } => Some((
+            hash_or_single_partitioning(group_exprs, default_key_positions, workers),
+            default_groups.is_empty(),
+            "Final aggregate",
+        )),
+        // The SQL binder groups windows with equal PARTITION BY and ORDER BY
+        // into one stage. The physical planner preserves that expression list.
+        // Pre-exchange local prefix pruning (`partial: true`) runs per-shard
+        // before the shuffle and is followed by a global co-located Window.
+        P::Window {
+            window_exprs,
+            partial: false,
+            ..
+        } => window_exprs.first().map(|w| {
+            (
+                hash_or_single_partitioning(&w.partition_by, &[], workers),
+                true,
+                "Window",
+            )
+        }),
+        P::Distinct {
+            input,
+            partial: false,
+        } => Some((
+            row_partitioning(&input.schema_ref(), workers),
+            true,
+            "Distinct",
+        )),
+        _ => None,
+    }
+}
+
 fn exchange(input: P, partitioning: Partitioning) -> P {
     P::Exchange {
         input: Box::new(input),

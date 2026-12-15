@@ -108,6 +108,11 @@ fn try_merge_projects(
             }
         })?
         .data;
+        // Refuse merges that change an expression's inferred return type (e.g. inlining a
+        // literal scale argument into ROUND(decimal, n)).
+        if oe.data_type(inner_schema).ok() != rewritten.data_type(base_schema).ok() {
+            return None;
+        }
         merged.push(if rewritten.output_name() != orig_name {
             rewritten.alias(orig_name)
         } else {
