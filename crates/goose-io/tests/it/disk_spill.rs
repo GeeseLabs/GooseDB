@@ -23,12 +23,15 @@ use std::sync::atomic::Ordering;
 use goose_io::DiskSpillRuntime;
 use goose_io::IoError;
 use goose_io::QuerySpillAccount;
+use goose_io::QuerySpillState;
 use goose_io::ReclaimOutcome;
+use goose_io::ShedOutcome;
 use goose_io::SpillCapacityPolicy;
 #[cfg(feature = "test-utils")]
 use goose_io::SpillFaultHook;
 use goose_io::SpillGovernor;
 use goose_io::SpillSpaceReclaimer;
+use goose_io::SpillTier;
 use goose_io::SpillVolumeProbe;
 use goose_io::SpillVolumeSnapshot;
 use goose_ir::DataType;
@@ -704,4 +707,164 @@ fn unlink_eio_retains_accounting_until_reconciliation() {
 
     drop(rt);
     assert_dir_empty_or_missing(&root);
+}
+
+#[test]
+fn heavy_vs_small_sheds_largest_reclaimable_victim_and_spares_others() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let probe = SyntheticVolumeProbe::new(301, 200 * GIB, 200 * GIB);
+    let gov = Arc::new(SpillGovernor::with_probe(
+        SpillCapacityPolicy::explicit(None, 20 * GIB),
+        probe,
+    ));
+    let path = Path::new("/virtual/spill/shed.gsf");
+
+    let q_heavy =
+        QuerySpillAccount::new_scoped("q-heavy", 1, None, Arc::new(AtomicBool::new(false)));
+    let q_mid = QuerySpillAccount::new_scoped("q-mid", 1, None, Arc::new(AtomicBool::new(false)));
+    let q_small =
+        QuerySpillAccount::new_scoped("q-small", 1, None, Arc::new(AtomicBool::new(false)));
+    gov.register_query(&q_small);
+    gov.register_query(&q_mid);
+    gov.register_query(&q_heavy);
+
+    gov.reserve(301, path, &q_heavy, 80 * GIB)
+        .unwrap()
+        .commit(80 * GIB);
+    gov.reserve(301, path, &q_mid, 15 * GIB)
+        .unwrap()
+        .commit(15 * GIB);
+    gov.reserve(301, path, &q_small, 5 * GIB)
+        .unwrap()
+        .commit(5 * GIB);
+
+    let outcome = gov.shed_heaviest_victim(SpillTier::Local, "local volume critical");
+    let ShedOutcome::Shed(victim) = outcome else {
+        panic!("expected ShedOutcome::Shed, got {outcome:?}");
+    };
+    assert_eq!(victim.query_id, "q-heavy");
+    assert_eq!(victim.generation, 1);
+    assert_eq!(victim.reclaimable_bytes, 80 * GIB);
+    assert_eq!(victim.error.code, ErrorCode::QuotaExceeded);
+    assert_eq!(q_heavy.state(), QuerySpillState::Shedding);
+    assert!(q_heavy.cancelled_flag().load(Ordering::Acquire));
+
+    // Victim's new allocations are frozen immediately.
+    let err = gov
+        .reserve(301, path, &q_heavy, 4096)
+        .err()
+        .expect("shed victim must reject new allocations");
+    assert_eq!(err.code, ErrorCode::QuotaExceeded);
+
+    // Smaller queries remain completely untouched and active.
+    assert_eq!(q_mid.state(), QuerySpillState::Running);
+    assert!(!q_mid.cancelled_flag().load(Ordering::Acquire));
+    assert_eq!(q_small.state(), QuerySpillState::Running);
+    assert!(!q_small.cancelled_flag().load(Ordering::Acquire));
+}
+
+#[test]
+fn simultaneous_quota_crossing_sheds_single_victim_once() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let probe = SyntheticVolumeProbe::new(302, 200 * GIB, 200 * GIB);
+    let gov = Arc::new(SpillGovernor::with_probe(
+        SpillCapacityPolicy::explicit(None, 20 * GIB),
+        probe,
+    ));
+    let path = Path::new("/virtual/spill/concurrent_shed.gsf");
+
+    let q1 = QuerySpillAccount::new_scoped("q-1", 7, None, Arc::new(AtomicBool::new(false)));
+    let q2 = QuerySpillAccount::new_scoped("q-2", 7, None, Arc::new(AtomicBool::new(false)));
+    gov.register_query(&q1);
+    gov.register_query(&q2);
+    gov.reserve(302, path, &q1, 40 * GIB)
+        .unwrap()
+        .commit(40 * GIB);
+    gov.reserve(302, path, &q2, 10 * GIB)
+        .unwrap()
+        .commit(10 * GIB);
+
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let g = Arc::clone(&gov);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            g.shed_heaviest_victim(SpillTier::Local, "simultaneous pressure")
+        }));
+    }
+    let outcomes: Vec<ShedOutcome> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let shed_count = outcomes
+        .iter()
+        .filter(|o| matches!(o, ShedOutcome::Shed(v) if v.query_id == "q-1"))
+        .count();
+    let already_count = outcomes
+        .iter()
+        .filter(|o| matches!(o, ShedOutcome::AlreadyShedding { query_id, .. } if query_id == "q-1"))
+        .count();
+    assert_eq!(shed_count, 1, "exactly one caller must shed q-1");
+    assert_eq!(
+        already_count, 2,
+        "concurrent callers must observe AlreadyShedding"
+    );
+    // Second query q-2 must NOT be cascaded while q-1 is shedding.
+    assert_eq!(q2.state(), QuerySpillState::Running);
+
+    // After q-1 drains and unregisters, a subsequent pressure event can select q-2.
+    gov.unregister_query(&q1);
+    match gov.shed_heaviest_victim(SpillTier::Local, "post-drain pressure") {
+        ShedOutcome::Shed(v) => assert_eq!(v.query_id, "q-2"),
+        other => panic!("expected q-2 after q-1 drained, got {other:?}"),
+    }
+}
+
+#[test]
+fn late_completion_after_cancel_and_tie_breaking_are_deterministic() {
+    const MIB: u64 = 1024 * 1024;
+    let probe = SyntheticVolumeProbe::new(303, 512 * MIB, 512 * MIB);
+    let gov = Arc::new(SpillGovernor::with_probe(
+        SpillCapacityPolicy::explicit(None, 16 * MIB),
+        probe,
+    ));
+    let path = Path::new("/virtual/spill/tie.gsf");
+
+    // Equal live bytes (10 MiB); q-b has higher pending bytes -> q-b selected first.
+    let q_a = QuerySpillAccount::new_scoped("q-a", 2, None, Arc::new(AtomicBool::new(false)));
+    let q_b = QuerySpillAccount::new_scoped("q-b", 2, None, Arc::new(AtomicBool::new(false)));
+    let q_c = QuerySpillAccount::new_scoped("q-c", 2, None, Arc::new(AtomicBool::new(false)));
+    gov.register_query(&q_c);
+    gov.register_query(&q_b);
+    gov.register_query(&q_a);
+
+    gov.reserve(303, path, &q_a, 10 * MIB)
+        .unwrap()
+        .commit(10 * MIB);
+    gov.reserve(303, path, &q_b, 10 * MIB)
+        .unwrap()
+        .commit(10 * MIB);
+    gov.reserve(303, path, &q_c, 10 * MIB)
+        .unwrap()
+        .commit(10 * MIB);
+    let _pending_b = gov.reserve(303, path, &q_b, 2 * MIB).unwrap();
+
+    match gov.shed_heaviest_victim(SpillTier::Local, "tie break pending") {
+        ShedOutcome::Shed(v) => assert_eq!(v.query_id, "q-b"),
+        other => panic!("expected q-b (higher pending), got {other:?}"),
+    }
+    // Generation fence rejects stale publication (gen 1 != gen 2) and shed account (gen 2).
+    assert_eq!(q_a.check_active(1).unwrap_err().code, ErrorCode::Cancelled);
+    assert!(q_a.check_active(2).is_ok());
+    assert_eq!(
+        q_b.check_active(2).unwrap_err().code,
+        ErrorCode::QuotaExceeded
+    );
+
+    // After q-b unregisters, q-a vs q-c tie on both live & pending -> lexicographically smaller q-a
+    // wins.
+    gov.unregister_query(&q_b);
+    match gov.shed_heaviest_victim(SpillTier::Local, "tie break id") {
+        ShedOutcome::Shed(v) => assert_eq!(v.query_id, "q-a"),
+        other => panic!("expected q-a (lexicographic tie-break), got {other:?}"),
+    }
 }

@@ -249,11 +249,24 @@ struct SortRunCursor {
     batch_bytes: usize,
 }
 
+fn try_resize_with_arbiter(
+    charge: &mut MemoryReservation,
+    target: usize,
+    check_cancelled: impl Fn() -> exn::Result<(), ExecError>,
+) -> exn::Result<(), ExecError> {
+    let arbiter = charge.pool().map(|p| Arc::clone(&p.spill_arbiter));
+    match arbiter {
+        Some(arbiter) => arbiter.retry(|| charge.try_resize(target), check_cancelled),
+        None => charge.try_resize(target),
+    }
+}
+
 impl SortRunCursor {
     fn open(
         reader: Box<dyn SpillFileReader>,
         compiled: &SortPrograms,
         charge: &mut MemoryReservation,
+        check_cancelled: impl Fn() -> exn::Result<(), ExecError>,
     ) -> exn::Result<Option<Self>, ExecError> {
         let mut cursor = Self {
             reader,
@@ -264,7 +277,7 @@ impl SortRunCursor {
             row_idx: 0,
             batch_bytes: 0,
         };
-        if cursor.load_next_batch(compiled, charge)? {
+        if cursor.load_next_batch(compiled, charge, check_cancelled)? {
             Ok(Some(cursor))
         } else {
             Ok(None)
@@ -275,15 +288,42 @@ impl SortRunCursor {
         &mut self,
         compiled: &SortPrograms,
         charge: &mut MemoryReservation,
+        check_cancelled: impl Fn() -> exn::Result<(), ExecError>,
     ) -> exn::Result<bool, ExecError> {
         while self.next_batch_idx < self.reader.num_batches() {
-            let batch = self
+            check_cancelled()?;
+            let batch_idx = self.next_batch_idx;
+            let before = charge.bytes();
+            // Pre-reserve the minimum working memory (decompressed slab + compressed scratch)
+            // BEFORE allocating/reading from disk so pinned memory fails fast or triggers
+            // sibling reclamation without overshooting the query memory pool.
+            let pre_reserve = self
                 .reader
-                .read_batch(self.next_batch_idx)
-                .map_err(ExecError::from_io)?;
+                .read_working_bytes(batch_idx)
+                .or_else(|| self.reader.decoded_batch_bytes(batch_idx))
+                .unwrap_or(0);
+            if pre_reserve > 0 {
+                try_resize_with_arbiter(
+                    charge,
+                    before.saturating_add(pre_reserve),
+                    &check_cancelled,
+                )?;
+            }
+            let batch = match self
+                .reader
+                .read_batch(batch_idx)
+                .map_err(ExecError::from_io)
+            {
+                Ok(batch) => batch,
+                Err(err) => {
+                    let _ = charge.try_resize(before);
+                    return Err(err);
+                }
+            };
             self.next_batch_idx += 1;
             let compact = batch.compact();
             if compact.num_rows == 0 {
+                let _ = charge.try_resize(before);
                 continue;
             }
             self.num_rows = compact.num_rows;
@@ -297,11 +337,29 @@ impl SortRunCursor {
                     }
                 });
             }
-            let before = charge.bytes();
-            charge.try_grow(self.batch_bytes)?;
+            if let Err(err) = try_resize_with_arbiter(
+                charge,
+                before.saturating_add(self.batch_bytes),
+                &check_cancelled,
+            ) {
+                self.flat_cols.clear();
+                self.num_rows = 0;
+                self.batch_bytes = 0;
+                let _ = charge.try_resize(before);
+                return Err(err);
+            }
             let live = charge.bytes();
-            self.key_cols = compiled.flat(&compact, 1, charge, live, seen)?;
-            self.batch_bytes = charge.bytes() - before;
+            self.key_cols = match compiled.flat(&compact, 1, charge, live, seen) {
+                Ok(keys) => keys,
+                Err(err) => {
+                    self.flat_cols.clear();
+                    self.num_rows = 0;
+                    self.batch_bytes = 0;
+                    let _ = charge.try_resize(before);
+                    return Err(err);
+                }
+            };
+            self.batch_bytes = charge.bytes().saturating_sub(before);
             self.row_idx = 0;
             return Ok(true);
         }
@@ -1094,7 +1152,9 @@ impl MergeCursor {
         let mut cursors = Vec::with_capacity(runs.len());
         for reader in runs {
             check_sort_cancelled(spec.cancelled, spec.parent_cancelled)?;
-            if let Some(cursor) = SortRunCursor::open(reader, &spec.compiled, &mut charge)? {
+            if let Some(cursor) = SortRunCursor::open(reader, &spec.compiled, &mut charge, || {
+                check_sort_cancelled(spec.cancelled, spec.parent_cancelled)
+            })? {
                 live = live.saturating_add(cursor.batch_bytes);
                 cursors.push(Some(cursor));
             }
@@ -1134,13 +1194,16 @@ impl MergeCursor {
             return Ok(None);
         }
         let mut builder = BatchRowBuilder::with_capacity(self.schema.clone(), self.batch_size);
-        self.charge
-            .try_resize(self.live.saturating_add(builder.allocated_bytes()))?;
+        try_resize_with_arbiter(
+            &mut self.charge,
+            self.live.saturating_add(builder.allocated_bytes()),
+            check,
+        )?;
         loop {
             if let Some(idx) = self.reload.take() {
                 check()?;
                 let cursor = self.cursors[idx].as_mut().expect("pending reader");
-                if cursor.load_next_batch(&self.compiled, &mut self.charge)? {
+                if cursor.load_next_batch(&self.compiled, &mut self.charge, check)? {
                     self.live = self.live.saturating_add(cursor.batch_bytes);
                 } else {
                     self.cursors[idx] = None;
@@ -1421,6 +1484,14 @@ impl SpillFileReader for RankedReader {
         Some(
             self.reader
                 .decoded_batch_bytes(idx)?
+                .saturating_add(self.batch_rows(idx)?.saturating_mul(8)),
+        )
+    }
+
+    fn read_working_bytes(&self, idx: usize) -> Option<usize> {
+        Some(
+            self.reader
+                .read_working_bytes(idx)?
                 .saturating_add(self.batch_rows(idx)?.saturating_mul(8)),
         )
     }

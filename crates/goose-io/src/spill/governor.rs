@@ -20,6 +20,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -209,11 +212,55 @@ impl SpillCapacityPolicy {
     }
 }
 
+/// Storage tier targeted during deterministic Tier 4 spill victim selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpillTier {
+    Local,
+    Remote,
+}
+
+/// Execution lifecycle state of a query spill account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuerySpillState {
+    Running,
+    Shedding,
+    Finished,
+}
+
+const QUERY_STATE_RUNNING: u8 = 0;
+const QUERY_STATE_SHEDDING: u8 = 1;
+const QUERY_STATE_FINISHED: u8 = 2;
+
+/// Details of the single victim query selected by [`SpillGovernor::shed_heaviest_victim`].
+#[derive(Debug, Clone)]
+pub struct ShedVictim {
+    pub query_id: String,
+    pub generation: u64,
+    pub reclaimable_bytes: u64,
+    pub error: IoError,
+}
+
+/// Outcome of a deterministic Tier 4 victim-selection request.
+#[derive(Debug, Clone)]
+pub enum ShedOutcome {
+    /// Atomically transitioned one query from `Running` to `Shedding`, cancelled it, and
+    /// latched its terminal spill error.
+    Shed(ShedVictim),
+    /// Another victim is already draining; wait for capacity reconciliation before shedding more.
+    AlreadyShedding { query_id: String, generation: u64 },
+    /// No active `Running` query holds reclaimable spill bytes on the constrained tier.
+    NoEligibleVictim,
+}
+
 /// Shared per-query spill ledger spanning local and remote runtimes for one query.
 #[derive(Debug)]
 pub struct QuerySpillAccount {
     query_id: String,
+    generation: u64,
     quota_bytes: Option<u64>,
+    state: AtomicU8,
+    cancelled: Arc<AtomicBool>,
+    terminal_error: Mutex<Option<IoError>>,
     local_live_bytes: AtomicU64,
     remote_live_bytes: AtomicU64,
     pending_bytes: AtomicU64,
@@ -223,9 +270,22 @@ pub struct QuerySpillAccount {
 
 impl QuerySpillAccount {
     pub fn new(query_id: impl Into<String>, quota_bytes: Option<u64>) -> Arc<Self> {
+        Self::new_scoped(query_id, 0, quota_bytes, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn new_scoped(
+        query_id: impl Into<String>,
+        generation: u64,
+        quota_bytes: Option<u64>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             query_id: query_id.into(),
+            generation,
             quota_bytes,
+            state: AtomicU8::new(QUERY_STATE_RUNNING),
+            cancelled,
+            terminal_error: Mutex::new(None),
             local_live_bytes: AtomicU64::new(0),
             remote_live_bytes: AtomicU64::new(0),
             pending_bytes: AtomicU64::new(0),
@@ -240,6 +300,79 @@ impl QuerySpillAccount {
 
     pub fn query_id(&self) -> &str {
         &self.query_id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn state(&self) -> QuerySpillState {
+        match self.state.load(Ordering::Acquire) {
+            QUERY_STATE_RUNNING => QuerySpillState::Running,
+            QUERY_STATE_SHEDDING => QuerySpillState::Shedding,
+            _ => QuerySpillState::Finished,
+        }
+    }
+
+    pub fn cancelled_flag(&self) -> &Arc<AtomicBool> {
+        &self.cancelled
+    }
+
+    pub fn terminal_error(&self) -> Option<IoError> {
+        self.terminal_error.lock().clone()
+    }
+
+    pub fn mark_finished(&self) {
+        self.state.store(QUERY_STATE_FINISHED, Ordering::Release);
+    }
+
+    /// Generation-fenced liveness check preventing late spill publications after cancellation
+    /// or replacement of a query generation.
+    pub fn check_active(&self, expected_generation: u64) -> exn::Result<(), IoError> {
+        if self.generation != expected_generation {
+            exn::bail!(IoError::new(
+                ErrorCode::Cancelled,
+                format!(
+                    "Spill publication rejected for query '{}': generation {} replaced by {}",
+                    self.query_id, expected_generation, self.generation
+                ),
+            ));
+        }
+        if let Some(err) = self.terminal_error() {
+            return Err(exn::Exn::new(err));
+        }
+        if self.state() != QuerySpillState::Running || self.cancelled.load(Ordering::Acquire) {
+            exn::bail!(IoError::new(
+                ErrorCode::Cancelled,
+                format!("Query '{}' is no longer active for spill", self.query_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_begin_shedding(&self, error: IoError) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                QUERY_STATE_RUNNING,
+                QUERY_STATE_SHEDDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        *self.terminal_error.lock() = Some(error);
+        self.cancelled.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn tier_live_bytes(&self, tier: SpillTier) -> u64 {
+        match tier {
+            SpillTier::Local => self.local_live_bytes(),
+            SpillTier::Remote => self.remote_live_bytes(),
+        }
     }
 
     pub fn quota_bytes(&self) -> Option<u64> {
@@ -274,6 +407,18 @@ impl QuerySpillAccount {
     }
 
     fn try_reserve_quota(&self, bytes: u64) -> exn::Result<(), IoError> {
+        if self.state() == QuerySpillState::Shedding {
+            let err = self.terminal_error().unwrap_or_else(|| {
+                IoError::new(
+                    ErrorCode::QuotaExceeded,
+                    format!(
+                        "Query '{}' was shed due to spill capacity exhaustion",
+                        self.query_id
+                    ),
+                )
+            });
+            return Err(exn::Exn::new(err));
+        }
         let Some(quota) = self.quota_bytes else {
             self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
             return Ok(());
@@ -467,6 +612,7 @@ struct GovernorState {
     devices: HashMap<u64, DeviceLedger>,
     warned_root_devices: HashSet<u64>,
     reclaimers: Vec<Arc<dyn SpillSpaceReclaimer>>,
+    queries: Vec<Weak<QuerySpillAccount>>,
 }
 
 /// Host-wide local spill capacity governor enforcing per-device reserve floors,
@@ -494,6 +640,7 @@ impl SpillGovernor {
                 devices: HashMap::new(),
                 warned_root_devices: HashSet::new(),
                 reclaimers: Vec::new(),
+                queries: Vec::new(),
             }),
             #[cfg(any(test, feature = "test-utils"))]
             fault_hook: Mutex::new(None),
@@ -514,6 +661,112 @@ impl SpillGovernor {
 
     pub fn register_reclaimer(&self, reclaimer: Arc<dyn SpillSpaceReclaimer>) {
         self.state.lock().reclaimers.push(reclaimer);
+    }
+
+    /// Registers an active query spill account for deterministic Tier 4 victim selection.
+    pub fn register_query(&self, account: &Arc<QuerySpillAccount>) {
+        let mut state = self.state.lock();
+        state.queries.retain(|weak| weak.strong_count() > 0);
+        if !state
+            .queries
+            .iter()
+            .any(|weak| weak.upgrade().is_some_and(|a| Arc::ptr_eq(&a, account)))
+        {
+            state.queries.push(Arc::downgrade(account));
+        }
+    }
+
+    /// Marks `account` finished and unregisters it from active victim selection.
+    pub fn unregister_query(&self, account: &Arc<QuerySpillAccount>) {
+        account.mark_finished();
+        let mut state = self.state.lock();
+        state.queries.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|existing| !Arc::ptr_eq(&existing, account))
+        });
+    }
+
+    /// Deterministically selects and sheds at most one active query holding the largest
+    /// reclaimable spill footprint on `tier` (tie-breaking by `pending_bytes`, then stable
+    /// `query_id`).
+    ///
+    /// If another query is already in `Shedding`, returns [`ShedOutcome::AlreadyShedding`] so
+    /// capacity is re-evaluated after that victim drains instead of cascading across healthy
+    /// queries.
+    pub fn shed_heaviest_victim(&self, tier: SpillTier, reason: &str) -> ShedOutcome {
+        let mut state = self.state.lock();
+        let mut live = Vec::new();
+        state.queries.retain(|weak| {
+            if let Some(account) = weak.upgrade()
+                && account.state() != QuerySpillState::Finished
+            {
+                live.push(account);
+                return true;
+            }
+            false
+        });
+
+        // Never cascade to a second victim while a prior victim is still shedding.
+        if let Some(shedding) = live
+            .iter()
+            .find(|account| account.state() == QuerySpillState::Shedding)
+        {
+            return ShedOutcome::AlreadyShedding {
+                query_id: shedding.query_id().to_owned(),
+                generation: shedding.generation(),
+            };
+        }
+
+        let mut candidates: Vec<(u64, u64, Arc<QuerySpillAccount>)> = live
+            .into_iter()
+            .filter(|account| account.state() == QuerySpillState::Running)
+            .filter_map(|account| {
+                let tier_bytes = account.tier_live_bytes(tier);
+                let pending = account.pending_bytes();
+                let reclaimable = tier_bytes.saturating_add(pending);
+                (reclaimable > 0).then_some((tier_bytes, pending, account))
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return ShedOutcome::NoEligibleVictim;
+        }
+
+        // Primary: largest live footprint on constrained tier; secondary: pending bytes;
+        // tertiary: lexicographically smallest query_id for deterministic tie-breaking.
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.query_id().cmp(b.2.query_id()))
+        });
+
+        let (tier_bytes, pending, victim) = candidates.remove(0);
+        let reclaimable = tier_bytes.saturating_add(pending);
+        let tier_name = match tier {
+            SpillTier::Local => "local",
+            SpillTier::Remote => "remote",
+        };
+        let error = IoError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "Query '{}' (gen {}) shed due to {tier_name} spill capacity exhaustion ({reclaimable} reclaimable bytes): {reason}",
+                victim.query_id(),
+                victim.generation()
+            ),
+        );
+        if victim.try_begin_shedding(error.clone()) {
+            ShedOutcome::Shed(ShedVictim {
+                query_id: victim.query_id().to_owned(),
+                generation: victim.generation(),
+                reclaimable_bytes: reclaimable,
+                error,
+            })
+        } else {
+            ShedOutcome::AlreadyShedding {
+                query_id: victim.query_id().to_owned(),
+                generation: victim.generation(),
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]

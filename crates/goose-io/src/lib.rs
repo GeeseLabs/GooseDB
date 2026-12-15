@@ -236,7 +236,10 @@ pub use sink::staging_dir_for_location;
 pub use spill::DiskSpillRuntime;
 pub use spill::governor::DeviceAccountingSnapshot;
 pub use spill::governor::QuerySpillAccount;
+pub use spill::governor::QuerySpillState;
 pub use spill::governor::ReclaimOutcome;
+pub use spill::governor::ShedOutcome;
+pub use spill::governor::ShedVictim;
 pub use spill::governor::SpillCapacityPolicy;
 pub use spill::governor::SpillExtentReservation;
 #[cfg(any(test, feature = "test-utils"))]
@@ -245,6 +248,7 @@ pub use spill::governor::SpillFaultHook;
 pub use spill::governor::SpillGovernor;
 pub use spill::governor::SpillPressureState;
 pub use spill::governor::SpillSpaceReclaimer;
+pub use spill::governor::SpillTier;
 pub use spill::object::ObjectStoreSpillRuntime;
 pub use spill::object::OpenDalSpillBackend;
 pub use spill::object::RemoteSpillBackend;
