@@ -219,7 +219,7 @@ fn read_rows(
     if let Some(bytes) = ctrl.principal.quota.max_memory_bytes {
         session.clamp_memory_limit(usize::try_from(bytes).unwrap_or(usize::MAX));
     }
-    let mut scan = TableScanSpec::new("discovery", source.schema().clone());
+    let mut scan = TableScanSpec::new("discovery", source.schema().with_global_ids());
     session.register_table(scan.table_name.clone(), source.clone());
     scan.projection = projection;
     scan.limit = Some(limit);
@@ -258,7 +258,7 @@ fn sample(
         let mut plan = LogicalPlan::Limit {
             input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                 name,
-                schema.clone(),
+                schema.with_global_ids(),
             ))),
             skip: 0,
             fetch: Some(limit),
