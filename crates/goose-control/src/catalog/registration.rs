@@ -21,6 +21,17 @@ use crate::catalog_refresh::parquet_location_stamps;
 use crate::catalog_refresh::parquet_paths;
 use crate::catalog_refresh::parquet_stamps;
 
+fn primary_location(locations: &[String]) -> String {
+    if locations.len() == 1 {
+        locations[0].clone()
+    } else {
+        locations[0]
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_owned())
+            .unwrap_or_else(|| locations[0].clone())
+    }
+}
+
 impl ControlCatalog {
     pub fn register_parquet(
         &self,
@@ -113,8 +124,7 @@ impl ControlCatalog {
         .with_partitions(partition_by)
         .with_source_stats(src.as_ref());
 
-        let writable = !goose_io::is_remote_uri(&record.location);
-        self.publish_parquet_source(record, src, options, directory.as_deref(), writable)
+        self.publish_parquet_source(record, src, options, directory.as_deref())
     }
 
     /// Registers one or more local paths or remote object-storage URIs (`s3://`, `gs://`, `az://`,
@@ -175,14 +185,7 @@ impl ControlCatalog {
         };
         let keys = src.keys().to_vec();
         let files = parquet_location_stamps(&keys, &credentials)?;
-        let location = if locations.len() == 1 {
-            locations[0].clone()
-        } else {
-            locations[0]
-                .rsplit_once('/')
-                .map(|(dir, _)| dir.to_owned())
-                .unwrap_or_else(|| locations[0].clone())
-        };
+        let location = primary_location(&locations);
         let partition_by = src.partition_columns();
         let record = TableRecord::new(
             name_s.clone(),
@@ -199,7 +202,7 @@ impl ControlCatalog {
         .with_partitions(partition_by)
         .with_source_stats(src.as_ref());
 
-        self.publish_parquet_source(record, src, options, directory.as_deref(), true)
+        self.publish_parquet_source(record, src, options, directory.as_deref())
     }
 
     fn publish_parquet_source(
@@ -208,9 +211,8 @@ impl ControlCatalog {
         src: Arc<ParquetTableSource>,
         options: goose_ir::SinkOptions,
         directory: Option<&str>,
-        writable: bool,
     ) -> exn::Result<TableRecord, ControlError> {
-        let sink_target = (writable && directory.is_some()).then(|| goose_sql::SinkTableTarget {
+        let sink_target = directory.is_some().then(|| goose_sql::SinkTableTarget {
             path: record.location.clone(),
             format: goose_ir::SinkFormat::Parquet,
             partition_by: record.partition_by.clone(),
@@ -230,7 +232,6 @@ impl ControlCatalog {
         table_dir: impl AsRef<Path>,
         snapshot_id: Option<i64>,
     ) -> exn::Result<TableRecord, ControlError> {
-        let _context = self.read_session().global_context().enter();
         self.register_iceberg_with_partitions(name, table_dir, snapshot_id, Vec::new())
     }
 
@@ -630,14 +631,7 @@ impl ControlCatalog {
             goose_io::TextFormat::Tsv => TableKind::Tsv,
             goose_io::TextFormat::Jsonl => TableKind::Jsonl,
         };
-        let location = if locations.len() == 1 {
-            locations[0].clone()
-        } else {
-            locations[0]
-                .rsplit_once('/')
-                .map(|(dir, _)| dir.to_owned())
-                .unwrap_or_else(|| locations[0].clone())
-        };
+        let location = primary_location(&locations);
         let record = TableRecord::new(
             name_s.clone(),
             kind,
