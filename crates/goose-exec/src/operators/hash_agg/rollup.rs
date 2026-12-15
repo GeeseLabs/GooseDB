@@ -1107,6 +1107,7 @@ mod tests {
 
     #[test]
     fn cascading_rollup_uses_bounded_pool_limit_and_finishes_ingest() {
+        let _host = goose_ir::GlobalContext::isolated().build().enter();
         let bounded = MemoryPool::new(4 * 1024 * 1024);
         let unbounded = MemoryPool::unbounded();
         let cfg = ExecutionConfig::default().with_num_drivers(2);

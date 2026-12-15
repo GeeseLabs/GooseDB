@@ -2411,7 +2411,11 @@ fn outer_count_reduces_fact_rows_before_the_distributed_join_exchange() {
     let mut partial = false;
     let mut exchange = false;
     for line in lines.into_iter().rev() {
-        let depth = line.len() - line.trim_start().len();
+        let depth = line
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '│' | '├' | '└' | '─'))
+            .count()
+            / 3;
         if depth >= nesting {
             continue;
         }

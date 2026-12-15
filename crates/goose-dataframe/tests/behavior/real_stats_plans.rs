@@ -335,7 +335,14 @@ impl RealStatsCatalog {
             // operators, scan projections, pushed predicates and join residuals.
             for line in tree.lines() {
                 let summary = match line.split_once(':') {
-                    Some((op, _)) if matches!(op.trim_start(), "ProjectExec" | "FilterExec") => op,
+                    Some((op, _))
+                        if matches!(
+                            op.split_whitespace().next_back(),
+                            Some("ProjectExec" | "FilterExec")
+                        ) =>
+                    {
+                        op
+                    }
                     _ => line,
                 };
                 writeln!(out, "{summary}").unwrap();
@@ -419,9 +426,7 @@ fn filtered_scan(ctx: &SessionContext) -> ExecutionProfile {
         .unwrap();
     let text = query.explain().unwrap();
     assert!(
-        text.lines().any(|line| line
-            .trim()
-            .starts_with("MorselScanExec: events projection=[account], filters=[(id = 42)]")),
+        text.contains("MorselScanExec: events projection=[account], filters=[(id = 42)]"),
         "{text}"
     );
     let stats = ctx.column_stats("events", "id").unwrap();

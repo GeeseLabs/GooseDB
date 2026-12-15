@@ -4059,6 +4059,7 @@ fn hot_key_grace_semi_and_anti_joins_record_only_matching_probe_rows() {
 
 #[test]
 fn rf_memory_budget_scales_with_large_pools_and_bloom_steps_down_gracefully() {
+    let _host = goose_ir::GlobalContext::isolated().build().enter();
     let pool_8m = MemoryPool::new(8 * 1024 * 1024);
     let pool_32m = MemoryPool::new(32 * 1024 * 1024);
     let pool_4g = MemoryPool::new(4usize * 1024 * 1024 * 1024);

@@ -601,7 +601,7 @@ fn cyclic_mn_join_keeps_cycle_closing_dimension_before_large_fact() {
     // outer join carries BOTH the item key and the date key.
     let root_join_line = tree
         .lines()
-        .find(|l| l.trim_start().starts_with("Join (Inner):"))
+        .find(|l| l.contains("Join (Inner):"))
         .expect("root inner join");
     assert!(
         root_join_line.contains("inv_item_sk") && root_join_line.contains("inv_date_sk"),

@@ -3,28 +3,28 @@ source: crates/goose-dataframe/tests/behavior/optimizer_plans.rs
 ---
 == Optimized Logical Plan ==
 Sort: [total DESC NULLS LAST]
-  Project: [region, SUM(score) AS total]
-    Aggregate: groupBy=[[region]], aggr=[[SUM(score)]]
-      Project: [region, score]
-        Join (Inner): on=[user_id = id]
-          SubqueryAlias: e
-            Project: [column1 AS user_id, column2 AS score]
-              Values: 3 rows, schema=[column1: Int64, column2: Int64]
-          SubqueryAlias: u
-            Project: [column1 AS id, column2 AS region]
-              Values: 2 rows, schema=[column1: Int64, column2: Utf8]
+└─ Project: [region, SUM(score) AS total]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(score)]]
+      └─ Project: [region, score]
+         └─ Join (Inner): on=[user_id = id]
+            ├─ SubqueryAlias: e
+            │  └─ Project: [column1 AS user_id, column2 AS score]
+            │     └─ Values: 3 rows, schema=[column1: Int64, column2: Int64]
+            └─ SubqueryAlias: u
+               └─ Project: [column1 AS id, column2 AS region]
+                  └─ Values: 2 rows, schema=[column1: Int64, column2: Utf8]
 
 == Physical Plan ==
 SortExec: [total DESC NULLS LAST]
-  ProjectExec: [region, SUM(score) AS total]
-    HashAggExec (Final): keys=[region], aggs=[SUM(score)]
-      ProjectExec: [region, __partial_state_0, __partial_state_1]
-        HashJoinExec (Inner): on=[user_id = id], pruned_cols=(2+1), build=right
-          HashAggExec (Partial): keys=[user_id], aggs=[SUM(score)]
-            ProjectExec: [column1 AS user_id, column2 AS score]
-              ValuesExec: 3 rows
-          ProjectExec: [column1 AS id, column2 AS region]
-            ValuesExec: 2 rows
+└─ ProjectExec: [region, SUM(score) AS total]
+   └─ HashAggExec (Final): keys=[region], aggs=[SUM(score)]
+      └─ ProjectExec: [region, __partial_state_0, __partial_state_1]
+         └─ HashJoinExec (Inner): on=[user_id = id], pruned_cols=(2+1), build=right
+            ├─ HashAggExec (Partial): keys=[user_id], aggs=[SUM(score)]
+            │  └─ ProjectExec: [column1 AS user_id, column2 AS score]
+            │     └─ ValuesExec: 3 rows
+            └─ ProjectExec: [column1 AS id, column2 AS region]
+               └─ ValuesExec: 2 rows
 
 == Physical alternatives ==
 required distribution=Single order=[total DESC NULLS LAST]

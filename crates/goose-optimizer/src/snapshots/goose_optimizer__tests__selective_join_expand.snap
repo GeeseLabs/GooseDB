@@ -3,11 +3,11 @@ source: crates/goose-optimizer/src/tests.rs
 expression: tree
 ---
 Expand: 1 grouping sets, [h_k: Int64]
-  Project: [h_k]
-    Join (Inner): on=[m_t = t_k]
-      Project: [m_t, h_k]
-        Join (Inner): on=[m_k = h_k]
-          TableScan: mid projection=[*]
-          Filter: (((h_a = 1) AND (h_b = 2)) AND (h_c = 3))
-            TableScan: huge projection=[*], filters=[(h_a = 1), (h_b = 2), (h_c = 3)]
-      TableScan: tiny projection=[*]
+└─ Project: [h_k]
+   └─ Join (Inner): on=[m_t = t_k]
+      ├─ Project: [m_t, h_k]
+      │  └─ Join (Inner): on=[m_k = h_k]
+      │     ├─ TableScan: mid projection=[*]
+      │     └─ Filter: (((h_a = 1) AND (h_b = 2)) AND (h_c = 3))
+      │        └─ TableScan: huge projection=[*], filters=[(h_a = 1), (h_b = 2), (h_c = 3)]
+      └─ TableScan: tiny projection=[*]

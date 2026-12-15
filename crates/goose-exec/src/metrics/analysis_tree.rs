@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write;
 
+use goose_ir::display::TreePrefix;
 use goose_ir::stats::Estimate;
 use goose_ir::timeline::OperatorCost;
 use goose_vector::source::PlannedFilePruning;
@@ -140,7 +141,7 @@ pub(super) fn render(
             stages: HashSet::new(),
             out: &mut out,
         };
-        tree.node(root, "", "", "");
+        tree.node(root, TreePrefix::default());
     }
     if let Some(tails) = &profile.task_tails {
         for (id, stage) in &tails.stages {
@@ -238,13 +239,7 @@ impl Tree<'_, '_> {
     }
 
     #[stacksafe::stacksafe]
-    fn node(
-        &mut self,
-        node: &ExecutionProfileNode,
-        prefix: &str,
-        branch: &str,
-        continuation: &str,
-    ) {
+    fn node(&mut self, node: &ExecutionProfileNode, pad: TreePrefix) {
         let m = &node.metrics;
         let id = self.next_id;
         self.next_id += 1;
@@ -259,8 +254,8 @@ impl Tree<'_, '_> {
             .get(&std::ptr::from_ref(node))
             .copied()
             .unwrap_or_default();
-        let heading = format!("{prefix}{branch}[{id}] {}", node.operator);
-        let prefix = format!("{prefix}{continuation}");
+        let heading = format!("{pad}[{id}] {}", node.operator);
+        let prefix = pad.continuation();
         match detail {
             Some(pred) if heading.chars().count() + pred.chars().count() + 3 <= 120 => {
                 writeln!(self.out, "{heading} · {pred}").unwrap();
@@ -381,26 +376,21 @@ impl Tree<'_, '_> {
         };
         let n = node.children.len() + usize::from(stage.is_some());
         for (i, child) in node.children.iter().chain(stage).enumerate() {
-            let (branch, continuation) = if i + 1 == n {
-                ("└── ", "    ")
-            } else {
-                ("├── ", "│   ")
-            };
+            let child_pad = pad.child(i + 1 == n);
             if i == node.children.len()
                 && self.profile.shuffle.is_some()
                 && let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind
             {
                 writeln!(
                     self.out,
-                    "{prefix}{branch}ShuffleExchange (exchange {exchange_id})"
+                    "{child_pad}ShuffleExchange (exchange {exchange_id})"
                 )
                 .unwrap();
-                let stage_prefix = format!("{prefix}{continuation}");
-                self.exchange(exchange_id, &stage_prefix, false);
-                self.node(child, &stage_prefix, "└── ", "    ");
+                self.exchange(exchange_id, &child_pad.continuation(), false);
+                self.node(child, child_pad.child(true));
                 continue;
             }
-            self.node(child, &prefix, branch, continuation);
+            self.node(child, child_pad);
         }
     }
     fn exchange(&mut self, id: u64, prefix: &str, receiver: bool) {

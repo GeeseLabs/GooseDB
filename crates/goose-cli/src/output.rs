@@ -23,6 +23,7 @@ use std::io::Write;
 use goose_control::ProfileNodeDto;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::display::TreePrefix;
 use goose_ir::variant::VariantRef;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
@@ -1067,7 +1068,7 @@ pub(crate) fn render_sql_output(
             res.routing_mode, res.wall_ms, res.total_rows, res.bytes_scanned, res.pruned_row_groups
         )?;
         if let Some(ref root) = res.profile {
-            print_profile_node(root, 0, err)?;
+            print_profile_node(root, TreePrefix::default(), err)?;
         }
         if let Some(ref rep) = res
             .sink_summary
@@ -1113,8 +1114,11 @@ fn print_adaptive_encode_report(
     Ok(())
 }
 
-fn print_profile_node(node: &ProfileNodeDto, indent: usize, out: &mut dyn Write) -> io::Result<()> {
-    let pad = "  ".repeat(indent);
+fn print_profile_node(
+    node: &ProfileNodeDto,
+    pad: TreePrefix,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let m = &node.metrics;
     let mut extras = Vec::new();
     if let Some(timing) = &m.scan_timing {
@@ -1162,11 +1166,11 @@ fn print_profile_node(node: &ProfileNodeDto, indent: usize, out: &mut dyn Write)
     };
     writeln!(
         out,
-        "{pad}- {} [rows_in={}, rows_out={}, wall_ms={:.3}{extra_str}]",
+        "{pad}{} [rows_in={}, rows_out={}, wall_ms={:.3}{extra_str}]",
         node.operator, m.rows_in, m.rows_out, m.wall_time_ms
     )?;
-    for child in &node.children {
-        print_profile_node(child, indent + 1, out)?;
+    for (i, child) in node.children.iter().enumerate() {
+        print_profile_node(child, pad.child(i + 1 == node.children.len()), out)?;
     }
     Ok(())
 }

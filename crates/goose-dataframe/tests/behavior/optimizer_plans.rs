@@ -59,6 +59,8 @@ fn sql_optimizer_plans() {
 
 #[test]
 fn explain_analyze_tree() {
+    // Keep the sort's peak reservation independent of the host's memory limit.
+    let _host = goose_ir::GlobalContext::isolated().build().enter();
     let sql = include_str!("../../../../tests/optimizer/analyze/values.sql");
     let SqlOutput::Explain(tree) = SessionContext::new().fixture_output(sql).unwrap() else {
         panic!("expected an execution tree")
@@ -83,6 +85,25 @@ fn explain_analyze_tree() {
 }
 
 #[test]
+fn compact_profile_continues_branches_until_the_last_input() {
+    let (_, profile) = SessionContext::new()
+        .fixture_query("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let tree = profile.format_tree();
+    assert!(tree.contains("\nUnionExec [rows_in="), "{tree}");
+    assert_eq!(tree.matches("\n├─ ProjectExec ").count(), 2, "{tree}");
+    assert_eq!(
+        tree.matches("\n│  └─ EmptyRelationExec ").count(),
+        2,
+        "{tree}"
+    );
+    assert!(tree.contains("\n└─ ProjectExec "), "{tree}");
+    assert!(tree.contains("\n   └─ EmptyRelationExec "), "{tree}");
+}
+
+#[test]
 fn explain_reuses_cte_labels_across_definitions_and_references() {
     let ctx = SessionContext::new();
     let sql = "EXPLAIN VERBOSE WITH a(k) AS MATERIALIZED (VALUES (1), (2)),
@@ -97,12 +118,14 @@ fn explain_reuses_cte_labels_across_definitions_and_references() {
     let first = render();
     assert_eq!(first, render());
     for label in [
-        "CTE 1:",
-        "CTE 2:",
+        "├─ CTE 1:\n│  └─ ",
+        "├─ CTE 2:\n│  └─ ",
+        "└─ Body:\n   └─ Union (all=true)",
         "CteRef 1",
         "CteRef 2",
-        "SharedCteExec 1:",
-        "SharedCteExec 2:",
+        "├─ SharedCteExec 1:\n│  └─ ",
+        "├─ SharedCteExec 2:\n│  └─ ",
+        "└─ Body:\n   └─ UnionExec",
         "CteRefExec 1",
         "CteRefExec 2",
     ] {

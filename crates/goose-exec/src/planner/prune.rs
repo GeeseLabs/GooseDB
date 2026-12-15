@@ -664,11 +664,8 @@ mod tests {
     #[test]
     fn residual_filter_keeps_predicate_columns_until_projection() {
         let (plan, _) = scan_join("b.x > b.y");
-        let nodes: Vec<_> = plan.lines().map(str::trim).collect();
         assert!(
-            nodes
-                .windows(2)
-                .any(|pair| pair == ["ProjectExec: [id, v]", "FilterExec: (x > y)"]),
+            plan.contains("ProjectExec: [id, v]\n      └─ FilterExec: (x > y)"),
             "{plan}"
         );
     }

@@ -440,6 +440,41 @@ impl fmt::Display for ParquetEncoderProfile {
     }
 }
 
+/// The root has an empty prefix. A branch continues below a node only
+/// when another sibling follows it.
+#[derive(Default)]
+pub struct TreePrefix {
+    ancestors: String,
+    branch: &'static str,
+    continuation: &'static str,
+}
+
+impl TreePrefix {
+    pub fn child(&self, is_last: bool) -> Self {
+        let (branch, continuation) = if is_last {
+            ("└─ ", "   ")
+        } else {
+            ("├─ ", "│  ")
+        };
+        Self {
+            ancestors: self.continuation(),
+            branch,
+            continuation,
+        }
+    }
+
+    pub fn continuation(&self) -> String {
+        format!("{}{}", self.ancestors, self.continuation)
+    }
+}
+
+impl fmt::Display for TreePrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.ancestors)?;
+        f.write_str(self.branch)
+    }
+}
+
 impl LogicalPlan {
     pub fn display_tree(&self) -> String {
         with_cte_labels(|| self.format_tree())
@@ -447,13 +482,12 @@ impl LogicalPlan {
 
     fn format_tree(&self) -> String {
         let mut out = String::new();
-        self.format_node(0, &mut out);
+        self.format_node(TreePrefix::default(), &mut out);
         out
     }
 
     #[stacksafe]
-    fn format_node(&self, indent: usize, out: &mut String) {
-        let pad = "  ".repeat(indent);
+    fn format_node(&self, pad: TreePrefix, out: &mut String) {
         match self {
             LogicalPlan::TableScan(spec) => {
                 let proj = match &spec.projection {
@@ -483,12 +517,12 @@ impl LogicalPlan {
             }
             LogicalPlan::Filter { input, predicate } => {
                 out.push_str(&format!("{pad}Filter: {predicate}\n"));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::Project { input, exprs, .. } => {
                 let es: Vec<String> = exprs.iter().map(|e| e.to_string()).collect();
                 out.push_str(&format!("{pad}Project: [{}]\n", es.join(", ")));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::Aggregate {
                 input,
@@ -503,7 +537,7 @@ impl LogicalPlan {
                     gs.join(", "),
                     aggregates.join(", ")
                 ));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::Join {
                 left,
@@ -522,8 +556,8 @@ impl LogicalPlan {
                     "{pad}Join ({join_type}): on=[{}]{flt}\n",
                     ons.join(", ")
                 ));
-                left.format_node(indent + 1, out);
-                right.format_node(indent + 1, out);
+                left.format_node(pad.child(false), out);
+                right.format_node(pad.child(true), out);
             }
             LogicalPlan::AsofJoin {
                 left,
@@ -540,17 +574,17 @@ impl LogicalPlan {
                     "{pad}AsofJoin ({join_type:?}): on=[{}], match={left_time} {match_op} {right_time}\n",
                     ons.join(", ")
                 ));
-                left.format_node(indent + 1, out);
-                right.format_node(indent + 1, out);
+                left.format_node(pad.child(false), out);
+                right.format_node(pad.child(true), out);
             }
             LogicalPlan::Sort { input, exprs } => {
                 let es: Vec<String> = exprs.iter().map(|e| e.to_string()).collect();
                 out.push_str(&format!("{pad}Sort: [{}]\n", es.join(", ")));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::Limit { input, skip, fetch } => {
                 out.push_str(&format!("{pad}Limit: skip={skip}, fetch={fetch:?}\n"));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::TopN {
                 input,
@@ -562,24 +596,24 @@ impl LogicalPlan {
                     "{pad}TopN: fetch={fetch}, sort=[{}]\n",
                     es.join(", ")
                 ));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::Distinct { input } => {
                 out.push_str(&format!("{pad}Distinct\n"));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::SetOperation {
                 inputs, op, all, ..
             } => {
                 out.push_str(&format!("{pad}{op:?} (all={all})\n"));
-                for inp in inputs {
-                    inp.format_node(indent + 1, out);
+                for (i, inp) in inputs.iter().enumerate() {
+                    inp.format_node(pad.child(i + 1 == inputs.len()), out);
                 }
             }
             LogicalPlan::Union { inputs, all, .. } => {
                 out.push_str(&format!("{pad}Union (all={all})\n"));
-                for inp in inputs {
-                    inp.format_node(indent + 1, out);
+                for (i, inp) in inputs.iter().enumerate() {
+                    inp.format_node(pad.child(i + 1 == inputs.len()), out);
                 }
             }
             LogicalPlan::Unnest {
@@ -602,7 +636,7 @@ impl LogicalPlan {
                     .map(|on| format!(" LEFT ON {on}"))
                     .unwrap_or_default();
                 out.push_str(&format!("{pad}Unnest: {}{ord}{join}\n", arrays.join(", ")));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::Expand {
                 input,
@@ -613,7 +647,7 @@ impl LogicalPlan {
                     "{pad}Expand: {} grouping sets, {schema}\n",
                     projections.len()
                 ));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::Window {
                 input,
@@ -629,24 +663,25 @@ impl LogicalPlan {
                 out.push_str(&format!(
                     "{pad}Window: [{exprs}], partition_limit={partition_limit:?}\n"
                 ));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::WithCtes { ctes, body } => {
                 out.push_str(&format!("{pad}WithCtes\n"));
-                let child_pad = "  ".repeat(indent + 1);
+                let child_pad = pad.child(false);
                 for cte in ctes {
                     out.push_str(&format!("{child_pad}CTE {}:\n", cte_label(cte.id)));
-                    cte.plan.format_node(indent + 2, out);
+                    cte.plan.format_node(child_pad.child(true), out);
                 }
+                let child_pad = pad.child(true);
                 out.push_str(&format!("{child_pad}Body:\n"));
-                body.format_node(indent + 2, out);
+                body.format_node(child_pad.child(true), out);
             }
             LogicalPlan::CteRef { id, .. } => {
                 out.push_str(&format!("{pad}CteRef {}\n", cte_label(*id)));
             }
             LogicalPlan::SubqueryAlias { input, alias, .. } => {
                 out.push_str(&format!("{pad}SubqueryAlias: {alias}\n"));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
             LogicalPlan::Values { rows, schema } => {
                 out.push_str(&format!(
@@ -719,7 +754,7 @@ impl LogicalPlan {
                     "{pad}Sink: target='{}', format={}, mode={}, profile={}{ver}{tbl}{parts}{comp}{encoding}{options}\n",
                     spec.target_path, spec.format, spec.write_mode, spec.options.profile
                 ));
-                input.format_node(indent + 1, out);
+                input.format_node(pad.child(true), out);
             }
         }
     }
