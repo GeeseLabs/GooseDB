@@ -349,8 +349,8 @@ fn eval(expr: &Expr, schema: &Schema, batch: &[Vector], rows: usize) -> Eval {
         Expr::Alias { expr, .. } => child(expr)?,
         Expr::Cast { expr, data_type } => r.eval_cast(&child(expr)?, None, data_type)?,
         Expr::TryCast { expr, data_type } => r.eval_try_cast(&child(expr)?, None, data_type)?,
-        Expr::IsNull(expr) => goose_vector::eval_is_null(&child(expr)?, false),
-        Expr::IsNotNull(expr) => goose_vector::eval_is_null(&child(expr)?, true),
+        Expr::IsNull(expr) => goose_function::eval_is_null(&child(expr)?, false),
+        Expr::IsNotNull(expr) => goose_function::eval_is_null(&child(expr)?, true),
         Expr::UnaryExpr {
             op,
             expr,

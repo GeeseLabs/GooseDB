@@ -826,7 +826,7 @@ fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
         let fourth = RowVector::new(schema.clone(), vec![dictionary]).unwrap();
         for b in [first, second, third, fourth] {
             stage.hash_buf.resize(b.num_rows, 0);
-            goose_vector::hash_vector(b.column(0), &mut stage.hash_buf, false);
+            goose_function::hash_vector(b.column(0), &mut stage.hash_buf, false);
             stage
                 .scatter_batch(&[Arc::clone(b.column(0))], &[], &[], b.num_rows)
                 .unwrap();
@@ -1130,7 +1130,7 @@ fn staged_groups_survive_radix_partition_budget_miss_before_emission() {
     let candidates = (0..24000).map(ScalarValue::Int64).collect::<Vec<_>>();
     let values = Vector::from_scalars(&DataType::Int64, &candidates).unwrap();
     let mut hashes = vec![0; values.len()];
-    goose_vector::hash_vector(&values, &mut hashes, false);
+    goose_function::hash_vector(&values, &mut hashes, false);
     let keys = candidates
         .into_iter()
         .zip(hashes)
@@ -1179,7 +1179,7 @@ fn staged_groups_survive_radix_partition_budget_miss_before_emission() {
                 4,
             );
             stage.hash_buf.resize(keys.len(), 0);
-            goose_vector::hash_vector(&keys_vec, &mut stage.hash_buf, false);
+            goose_function::hash_vector(&keys_vec, &mut stage.hash_buf, false);
             stage
                 .scatter_batch(
                     std::slice::from_ref(&keys_vec),

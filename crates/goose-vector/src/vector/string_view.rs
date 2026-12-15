@@ -456,7 +456,7 @@ impl StringViewBuilder {
     /// Map the entire zero-padded payload in place on a copy of the view.
     /// Non-ASCII or out-of-line inputs still need the checked text path.
     #[inline]
-    pub(crate) fn append_inline_ascii_case(&mut self, mut view: StringView, upper: bool) -> bool {
+    pub fn append_inline_ascii_case(&mut self, mut view: StringView, upper: bool) -> bool {
         if !view.is_inline() || !view.inline.is_ascii() {
             return false;
         }

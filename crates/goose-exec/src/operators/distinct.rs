@@ -106,7 +106,7 @@ impl SetOperation<'_> {
                     if matches!(col.as_ref(), Vector::Dictionary(_)) {
                         *col = Arc::new(Vector::Flat(col.to_flat()));
                     }
-                    goose_vector::hash_key_column(col, &mut hashes, i, width);
+                    goose_function::hash_key_column(col, &mut hashes, i, width);
                 }
                 visit(&dense, &hashes)?;
             }

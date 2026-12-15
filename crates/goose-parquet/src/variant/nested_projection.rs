@@ -70,7 +70,7 @@ impl StructFilter {
             let cause = IoError::new(error.code, error.message.clone());
             error.raise(cause)
         })?;
-        active = goose_vector::eval_cmp_selection_with_active(
+        active = goose_function::eval_cmp_selection_with_active(
             &value,
             self.op,
             &Vector::new_constant(self.literal.clone(), batch.num_rows),

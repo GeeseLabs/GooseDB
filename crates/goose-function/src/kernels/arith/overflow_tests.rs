@@ -102,7 +102,7 @@ fn checked_batches_report_only_visible_overflow_for_constants_and_columns() {
             let mut raw = [3_i32; 129];
             raw[row] = bad;
             let left = Vector::Flat(FlatVector::Int32 {
-                values: crate::AlignedBuffer::from_slice(&raw),
+                values: goose_vector::AlignedBuffer::from_slice(&raw),
                 nulls: None,
             });
             let literal = Vector::new_constant(ScalarValue::Int32(operand), raw.len());
@@ -113,7 +113,7 @@ fn checked_batches_report_only_visible_overflow_for_constants_and_columns() {
             let mut valid = [true; 129];
             valid[row] = false;
             let right = Vector::Flat(FlatVector::Int32 {
-                values: crate::AlignedBuffer::new_filled(operand, raw.len()),
+                values: goose_vector::AlignedBuffer::new_filled(operand, raw.len()),
                 nulls: Some(Bitmap::from_bools(&valid)),
             });
             let out = eval_binary(&left, op, &right).unwrap();
@@ -129,7 +129,7 @@ fn checked_batches_report_only_visible_overflow_for_constants_and_columns() {
 #[test]
 fn signed_arithmetic_skips_null_payloads_in_both_flat_paths() {
     let rhs = Vector::new_constant(ScalarValue::Int64(1), 2);
-    let values = crate::AlignedBuffer::from_slice(&[i64::MAX, 2]);
+    let values = goose_vector::AlignedBuffer::from_slice(&[i64::MAX, 2]);
     let left = |nulls| {
         Vector::Flat(FlatVector::Int64 {
             values: values.clone(),
@@ -153,13 +153,13 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
     let raw_b = vec![500i128, -45, 987654, 1_234_567, -1_234_567, 1];
     let nulls = Some(Bitmap::from_bools(&[true, true, true, true, true, false]));
     let lhs = Vector::Flat(FlatVector::Decimal128 {
-        values: crate::AlignedBuffer::from_slice(&raw_a),
+        values: goose_vector::AlignedBuffer::from_slice(&raw_a),
         precision: 7,
         scale: 2,
         nulls: nulls.clone(),
     });
     let rhs = Vector::Flat(FlatVector::Decimal128 {
-        values: crate::AlignedBuffer::from_slice(&raw_b),
+        values: goose_vector::AlignedBuffer::from_slice(&raw_b),
         precision: 7,
         scale: 2,
         nulls: None,
@@ -181,7 +181,7 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
 
     // 2. NULL lane holding huge i128::MAX falls back to checked path without false overflow.
     let huge_masked = Vector::Flat(FlatVector::Decimal128 {
-        values: crate::AlignedBuffer::from_slice(&[i128::MAX, 100]),
+        values: goose_vector::AlignedBuffer::from_slice(&[i128::MAX, 100]),
         precision: 38,
         scale: 2,
         nulls: Some(Bitmap::from_bools(&[false, true])),
@@ -213,7 +213,7 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
     // Wide Decimal128 (> i64::MAX) falls back cleanly.
     let wide_val: i128 = 10i128.pow(25) + 12345;
     let wide = Vector::Flat(FlatVector::Decimal128 {
-        values: crate::AlignedBuffer::from_slice(&[wide_val, -wide_val]),
+        values: goose_vector::AlignedBuffer::from_slice(&[wide_val, -wide_val]),
         precision: 30,
         scale: 2,
         nulls: None,
@@ -234,7 +234,7 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
     let err = eval_binary(&lhs, BinaryOp::Div, &zero).unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
     let all_null = Vector::Flat(FlatVector::Decimal128 {
-        values: crate::AlignedBuffer::from_slice(&[100, 200]),
+        values: goose_vector::AlignedBuffer::from_slice(&[100, 200]),
         precision: 7,
         scale: 2,
         nulls: Some(Bitmap::from_bools(&[false, false])),
@@ -246,7 +246,7 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
     // Near-subnormal and out-of-range power-of-2 boundary cases must fall back from `d * y`
     // fusion and stay bit-identical to `((v as f64) / 10^scale) / y`.
     let tiny_dec = Vector::Flat(FlatVector::Decimal128 {
-        values: crate::AlignedBuffer::from_slice(&[1, -7, 123_456_789]),
+        values: goose_vector::AlignedBuffer::from_slice(&[1, -7, 123_456_789]),
         precision: 20,
         scale: 18,
         nulls: None,
@@ -273,7 +273,7 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
     }
     // Scale > 18 also falls back from `d * y` fusion and stays bit-identical.
     let high_scale = Vector::Flat(FlatVector::Decimal128 {
-        values: crate::AlignedBuffer::from_slice(&[1, -5]),
+        values: goose_vector::AlignedBuffer::from_slice(&[1, -5]),
         precision: 22,
         scale: 20,
         nulls: None,
@@ -340,13 +340,13 @@ fn decimal_fast_paths_match_slow_paths_on_overflow_halfway_above_2p53_and_null_z
     ];
     for (a, b, op, expected) in boundary_cases {
         let lhs = Vector::Flat(FlatVector::Decimal128 {
-            values: crate::AlignedBuffer::from_slice(&[a]),
+            values: goose_vector::AlignedBuffer::from_slice(&[a]),
             precision: 38,
             scale: 2,
             nulls: None,
         });
         let rhs_col = Vector::Flat(FlatVector::Decimal128 {
-            values: crate::AlignedBuffer::from_slice(&[b]),
+            values: goose_vector::AlignedBuffer::from_slice(&[b]),
             precision: 38,
             scale: 2,
             nulls: None,
@@ -413,7 +413,7 @@ fn decimal_fast_paths_match_slow_paths_on_overflow_halfway_above_2p53_and_null_z
     let nulls = Some(Bitmap::from_bools(&valid));
     for scale in [0i8, 2, 6] {
         let lhs = Vector::Flat(FlatVector::Decimal128 {
-            values: crate::AlignedBuffer::from_slice(&test_vals),
+            values: goose_vector::AlignedBuffer::from_slice(&test_vals),
             precision: 19,
             scale,
             nulls: nulls.clone(),
@@ -484,7 +484,7 @@ fn decimal_fast_paths_match_slow_paths_on_overflow_halfway_above_2p53_and_null_z
 fn adjusted_decimal_product_single_pass_matches_checked_and_falls_back() {
     let mk_dec = |vals: Vec<i128>, precision: u8, scale: i8, nulls: Option<Bitmap>| {
         Vector::Flat(FlatVector::Decimal128 {
-            values: crate::AlignedBuffer::from(vals),
+            values: goose_vector::AlignedBuffer::from(vals),
             precision,
             scale,
             nulls,
@@ -569,9 +569,9 @@ fn adjusted_decimal_product_single_pass_matches_checked_and_falls_back() {
 
 fn decimal_dict(values: &[i128], codes: &[u32], nulls: Option<Bitmap>) -> Vector {
     Vector::Dictionary(DictionaryVector {
-        indices: crate::AlignedBuffer::from_slice(codes),
+        indices: goose_vector::AlignedBuffer::from_slice(codes),
         values: Arc::new(FlatVector::Decimal128 {
-            values: crate::AlignedBuffer::from_slice(values),
+            values: goose_vector::AlignedBuffer::from_slice(values),
             precision: 15,
             scale: 2,
             nulls: None,
@@ -648,9 +648,9 @@ fn unreferenced_dictionary_entries_cannot_raise_errors() {
     }
     // Entry 0 overflows on addition and no row references it.
     let wide = Vector::Dictionary(DictionaryVector {
-        indices: crate::AlignedBuffer::from_slice(&codes),
+        indices: goose_vector::AlignedBuffer::from_slice(&codes),
         values: Arc::new(FlatVector::Int64 {
-            values: crate::AlignedBuffer::from_slice(&[i64::MAX, 1, 2]),
+            values: goose_vector::AlignedBuffer::from_slice(&[i64::MAX, 1, 2]),
             nulls: None,
         }),
         nulls: None,
@@ -679,9 +679,9 @@ fn unreferenced_dictionary_entries_cannot_raise_errors() {
     let mut zero_codes = codes;
     zero_codes[9] = 0;
     let zero = Vector::Dictionary(DictionaryVector {
-        indices: crate::AlignedBuffer::from_slice(&zero_codes),
+        indices: goose_vector::AlignedBuffer::from_slice(&zero_codes),
         values: Arc::new(FlatVector::Int64 {
-            values: crate::AlignedBuffer::from_slice(&[0, 3, 4]),
+            values: goose_vector::AlignedBuffer::from_slice(&[0, 3, 4]),
             nulls: None,
         }),
         nulls: None,
@@ -694,9 +694,9 @@ fn unreferenced_dictionary_entries_cannot_raise_errors() {
     max_codes[9] = 1;
     max_codes[11] = 0;
     let overflow = Vector::Dictionary(DictionaryVector {
-        indices: crate::AlignedBuffer::from_slice(&max_codes),
+        indices: goose_vector::AlignedBuffer::from_slice(&max_codes),
         values: Arc::new(FlatVector::Int64 {
-            values: crate::AlignedBuffer::from_slice(&[i64::MAX, 1, 2]),
+            values: goose_vector::AlignedBuffer::from_slice(&[i64::MAX, 1, 2]),
             nulls: None,
         }),
         nulls: None,
@@ -712,7 +712,7 @@ fn decimal_dictionary_operands_match_flattened_operands() {
     let valid: Vec<bool> = (0..n).map(|i| i % 9 != 4).collect();
     let price = |nulls: Option<Bitmap>| {
         Vector::Flat(FlatVector::Decimal128 {
-            values: crate::AlignedBuffer::from_slice(&prices),
+            values: goose_vector::AlignedBuffer::from_slice(&prices),
             precision: 15,
             scale: 2,
             nulls,
@@ -750,9 +750,9 @@ fn decimal_dictionary_operands_match_flattened_operands() {
     }
     // Overflow on a referenced dictionary entry is reported as for a flat operand.
     let huge = Vector::Dictionary(DictionaryVector {
-        indices: crate::AlignedBuffer::from_slice(&[0u32, 1, 0]),
+        indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1, 0]),
         values: Arc::new(FlatVector::Decimal128 {
-            values: crate::AlignedBuffer::from_slice(&[10_i128.pow(38) - 1, 1]),
+            values: goose_vector::AlignedBuffer::from_slice(&[10_i128.pow(38) - 1, 1]),
             precision: 38,
             scale: 0,
             nulls: None,
@@ -760,7 +760,7 @@ fn decimal_dictionary_operands_match_flattened_operands() {
         nulls: None,
     });
     let column = Vector::Flat(FlatVector::Decimal128 {
-        values: crate::AlignedBuffer::from_slice(&[1i128, 2, 3]),
+        values: goose_vector::AlignedBuffer::from_slice(&[1i128, 2, 3]),
         precision: 38,
         scale: 0,
         nulls: None,
@@ -781,7 +781,7 @@ fn adjusted_product_reads_dictionaries_and_broadcasts_like_flat_vectors() {
     let active = Bitmap::from_bools(&(0..n).map(|i| i % 6 != 1).collect::<Vec<_>>());
     let flat_price = |nulls: Option<Bitmap>| {
         Vector::Flat(FlatVector::Decimal128 {
-            values: crate::AlignedBuffer::from_slice(&prices),
+            values: goose_vector::AlignedBuffer::from_slice(&prices),
             precision: 15,
             scale: 2,
             nulls,

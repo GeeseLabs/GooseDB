@@ -24,17 +24,16 @@ use goose_ir::types::parse_int_text;
 use goose_ir::types::parse_iso_timestamp_micros;
 use goose_ir::types::rounded_integer;
 use goose_ir::types::write_date32;
-
-use crate::bitmap::Bitmap;
-use crate::bitmap::MutableBitmap;
-use crate::buffer::MutableBuffer;
-use crate::error::VectorError;
-use crate::eval_memory::EvalScratchGuard;
-use crate::vector::BinaryViewBuilder;
-use crate::vector::FlatVector;
-use crate::vector::StringViewBuilder;
-use crate::vector::VariantVectorBuilder;
-use crate::vector::Vector;
+use goose_vector::bitmap::Bitmap;
+use goose_vector::bitmap::MutableBitmap;
+use goose_vector::buffer::MutableBuffer;
+use goose_vector::error::VectorError;
+use goose_vector::eval_memory::EvalScratchGuard;
+use goose_vector::vector::BinaryViewBuilder;
+use goose_vector::vector::FlatVector;
+use goose_vector::vector::StringViewBuilder;
+use goose_vector::vector::VariantVectorBuilder;
+use goose_vector::vector::Vector;
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -124,7 +123,7 @@ fn cast_primitives<T: Default + Copy + Send + Sync + 'static>(
     flat: &FlatVector,
     try_mode: bool,
     mut convert: impl FnMut(CastValue<'_>) -> exn::Result<Option<T>, VectorError>,
-) -> exn::Result<(crate::AlignedBuffer<T>, Option<Bitmap>), VectorError> {
+) -> exn::Result<(goose_vector::AlignedBuffer<T>, Option<Bitmap>), VectorError> {
     let mut out = MutableBuffer::with_capacity(flat.len());
     let mut validity = MutableBitmap::with_capacity(flat.len());
     let mut has_null = false;
@@ -248,64 +247,6 @@ fn variant_display_workspace(value: VariantRef<'_>) -> usize {
     }
 }
 
-impl Vector {
-    /// CAST and TRY_CAST both visit only represented codes first. The former
-    /// can retry in row order, in which case the kernel admits the difference.
-    pub fn cast_workspace(&self, target: &DataType, masked: bool) -> usize {
-        let len = self.len();
-        let source = self.data_type();
-        if len == 0 || *target == DataType::Null || source == DataType::Null {
-            return 0;
-        }
-        let bits = len.div_ceil(64) * size_of::<u64>();
-        let validity = match self {
-            Self::Constant(c) => {
-                return if !masked || c.value().is_null() {
-                    0
-                } else if *target == DataType::Boolean {
-                    bits
-                } else {
-                    len.saturating_mul(size_of::<u32>())
-                };
-            }
-            Self::Flat(f) => f.nulls().is_some(),
-            Self::Dictionary(d) => d.nulls.is_some(),
-        };
-        let mask_bytes = if masked && validity { bits } else { 0 };
-        if source == *target {
-            return mask_bytes;
-        }
-        if let Self::Dictionary(d) = self
-            && d.values.len() < len
-        {
-            let used = d.values.len().div_ceil(64) * size_of::<u64>();
-            return mask_bytes
-                .saturating_add(used)
-                .saturating_add(d.values.to_vector().cast_workspace(target, true));
-        }
-        mask_bytes.saturating_add(self.dense_cast_workspace(target))
-    }
-
-    fn dense_cast_workspace(&self, target: &DataType) -> usize {
-        let len = self.len();
-        let bits = len.div_ceil(64) * size_of::<u64>();
-        let output = match (self.data_type(), target) {
-            // Reinterpretation moves the decoded buffers into the result.
-            (DataType::TimestampMicros, DataType::Int64)
-            | (DataType::Int64, DataType::TimestampMicros)
-            | (DataType::Date32, DataType::Int32)
-            | (DataType::Int32, DataType::Date32) => 0,
-            // Variable-width builders admit their own storage.
-            (_, ty) if ty.is_variable_width() => 0,
-            (_, DataType::Boolean) => 2 * bits,
-            (_, ty) => len
-                .saturating_mul(ty.nominal_byte_width())
-                .saturating_add(bits),
-        };
-        self.dictionary_decode_bytes(bits).saturating_add(output)
-    }
-}
-
 /// Casts selected lanes, producing SQL NULL for inactive lanes and for failed TRY_CAST lanes.
 pub fn cast_vector_with_active(
     vec: &Vector,
@@ -352,7 +293,7 @@ pub fn cast_vector_with_active(
         }
         // On failure the ordinary path reports the first failing input row,
         // which need not have the first failing dictionary code.
-        let mark = crate::eval_memory::held_bytes();
+        let mark = goose_vector::eval_memory::held_bytes();
         let values_vec = dict.values.to_vector();
         match cast_vector_with_active(&values_vec, Some(&used), target, try_mode) {
             Ok(values) => {
@@ -360,10 +301,10 @@ pub fn cast_vector_with_active(
             }
             Err(err) if !err.code.is_try_recoverable() => return Err(err),
             Err(_) => {
-                let now = crate::eval_memory::held_bytes();
-                crate::eval_memory::release_eval_bytes(now.saturating_sub(mark));
+                let now = goose_vector::eval_memory::held_bytes();
+                goose_vector::eval_memory::release_eval_bytes(now.saturating_sub(mark));
                 drop((valid, used));
-                if crate::eval_memory::is_active() {
+                if goose_vector::eval_memory::is_active() {
                     // The entry workspace remains reserved by the caller. The
                     // same mask merge is needed on both paths.
                     retry.try_reserve_total(
@@ -418,17 +359,17 @@ pub fn cast_vector_with_active(
             let out = match (narrow, *scale == 0) {
                 (true, true) => {
                     let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
-                    crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64)
+                    goose_vector::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64)
                 }
                 (true, false) => {
                     let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
-                    crate::AlignedBuffer::from_fn(len, |i| {
+                    goose_vector::AlignedBuffer::from_fn(len, |i| {
                         (slice[i] as i64) as f64 / decimal_divisor
                     })
                 }
-                (false, true) => crate::AlignedBuffer::from_fn(len, |i| slice[i] as f64),
+                (false, true) => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] as f64),
                 (false, false) => {
-                    crate::AlignedBuffer::from_fn(len, |i| slice[i] as f64 / decimal_divisor)
+                    goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] as f64 / decimal_divisor)
                 }
             };
             return Ok(Vector::Flat(FlatVector::Float64 {
@@ -634,7 +575,7 @@ pub fn cast_vector_with_active(
                 let written = on_cast_lane(value, try_mode, |value| {
                     match value {
                         CastValue::Variant(value) => {
-                            if crate::eval_memory::is_active() {
+                            if goose_vector::eval_memory::is_active() {
                                 let bytes = variant_display_workspace(value);
                                 format_guard.try_reserve_total(bytes)?;
                                 scratch.clear();
@@ -932,13 +873,13 @@ mod typed_cast_tests {
     #[test]
     fn dictionary_cast_ignores_unused_codes_and_preserves_row_errors() {
         let values = ["invalid", "42", "999999", "-8"].map(|s| ScalarValue::Utf8(s.into()));
-        let dict = Vector::Dictionary(crate::DictionaryVector {
+        let dict = Vector::Dictionary(goose_vector::DictionaryVector {
             values: std::sync::Arc::new(
                 Vector::from_scalars(&DataType::Utf8, &values)
                     .unwrap()
                     .to_flat(),
             ),
-            indices: crate::AlignedBuffer::from_slice(&[2, 1, 3, 0, 1, 3]),
+            indices: goose_vector::AlignedBuffer::from_slice(&[2, 1, 3, 0, 1, 3]),
             nulls: Some(Bitmap::from_bools(&[true, true, true, false, true, true])),
         });
         let mask = Bitmap::from_bools(&[false, true, true, true, true, true]);
@@ -968,9 +909,9 @@ mod typed_cast_tests {
             ],
         )
         .unwrap();
-        let dict = Vector::Dictionary(crate::DictionaryVector {
+        let dict = Vector::Dictionary(goose_vector::DictionaryVector {
             values: std::sync::Arc::new(float.to_flat()),
-            indices: crate::AlignedBuffer::from_slice(&[1u32, 0, 2, 3]),
+            indices: goose_vector::AlignedBuffer::from_slice(&[1u32, 0, 2, 3]),
             nulls: None,
         });
         for vec in [float, dict] {

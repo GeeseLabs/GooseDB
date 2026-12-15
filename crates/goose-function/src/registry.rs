@@ -41,7 +41,6 @@ use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-use goose_vector::cast_vector_with_active;
 use goose_vector::eval_memory::EvalScratchGuard;
 use stacksafe::stacksafe;
 
@@ -49,6 +48,7 @@ use crate::aggr::AggregateDescriptor;
 use crate::aggr::WindowDescriptor;
 use crate::arith;
 use crate::cast;
+use crate::cast_vector_with_active;
 use crate::cmp;
 use crate::error::FunctionError;
 use crate::interval;
@@ -1279,8 +1279,8 @@ impl FuncRegistry {
                 }
                 self.eval_binary(*op, &left, &child!(right), None, data_type)?
             }
-            Expr::IsNull(inner) => goose_vector::eval_is_null(&child!(inner), false),
-            Expr::IsNotNull(inner) => goose_vector::eval_is_null(&child!(inner), true),
+            Expr::IsNull(inner) => crate::eval_is_null(&child!(inner), false),
+            Expr::IsNotNull(inner) => crate::eval_is_null(&child!(inner), true),
             Expr::InList {
                 expr,
                 list,
@@ -1513,9 +1513,8 @@ pub fn nullif_keep(
     right: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<SelectivityVector, FunctionError> {
-    let equal =
-        goose_vector::kernels::eval_cmp_selection_with_active(left, BinaryOp::Eq, right, active)
-            .map_err(FunctionError::from_vector)?;
+    let equal = crate::kernels::eval_cmp_selection_with_active(left, BinaryOp::Eq, right, active)
+        .map_err(FunctionError::from_vector)?;
     Ok(active
         .cloned()
         .unwrap_or_else(|| SelectivityVector::all(left.len()))

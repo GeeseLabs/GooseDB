@@ -624,7 +624,7 @@ fn prefilter_with_keys(
                 } else {
                     let mut h = vec![0; n];
                     for (i, v) in partition.iter().enumerate() {
-                        goose_vector::hash_key_column(
+                        goose_function::hash_key_column(
                             &Vector::Flat(v.clone()),
                             &mut h,
                             i,
@@ -1473,7 +1473,7 @@ fn execute_charged(
             let len = chunk.min(n - start);
             let mut hashes = vec![0; len];
             for (k, v) in keys.iter().enumerate() {
-                goose_vector::hash_key_column(
+                goose_function::hash_key_column(
                     &Vector::Flat(v.slice(start, len)),
                     &mut hashes,
                     k,

@@ -18,10 +18,10 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-use goose_vector::eval_binary as vec_eval_binary;
-use goose_vector::eval_unary_not as vec_eval_unary_not;
 
 use crate::error::FunctionError;
+use crate::eval_binary as vec_eval_binary;
+use crate::eval_unary_not as vec_eval_unary_not;
 
 /// Evaluates comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`) and logical (`AND`, `OR`) ops.
 ///
@@ -38,7 +38,7 @@ pub fn eval_cmp_or_logic(
     }
     let mask = active.and_then(SelectivityVector::bitmap);
     if op.is_comparison() {
-        return goose_vector::kernels::eval_comparison_with_active(lhs, op, rhs, mask)
+        return crate::kernels::eval_comparison_with_active(lhs, op, rhs, mask)
             .map_err(FunctionError::from_vector);
     }
     vec_eval_binary(lhs, op, rhs)
@@ -97,7 +97,7 @@ pub fn eval_distinct_selection(
         None
     };
     if let Some(other) = single_null {
-        let selection = match goose_vector::eval_is_null(other, negated) {
+        let selection = match crate::eval_is_null(other, negated) {
             Vector::Constant(c) if matches!(c.value(), goose_ir::ScalarValue::Boolean(true)) => {
                 SelectivityVector::all(len)
             }
@@ -114,7 +114,7 @@ pub fn eval_distinct_selection(
         });
     }
 
-    let equal = goose_vector::eval_cmp_selection_with_active(lhs, BinaryOp::Eq, rhs, active)
+    let equal = crate::eval_cmp_selection_with_active(lhs, BinaryOp::Eq, rhs, active)
         .map_err(FunctionError::from_vector)?;
     let both_nullable = lhs.may_have_nulls() && rhs.may_have_nulls();
     if !both_nullable && !negated {

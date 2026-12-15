@@ -225,7 +225,7 @@ fn partition_batch_by_exprs(
     }
     let mut hash_buf = vec![0; n];
     for (ki, kv) in key_vecs.iter().enumerate() {
-        goose_vector::hash_key_column(kv, &mut hash_buf, ki, key_vecs.len());
+        goose_function::hash_key_column(kv, &mut hash_buf, ki, key_vecs.len());
     }
     let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     // Count first so bucket capacities sum to exactly n even under skew.

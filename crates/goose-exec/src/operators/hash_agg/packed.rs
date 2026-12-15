@@ -1512,7 +1512,7 @@ mod tests {
                 resolved.iter().map(ResolvedKeyVec::as_reader).collect();
             let mut hashes = vec![0u64; a.len()];
             for (ki, kv) in vecs.iter().enumerate() {
-                goose_vector::hash_key_column(kv, &mut hashes, ki, vecs.len());
+                goose_function::hash_key_column(kv, &mut hashes, ki, vecs.len());
             }
             let batch = Packed::batch(std::slice::from_ref(table), &readers, a.len(), None)
                 .expect("nullable Int32 pair packs");
@@ -1599,7 +1599,7 @@ mod tests {
                 resolved.iter().map(ResolvedKeyVec::as_reader).collect();
             let mut hashes = vec![0u64; a.len()];
             for (ki, kv) in vecs.iter().enumerate() {
-                goose_vector::hash_key_column(kv, &mut hashes, ki, vecs.len());
+                goose_function::hash_key_column(kv, &mut hashes, ki, vecs.len());
             }
             let batch = Packed::batch(std::slice::from_ref(table), &readers, a.len(), None)
                 .expect("nullable UInt32+Date32 pair packs");

@@ -15,10 +15,10 @@
 use std::sync::Arc;
 
 use goose_ir::ErrorCode;
+use goose_vector::buffer::AlignedBuffer;
+use goose_vector::vector::DictionaryVector;
 
 use super::*;
-use crate::buffer::AlignedBuffer;
-use crate::vector::DictionaryVector;
 
 const OPS: [BinaryOp; 6] = [
     BinaryOp::Eq,

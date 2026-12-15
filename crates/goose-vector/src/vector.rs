@@ -395,9 +395,21 @@ impl DictionaryVector {
     }
 }
 
-#[cfg(test)]
+#[cfg(debug_assertions)]
 thread_local! {
-    pub(crate) static DICTIONARY_FLATTENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DICTIONARY_FLATTENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn dictionary_flatten_count() -> usize {
+    DICTIONARY_FLATTENS.get()
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn reset_dictionary_flatten_count() {
+    DICTIONARY_FLATTENS.set(0);
 }
 
 /// Column vector with flat, constant, or dictionary encoding.
@@ -1084,6 +1096,63 @@ impl Vector {
         bytes
     }
 
+    /// CAST and TRY_CAST both visit only represented codes first. The former
+    /// can retry in row order, in which case the kernel admits the difference.
+    pub fn cast_workspace(&self, target: &DataType, masked: bool) -> usize {
+        let len = self.len();
+        let source = self.data_type();
+        if len == 0 || *target == DataType::Null || source == DataType::Null {
+            return 0;
+        }
+        let bits = len.div_ceil(64) * size_of::<u64>();
+        let validity = match self {
+            Self::Constant(c) => {
+                return if !masked || c.value().is_null() {
+                    0
+                } else if *target == DataType::Boolean {
+                    bits
+                } else {
+                    len.saturating_mul(size_of::<u32>())
+                };
+            }
+            Self::Flat(f) => f.nulls().is_some(),
+            Self::Dictionary(d) => d.nulls.is_some(),
+        };
+        let mask_bytes = if masked && validity { bits } else { 0 };
+        if source == *target {
+            return mask_bytes;
+        }
+        if let Self::Dictionary(d) = self
+            && d.values.len() < len
+        {
+            let used = d.values.len().div_ceil(64) * size_of::<u64>();
+            return mask_bytes
+                .saturating_add(used)
+                .saturating_add(d.values.to_vector().cast_workspace(target, true));
+        }
+        mask_bytes.saturating_add(self.dense_cast_workspace(target))
+    }
+
+    /// Workspace bytes required for a dense row-order cast into `target`.
+    pub fn dense_cast_workspace(&self, target: &DataType) -> usize {
+        let len = self.len();
+        let bits = len.div_ceil(64) * size_of::<u64>();
+        let output = match (self.data_type(), target) {
+            // Reinterpretation moves the decoded buffers into the result.
+            (DataType::TimestampMicros, DataType::Int64)
+            | (DataType::Int64, DataType::TimestampMicros)
+            | (DataType::Date32, DataType::Int32)
+            | (DataType::Int32, DataType::Date32) => 0,
+            // Variable-width builders admit their own storage.
+            (_, ty) if ty.is_variable_width() => 0,
+            (_, DataType::Boolean) => 2 * bits,
+            (_, ty) => len
+                .saturating_mul(ty.nominal_byte_width())
+                .saturating_add(bits),
+        };
+        self.dictionary_decode_bytes(bits).saturating_add(output)
+    }
+
     fn flatten_scalar(value: &ScalarValue, len: usize) -> exn::Result<FlatVector, VectorError> {
         match value {
             ScalarValue::Null(dt) => {
@@ -1256,7 +1325,7 @@ impl Vector {
             Vector::Flat(f) => f.clone(),
             Vector::Constant(c) => Self::flatten_scalar(c.value(), c.len)?,
             Vector::Dictionary(d) => {
-                #[cfg(test)]
+                #[cfg(debug_assertions)]
                 DICTIONARY_FLATTENS.set(DICTIONARY_FLATTENS.get() + 1);
                 let len = d.indices.len();
                 if d.values.is_empty() {

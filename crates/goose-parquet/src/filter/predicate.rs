@@ -88,7 +88,7 @@ impl ColumnPredicate {
                 active,
             )?),
             Self::NotBetween(low, high) => complement(
-                goose_vector::eval_between_selection(input, low, high, active)
+                goose_function::eval_between_selection(input, low, high, active)
                     .map_err(IoError::from_vector)?,
             ),
             Self::Distinct(lit) => goose_function::cmp::eval_distinct_selection(
@@ -118,7 +118,7 @@ impl ColumnPredicate {
                 let matches = reg
                     .eval_scalar(*func, &[value, &pattern], active, &DataType::Boolean, len)
                     .map_err(from_function)?;
-                goose_vector::eval_cmp_selection_with_active(
+                goose_function::eval_cmp_selection_with_active(
                     &matches,
                     BinaryOp::Eq,
                     &Vector::new_constant(ScalarValue::Boolean(!negated), len),

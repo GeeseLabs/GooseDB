@@ -93,7 +93,7 @@ fn partition_batch_by_leading_keys(
     if !super::packed::fill_static_hashes(key_types, &batch.columns[..num_keys], hash_buf) {
         hash_buf.resize(n, 0);
         for (ki, col) in batch.columns[..num_keys].iter().enumerate() {
-            goose_vector::hash_key_column(col, hash_buf, ki, num_keys);
+            goose_function::hash_key_column(col, hash_buf, ki, num_keys);
         }
     }
     let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -826,7 +826,7 @@ impl DistinctAggregation<'_> {
             let keys = self.exec.eval_group_exprs(&batch)?;
             let mut hash = vec![0; batch.num_rows];
             for (i, key) in keys.iter().enumerate() {
-                goose_vector::hash_key_column(key, &mut hash, i, keys.len());
+                goose_function::hash_key_column(key, &mut hash, i, keys.len());
             }
             let mut rows = vec![Vec::new(); fan];
             for (r, h) in hash.into_iter().enumerate() {

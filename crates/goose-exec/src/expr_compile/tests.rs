@@ -1572,7 +1572,7 @@ mod tests {
         let bytes = n * size_of::<goose_vector::VariantSlice>() + eval::bitmap_bytes(n);
         bounded(bytes - 1, || {
             assert_eq!(
-                goose_vector::cast_vector(&nulls, &DataType::Variant)
+                goose_function::cast_vector(&nulls, &DataType::Variant)
                     .unwrap_err()
                     .code,
                 ErrorCode::MemoryLimitExceeded
@@ -1580,7 +1580,7 @@ mod tests {
             assert_eq!(held_bytes(), 0);
         });
         bounded(bytes, || {
-            let out = goose_vector::cast_vector(&nulls, &DataType::Variant).unwrap();
+            let out = goose_function::cast_vector(&nulls, &DataType::Variant).unwrap();
             assert!(out.is_null(n - 1));
             assert_eq!(held_bytes(), bytes);
         });

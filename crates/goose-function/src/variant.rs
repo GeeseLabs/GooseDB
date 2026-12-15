@@ -201,7 +201,7 @@ pub(crate) fn eval_string_split(
         let encoded = 16usize
             .saturating_add(payload)
             .saturating_add(entries.saturating_mul(12));
-        if encoded > goose_vector::MAX_STRING_BYTES {
+        if encoded > crate::MAX_STRING_BYTES {
             exn::bail!(FunctionError::overflow(
                 "STRING_SPLIT exceeds scalar array size limit"
             ));
@@ -265,7 +265,7 @@ pub(crate) fn eval_series(
             0
         };
         // Each signed integer needs up to eight payload bytes and an eight-byte entry.
-        if count > ((goose_vector::MAX_STRING_BYTES - 16) / 16) as i128 {
+        if count > ((crate::MAX_STRING_BYTES - 16) / 16) as i128 {
             exn::bail!(FunctionError::overflow(
                 "GENERATE_SERIES exceeds scalar array size limit"
             ));

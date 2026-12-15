@@ -18,6 +18,7 @@ use std::collections::HashSet;
 
 use goose_function::BinaryOpEntry;
 use goose_function::ScalarFuncEntry;
+use goose_function::select_boolean;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
@@ -25,7 +26,6 @@ use goose_vector::MutableBuffer;
 use goose_vector::QueryDeadline;
 use goose_vector::StringViewBuilder;
 use goose_vector::eval_memory::EvalScratchGuard;
-use goose_vector::select_boolean;
 
 use super::dag::Block;
 use super::dag::DagNode;
@@ -767,7 +767,7 @@ impl DagNode {
                 .try_resize(workspace)
                 .map_err(ExecError::from_vector)?;
             if let Some(value) =
-                goose_vector::kernels::eval_dictionary_broadcast(&args[0], entry.op, &args[1])
+                goose_function::kernels::eval_dictionary_broadcast(&args[0], entry.op, &args[1])
             {
                 let masked = if let Some(mask) = active
                     .filter(|m| !m.is_all_selected())
@@ -916,7 +916,7 @@ impl DagNode {
                     && (!partial_active || native_division)
                     && matches!(args[1].as_ref(), Vector::Constant(_))
                     && matches!(args[0].as_ref(), Vector::Flat(FlatVector::Decimal128 { values, .. })
-                        if goose_vector::kernels::decimal_magnitude_bound(values.as_slice()) <= i64::MAX as u128);
+                        if goose_function::kernels::decimal_magnitude_bound(values.as_slice()) <= i64::MAX as u128);
                 let decoded = args
                     .iter()
                     .map(|v| {
@@ -1002,7 +1002,7 @@ impl DagNode {
                 (entry.eval)(entry.op, &args[0], active, ty).map_err(ExecError::from_function)?
             }
             Op::Binary(entry) => binary(entry, &args[0], &args[1], active, ty)?,
-            Op::IsNull(negated) => goose_vector::eval_is_null(&args[0], *negated),
+            Op::IsNull(negated) => goose_function::eval_is_null(&args[0], *negated),
             Op::NullIfValidity(negated) => {
                 let valid = if let (Vector::Constant(left), Vector::Constant(right)) =
                     (args[0].as_ref(), args[1].as_ref())
@@ -1054,7 +1054,7 @@ impl DagNode {
             Op::AdjustedDecimalProduct(a) => {
                 let factor = &args[0];
                 let input = &args[1];
-                if let Some(v) = goose_vector::kernels::try_adjusted_decimal_product_selected(
+                if let Some(v) = goose_function::kernels::try_adjusted_decimal_product_selected(
                     factor,
                     input,
                     &a.literal,
@@ -1391,7 +1391,7 @@ fn case(
         let v = if v.data_type() == *target {
             v
         } else {
-            Arc::new(goose_vector::cast_vector(&v, target).map_err(ExecError::from_vector)?)
+            Arc::new(goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)?)
         };
         for &r in rows {
             order[r as usize] = written;
@@ -1413,7 +1413,7 @@ fn case(
         let comparison = base
             .as_ref()
             .and_then(|v| {
-                goose_vector::eval_cmp_selection_with_active(
+                goose_function::eval_cmp_selection_with_active(
                     v,
                     goose_ir::BinaryOp::Eq,
                     &value,

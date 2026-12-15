@@ -49,7 +49,7 @@ pub fn eval_upper_lower(
     upper: bool,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
-    goose_vector::kernels::eval_string_upper_lower_with_active(
+    crate::kernels::eval_string_upper_lower_with_active(
         arg,
         upper,
         active.and_then(SelectivityVector::bitmap),
@@ -64,18 +64,15 @@ pub fn eval_length(
     if arg.data_type() == DataType::Binary {
         return eval_octet_length(arg, active);
     }
-    goose_vector::kernels::eval_string_length_with_active(
-        arg,
-        active.and_then(SelectivityVector::bitmap),
-    )
-    .map_err(FunctionError::from_vector)
+    crate::kernels::eval_string_length_with_active(arg, active.and_then(SelectivityVector::bitmap))
+        .map_err(FunctionError::from_vector)
 }
 
 pub fn eval_octet_length(
     arg: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
-    goose_vector::kernels::eval_octet_length(arg, active.and_then(SelectivityVector::bitmap))
+    crate::kernels::eval_octet_length(arg, active.and_then(SelectivityVector::bitmap))
         .map_err(FunctionError::from_vector)
 }
 
@@ -581,7 +578,7 @@ fn eval_transform(
     ) -> exn::Result<Cow<'a, Vector>, FunctionError> {
         let cow = if v.data_type() != DataType::Int64 {
             Cow::Owned(
-                goose_vector::cast_vector_with_active(
+                crate::cast_vector_with_active(
                     v,
                     if constant {
                         None
@@ -1247,7 +1244,7 @@ fn eval_mixed_concat(
     Ok(Vector::Flat(output.finish()))
 }
 
-pub(crate) use goose_vector::MAX_STRING_BYTES;
+pub(crate) use crate::MAX_STRING_BYTES;
 
 fn concat_values<'a>(
     values: impl IntoIterator<Item = &'a ScalarValue>,

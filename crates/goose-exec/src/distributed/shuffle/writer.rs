@@ -47,9 +47,9 @@ impl DriverShuffleWriter<'_> {
                 let hashes = &mut scratch[..rows];
                 for (index, column) in batch.columns.iter().enumerate() {
                     if rows == batch.num_rows {
-                        goose_vector::hash_key_column(column, hashes, index, batch.columns.len());
+                        goose_function::hash_key_column(column, hashes, index, batch.columns.len());
                     } else {
-                        goose_vector::hash_key_column(
+                        goose_function::hash_key_column(
                             &column.slice(start, rows),
                             hashes,
                             index,

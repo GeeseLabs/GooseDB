@@ -329,6 +329,11 @@ pub(super) fn hash_wide(v: u128) -> u64 {
 
 pub(super) fn hashed(keys: &[FlatVector], start: usize, out: &mut [u64]) {
     for (i, v) in keys.iter().enumerate() {
-        goose_vector::hash_key_column(&Vector::Flat(v.slice(start, out.len())), out, i, keys.len());
+        goose_function::hash_key_column(
+            &Vector::Flat(v.slice(start, out.len())),
+            out,
+            i,
+            keys.len(),
+        );
     }
 }

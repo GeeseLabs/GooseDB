@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
+use goose_function::hash_vector;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -28,7 +29,6 @@ use goose_ir::hash::TableSet;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-use goose_vector::hash_vector;
 
 use super::adaptive::AdaptiveState;
 use super::adaptive::DriverAggState;
@@ -1232,7 +1232,7 @@ impl HashAggExec {
                 } else {
                     hash_buf.resize(num_rows, 0);
                     for (ki, kv) in key_vecs.iter().enumerate() {
-                        goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
+                        goose_function::hash_key_column(kv, hash_buf, ki, key_vecs.len());
                     }
                     packed::Packed::batch(
                         std::slice::from_ref(table),
@@ -1278,7 +1278,7 @@ impl HashAggExec {
                 } else {
                     hash_buf.resize(num_rows, 0);
                     for (ki, kv) in key_vecs.iter().enumerate() {
-                        goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
+                        goose_function::hash_key_column(kv, hash_buf, ki, key_vecs.len());
                     }
                     packed::Packed::batch(partitions, &readers, hash_buf.len(), reuse)
                 };
@@ -1366,7 +1366,7 @@ impl HashAggExec {
         ) {
             stage.hash_buf.resize(num_rows, 0);
             for (ki, kv) in key_vecs.iter().enumerate() {
-                goose_vector::hash_key_column(kv, &mut stage.hash_buf, ki, key_vecs.len());
+                goose_function::hash_key_column(kv, &mut stage.hash_buf, ki, key_vecs.len());
             }
         }
         stage.scatter_batch(key_vecs, &arg_vecs, active_indices, num_rows)?;

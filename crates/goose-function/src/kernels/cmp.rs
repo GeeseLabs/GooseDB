@@ -17,21 +17,21 @@ use std::cmp::Ordering;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_vector::bitmap::Bitmap;
+use goose_vector::bitmap::MutableBitmap;
+use goose_vector::bitmap::SelectivityVector;
+use goose_vector::bitmap::combine_nulls;
+use goose_vector::buffer::MutableBuffer;
+use goose_vector::error::VectorError;
+use goose_vector::eval_memory::EvalScratchGuard;
+use goose_vector::vector::DictionaryVector;
+use goose_vector::vector::FlatVector;
+use goose_vector::vector::StringView;
+use goose_vector::vector::Vector;
 
-use crate::bitmap::Bitmap;
-use crate::bitmap::MutableBitmap;
-use crate::bitmap::SelectivityVector;
-use crate::bitmap::combine_nulls;
-use crate::buffer::MutableBuffer;
-use crate::error::VectorError;
-use crate::eval_memory::EvalScratchGuard;
 use crate::kernels::arith::Coefficients;
 use crate::kernels::arith::flatten_dictionary;
 use crate::kernels::cast::cast_vector_with_active;
-use crate::vector::DictionaryVector;
-use crate::vector::FlatVector;
-use crate::vector::StringView;
-use crate::vector::Vector;
 
 /// Selects active rows that equal `expected`; SQL NULL matches neither truth value.
 pub fn select_boolean(
@@ -59,19 +59,19 @@ pub fn select_boolean(
         let selected = select_boolean(&d.values.to_vector(), expected, None)?;
         return Ok(map_dictionary_selection(d, rows.as_bitmap(), &selected));
     }
-    let Some(input) = input.view::<crate::BooleanType>() else {
+    let Some(input) = input.view::<goose_vector::BooleanType>() else {
         exn::bail!(VectorError::type_mismatch(format!(
             "Expected Boolean predicate, got {:?}",
             input.data_type()
         )));
     };
     match input {
-        crate::VectorView::Const { value, len, .. } => Ok(if value == Some(expected) {
+        goose_vector::VectorView::Const { value, len, .. } => Ok(if value == Some(expected) {
             rows.clone()
         } else {
             SelectivityVector::empty(len)
         }),
-        crate::VectorView::Flat(flat) => {
+        goose_vector::VectorView::Flat(flat) => {
             let bits = if expected {
                 flat.values.clone()
             } else {
@@ -83,7 +83,7 @@ pub fn select_boolean(
             };
             Ok(rows.intersect(&SelectivityVector::from_bitmap(bits)))
         }
-        crate::VectorView::Dictionary { .. } => {
+        goose_vector::VectorView::Dictionary { .. } => {
             let mut matches = MutableBitmap::new_all_unset(input.len());
             for row in rows.iter_selected() {
                 if input.get(row) == Some(expected) {
@@ -375,20 +375,18 @@ fn comparison_codes(
     }
 }
 
-impl crate::ConstantVector {
-    /// Evaluate a scalar BETWEEN predicate before allocating a filter selection.
-    pub fn matches_between(
-        &self,
-        low: &ScalarValue,
-        high: &ScalarValue,
-    ) -> exn::Result<bool, VectorError> {
-        if self.value().is_null() || low.is_null() || high.is_null() {
-            return Ok(false);
-        }
-        let ge = compare_constants(self.value(), BinaryOp::GtEq, low)?;
-        let le = compare_constants(self.value(), BinaryOp::LtEq, high)?;
-        Ok(ge && le)
+/// Evaluate a scalar BETWEEN predicate before allocating a filter selection.
+pub fn constant_matches_between(
+    c: &goose_vector::ConstantVector,
+    low: &ScalarValue,
+    high: &ScalarValue,
+) -> exn::Result<bool, VectorError> {
+    if c.value().is_null() || low.is_null() || high.is_null() {
+        return Ok(false);
     }
+    let ge = compare_constants(c.value(), BinaryOp::GtEq, low)?;
+    let le = compare_constants(c.value(), BinaryOp::LtEq, high)?;
+    Ok(ge && le)
 }
 
 fn between_entries(bytes: usize) -> exn::Result<Option<EvalScratchGuard>, VectorError> {
@@ -423,7 +421,7 @@ pub fn eval_between_selection(
     }
 
     if let Vector::Constant(c) = vec {
-        return if !c.matches_between(low, high)? {
+        return if !constant_matches_between(c, low, high)? {
             Ok(SelectivityVector::empty(len))
         } else if let Some(act) = active {
             Ok(act.clone())
@@ -627,8 +625,8 @@ pub fn eval_between_selection(
             (Date32, i32, std::convert::identity),
             (Int64, i64, std::convert::identity),
             (TimestampMicros, i64, std::convert::identity),
-            (Float32, f32, crate::OrderedF32),
-            (Float64, f64, crate::OrderedF64),
+            (Float32, f32, goose_vector::OrderedF32),
+            (Float64, f64, goose_vector::OrderedF64),
         ] {
             match (v_flat, &lo_cast, &hi_cast) {
                 #(
@@ -782,14 +780,14 @@ fn eval_order_words(
 
 pub(super) fn byte_lane(input: &Vector, row: usize) -> Option<&[u8]> {
     Some(match input.decoded_row(row)? {
-        crate::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i) => {
+        goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i) => {
             views[i].as_bytes(buffers)
         }
-        crate::DecodedRow::Flat(FlatVector::Binary { views, buffers, .. }, i) => {
+        goose_vector::DecodedRow::Flat(FlatVector::Binary { views, buffers, .. }, i) => {
             views[i].0.as_bytes(buffers)
         }
-        crate::DecodedRow::Constant(ScalarValue::Utf8(s)) => s.as_bytes(),
-        crate::DecodedRow::Constant(ScalarValue::Binary(b)) => b.as_slice(),
+        goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s)) => s.as_bytes(),
+        goose_vector::DecodedRow::Constant(ScalarValue::Binary(b)) => b.as_slice(),
         _ => unreachable!(),
     })
 }
@@ -930,7 +928,7 @@ fn eval_cmp_bitmaps_inner(
                 );
                 let entry_scratch =
                     entry_bits.saturating_mul(1 + usize::from(needs_codes) + entry_nulls);
-                let mut payload = crate::eval_memory::EvalScratchGuard::default();
+                let mut payload = goose_vector::eval_memory::EvalScratchGuard::default();
                 let admitted = payload
                     .try_reserve_total(scalar_payload.saturating_add(entry_scratch))
                     .is_ok();
@@ -1022,31 +1020,37 @@ fn eval_cmp_bitmaps_inner(
                         let int_row = ints.decoded_row(row)?;
                         let flt_row = floats.decoded_row(row)?;
                         let float = match flt_row {
-                            crate::DecodedRow::Flat(FlatVector::Float32 { values, .. }, fi) => {
-                                f64::from(values[fi])
+                            goose_vector::DecodedRow::Flat(
+                                FlatVector::Float32 { values, .. },
+                                fi,
+                            ) => f64::from(values[fi]),
+                            goose_vector::DecodedRow::Flat(
+                                FlatVector::Float64 { values, .. },
+                                fi,
+                            ) => values[fi],
+                            goose_vector::DecodedRow::Constant(ScalarValue::Float32(x)) => {
+                                f64::from(*x)
                             }
-                            crate::DecodedRow::Flat(FlatVector::Float64 { values, .. }, fi) => {
-                                values[fi]
-                            }
-                            crate::DecodedRow::Constant(ScalarValue::Float32(x)) => f64::from(*x),
-                            crate::DecodedRow::Constant(ScalarValue::Float64(x)) => *x,
+                            goose_vector::DecodedRow::Constant(ScalarValue::Float64(x)) => *x,
                             _ => return None,
                         };
                         let cmp = if is_signed {
                             let value = match int_row {
-                                crate::DecodedRow::Flat(FlatVector::Int64 { values, .. }, ii) => {
-                                    values[ii]
-                                }
-                                crate::DecodedRow::Constant(ScalarValue::Int64(x)) => *x,
+                                goose_vector::DecodedRow::Flat(
+                                    FlatVector::Int64 { values, .. },
+                                    ii,
+                                ) => values[ii],
+                                goose_vector::DecodedRow::Constant(ScalarValue::Int64(x)) => *x,
                                 _ => return None,
                             };
                             goose_ir::types::cmp_i64_f64(value, float)
                         } else {
                             let value = match int_row {
-                                crate::DecodedRow::Flat(FlatVector::UInt64 { values, .. }, ii) => {
-                                    values[ii]
-                                }
-                                crate::DecodedRow::Constant(ScalarValue::UInt64(x)) => *x,
+                                goose_vector::DecodedRow::Flat(
+                                    FlatVector::UInt64 { values, .. },
+                                    ii,
+                                ) => values[ii],
+                                goose_vector::DecodedRow::Constant(ScalarValue::UInt64(x)) => *x,
                                 _ => return None,
                             };
                             goose_ir::types::cmp_u64_f64(value, float)
@@ -1075,34 +1079,35 @@ fn eval_cmp_bitmaps_inner(
             }
             let coeff = |v: &Vector, row: usize| -> Option<(i128, i8)> {
                 Some(match v.decoded_row(row)? {
-                    crate::DecodedRow::Flat(FlatVector::Decimal128 { values, scale, .. }, i) => {
-                        (values[i], *scale)
-                    }
-                    crate::DecodedRow::Flat(FlatVector::Int8 { values, .. }, i) => {
+                    goose_vector::DecodedRow::Flat(
+                        FlatVector::Decimal128 { values, scale, .. },
+                        i,
+                    ) => (values[i], *scale),
+                    goose_vector::DecodedRow::Flat(FlatVector::Int8 { values, .. }, i) => {
                         (i128::from(values[i]), 0)
                     }
-                    crate::DecodedRow::Flat(FlatVector::Int16 { values, .. }, i) => {
+                    goose_vector::DecodedRow::Flat(FlatVector::Int16 { values, .. }, i) => {
                         (i128::from(values[i]), 0)
                     }
-                    crate::DecodedRow::Flat(FlatVector::Int32 { values, .. }, i) => {
+                    goose_vector::DecodedRow::Flat(FlatVector::Int32 { values, .. }, i) => {
                         (i128::from(values[i]), 0)
                     }
-                    crate::DecodedRow::Flat(FlatVector::Int64 { values, .. }, i) => {
+                    goose_vector::DecodedRow::Flat(FlatVector::Int64 { values, .. }, i) => {
                         (i128::from(values[i]), 0)
                     }
-                    crate::DecodedRow::Flat(FlatVector::UInt8 { values, .. }, i) => {
+                    goose_vector::DecodedRow::Flat(FlatVector::UInt8 { values, .. }, i) => {
                         (i128::from(values[i]), 0)
                     }
-                    crate::DecodedRow::Flat(FlatVector::UInt16 { values, .. }, i) => {
+                    goose_vector::DecodedRow::Flat(FlatVector::UInt16 { values, .. }, i) => {
                         (i128::from(values[i]), 0)
                     }
-                    crate::DecodedRow::Flat(FlatVector::UInt32 { values, .. }, i) => {
+                    goose_vector::DecodedRow::Flat(FlatVector::UInt32 { values, .. }, i) => {
                         (i128::from(values[i]), 0)
                     }
-                    crate::DecodedRow::Flat(FlatVector::UInt64 { values, .. }, i) => {
+                    goose_vector::DecodedRow::Flat(FlatVector::UInt64 { values, .. }, i) => {
                         (i128::from(values[i]), 0)
                     }
-                    crate::DecodedRow::Constant(sv) => goose_ir::decimal::coefficient(sv)?,
+                    goose_vector::DecodedRow::Constant(sv) => goose_ir::decimal::coefficient(sv)?,
                     _ => return None,
                 })
             };
@@ -1257,10 +1262,10 @@ fn eval_cmp_bitmaps_inner(
             if !matches!($lvec, Vector::Flat(_)) || matches!($rvec, Vector::Dictionary(_)) {
                 let read = |v: &Vector, row| {
                     Some($key(match v.decoded_row(row)? {
-                        crate::DecodedRow::Flat(FlatVector::$variant { values, .. }, i) => {
+                        goose_vector::DecodedRow::Flat(FlatVector::$variant { values, .. }, i) => {
                             values[i]
                         }
-                        crate::DecodedRow::Constant(sv) => extract_prim::<$ty>(sv),
+                        goose_vector::DecodedRow::Constant(sv) => extract_prim::<$ty>(sv),
                         _ => unreachable!(),
                     }))
                 };
@@ -1356,8 +1361,8 @@ fn eval_cmp_bitmaps_inner(
         DataType::Date32 => cmp_prim!(Date32, i32, lhs_cast, rhs_cast),
         DataType::Int64 => cmp_prim!(Int64, i64, lhs_cast, rhs_cast),
         DataType::TimestampMicros => cmp_prim!(TimestampMicros, i64, lhs_cast, rhs_cast),
-        DataType::Float32 => cmp_prim!(Float32, f32, lhs_cast, rhs_cast, crate::OrderedF32),
-        DataType::Float64 => cmp_prim!(Float64, f64, lhs_cast, rhs_cast, crate::OrderedF64),
+        DataType::Float32 => cmp_prim!(Float32, f32, lhs_cast, rhs_cast, goose_vector::OrderedF32),
+        DataType::Float64 => cmp_prim!(Float64, f64, lhs_cast, rhs_cast, goose_vector::OrderedF64),
         DataType::Boolean => {
             let FlatVector::Boolean {
                 values: lv,
@@ -1451,8 +1456,9 @@ fn eval_cmp_bitmaps_inner(
             };
             let l_views_slice = l_views.as_slice();
             let cmp_view =
-                |lv: &StringView, rv: &StringView, r_bufs: &[crate::vector::StringBuffer]| match op
-                {
+                |lv: &StringView,
+                 rv: &StringView,
+                 r_bufs: &[goose_vector::vector::StringBuffer]| match op {
                     BinaryOp::Eq => lv.eq_view(rv, l_bufs, r_bufs),
                     BinaryOp::NotEq => !lv.eq_view(rv, l_bufs, r_bufs),
                     _ => op_matches_ord(op, lv.cmp_view(rv, l_bufs, r_bufs)),
@@ -1721,9 +1727,11 @@ mod typed_comparison_tests;
 
 #[cfg(test)]
 mod dictionary_tests {
+    use goose_vector::AlignedBuffer;
+    use goose_vector::vector::dictionary_flatten_count;
+    use goose_vector::vector::reset_dictionary_flatten_count;
+
     use super::*;
-    use crate::AlignedBuffer;
-    use crate::vector::DICTIONARY_FLATTENS;
 
     fn dictionary(values: Vector) -> Vector {
         Vector::from_dictionary(
@@ -1761,7 +1769,7 @@ mod dictionary_tests {
         let constant = Vector::new_constant(ScalarValue::Int64(20), input.len());
         let flat = Vector::Flat(constant.to_flat());
         let [_, sparse] = masks();
-        let before = DICTIONARY_FLATTENS.get();
+        let before = dictionary_flatten_count();
         for other in [&constant, &flat, &input] {
             for (lhs, rhs) in [(&input, other), (other, &input)] {
                 let selected =
@@ -1772,7 +1780,7 @@ mod dictionary_tests {
         let between =
             eval_between_selection(&input, &10_i64.into(), &20_i64.into(), Some(&sparse)).unwrap();
         assert_eq!(between.to_indices(), [1]);
-        assert_eq!(DICTIONARY_FLATTENS.get(), before);
+        assert_eq!(dictionary_flatten_count(), before);
     }
 
     #[test]
@@ -1792,11 +1800,11 @@ mod dictionary_tests {
             active.set(row);
         }
         let active = SelectivityVector::from_bitmap(active.freeze());
-        DICTIONARY_FLATTENS.set(0);
+        reset_dictionary_flatten_count();
         let selected =
             eval_between_selection(&input, &1_i64.into(), &10_i64.into(), Some(&active)).unwrap();
         assert_eq!(selected.active_count(), 10);
-        assert_eq!(DICTIONARY_FLATTENS.get(), 0);
+        assert_eq!(dictionary_flatten_count(), 0);
     }
 
     #[test]
@@ -1993,9 +2001,8 @@ mod dictionary_tests {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
 
-        use crate::eval_memory::EvalMemoryScope;
-        use crate::eval_memory::EvalMemoryTracker;
-        use crate::vector::DICTIONARY_FLATTENS;
+        use goose_vector::eval_memory::EvalMemoryScope;
+        use goose_vector::eval_memory::EvalMemoryTracker;
 
         struct TightTracker {
             limit: usize,
@@ -2059,10 +2066,10 @@ mod dictionary_tests {
             peak: AtomicUsize::new(0),
         });
         let _scope = EvalMemoryScope::enter(Arc::clone(&tracker) as Arc<dyn EvalMemoryTracker>);
-        DICTIONARY_FLATTENS.set(0);
+        reset_dictionary_flatten_count();
         let out =
             eval_comparison_with_active(&dict, BinaryOp::Eq, &constant, Some(&active)).unwrap();
-        assert_eq!(DICTIONARY_FLATTENS.get(), 0);
+        assert_eq!(dictionary_flatten_count(), 0);
         assert_eq!(tracker.used.load(Ordering::Acquire), 0);
         assert!(tracker.peak.load(Ordering::Acquire) <= 256);
         for row in [0, 1, 10, 11, dict_len, dict_len + 10, len - 2, len - 1] {
@@ -2080,10 +2087,10 @@ mod dictionary_tests {
         // Mixed wide-integer/float and cross-scale Decimal dictionary comparisons also
         // fall back to borrowed-lane evaluation without flattening when entry scratch is denied.
         let float_const = Vector::new_constant(ScalarValue::Float64(10.0), len);
-        DICTIONARY_FLATTENS.set(0);
+        reset_dictionary_flatten_count();
         let out_f =
             eval_comparison_with_active(&dict, BinaryOp::Eq, &float_const, Some(&active)).unwrap();
-        assert_eq!(DICTIONARY_FLATTENS.get(), 0);
+        assert_eq!(dictionary_flatten_count(), 0);
         assert_eq!(tracker.used.load(Ordering::Acquire), 0);
         for row in [0, 1, 10, 11, dict_len, dict_len + 10, len - 2, len - 1] {
             if !active.is_set(row) || row % dict_len == 0 {
@@ -2110,10 +2117,10 @@ mod dictionary_tests {
             nulls: None,
         });
         let dec_const = Vector::new_constant(ScalarValue::Decimal128(10_000, 12, 3), len);
-        DICTIONARY_FLATTENS.set(0);
+        reset_dictionary_flatten_count();
         let out_d = eval_comparison_with_active(&dec_dict, BinaryOp::Eq, &dec_const, Some(&active))
             .unwrap();
-        assert_eq!(DICTIONARY_FLATTENS.get(), 0);
+        assert_eq!(dictionary_flatten_count(), 0);
         assert_eq!(tracker.used.load(Ordering::Acquire), 0);
         for row in [0, 1, 10, 11, dict_len, dict_len + 10, len - 2, len - 1] {
             if !active.is_set(row) || row % dict_len == 0 {

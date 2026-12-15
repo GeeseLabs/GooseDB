@@ -26,22 +26,6 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 use goose_vector::decode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk;
-use goose_vector::hash_vector;
-
-#[test]
-fn vector_hashes_agree_for_equivalent_variant_keys() {
-    let keys = Vector::from_scalars(
-        &DataType::Variant,
-        &[
-            ScalarValue::Variant(parse_json(r#"{"b":1,"a":2}"#).unwrap()),
-            ScalarValue::Variant(parse_json(r#"{"a":2.0,"b":1.00}"#).unwrap()),
-        ],
-    )
-    .unwrap();
-    let mut hashes = [0, u64::MAX];
-    hash_vector(&keys, &mut hashes, false);
-    assert_eq!(hashes[0], hashes[1]);
-}
 
 #[test]
 fn sparse_take_repacks_only_selected_values_in_requested_order() {

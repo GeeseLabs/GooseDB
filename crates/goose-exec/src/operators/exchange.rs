@@ -590,7 +590,7 @@ fn scatter(
             } else {
                 column.as_ref()
             };
-            goose_vector::hash_key_column(column, &mut hashes, idx, exprs.len());
+            goose_function::hash_key_column(column, &mut hashes, idx, exprs.len());
         }
         Ok((workspace, selected, hashes))
     };
@@ -720,7 +720,7 @@ fn scatter_bounded(
     check: CheckCancelled<'_>,
     mut emit: impl FnMut(usize, RowVector) -> exn::Result<(), ExecError>,
 ) -> exn::Result<(), ExecError> {
-    let bucket_of = |row| goose_vector::hash_key_row(&plan.keys, row) as usize % partitions;
+    let bucket_of = |row| goose_function::hash_key_row(&plan.keys, row) as usize % partitions;
     let Some(capacity) = plan.gather_capacity else {
         return emit(bucket_of(0), batch.clone().into_compact());
     };

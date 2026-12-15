@@ -32,6 +32,7 @@ workspace = true
 exn = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }
+macroweave = { workspace = true }
 regex = { workspace = true }
 stacksafe = { workspace = true }
 
