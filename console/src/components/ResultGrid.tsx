@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError } from "../api";
-import { fmtMs, fmtNum, formatCell, isNumericDataType } from "../lib/format";
+import { columnTypeGlyph, fmtMs, fmtNum, formatCell, isNumericDataType } from "../lib/format";
 import { rowsToMarkdown, rowsToTsv } from "../lib/sql";
 import type {
   FieldDto,
@@ -68,23 +68,11 @@ function isUnaryOp(op: ResultFilterOp): boolean {
 }
 
 function columnTypeMeta(rawType: string): TypeMeta {
-  const label = rawType.toLowerCase();
-  if (isNumericDataType(rawType)) {
-    return { glyph: "123", label, numeric: true };
-  }
-  if (/^(utf8|string|varchar|char|text|largeutf8)/.test(label)) {
-    return { glyph: "Aa", label, numeric: false };
-  }
-  if (/^bool/.test(label)) {
-    return { glyph: "T/F", label, numeric: false };
-  }
-  if (/^(date|time|timestamp|interval|duration)/.test(label)) {
-    return { glyph: "◷", label, numeric: false };
-  }
-  if (/^(struct|list|map|json|array|union)/.test(label)) {
-    return { glyph: "{}", label, numeric: false };
-  }
-  return { glyph: "·", label, numeric: false };
+  return {
+    glyph: columnTypeGlyph(rawType),
+    label: rawType.toLowerCase(),
+    numeric: isNumericDataType(rawType),
+  };
 }
 
 function formatRunClock(ms?: number | null): string | null {
@@ -411,37 +399,19 @@ export function ResultGrid({
     (clientFallback || (page.key === viewKey && page.offset === offset));
 
   const sample = useMemo(() => {
-    if (clientFallback && fallbackRows !== null) {
-      let rows = fallbackRows;
-      if (inspect !== null) {
-        if (inspectFilter) {
-          const needle = inspectFilter.toLowerCase();
-          rows = rows.filter(({ row }) => row.some((v) => formatCell(v).text.toLowerCase().includes(needle)));
-        }
-        if (inspectSort) {
-          rows = [...rows].sort((a, b) => {
-            const x = a.row[inspectSort.index];
-            const y = b.row[inspectSort.index];
-            if (x == null || y == null) return x == null ? Number(y != null) : -1;
-            const comparison =
-              typeof x === "number" && typeof y === "number"
-                ? x - y
-                : String(x).localeCompare(String(y), undefined, { numeric: true });
-            return inspectSort.descending ? -comparison : comparison;
-          });
-        }
-      }
-      return rows;
-    }
-    if (!page) return [];
-    let rows = page.rows.map((row, index) => ({ row, index: page.offset + index }));
-    if (inspect !== null) {
+    let rows =
+      clientFallback && fallbackRows !== null
+        ? fallbackRows
+        : page
+          ? page.rows.map((row, index) => ({ row, index: page.offset + index }))
+          : [];
+    if (inspect !== null && rows.length > 0) {
       if (inspectFilter) {
         const needle = inspectFilter.toLowerCase();
         rows = rows.filter(({ row }) => row.some((v) => formatCell(v).text.toLowerCase().includes(needle)));
       }
       if (inspectSort) {
-        rows.sort((a, b) => {
+        rows = [...rows].sort((a, b) => {
           const x = a.row[inspectSort.index];
           const y = b.row[inspectSort.index];
           if (x == null || y == null) return x == null ? Number(y != null) : -1;

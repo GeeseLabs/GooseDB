@@ -24,7 +24,7 @@ import {
 import { useSqlNotebook } from "../components/sql/useSqlNotebook";
 import { WorkspaceDrawer } from "../components/sql/WorkspaceDrawer";
 import { makeEditorIssue } from "../lib/editorIssue";
-import { fmtMs, quoteIdent, type SqlSnippet } from "../lib/format";
+import { downloadBlob, fmtMs, quoteIdent, type SqlSnippet } from "../lib/format";
 import { getConsoleCapabilities } from "../lib/posture";
 import { pollUntilTerminal, RunGate } from "../lib/runGate";
 import {
@@ -659,7 +659,7 @@ export function SqlStudioPage({
             }));
           } catch (err) {
             if (!ticket.isCurrent()) return;
-            const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+            const msg = err instanceof Error ? err.message : String(err);
             const issue = issueFor(msg, err instanceof ApiError ? err.location : null);
             const line = lineNumberAtOffset(docSnapshot, issue.from ?? (step.from >= 0 ? step.from : null));
             updateTabState(targetTabId, (p) => ({
@@ -749,12 +749,7 @@ export function SqlStudioPage({
     const hasView = Boolean(view && (view.sort || (view.filters && view.filters.length > 0)));
     try {
       const blob = await api.exportJobResults(jobId, format, view);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `goose-job-${jobId}${hasView ? "-view" : ""}.${format}`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadBlob(blob, `goose-job-${jobId}${hasView ? "-view" : ""}.${format}`);
       onToast(
         hasView
           ? `Exported filtered/sorted view for job #${jobId} as ${format.toUpperCase()}`
@@ -796,13 +791,10 @@ export function SqlStudioPage({
   }
 
   function handleExportSavedQueries() {
-    const blob = new Blob([JSON.stringify(savedQueries, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "goose-saved-queries.json";
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(
+      new Blob([JSON.stringify(savedQueries, null, 2)], { type: "application/json" }),
+      "goose-saved-queries.json",
+    );
     onToast(`Exported ${savedQueries.length} saved queries`);
   }
 

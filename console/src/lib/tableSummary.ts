@@ -135,20 +135,24 @@ export function invalidateTableSummaryCache(key?: string): void {
   }
 }
 
-export function storageSchemeForTarget(target: Pick<TableSummaryTarget, "kind" | "location" | "paths">): StorageSchemeBadge {
-  const uri = target.location ?? target.paths[0] ?? "";
-  if (uri) {
-    const lower = uri.toLowerCase();
-    if (lower.startsWith("s3://") || lower.startsWith("s3a://")) return { scheme: "S3", remote: true };
-    if (lower.startsWith("gs://") || lower.startsWith("gcs://")) return { scheme: "GCS", remote: true };
-    if (lower.startsWith("az://") || lower.startsWith("abfs://") || lower.startsWith("abfss://")) {
-      return { scheme: "Azure", remote: true };
-    }
-    if (lower.startsWith("http:") || lower.startsWith("https:")) return { scheme: "HTTP", remote: true };
-    if (lower.startsWith("file://") || uri.startsWith("/") || uri.includes("/")) {
-      return { scheme: "Local", remote: false };
-    }
+export function storageBadgeForUri(uri: string | null | undefined): StorageSchemeBadge | null {
+  if (!uri) return null;
+  const lower = uri.toLowerCase();
+  if (lower.startsWith("s3://") || lower.startsWith("s3a://")) return { scheme: "S3", remote: true };
+  if (lower.startsWith("gs://") || lower.startsWith("gcs://")) return { scheme: "GCS", remote: true };
+  if (lower.startsWith("az://") || lower.startsWith("abfs://") || lower.startsWith("abfss://")) {
+    return { scheme: "Azure", remote: true };
   }
+  if (lower.startsWith("http:") || lower.startsWith("https:")) return { scheme: "HTTP", remote: true };
+  if (lower.startsWith("file://") || uri.startsWith("/") || uri.includes("/")) {
+    return { scheme: "Local", remote: false };
+  }
+  return null;
+}
+
+export function storageSchemeForTarget(target: Pick<TableSummaryTarget, "kind" | "location" | "paths">): StorageSchemeBadge {
+  const badge = storageBadgeForUri(target.location ?? target.paths[0]);
+  if (badge) return badge;
   const kind = target.kind.toLowerCase();
   if (kind === "sample") return { scheme: "Sample", remote: false };
   if (kind === "goose") return { scheme: "Local", remote: false };
@@ -394,15 +398,7 @@ export function computeNumericBoxGeometry(col: SummarizeColumnRow): NumericBoxGe
   };
 }
 
-export function columnTypeGlyph(rawType: string): string {
-  const label = rawType.toLowerCase();
-  if (/^(u?int|bigint|smallint|tinyint|hugeint|float|double|real|decimal|numeric)/.test(label)) return "123";
-  if (/^(utf8|string|varchar|char|text|largeutf8)/.test(label)) return "Aa";
-  if (/^bool/.test(label)) return "T/F";
-  if (/^(date|time|timestamp|interval|duration)/.test(label)) return "◷";
-  if (/^(struct|list|map|json|array|union|variant)/.test(label)) return "{}";
-  return "·";
-}
+export { columnTypeGlyph } from "./format.ts";
 
 function escapeSqlLiteral(val: string): string {
   return `'${val.replaceAll("'", "''")}'`;

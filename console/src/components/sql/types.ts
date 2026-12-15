@@ -116,57 +116,36 @@ export function lineNumberAtOffset(doc: string, offset: number | null): number |
   return line;
 }
 
-export function storageBadgeForUri(uri: string | null | undefined): { scheme: string; remote: boolean } | null {
-  if (!uri) return null;
-  const lower = uri.toLowerCase();
-  if (lower.startsWith("s3://") || lower.startsWith("s3a://")) return { scheme: "S3", remote: true };
-  if (lower.startsWith("gs://") || lower.startsWith("gcs://")) return { scheme: "GCS", remote: true };
-  if (lower.startsWith("az://") || lower.startsWith("abfs://") || lower.startsWith("abfss://")) {
-    return { scheme: "Azure", remote: true };
+export { storageBadgeForUri } from "../../lib/tableSummary.ts";
+
+function readStoredJson<T>(key: string, fallback: T, parse: (raw: unknown) => T | null): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return parse(JSON.parse(raw)) ?? fallback;
+  } catch {
+    return fallback;
   }
-  if (lower.startsWith("http:") || lower.startsWith("https:")) return { scheme: "HTTP", remote: true };
-  if (lower.startsWith("file://") || uri.startsWith("/") || uri.includes("/")) {
-    return { scheme: "Local", remote: false };
-  }
-  return null;
 }
 
 export function readTabNotebookMeta(): Record<string, TabNotebookMeta> {
-  try {
-    const raw = window.localStorage.getItem(TAB_NOTEBOOK_META_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, TabNotebookMeta>;
-    if (parsed && typeof parsed === "object") return parsed;
-  } catch {
-    // Ignore.
-  }
-  return {};
+  return readStoredJson(TAB_NOTEBOOK_META_KEY, {}, (v) =>
+    v && typeof v === "object" ? (v as Record<string, TabNotebookMeta>) : null,
+  );
 }
 
 export function readTabExtraCells(): Record<string, NotebookCell[]> {
-  try {
-    const raw = window.localStorage.getItem(TAB_CELLS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, NotebookCell[]>;
-    if (parsed && typeof parsed === "object") return parsed;
-  } catch {
-    // Ignore.
-  }
-  return {};
+  return readStoredJson(TAB_CELLS_KEY, {}, (v) =>
+    v && typeof v === "object" ? (v as Record<string, NotebookCell[]>) : null,
+  );
 }
 
 export function readSavedQueries(): SavedQueryItem[] {
-  try {
-    const raw = window.localStorage.getItem(SAVED_QUERIES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as SavedQueryItem[];
-    if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (q) => q && typeof q.id === "string" && typeof q.title === "string" && typeof q.sql === "string",
-      );
-    }
-  } catch {
-    // Ignore.
-  }
-  return [];
+  return readStoredJson(SAVED_QUERIES_KEY, [], (v) =>
+    Array.isArray(v)
+      ? (v as SavedQueryItem[]).filter(
+          (q) => q && typeof q.id === "string" && typeof q.title === "string" && typeof q.sql === "string",
+        )
+      : null,
+  );
 }

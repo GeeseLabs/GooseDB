@@ -1,8 +1,8 @@
 import { Download, Square } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import { HighlightedSql, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
-import { fmtBytes, fmtMs, fmtNum, formatCell, statePillTone } from "../lib/format";
+import { FragmentAttemptsTable, HighlightedSql, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
+import { downloadBlob, fmtBytes, fmtMs, fmtNum, formatCell, statePillTone } from "../lib/format";
 import { formatErrorGuidance } from "../lib/posture";
 import type { JobRecord, ResultChunkResponse, SandboxPosture } from "../types";
 
@@ -119,12 +119,7 @@ export function JobsPage({
   async function handleExport(jobId: string, format: "csv" | "tsv" | "jsonl") {
     try {
       const blob = await api.exportJobResults(jobId, format);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `goose-job-${jobId}.${format}`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadBlob(blob, `goose-job-${jobId}.${format}`);
       onToast(`Exported job #${jobId} as ${format.toUpperCase()}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Export failed", "err");
@@ -330,48 +325,7 @@ export function JobsPage({
 
                   <div>
                     <div className="mb-2 text-[12.5px] font-bold">Fragment Attempts &amp; Lineage</div>
-                    {activeJob.progress?.fragment_attempts && activeJob.progress.fragment_attempts.length > 0 ? (
-                      <div className="overflow-x-auto rounded" style={{ border: "1px solid var(--border-soft)" }}>
-                        <table className="goose-table">
-                          <thead>
-                            <tr>
-                              <th>Stage</th>
-                              <th>Shard</th>
-                              <th>Attempt</th>
-                              <th>Worker</th>
-                              <th>Status</th>
-                              <th className="num">Splits</th>
-                              <th className="num">Output Chunks</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {activeJob.progress.fragment_attempts.map((f, idx) => (
-                              <tr key={idx}>
-                                <td className="mono">Stage {f.stage}</td>
-                                <td className="mono">{f.shard}/{f.width}</td>
-                                <td>
-                                  <span className={`pill ${f.replay ? "warn" : ""}`}>
-                                    #{f.attempt}{f.replay ? " · Replay" : ""}
-                                  </span>
-                                </td>
-                                <td className="mono font-semibold" style={{ color: "var(--ink)" }}>{f.worker}</td>
-                                <td>
-                                  <span className={`pill ${f.committed ? "ok" : "err"}`}>
-                                    {f.committed ? "Committed" : "Superseded"}
-                                  </span>
-                                </td>
-                                <td className="mono num">{fmtNum(f.scanned_splits)}</td>
-                                <td className="mono num">{fmtNum(f.output_chunks)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    ) : (
-                      <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
-                        Executed locally on coordinator (no distributed fragment attempts).
-                      </div>
-                    )}
+                    <FragmentAttemptsTable job={activeJob} framed />
                   </div>
                 </div>
               )}
