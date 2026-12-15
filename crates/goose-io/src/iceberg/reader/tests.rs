@@ -168,6 +168,19 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     }
     assert_eq!(eu_ids, vec![10, 20, 30]);
 
+    // A worker's complete cache may only contain the selected partition.
+    let wire = src.encode_stage_source(&eu_filter).unwrap().unwrap();
+    let (crate::stage_scan::IoStageScanPayload::Iceberg(scan), _, _) =
+        crate::stage_scan::decode_io_stage_scan(&wire).unwrap()
+    else {
+        panic!("expected Iceberg stage scan");
+    };
+    let worker =
+        IcebergTableSource::from_stage_scan("parted", schema.clone(), scan, Default::default())
+            .unwrap();
+    assert_eq!(worker.try_data_files().unwrap().len(), 1);
+    assert_eq!(worker.integer_bounds("id"), None);
+
     // Repeat query on 'eu': must reuse the cached Parquet footer (zero new footer reads).
     let (morsels2, _) = src.plan_morsels(None, &eu_filter, 1024).unwrap();
     assert_eq!(morsels2.len(), 1);
@@ -223,8 +236,28 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     assert_eq!(older.estimated_row_count(), None);
     assert_eq!(older.row_count_upper_bound(), None);
     assert_eq!(older.loaded_manifest_count(), 0);
+    older.prepare_statistics().unwrap();
+    assert_eq!(older.integer_bounds("id"), None);
+    older
+        .load_manifest_cached(older.data_manifest_indices[0])
+        .unwrap();
+    assert_eq!(older.integer_bounds("id"), None);
     let files = older.try_data_files().unwrap();
     assert_eq!(older.row_count_upper_bound(), Some(6));
+    assert_eq!(older.integer_bounds("id"), Some((1, 30)));
+    assert_eq!(older.integer_bounds("region"), None);
+    for lower in [true, false] {
+        let mut incomplete = files.clone();
+        let file = &mut incomplete[0];
+        if lower {
+            file.lower_bounds.remove(&1);
+        } else {
+            file.upper_bounds.remove(&1);
+        }
+        *older.all_data_files.write() = Some(incomplete);
+        assert_eq!(older.integer_bounds("id"), None);
+    }
+    *older.all_data_files.write() = Some(files.clone());
     // The first file's key range spans three rows. Matching endpoints do not prove uniqueness.
     let contiguous = files
         .iter()
@@ -1547,5 +1580,158 @@ fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
             assert_eq!(rows, (1..200).step_by(2).map(value).collect::<Vec<_>>());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn integer_snapshot() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
+    let values = [ScalarValue::Int32(2), ScalarValue::Int32(7)];
+    let column = Vector::from_scalars(&DataType::Int32, &values).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 1024, &[]).unwrap();
+    dir
+}
+
+// Model a second live file in a rewritten manifest, before either statistics
+// path consumes it. Each path starts with a fresh source.
+fn second_file_metrics(table: &IcebergTableSource, update: impl FnOnce(&mut super::DataFileEntry)) {
+    let [index] = table.data_manifest_indices[..] else {
+        panic!("expected one manifest")
+    };
+    table.load_manifest_cached(index).unwrap();
+    let mut cache = table.manifest_cache.write();
+    let files = &mut Arc::get_mut(cache.get_mut(&index).unwrap()).unwrap().data;
+    let mut second = files[0].0.clone();
+    second.file.file_path.push_str(".second");
+    update(&mut second.file);
+    files.push((
+        second,
+        super::FileOrigin {
+            snapshot_id: None,
+            lineage: (None, 2),
+        },
+    ));
+}
+
+fn load_bounds(table: &IcebergTableSource, prepared: bool) {
+    if prepared {
+        table.prepare_statistics().unwrap();
+        assert!(table.all_data_files.read().is_none());
+    } else {
+        assert_eq!(table.try_data_files().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn integer_bounds_require_complete_live_file_metrics() {
+    let dir = integer_snapshot();
+    for prepared in [true, false] {
+        let check = |mutate: fn(&mut super::DataFileEntry), expected| {
+            let table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+            assert_eq!(table.integer_bounds("x"), None);
+            second_file_metrics(&table, |file| {
+                file.lower_bounds
+                    .insert(1, (-91_i32).to_le_bytes().to_vec());
+                file.upper_bounds.insert(1, 500_i32.to_le_bytes().to_vec());
+                mutate(file);
+            });
+            load_bounds(&table, prepared);
+            assert_eq!(table.integer_bounds("x"), expected, "prepared={prepared}");
+        };
+        check(|_| {}, Some((-91, 500)));
+        check(
+            |f| {
+                f.lower_bounds.clear();
+                f.null_value_counts.clear();
+            },
+            None,
+        );
+        check(
+            |f| {
+                f.upper_bounds.clear();
+                f.null_value_counts.clear();
+            },
+            None,
+        );
+        check(
+            |f| {
+                f.lower_bounds.clear();
+                f.null_value_counts.insert(1, 1);
+            },
+            None,
+        );
+        check(
+            |f| {
+                f.lower_bounds.clear();
+                f.upper_bounds.clear();
+                f.null_value_counts.insert(1, f.record_count);
+            },
+            Some((2, 7)),
+        );
+        check(
+            |f| {
+                f.lower_bounds.clear();
+                f.nan_value_counts.insert(1, f.record_count);
+            },
+            None,
+        );
+        check(
+            |f| {
+                f.lower_bounds.insert(1, 501_i32.to_le_bytes().to_vec());
+            },
+            None,
+        );
+        check(
+            |f| {
+                f.upper_bounds.insert(1, i64::MAX.to_le_bytes().to_vec());
+            },
+            None,
+        );
+    }
+}
+
+#[test]
+fn integer_bounds_decline_mixed_schema_files() {
+    let dir = integer_snapshot();
+    for promote in [false, true] {
+        for prepared in [true, false] {
+            let mut metadata =
+                crate::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
+            let mut evolved = metadata.schemas[0].clone();
+            evolved.schema_id = 1;
+            if promote {
+                evolved.fields[0].field_type = serde_json::json!("long");
+            } else {
+                let mut reused = evolved.fields[0].clone();
+                reused.id = 2;
+                evolved.fields[0].name = "renamed".into();
+                evolved.fields.push(reused);
+            }
+            metadata.schemas.push(evolved);
+            metadata.current_schema_id = 1;
+            let table = IcebergTableSource::open_local_metadata(
+                "t".into(),
+                dir.path().to_owned(),
+                metadata,
+                None,
+            )
+            .unwrap();
+            second_file_metrics(&table, |f| {
+                if promote {
+                    f.lower_bounds.insert(1, i64::MIN.to_le_bytes().to_vec());
+                    f.upper_bounds.insert(1, i64::MAX.to_le_bytes().to_vec());
+                } else {
+                    f.lower_bounds.insert(2, (-80_i32).to_le_bytes().to_vec());
+                    f.upper_bounds.insert(2, 200_i32.to_le_bytes().to_vec());
+                }
+            });
+            load_bounds(&table, prepared);
+            assert_eq!(table.integer_bounds("x"), None);
+            if !promote {
+                assert_eq!(table.ice_fields[1].id, 2);
+                assert_eq!(table.integer_bounds("renamed"), None);
+            }
+        }
     }
 }

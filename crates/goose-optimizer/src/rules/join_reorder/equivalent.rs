@@ -351,7 +351,7 @@ mod tests {
             let mut layouts = BTreeSet::new();
             for basis in std::iter::once(input).chain(candidates) {
                 assert_eq!(basis.len(), 2);
-                assert!(super::super::is_connected(3, &basis));
+                assert_eq!(super::super::components(3, basis.clone()).len(), 1);
                 layouts.insert(
                     basis
                         .iter()

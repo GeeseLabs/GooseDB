@@ -212,6 +212,18 @@ fn count(spec: &RangeStageScan, step: Step) -> Result<u64, IoError> {
 }
 
 impl TableSource for RangeTableSource {
+    fn integer_bounds(&self, name: &str) -> Option<(i128, i128)> {
+        if self.spec.unit.is_some() || self.schema.field(0).name != name {
+            return None;
+        }
+        let start = i128::from(self.spec.start);
+        let last = self
+            .value(self.total_rows.checked_sub(1)?)
+            .ok()?
+            .as_integer()?;
+        Some((start.min(last), start.max(last)))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -403,4 +415,52 @@ impl goose_vector::MorselBatchCursor for RangeMorselCursor {
             .map_err(IoError::from_vector)?;
         Ok(goose_vector::MorselPoll::Batch(batch))
     }
+}
+
+#[test]
+fn integer_bounds_use_last_generated_value() {
+    for (kind, args, expected) in [
+        ("range", "start=0&stop=9&step=3", Some((0, 6))),
+        ("generate_series", "start=0&stop=9&step=3", Some((0, 9))),
+        ("generate_series", "start=7&stop=-3&step=-4", Some((-1, 7))),
+        ("range", "start=7&stop=-5&step=-4", Some((-1, 7))),
+        ("range", "start=7&stop=7&step=-4", None),
+        ("generate_series", "start=7&stop=7&step=-4", Some((7, 7))),
+        ("range", "start=0&stop=9&step=-3", None),
+        ("range", "start=0&stop=9&step=1&unit=day", None),
+    ] {
+        let source = RangeTableSource::from_scan_query("t", kind, args).unwrap();
+        assert_eq!(source.integer_bounds(kind), expected);
+        assert_eq!(source.integer_bounds("other"), None);
+    }
+}
+
+#[test]
+fn integer_bounds_at_i64_limits() {
+    let (lo, hi) = (i64::MIN, i64::MAX);
+    for (kind, start, stop, step, expected) in [
+        ("range", lo, hi, 1, Some((lo, hi - 1))),
+        ("range", hi, lo, -1, Some((lo + 1, hi))),
+        ("range", lo, hi, hi, Some((lo, hi - 1))),
+        ("range", hi, lo, -hi, Some((lo + 1, hi))),
+        ("range", hi, lo, lo, Some((-1, hi))),
+        ("generate_series", hi, lo, lo, Some((-1, hi))),
+        ("generate_series", hi - 2, hi, 2, Some((hi - 2, hi))),
+        ("generate_series", lo + 2, lo, -2, Some((lo, lo + 2))),
+        ("range", lo, lo, lo, None),
+        ("range", hi, hi, hi, None),
+        ("generate_series", hi, lo, hi, None),
+        ("generate_series", lo, hi, lo, None),
+    ] {
+        let args = format!("start={start}&stop={stop}&step={step}");
+        let source = RangeTableSource::from_scan_query("t", kind, &args).unwrap();
+        assert_eq!(
+            source.integer_bounds(kind),
+            expected.map(|(a, b)| (i128::from(a), i128::from(b))),
+            "{args}"
+        );
+    }
+    // The inclusive series would require 2^64 rows.
+    let args = format!("start={lo}&stop={hi}&step=1");
+    assert!(RangeTableSource::from_scan_query("t", "generate_series", &args).is_err());
 }
