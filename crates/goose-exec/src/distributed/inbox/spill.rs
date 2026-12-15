@@ -60,6 +60,14 @@ pub(super) struct Record {
     wire_len: Option<(usize, bool)>,
 }
 
+impl Record {
+    /// The wire length of a spilled wire chunk; a spilled batch counts as one target-sized
+    /// frame.
+    pub(super) fn estimated_wire_bytes(&self) -> usize {
+        self.wire_len.map_or(512 << 10, |(len, _)| len)
+    }
+}
+
 impl BucketSpill {
     pub(super) fn append(
         self: &Arc<Self>,

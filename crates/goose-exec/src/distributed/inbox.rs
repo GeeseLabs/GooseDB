@@ -99,6 +99,9 @@ impl Drop for WorkerStageGuard<'_> {
     }
 }
 
+/// One page of drained `(bucket_id, wire_chunk_bytes)` and whether more remain.
+pub type DrainedPage = (Vec<(u16, Vec<u8>)>, bool);
+
 impl WorkerInbox {
     pub(super) fn with_pool(pool: Arc<crate::memory_pool::MemoryPool>) -> Self {
         let mut inbox = Self::default();
@@ -378,6 +381,36 @@ impl WorkerInbox {
         self.inner.lock().flag(job_id)
     }
 
+    /// Records the query deadline that a stage of an open job carries. Every stage of a query
+    /// carries the same one, apart from the skew of its transmission, so the latest recorded
+    /// expiry stands; a stage without a deadline lifts it.
+    pub(in crate::distributed) fn record_deadline(
+        &self,
+        job_id: u64,
+        deadline: goose_vector::QueryDeadline,
+    ) {
+        if let Some(job) = self.inner.lock().jobs.get_mut(&job_id) {
+            job.deadline = Some(match (job.deadline, deadline.remaining_ms()) {
+                (Some(recorded), Some(ms))
+                    if recorded.remaining_ms().is_none_or(|current| current >= ms) =>
+                {
+                    recorded
+                }
+                _ => deadline,
+            });
+        }
+    }
+
+    /// The cancellation flag and query deadline that bound a shuffle transfer of an open job.
+    pub(in crate::distributed) fn transfer_scope(
+        &self,
+        job_id: u64,
+    ) -> Option<(Arc<AtomicBool>, goose_vector::QueryDeadline)> {
+        let inner = self.inner.lock();
+        let job = inner.jobs.get(&job_id)?;
+        Some((Arc::clone(&job.cancelled), job.deadline.unwrap_or_default()))
+    }
+
     /// Returns the arbiter shared by all stages of an open job, so a shuffle decoder
     /// can spill aggregation or join state held by a sibling or overlapped stage. The
     /// first caller sets the forced-spill budget; a job opened after clearing starts afresh.
@@ -458,6 +491,36 @@ impl WorkerInbox {
         }
         self.cv.notify_all();
         Ok(())
+    }
+
+    /// Fails a streaming exchange whose producer stopped before finishing its stream, so its
+    /// consumers stop waiting for input that will never arrive. Only the job generation that
+    /// opened the stream is failed; a finished producer, a closed consumer and a job that is
+    /// already cancelled or reopened are left alone.
+    pub(in crate::distributed) fn fail_producer(
+        &self,
+        job_id: u64,
+        exchange_id: u64,
+        producer_id: u16,
+        generation: &Arc<AtomicBool>,
+        error: ExecError,
+    ) {
+        let mut guard = self.inner.lock();
+        let Some(job) = guard.jobs.get_mut(&job_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&job.cancelled, generation) || generation.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(ex) = job.exchanges.get_mut(&exchange_id) else {
+            return;
+        };
+        if ex.consumer_closed || ex.finished_producers.contains(&producer_id) {
+            return;
+        }
+        ex.failed.get_or_insert(error);
+        ex.available(None);
+        self.cv.notify_all();
     }
 
     pub fn push_local(
@@ -813,26 +876,53 @@ impl WorkerInbox {
         Ok(())
     }
 
-    /// Drains all queued `(bucket_id, wire_chunk_bytes)` for `exchange_id` on `job_id`, releasing
-    /// their memory charges from the inbox. Used by Coordinator AQE to broadcast tiny build outputs
-    /// or rebalance virtual buckets onto fewer workers.
-    pub fn drain_exchange_wire_chunks(
+    /// Drains the next page of queued `(bucket_id, wire_chunk_bytes)` for `exchange_id` on
+    /// `job_id`, releasing their memory charges from the inbox, and tells whether more remain.
+    /// A page holds about `max_bytes` (at least one chunk; `0` takes everything). The first page
+    /// takes the exchange out of the inbox, so chunks restored into it meanwhile are not
+    /// drained again. Used by Coordinator AQE to broadcast tiny build outputs or rebalance
+    /// virtual buckets onto fewer workers.
+    pub fn drain_exchange_page(
         &self,
         job_id: u64,
         exchange_id: u64,
-    ) -> Result<Vec<(u16, Vec<u8>)>, DistributedError> {
+        max_bytes: usize,
+    ) -> Result<DrainedPage, DistributedError> {
         let mut guard = self.ready_exchange(job_id, exchange_id, None)?;
         let cancelled = guard.flag(job_id)?;
-        let Some(ex) = guard
-            .jobs
-            .get_mut(&job_id)
-            .expect("job open")
-            .exchanges
-            .remove(&exchange_id)
-        else {
-            return Ok(Vec::new());
-        };
         let pool = guard.ledger.lock().pool.clone();
+        let job = guard.jobs.get_mut(&job_id).expect("job open");
+        if !job.draining.contains_key(&exchange_id) {
+            let Some(ex) = job.exchanges.remove(&exchange_id) else {
+                return Ok((Vec::new(), false));
+            };
+            let entries = ex
+                .buckets
+                .into_iter()
+                .flat_map(|(bid, queue)| queue.entries.into_iter().map(move |e| (bid, e)))
+                .collect();
+            job.draining.insert(exchange_id, entries);
+        }
+        let queue = job.draining.get_mut(&exchange_id).expect("draining");
+        let budget = if max_bytes == 0 {
+            usize::MAX
+        } else {
+            max_bytes
+        };
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        while let Some((_, entry)) = queue.front() {
+            let estimate = entry.estimated_wire_bytes();
+            if !page.is_empty() && bytes.saturating_add(estimate) > budget {
+                break;
+            }
+            bytes = bytes.saturating_add(estimate);
+            page.push(queue.pop_front().expect("front checked"));
+        }
+        let more = !queue.is_empty();
+        if !more {
+            job.draining.remove(&exchange_id);
+        }
         drop(guard);
         self.cv.notify_all();
         // Spilled entries are read back from disk and local batches are repacked. Charge both to
@@ -840,46 +930,53 @@ impl WorkerInbox {
         // of materializing outside the limit.
         let mut charge = MemoryReservation::new(pool, "ShuffleDrain");
         let mut out = Vec::new();
-        for (bid, queue) in ex.buckets {
-            let mut encoder = goose_vector::RowVectorChunkEncoder::default();
-            let flush = |encoder: &mut goose_vector::RowVectorChunkEncoder, out: &mut Vec<_>| {
-                if encoder.batch_count() != 0 {
-                    let bytes = std::mem::take(encoder).finish_maybe_compressed(true);
-                    out.push((
-                        bid,
-                        LoadedChunk::Owned(HotChunk::WireBytes(ReceivedChunk::Bytes(bytes))),
-                    ));
-                }
-            };
-            for entry in queue.entries {
+        let mut encoder = goose_vector::RowVectorChunkEncoder::default();
+        let mut encoding = None;
+        let flush = |encoder: &mut goose_vector::RowVectorChunkEncoder,
+                     bucket: Option<u16>,
+                     out: &mut Vec<_>| {
+            if let Some(bucket) = bucket
+                && encoder.batch_count() != 0
+            {
+                let bytes = std::mem::take(encoder).finish_maybe_compressed(true);
+                out.push((
+                    bucket,
+                    LoadedChunk::Owned(HotChunk::WireBytes(ReceivedChunk::Bytes(bytes))),
+                ));
+            }
+        };
+        for (bid, entry) in page {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(DistributedError::cancelled("Worker job cancelled"));
+            }
+            if encoding != Some(bid) {
+                flush(&mut encoder, encoding, &mut out);
+                encoding = Some(bid);
+            }
+            let check = || {
                 if cancelled.load(Ordering::Acquire) {
-                    return Err(DistributedError::cancelled("Worker job cancelled"));
+                    exn::bail!(ExecError::cancelled("Worker job cancelled"));
                 }
-                let check = || {
-                    if cancelled.load(Ordering::Acquire) {
-                        exn::bail!(ExecError::cancelled("Worker job cancelled"));
-                    }
-                    Ok(())
-                };
-                let input = entry.read(Some((&mut charge, &check)))?;
-                match input.chunk() {
-                    HotChunk::LocalBatch(batch) => {
-                        let before = encoder.capacity_bytes();
-                        encoder
-                            .try_push(batch)
-                            .map_err(|e| DistributedError::from_vector_value(&e))?;
-                        charge
-                            .try_grow(encoder.capacity_bytes().saturating_sub(before))
-                            .map_err(|e| DistributedError::from_exec_value(&e))?;
-                    }
-                    HotChunk::WireBytes(_) => {
-                        flush(&mut encoder, &mut out);
-                        out.push((bid, input));
-                    }
+                Ok(())
+            };
+            let input = entry.read(Some((&mut charge, &check)))?;
+            match input.chunk() {
+                HotChunk::LocalBatch(batch) => {
+                    let before = encoder.capacity_bytes();
+                    encoder
+                        .try_push(batch)
+                        .map_err(|e| DistributedError::from_vector_value(&e))?;
+                    charge
+                        .try_grow(encoder.capacity_bytes().saturating_sub(before))
+                        .map_err(|e| DistributedError::from_exec_value(&e))?;
+                }
+                HotChunk::WireBytes(_) => {
+                    flush(&mut encoder, encoding, &mut out);
+                    out.push((bid, input));
                 }
             }
-            flush(&mut encoder, &mut out);
         }
+        flush(&mut encoder, encoding, &mut out);
         // AQE takes ownership of the complete wire response. Keep every raw
         // input charged while later buckets are still being read or encoded.
         let out = out
@@ -891,7 +988,18 @@ impl WorkerInbox {
                 (bucket, bytes.into_wire())
             })
             .collect();
-        Ok(out)
+        Ok((out, more))
+    }
+
+    /// Drains every queued chunk of `exchange_id` in one page.
+    #[cfg(test)]
+    pub fn drain_exchange_wire_chunks(
+        &self,
+        job_id: u64,
+        exchange_id: u64,
+    ) -> Result<Vec<(u16, Vec<u8>)>, DistributedError> {
+        self.drain_exchange_page(job_id, exchange_id, 0)
+            .map(|(chunks, _)| chunks)
     }
 
     fn ready_exchange(

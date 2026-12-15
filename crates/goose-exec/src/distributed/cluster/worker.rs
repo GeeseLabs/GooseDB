@@ -62,6 +62,7 @@ use crate::distributed::transport::RpcAuthScope;
 use crate::distributed::transport::RpcAuthToken;
 use crate::distributed::transport::TUNNEL_FRAME_REPLY;
 use crate::distributed::transport::TUNNEL_FRAME_REQUEST;
+use crate::distributed::transport::TransferScopes;
 use crate::distributed::transport::TunnelSender;
 use crate::distributed::transport::clear_credit_connections;
 use crate::distributed::transport::decode_tunnel_frame;
@@ -599,6 +600,7 @@ impl WorkerNode {
                         state.config.worker_inbox_limit_bytes,
                         state.config.exchange_credit_window_bytes,
                     )),
+                    Some(transfer_scopes(&state.inbox)),
                     move |msg, socket| {
                         handle_stage_request(msg, &st, &sh, socket.map(ResultChannel::Tcp))
                     },
@@ -710,6 +712,13 @@ pub(super) fn handle_stage_request(
     reply
 }
 
+/// The listener bounds each shuffle transfer by its job's cancellation and query deadline
+/// through the reply write.
+fn transfer_scopes(inbox: &Arc<WorkerInbox>) -> TransferScopes {
+    let inbox = Arc::clone(inbox);
+    Arc::new(move |job| inbox.transfer_scope(job))
+}
+
 fn dispatch_worker_request(
     msg: WireMessage,
     state: &WorkerState,
@@ -805,6 +814,26 @@ fn dispatch_worker_request(
     let _tenant = msg.stage_tenant().enter();
     let deadline = msg.stage_deadline();
     let _scope = deadline.enter();
+    if let Some((job, _)) = msg.stage_identity() {
+        state.inbox.record_deadline(job, msg.query_deadline());
+    }
+    // A shuffle transfer runs under its job's query deadline and stops with the job.
+    let transfer_scope = msg
+        .transfer_job()
+        .and_then(|job| state.inbox.transfer_scope(job));
+    if let Some((cancelled, _)) = &transfer_scope
+        && cancelled.load(Ordering::Acquire)
+    {
+        return WireMessage::error(ErrorCode::Cancelled, "Worker job cancelled");
+    }
+    let _transfer_deadline = transfer_scope.as_ref().map(|(_, job)| job.enter());
+    let _transfer_interrupt = transfer_scope
+        .as_ref()
+        .map(|(cancelled, _)| crate::distributed::transport::InterruptScope::enter(&[cancelled]));
+    if transfer_scope.is_some() && goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+    {
+        return WireMessage::error(ErrorCode::Cancelled, "Query deadline expired");
+    }
     let scan_budget = match &msg {
         WireMessage::RunStage {
             job_id,
@@ -1102,8 +1131,13 @@ fn dispatch_worker_request(
         WireMessage::TakeExchangeChunks {
             job_id,
             exchange_id,
-        } => match state.inbox.drain_exchange_wire_chunks(job_id, exchange_id) {
-            Ok(chunks) => WireMessage::ExchangeChunks { chunks },
+            max_bytes,
+        } => match state.inbox.drain_exchange_page(
+            job_id,
+            exchange_id,
+            usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        ) {
+            Ok((chunks, more)) => WireMessage::ExchangeChunks { chunks, more },
             Err(e) => wire_err(e),
         },
         WireMessage::OpenStreamExchange {

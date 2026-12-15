@@ -68,12 +68,16 @@ To prevent lock contention on shared hosts, CLI commands scope cache files under
 
 GooseDB splits cached remote objects into two sparse files so large table scans never evict hot footers or Iceberg metadata:
 
-| Tier File | Cached Data | RAM Share | Disk Share | Block Size |
-| --- | --- | --- | --- | --- |
-| `metadata.cache` | Parquet footers, page indexes, Iceberg manifests, Puffin deletion vectors | `cache_memory / 8` (default `32 MiB`) | `max(cache_disk / 8, 3 MiB)` | `128 KiB` |
-| `blocks.cache` | Columnar data chunks | `0 B` (disk-only) | `cache_disk - hot_disk` | `256 KiB` |
+| Tier File | Cached Data | L1 Capacity | Managed RAM Limit | Disk Share | Block Size |
+| --- | --- | --- | --- | --- | --- |
+| `metadata.cache` | Parquet footers, page indexes, Iceberg manifests, Puffin deletion vectors | `cache_memory / 8` (`32 MiB` for a `256 MiB` budget) | L1 plus half of the rest (`144 MiB` for a `256 MiB` budget) | `cache_disk / 8`, clamped to `3 MiB`–`16 GiB` | `128 KiB` |
+| `blocks.cache` | Columnar data chunks | `0 B` (disk-only) | The other half of the rest (`112 MiB` for a `256 MiB` budget) | `cache_disk - hot_disk` | `256 KiB` |
 
-- **Defaults**: `--cache-disk` (`GOOSE_CACHE_DISK`) defaults to `1GiB` (`min(1GiB, cgroup / 8)` in a container) and `--cache-memory` (`GOOSE_CACHE_MEMORY`) defaults to `256MiB` (`min(256MiB, cgroup / 4)`).
+- **Managed RAM**: Besides L1, each tier's managed RAM holds Region write buffers, Region and index metadata, and read buffers.
+- **Disk layout**: Each tier writes in Regions of a power-of-two size. It prefers at least two blocks and `1 MiB`, and goes below `1 MiB` when the tier's memory budget cannot buffer `1 MiB` Regions or its disk share cannot hold three of them (two Regions and a recovery image). A tier larger than `64 GiB` doubles its preferred Region size, up to `32 MiB`, while it would hold more than `65,536` Regions. That count is a sizing target, not a cap: a tier holds at most `1,048,576` Regions, so a tier above `32 TiB` caches at most `32 TiB`. Every tier also reserves one spare Region and room for its recovery images.
+- **Threads**: Hosts with `32` or more threads append through one shard per `16` threads (up to `8`, and at most one per `8` Regions, so a tier with few Regions uses fewer shards). Each tier reads through one worker per `8` threads, at least `4` and at most `32`, so hosts get more than `4` read workers from `40` threads.
+- **Small budgets**: Each append shard buffers two Regions. When a tier's topology does not fit its managed RAM limit, it halves its append shards down to one, then its read and write workers, then its Region size, down to two blocks: `512 KiB` for `blocks.cache` and `256 KiB` for `metadata.cache`. A tier whose disk share is too small for three Regions also halves its Region size, down to the same floor.
+- **Defaults**: Both budgets scale with the memory capacity `M`: the cgroup limit in a container, otherwise the host's total memory. `--cache-disk` (`GOOSE_CACHE_DISK`) defaults to `M / 8`, at most `8GiB`. `--cache-memory` (`GOOSE_CACHE_MEMORY`) defaults to `M / 16` clamped to `256MiB`–`2GiB`, or `M / 4` when `M` is at most `1GiB`. A `32 GiB` host gets a `4GiB` disk and a `2GiB` memory budget, and hosts from `64 GiB` get `8GiB` and `2GiB`. Only when `M` cannot be detected do the budgets fall back to `1GiB` and `256MiB`. When even one worker per cache queue does not fit a small container's memory budget, the object cache is not installed and scans read the object store directly.
 - **Consistency & singleflight**: Cache keys include the remote object version (`ETag` / generation), coalescing concurrent misses into one fetch and bypassing unversioned objects. Remote metadata leases cache up to `4,096` entries for `2 seconds` and invalidate immediately on writes.
 - **Pressure fallback**: Under heavy disk I/O contention, lookups that exceed bounded admission waits fall back directly to the object store (`goose_object_cache_*_read_admission_fallbacks` on `/metrics`).
 

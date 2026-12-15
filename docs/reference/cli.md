@@ -57,8 +57,8 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--memory-limit <SIZE>` | — | `GOOSE_MEMORY_LIMIT` | Unbounded (`L / 2` in cgroup) | Per-query execution memory pool cap. |
 | `--scratch-dir <DIR>` | — | `GOOSE_SCRATCH_DIR` | none (zero disk writes) | Enables `<DIR>/spill` and defaults `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`). |
 | `--cache-dir <DIR>` | — | `GOOSE_CACHE_DIR` | `<scratch-dir>/cache` | L2 disk object cache directory. |
-| `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `1GiB` (`min(1GiB, L / 8)`) | L2 disk object cache capacity (`256 KiB` blocks). |
-| `--cache-memory <SIZE>` | — | `GOOSE_CACHE_MEMORY` | `256MiB` (`min(256MiB, L / 4)`) | In-RAM object cache capacity. |
+| `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `M / 8`, at most `8GiB` (`1GiB` if `M` is unknown) | L2 disk object cache capacity (`256 KiB` blocks). `M` is the cgroup limit, otherwise host memory. |
+| `--cache-memory <SIZE>` | — | `GOOSE_CACHE_MEMORY` | `M / 16` clamped to `256MiB`–`2GiB`; `M / 4` if `M` ≤ `1GiB` (`256MiB` if `M` is unknown) | In-RAM object cache capacity. |
 
 ### `goose flock profiles`
 
@@ -170,7 +170,7 @@ Settings resolve from lowest to highest precedence:
 5. `GOOSE_*` environment variables
 6. Explicit CLI flags
 
-Unknown TOML keys fail validation immediately. Byte-size strings accept integer values with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB`. When a Linux cgroup memory limit `L` is active, defaults scale automatically (`--memory-limit` = `L / 2` for `sql` and `L / 8` per slot for `serve`/`worker`; `--cache-memory` = `min(256MiB, L / 4)`; `--cache-disk` = `min(1GiB, L / 8)`).
+Unknown TOML keys fail validation immediately. Byte-size strings accept integer values with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB`. When a Linux cgroup memory limit `L` is active, defaults scale automatically (`--memory-limit` = `L / 2` for `sql` and `L / 8` per slot for `serve`/`worker`; `--cache-memory` = `L / 16` clamped to `256MiB`–`2GiB`, or `L / 4` when `L` ≤ `1GiB`; `--cache-disk` = `L / 8`, at most `8GiB`). Without a cgroup limit, the cache defaults scale the same way with host memory, and fall back to `256MiB` and `1GiB` only when it cannot be detected.
 
 | TOML Section | Supported Keys |
 | --- | --- |

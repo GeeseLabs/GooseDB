@@ -400,6 +400,7 @@ mod scan_projection_tests {
                         split_policy: split_policy.clone(),
                         memory_limit_bytes: Some(17),
                         deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
+                        query_deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
                         tenant: goose_ir::TenantTag::current(),
                         max_scan_bytes: None,
                         outgoing: None,
@@ -460,6 +461,77 @@ mod scan_projection_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_recovery_attempt_carries_the_query_deadline_beside_its_own() {
+        let plan = PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Schema::new(vec![]),
+        };
+        let stage = |deadline, query_deadline, tenant| WireMessage::RunStage {
+            stream_results: false,
+            job_id: 12,
+            stage_id: 1,
+            worker_id: 0,
+            num_workers: 2,
+            plan: plan.clone(),
+            stage_scans: vec![],
+            incoming_shuffle: None,
+            incoming_object_store_exchanges: vec![],
+            incoming_exchanges: vec![],
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline,
+            query_deadline,
+            tenant,
+            max_scan_bytes: None,
+            outgoing: None,
+        };
+        let attempt = goose_vector::QueryDeadline::after_ms(Some(3_000));
+        for tenant in [
+            goose_ir::TenantTag::default(),
+            goose_ir::TenantTag::new("ops/team", 90).unwrap(),
+        ] {
+            for query in [Some(600_000), None] {
+                let query_deadline = goose_vector::QueryDeadline::after_ms(query);
+                let decoded =
+                    WireMessage::decode(&stage(attempt, query_deadline, tenant.clone()).encode())
+                        .unwrap();
+                assert!(
+                    decoded
+                        .stage_deadline()
+                        .remaining_ms()
+                        .is_some_and(|ms| ms <= 3_000)
+                );
+                match query {
+                    Some(_) => assert!(
+                        decoded
+                            .query_deadline()
+                            .remaining_ms()
+                            .is_some_and(|ms| ms > 3_000 && ms <= 600_000)
+                    ),
+                    None => assert_eq!(decoded.query_deadline().remaining_ms(), None),
+                }
+                assert_eq!(decoded.stage_tenant(), tenant);
+            }
+            // A first attempt's query deadline is its own; it sends no second deadline.
+            let first = stage(attempt, attempt, tenant.clone()).encode();
+            let longer = stage(
+                attempt,
+                goose_vector::QueryDeadline::after_ms(Some(600_000)),
+                tenant.clone(),
+            )
+            .encode();
+            assert!(first.len() < longer.len());
+            let decoded = WireMessage::decode(&first).unwrap();
+            assert!(
+                decoded
+                    .query_deadline()
+                    .remaining_ms()
+                    .is_some_and(|ms| ms <= 3_000)
+            );
         }
     }
 
@@ -696,9 +768,15 @@ mod scan_projection_tests {
             WireMessage::TakeExchangeChunks {
                 job_id: 99,
                 exchange_id: 7,
+                max_bytes: 8 << 20,
             },
             WireMessage::ExchangeChunks {
                 chunks: vec![(3, vec![1, 2, 3]), (17, vec![4, 5])],
+                more: true,
+            },
+            WireMessage::ExchangeChunks {
+                chunks: vec![],
+                more: false,
             },
         ];
         for msg in msgs {
@@ -1223,6 +1301,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         split_policy: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
+        query_deadline: Default::default(),
         max_scan_bytes: None,
         tenant: Default::default(),
     };
@@ -1264,6 +1343,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             split_policy: None,
             memory_limit_bytes: None,
             deadline: Default::default(),
+            query_deadline: Default::default(),
             max_scan_bytes: None,
             tenant: Default::default(),
         };
@@ -1298,6 +1378,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         split_policy: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
+        query_deadline: Default::default(),
         max_scan_bytes: None,
         tenant: Default::default(),
     };
@@ -1326,6 +1407,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         split_policy: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
+        query_deadline: Default::default(),
         max_scan_bytes: None,
         tenant: Default::default(),
     };
@@ -1965,6 +2047,7 @@ fn coalesce_shuffle_segments_and_mixed_incoming_exchanges_roundtrip() {
         split_policy: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
+        query_deadline: Default::default(),
         max_scan_bytes: None,
         tenant: Default::default(),
     };

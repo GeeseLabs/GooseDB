@@ -37,6 +37,7 @@ use super::MAX_FRAME_BYTES;
 use super::MAX_QUEUED_CONNECTIONS;
 use super::MAX_QUEUED_STAGES;
 use super::MAX_SPLIT_FRAME_BYTES;
+use super::TRANSFER_TIMEOUT;
 use super::client::RpcAuthToken;
 use super::framing::*;
 use super::mux;
@@ -45,6 +46,11 @@ use super::reactor::QueuedConn;
 use super::reactor::ReadyQueue;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::stage_sessions;
+
+/// Finds the cancellation flag and query deadline of an open job. They bound a shuffle
+/// transfer for the job from the moment its request identifies the job through its reply.
+pub(crate) type TransferScopes =
+    Arc<dyn Fn(u64) -> Option<(Arc<AtomicBool>, goose_vector::QueryDeadline)> + Send + Sync>;
 
 pub(in super::super) struct BoundedQueue<T> {
     pending: Mutex<VecDeque<T>>,
@@ -95,9 +101,61 @@ impl<T> BoundedQueue<T> {
 }
 
 type StageSessions = stage_sessions::StageSessions<(TcpStream, TimeoutCache, WireMessage)>;
+
+/// The cancellation flag and query deadline of the job generation a transfer belongs to.
+type JobScope = (Arc<AtomicBool>, goose_vector::QueryDeadline);
+
 enum IncomingRequest {
-    Decoded(Box<WireMessage>),
-    Body(FrameHeader),
+    /// A decoded request and, for a shuffle transfer, the deadline of its handling and
+    /// reply and its job's scope. Job cancellation and cleanup always run.
+    Decoded(Box<WireMessage>, Option<Instant>, Option<JobScope>),
+    /// A pushed or restored chunk whose body after its job ID is still on the socket. Its
+    /// header deadline bounds the rest.
+    Body(FrameHeader, u64, Option<JobScope>),
+}
+
+impl IncomingRequest {
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Decoded(_, deadline, _) => *deadline,
+            Self::Body(header, ..) => Some(header.deadline),
+        }
+    }
+
+    fn scope(&self) -> Option<&JobScope> {
+        match self {
+            Self::Decoded(_, _, scope) | Self::Body(_, _, scope) => scope.as_ref(),
+        }
+    }
+}
+
+/// How long a transfer thread tries to write a terminal error reply after its job stopped.
+const TERMINAL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Writes a small terminal reply, such as a cancellation, outside any job scope: the job's
+/// expired deadline or set cancellation flag must not stop the reply that reports them.
+fn write_terminal_reply(stream: &mut TcpStream, timeouts: &mut TimeoutCache, reply: &WireMessage) {
+    let _cleanup = goose_vector::QueryDeadline::default().replace();
+    let _no_interrupt = InterruptScope::isolate();
+    let _ = timeouts.write_frame_before(stream, reply, Instant::now() + TERMINAL_REPLY_TIMEOUT);
+}
+
+/// The scope of `job`'s current generation. With `scopes` configured, an absent job yields a
+/// lost-job error reply instead: its transfers have nothing left to bound them.
+fn resolve_scope(
+    scopes: Option<&TransferScopes>,
+    job: Option<u64>,
+) -> Result<Option<JobScope>, Box<WireMessage>> {
+    match (scopes, job) {
+        (Some(scopes), Some(job)) => scopes(job).map(Some).ok_or_else(|| {
+            // The inbox reports a job it does not know the same way, as a lost job.
+            Box::new(WireMessage::error(
+                goose_ir::ErrorCode::Transport,
+                "Prepared job missing on worker",
+            ))
+        }),
+        _ => Ok(None),
+    }
 }
 type StageQueue = BoundedQueue<(TcpStream, TimeoutCache, IncomingRequest)>;
 
@@ -118,6 +176,8 @@ struct ListenerPolicy {
     max_frame: usize,
     timeout: Duration,
     auth: Option<RpcAuthToken>,
+    /// Resolves the job scope of a shuffle transfer when it arrives, before it queues.
+    scopes: Option<TransferScopes>,
 }
 
 fn authenticate_connection(
@@ -195,10 +255,28 @@ fn serve_connection(
         return;
     };
     if let Some(queues) = work_queues.filter(|_| is_bulk_tag(header.tag)) {
+        // A pushed or restored chunk waits for a transfer thread and may be admitted behind
+        // spill. One transfer deadline from its arrival bounds the whole request.
+        let Ok(header) = header.with_transfer_deadline() else {
+            return;
+        };
+        // The job ID is consumed here, once; a truncated one ends the connection.
+        let job = match timeouts.read_transfer_job(&mut stream, &header) {
+            Ok(Some(job)) => job,
+            Ok(None) | Err(_) => return,
+        };
+        let scope = match resolve_scope(policy.scopes.as_ref(), Some(job)) {
+            Ok(scope) => scope,
+            Err(reply) => {
+                // The body is unread, so the connection closes after the reply.
+                write_terminal_reply(&mut stream, &mut timeouts, &reply);
+                return;
+            }
+        };
         if let Err((mut s, mut tc, _)) =
             queues
                 .transfers
-                .push((stream, timeouts, IncomingRequest::Body(header)))
+                .push((stream, timeouts, IncomingRequest::Body(header, job, scope)))
         {
             let _ = tc.write_frame(
                 &mut s,
@@ -231,12 +309,42 @@ fn serve_connection(
         let accepted = if msg.drains_job() {
             queues
                 .drains
-                .push((stream, timeouts, IncomingRequest::Decoded(Box::new(msg))))
+                .push((
+                    stream,
+                    timeouts,
+                    IncomingRequest::Decoded(Box::new(msg), None, None),
+                ))
                 .map_err(|(s, tc, _)| (s, tc))
         } else if msg.transfers_shuffle() {
+            // A committed chunk may be read back from spill. One transfer deadline from the
+            // request's arrival bounds queueing, reading and the reply.
+            let Ok(deadline) = deadline_after(TRANSFER_TIMEOUT) else {
+                return;
+            };
+            // The job generation is fixed on arrival: clearing the job while the request
+            // queues cancels it rather than leaving it unbounded.
+            let scope = match resolve_scope(policy.scopes.as_ref(), msg.transfer_job()) {
+                Ok(scope) => scope,
+                Err(reply) => {
+                    write_terminal_reply(&mut stream, &mut timeouts, &reply);
+                    if !shutdown.load(Ordering::Acquire) {
+                        let _ = idle_return.return_idle(QueuedConn {
+                            stream,
+                            last_activity: Instant::now(),
+                            served_any: true,
+                            timeouts,
+                        });
+                    }
+                    return;
+                }
+            };
             queues
                 .transfers
-                .push((stream, timeouts, IncomingRequest::Decoded(Box::new(msg))))
+                .push((
+                    stream,
+                    timeouts,
+                    IncomingRequest::Decoded(Box::new(msg), Some(deadline), scope),
+                ))
                 .map_err(|(s, tc, _)| (s, tc))
         } else {
             queues
@@ -294,6 +402,7 @@ pub(crate) fn start_listener_with_auth(
         credit_server,
         auth,
         None,
+        None,
         move |msg, _| respond(msg),
     )
 }
@@ -304,14 +413,15 @@ pub(crate) fn start_stage_listener(
     credit_server: bool,
     auth: Option<RpcAuthToken>,
     mux: Option<Arc<mux::MuxServer>>,
+    scopes: Option<TransferScopes>,
     respond: impl Fn(WireMessage, Option<TcpStream>) -> WireMessage + Send + Sync + 'static,
 ) -> io::Result<JoinHandle<()>> {
     listener.set_nonblocking(true)?;
     let (idle_return, mut idle_rx) = IdleReturn::channel(MAX_QUEUED_CONNECTIONS)?;
     let respond = Arc::new(respond);
-    let (stage_threads, split_threads) = pool_sizes(host_cpus());
+    let (stage_threads, transfer_threads) = pool_sizes(host_cpus());
     let pool_size = if credit_server {
-        split_threads
+        credit_pool_size(host_cpus())
     } else {
         stage_threads
     };
@@ -325,6 +435,7 @@ pub(crate) fn start_stage_listener(
         max_frame: limit,
         timeout,
         auth,
+        scopes,
     });
     let initial_timeout = policy.timeout.min(INITIAL_FRAME_MAX_WAIT);
     let listener_name = if credit_server {
@@ -406,7 +517,7 @@ pub(crate) fn start_stage_listener(
             if let Some(queues) = &work_queues {
                 for (name, sq, count) in [
                     ("drain", &queues.drains, 2),
-                    ("shuffle", &queues.transfers, split_threads),
+                    ("shuffle", &queues.transfers, transfer_threads),
                 ] {
                     for idx in 0..count {
                         let sq = Arc::clone(sq);
@@ -419,34 +530,119 @@ pub(crate) fn start_stage_listener(
                             .spawn(move || {
                                 let _context = context.enter();
                                 while let Some((mut stream, mut timeouts, request)) = sq.pop(&sh) {
-                                    let reply = match request {
-                                        IncomingRequest::Decoded(msg) => resp(*msg, None),
-                                        IncomingRequest::Body(header) => {
-                                            match read_transfer_request(
-                                                &mut stream,
-                                                &mut timeouts,
-                                                header,
-                                            ) {
-                                                Ok(Some(msg)) => resp(msg, None),
-                                                Ok(None) => {
-                                                    WireMessage::RestoredPrefix { count: 0 }
-                                                }
-                                                Err(e) => {
-                                                    let _ = timeouts.write_frame(
-                                                        &mut stream,
-                                                        &WireMessage::error(
-                                                            e.code,
-                                                            e.message.clone(),
-                                                        ),
-                                                    );
-                                                    continue;
+                                    // The request's deadline bounds handling and the reply.
+                                    // Work that expired in the queue is dropped; its caller
+                                    // has given up on this connection.
+                                    let deadline = request.deadline();
+                                    let remaining = deadline.map(|deadline| {
+                                        deadline.saturating_duration_since(Instant::now())
+                                    });
+                                    if remaining.is_some_and(|left| left.is_zero()) {
+                                        continue;
+                                    }
+                                    let _deadline = remaining
+                                        .map(|left| {
+                                            let millis = u64::try_from(left.as_millis())
+                                                .unwrap_or(u64::MAX)
+                                                .max(1);
+                                            goose_vector::QueryDeadline::after_ms(Some(millis))
+                                        })
+                                        .unwrap_or_default()
+                                        .enter();
+                                    // A shuffle transfer stops with its job: cancelling the
+                                    // job or passing its deadline interrupts reading the
+                                    // body, handling and writing the reply, whose payload
+                                    // is released when the write stops. The job generation
+                                    // was fixed when the request arrived.
+                                    let job_scope = request.scope().cloned();
+                                    let _job_deadline =
+                                        job_scope.as_ref().map(|(_, deadline)| deadline.enter());
+                                    let _job_interrupt = job_scope
+                                        .as_ref()
+                                        .map(|(cancelled, _)| InterruptScope::enter(&[cancelled]));
+                                    let decoded = matches!(request, IncomingRequest::Decoded(..));
+                                    let stopped = job_scope.is_some()
+                                        && (interrupted()
+                                            || goose_vector::QueryDeadline::current()
+                                                .remaining_ms()
+                                                == Some(0));
+                                    let reply = if stopped {
+                                        Err(WireMessage::error(
+                                            goose_ir::ErrorCode::Cancelled,
+                                            "Worker job cancelled",
+                                        ))
+                                    } else {
+                                        match request {
+                                            IncomingRequest::Decoded(msg, ..) => {
+                                                Ok(resp(*msg, None))
+                                            }
+                                            IncomingRequest::Body(header, job, _) => {
+                                                match read_transfer_request(
+                                                    &mut stream,
+                                                    &mut timeouts,
+                                                    header,
+                                                    job,
+                                                ) {
+                                                    Ok(Some(msg)) => Ok(resp(msg, None)),
+                                                    Ok(None) => {
+                                                        Ok(WireMessage::RestoredPrefix { count: 0 })
+                                                    }
+                                                    Err(e) => Err(WireMessage::error(
+                                                        e.code,
+                                                        e.message.clone(),
+                                                    )),
                                                 }
                                             }
                                         }
                                     };
-                                    if timeouts.write_frame(&mut stream, &reply).is_ok()
-                                        && !sh.load(Ordering::Acquire)
-                                    {
+                                    let reply = match reply {
+                                        // An error reply, such as a cancellation, is written
+                                        // outside the job scope that it reports.
+                                        Ok(reply @ WireMessage::Error { .. }) => {
+                                            drop((_job_interrupt, _job_deadline));
+                                            write_terminal_reply(
+                                                &mut stream,
+                                                &mut timeouts,
+                                                &reply,
+                                            );
+                                            Err(true)
+                                        }
+                                        Ok(reply) => Ok(reply),
+                                        Err(reply) => {
+                                            drop((_job_interrupt, _job_deadline));
+                                            write_terminal_reply(
+                                                &mut stream,
+                                                &mut timeouts,
+                                                &reply,
+                                            );
+                                            // Only a fully read request leaves the socket in
+                                            // step for another request.
+                                            Err(decoded)
+                                        }
+                                    };
+                                    let reply = match reply {
+                                        Ok(reply) => reply,
+                                        Err(in_step) => {
+                                            if in_step && !sh.load(Ordering::Acquire) {
+                                                let _ = idle.return_idle(QueuedConn {
+                                                    stream,
+                                                    last_activity: Instant::now(),
+                                                    served_any: true,
+                                                    timeouts,
+                                                });
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    let written = match deadline {
+                                        Some(deadline) => timeouts.write_frame_before(
+                                            &mut stream,
+                                            &reply,
+                                            deadline,
+                                        ),
+                                        None => timeouts.write_frame(&mut stream, &reply),
+                                    };
+                                    if written.is_ok() && !sh.load(Ordering::Acquire) {
                                         let _ = idle.return_idle(QueuedConn {
                                             stream,
                                             last_activity: Instant::now(),

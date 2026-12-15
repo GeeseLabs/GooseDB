@@ -180,12 +180,12 @@ mod replay_tests {
                 cancelled: Default::default(),
                 cv: Default::default(),
                 enable_prefetch: false,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Store {
                     segments: HashMap::from([((10, 0), segment)]),
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
-                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    chunks: ChunkQueue::new(Box::new(chunks)),
                     encoded: Default::default(),
                     encoded_bytes: 0,
                     ready: Default::default(),
@@ -315,10 +315,10 @@ mod replay_tests {
                 cancelled: Default::default(),
                 cv: Default::default(),
                 enable_prefetch: true,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Store { segments },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
-                    chunks: chunks.peekable(),
+                    chunks: ChunkQueue::new(chunks),
                     encoded: Default::default(),
                     encoded_bytes: 0,
                     ready: Default::default(),
@@ -419,10 +419,10 @@ mod replay_tests {
             cancelled: Default::default(),
             cv: Default::default(),
             enable_prefetch: true,
-            prefetch_stopped: AtomicBool::new(false),
+            prefetch_stopped: Default::default(),
             source: ChunkSource::Store { segments },
             cursor: Arc::new(Mutex::new(CommittedCursor {
-                chunks: chunks.peekable(),
+                chunks: ChunkQueue::new(chunks),
                 encoded: Default::default(),
                 encoded_bytes: 0,
                 ready: Default::default(),
@@ -611,7 +611,7 @@ mod replay_tests {
                 cancelled: Default::default(),
                 cv: Default::default(),
                 enable_prefetch: true,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Store { segments },
                 cursor: Arc::new(Mutex::new(CommittedCursor::new(chunks))),
             }),
@@ -684,7 +684,7 @@ mod replay_tests {
                 cancelled: Default::default(),
                 cv: Default::default(),
                 enable_prefetch: false,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Worker {
                     reads: Default::default(),
                     addrs: vec![addr.clone()],
@@ -692,7 +692,7 @@ mod replay_tests {
                     auth: None,
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
-                    chunks: (Box::new((0u64..2).map(move |seq| {
+                    chunks: ChunkQueue::new(Box::new((0u64..2).map(move |seq| {
                         (
                             ChunkRun {
                                 attempt,
@@ -702,8 +702,7 @@ mod replay_tests {
                             },
                             seq,
                         )
-                    })) as Box<dyn Iterator<Item = _> + Send>)
-                        .peekable(),
+                    }))),
                     encoded: Default::default(),
                     encoded_bytes: 0,
                     ready: Default::default(),
@@ -719,18 +718,18 @@ mod replay_tests {
         };
         // Park more cursors than the largest transfer pool. Another source must
         // still finish its read; each pending sequence belongs to its next pull.
-        let readers = (0..24).map(stream).collect::<Vec<_>>();
+        let readers = (0..40).map(stream).collect::<Vec<_>>();
         for reader in &readers {
             assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 1);
         }
-        assert_eq!(stream(25).next_batch().unwrap().unwrap().num_rows, 1);
-        assert_eq!(count.load(Ordering::Relaxed), 25);
+        assert_eq!(stream(41).next_batch().unwrap().unwrap().num_rows, 1);
+        assert_eq!(count.load(Ordering::Relaxed), 41);
         resume.store(true, Ordering::Release);
         for reader in &readers {
             assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 1);
             assert!(reader.next_batch().unwrap().is_none());
         }
-        assert_eq!(count.load(Ordering::Relaxed), 49);
+        assert_eq!(count.load(Ordering::Relaxed), 81);
         stopped.store(true, Ordering::Release);
         worker.thread().unpark();
         worker.join().unwrap();
@@ -760,7 +759,7 @@ mod replay_tests {
                 cancelled: cancelled.clone(),
                 cv: Default::default(),
                 enable_prefetch: false,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Worker {
                     reads: Default::default(),
                     addrs: vec![],
@@ -768,7 +767,7 @@ mod replay_tests {
                     auth: None,
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
-                    chunks: (Box::new(std::iter::once((
+                    chunks: ChunkQueue::new(Box::new(std::iter::once((
                         ChunkRun {
                             attempt: 1,
                             fragment: 0,
@@ -776,8 +775,7 @@ mod replay_tests {
                             count: 1,
                         },
                         0u64,
-                    ))) as Box<dyn Iterator<Item = _> + Send>)
-                        .peekable(),
+                    )))),
                     encoded: Default::default(),
                     encoded_bytes: 0,
                     ready: Default::default(),
@@ -941,7 +939,7 @@ mod replay_tests {
                 cancelled: cancelled.clone(),
                 cv: Default::default(),
                 enable_prefetch: true,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Worker {
                     reads: Default::default(),
                     addrs: vec!["127.0.0.1:1".into(), "127.0.0.1:2".into()],
@@ -949,7 +947,7 @@ mod replay_tests {
                     auth: None,
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
-                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    chunks: ChunkQueue::new(Box::new(chunks)),
                     encoded: Default::default(),
                     encoded_bytes: 0,
                     ready: Default::default(),
@@ -1055,7 +1053,7 @@ mod replay_tests {
                 cancelled: Arc::new(AtomicBool::new(false)),
                 cv: Default::default(),
                 enable_prefetch: false,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Worker {
                     reads: Default::default(),
                     addrs: vec!["127.0.0.1:1".into(), addr],
@@ -1063,7 +1061,7 @@ mod replay_tests {
                     auth: None,
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
-                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    chunks: ChunkQueue::new(Box::new(chunks)),
                     encoded: Default::default(),
                     encoded_bytes: 0,
                     ready: Default::default(),
@@ -1629,7 +1627,7 @@ mod replay_tests {
                 cancelled: Default::default(),
                 cv: Default::default(),
                 enable_prefetch: false,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Worker {
                     reads: Arc::new(RemoteReads::default()),
                     addrs: vec!["127.0.0.1:1".to_string()],
@@ -1637,7 +1635,7 @@ mod replay_tests {
                     auth: None,
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
-                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    chunks: ChunkQueue::new(Box::new(chunks)),
                     encoded: VecDeque::from([(
                         0u32,
                         ChunkPayload::from_owner(vec![0xFF, 0x00, 0xAB, 0xCD]),
@@ -1733,12 +1731,12 @@ mod replay_tests {
                 cancelled: Default::default(),
                 cv: Default::default(),
                 enable_prefetch: true,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Store {
                     segments: HashMap::from([((1, 0), seg)]),
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
-                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    chunks: ChunkQueue::new(Box::new(chunks)),
                     encoded: Default::default(),
                     encoded_bytes: 0,
                     ready: Default::default(),
@@ -1841,7 +1839,7 @@ mod replay_tests {
                 cancelled: cancelled.clone(),
                 cv: Default::default(),
                 enable_prefetch: false,
-                prefetch_stopped: AtomicBool::new(false),
+                prefetch_stopped: Default::default(),
                 source: ChunkSource::Worker {
                     reads: Default::default(),
                     addrs: vec![],
@@ -1917,7 +1915,7 @@ mod replay_tests {
             cancelled: cancelled.clone(),
             cv: Default::default(),
             enable_prefetch: true,
-            prefetch_stopped: AtomicBool::new(false),
+            prefetch_stopped: Default::default(),
             source: ChunkSource::Worker {
                 reads: Default::default(),
                 addrs: vec![],
@@ -1974,5 +1972,628 @@ mod replay_tests {
         worker.join().unwrap();
         drop(stream);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod pull_retry_tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use goose_ir::DataType;
+    use goose_ir::ErrorCode;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::Vector;
+
+    use super::*;
+    use crate::distributed::DistributedError;
+    use crate::distributed::protocol::WireMessage;
+    use crate::distributed::retained::RetainedFrames;
+    use crate::distributed::transport;
+
+    /// A socket failure of this process, recorded as the cause of the transport error.
+    fn transient() -> exn::Exn<DistributedError> {
+        exn::Exn::new(std::io::Error::from(std::io::ErrorKind::TimedOut)).raise(
+            DistributedError::transport("TCP read frame length error: TCP frame deadline expired"),
+        )
+    }
+
+    #[test]
+    fn transient_transport_failures_retry_until_the_pull_succeeds() {
+        let calls = AtomicUsize::new(0);
+        let value = pull_with_retry(&[], || {
+            if calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                Err(transient())
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn retries_are_bounded() {
+        let calls = AtomicUsize::new(0);
+        let error = pull_with_retry::<()>(&[], || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(transient())
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Transport);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn producer_replies_and_cancellation_are_not_retried() {
+        // A producer's error reply carries the worker context.
+        let unavailable = DistributedError::new(
+            ErrorCode::Transport,
+            "Remote worker w: Committed producer output is unavailable",
+        )
+        .with_context(goose_ir::ErrorContext {
+            worker_id: Some("w".into()),
+            ..Default::default()
+        });
+        for error in [
+            exn::Exn::new(unavailable),
+            exn::Exn::new(DistributedError::cancelled("Query deadline expired")),
+            // A transport error without a socket cause, such as an invalid address.
+            exn::Exn::new(DistributedError::transport("TCP read frame length error")),
+        ] {
+            let code = error.code;
+            let calls = AtomicUsize::new(0);
+            let mut error = Some(error);
+            let result = pull_with_retry::<()>(&[], || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err(error.take().unwrap_or_else(transient))
+            });
+            assert_eq!(result.unwrap_err().code, code);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_and_an_expired_deadline_stop_before_the_next_pull() {
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let calls = AtomicUsize::new(0);
+        let pull = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let error = pull_with_retry(&[&cancelled], pull).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        {
+            let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
+            let error = pull_with_retry(&[], pull).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Cancelled);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // A cancellation observed during a pull ends the retry loop.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let error = pull_with_retry::<()>(&[&cancelled], || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            cancelled.store(true, Ordering::Release);
+            Err(transient())
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// Serves `ReadCommittedChunk` on raw sockets. The first `drops` requests lose their
+    /// connection before a reply, like a pull whose frame deadline expired.
+    fn flaky_producer(
+        drops: usize,
+        reply: WireMessage,
+    ) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let served = requests.clone();
+        let handle = std::thread::spawn(move || {
+            loop {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let Ok(request) = transport::read_frame(&mut socket) else {
+                    return;
+                };
+                if matches!(request, WireMessage::Ping { .. }) {
+                    return;
+                }
+                assert!(matches!(request, WireMessage::ReadCommittedChunk { .. }));
+                if served.fetch_add(1, Ordering::Relaxed) >= drops {
+                    transport::write_frame(&mut socket, &reply).unwrap();
+                }
+            }
+        });
+        (addr, requests, handle)
+    }
+
+    fn stop(addr: &str, handle: std::thread::JoinHandle<()>) {
+        let mut socket = std::net::TcpStream::connect(addr).unwrap();
+        transport::write_frame(&mut socket, &WireMessage::ping()).unwrap();
+        handle.join().unwrap();
+    }
+
+    fn remote_stream(addr: &str) -> CommittedStream {
+        stream_with_retained(addr, Arc::new(RetainedFrames::new(MemoryPool::unbounded())))
+    }
+
+    /// A one-chunk stream of job 1 from fragment 1 at `addr`, whose local frames are in
+    /// `retained`.
+    fn stream_with_retained(addr: &str, retained: Arc<RetainedFrames>) -> CommittedStream {
+        let run = ChunkRun {
+            attempt: 0,
+            fragment: 1,
+            bucket: 0,
+            count: 1,
+        };
+        CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (0, 0),
+                pool: MemoryPool::new(1 << 20),
+                job: 1,
+                cancelled: Default::default(),
+                cv: Default::default(),
+                enable_prefetch: false,
+                prefetch_stopped: Default::default(),
+                source: ChunkSource::Worker {
+                    reads: Default::default(),
+                    addrs: vec![String::new(), addr.to_owned()],
+                    retained,
+                    auth: None,
+                },
+                cursor: Arc::new(Mutex::new(CommittedCursor::new(Box::new(std::iter::once(
+                    (run, 0),
+                ))))),
+            }),
+            prefetch_handles: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn committed_pull_survives_a_lost_reply() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(5), 2))],
+        )
+        .unwrap();
+        let reply = WireMessage::CommittedChunk {
+            bytes: ChunkPayload::from(goose_vector::encode_row_vector_chunk(&[batch])),
+        };
+        let (addr, requests, handle) = flaky_producer(1, reply);
+        let stream = remote_stream(&addr);
+        assert_eq!(stream.next_batch().unwrap().unwrap().num_rows, 2);
+        assert!(stream.next_batch().unwrap().is_none());
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        drop(stream);
+        stop(&addr, handle);
+    }
+
+    #[test]
+    fn unavailable_producer_output_is_reported_without_a_retry() {
+        let reply = WireMessage::error(
+            ErrorCode::Transport,
+            "Committed producer output is unavailable",
+        );
+        let (addr, requests, handle) = flaky_producer(0, reply);
+        let stream = remote_stream(&addr);
+        let error = stream.next_batch().unwrap_err();
+        assert!(error.message.contains("unavailable"), "{}", error.message);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        drop(stream);
+        stop(&addr, handle);
+    }
+
+    #[test]
+    fn a_stop_flag_ends_a_retry_backoff() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let calls = AtomicUsize::new(0);
+        let (failed, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let pull = scope.spawn(|| {
+                // The backoff outlasts the test, so only the stop flag can end it.
+                pull_with_backoff::<()>(&[&stopped], std::time::Duration::from_secs(3600), || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let _ = failed.send(());
+                    Err(transient())
+                })
+            });
+            // The first attempt has failed; the pull is entering its backoff.
+            waiting.recv().unwrap();
+            let started = fastant::Instant::now();
+            stopped.store(true, Ordering::Release);
+            assert_eq!(pull.join().unwrap().unwrap_err().code, ErrorCode::Cancelled);
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_result_that_arrives_after_a_stop_is_discarded() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let error = pull_with_retry(&[&stopped], || {
+            stopped.store(true, Ordering::Release);
+            Ok(1)
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+    }
+
+    /// How long a test waits for a step that should take milliseconds, so a regression
+    /// fails the test instead of hanging it.
+    const TEST_STEP: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Serves committed pulls on raw sockets, one connection at a time, following `script`:
+    /// each request takes the next entry and gets its reply, or loses the connection for
+    /// `None`. Records every request, and exits once the script is done, so it never
+    /// waits on a connection the client keeps pooled.
+    fn scripted_producer(
+        script: Vec<Option<WireMessage>>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<WireMessage>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let handle = std::thread::spawn(move || {
+            let mut script = script.into_iter();
+            while script.len() > 0 {
+                let Ok(mut socket) = transport::accept_within(&listener, TEST_STEP) else {
+                    return;
+                };
+                socket.set_read_timeout(Some(TEST_STEP)).unwrap();
+                while let Ok(request) = transport::read_frame(&mut socket) {
+                    seen.lock().push(request);
+                    match script.next() {
+                        Some(Some(reply)) => transport::write_frame(&mut socket, &reply).unwrap(),
+                        _ => break,
+                    }
+                    if script.len() == 0 {
+                        return;
+                    }
+                }
+            }
+        });
+        (addr, requests, handle)
+    }
+
+    fn chunks(values: &[u8]) -> WireMessage {
+        WireMessage::CommittedChunks {
+            chunks: values
+                .iter()
+                .map(|v| ChunkPayload::from(vec![*v; 4]))
+                .collect(),
+            send_profile: None,
+        }
+    }
+
+    #[test]
+    fn a_batched_pull_resumes_after_its_prefix_when_the_suffix_fails() {
+        // The producer returns a prefix of two chunks, loses the connection for the
+        // suffix, then serves the suffix on a fresh connection.
+        let (addr, requests, handle) =
+            scripted_producer(vec![Some(chunks(&[0, 1])), None, Some(chunks(&[2, 3]))]);
+        let stream = remote_stream(&addr);
+        let keys: Vec<_> = (0..4).map(|seq| (0, 0, seq)).collect();
+        let read = stream.inner.read_remote_batch(1, &keys).unwrap();
+        let values: Vec<u8> = read.iter().map(|chunk| chunk[0]).collect();
+        assert_eq!(values, [0, 1, 2, 3]);
+        let asked: Vec<Vec<u64>> = requests
+            .lock()
+            .iter()
+            .map(|request| match request {
+                WireMessage::ReadCommittedChunks { keys, .. } => {
+                    keys.iter().map(|key| key.2).collect()
+                }
+                other => panic!("unexpected request {other:?}"),
+            })
+            .collect();
+        // The retry asks only for the suffix, so no chunk is read twice.
+        assert_eq!(asked, [vec![0, 1, 2, 3], vec![2, 3], vec![2, 3]]);
+        drop(stream);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_stream_interrupts_a_pull_blocked_on_the_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stream = remote_stream(&addr);
+        let (accepted, waiting) = std::sync::mpsc::channel();
+        let (finished, release) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Owned by the scope body, so a failed assertion drops it and frees the producer.
+            let finished = finished;
+            scope.spawn(move || {
+                // Accept and read the request, but never reply.
+                let Ok(mut socket) = transport::accept_within(&listener, TEST_STEP) else {
+                    return;
+                };
+                let _ = transport::read_frame(&mut socket);
+                let _ = accepted.send(());
+                let _ = release.recv_timeout(TEST_STEP);
+            });
+            let pull = scope.spawn(|| stream.next_batch());
+            waiting
+                .recv_timeout(TEST_STEP)
+                .expect("the producer reads the pull");
+            let started = fastant::Instant::now();
+            stream.inner.cancelled.store(true, Ordering::Release);
+            let error = pull.join().unwrap().unwrap_err();
+            assert!(started.elapsed() < TEST_STEP);
+            assert_eq!(error.code, ErrorCode::Cancelled);
+            drop(finished);
+        });
+    }
+
+    #[test]
+    fn dropping_a_stream_interrupts_its_blocked_prefetch_pull() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (requested, waiting) = std::sync::mpsc::channel();
+        let (dropped, release) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Owned by the scope body, so a failed assertion drops it and frees the producer.
+            let dropped = dropped;
+            let producer = scope.spawn(move || {
+                // Read the pull but never reply, and keep the connection open until the
+                // stream is gone, so only stopping the prefetch can end the pull.
+                let mut socket =
+                    transport::accept_within(&listener, TEST_STEP).expect("the prefetch pulls");
+                let request = transport::read_frame(&mut socket).unwrap();
+                assert!(matches!(request, WireMessage::ReadCommittedChunk { .. }));
+                requested.send(()).unwrap();
+                let _ = release.recv_timeout(TEST_STEP);
+                drop(socket);
+            });
+            let stream = remote_stream(&addr);
+            // Stops the prefetch however the test ends, so its worker never outlives it.
+            struct Stop(Arc<CommittedInner>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.cancelled.store(true, Ordering::Release);
+                    self.0.prefetch_stopped.store(true, Ordering::Release);
+                }
+            }
+            let _stop = Stop(Arc::clone(&stream.inner));
+            let inner = Arc::clone(&stream.inner);
+            *stream.prefetch_handles.lock() =
+                PrefetchRuntime::Threads(vec![std::thread::spawn(move || {
+                    run_prefetch_worker(inner)
+                })]);
+            waiting
+                .recv_timeout(TEST_STEP)
+                .expect("the producer reads the pull");
+            let started = fastant::Instant::now();
+            // Dropping the stream stops prefetch and joins its worker.
+            drop(stream);
+            assert!(started.elapsed() < TEST_STEP);
+            drop(dropped);
+            producer.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_local_replay_wait_stops_with_its_stream() {
+        let spill_root = std::env::temp_dir().join(goose_io::new_run_id());
+        let spill: Arc<dyn goose_vector::SpillRuntime> =
+            Arc::new(goose_io::DiskSpillRuntime::new(&spill_root));
+        let pool = MemoryPool::new(1 << 20);
+        let retained = Arc::new(RetainedFrames::new_with_force_spill(pool.clone(), true));
+        let flag = AtomicBool::new(false);
+        retained
+            .write(1, (0, 0, 0), Arc::new(vec![3; 8192]), Some(&spill), &flag)
+            .unwrap();
+        // Another reader holds a replay lease, so the read waits for memory.
+        let held = retained.read(1, (0, 0, 0)).unwrap().unwrap();
+        let mut ballast = MemoryReservation::new(Some(pool.clone()), "ballast");
+        ballast
+            .try_grow(pool.limit_bytes() - pool.reserved_bytes())
+            .unwrap();
+        let stream = stream_with_retained("127.0.0.1:1", Arc::clone(&retained));
+        let run = ChunkRun {
+            attempt: 0,
+            fragment: 1,
+            bucket: 0,
+            count: 1,
+        };
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| stream.inner.read_chunk(run, 0));
+            // The read waits for replay memory that the held lease and the ballast keep;
+            // stopping the stream ends the wait, whenever the read reaches it.
+            stream.inner.prefetch_stopped.store(true, Ordering::Release);
+            let error = read.join().unwrap().expect_err("the wait was interrupted");
+            assert_eq!(error.code, ErrorCode::Cancelled);
+        });
+        drop((held, ballast, stream));
+        retained.clear(1);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        std::fs::remove_dir_all(spill_root).unwrap();
+    }
+
+    #[test]
+    fn partial_reads_return_chunks_through_one_flat_queue() {
+        const CHUNKS: u64 = 200_000;
+        let run = ChunkRun {
+            attempt: 0,
+            fragment: 0,
+            bucket: 0,
+            count: CHUNKS,
+        };
+        let mut queue = ChunkQueue::new(Box::new((0..CHUNKS).map(move |seq| (run, seq))));
+        let mut delivered = Vec::with_capacity(CHUNKS as usize);
+        // Every read claims four chunks and reads only the first.
+        while queue.peek().is_some() {
+            let mut claimed: Vec<_> = queue.by_ref().take(4).collect();
+            let unread = claimed.split_off(1);
+            delivered.push(claimed[0].1);
+            queue.requeue(unread);
+            assert!(queue.unread_len() <= 3);
+        }
+        assert!(queue.next().is_none());
+        assert_eq!(delivered, (0..CHUNKS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_cursor_dropped_after_many_partial_reads_unwinds_flat() {
+        let run = ChunkRun {
+            attempt: 0,
+            fragment: 0,
+            bucket: 0,
+            count: u64::MAX,
+        };
+        let mut cursor = CommittedCursor::new(Box::new((0..u64::MAX).map(move |seq| (run, seq))));
+        for expected in 0..100_000u64 {
+            let mut claimed: Vec<_> = cursor.chunks.by_ref().take(4).collect();
+            assert_eq!(claimed[0].1, expected);
+            let unread = claimed.split_off(1);
+            cursor.chunks.requeue(unread);
+        }
+        assert_eq!(cursor.chunks.unread_len(), 3);
+        assert_eq!(cursor.chunks.peek().map(|(_, seq)| *seq), Some(100_000));
+        // Destroying the cursor early must not recurse through the partial reads.
+        std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || drop(cursor))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A batch of `seq + 1` rows, so the row count names the frame.
+    fn numbered_frame(seq: u64) -> Vec<u8> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(
+                ScalarValue::Int64(seq as i64),
+                seq as usize + 1,
+            ))],
+        )
+        .unwrap();
+        goose_vector::encode_row_vector_chunk(&[batch])
+    }
+
+    /// A single consumer claims a cold local frame while a prefetch read holds the only
+    /// replay memory and is about to publish its payload, which only the consumer releases.
+    fn a_demand_read_yields_to_the_prefetched_replay_it_must_drain(frames: u64) {
+        let (retained, pool, ballast, spill, root) =
+            crate::distributed::retained::one_replay_store_of(
+                PREFETCH_MIN_POOL_BYTES,
+                1,
+                (0..frames)
+                    .map(|seq| ((0, 0, seq), numbered_frame(seq)))
+                    .collect(),
+            );
+        let run = ChunkRun {
+            attempt: 0,
+            fragment: 0,
+            bucket: 0,
+            count: frames,
+        };
+        let stream = CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (0, 0),
+                pool: MemoryPool::new(64 << 20),
+                job: 1,
+                cancelled: Default::default(),
+                cv: Default::default(),
+                enable_prefetch: false,
+                prefetch_stopped: Default::default(),
+                source: ChunkSource::Worker {
+                    reads: Default::default(),
+                    addrs: vec!["127.0.0.1:1".to_owned()],
+                    retained: Arc::clone(&retained),
+                    auth: None,
+                },
+                cursor: Arc::new(Mutex::new(CommittedCursor::new(Box::new(
+                    (0..frames).map(move |seq| (run, seq)),
+                )))),
+            }),
+            prefetch_handles: Mutex::default(),
+        };
+        // Act as a prefetch worker that claimed frame 0 and took the only replay lease.
+        {
+            let mut cur = stream.inner.cursor.lock();
+            assert_eq!(cur.chunks.next().unwrap().1, 0);
+            cur.prefetch_in_flight += 1;
+        }
+        let prefetched = retained.read(1, (0, 0, 0)).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut seen = Vec::new();
+                let result = loop {
+                    match stream.next_batch() {
+                        Ok(Some(batch)) => seen.push(batch.num_rows as u64 - 1),
+                        Ok(None) => break Ok(seen),
+                        Err(error) => break Err(error),
+                    }
+                };
+                let _ = tx.send(result);
+            });
+            // Teardown guard: whatever fails below, cancelling the stream ends the consumer.
+            struct Cancel<'a>(&'a AtomicBool);
+            impl Drop for Cancel<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _cancel = Cancel(&stream.inner.cancelled);
+            // The consumer claims the next frame for a demand read.
+            let until = fastant::Instant::now() + std::time::Duration::from_secs(30);
+            while stream.inner.cursor.lock().in_flight == 0 {
+                assert!(
+                    fastant::Instant::now() < until,
+                    "the consumer never claimed"
+                );
+                std::thread::yield_now();
+            }
+            {
+                let mut cur = stream.inner.cursor.lock();
+                cur.push_encoded(0, prefetched);
+                cur.prefetch_in_flight -= 1;
+            }
+            stream.inner.cv.notify_all();
+            let seen = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the demand read must not wait on a lease only its own consumer frees")
+                .unwrap();
+            assert_eq!(
+                seen,
+                (0..frames).collect::<Vec<_>>(),
+                "each frame exactly once"
+            );
+        });
+        assert!(stream.inner.cursor.lock().chunks.peek().is_none());
+        drop(stream);
+        retained.clear(1);
+        drop(ballast);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_single_frame_demand_read_yields_to_its_prefetched_replay() {
+        a_demand_read_yields_to_the_prefetched_replay_it_must_drain(2);
+    }
+
+    #[test]
+    fn a_batched_demand_read_yields_to_its_prefetched_replay() {
+        a_demand_read_yields_to_the_prefetched_replay_it_must_drain(4);
     }
 }

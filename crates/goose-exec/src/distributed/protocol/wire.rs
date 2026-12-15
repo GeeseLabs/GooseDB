@@ -617,7 +617,11 @@ pub enum WireMessage {
         incoming_exchanges: Vec<IncomingExchangeSpec>,
         split_policy: Option<StageSplitPolicy>,
         memory_limit_bytes: Option<u64>,
+        /// Bounds this attempt of the stage; a recovery attempt may end before the query.
         deadline: goose_vector::QueryDeadline,
+        /// The query's own deadline. Shuffle transfers of the stage's output stop with it,
+        /// never with an earlier attempt-specific `deadline`.
+        query_deadline: goose_vector::QueryDeadline,
         max_scan_bytes: Option<u64>,
         tenant: goose_ir::TenantTag,
     },
@@ -728,9 +732,11 @@ pub enum WireMessage {
     },
     /// Coordinator leaf RPC draining queued `(bucket_id, wire_chunk_bytes)` for a small exchange
     /// when AQE flips a join to Broadcast or coalesces virtual buckets onto fewer workers.
+    /// Takes the next page of about `max_bytes` (`0`: everything) of an exchange's chunks.
     TakeExchangeChunks {
         job_id: u64,
         exchange_id: u64,
+        max_bytes: u64,
     },
     /// Restore a bounded group of drained chunks in their original sequence.
     RestoreExchangeChunks {
@@ -744,6 +750,8 @@ pub enum WireMessage {
     },
     ExchangeChunks {
         chunks: Vec<(u16, Vec<u8>)>,
+        /// Whether the exchange has more pages to take.
+        more: bool,
     },
     /// Coordinator notice opening a consumer inbox exchange for credit-windowed concurrent stage
     /// overlap prior to launching producer and consumer stages.
@@ -1241,6 +1249,8 @@ fn read_credit_endpoint(
     })
 }
 
+/// Writes the optional stage fields. Each is written only when it or a later one differs from
+/// its default; a `query_deadline` other than `deadline` comes last.
 fn write_stage_tail(
     w: &mut BufWriter,
     split_policy: Option<&StageSplitPolicy>,
@@ -1248,19 +1258,27 @@ fn write_stage_tail(
     deadline: goose_vector::QueryDeadline,
     max_scan_bytes: Option<u64>,
     tenant: &goose_ir::TenantTag,
+    query_deadline: Option<goose_vector::QueryDeadline>,
 ) {
     w.split_policy(split_policy);
     w.opt_u64(memory_limit_bytes);
     let remaining = deadline.remaining_ms();
-    if remaining.is_some() || max_scan_bytes.is_some() || !tenant.is_default() {
+    let query_remaining = query_deadline
+        .map(goose_vector::QueryDeadline::remaining_ms)
+        .filter(|query| *query != remaining);
+    let query = query_remaining.is_some();
+    if remaining.is_some() || max_scan_bytes.is_some() || !tenant.is_default() || query {
         w.opt_u64(remaining);
     }
-    if max_scan_bytes.is_some() || !tenant.is_default() {
+    if max_scan_bytes.is_some() || !tenant.is_default() || query {
         w.opt_u64(max_scan_bytes);
     }
-    if !tenant.is_default() {
+    if !tenant.is_default() || query {
         w.str(tenant.id());
         w.u32(tenant.weight());
+    }
+    if let Some(query_remaining) = query_remaining {
+        w.opt_u64(query_remaining);
     }
 }
 
@@ -1270,6 +1288,8 @@ struct StageTail {
     deadline: goose_vector::QueryDeadline,
     max_scan_bytes: Option<u64>,
     tenant: goose_ir::TenantTag,
+    /// The query's deadline when it differs from `deadline`.
+    query_deadline: Option<goose_vector::QueryDeadline>,
 }
 
 fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedError> {
@@ -1303,12 +1323,18 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
         goose_ir::TenantTag::new(id, r.u32()?)
             .map_err(|e| DistributedError::data_corruption(e.to_string()))?
     };
+    let query_deadline = if r.remaining() == 0 {
+        None
+    } else {
+        Some(goose_vector::QueryDeadline::after_ms(r.opt_u64()?))
+    };
     Ok(StageTail {
         tenant,
         split_policy,
         memory_limit_bytes,
         deadline: goose_vector::QueryDeadline::after_ms(timeout_ms),
         max_scan_bytes,
+        query_deadline,
     })
 }
 
@@ -1448,6 +1474,14 @@ impl WireMessage {
         }
     }
 
+    /// The deadline of the query a stage belongs to, which outlives a recovery attempt's own.
+    pub(in crate::distributed) fn query_deadline(&self) -> goose_vector::QueryDeadline {
+        match self {
+            Self::RunStage { query_deadline, .. } => *query_deadline,
+            _ => self.stage_deadline(),
+        }
+    }
+
     /// These leaf handlers can wait for a bulk transfer.
     pub(in crate::distributed) fn transfers_shuffle(&self) -> bool {
         matches!(
@@ -1455,6 +1489,20 @@ impl WireMessage {
             Self::ReadCommittedChunk { .. } | Self::ReadCommittedChunks { .. }
         )
     }
+    /// The job of a shuffle transfer request: a committed chunk pull, a pushed chunk or a
+    /// restore.
+    pub(in crate::distributed) fn transfer_job(&self) -> Option<u64> {
+        match self {
+            Self::ReadCommittedChunk { job, .. } | Self::ReadCommittedChunks { job, .. } => {
+                Some(*job)
+            }
+            Self::PushShuffleChunk { job_id, .. } | Self::RestoreExchangeChunks { job_id, .. } => {
+                Some(*job_id)
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::distributed) fn drains_job(&self) -> bool {
         matches!(self, Self::CancelJob { .. } | Self::ClearJob { .. })
     }
@@ -1526,6 +1574,8 @@ impl WireMessage {
     const OPEN_JOB_TAG: u8 = 24;
     pub(crate) const MAX_RESTORE_BYTES: usize = 1024 * 1024;
     pub(crate) const MAX_RESTORE_CHUNKS: usize = 256;
+    /// About how many bytes one page of an AQE exchange drain carries.
+    pub(crate) const DRAIN_PAGE_BYTES: usize = 8 * 1024 * 1024;
     pub(crate) const RESTORE_EXCHANGE_CHUNKS_TAG: u8 = 81;
     const RESTORED_PREFIX_TAG: u8 = 82;
     const TAKE_EXCHANGE_CHUNKS_TAG: u8 = 44;
@@ -1650,7 +1700,7 @@ impl WireMessage {
                 w.u64(*job_id);
                 w.u64(*stage_id);
                 w.u8(u8::from(*reserve));
-                write_stage_tail(&mut w, None, None, *deadline, None, tenant);
+                write_stage_tail(&mut w, None, None, *deadline, None, tenant, None);
             }
             WireMessage::PipelineBusy => w.u8(Self::PIPELINE_BUSY_TAG),
             WireMessage::Authenticate { token } => {
@@ -1815,6 +1865,7 @@ impl WireMessage {
                 split_policy,
                 memory_limit_bytes,
                 deadline,
+                query_deadline,
                 max_scan_bytes,
                 tenant,
             } => {
@@ -1837,6 +1888,7 @@ impl WireMessage {
                     *deadline,
                     *max_scan_bytes,
                     tenant,
+                    Some(*query_deadline),
                 );
             }
             WireMessage::StageResult {
@@ -2028,6 +2080,7 @@ impl WireMessage {
                     *deadline,
                     *max_scan_bytes,
                     tenant,
+                    None,
                 );
             }
             WireMessage::SinkStageResult {
@@ -2058,10 +2111,12 @@ impl WireMessage {
             WireMessage::TakeExchangeChunks {
                 job_id,
                 exchange_id,
+                max_bytes,
             } => {
                 w.u8(Self::TAKE_EXCHANGE_CHUNKS_TAG);
                 w.u64(*job_id);
                 w.u64(*exchange_id);
+                w.u64(*max_bytes);
             }
             WireMessage::RestoreExchangeChunks {
                 job_id,
@@ -2080,12 +2135,13 @@ impl WireMessage {
                 w.u8(Self::RESTORED_PREFIX_TAG);
                 w.u32(*count);
             }
-            WireMessage::ExchangeChunks { chunks } => {
+            WireMessage::ExchangeChunks { chunks, more } => {
                 w.u8(Self::EXCHANGE_CHUNKS_TAG);
                 w.write_slice(chunks, |w, (bid, data)| {
                     w.u16(*bid);
                     w.bytes(data);
                 });
+                w.bool(*more);
             }
             WireMessage::OpenStreamExchange {
                 job_id,
@@ -2293,6 +2349,7 @@ impl WireMessage {
                     split_policy: tail.split_policy,
                     memory_limit_bytes: tail.memory_limit_bytes,
                     deadline: tail.deadline,
+                    query_deadline: tail.query_deadline.unwrap_or(tail.deadline),
                     max_scan_bytes: tail.max_scan_bytes,
                     tenant: tail.tenant,
                 })
@@ -2548,6 +2605,7 @@ impl WireMessage {
             Self::TAKE_EXCHANGE_CHUNKS_TAG => Ok(WireMessage::TakeExchangeChunks {
                 job_id: r.u64()?,
                 exchange_id: r.u64()?,
+                max_bytes: r.u64()?,
             }),
             Self::RESTORE_EXCHANGE_CHUNKS_TAG => {
                 let job_id = r.u64()?;
@@ -2570,6 +2628,7 @@ impl WireMessage {
             Self::RESTORED_PREFIX_TAG => Ok(WireMessage::RestoredPrefix { count: r.u32()? }),
             Self::EXCHANGE_CHUNKS_TAG => Ok(WireMessage::ExchangeChunks {
                 chunks: r.read_vec(|r| Ok((r.u16()?, r.bytes()?)))?,
+                more: r.bool()?,
             }),
             Self::OPEN_STREAM_EXCHANGE_TAG => Ok(WireMessage::OpenStreamExchange {
                 job_id: r.u64()?,

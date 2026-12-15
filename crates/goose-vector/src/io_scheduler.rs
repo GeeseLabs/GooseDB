@@ -31,6 +31,71 @@ use goose_ir::WfqClock;
 use crate::IoError;
 use crate::QueryDeadline;
 
+/// How often a blocked socket, admission or disk wait checks the [`InterruptScope`] flags.
+pub const INTERRUPT_POLL: Duration = Duration::from_millis(20);
+
+thread_local! {
+    static INTERRUPT: std::cell::RefCell<Vec<Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes the waits of this thread for sockets, network admission and disk admission stop
+/// when any of the flags is set. Blocking calls wake every [`INTERRUPT_POLL`] to check them
+/// and then fail as cancelled.
+pub struct InterruptScope(usize, std::marker::PhantomData<*mut ()>);
+
+impl InterruptScope {
+    pub fn enter(flags: &[&Arc<std::sync::atomic::AtomicBool>]) -> Self {
+        INTERRUPT.with_borrow_mut(|active| {
+            let previous = active.len();
+            active.extend(flags.iter().map(|flag| Arc::clone(flag)));
+            Self(previous, std::marker::PhantomData)
+        })
+    }
+
+    /// Hides the flags of every entered scope until the returned guard drops, for cleanup
+    /// that must run after an interrupt, such as reporting it.
+    pub fn isolate() -> InterruptIsolation {
+        InterruptIsolation(
+            INTERRUPT.with_borrow_mut(std::mem::take),
+            std::marker::PhantomData,
+        )
+    }
+}
+
+impl Drop for InterruptScope {
+    fn drop(&mut self) {
+        INTERRUPT.with_borrow_mut(|active| active.truncate(self.0));
+    }
+}
+
+/// Restores the flags that [`InterruptScope::isolate`] hid.
+pub struct InterruptIsolation(
+    Vec<Arc<std::sync::atomic::AtomicBool>>,
+    std::marker::PhantomData<*mut ()>,
+);
+
+impl Drop for InterruptIsolation {
+    fn drop(&mut self) {
+        let saved = std::mem::take(&mut self.0);
+        INTERRUPT.with_borrow_mut(|active| *active = saved);
+    }
+}
+
+/// Whether a flag of an entered [`InterruptScope`] is set.
+pub fn interrupted() -> bool {
+    INTERRUPT.with_borrow(|active| {
+        active
+            .iter()
+            .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    })
+}
+
+/// Whether an [`InterruptScope`] is entered on this thread.
+pub fn interruptible() -> bool {
+    INTERRUPT.with_borrow(|active| !active.is_empty())
+}
+
 /// A granted notification reserves its slot until the future takes it or is dropped.
 pub struct WeightedIoLimiter(Mutex<State>);
 /// A point-in-time host resource snapshot. Tenant costs count admitted service in bytes.
@@ -313,6 +378,56 @@ impl WeightedIoLimiter {
         })
     }
 
+    /// Like [`Self::acquire_blocking`], but checks `interrupted` every `poll` while queued.
+    /// The request keeps its queue position between checks, and an interrupted request
+    /// returns a cancellation error without a permit.
+    pub fn acquire_blocking_interruptible(
+        &self,
+        tenant: &TenantTag,
+        bytes: u64,
+        deadline: QueryDeadline,
+        poll: Duration,
+        interrupted: impl Fn() -> bool,
+    ) -> exn::Result<WeightedIoPermit<'_>, IoError> {
+        if deadline.remaining_ms() == Some(0) {
+            return Err(expired().into());
+        }
+        if interrupted() {
+            return Err(interrupted_error().into());
+        }
+        if let Some(mut waiter) = self.enqueue(tenant, bytes) {
+            let poll_ms = u64::try_from(poll.as_millis()).unwrap_or(u64::MAX).max(1);
+            loop {
+                let slice = deadline
+                    .remaining_ms()
+                    .map_or(poll_ms, |ms| ms.min(poll_ms));
+                if waiter
+                    .notification
+                    .wait_blocking(QueryDeadline::after_ms(Some(slice)))
+                    .is_ok()
+                {
+                    break;
+                }
+                if deadline.remaining_ms() == Some(0) {
+                    return Err(expired().into());
+                }
+                if interrupted() {
+                    return Err(interrupted_error().into());
+                }
+            }
+            // A grant can arrive together with the interrupt. Dropping the unaccepted
+            // waiter hands the grant to the next request.
+            if deadline.remaining_ms() == Some(0) {
+                return Err(expired().into());
+            }
+            if interrupted() {
+                return Err(interrupted_error().into());
+            }
+            waiter.accepted = true;
+        }
+        Ok(self.permit(tenant, bytes))
+    }
+
     /// Synchronous callers sleep only when the resource is busy.
     pub fn acquire_blocking(
         &self,
@@ -396,6 +511,10 @@ impl Drop for WeightedIoPermit<'_> {
     }
 }
 
+fn interrupted_error() -> IoError {
+    IoError::new(goose_ir::ErrorCode::Cancelled, "I/O admission cancelled")
+}
+
 fn expired() -> IoError {
     IoError::new(
         goose_ir::ErrorCode::Cancelled,
@@ -470,6 +589,7 @@ pub struct HostIoScheduler {
 pub struct DeviceQueues {
     disk_capacity: usize,
     disks: Mutex<HashMap<u64, Weak<WeightedIoLimiter>>>,
+    spill_reserves: Mutex<HashMap<u64, Weak<WeightedIoLimiter>>>,
 }
 
 impl HostIoScheduler {
@@ -569,7 +689,29 @@ impl DeviceQueues {
         Self {
             disk_capacity: capacity,
             disks: Default::default(),
+            spill_reserves: Default::default(),
         }
+    }
+
+    /// Slots of device `id` that only spill I/O uses, once the shared queue of the device has
+    /// no free slot. Cache and scan traffic that saturates the device cannot stall a spill.
+    pub fn spill_reserve(&self, id: u64) -> Arc<WeightedIoLimiter> {
+        let mut reserves = self
+            .spill_reserves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = reserves.get(&id).and_then(Weak::upgrade) {
+            return queue;
+        }
+        reserves.retain(|_, queue| queue.strong_count() != 0);
+        let queue = Arc::new(WeightedIoLimiter::new(self.spill_reserve_capacity()));
+        reserves.insert(id, Arc::downgrade(&queue));
+        queue
+    }
+
+    /// The number of reserved spill slots per device: a quarter of its capacity, at least two.
+    pub fn spill_reserve_capacity(&self) -> usize {
+        (self.disk_capacity / 4).max(2)
     }
     pub fn active_devices(&self) -> Vec<(u64, Arc<WeightedIoLimiter>)> {
         let disks = self.disks.lock().unwrap_or_else(|e| e.into_inner());
@@ -599,7 +741,78 @@ impl Default for HostIoScheduler {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
     use super::*;
+
+    #[test]
+    fn interruptible_admission_leaves_the_queue_when_interrupted() {
+        let limiter = WeightedIoLimiter::new(1);
+        let tenant = TenantTag::default();
+        let held = limiter.try_acquire(&tenant, 1).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                limiter.acquire_blocking_interruptible(
+                    &tenant,
+                    1,
+                    QueryDeadline::default(),
+                    Duration::from_millis(5),
+                    || stop.load(Ordering::Acquire),
+                )
+            });
+            while limiter.statistics().queued == 0 {
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Release);
+            let error = waiter.join().unwrap().err().expect("interrupted admission");
+            assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+        });
+        assert_eq!(limiter.statistics().queued, 0);
+        drop(held);
+        assert_eq!(limiter.available(), 1);
+        // A granted request is unaffected by the interrupt check.
+        let permit = limiter.acquire_blocking_interruptible(
+            &tenant,
+            1,
+            QueryDeadline::default(),
+            Duration::from_millis(5),
+            || false,
+        );
+        assert!(permit.is_ok());
+    }
+
+    #[test]
+    fn interruptible_admission_rechecks_the_interrupt_when_granted() {
+        let limiter = WeightedIoLimiter::new(1);
+        let tenant = TenantTag::default();
+        let held = limiter.try_acquire(&tenant, 1).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // The poll never ends on its own here, so only the grant can wake the waiter.
+            let waiter = scope.spawn(|| {
+                limiter.acquire_blocking_interruptible(
+                    &tenant,
+                    1,
+                    QueryDeadline::default(),
+                    Duration::from_secs(3600),
+                    || stop.load(Ordering::Acquire),
+                )
+            });
+            while limiter.statistics().queued == 0 {
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Release);
+            drop(held);
+            let error = waiter.join().unwrap().err().expect("interrupted admission");
+            assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+        });
+        // The refused grant went back to the queue.
+        assert_eq!(limiter.statistics().queued, 0);
+        assert_eq!(limiter.available(), 1);
+        assert!(limiter.try_acquire(&tenant, 1).is_some());
+    }
 
     #[test]
     fn host_io_scheduler_scales_object_capacity_by_cores_and_keeps_disk_low() {

@@ -20,7 +20,6 @@ use std::io::{self};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
@@ -34,6 +33,7 @@ use super::FRAME_TIMEOUT;
 use super::MAX_FRAME_BYTES;
 use super::PUSH_SHUFFLE_HEADER_BYTES;
 use super::STAGE_TIMEOUT;
+use super::TRANSFER_TIMEOUT;
 use super::framing::*;
 use super::mux_client;
 use crate::distributed::DistributedError;
@@ -141,18 +141,23 @@ pub fn spawn_rpc<'scope, 'env, T: Send + 'scope>(
     }))
 }
 
+/// Authenticates within [`CONNECT_TIMEOUT`] and the caller's `deadline`.
 fn authenticate_stream(
     stream: &mut TcpStream,
     timeouts: &mut TimeoutCache,
     token: &RpcAuthToken,
+    deadline: Instant,
 ) -> exn::Result<(), DistributedError> {
-    timeouts.write_frame(
+    let deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+    timeouts.write_frame_before(
         stream,
         &WireMessage::Authenticate {
             token: token.clone(),
         },
+        deadline,
     )?;
-    match timeouts.read_frame_bounded(stream, 4096, CONNECT_TIMEOUT)? {
+    let wait = remaining_before(deadline, "Worker RPC authentication")?;
+    match timeouts.read_frame_bounded(stream, 4096, wait)? {
         WireMessage::Ack => Ok(()),
         _ => exn::bail!(DistributedError::new(
             goose_ir::ErrorCode::AuthRequired,
@@ -321,12 +326,23 @@ impl ConnectionPool {
             None => WireMessage::error(goose_ir::ErrorCode::Cancelled, "Scan budget is closed"),
         }
     }
+    #[cfg(test)]
     pub(super) fn checkout(
         &self,
         addr: &str,
         scope: &ConnectionScope,
     ) -> exn::Result<PooledStream, DistributedError> {
-        self.checkout_with_status(addr, scope)
+        self.checkout_before(addr, scope, deadline_after(CONNECT_TIMEOUT)?)
+    }
+
+    /// Checks out a connection, connecting and authenticating a fresh one before `deadline`.
+    pub(super) fn checkout_before(
+        &self,
+        addr: &str,
+        scope: &ConnectionScope,
+        deadline: Instant,
+    ) -> exn::Result<PooledStream, DistributedError> {
+        self.checkout_with_status(addr, scope, deadline)
             .map(|(pooled, _)| pooled)
     }
 
@@ -334,8 +350,9 @@ impl ConnectionPool {
         &self,
         addr: &str,
         scope: &ConnectionScope,
+        deadline: Instant,
     ) -> exn::Result<(PooledStream, bool), DistributedError> {
-        rpc_timeout(CONNECT_TIMEOUT)?;
+        remaining_before(deadline, &format!("Connect to worker {addr}"))?;
         loop {
             let cached = {
                 let mut idle = self.idle.lock();
@@ -344,7 +361,7 @@ impl ConnectionPool {
                     .map(|i| idle.swap_remove(i))
             };
             let Some((_, _, since, pooled)) = cached else {
-                return Self::connect_fresh(addr, scope).map(|conn| (conn, false));
+                return Self::connect_fresh(addr, scope, deadline).map(|conn| (conn, false));
             };
             if since.elapsed() < IDLE_CONNECTION_TTL && pooled.stream.set_nonblocking(true).is_ok()
             {
@@ -359,12 +376,15 @@ impl ConnectionPool {
     fn connect_fresh(
         addr: &str,
         scope: &ConnectionScope,
+        deadline: Instant,
     ) -> exn::Result<PooledStream, DistributedError> {
         let context = format!("Failed to connect to worker {addr}");
-        let mut stream = connect(addr).map_err(|error| frame_error(&context, error))?;
+        remaining_before(deadline, &context)?;
+        let mut stream =
+            connect_before(addr, deadline).map_err(|error| link_error(&context, error))?;
         let mut timeouts = TimeoutCache::default();
         if let Some(token) = &scope.auth {
-            authenticate_stream(&mut stream, &mut timeouts, token)?;
+            authenticate_stream(&mut stream, &mut timeouts, token, deadline)?;
         }
         Ok(PooledStream { stream, timeouts })
     }
@@ -375,26 +395,33 @@ impl ConnectionPool {
         scope: &ConnectionScope,
         prefix: &[u8],
         body: &[u8],
+        deadline: Instant,
     ) -> exn::Result<(PooledStream, bool, Instant), DistributedError> {
-        let (mut conn, mut reused) = self.checkout_with_status(addr, scope)?;
-        loop {
-            let started = Instant::now();
-            let mut disconnected = false;
-            match conn.timeouts.write_payload_parts(
-                &mut conn.stream,
-                prefix,
-                body,
-                &mut disconnected,
-            ) {
-                Ok(()) => return Ok((conn, reused, started)),
-                Err(_) if reused && disconnected => {
-                    drop(conn);
-                    conn = Self::connect_fresh(addr, scope)?;
-                    reused = false;
+        let length = payload_length(prefix, body)?;
+        // Admit the transfer before taking a socket: a connection that sat unused through a
+        // long admission wait could be closed by the receiver's initial-frame timeout.
+        with_scheduled_write(prefix.first().copied(), length, deadline, || {
+            let (mut conn, mut reused) = self.checkout_with_status(addr, scope, deadline)?;
+            loop {
+                let started = Instant::now();
+                let mut disconnected = false;
+                match conn.timeouts.write_admitted_payload_parts(
+                    &mut conn.stream,
+                    prefix,
+                    body,
+                    &mut disconnected,
+                    deadline,
+                ) {
+                    Ok(()) => return Ok((conn, reused, started)),
+                    Err(_) if reused && disconnected => {
+                        drop(conn);
+                        conn = Self::connect_fresh(addr, scope, deadline)?;
+                        reused = false;
+                    }
+                    Err(err) => return Err(prefix_worker_error(addr, err)),
                 }
-                Err(err) => return Err(prefix_worker_error(addr, err)),
             }
-        }
+        })
     }
 
     pub(super) fn release(&self, addr: &str, scope: ConnectionScope, stream: PooledStream) {
@@ -574,10 +601,13 @@ pub(super) struct ResultReceiver<'a> {
     pub(super) on_failure: &'a mut dyn FnMut(&DistributedError),
 }
 
+/// Sends `payload` and reads its reply within `timeout`. Writing the request, including
+/// connecting, gets at most `write_timeout` of it.
 fn exchange_payload_typed_timed(
     addr: &str,
     payload: &[u8],
     timeout: Duration,
+    write_timeout: Duration,
     credit_scope: Option<u64>,
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
@@ -591,14 +621,24 @@ fn exchange_payload_typed_timed(
     }
     // Never replay a partially written request. A checkout error precedes every byte.
     let scope = ConnectionScope::current(credit_scope);
-    let (mut pooled, reused, since) = pool.send_request(addr, &scope, payload, &[])?;
+    // One deadline bounds writing the request and reading its reply. Each frame of a
+    // result stream gets its own timeout instead.
+    let deadline = Instant::now() + timeout;
+    let write_deadline = deadline.min(Instant::now() + write_timeout);
+    let (mut pooled, reused, since) =
+        pool.send_request(addr, &scope, payload, &[], write_deadline)?;
     let result = (|| loop {
+        let wait = if output.is_some() {
+            goose_vector::QueryDeadline::current().cap(timeout)
+        } else {
+            remaining_before(deadline, &format!("Worker {addr} reply"))?
+        };
         let reply = pooled
             .timeouts
             .read_frame_bounded_in(
                 &mut pooled.stream,
                 MAX_FRAME_BYTES,
-                goose_vector::QueryDeadline::current().cap(timeout),
+                wait,
                 receive_pool.or_else(|| output.as_ref().map(|receiver| &receiver.pool)),
             )
             .map_err(|e| prefix_worker_error(addr, e))?;
@@ -667,19 +707,20 @@ impl PushOutcome {
 }
 
 /// Blocking wrapper around [`push_chunk_vectored`] that yields and retries on
-/// [`PushOutcome::Backpressure`].
+/// [`PushOutcome::Backpressure`]. Setting `cancelled` also interrupts a push blocked in
+/// connecting, transfer admission, its write or the acknowledgement wait.
 pub(crate) fn push_chunk_blocking(
     addr: &str,
     job_id: u64,
     exchange_id: u64,
     bucket_id: u16,
     chunk_bytes: &[u8],
-    cancelled: Option<&AtomicBool>,
+    cancelled: Option<&Arc<AtomicBool>>,
 ) -> exn::Result<(), DistributedError> {
+    let flags: Vec<&Arc<AtomicBool>> = cancelled.into_iter().collect();
+    let _interrupt = InterruptScope::enter(&flags);
     loop {
-        if cancelled.is_some_and(|c| c.load(Ordering::Acquire))
-            || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
-        {
+        if interrupted() || goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
             exn::bail!(DistributedError::cancelled("Worker job cancelled"));
         }
         let outcome = push_chunk_vectored(addr, job_id, exchange_id, bucket_id, chunk_bytes)?;
@@ -691,19 +732,19 @@ pub(crate) fn push_chunk_blocking(
 }
 
 /// Restore drained buckets with one acknowledgement per bounded batch. After a
-/// partial admission only the unaccepted suffix goes through the blocking path.
+/// partial admission only the unaccepted suffix goes through the blocking path. Setting
+/// `cancelled` interrupts a restore blocked in any of its waits.
 pub(in super::super) fn restore_exchange_chunks(
     addr: &str,
     job_id: u64,
     exchange_id: u64,
     chunks: Vec<(u16, Vec<u8>)>,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
 ) -> exn::Result<(), DistributedError> {
+    let _interrupt = InterruptScope::enter(&[cancelled]);
     let mut iter = chunks.into_iter().peekable();
     while let Some(first) = iter.next() {
-        if cancelled.load(Ordering::Acquire)
-            || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
-        {
+        if interrupted() || goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
             exn::bail!(DistributedError::cancelled("Worker job cancelled"));
         }
         // Tag, job, exchange and count precede the (bucket, length, bytes) entries.
@@ -772,10 +813,14 @@ pub(crate) fn push_chunk_vectored(
 
     let scope = ConnectionScope::current(None);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
-    let (mut pooled, _, _) = pool.send_request(addr, &scope, &header, chunk_bytes)?;
+    // The receiver acknowledges after admitting the chunk, which can wait behind its spill.
+    // One deadline bounds sending the chunk and reading the acknowledgement.
+    let deadline = deadline_after(frame_timeout(Some(WireMessage::PUSH_SHUFFLE_CHUNK_TAG)))?;
+    let (mut pooled, _, _) = pool.send_request(addr, &scope, &header, chunk_bytes, deadline)?;
+    let wait = remaining_before(deadline, &format!("Worker {addr} shuffle acknowledgement"))?;
     let resp = pooled
         .timeouts
-        .read_frame_bounded(&mut pooled.stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
+        .read_frame_bounded(&mut pooled.stream, MAX_FRAME_BYTES, wait)
         .map_err(|e| prefix_worker_error(addr, e))?;
     pool.release(addr, scope, pooled);
     decode_push_outcome(
@@ -801,7 +846,12 @@ pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
     let mut stream = connect(addr).map_err(|e| DistributedError::transport(e.to_string()))?;
     let mut timeouts = TimeoutCache::default();
     if let Some(token) = RPC_AUTH.with(|auth| auth.borrow().clone()) {
-        authenticate_stream(&mut stream, &mut timeouts, &token)?;
+        authenticate_stream(
+            &mut stream,
+            &mut timeouts,
+            &token,
+            Instant::now() + CONNECT_TIMEOUT,
+        )?;
     }
     timeouts.write_frame(&mut stream, &WireMessage::ping())?;
     match timeouts.read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)? {
@@ -854,22 +904,19 @@ fn send_rpc_typed_timed_in_pool(
     let _cleanup = cleanup.then(|| goose_vector::QueryDeadline::default().replace());
     let deadline = msg.stage_deadline();
     let _scope = deadline.enter();
-    let timeout = if matches!(
-        msg,
-        WireMessage::RunStage { .. } | WireMessage::RunSinkStage { .. }
-    ) {
-        msg.stage_deadline()
-            .remaining_ms()
-            .map(Duration::from_millis)
-            .unwrap_or(STAGE_TIMEOUT)
-    } else {
-        FRAME_TIMEOUT
-    };
+    let timeout = reply_timeout(msg);
     let credit_scope = match msg {
         WireMessage::ChargeScanBytes { job_id, .. } => Some(*job_id),
         _ => None,
     };
-    let result = send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope, receive_pool);
+    let result = send_scoped_rpc_typed_timed(
+        addr,
+        msg,
+        timeout,
+        request_write_timeout(msg),
+        credit_scope,
+        receive_pool,
+    );
     if result.is_err() && goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
         exn::bail!(DistributedError::new(
             goose_ir::ErrorCode::Cancelled,
@@ -877,6 +924,56 @@ fn send_rpc_typed_timed_in_pool(
         ));
     }
     result
+}
+
+/// How long a caller waits for the reply to `msg` before the query deadline caps it.
+pub(super) fn reply_timeout(msg: &WireMessage) -> Duration {
+    match msg {
+        WireMessage::RunStage { .. } | WireMessage::RunSinkStage { .. } => msg
+            .stage_deadline()
+            .remaining_ms()
+            .map(Duration::from_millis)
+            .unwrap_or(STAGE_TIMEOUT),
+        // A committed chunk can be read back from spill files, and a pushed or restored
+        // chunk is acknowledged only after the receiver admits it. A drained page can also
+        // be read back from spill files.
+        WireMessage::ReadCommittedChunk { .. }
+        | WireMessage::ReadCommittedChunks { .. }
+        | WireMessage::PushShuffleChunk { .. }
+        | WireMessage::RestoreExchangeChunks { .. }
+        | WireMessage::TakeExchangeChunks { .. } => TRANSFER_TIMEOUT,
+        _ => FRAME_TIMEOUT,
+    }
+}
+
+/// How long writing the request `msg` may take. Only bulk shuffle transfers get the transfer
+/// budget; a control request that cannot be written in [`FRAME_TIMEOUT`] fails even when its
+/// reply may take longer.
+pub(super) fn request_write_timeout(msg: &WireMessage) -> Duration {
+    match msg {
+        WireMessage::ReadCommittedChunk { .. }
+        | WireMessage::ReadCommittedChunks { .. }
+        | WireMessage::PushShuffleChunk { .. }
+        | WireMessage::RestoreExchangeChunks { .. } => TRANSFER_TIMEOUT,
+        _ => FRAME_TIMEOUT,
+    }
+}
+
+/// The time left before `deadline`, capped by the query deadline. None left fails at once
+/// as a timeout rather than starting a wait that cannot finish.
+pub(super) fn remaining_before(
+    deadline: Instant,
+    context: &str,
+) -> exn::Result<Duration, DistributedError> {
+    let left = goose_vector::QueryDeadline::current()
+        .cap(deadline.saturating_duration_since(Instant::now()));
+    if left.is_zero() {
+        return Err(link_error(
+            context,
+            io::Error::new(io::ErrorKind::TimedOut, "RPC deadline expired"),
+        ));
+    }
+    Ok(left)
 }
 
 pub fn send_rpc(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage, DistributedError> {
@@ -919,6 +1016,7 @@ pub(in super::super) fn send_result_stage(
         addr,
         &msg.encode(),
         STAGE_TIMEOUT,
+        FRAME_TIMEOUT,
         None,
         Some(ResultReceiver {
             sink: output,
@@ -936,13 +1034,15 @@ fn send_scoped_rpc_typed(
     timeout: Duration,
     credit_scope: Option<u64>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope, None).map(|(resp, _)| resp)
+    send_scoped_rpc_typed_timed(addr, msg, timeout, FRAME_TIMEOUT, credit_scope, None)
+        .map(|(resp, _)| resp)
 }
 
 fn send_scoped_rpc_typed_timed(
     addr: &str,
     msg: &WireMessage,
     timeout: Duration,
+    write_timeout: Duration,
     credit_scope: Option<u64>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
@@ -957,6 +1057,7 @@ fn send_scoped_rpc_typed_timed(
         addr,
         &msg.encode(),
         timeout,
+        write_timeout,
         credit_scope,
         None,
         receive_pool,

@@ -30,6 +30,7 @@ use super::client::*;
 use super::framing::*;
 use super::listener::*;
 use super::*;
+use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::WireMessage;
 
 #[test]
@@ -268,6 +269,7 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
         split_policy: None,
         memory_limit_bytes: None,
         deadline: goose_vector::QueryDeadline::after_ms(Some(40)),
+        query_deadline: goose_vector::QueryDeadline::after_ms(Some(40)),
         tenant: goose_ir::TenantTag::current(),
         max_scan_bytes: None,
     };
@@ -282,7 +284,360 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
 fn transport_pools_scale_with_cpu() {
     assert_eq!(pool_sizes(1), (4, 4));
     assert_eq!(pool_sizes(8), (16, 8));
-    assert_eq!(pool_sizes(96), (32, 16));
+    assert_eq!(pool_sizes(24), (32, 24));
+    assert_eq!(pool_sizes(96), (32, 32));
+    assert_eq!(pool_sizes(256), (32, 32));
+}
+
+#[test]
+fn bulk_shuffle_frames_use_the_transfer_budget() {
+    for tag in [
+        WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
+        WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG,
+        WireMessage::CREDITED_CHUNK_TAG,
+        WireMessage::COMMITTED_CHUNK_TAG,
+        WireMessage::COMMITTED_CHUNKS_TAG,
+    ] {
+        assert_eq!(frame_timeout(Some(tag)), TRANSFER_TIMEOUT);
+    }
+    assert_eq!(frame_timeout(None), FRAME_TIMEOUT);
+    assert_eq!(
+        frame_timeout(Some(WireMessage::ping().encode()[0])),
+        FRAME_TIMEOUT
+    );
+    for msg in [
+        WireMessage::ReadCommittedChunk {
+            route: None,
+            job: 1,
+            attempt: 0,
+            bucket: 0,
+            seq: 0,
+            feedback: None,
+        },
+        WireMessage::ReadCommittedChunks {
+            route: None,
+            job: 1,
+            keys: vec![(0, 0, 0), (0, 0, 1)],
+            feedback: None,
+        },
+        WireMessage::RestoreExchangeChunks {
+            job_id: 1,
+            exchange_id: 0,
+            chunks: vec![(0, vec![1]), (1, vec![2])],
+        },
+        push_chunk(64),
+    ] {
+        assert_eq!(reply_timeout(&msg), TRANSFER_TIMEOUT);
+        assert_eq!(request_write_timeout(&msg), TRANSFER_TIMEOUT);
+    }
+    assert_eq!(reply_timeout(&WireMessage::ping()), FRAME_TIMEOUT);
+    // Control requests keep the control frame budget for their write, whatever their reply
+    // may take.
+    for msg in [WireMessage::ping(), WireMessage::CancelJob { job_id: 1 }] {
+        assert_eq!(request_write_timeout(&msg), FRAME_TIMEOUT);
+    }
+    assert_eq!(
+        reply_timeout(&WireMessage::CancelJob { job_id: 1 }),
+        FRAME_TIMEOUT
+    );
+    assert!(TRANSFER_TIMEOUT > FRAME_TIMEOUT);
+}
+
+fn push_chunk(bytes: usize) -> WireMessage {
+    WireMessage::PushShuffleChunk {
+        job_id: 1,
+        exchange_id: 2,
+        bucket_id: 3,
+        chunk_bytes: vec![7; bytes],
+    }
+}
+
+fn frame_bytes(msg: &WireMessage) -> Vec<u8> {
+    let payload = msg.encode();
+    let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+/// A connected client and server socket pair.
+fn socket_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (client, server)
+}
+
+#[test]
+fn only_shuffle_transfer_headers_get_the_transfer_deadline() {
+    let header = |tag| FrameHeader {
+        len: 64,
+        tag,
+        deadline: Instant::now() + Duration::from_millis(100),
+    };
+    for tag in [
+        WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
+        WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG,
+        WireMessage::CREDITED_CHUNK_TAG,
+        WireMessage::COMMITTED_CHUNK_TAG,
+        WireMessage::COMMITTED_CHUNKS_TAG,
+    ] {
+        let extended = header(tag).with_transfer_deadline().unwrap();
+        let left = extended.deadline.saturating_duration_since(Instant::now());
+        assert!(left > TRANSFER_TIMEOUT - Duration::from_secs(5), "{tag}");
+    }
+    // Results, health, credit and control frames keep the deadline their caller chose.
+    for tag in [
+        WireMessage::RESULT_BATCH_TAG,
+        WireMessage::ping().encode()[0],
+        WireMessage::CancelJob { job_id: 1 }.encode()[0],
+    ] {
+        let original = header(tag);
+        let kept = original.with_transfer_deadline().unwrap();
+        assert!(kept.deadline == original.deadline, "{tag}");
+    }
+}
+
+#[test]
+fn reading_a_header_does_not_extend_its_deadline() {
+    let (mut client, mut server) = socket_pair();
+    client.write_all(&frame_bytes(&push_chunk(64))).unwrap();
+    let before = Instant::now();
+    let header = TimeoutCache::default()
+        .read_header(&mut server, MAX_FRAME_BYTES, Duration::from_millis(100))
+        .unwrap();
+    assert!(header.deadline <= before + Duration::from_secs(1));
+}
+
+#[test]
+fn the_transfer_deadline_is_capped_by_the_query_deadline() {
+    let _deadline = goose_vector::QueryDeadline::after_ms(Some(200)).enter();
+    let header = FrameHeader {
+        len: 64,
+        tag: WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
+        deadline: Instant::now(),
+    };
+    let extended = header.with_transfer_deadline().unwrap();
+    assert!(extended.deadline <= Instant::now() + Duration::from_millis(200));
+    assert!(
+        deadline_after(TRANSFER_TIMEOUT).unwrap() <= Instant::now() + Duration::from_millis(200)
+    );
+    // A header read under a longer budget does not carry it past the query deadline.
+    let outer = FrameHeader {
+        len: 64,
+        tag: WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
+        deadline: Instant::now() + Duration::from_secs(600),
+    };
+    let capped = outer.with_transfer_deadline().unwrap();
+    assert!(capped.deadline <= Instant::now() + Duration::from_millis(200));
+}
+
+#[test]
+fn the_transfer_deadline_never_exceeds_the_transfer_budget() {
+    let header = FrameHeader {
+        len: 64,
+        tag: WireMessage::CREDITED_CHUNK_TAG,
+        deadline: Instant::now() + Duration::from_secs(600),
+    };
+    let capped = header.with_transfer_deadline().unwrap();
+    assert!(capped.deadline <= Instant::now() + TRANSFER_TIMEOUT);
+}
+
+#[test]
+fn an_expired_query_deadline_fails_the_transfer_deadline_at_once() {
+    let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
+    let header = FrameHeader {
+        len: 64,
+        tag: WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
+        deadline: Instant::now() + Duration::from_secs(600),
+    };
+    let error = header
+        .with_transfer_deadline()
+        .err()
+        .expect("no budget is left");
+    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+}
+
+#[test]
+fn an_expired_query_deadline_stops_a_partial_body_and_releases_its_memory() {
+    let (mut client, mut server) = socket_pair();
+    let frame = frame_bytes(&push_chunk(4096));
+    // The header and half the body arrive; the rest never does.
+    client.write_all(&frame[..frame.len() / 2]).unwrap();
+    let pool = crate::MemoryPool::new(1 << 20);
+    let mut timeouts = TimeoutCache::default();
+    let header = timeouts
+        .read_header(&mut server, MAX_FRAME_BYTES, TRANSFER_TIMEOUT)
+        .unwrap();
+    let _deadline = goose_vector::QueryDeadline::after_ms(Some(100)).enter();
+    let started = Instant::now();
+    let error = timeouts
+        .read_body_in(&mut server, header, Some(&pool))
+        .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!is_transient_failure(&error));
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert!(pool.peak_bytes() >= 4096);
+}
+
+#[test]
+fn an_interrupted_partial_body_fails_as_cancelled_and_releases_its_memory() {
+    let (mut client, mut server) = socket_pair();
+    let frame = frame_bytes(&push_chunk(4096));
+    client.write_all(&frame[..frame.len() / 2]).unwrap();
+    let pool = crate::MemoryPool::new(1 << 20);
+    let mut timeouts = TimeoutCache::default();
+    let header = timeouts
+        .read_header(&mut server, MAX_FRAME_BYTES, TRANSFER_TIMEOUT)
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (blocked, waiting) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let _interrupt = InterruptScope::enter(&[&stop]);
+            blocked.send(()).unwrap();
+            timeouts.read_body_in(&mut server, header, Some(&pool))
+        });
+        waiting.recv().unwrap();
+        let started = Instant::now();
+        stop.store(true, Ordering::Release);
+        let error = reader.join().unwrap().unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    });
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn a_peer_closing_mid_body_is_a_transient_failure() {
+    let (mut client, mut server) = socket_pair();
+    let frame = frame_bytes(&push_chunk(4096));
+    client.write_all(&frame[..frame.len() / 2]).unwrap();
+    drop(client);
+    let pool = crate::MemoryPool::new(1 << 20);
+    let mut timeouts = TimeoutCache::default();
+    let header = timeouts
+        .read_header(&mut server, MAX_FRAME_BYTES, TRANSFER_TIMEOUT)
+        .unwrap();
+    let error = timeouts
+        .read_body_in(&mut server, header, Some(&pool))
+        .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+    assert!(is_transient_failure(&error));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn a_partial_header_times_out_as_a_transient_failure() {
+    let (mut client, mut server) = socket_pair();
+    client.write_all(&[9, 0]).unwrap();
+    let error = TimeoutCache::default()
+        .read_header(&mut server, MAX_FRAME_BYTES, Duration::from_millis(50))
+        .err()
+        .expect("a partial header must not decode");
+    assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+    assert!(is_transient_failure(&error));
+}
+
+#[test]
+fn transient_failures_exclude_peer_replies_cancellation_and_local_errors() {
+    use crate::distributed::DistributedError;
+    for kind in [
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::BrokenPipe,
+    ] {
+        assert!(
+            is_transient_failure(&link_error("TCP read", io::Error::from(kind))),
+            "{kind:?}"
+        );
+    }
+    // A local failure that a fresh connection cannot fix.
+    assert!(!is_transient_failure(&link_error(
+        "TCP connect",
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid address")
+    )));
+    // A transport error without an I/O cause, even with a timeout-like message.
+    assert!(!is_transient_failure(&exn::Exn::new(
+        DistributedError::transport("TCP read payload error: timed out")
+    )));
+    assert!(!is_transient_failure(&exn::Exn::new(
+        DistributedError::cancelled("Query deadline expired")
+    )));
+    let reply = unwrap_rpc_response(
+        "worker",
+        WireMessage::error(
+            goose_ir::ErrorCode::Transport,
+            "Committed producer output is unavailable",
+        ),
+    )
+    .unwrap_err();
+    assert!(!is_transient_failure(&reply));
+    // Oversized frames and unresolvable addresses are permanent.
+    let (mut client, mut server) = socket_pair();
+    client.write_all(&frame_bytes(&push_chunk(4096))).unwrap();
+    let oversized = TimeoutCache::default()
+        .read_header(&mut server, 64, TRANSFER_TIMEOUT)
+        .err()
+        .expect("an oversized frame must be rejected");
+    assert!(!is_transient_failure(&oversized));
+    let unresolvable = send_rpc_typed("not-an-address", &WireMessage::ping()).unwrap_err();
+    assert!(!is_transient_failure(&unresolvable));
+}
+
+/// How long a test waits for a step that should take milliseconds, so a regression fails
+/// the test instead of hanging it.
+const TEST_STEP: Duration = Duration::from_secs(10);
+
+#[test]
+fn an_interrupt_scope_stops_a_blocked_reply_wait() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (requested, waiting) = std::sync::mpsc::channel();
+    let (observed, release) = std::sync::mpsc::channel::<()>();
+    thread::scope(|scope| {
+        // Owned by the scope body, so a failed assertion drops it and frees the server.
+        let observed = observed;
+        let server = scope.spawn(move || {
+            // Read the request but never reply. The connection stays open until the test
+            // has seen the cancellation, so only the interrupt can end the wait.
+            let mut peer = accept_within(&listener, TEST_STEP).expect("the RPC connects");
+            let request = read_frame(&mut peer).unwrap();
+            assert!(matches!(request, WireMessage::Ping { .. }));
+            requested.send(()).unwrap();
+            let _ = release.recv_timeout(TEST_STEP);
+            drop(peer);
+        });
+        let rpc = scope.spawn(|| {
+            // A backstop: a broken interrupt fails the assertions below instead of hanging.
+            let _backstop = goose_vector::QueryDeadline::after_ms(Some(30_000)).enter();
+            let _interrupt = InterruptScope::enter(&[&stop]);
+            send_rpc_typed(&addr, &WireMessage::ping())
+        });
+        waiting
+            .recv_timeout(TEST_STEP)
+            .expect("the server reads the request");
+        let started = Instant::now();
+        stop.store(true, Ordering::Release);
+        let error = rpc.join().unwrap().unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+        assert!(!is_transient_failure(&error));
+        drop(observed);
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn listener_credit_and_transfer_pools_are_bounded_separately() {
+    assert_eq!(credit_pool_size(1), 4);
+    assert_eq!(credit_pool_size(8), 8);
+    assert_eq!(credit_pool_size(64), 16);
+    assert_eq!(credit_pool_size(256), 16);
+    assert_eq!(pool_sizes(256).1, 32);
 }
 
 #[test]
@@ -324,7 +679,10 @@ fn reused_socket_closed_for_writing_retries_on_a_fresh_connection() {
     pool.release(&addr, scope.clone(), old);
     let ping = WireMessage::ping();
     let (prefix, body) = ping.payload_parts();
-    let (_fresh, reused, _) = pool.send_request(&addr, &scope, &prefix, body).unwrap();
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    let (_fresh, reused, _) = pool
+        .send_request(&addr, &scope, &prefix, body, deadline)
+        .unwrap();
     assert!(!reused);
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     let (mut peer, _) = listener.accept().unwrap();
@@ -535,8 +893,10 @@ fn refused_restore_frame_leaves_next_chunk_readable() {
     let header = tc
         .read_header(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT)
         .unwrap();
+    let job = tc.read_transfer_job(&mut peer, &header).unwrap().unwrap();
+    assert_eq!(job, 1);
     assert!(
-        read_transfer_request(&mut peer, &mut tc, header)
+        read_transfer_request(&mut peer, &mut tc, header, job)
             .unwrap()
             .is_none()
     );
@@ -760,6 +1120,7 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
                         incoming_object_store_exchanges: Vec::new(),
                         incoming_exchanges: Vec::new(),
                         deadline: Default::default(),
+                        query_deadline: Default::default(),
                         tenant: goose_ir::TenantTag::current(),
                         max_scan_bytes: None,
                         split_policy: None,
@@ -1295,4 +1656,562 @@ fn process_receive_pool_scales_with_host_memory_up_to_four_frames() {
             .limit_bytes(),
         4 * MAX_FRAME_BYTES
     );
+}
+
+#[test]
+fn a_spent_attempt_deadline_fails_at_once_without_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let ping = WireMessage::ping();
+    let (prefix, body) = ping.payload_parts();
+    let error = ConnectionPool::default()
+        .send_request(
+            &addr,
+            &ConnectionScope::default(),
+            &prefix,
+            body,
+            Instant::now(),
+        )
+        .err()
+        .expect("no time is left");
+    assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+    assert!(is_transient_failure(&error));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "a spent deadline must not connect"
+    );
+    assert!(remaining_before(Instant::now(), "Reply").is_err());
+    let left = remaining_before(Instant::now() + Duration::from_secs(1), "Reply").unwrap();
+    assert!(left > Duration::ZERO && left <= Duration::from_secs(1));
+    // The query deadline caps the attempt deadline.
+    let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
+    let error = remaining_before(Instant::now() + Duration::from_secs(1), "Reply").unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+}
+
+#[test]
+fn connecting_and_authenticating_stay_within_the_attempt_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    thread::scope(|scope| {
+        // Owned by the scope body, so a failed assertion drops it and frees the server.
+        let done = done;
+        let server = scope.spawn(move || {
+            // Accept the connection but never answer its authentication.
+            let peer = accept_within(&listener, TEST_STEP);
+            let _ = finished.recv_timeout(TEST_STEP);
+            drop(peer);
+        });
+        let token = RpcAuthToken::new("test-token");
+        let _auth = RpcAuthScope::enter(Some(&token));
+        let ping = WireMessage::ping();
+        let (prefix, body) = ping.payload_parts();
+        let started = Instant::now();
+        let error = ConnectionPool::default()
+            .send_request(
+                &addr,
+                &ConnectionScope::current(None),
+                &prefix,
+                body,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .err()
+            .expect("authentication cannot finish");
+        // Well within the connect timeout the authentication would otherwise get.
+        assert!(started.elapsed() < CONNECT_TIMEOUT / 2);
+        assert!(is_transient_failure(&error));
+        drop(done);
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn cancelling_a_job_stops_its_blocked_reply_and_releases_the_payload() {
+    struct Charged {
+        bytes: Vec<u8>,
+        _charge: crate::MemoryReservation,
+    }
+    impl AsRef<[u8]> for Charged {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    const REPLY_BYTES: usize = 64 << 20;
+    let pool = crate::MemoryPool::new(2 * REPLY_BYTES);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let job_cancelled = Arc::clone(&cancelled);
+    let scopes: TransferScopes = Arc::new(move |job| {
+        (job == 7).then(|| {
+            (
+                Arc::clone(&job_cancelled),
+                goose_vector::QueryDeadline::default(),
+            )
+        })
+    });
+    let (replied, reply_ready) = std::sync::mpsc::channel();
+    let reply_pool = pool.clone();
+    let server = start_stage_listener(
+        listener,
+        shutdown.clone(),
+        false,
+        None,
+        None,
+        Some(scopes),
+        move |msg, _| {
+            assert!(matches!(
+                msg,
+                WireMessage::ReadCommittedChunk { job: 7, .. }
+            ));
+            let mut charge = crate::MemoryReservation::new(Some(reply_pool.clone()), "reply");
+            charge.try_grow(REPLY_BYTES).unwrap();
+            let _ = replied.send(());
+            WireMessage::CommittedChunk {
+                bytes: ChunkPayload::from_owner(Charged {
+                    bytes: vec![1; REPLY_BYTES],
+                    _charge: charge,
+                }),
+            }
+        },
+    )
+    .unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    write_frame(
+        &mut client,
+        &WireMessage::ReadCommittedChunk {
+            route: None,
+            job: 7,
+            attempt: 0,
+            bucket: 0,
+            seq: 0,
+            feedback: None,
+        },
+    )
+    .unwrap();
+    let mut listener = ListenerGuard(shutdown, Some(server));
+    reply_ready.recv_timeout(TEST_STEP).unwrap();
+    assert_eq!(pool.reserved_bytes(), REPLY_BYTES);
+    // Wait until the reply is actually on the wire, so the cancellation stops a write in
+    // progress rather than one that has not started.
+    client.set_read_timeout(Some(TEST_STEP)).unwrap();
+    let mut received = vec![0; 64 << 10];
+    let mut total = client.read(&mut received).unwrap();
+    assert!(total > 0, "the reply has started");
+    // The client reads no further, so the reply write blocks once the socket buffers fill.
+    cancelled.store(true, Ordering::Release);
+    let started = Instant::now();
+    while pool.reserved_bytes() != 0 {
+        assert!(
+            started.elapsed() < TEST_STEP,
+            "a cancelled job's reply must stop well before the transfer timeout"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The reply was cut short: the connection ends before the whole payload arrived.
+    loop {
+        match client.read(&mut received) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => total += read,
+        }
+    }
+    assert!(
+        total < REPLY_BYTES,
+        "the cancelled reply was not sent in full"
+    );
+    drop(client);
+    let server = listener.1.take().unwrap();
+    listener.0.store(true, Ordering::Release);
+    server.thread().unpark();
+    server.join().unwrap();
+}
+
+/// Stops a listener however the test ends, so a failed assertion cannot leave it serving.
+struct ListenerGuard(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        if let Some(server) = self.1.take() {
+            server.thread().unpark();
+            let _ = server.join();
+        }
+    }
+}
+
+fn test_push(job_id: u64) -> WireMessage {
+    WireMessage::PushShuffleChunk {
+        job_id,
+        exchange_id: 2,
+        bucket_id: 1,
+        chunk_bytes: vec![5; 64],
+    }
+}
+
+/// A stage listener whose shuffle transfers resolve their job through `scopes`. It records
+/// every message it handles and acknowledges each.
+fn scoped_listener(
+    scopes: TransferScopes,
+) -> (String, Arc<Mutex<Vec<WireMessage>>>, ListenerGuard) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&handled);
+    let server = start_stage_listener(
+        listener,
+        shutdown.clone(),
+        false,
+        None,
+        None,
+        Some(scopes),
+        move |msg, _| {
+            seen.lock().push(msg);
+            WireMessage::PushShuffleAck
+        },
+    )
+    .unwrap();
+    (addr, handled, ListenerGuard(shutdown, Some(server)))
+}
+
+fn expect_cancelled(reply: WireMessage) {
+    match reply {
+        WireMessage::Error { code, .. } => assert_eq!(code, goose_ir::ErrorCode::Cancelled),
+        other => panic!("expected a cancellation reply, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_truncated_transfer_job_id_fails_at_once_instead_of_spinning() {
+    let frame = frame_bytes(&test_push(7));
+    // Every length of the job ID short of its eight bytes, then end of stream.
+    for have in 0..8 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut peer = accept_within(&listener, TEST_STEP).unwrap();
+        client.write_all(&frame[..5 + have]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut tc = TimeoutCache::default();
+        let header = tc
+            .read_header(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT)
+            .unwrap();
+        let started = Instant::now();
+        let error = tc.read_transfer_job(&mut peer, &header).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{have} bytes");
+        assert_eq!(error.code, goose_ir::ErrorCode::Transport, "{have} bytes");
+    }
+    // Through the listener, the connection closes promptly and no transfer is handled.
+    let scopes: TransferScopes = Arc::new(|job| {
+        (job == 7).then(|| (Arc::default(), goose_vector::QueryDeadline::default()))
+    });
+    let (addr, handled, _listener) = scoped_listener(scopes);
+    for have in 0..8 {
+        let mut client = TcpStream::connect(&addr).unwrap();
+        client.write_all(&frame[..5 + have]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        client.set_read_timeout(Some(TEST_STEP)).unwrap();
+        let started = Instant::now();
+        let mut rest = Vec::new();
+        match client.read_to_end(&mut rest) {
+            Ok(_) => {}
+            Err(error) => assert_ne!(error.kind(), io::ErrorKind::WouldBlock, "{have} bytes"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{have} bytes");
+    }
+    assert!(handled.lock().is_empty());
+    // The listener still serves a whole transfer.
+    let mut client = TcpStream::connect(&addr).unwrap();
+    write_frame(&mut client, &test_push(7)).unwrap();
+    assert!(matches!(
+        read_frame(&mut client).unwrap(),
+        WireMessage::PushShuffleAck
+    ));
+    assert_eq!(handled.lock().len(), 1);
+}
+
+#[test]
+fn transfers_of_stopped_or_absent_jobs_get_an_error_reply() {
+    // Job 7 is cancelled, job 9 is past its query deadline and job 8 is gone. Each reply
+    // reports that, although the job scope it belongs to has already stopped.
+    let scopes: TransferScopes = Arc::new(|job| match job {
+        7 => Some((
+            Arc::new(AtomicBool::new(true)),
+            goose_vector::QueryDeadline::default(),
+        )),
+        9 => Some((
+            Arc::default(),
+            goose_vector::QueryDeadline::after_ms(Some(0)),
+        )),
+        _ => None,
+    });
+    let (addr, handled, _listener) = scoped_listener(scopes);
+    for job in [7, 9] {
+        let mut client = TcpStream::connect(&addr).unwrap();
+        write_frame(&mut client, &test_push(job)).unwrap();
+        expect_cancelled(read_frame(&mut client).unwrap());
+    }
+    // A job the worker does not know is reported as lost, like the inbox does.
+    let mut client = TcpStream::connect(&addr).unwrap();
+    write_frame(&mut client, &test_push(8)).unwrap();
+    match read_frame(&mut client).unwrap() {
+        WireMessage::Error { code, message, .. } => {
+            assert_eq!(code, goose_ir::ErrorCode::Transport);
+            assert!(message.contains("missing"), "{message}");
+        }
+        other => panic!("expected a lost-job reply, got {other:?}"),
+    }
+    assert!(handled.lock().is_empty());
+}
+
+#[test]
+fn a_transfer_keeps_the_job_generation_it_arrived_in() {
+    let generation = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
+    let (resolved, arrived) = std::sync::mpsc::channel();
+    let current = Arc::clone(&generation);
+    let resolved = Mutex::new(resolved);
+    let scopes: TransferScopes = Arc::new(move |job| {
+        let scope = (job == 7).then(|| {
+            (
+                Arc::clone(&current.lock()),
+                goose_vector::QueryDeadline::default(),
+            )
+        });
+        let _ = resolved.lock().send(());
+        scope
+    });
+    let (addr, handled, _listener) = scoped_listener(scopes);
+    // Everything but the end of the body: the transfer has arrived and resolved its job.
+    let frame = frame_bytes(&test_push(7));
+    let mut client = TcpStream::connect(&addr).unwrap();
+    client.write_all(&frame[..frame.len() - 10]).unwrap();
+    arrived
+        .recv_timeout(TEST_STEP)
+        .expect("the transfer resolves its job on arrival");
+    // The job is cleared and started again under the same ID before the transfer runs.
+    {
+        let mut generation = generation.lock();
+        generation.store(true, Ordering::Release);
+        *generation = Arc::new(AtomicBool::new(false));
+    }
+    // The transfer still belongs to the cleared generation: it is refused without its body.
+    expect_cancelled(read_frame(&mut client).unwrap());
+    assert!(handled.lock().is_empty());
+    // A transfer that arrives in the new generation is handled.
+    let mut client = TcpStream::connect(&addr).unwrap();
+    write_frame(&mut client, &test_push(7)).unwrap();
+    assert!(matches!(
+        read_frame(&mut client).unwrap(),
+        WireMessage::PushShuffleAck
+    ));
+    assert_eq!(handled.lock().len(), 1);
+}
+
+#[test]
+fn a_transfer_waiting_for_admission_holds_no_connection() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
+    host.set_extension(scheduler.clone());
+    let _host = host.enter();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let push = test_push(1);
+    let (prefix, body) = push.payload_parts();
+    let pool = ConnectionPool::default();
+    {
+        let _slot = scheduler
+            .network
+            .try_acquire(&goose_ir::TenantTag::default(), 1)
+            .unwrap();
+        let error = pool
+            .send_request(
+                &addr,
+                &ConnectionScope::default(),
+                &prefix,
+                body,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .err()
+            .expect("admission is never granted");
+        assert!(error.message.contains("admission"), "{error:?}");
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "no connection is taken before admission"
+        );
+    }
+    // Once admitted, the request connects and is sent.
+    let (conn, reused, _) = pool
+        .send_request(
+            &addr,
+            &ConnectionScope::default(),
+            &prefix,
+            body,
+            Instant::now() + TEST_STEP,
+        )
+        .unwrap();
+    assert!(!reused);
+    let mut peer = accept_within(&listener, TEST_STEP).unwrap();
+    assert!(matches!(
+        read_frame(&mut peer).unwrap(),
+        WireMessage::PushShuffleChunk { job_id: 1, .. }
+    ));
+    drop(conn);
+    assert_eq!(scheduler.network.available(), 1);
+}
+
+#[test]
+fn an_abandonable_wait_ends_at_its_deadline_or_interrupt() {
+    // The operation outlives every wait below; it ends on its own once released.
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Arc::new(Mutex::new(blocked));
+    let op = |blocked: &Arc<Mutex<std::sync::mpsc::Receiver<()>>>| {
+        let blocked = Arc::clone(blocked);
+        move || {
+            let _ = blocked.lock().recv_timeout(TEST_STEP);
+            Ok(())
+        }
+    };
+    let started = Instant::now();
+    let error =
+        run_abandonable(Instant::now() + Duration::from_millis(100), op(&blocked)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let stop = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let _interrupt = InterruptScope::enter(&[&stop]);
+            run_abandonable(Instant::now() + 3 * TEST_STEP, op(&blocked))
+        });
+        let started = Instant::now();
+        stop.store(true, Ordering::Release);
+        assert!(waiter.join().unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    });
+    drop(release);
+    assert_eq!(
+        run_abandonable(Instant::now() + TEST_STEP, || Ok(5)).unwrap(),
+        5
+    );
+}
+
+#[test]
+fn cancelling_a_push_stops_its_admission_wait_without_connecting() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
+    host.set_extension(scheduler.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let slot = scheduler
+        .network
+        .try_acquire(&goose_ir::TenantTag::default(), 1)
+        .unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let push = scope.spawn(|| {
+            let _host = host.enter();
+            push_chunk_blocking(&addr, 1, 2, 0, &[7; 4096], Some(&cancelled))
+        });
+        let waiting = Instant::now();
+        while scheduler.network.statistics().queued == 0 {
+            assert!(
+                waiting.elapsed() < TEST_STEP,
+                "the push queues for admission"
+            );
+            thread::yield_now();
+        }
+        let started = Instant::now();
+        cancelled.store(true, Ordering::Release);
+        let error = push.join().unwrap().unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    });
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "a push cancelled in admission never connects"
+    );
+    drop(slot);
+    assert_eq!(scheduler.network.available(), 1);
+}
+
+#[test]
+fn cancelling_a_push_stops_its_acknowledgement_wait() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (received, waiting) = std::sync::mpsc::channel();
+    let (finished, release) = std::sync::mpsc::channel::<()>();
+    thread::scope(|scope| {
+        // Owned by the scope body, so a failed assertion drops it and frees the server.
+        let finished = finished;
+        scope.spawn(move || {
+            // Read the push but never acknowledge it.
+            let Ok(mut peer) = accept_within(&listener, TEST_STEP) else {
+                return;
+            };
+            let _ = read_frame(&mut peer);
+            let _ = received.send(());
+            let _ = release.recv_timeout(TEST_STEP);
+        });
+        let push = scope.spawn(|| {
+            let _backstop = goose_vector::QueryDeadline::after_ms(Some(30_000)).enter();
+            push_chunk_blocking(&addr, 1, 2, 0, &[7; 4096], Some(&cancelled))
+        });
+        waiting
+            .recv_timeout(TEST_STEP)
+            .expect("the push reaches its peer");
+        let started = Instant::now();
+        cancelled.store(true, Ordering::Release);
+        let error = push.join().unwrap().unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+        drop(finished);
+    });
+}
+
+#[test]
+fn a_stalled_transfer_body_fails_at_its_idle_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut peer = accept_within(&listener, TEST_STEP).unwrap();
+    let mut tc = TimeoutCache::default();
+    let mut body = [0; 64];
+    // Bytes that keep arriving within the idle limit are read in full.
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for part in [[1; 16]; 4] {
+                client.write_all(&part).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        tc.read_exact_progressing(
+            &mut peer,
+            &mut body,
+            Instant::now() + TEST_STEP,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+    });
+    assert_eq!(body, [1; 64]);
+    // A peer that stops sending fails the read at the idle limit, long before the overall
+    // deadline.
+    client.write_all(&[2; 8]).unwrap();
+    let started = Instant::now();
+    let error = tc
+        .read_exact_progressing(
+            &mut peer,
+            &mut body,
+            Instant::now() + 6 * TEST_STEP,
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < TEST_STEP);
+    drop(client);
 }

@@ -29,6 +29,8 @@ use fastant::Instant;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
+use super::framing::Direction;
+use super::framing::link_error;
 use super::framing::with_scheduled_transfer;
 use super::*;
 use crate::distributed::DistributedError;
@@ -149,6 +151,61 @@ struct PeerThread {
     handle: JoinHandle<()>,
 }
 
+/// The streams of one peer connection. A stream that leaves without finishing, because the
+/// producer aborted it, it failed, or the connection ended, fails its exchange, so consumers
+/// never wait for a producer that is gone.
+struct OpenStreams<'a> {
+    inbox: &'a WorkerInbox,
+    streams: HashMap<ShuffleStreamId, (Arc<ReceiveWindow>, u64)>,
+}
+
+impl OpenStreams<'_> {
+    /// Removes a stream that stopped before finishing and fails its exchange.
+    fn fail(&mut self, id: &ShuffleStreamId, message: &str) {
+        if let Some((window, _)) = self.streams.remove(id) {
+            fail_stream(self.inbox, &window, message);
+        }
+    }
+}
+
+fn fail_stream(inbox: &WorkerInbox, window: &ReceiveWindow, message: &str) {
+    let id = window.id;
+    inbox.fail_producer(
+        id.job,
+        id.exchange,
+        id.producer,
+        &window.cancelled,
+        crate::error::ExecError::new(
+            goose_ir::ErrorCode::Transport,
+            format!(
+                "Shuffle producer {} of exchange {} stopped before finishing: {message}",
+                id.producer, id.exchange
+            ),
+        ),
+    );
+}
+
+impl std::ops::Deref for OpenStreams<'_> {
+    type Target = HashMap<ShuffleStreamId, (Arc<ReceiveWindow>, u64)>;
+    fn deref(&self) -> &Self::Target {
+        &self.streams
+    }
+}
+
+impl std::ops::DerefMut for OpenStreams<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.streams
+    }
+}
+
+impl Drop for OpenStreams<'_> {
+    fn drop(&mut self) {
+        for (_, (window, _)) in self.streams.drain() {
+            fail_stream(self.inbox, &window, "the shuffle connection closed");
+        }
+    }
+}
+
 pub(crate) struct MuxServer {
     inbox: Arc<WorkerInbox>,
     limit: usize,
@@ -255,10 +312,13 @@ impl MuxServer {
     fn read(
         &self,
         socket: &mut TcpStream,
-        shutdown: &AtomicBool,
+        shutdown: &Arc<AtomicBool>,
         replies: &Arc<Replies>,
     ) -> exn::Result<(), DistributedError> {
-        let mut streams: HashMap<ShuffleStreamId, (Arc<ReceiveWindow>, u64)> = HashMap::new();
+        let mut streams = OpenStreams {
+            inbox: &self.inbox,
+            streams: HashMap::new(),
+        };
         let mut pending = CreditQueue::default();
         let mut last_reap = Instant::now();
         let mut timeouts = TimeoutCache::default();
@@ -287,7 +347,7 @@ impl MuxServer {
                     Ok(true) => pending.push(key),
                     Ok(false) => {}
                     Err(error) => {
-                        streams.remove(&key);
+                        streams.fail(&key, &error.message);
                         replies.inner.lock().grants.remove(&key);
                         replies.control(WireMessage::MuxStreamReset {
                             stream: key,
@@ -305,6 +365,10 @@ impl MuxServer {
             )? {
                 PollHeader::Eof => break,
                 PollHeader::Idle => continue,
+                // A credited chunk is a shuffle transfer; its body may wait behind spill.
+                PollHeader::Frame(h) if h.tag == WireMessage::CREDITED_CHUNK_TAG => {
+                    h.with_transfer_deadline()?
+                }
                 PollHeader::Frame(h) => h,
             };
             let (id, result) = if header.tag == WireMessage::CREDITED_CHUNK_TAG {
@@ -345,36 +409,79 @@ impl MuxServer {
                 let answer = match grant {
                     Ok(((window, seq), charge)) => {
                         let started = window.profile.as_ref().and_then(|_| shuffle::cpu_now());
-                        let bytes = with_scheduled_transfer(
-                            Some(header.tag),
-                            size,
-                            Some(header.deadline),
-                            || {
-                                use crate::distributed::inbox::ReceivedChunk;
-                                let mut prefix = [0u8; 8];
-                                let n = size.min(prefix.len());
-                                let mut read = |buf: &mut [u8]| {
-                                    timeouts
-                                        .read_exact_before(socket, buf, header.deadline)
-                                        .map_err(|e| frame_error("Shuffle ingress", e))
-                                };
-                                read(&mut prefix[..n])?;
-                                if n == 8
-                                    && prefix[..4] == 1u32.to_le_bytes()
-                                    && prefix[4..] == ((size - 8) as u32).to_le_bytes()
-                                {
-                                    let mut slab =
-                                        goose_vector::MutableAlignedSlab::zeroed(size - 8);
-                                    read(slab.as_mut_slice())?;
-                                    Ok(ReceivedChunk::Frame(slab.freeze()))
-                                } else {
-                                    let mut bytes = vec![0; size];
-                                    bytes[..n].copy_from_slice(&prefix[..n]);
-                                    read(&mut bytes[n..])?;
-                                    Ok(ReceivedChunk::Bytes(bytes))
-                                }
-                            },
-                        )?;
+                        // The stream's job and the server's shutdown interrupt the admission
+                        // and the read, and the job's deadline bounds them, so a stopped job
+                        // does not hold the ingress charge or this connection.
+                        let job_deadline = self
+                            .inbox
+                            .transfer_scope(key.job)
+                            .map(|(_, deadline)| deadline);
+                        let mut body_started = false;
+                        let received = {
+                            let _job_deadline = job_deadline.map(|deadline| deadline.enter());
+                            let _interrupt = InterruptScope::enter(&[&window.cancelled, shutdown]);
+                            with_scheduled_transfer(
+                                Some(header.tag),
+                                size,
+                                Direction::Receive,
+                                header.deadline,
+                                || {
+                                    use crate::distributed::inbox::ReceivedChunk;
+                                    body_started = true;
+                                    let mut prefix = [0u8; 8];
+                                    let n = size.min(prefix.len());
+                                    let mut read = |buf: &mut [u8]| {
+                                        timeouts
+                                            .read_exact_progressing(
+                                                socket,
+                                                buf,
+                                                header.deadline,
+                                                TRANSFER_IDLE_TIMEOUT,
+                                            )
+                                            .map_err(|e| link_error("Shuffle ingress", e))
+                                    };
+                                    read(&mut prefix[..n])?;
+                                    if n == 8
+                                        && prefix[..4] == 1u32.to_le_bytes()
+                                        && prefix[4..] == ((size - 8) as u32).to_le_bytes()
+                                    {
+                                        let mut slab =
+                                            goose_vector::MutableAlignedSlab::zeroed(size - 8);
+                                        read(slab.as_mut_slice())?;
+                                        Ok(ReceivedChunk::Frame(slab.freeze()))
+                                    } else {
+                                        let mut bytes = vec![0; size];
+                                        bytes[..n].copy_from_slice(&prefix[..n]);
+                                        read(&mut bytes[n..])?;
+                                        Ok(ReceivedChunk::Bytes(bytes))
+                                    }
+                                },
+                            )
+                        };
+                        let bytes = match received {
+                            Ok(bytes) => bytes,
+                            // Nothing of the body was read: drop it and fail this stream only.
+                            Err(error) if !body_started && !shutdown.load(Ordering::Acquire) => {
+                                drop(charge);
+                                timeouts
+                                    .discard_frame_body(
+                                        socket,
+                                        FrameHeader {
+                                            len: size + 1,
+                                            ..header
+                                        },
+                                    )
+                                    .map_err(|e| frame_error("Discard shuffle ingress", e))?;
+                                streams.fail(&key, &error.message);
+                                replies.inner.lock().grants.remove(&key);
+                                replies.control(WireMessage::MuxStreamReset {
+                                    stream: key,
+                                    code: error.code,
+                                });
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
                         if let Some(peer) = &window.profile {
                             shuffle::record(
                                 peer,
@@ -464,27 +571,33 @@ impl MuxServer {
                         (stream, r)
                     }
                     WireMessage::MuxStreamFinish { stream, sequence } => {
-                        let r = streams
-                            .remove(&stream)
-                            .filter(|(_, n)| *n == sequence)
-                            .ok_or_else(|| {
-                                DistributedError::data_corruption("Incomplete shuffle stream")
-                            })
-                            .and_then(|(w, _)| {
-                                self.inbox.finish_producer(
-                                    stream.job,
-                                    stream.exchange,
-                                    stream.producer,
-                                    Some(&w.cancelled),
-                                )?;
-                                replies.inner.lock().grants.remove(&stream);
-                                replies.control(WireMessage::MuxStreamFinishAck { stream });
-                                Ok(())
-                            });
+                        let r = match streams.remove(&stream) {
+                            Some((w, n)) if n == sequence => Ok(w),
+                            Some((w, _)) => {
+                                fail_stream(&self.inbox, &w, "its stream is incomplete");
+                                Err(DistributedError::data_corruption(
+                                    "Incomplete shuffle stream",
+                                ))
+                            }
+                            None => Err(DistributedError::data_corruption(
+                                "Incomplete shuffle stream",
+                            )),
+                        }
+                        .and_then(|w| {
+                            self.inbox.finish_producer(
+                                stream.job,
+                                stream.exchange,
+                                stream.producer,
+                                Some(&w.cancelled),
+                            )?;
+                            replies.inner.lock().grants.remove(&stream);
+                            replies.control(WireMessage::MuxStreamFinishAck { stream });
+                            Ok(())
+                        });
                         (stream, r)
                     }
                     WireMessage::MuxStreamAbort { stream } => {
-                        streams.remove(&stream);
+                        streams.fail(&stream, "the producer aborted its stream");
                         replies.inner.lock().grants.remove(&stream);
                         continue;
                     }
@@ -498,7 +611,7 @@ impl MuxServer {
                 }
             };
             if let Err(error) = result {
-                streams.remove(&id);
+                streams.fail(&id, &error.message);
                 replies.inner.lock().grants.remove(&id);
                 replies.control(WireMessage::MuxStreamReset {
                     stream: id,
@@ -580,5 +693,119 @@ mod tests {
         server.accept(socket, shutdown);
         assert_eq!(server.peers.load(Ordering::Acquire), 0);
         assert!(server.threads.lock().is_empty());
+    }
+
+    /// Reads the consumer's next batch, failing the test instead of hanging when it waits.
+    fn next_within(
+        inbox: &Arc<WorkerInbox>,
+        consumer: &Arc<dyn crate::engine::ExchangeBatchStream>,
+    ) -> exn::Result<Option<goose_vector::RowVector>, crate::error::ExecError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(consumer);
+        let handle = thread::spawn(move || {
+            let _ = tx.send(reader.next_batch());
+        });
+        let next = rx.recv_timeout(Duration::from_secs(10));
+        if next.is_err() {
+            // Cancel the job so the consumer thread ends before the test fails.
+            let _ = inbox.clear(7);
+            handle.join().unwrap();
+            panic!("the consumer must not wait for a producer that is gone");
+        }
+        handle.join().unwrap();
+        next.unwrap()
+    }
+
+    #[test]
+    fn a_producer_that_stops_mid_stream_fails_its_consumers() {
+        for abort in [false, true] {
+            let inbox = Arc::new(WorkerInbox::default());
+            inbox.open(7);
+            inbox.open_stream_exchange(7, 3, 2, 1 << 20).unwrap();
+            let consumer = inbox
+                .open_stream(7, 3, None, false, MemoryPool::new(64 << 20))
+                .unwrap();
+            let server = MuxServer::new(Arc::clone(&inbox), 1 << 20, 1 << 16);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            server.accept(socket, Arc::new(AtomicBool::new(false)));
+            assert!(matches!(
+                super::super::read_frame(&mut client).unwrap(),
+                WireMessage::OpenShuffleMuxAck
+            ));
+            let open = WireMessage::MuxStreamOpen {
+                stream: id(0),
+                producers: 2,
+                receiver: 0,
+            };
+            write_frame(&mut client, &open).unwrap();
+            // The other producer finishes, so only the stopped one is missing.
+            inbox.finish_stream_producer(7, 3, 1).unwrap();
+            let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+                "x",
+                goose_ir::DataType::Int64,
+                false,
+            )]));
+            let batch = goose_vector::RowVector::new(
+                schema,
+                vec![Arc::new(goose_vector::Vector::new_constant(
+                    goose_ir::ScalarValue::Int64(1),
+                    3,
+                ))],
+            )
+            .unwrap();
+            let chunk = WireMessage::MuxShuffleChunk {
+                stream: id(0),
+                sequence: 0,
+                bucket: 0,
+                bytes: goose_vector::encode_row_vector_chunk(&[batch]),
+            };
+            write_frame(&mut client, &chunk).unwrap();
+            let delivered = next_within(&inbox, &consumer).unwrap().unwrap();
+            assert_eq!(delivered.num_rows, 3);
+            if abort {
+                write_frame(&mut client, &WireMessage::MuxStreamAbort { stream: id(0) }).unwrap();
+            } else {
+                client.shutdown(Shutdown::Both).unwrap();
+            }
+            // Nothing cancels the job: the stopped stream alone ends the wait.
+            let error = next_within(&inbox, &consumer).expect_err("the stream never finished");
+            assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+            assert!(
+                error.message.contains("stopped before finishing"),
+                "{}",
+                error.message
+            );
+            drop(client);
+            server.close();
+            drop(consumer);
+            inbox.clear(7).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stopped_stream_of_an_earlier_job_generation_is_ignored() {
+        let inbox = Arc::new(WorkerInbox::default());
+        inbox.open(7);
+        let earlier = inbox.pipeline_flag(7).unwrap();
+        inbox.clear(7).unwrap();
+        inbox.open(7);
+        inbox.open_stream_exchange(7, 3, 1, 1 << 20).unwrap();
+        let consumer = inbox
+            .open_stream(7, 3, None, false, MemoryPool::new(64 << 20))
+            .unwrap();
+        let late = crate::error::ExecError::new(goose_ir::ErrorCode::Transport, "late");
+        inbox.fail_producer(7, 3, 0, &earlier, late.clone());
+        inbox.finish_stream_producer(7, 3, 0).unwrap();
+        // A failure after the producer finished is ignored too.
+        let current = inbox.pipeline_flag(7).unwrap();
+        inbox.fail_producer(7, 3, 0, &current, late);
+        assert!(next_within(&inbox, &consumer).unwrap().is_none());
+        drop(consumer);
+        inbox.clear(7).unwrap();
     }
 }

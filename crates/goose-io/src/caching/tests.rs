@@ -1378,3 +1378,414 @@ async fn wider_follower_rejects_version_change_between_fallback_gets() {
     drop(leaders);
     cache.close_warm().await.unwrap();
 }
+
+fn sized_settings(disk: u64, memory: usize) -> CacheSettings {
+    CacheSettings {
+        cache_dir: None,
+        cache_disk_bytes: disk,
+        cache_memory_bytes: memory,
+        cache_l1_bytes: memory / 8,
+        cache_block_bytes: 256 << 10,
+    }
+}
+
+#[test]
+fn cache_geometry_scales_from_small_to_multi_terabyte_disks() {
+    const GIB: u64 = 1 << 30;
+    for (disk, memory) in [
+        (32 << 20, 96 << 20),
+        (64 << 20, 128 << 20),
+        (GIB, 256 << 20),
+        (100 * GIB, 2 << 30),
+        (1000 * GIB, 2 << 30),
+        (3000 * GIB, 2 << 30),
+        (3500 * GIB, 2 << 30),
+        (16 << 40, 8 << 30),
+        (64 << 40, 16 << 30),
+    ] {
+        let settings = sized_settings(disk, memory);
+        settings.validate().unwrap();
+        let hot_disk = (disk / 8).clamp(MIN_HOT_DISK_BYTES, MAX_HOT_DISK_BYTES);
+        for parallelism in [1, 8, 256] {
+            let (hot, scan) = settings.configs_for(parallelism).unwrap();
+            for (tier, budget, block) in [
+                (&hot, hot_disk, 128 << 10),
+                (&scan, disk - hot_disk, 256 << 10),
+            ] {
+                let storage = tier.storage();
+                let region = storage.region_size_bytes();
+                let regions = u64::from(storage.region_count());
+                // Regions start at 1 MiB and fall back to two blocks only for memory.
+                let smallest = 2 * block;
+                let start = smallest.max(1 << 20);
+                assert!(region.is_power_of_two() && region.is_multiple_of(block));
+                assert!((smallest..=MAX_REGION_BYTES).contains(&region));
+                assert!((2..=MAX_CACHE_REGIONS).contains(&regions));
+                assert!(storage.peak_disk_bytes() <= budget);
+                // A Region grows only while the budget still spans the target count, and
+                // shrinks below that size only when the memory budget requires it.
+                let preferred = region_bytes(budget, block);
+                assert!(region <= preferred);
+                assert!(preferred == start || budget / (preferred / 2) > TARGET_CACHE_REGIONS);
+                assert!(
+                    region < preferred
+                        || region == MAX_REGION_BYTES
+                        || regions <= TARGET_CACHE_REGIONS
+                );
+                let shards = u64::from(tier.runtime().append_shards);
+                assert!(shards == 1 || shards * REGIONS_PER_APPEND_SHARD <= regions);
+            }
+        }
+    }
+}
+
+#[test]
+fn small_caches_keep_compact_regions() {
+    for disk in [32 << 20, 64 << 20, 1 << 30] {
+        let (hot, scan) = sized_settings(disk, 128 << 20).configs_for(256).unwrap();
+        for tier in [hot, scan] {
+            assert_eq!(tier.storage().region_size_bytes(), 1 << 20);
+            assert!(tier.storage().region_count() >= 3);
+        }
+    }
+}
+
+#[test]
+fn multi_terabyte_caches_cap_metadata_and_use_parallel_appends() {
+    const GIB: u64 = 1 << 30;
+    let settings = sized_settings(3000 * GIB, 2 << 30);
+    let (hot, scan) = settings.configs_for(256).unwrap();
+    // The metadata tier is capped instead of taking an eighth of the volume.
+    assert!(hot.storage().peak_disk_bytes() <= 16 * GIB);
+    assert!(scan.storage().capacity_bytes() >= 2900 * GIB);
+    assert_eq!(scan.storage().region_size_bytes(), MAX_REGION_BYTES);
+    for tier in [&hot, &scan] {
+        let runtime = tier.runtime();
+        assert!(runtime.append_shards > 1);
+        let cache2::IoEngineOptions::Posix(io) = runtime.io_engine else {
+            panic!("expected POSIX I/O workers");
+        };
+        assert!(io.read_workers > 4);
+        assert!(io.write_workers >= runtime.append_shards as usize);
+        let FillControlOptions::Adaptive(limits) = runtime.fill_control else {
+            panic!("expected adaptive fill control");
+        };
+        assert_eq!(
+            limits.max_bytes_per_second,
+            FILL_BYTES_PER_SECOND_PER_SHARD * u64::from(runtime.append_shards)
+        );
+    }
+    // One host thread keeps the single-writer topology.
+    let (hot, scan) = settings.configs_for(1).unwrap();
+    assert_eq!(hot.runtime().append_shards, 1);
+    assert_eq!(scan.runtime().append_shards, 1);
+}
+
+#[test]
+fn many_core_topology_falls_back_within_small_budgets() {
+    for mib in [96, 128, 256, 512] {
+        let settings = CacheSettings::for_container(Some(mib << 20));
+        let (hot, scan) = settings.configs_for(256).unwrap();
+        assert!(
+            hot.minimum_memory_bytes() + scan.minimum_memory_bytes() <= settings.cache_memory_bytes
+        );
+    }
+    // A multi-terabyte volume with a small memory budget drops to fewer append shards.
+    let (_, scan) = sized_settings(3500 << 30, 1 << 30)
+        .configs_for(256)
+        .unwrap();
+    assert!(scan.runtime().append_shards < MAX_APPEND_SHARDS);
+}
+
+#[test]
+fn large_disks_with_little_memory_fall_back_to_smaller_regions() {
+    const GIB: u64 = 1 << 30;
+    let settings = CacheSettings {
+        cache_dir: None,
+        cache_disk_bytes: 1200 * GIB,
+        cache_memory_bytes: 256 << 20,
+        cache_l1_bytes: 32 << 20,
+        cache_block_bytes: 4 << 20,
+    };
+    settings.validate().unwrap();
+    let hot_disk = MAX_HOT_DISK_BYTES;
+    let overhead = (256 << 20) - (32 << 20);
+    let scan_settings = CacheSettings {
+        cache_disk_bytes: 1200 * GIB - hot_disk,
+        cache_memory_bytes: overhead - overhead / 2,
+        cache_l1_bytes: 0,
+        ..settings.clone()
+    };
+    let preferred = region_bytes(scan_settings.cache_disk_bytes, 4 << 20);
+    assert_eq!(preferred, MAX_REGION_BYTES);
+    // The preferred Region size does not fit the scan tier's memory budget.
+    assert!(
+        scan_settings
+            .config_with_region(Duration::from_secs(1), 1, preferred)
+            .is_err()
+    );
+    for parallelism in [1, 8, 256] {
+        let (hot, scan) = settings.configs_for(parallelism).unwrap();
+        let region = scan.storage().region_size_bytes();
+        assert!(region < preferred && region >= 8 << 20, "{region}");
+        assert!(region.is_power_of_two());
+        assert!(scan.storage().peak_disk_bytes() <= scan_settings.cache_disk_bytes);
+        assert!(
+            hot.minimum_memory_bytes() + scan.minimum_memory_bytes() <= settings.cache_memory_bytes
+        );
+    }
+}
+
+#[test]
+fn non_default_block_sizes_keep_regions_aligned() {
+    const GIB: u64 = 1 << 30;
+    for block in [4096usize, 64 << 10, 1 << 20, 4 << 20, 16 << 20] {
+        // The recovery index grows with the block count, so 4 KiB blocks on large disks
+        // need more memory than these budgets; that case is reported as an error.
+        for disk in [256 << 20, 10 * GIB, 100 * GIB] {
+            let settings = CacheSettings {
+                cache_dir: None,
+                cache_disk_bytes: disk,
+                cache_memory_bytes: 4 << 30,
+                cache_l1_bytes: 512 << 20,
+                cache_block_bytes: block,
+            };
+            let (hot, scan) = settings.configs_for(64).unwrap();
+            for (tier, page) in [(&hot, block.min(128 << 10)), (&scan, block)] {
+                let region = tier.storage().region_size_bytes();
+                assert!(region.is_power_of_two());
+                assert!(region >= 2 * page as u64, "{block} {disk}");
+                assert!(
+                    region == MAX_REGION_BYTES || region >= 1 << 20,
+                    "{block} {disk}"
+                );
+                assert!(region <= MAX_REGION_BYTES);
+                assert!(u64::from(tier.storage().region_count()) <= MAX_CACHE_REGIONS);
+            }
+        }
+    }
+    for block in [0usize, 3000, 2048, 32 << 20, (1 << 20) + 4096] {
+        let settings = CacheSettings {
+            cache_block_bytes: block,
+            ..sized_settings(1 << 30, 256 << 20)
+        };
+        assert!(settings.configs_for(8).is_err(), "{block}");
+    }
+}
+
+#[test]
+fn the_smallest_disk_budget_is_a_sharp_boundary() {
+    const MIB: u64 = 1 << 20;
+    let fits = |disk: u64| sized_settings(disk, 128 << 20).configs_for(8).is_ok();
+    // Two-block Regions let budgets between whole MiB build, so search in 64 KiB steps.
+    let step = 64 << 10;
+    let smallest = (1..=1024).map(|n| n * step).find(|&disk| fits(disk));
+    let mut smallest = smallest.expect("a small disk budget builds");
+    let mut lo = smallest - step;
+    while smallest - lo > 1 {
+        let mid = lo + (smallest - lo) / 2;
+        if fits(mid) {
+            smallest = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    // The metadata tier alone needs its minimum, and every larger budget also builds.
+    assert!(smallest > MIN_HOT_DISK_BYTES);
+    assert!(!fits(smallest - 1));
+    for disk in (smallest..smallest + 64 * MIB).step_by(MIB as usize / 4) {
+        assert!(fits(disk), "{disk}");
+    }
+    assert_eq!(region_bytes(0, 4096), 1 << 20);
+    assert_eq!(region_bytes(u64::MAX, 4096), MAX_REGION_BYTES);
+    assert_eq!(region_bytes(u64::MAX, 16 << 20), MAX_REGION_BYTES);
+}
+
+#[test]
+fn extreme_budgets_and_host_sizes_do_not_panic() {
+    for disk in [1u64 << 50, 1 << 60, u64::MAX / 2] {
+        let settings = sized_settings(disk, 64 << 30);
+        if let Ok((hot, scan)) = settings.configs_for(1024) {
+            for tier in [&hot, &scan] {
+                assert!(u64::from(tier.storage().region_count()) <= MAX_CACHE_REGIONS);
+            }
+            assert!(hot.storage().peak_disk_bytes() <= MAX_HOT_DISK_BYTES);
+            assert_eq!(scan.storage().region_size_bytes(), MAX_REGION_BYTES);
+        }
+    }
+    for parallelism in [0, 1, usize::MAX] {
+        let (hot, scan) = sized_settings(1 << 40, 4 << 30)
+            .configs_for(parallelism)
+            .unwrap();
+        for tier in [hot, scan] {
+            let runtime = tier.runtime();
+            assert!((1..=MAX_APPEND_SHARDS).contains(&runtime.append_shards));
+            let cache2::IoEngineOptions::Posix(io) = runtime.io_engine else {
+                panic!("expected POSIX I/O workers");
+            };
+            assert!((1..=32).contains(&io.read_workers));
+        }
+    }
+}
+
+/// The least memory, to 64 KiB, with which `build` succeeds, if it does with 64 GiB.
+fn least_memory(build: impl Fn(usize) -> bool) -> Option<usize> {
+    let (mut lo, mut hi) = (0usize, 64usize << 30);
+    if !build(hi) {
+        return None;
+    }
+    while hi - lo > 64 << 10 {
+        let mid = lo + (hi - lo) / 2;
+        if build(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(hi)
+}
+
+#[test]
+fn constrained_memory_falls_back_to_two_block_regions() {
+    const GIB: u64 = 1 << 30;
+    let wait = Duration::from_secs(1);
+    // On small disks the Region buffers dominate the memory a tier needs, so the least
+    // memory that builds a tier at all builds two-block Regions. On a 3000 GiB volume
+    // per-Region metadata dominates instead; the fallback still reaches two blocks.
+    for (disk, block, two_blocks) in [
+        (8 << 20, 256 << 10, true),
+        (8 << 20, 128 << 10, true),
+        (64 << 20, 256 << 10, true),
+        (64 << 20, 128 << 10, true),
+        (3000 * GIB - MAX_HOT_DISK_BYTES, 256 << 10, false),
+        (MAX_HOT_DISK_BYTES, 128 << 10, false),
+    ] {
+        let tier = |memory: usize| CacheSettings {
+            cache_dir: None,
+            cache_disk_bytes: disk,
+            cache_memory_bytes: memory,
+            cache_l1_bytes: 0,
+            cache_block_bytes: block,
+        };
+        let floor = 2 * block as u64;
+        let memory = least_memory(|memory| tier(memory).config_with_region(wait, 1, floor).is_ok())
+            .expect("two-block Regions build");
+        let config = tier(memory)
+            .config(wait, 1)
+            .expect("the fallback reaches two blocks");
+        let region = config.storage().region_size_bytes();
+        assert!(
+            region >= floor && region.is_power_of_two(),
+            "{disk} {block}"
+        );
+        // The fallback takes the largest Region that fits, starting from the preferred one.
+        let preferred = region_bytes(disk, block as u64);
+        assert!(preferred >= 1 << 20);
+        let mut larger = region * 2;
+        while larger <= preferred {
+            assert!(
+                tier(memory).config_with_region(wait, 1, larger).is_err(),
+                "{disk} {block} {larger}"
+            );
+            larger *= 2;
+        }
+        if two_blocks {
+            assert_eq!(region, floor, "{disk} {block}");
+        }
+    }
+}
+
+/// Opens a cache whose tiers are shaped for a host with `parallelism` threads.
+fn open_shaped(
+    dir: &Path,
+    settings: &CacheSettings,
+    parallelism: usize,
+    inner: Arc<LocalFileStore>,
+) -> CachingObjectStore {
+    let configs = settings.configs_for(parallelism).unwrap();
+    CachingObjectStore::open_configured(dir, settings, configs, inner).unwrap()
+}
+
+/// Reads every block of `key` through the scan tier and a footer through the metadata
+/// tier, checking each against `bytes`.
+async fn read_all_blocks(cache: &CachingObjectStore, key: &str, bytes: &[u8], block: usize) {
+    for (i, expected) in bytes.chunks(block).enumerate() {
+        let got = cache
+            .get_range(key, (i * block) as u64, expected.len())
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), expected, "block {i}");
+        // One block at a time, so no fill is dropped for want of refill capacity.
+        cache.wait_for_scan_refills().await;
+    }
+    let footer = cache
+        .get_with_hint(key, bytes.len() as u64 - 64, 64, CacheHint::HotMetadata)
+        .await
+        .unwrap();
+    assert_eq!(footer.as_ref(), &bytes[bytes.len() - 64..]);
+    cache.wait_for_scan_refills().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enlarged_regions_and_several_append_shards_survive_warm_reopen_and_geometry_changes() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("data");
+    let key = path.to_string_lossy().into_owned();
+    let shaped = |block: usize| CacheSettings {
+        cache_dir: None,
+        cache_disk_bytes: 96 << 20,
+        cache_memory_bytes: 192 << 20,
+        cache_l1_bytes: 24 << 20,
+        cache_block_bytes: block,
+    };
+    let first = shaped(1 << 20);
+    let mut bytes = vec![0; 12 << 20];
+    for (i, chunk) in bytes.chunks_mut(first.cache_block_bytes).enumerate() {
+        chunk.fill(i as u8 + 1);
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    // The scan tier writes Regions of two 1 MiB blocks through several append shards.
+    let (_, scan) = first.configs_for(64).unwrap();
+    assert_eq!(scan.storage().region_size_bytes(), 2 << 20);
+    assert!(scan.runtime().append_shards > 1, "{:?}", scan.runtime());
+    let inner = Arc::new(LocalFileStore::default());
+
+    let cache = open_shaped(&dir, &first, 64, inner.clone());
+    read_all_blocks(&cache, &key, &bytes, first.cache_block_bytes).await;
+    let fetched = inner.metrics.snapshot().get_requests;
+    assert!(fetched > 0);
+    cache.close_warm().await.unwrap();
+    drop(cache);
+
+    // The same geometry reopens warm: every block is served from disk.
+    let warm = open_shaped(&dir, &first, 64, inner.clone());
+    read_all_blocks(&warm, &key, &bytes, first.cache_block_bytes).await;
+    assert_eq!(inner.metrics.snapshot().get_requests, fetched);
+    let stats = warm.stats().unwrap();
+    assert_eq!(stats.startup_mode, "Warm");
+    assert!(stats.l2_hits >= 12, "{stats:?}");
+    warm.close_warm().await.unwrap();
+    drop(warm);
+
+    // Larger blocks and fewer threads change both Region size and append shards. The old
+    // files are reformatted instead of failing the open or serving stale geometry.
+    let second = shaped(2 << 20);
+    let (_, scan) = second.configs_for(32).unwrap();
+    assert_eq!(scan.storage().region_size_bytes(), 4 << 20);
+    let changed = open_shaped(&dir, &second, 32, inner.clone());
+    read_all_blocks(&changed, &key, &bytes, second.cache_block_bytes).await;
+    let refetched = inner.metrics.snapshot().get_requests;
+    assert!(refetched > fetched, "a changed geometry starts cold");
+    changed.close_warm().await.unwrap();
+    drop(changed);
+
+    // The new geometry is itself warm on the next open.
+    let warm = open_shaped(&dir, &second, 32, inner.clone());
+    read_all_blocks(&warm, &key, &bytes, second.cache_block_bytes).await;
+    assert_eq!(inner.metrics.snapshot().get_requests, refetched);
+    assert_eq!(warm.stats().unwrap().startup_mode, "Warm");
+    warm.close_warm().await.unwrap();
+    drop(warm);
+    std::fs::remove_dir_all(dir).unwrap();
+}

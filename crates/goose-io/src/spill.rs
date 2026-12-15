@@ -280,7 +280,7 @@ impl DiskSpillRuntime {
         {
             budget = None;
         }
-        let file = crate::local_io::AdmittedFile::new(file)
+        let file = crate::local_io::AdmittedFile::new_spill(file)
             .map_err(|e| crate::local_access_error(&path, e))?;
         self.inner.files_created.fetch_add(1, Ordering::Relaxed);
         Ok(DiskSpillFileWriter {
@@ -343,7 +343,7 @@ impl SpillFile {
                 return Ok(reader);
             }
         }
-        let reader = PreadFile::open(&self.path)?;
+        let reader = PreadFile::open_spill(&self.path)?;
         let evicted = {
             let mut entries = cache.lock();
             if let Some(pos) = entries.iter().position(|(path, _)| path == &self.path) {

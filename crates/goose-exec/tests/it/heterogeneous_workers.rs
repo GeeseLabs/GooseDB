@@ -141,6 +141,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
                 incoming_exchanges: vec![],
                 memory_limit_bytes: None,
                 deadline: Default::default(),
+                query_deadline: Default::default(),
                 tenant: goose_ir::TenantTag::current(),
                 max_scan_bytes: None,
                 split_policy: Some(config.stage_split_policy(addrs.len())),

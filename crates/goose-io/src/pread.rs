@@ -578,9 +578,22 @@ impl PreadFile {
         Self::open_with_pool(path, Arc::clone(global_fd_pool()))
     }
 
+    /// Opens a spill file, whose reads may use the device's reserved spill slots.
+    pub(crate) fn open_spill(path: &Path) -> exn::Result<Self, IoError> {
+        Self::open_in(path, Arc::clone(global_fd_pool()), true)
+    }
+
     fn open_with_pool(
         path: &Path,
         pool: Arc<parking_lot::Mutex<FdPool>>,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_in(path, pool, false)
+    }
+
+    fn open_in(
+        path: &Path,
+        pool: Arc<parking_lot::Mutex<FdPool>>,
+        spill: bool,
     ) -> exn::Result<Self, IoError> {
         let file = open_with_pool_retry(&pool, || File::open(path)).map_err(|e| {
             crate::execution_log::resource_error("data_file", "open", &e);
@@ -607,7 +620,11 @@ impl PreadFile {
         ));
         Ok(Self {
             inner: Arc::new(PreadFileInner {
-                device: crate::local_io::Device::for_file(&metadata),
+                device: if spill {
+                    crate::local_io::Device::for_spill_file(&metadata)
+                } else {
+                    crate::local_io::Device::for_file(&metadata)
+                },
                 backing,
                 len: metadata.len(),
                 #[cfg(target_os = "linux")]

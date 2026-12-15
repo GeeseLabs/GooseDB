@@ -445,6 +445,7 @@ mod codec {
             },
             WireMessage::ExchangeChunks {
                 chunks: vec![(3, chunk)],
+                more: true,
             },
             WireMessage::OpenStreamExchange {
                 job_id: 1,

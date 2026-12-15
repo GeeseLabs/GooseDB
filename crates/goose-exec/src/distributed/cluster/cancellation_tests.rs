@@ -340,6 +340,7 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
         stream_results: false,
         memory_limit_bytes: None,
         deadline: Default::default(),
+        query_deadline: Default::default(),
         tenant: Default::default(),
         max_scan_bytes: None,
         split_policy: None,
