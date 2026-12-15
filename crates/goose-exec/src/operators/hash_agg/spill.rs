@@ -1447,24 +1447,10 @@ mod tests {
             OperatorMetrics::new_arc(),
         )
         .unwrap();
-        // Pearson correlation of the six distinct (y, z) pairs.
-        let pairs = [
-            (2.0, 4.0),
-            (1.0, 2.0),
-            (5.0, 10.0),
-            (3.0, 6.5),
-            (0.0, 1.0),
-            (7.0, 14.0),
-        ];
-        let n = pairs.len() as f64;
-        let (my, mz) = (
-            pairs.iter().map(|p| p.0).sum::<f64>() / n,
-            pairs.iter().map(|p| p.1).sum::<f64>() / n,
-        );
-        let cov: f64 = pairs.iter().map(|p| (p.0 - my) * (p.1 - mz)).sum();
-        let vy: f64 = pairs.iter().map(|p| (p.0 - my).powi(2)).sum();
-        let vz: f64 = pairs.iter().map(|p| (p.1 - mz).powi(2)).sum();
-        let corr = cov / (vy * vz).sqrt();
+        // Pearson correlation of the six distinct (y, z) pairs (2, 4), (1, 2), (5, 10),
+        // (3, 6.5), (0, 1) and (7, 14). The exact value rounds to 0.9975533869516168; the
+        // moment accumulator lands one ULP above it, identically on every fixed merge path.
+        let corr = 0.9975533869516169;
         let check = |row: &RowVector| {
             let json = |i: usize| match row.column(i).get_scalar(0) {
                 ScalarValue::Variant(v) => v.to_json_string().replace(' ', ""),
@@ -1493,7 +1479,7 @@ mod tests {
             let ScalarValue::Float64(got) = row.column(6).get_scalar(0) else {
                 panic!("DISTINCT CORR must not be NULL");
             };
-            assert!((got - corr).abs() < 1e-12, "{got} != {corr}");
+            assert_eq!(got, corr);
             assert_eq!(row.column(7).get_scalar(0), ScalarValue::Float64(3.0));
             assert_eq!(row.column(8).get_scalar(0), ScalarValue::Float64(3.0));
         };

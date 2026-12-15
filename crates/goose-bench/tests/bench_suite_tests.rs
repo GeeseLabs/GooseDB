@@ -324,6 +324,54 @@ fn local_query_manifest_validates_input_identity_results_and_regression_limit() 
 }
 
 #[test]
+fn local_query_manifest_declares_float_tolerances_explicitly() {
+    let dir = temp_bench_dir("manifest_tolerance");
+    let ds = generate_or_load_dataset(&dir, DEFAULT_BENCH_SEED, 1024, 256).unwrap();
+    let path = dir.join("suite.json");
+    let suite = |tolerances: serde_json::Value| {
+        serde_json::json!({
+            "dataset": "fixture-v1", "input_rows": 1024, "input_bytes": ds.total_bytes,
+            "memory_limit_bytes": 64 << 20,
+            "tables": {"events": {"format": "parquet", "files": ["fact_events.parquet"]}},
+            "queries": {"numeric": "SELECT COUNT(*), SUM(LN(price)) FROM events"},
+            "float_tolerances": tolerances,
+        })
+    };
+    let cfg = BenchConfig {
+        query_suite: Some(path.clone()),
+        threads: 4,
+        iterations: 2,
+        warmup: 1,
+        ..Default::default()
+    };
+    let justification = "parallel drivers add positive LN terms in arbitrary order";
+    let valid = serde_json::json!({"numeric": {
+        "columns": [1], "relative": 1e-9, "justification": justification,
+    }});
+    std::fs::write(&path, suite(valid).to_string()).unwrap();
+    let (report, _) = run_benchmark(&cfg).unwrap();
+    assert_eq!(report.workloads[0].rows_out, 1);
+    for invalid in [
+        // Unknown query, both bounds, no bound, a short justification, an out-of-range
+        // relative bound, and a bound on the exact COUNT column.
+        serde_json::json!({"other": {"columns": [1], "ulp": 4, "justification": justification}}),
+        serde_json::json!({"numeric": {
+            "columns": [1], "ulp": 4, "relative": 1e-9, "justification": justification,
+        }}),
+        serde_json::json!({"numeric": {"columns": [1], "justification": justification}}),
+        serde_json::json!({"numeric": {"columns": [1], "ulp": 4, "justification": "order"}}),
+        serde_json::json!({"numeric": {
+            "columns": [1], "relative": 1.5, "justification": justification,
+        }}),
+        serde_json::json!({"numeric": {"columns": [0], "ulp": 4, "justification": justification}}),
+    ] {
+        std::fs::write(&path, suite(invalid.clone()).to_string()).unwrap();
+        assert!(run_benchmark(&cfg).is_err(), "{invalid}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn local_query_manifest_runs_goose_format_and_verifies_file_size() {
     use std::sync::Arc;
 

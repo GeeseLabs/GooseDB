@@ -29,6 +29,8 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantValue;
+use goose_ir::types::canonical_f32_bits;
+use goose_ir::types::canonical_f64_bits;
 use goose_ir::variant::parse_json_into;
 use goose_vector::RowVector;
 pub use rows::batch_from_columns;
@@ -50,11 +52,19 @@ pub fn make_batch(schema: &Schema, cols: impl AsRef<[Vec<ScalarValue>]>) -> RowV
     rows_from_columns(schema, &cols)
 }
 
+/// Lossless typed row key. Every value keeps its type, decimals their coefficient, precision
+/// and scale, and floats their exact value: the shortest round-trip digits, with SQL equality
+/// so every NaN renders alike and `-0.0` renders as `0.0`. Two rows share a key only when they
+/// are equal without any numerical tolerance.
 pub fn canonical_row_key(row: &[ScalarValue]) -> String {
     row.iter()
         .map(|sv| match sv {
-            ScalarValue::Float64(v) if v.is_finite() => format!("f64:{v:.6}"),
-            ScalarValue::Float32(v) if v.is_finite() => format!("f32:{v:.5}"),
+            ScalarValue::Float64(v) => {
+                format!("Float64({:?})", f64::from_bits(canonical_f64_bits(*v)))
+            }
+            ScalarValue::Float32(v) => {
+                format!("Float32({:?})", f32::from_bits(canonical_f32_bits(*v)))
+            }
             other => format!("{other:?}"),
         })
         .collect::<Vec<_>>()

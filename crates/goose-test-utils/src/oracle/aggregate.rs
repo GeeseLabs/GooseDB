@@ -388,9 +388,11 @@ pub(super) fn eval_oracle_agg(
                     high += 1;
                     low -= BASE;
                 }
+                // The exact decimal sum rounds to DOUBLE once and divides by `count * 10^scale`
+                // once, so the average carries no intermediate rounding of the sum's scale.
                 let sum = high as f64 * BASE as f64 + low as f64;
                 return Ok(ScalarValue::Float64(
-                    (sum / 10f64.powi(i32::from(*scale))) / vals.len() as f64,
+                    sum / (vals.len() as f64 * 10f64.powi(i32::from(*scale))),
                 ));
             }
             let cnt = vals.len() as f64;

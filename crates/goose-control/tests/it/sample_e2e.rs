@@ -20,6 +20,12 @@ use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+use goose_test_utils::Comparison;
+use goose_test_utils::comparison::FloatIdentity;
+use goose_test_utils::comparison::compare_values;
+use serde_json::Value;
 use serde_json::json;
 
 use crate::common::start_local_worker;
@@ -339,10 +345,34 @@ fn sample_coordinator_preflights_all_conflicts_before_writing() {
     assert!(dir.join("region/metadata").is_dir());
 }
 
+/// The stored answers come from an independent engine whose AVG over decimals rounds twice.
+/// This engine divides the exact decimal sum once, so its average is the correctly rounded
+/// quotient (for example q01 `avg_qty`, 407113 / 14711, is 27.674053429406566), and the stored
+/// answer can be one ULP away from it.
+const REFERENCE_DOUBLE: Comparison = Comparison::Ulp {
+    max: 1,
+    justification: "the independent reference engine rounds decimal averages twice and can \
+                    differ by one ULP from the correctly rounded quotient this engine returns",
+};
+
+/// Compares one result cell with the independent reference answer. Exact values (integers,
+/// decimals as their text, dates and strings) must match the reference text, and a DOUBLE
+/// result must be a JSON number within [`REFERENCE_DOUBLE`] of the reference float.
+fn cell_matches(data_type: &DataType, actual: &Value, reference: &Value) -> bool {
+    match (data_type, actual.as_f64(), reference.as_f64()) {
+        (DataType::Float64, Some(actual), Some(reference)) => compare_values(
+            &ScalarValue::Float64(reference),
+            &ScalarValue::Float64(actual),
+            REFERENCE_DOUBLE,
+            FloatIdentity::Sql,
+        )
+        .is_ok(),
+        _ => actual == reference,
+    }
+}
+
 #[test]
 fn original_tpch_queries_match_independent_answers() {
-    use serde_json::Value;
-
     let reference: std::collections::BTreeMap<String, Vec<Vec<Value>>> =
         serde_json::from_str(include_str!("subqueries/sf001-reference.json")).unwrap();
     assert_eq!(reference.len(), 22);
@@ -364,6 +394,7 @@ fn original_tpch_queries_match_independent_answers() {
             panic!("expected rows for {sql}")
         };
         let (_, rows, _, truncated) = batches_to_json_rows(&schema, &batches, usize::MAX);
+        let types: Vec<&DataType> = schema.fields.iter().map(|f| &f.data_type).collect();
         let mut expected = reference[&format!("q{number:02}")].clone();
         assert!(!truncated);
         assert_eq!(rows.len(), expected.len(), "{sql} row count");
@@ -373,21 +404,15 @@ fn original_tpch_queries_match_independent_answers() {
                 .iter()
                 .position(|other| {
                     row.len() == other.len()
-                        && row.iter().zip(other).all(|(actual, reference)| {
-                            if reference.is_f64() {
-                                let target = reference.as_f64().unwrap();
-                                let value =
-                                    actual.as_f64().or_else(|| actual.as_str()?.parse().ok());
-                                // Division/AVG can yield a decimal on one engine and Float64 on the
-                                // other.
-                                return value.is_some_and(|v| (v - target).abs() <= 0.000001);
-                            }
-                            actual == reference
-                        })
+                        && row.iter().zip(other).zip(&types).all(
+                            |((actual, reference), data_type)| {
+                                cell_matches(data_type, actual, reference)
+                            },
+                        )
                 })
                 .unwrap_or_else(|| {
                     panic!(
-                        "{sql}: unmatched row {row:?}, sample expected {:?}",
+                        "{sql}: unmatched row {row:?} with types {types:?}, sample expected {:?}",
                         expected.first()
                     )
                 });

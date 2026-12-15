@@ -19,6 +19,10 @@
 //! cannot hide a wrong answer. The tables mix deterministic edge rows (NULLs, empty strings,
 //! `i64::MAX`, NaN, signed zeros, infinities, decimal boundaries, duplicate keys, skew) with
 //! seeded random rows. Each query runs on one driver and on four drivers with tiny batches.
+//! Results compare exactly: column types first, then every value by type, with no numerical
+//! tolerance. Every float result is a scalar expression, a stored value or an average of
+//! integers whose sum is exact, so both driver configurations must reproduce the reference bit
+//! for bit.
 //!
 //! The expected semantics follow `docs/reference/sql/type-rules.md`: NaN equals NaN and sorts
 //! above positive infinity, negative zero equals zero, integer `/` returns DOUBLE, `DIV`
@@ -43,55 +47,52 @@ use goose_vector::Vector;
 // Values and comparison
 // ---------------------------------------------------------------------------------------------
 
-/// A result value with integer widths collapsed and decimals kept exact.
+/// A typed result value. Each variant matches exactly one engine type: integers are BIGINT,
+/// floats are DOUBLE and decimals carry their precision and scale. Values of different types
+/// never compare equal, and no integer or decimal passes through a float to be compared.
 #[derive(Clone)]
 enum V {
     N,
+    /// A NULL of a known type, for columns whose expected values are all NULL.
+    Z(DataType),
     B(bool),
-    I(i128),
+    I(i64),
     F(f64),
     S(String),
-    /// Unscaled value and scale.
-    D(i128, u32),
+    /// Unscaled coefficient, precision and scale.
+    D(i128, u8, i8),
+    /// An engine value of a type the reference evaluator never produces.
+    Other(String),
 }
 
 impl fmt::Debug for V {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             V::N => write!(f, "NULL"),
+            V::Z(t) => write!(f, "NULL::{t}"),
             V::B(b) => write!(f, "{b}"),
             V::I(i) => write!(f, "{i}"),
-            V::F(x) => write!(f, "{x:?}f"),
+            V::F(x) => write!(f, "{x:?}f[{:#018x}]", x.to_bits()),
             V::S(s) => write!(f, "{s:?}"),
-            V::D(v, s) => write!(f, "{v}e-{s}"),
+            V::D(v, p, s) => write!(f, "{v}e-{s}::DECIMAL({p},{s})"),
+            V::Other(s) => write!(f, "{s}"),
         }
     }
 }
 
-fn exact(v: &V) -> Option<(i128, u32)> {
-    match v {
-        V::I(i) => Some((*i, 0)),
-        V::D(v, s) => Some((*v, *s)),
-        _ => None,
+impl V {
+    /// The engine type a value must have, when the value determines it.
+    fn data_type(&self) -> Option<DataType> {
+        match self {
+            V::N | V::Other(_) => None,
+            V::Z(t) => Some(t.clone()),
+            V::B(_) => Some(DataType::Boolean),
+            V::I(_) => Some(DataType::Int64),
+            V::F(_) => Some(DataType::Float64),
+            V::S(_) => Some(DataType::Utf8),
+            V::D(_, p, s) => Some(DataType::Decimal(*p, *s)),
+        }
     }
-}
-
-fn as_f64(v: &V) -> Option<f64> {
-    match v {
-        V::F(x) => Some(*x),
-        V::I(i) => Some(*i as f64),
-        V::D(v, s) => Some(*v as f64 / 10f64.powi(*s as i32)),
-        _ => None,
-    }
-}
-
-fn rescale(v: i128, from: u32, to: u32) -> i128 {
-    v * 10i128.pow(to - from)
-}
-
-fn cmp_exact((a, sa): (i128, u32), (b, sb): (i128, u32)) -> Ordering {
-    let s = sa.max(sb);
-    rescale(a, sa, s).cmp(&rescale(b, sb, s))
 }
 
 /// NaN equals NaN and sorts above +inf; -0.0 equals 0.0.
@@ -106,51 +107,33 @@ fn fcmp(a: f64, b: f64) -> Ordering {
 
 fn rank(v: &V) -> u8 {
     match v {
-        V::N => 0,
+        V::N | V::Z(_) => 0,
         V::B(_) => 1,
-        V::I(_) | V::D(..) | V::F(_) => 2,
-        V::S(_) => 3,
+        V::I(_) => 2,
+        V::D(..) => 3,
+        V::F(_) => 4,
+        V::S(_) => 5,
+        V::Other(_) => 6,
     }
 }
 
-/// Total order used to sort unordered result multisets.
+/// Total order over typed values that agrees with [`value_eq`]. It sorts unordered result
+/// multisets by type first, so values of different types are never related.
 fn total_cmp(a: &V, b: &V) -> Ordering {
     rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
         (V::B(x), V::B(y)) => x.cmp(y),
-        (V::S(x), V::S(y)) => x.cmp(y),
-        _ => match (exact(a), exact(b)) {
-            (Some(x), Some(y)) => cmp_exact(x, y),
-            _ => match (as_f64(a), as_f64(b)) {
-                (Some(x), Some(y)) => fcmp(x, y),
-                _ => Ordering::Equal,
-            },
-        },
+        (V::I(x), V::I(y)) => x.cmp(y),
+        (V::D(x, px, sx), V::D(y, py, sy)) => (px, sx, x).cmp(&(py, sy, y)),
+        (V::F(x), V::F(y)) => fcmp(*x, *y),
+        (V::S(x), V::S(y)) | (V::Other(x), V::Other(y)) => x.cmp(y),
+        _ => Ordering::Equal,
     })
 }
 
-fn approx_eq(a: f64, b: f64) -> bool {
-    if a.is_nan() || b.is_nan() {
-        return a.is_nan() && b.is_nan();
-    }
-    if a.is_infinite() || b.is_infinite() {
-        return a == b;
-    }
-    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
-}
-
+/// Exact typed equality with SQL float semantics: NaN equals NaN and -0.0 equals 0.0, and
+/// every other float must match bit for bit.
 fn value_eq(a: &V, b: &V) -> bool {
-    match (a, b) {
-        (V::N, V::N) => true,
-        (V::B(x), V::B(y)) => x == y,
-        (V::S(x), V::S(y)) => x == y,
-        _ => match (exact(a), exact(b)) {
-            (Some(x), Some(y)) => cmp_exact(x, y) == Ordering::Equal,
-            _ => match (as_f64(a), as_f64(b)) {
-                (Some(x), Some(y)) => approx_eq(x, y),
-                _ => false,
-            },
-        },
-    }
+    !matches!(a, V::Other(_)) && total_cmp(a, b).is_eq()
 }
 
 fn row_cmp(a: &[V], b: &[V]) -> Ordering {
@@ -172,26 +155,32 @@ fn from_scalar(value: &ScalarValue) -> V {
     match value {
         ScalarValue::Null(_) => V::N,
         ScalarValue::Boolean(b) => V::B(*b),
-        ScalarValue::Int8(i) => V::I((*i).into()),
-        ScalarValue::Int16(i) => V::I((*i).into()),
-        ScalarValue::Int32(i) => V::I((*i).into()),
-        ScalarValue::Int64(i) => V::I((*i).into()),
-        ScalarValue::UInt8(i) => V::I((*i).into()),
-        ScalarValue::UInt16(i) => V::I((*i).into()),
-        ScalarValue::UInt32(i) => V::I((*i).into()),
-        ScalarValue::UInt64(i) => V::I((*i).into()),
-        ScalarValue::Float32(x) => V::F((*x).into()),
+        ScalarValue::Int64(i) => V::I(*i),
         ScalarValue::Float64(x) => V::F(*x),
         ScalarValue::Utf8(s) => V::S(s.clone()),
-        ScalarValue::Decimal128(v, _, s) => {
-            if *s >= 0 {
-                V::D(*v, *s as u32)
-            } else {
-                V::I(*v * 10i128.pow(s.unsigned_abs().into()))
-            }
-        }
-        other => V::S(format!("{other:?}")),
+        ScalarValue::Decimal128(v, p, s) => V::D(*v, *p, *s),
+        other => V::Other(format!("{other:?}::{}", other.data_type())),
     }
+}
+
+/// Describes every result column whose type differs from the type of its expected values.
+fn column_type_mismatches(types: &[DataType], expected: &[Vec<V>]) -> Option<String> {
+    let width = expected.first()?.len();
+    if types.len() != width {
+        return Some(format!(
+            "column count: actual {}, expected {width}",
+            types.len()
+        ));
+    }
+    let problems: Vec<String> = types
+        .iter()
+        .enumerate()
+        .filter_map(|(c, actual)| {
+            let want = expected.iter().find_map(|row| row.get(c)?.data_type())?;
+            (want != *actual).then(|| format!("column {c} type: actual {actual}, expected {want}"))
+        })
+        .collect();
+    (!problems.is_empty()).then(|| problems.join("; "))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -554,7 +543,7 @@ fn register(ctx: &mut SessionContext, db: &Db, chunk: usize) {
 // ---------------------------------------------------------------------------------------------
 
 fn i(x: i64) -> V {
-    V::I(x.into())
+    V::I(x)
 }
 
 fn oi(x: Option<i64>) -> V {
@@ -573,8 +562,14 @@ fn ob(x: Option<bool>) -> V {
     x.map_or(V::N, V::B)
 }
 
+/// A value of column `d`, DECIMAL(10,2).
 fn od(x: Option<i128>) -> V {
-    x.map_or(V::N, |d| V::D(d, 2))
+    odp(x, 10)
+}
+
+/// A scale-2 decimal of the given precision.
+fn odp(x: Option<i128>, precision: u8) -> V {
+    x.map_or(V::N, |d| V::D(d, precision, 2))
 }
 
 fn cmp3<T: PartialOrd>(a: Option<T>, b: Option<T>, test: fn(Ordering) -> bool) -> Option<bool> {
@@ -1093,7 +1088,7 @@ fn null_and_nan_cases(db: &Db) -> Vec<Case> {
             of(fmax),
             i(distinct_s.len() as i64),
             i(by_f.keys().filter(|k| k.is_some()).count() as i64),
-            od(sum_dec(t.iter().map(|r| r.d))),
+            odp(sum_dec(t.iter().map(|r| r.d)), 38),
             od(t.iter().filter_map(|r| r.d).min()),
             od(t.iter().filter_map(|r| r.d).max()),
         ]],
@@ -1101,7 +1096,15 @@ fn null_and_nan_cases(db: &Db) -> Vec<Case> {
     cases.push(case(
         "aggregates over an empty input",
         "SELECT COUNT(*), COUNT(v), SUM(v), MIN(s), MAX(f), AVG(v), SUM(d) FROM t WHERE id < 0",
-        vec![vec![i(0), i(0), V::N, V::N, V::N, V::N, V::N]],
+        vec![vec![
+            i(0),
+            i(0),
+            V::Z(DataType::Int64),
+            V::Z(DataType::Utf8),
+            V::Z(DataType::Float64),
+            V::Z(DataType::Float64),
+            V::Z(DataType::Decimal(38, 2)),
+        ]],
     ));
     cases.push(case(
         "grouped aggregates with an all-null group",
@@ -1116,7 +1119,7 @@ fn null_and_nan_cases(db: &Db) -> Vec<Case> {
                     oi(sum(rows.iter().map(|r| r.v))),
                     of(avg(rows.iter().map(|r| r.v))),
                     os(&rows.iter().filter_map(|r| r.s.clone()).min()),
-                    od(sum_dec(rows.iter().map(|r| r.d))),
+                    odp(sum_dec(rows.iter().map(|r| r.d)), 38),
                 ]
             })
             .collect(),
@@ -1129,10 +1132,10 @@ fn null_and_nan_cases(db: &Db) -> Vec<Case> {
             .map(|r| {
                 vec![
                     i(r.id),
-                    od(r.d.map(|d| d + d)),
-                    od(r.d.map(|d| d * 2)),
+                    odp(r.d.map(|d| d + d), 11),
+                    odp(r.d.map(|d| d * 2), 30),
                     od(r.d.map(|d| -d)),
-                    od(r.d.map(|d| d - 1)),
+                    odp(r.d.map(|d| d - 1), 11),
                     ob(r.d.map(|d| d > 0)),
                 ]
             })
@@ -2073,16 +2076,21 @@ fn configs() -> Vec<(&'static str, ExecutionConfig, usize)> {
     ]
 }
 
-fn run(sql: &str, db: &Arc<Database>) -> Result<Vec<Vec<V>>, String> {
+/// Column types and typed rows of a successful query.
+type Output = (Vec<DataType>, Vec<Vec<V>>);
+
+fn run(sql: &str, db: &Arc<Database>) -> Result<Output, String> {
     let stream = db.query(sql, &[]).map_err(|e| format!("{e:?}"))?;
     let schema = Arc::new(stream.schema().clone());
+    let types = schema.fields.iter().map(|f| f.data_type.clone()).collect();
     let (batches, _) = stream
         .collect_with_profile()
         .map_err(|e| format!("{e:?}"))?;
     let combined = RowVector::concat(schema, &batches).map_err(|e| format!("{e:?}"))?;
-    Ok((0..combined.num_rows)
+    let rows = (0..combined.num_rows)
         .map(|r| combined.get_row(r).iter().map(from_scalar).collect())
-        .collect())
+        .collect();
+    Ok((types, rows))
 }
 
 fn preview(rows: &[Vec<V>]) -> String {
@@ -2110,33 +2118,33 @@ fn first_difference(actual: &[Vec<V>], expected: &[Vec<V>]) -> String {
 
 /// Runs one case and describes how it disagrees with the reference evaluator, if it does.
 fn evaluate(case: &Case, db: &Arc<Database>) -> Option<String> {
+    let difference = |actual: &[Vec<V>], expected: &[Vec<V>]| {
+        (!rows_eq(actual, expected)).then(|| {
+            format!(
+                "{}\n  actual   {}\n  expected {}",
+                first_difference(actual, expected),
+                preview(actual),
+                preview(expected)
+            )
+        })
+    };
     match (&case.expect, run(&case.sql, db)) {
         (Expect::Error(text), Err(message)) => {
             (!message.contains(text)).then(|| format!("unexpected error: {message}"))
         }
-        (Expect::Error(_), Ok(rows)) => Some(format!("expected an error, got {}", preview(&rows))),
+        (Expect::Error(_), Ok((_, rows))) => {
+            Some(format!("expected an error, got {}", preview(&rows)))
+        }
         (_, Err(message)) => Some(format!("error: {message}")),
-        (Expect::Rows(expected), Ok(mut actual)) => {
+        (Expect::Rows(expected), Ok((types, mut actual))) => {
             let mut expected = expected.clone();
             actual.sort_by(|a, b| row_cmp(a, b));
             expected.sort_by(|a, b| row_cmp(a, b));
-            (!rows_eq(&actual, &expected)).then(|| {
-                format!(
-                    "{}\n  actual   {}\n  expected {}",
-                    first_difference(&actual, &expected),
-                    preview(&actual),
-                    preview(&expected)
-                )
-            })
+            column_type_mismatches(&types, &expected).or_else(|| difference(&actual, &expected))
         }
-        (Expect::Ordered(expected), Ok(actual)) => (!rows_eq(&actual, expected)).then(|| {
-            format!(
-                "{}\n  actual   {}\n  expected {}",
-                first_difference(&actual, expected),
-                preview(&actual),
-                preview(expected)
-            )
-        }),
+        (Expect::Ordered(expected), Ok((types, actual))) => {
+            column_type_mismatches(&types, expected).or_else(|| difference(&actual, expected))
+        }
     }
 }
 
@@ -2221,10 +2229,29 @@ fn reference_evaluator_self_checks() {
     assert_eq!(fcmp(f64::NAN, f64::INFINITY), Ordering::Greater);
     assert_eq!(fcmp(-0.0, 0.0), Ordering::Equal);
     assert_eq!(fkey(-0.0), fkey(0.0));
-    assert!(value_eq(&V::D(150, 2), &V::D(15, 1)));
-    assert!(value_eq(&V::I(3), &V::D(300, 2)));
+    // Values compare by type and exact value: decimals by coefficient, precision and scale,
+    // and floats bit for bit apart from NaN payloads and the sign of zero.
+    assert!(value_eq(&V::D(150, 10, 2), &V::D(150, 10, 2)));
+    assert!(!value_eq(&V::D(150, 10, 2), &V::D(15, 10, 1)));
+    assert!(!value_eq(&V::D(150, 10, 2), &V::D(150, 11, 2)));
+    assert!(!value_eq(&V::I(3), &V::D(300, 10, 2)));
+    assert!(!value_eq(&V::F(1.5), &V::D(150, 10, 2)));
+    assert!(!value_eq(&V::F(3.0), &V::I(3)));
     assert!(!value_eq(&V::N, &V::I(0)));
-    assert!(value_eq(&V::F(f64::NAN), &V::F(f64::NAN)));
+    assert!(value_eq(&V::N, &V::Z(DataType::Int64)));
+    assert!(value_eq(&V::F(f64::NAN), &V::F(-f64::NAN)));
+    assert!(value_eq(&V::F(-0.0), &V::F(0.0)));
+    let next = f64::from_bits(0.1f64.to_bits() + 1);
+    assert!(!value_eq(&V::F(0.1), &V::F(next)), "one ULP apart");
+    assert!(!value_eq(&V::I(i64::MAX), &V::I(i64::MAX - 1)));
+    assert!(!value_eq(
+        &V::Other("Int32(1)".into()),
+        &V::Other("Int32(1)".into())
+    ));
+    assert_eq!(
+        column_type_mismatches(&[DataType::Int32], &[vec![i(1)]]).as_deref(),
+        Some("column 0 type: actual Int32, expected Int64")
+    );
     assert_eq!(-7 / 2, -3, "DIV truncates toward zero");
     assert_eq!(-7 % 2, -1);
     let db = build_db(7);

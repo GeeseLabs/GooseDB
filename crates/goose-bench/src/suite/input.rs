@@ -18,14 +18,16 @@ use std::path::PathBuf;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_test_utils::Comparison;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::FloatTolerance;
 use crate::BenchError;
 
 /// An immutable input revision, its nominal size, and the SQL evaluated against it.
 /// Local paths are relative to the manifest. Iceberg tables must pin a snapshot for execution.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySuite {
     pub(super) dataset: String,
@@ -34,6 +36,60 @@ pub struct QuerySuite {
     memory_limit_bytes: usize,
     tables: BTreeMap<String, Table>,
     pub(super) queries: BTreeMap<String, String>,
+    /// Bounds on float result columns whose values depend on parallel reduction order, by
+    /// query name. Every other column must reproduce exactly.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) float_tolerances: BTreeMap<String, ManifestTolerance>,
+}
+
+/// One query's bounded float columns: exactly one of `ulp` or `relative`, and the reason the
+/// result depends on evaluation order.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ManifestTolerance {
+    pub(super) columns: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ulp: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relative: Option<f64>,
+    justification: String,
+}
+
+/// `Comparison` carries a static justification; the manifest's own text is validated on load.
+const MANIFEST_TOLERANCE: &str = "declared by the query suite manifest";
+
+impl ManifestTolerance {
+    pub(super) fn comparison(&self) -> Comparison {
+        match (self.ulp, self.relative) {
+            (Some(max), None) => Comparison::Ulp {
+                max,
+                justification: MANIFEST_TOLERANCE,
+            },
+            (None, Some(max)) => Comparison::Relative {
+                max,
+                justification: MANIFEST_TOLERANCE,
+            },
+            // `validate` rejects both and neither before any query runs.
+            _ => Comparison::Exact,
+        }
+    }
+
+    fn validate(&self, name: &str) -> exn::Result<(), BenchError> {
+        if self.ulp.is_some() == self.relative.is_some() {
+            exn::bail!(BenchError::internal(format!(
+                "Float tolerance for {name} needs exactly one of ulp or relative"
+            )));
+        }
+        if self.justification.split_whitespace().count() < 3 {
+            exn::bail!(BenchError::internal(format!(
+                "Float tolerance for {name} needs a justification of at least three words"
+            )));
+        }
+        self.comparison()
+            .validate()
+            .map_err(|err| BenchError::internal(format!("Float tolerance for {name}: {err}")))?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -58,6 +114,17 @@ enum Table {
 }
 
 impl QuerySuite {
+    pub(super) fn tolerances(&self) -> Vec<FloatTolerance<'_>> {
+        self.float_tolerances
+            .iter()
+            .map(|(name, tolerance)| FloatTolerance {
+                workload: name,
+                columns: &tolerance.columns,
+                comparison: tolerance.comparison(),
+            })
+            .collect()
+    }
+
     pub(super) fn load(path: &Path) -> exn::Result<(Self, PathBuf), BenchError> {
         let data = std::fs::read(path)
             .map_err(|e| BenchError::internal(format!("Read {}: {e}", path.display())))?;
@@ -72,6 +139,14 @@ impl QuerySuite {
             exn::bail!(BenchError::internal(
                 "Query suite requires a dataset ID, tables, queries and a positive memory budget"
             ));
+        }
+        for (name, tolerance) in &suite.float_tolerances {
+            if !suite.queries.contains_key(name) {
+                exn::bail!(BenchError::internal(format!(
+                    "Float tolerance names unknown query {name}"
+                )));
+            }
+            tolerance.validate(name)?;
         }
         let root = path.parent().unwrap_or(Path::new("."));
         for (name, table) in &suite.tables {

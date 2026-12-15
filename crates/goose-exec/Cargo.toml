@@ -46,6 +46,7 @@ divan = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-io = { workspace = true }
 goose-optimizer = { workspace = true }
+goose-test-utils = { workspace = true }
 proptest.workspace = true
 tempfile = { workspace = true }
 

@@ -44,6 +44,7 @@ fn wire_lz4_compression_and_codec_roundtrip() {
         Field::new("bool_col", DataType::Boolean, true),
         Field::new("const_col", DataType::Int64, false),
         Field::new("dict_col", DataType::Utf8, true),
+        Field::new("f64_col", DataType::Float64, true),
     ]));
 
     let mut i64s = Vec::with_capacity(n);
@@ -51,6 +52,18 @@ fn wire_lz4_compression_and_codec_roundtrip() {
     let mut strs = Vec::with_capacity(n);
     let mut vars = Vec::with_capacity(n);
     let mut bools = Vec::with_capacity(n);
+    // Values a lossy rendering would merge: NaN payloads, signed zeros, a subnormal and
+    // neighbours one ULP apart.
+    let floats = [
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        0.1,
+        f64::from_bits(0.1f64.to_bits() + 1),
+        f64::NEG_INFINITY,
+    ];
+    let mut f64s = Vec::with_capacity(n);
     for i in 0..n {
         i64s.push(if i.is_multiple_of(13) {
             ScalarValue::Null(DataType::Int64)
@@ -87,6 +100,11 @@ fn wire_lz4_compression_and_codec_roundtrip() {
         } else {
             ScalarValue::Boolean(i.is_multiple_of(2))
         });
+        f64s.push(if i.is_multiple_of(19) {
+            ScalarValue::Null(DataType::Float64)
+        } else {
+            ScalarValue::Float64(floats[i % floats.len()])
+        });
     }
 
     let dict_values = Arc::new(
@@ -117,6 +135,7 @@ fn wire_lz4_compression_and_codec_roundtrip() {
                 values: dict_values,
                 nulls: None,
             })),
+            Arc::new(Vector::from_scalars(&DataType::Float64, &f64s).unwrap()),
         ],
         n,
     )
@@ -137,10 +156,7 @@ fn wire_lz4_compression_and_codec_roundtrip() {
         raw.len()
     );
     let decoded = decode_row_vector_chunk(&compressed).unwrap();
-    assert_eq!(decoded.len(), 1);
-    for row in 0..n {
-        assert_eq!(decoded[0].get_row(row), batch.get_row(row));
-    }
+    assert_lossless(&decoded, std::slice::from_ref(&batch));
 
     // Small (<1 KiB) and high-entropy incompressible chunks must skip compression cleanly and still
     // roundtrip identically; truncated chunks must return DataCorruption.
@@ -157,9 +173,9 @@ fn wire_lz4_compression_and_codec_roundtrip() {
         u32::from_le_bytes(small_wire[..4].try_into().unwrap()) & COMPRESSED_CHUNK_FLAG,
         0
     );
-    assert_eq!(
-        sorted_canonical_rows(&decode_row_vector_chunk(&small_wire).unwrap()),
-        sorted_canonical_rows(&[small_batch])
+    assert_lossless(
+        &decode_row_vector_chunk(&small_wire).unwrap(),
+        &[small_batch],
     );
 
     let entropy_vals: Vec<ScalarValue> = (0..128_u64)
@@ -167,43 +183,50 @@ fn wire_lz4_compression_and_codec_roundtrip() {
         .collect();
     let entropy_batch = make_batch(&small_schema, vec![entropy_vals]);
     let entropy_wire = encode_row_vector_chunk_compressed(std::slice::from_ref(&entropy_batch));
-    assert_eq!(
-        sorted_canonical_rows(&decode_row_vector_chunk(&entropy_wire).unwrap()),
-        sorted_canonical_rows(&[entropy_batch])
+    assert_lossless(
+        &decode_row_vector_chunk(&entropy_wire).unwrap(),
+        &[entropy_batch],
     );
     let trunc_err = decode_row_vector_chunk(&compressed[..compressed.len() - 5]).unwrap_err();
     assert_eq!(trunc_err.code, ErrorCode::DataCorruption);
 }
 
-fn collect_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::new();
-    for b in batches {
-        let c = b.compact();
-        for r in 0..c.num_rows {
-            rows.push(c.get_row(r));
+/// Asserts that a codec round trip reproduced every batch exactly, in row order: field names,
+/// types and nullability, row counts, and every value with its type. Decimals must keep their
+/// precision and scale, and floats their bit patterns, including NaN payloads and signed zeros.
+#[track_caller]
+fn assert_lossless(decoded: &[RowVector], original: &[RowVector]) {
+    assert_eq!(decoded.len(), original.len(), "batch count");
+    for (b, (got, want)) in decoded.iter().zip(original).enumerate() {
+        let fields = |batch: &RowVector| -> Vec<String> {
+            let fields = batch.schema.fields.iter();
+            fields
+                .map(|f| format!("{}:{}:{}", f.name, f.data_type, f.nullable))
+                .collect()
+        };
+        assert_eq!(fields(got), fields(want), "batch {b} schema");
+        let (got, want) = (got.compact(), want.compact());
+        assert_eq!(got.num_rows, want.num_rows, "batch {b} row count");
+        for row in 0..want.num_rows {
+            for (c, (g, w)) in got.get_row(row).iter().zip(&want.get_row(row)).enumerate() {
+                let same_bits = match (g, w) {
+                    (ScalarValue::Float64(g), ScalarValue::Float64(w)) => {
+                        g.to_bits() == w.to_bits()
+                    }
+                    (ScalarValue::Float32(g), ScalarValue::Float32(w)) => {
+                        g.to_bits() == w.to_bits()
+                    }
+                    _ => true,
+                };
+                assert!(
+                    g.data_type() == w.data_type() && g == w && same_bits,
+                    "batch {b} row {row} column {c}: decoded {g:?}::{}, original {w:?}::{}",
+                    g.data_type(),
+                    w.data_type()
+                );
+            }
         }
     }
-    rows
-}
-
-fn canonical_row_key(row: &[ScalarValue]) -> String {
-    row.iter()
-        .map(|sv| match sv {
-            ScalarValue::Float64(v) if v.is_finite() => format!("f64:{v:.6}"),
-            ScalarValue::Float32(v) if v.is_finite() => format!("f32:{v:.5}"),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-fn sorted_canonical_rows(batches: &[RowVector]) -> Vec<String> {
-    let mut keys: Vec<String> = collect_rows(batches)
-        .iter()
-        .map(|r| canonical_row_key(r))
-        .collect();
-    keys.sort();
-    keys
 }
 
 fn high_entropy_tag(seed: u64, width: usize) -> String {

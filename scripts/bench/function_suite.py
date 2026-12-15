@@ -64,6 +64,18 @@ QUERIES = {
     "varying_arg": "SELECT SUM(LENGTH(LEFT(region_code, qty))) FROM events",
 }
 
+# Every result compares exactly across warmup, iterations and baselines, except these float
+# columns: parallel drivers add positive LN and SQRT terms (price lies in [10, 499.9]) in an
+# arbitrary order, and two orders of n same-signed terms differ by at most 2(n-1)*2^-53 of the
+# sum, below 1e-9 up to 4.5 million rows. SUM(FLOOR(price)) adds integers and stays exact.
+FLOAT_TOLERANCES = {
+    "numeric": {
+        "columns": [1, 2],
+        "relative": 1e-9,
+        "justification": "parallel drivers add positive LN and SQRT terms in arbitrary order",
+    },
+}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -86,6 +98,7 @@ def main():
             }
         },
         "queries": QUERIES,
+        "float_tolerances": FLOAT_TOLERANCES,
     }
     print(json.dumps(suite, indent=2))
 

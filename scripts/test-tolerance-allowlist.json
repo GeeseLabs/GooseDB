@@ -1,0 +1,44 @@
+[
+  {
+    "path": "crates/goose-exec/src/planner/filter_sample.rs",
+    "rule": "rust-epsilon-compare",
+    "symbol": "measures_the_joint_fraction_of_correlated_columns",
+    "justification": "Sampled selectivity: sample_filter_selectivity reads a bounded row sample, so the joint fraction is a statistical estimate of the true 0.1 and is checked within sampling error."
+  },
+  {
+    "path": "crates/goose-exec/src/planner/tests.rs",
+    "rule": "rust-epsilon-compare",
+    "symbol": "distinct_below_customer_pushes_down_with_filtered_date_dim_across_sales_scales",
+    "justification": "Cardinality estimator accuracy: the estimated date filter selectivity is a model output checked against the true 366/1805 fraction, not a query result."
+  },
+  {
+    "path": "crates/goose-io/examples/tpchgen.rs",
+    "rule": "rust-epsilon-compare",
+    "symbol": "finite_zipf_frequencies_and_correlated_segments",
+    "justification": "Data generator distribution: observed Zipf key counts over 100,000 generated orders must fall within six standard deviations of the expected counts."
+  },
+  {
+    "path": "crates/goose-ir/src/stats/cardinality/join_risk.rs",
+    "rule": "rust-epsilon-compare",
+    "symbol": "uniform_domain_prior_is_the_mean_of_the_conditional_match_rates",
+    "justification": "Join risk estimator: the closed-form risk statistic is checked against a reference mean summed in a different order; it feeds costing, not query results."
+  },
+  {
+    "path": "crates/goose-ir/src/stats/cardinality/join_risk.rs",
+    "rule": "rust-epsilon-compare",
+    "symbol": "missing_domains_and_certificates_are_independent",
+    "justification": "Join risk estimator: the closed-form risk statistic is checked against a reference mean summed in a different order; it feeds costing, not query results."
+  },
+  {
+    "path": "scripts/bench/check.py",
+    "rule": "py-blanket-tolerance",
+    "symbol": null,
+    "justification": "Class 2 cross-implementation answers: check.py compares benchmark rows from two independent engines, whose float SUM/AVG/STDDEV results come from different reduction orders and math libraries. Only float-versus-float (and explicitly enabled mixed) pairs get the documented DEFAULT_ABS_TOL/DEFAULT_REL_TOL bound; integers, decimals, booleans and strings compare exactly."
+  },
+  {
+    "path": "scripts/bench/check.py",
+    "rule": "py-approx-helper",
+    "symbol": "_compare_value",
+    "justification": "Class 2 cross-implementation answers: check.py compares benchmark rows from two independent engines, whose float SUM/AVG/STDDEV results come from different reduction orders and math libraries. Only float-versus-float (and explicitly enabled mixed) pairs get the documented DEFAULT_ABS_TOL/DEFAULT_REL_TOL bound; integers, decimals, booleans and strings compare exactly."
+  }
+]

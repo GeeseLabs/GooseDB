@@ -1528,9 +1528,9 @@ mod tests {
             ]),
             &nodes,
         );
-        assert!((t1[0].cpu_busy - 0.98).abs() < 1e-6);
+        assert_eq!(t1[0].cpu_busy, 0.98);
         assert_eq!(t1[0].op, Some("n12"));
-        assert!((t1[1].cpu_busy - 0.80).abs() < 1e-6);
+        assert_eq!(t1[1].cpu_busy, 0.80);
         assert_eq!(t1[1].op, Some("n0"));
         assert_eq!(t1[2].cpu_busy, 0.0);
         assert_eq!(t1[2].op, None);

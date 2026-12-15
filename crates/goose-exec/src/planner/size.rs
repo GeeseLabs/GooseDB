@@ -1110,7 +1110,9 @@ mod tests {
             predicate: field.clone().lt(goose_ir::lit(30_i64)),
         };
         let sized = sizer.size(&plan);
-        assert!((sized.est_rows - 90.0).abs() < 1e-12);
+        // 900 non-null rows * 0.1 of the key domain; 0.1 is inexact, so the product
+        // rounds to 90.00000000000001.
+        assert_eq!(sized.est_rows, 90.00000000000001);
         let empty = sizer.size(&LogicalPlan::Filter {
             input: Box::new(plan),
             predicate: field.gt(goose_ir::lit(100_i64)),
@@ -1142,11 +1144,14 @@ mod tests {
         let mut sizer = PlanSizer::new_with_stats(&catalog, Some(&Bounds));
         // Bounds reports 1000 rows, 100 nulls (900 non-null) uniformly over [0, 99]:
         // [20, 30) covers 10 of 100 discrete keys -> 90 surviving rows.
-        assert!((sizer.size(&filtered).est_rows - 90.0).abs() < 1e-12);
+        assert_eq!(sizer.size(&filtered).est_rows, 90.00000000000001);
         // Without column statistics, same-column range bounds keep the single tightest
         // selectivity (0.33) rather than multiplying the two half-bounds.
         let mut no_stats = PlanSizer::new(&catalog);
-        assert!((no_stats.size(&filtered).est_rows - rows::DEFAULT_BASE_ROWS * 0.33).abs() < 1e-9);
+        assert_eq!(
+            no_stats.size(&filtered).est_rows,
+            rows::DEFAULT_BASE_ROWS * 0.33
+        );
     }
 
     #[test]

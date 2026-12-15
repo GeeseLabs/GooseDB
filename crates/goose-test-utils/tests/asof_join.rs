@@ -25,11 +25,9 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::StageExecutionMode;
-use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::TestWorkerCluster;
 use goose_test_utils::fixtures::collect_formatted;
-use goose_test_utils::fixtures::normalize_for_plan;
 use goose_test_utils::sql_fixture::SqlFixture;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -104,10 +102,9 @@ fn ctx_with_fixtures(config: ExecutionConfig) -> SessionContext {
 }
 
 fn compare_with_oracle(local: &SessionContext, execution: &SessionContext, sql: &str) {
-    let frame = local.fixture_query(sql).unwrap();
-    let logical = frame.logical_plan();
-    let expected = normalize_for_plan(logical, eval_oracle(logical, local).unwrap());
-    assert_eq!(collect_formatted(execution, sql), expected, "{sql}");
+    if let Err(err) = goose_test_utils::fixtures::compare_with_oracle(local, &[execution], sql) {
+        panic!("{err}");
+    }
 }
 
 #[test]

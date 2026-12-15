@@ -162,7 +162,7 @@ SELECT CAST(DATEADD('microseconds', 2, TIMESTAMP '1969-12-31 23:59:59.999999') A
        EXTRACT(MICROSECOND FROM TIMESTAMP '1970-01-01 00:01:08.123456'),
        DATE_PART('epoch', TIMESTAMP '1969-12-31 23:59:59.750000')
 ----
-1 -1000 8123 8123456 -0.2500
+1 -1000 8123 8123456 -0.25
 
 query TI nosort
 SELECT STRFTIME(STRPTIME('24 060 03:05:06 PM 4%', '%y %j %I:%M:%S %p %u%%'), '%F %R'),
@@ -234,19 +234,19 @@ SELECT CAST(FLOOR(CAST(-1.2 AS DECIMAL(4,1))) AS BIGINT),
        CAST(CEILING(CAST(1.2 AS DECIMAL(4,1))) AS BIGINT), SIGN(-8), MOD(13, 5),
        GREATEST(NULL,6,2), LEAST(NULL,2.25,6e0)
 ----
--2 2 -1 3 6 2.2500
+-2 2 -1 3 6 2.25
 
 query RRRRRR nosort
 SELECT SQRT(16), POWER(-2,3), EXP(0), LN(1), LOG10(100), LOG2(8)
 ----
-4.0000 -8.0000 1.0000 0.0000 2.0000 3.0000
+4 -8 1 0 2 3
 
 query IR nosort
 SELECT id, IF(ok, SQRT(x), LN(1))
 FROM (VALUES (1, true, 9), (2, false, -1)) t(id, ok, x) ORDER BY id
 ----
-1 3.0000
-2 0.0000
+1 3
+2 0
 
 query IT nosort
 SELECT id, IF(ok, REPEAT('é', n), 'skip')
@@ -317,7 +317,7 @@ true false baaa
 query R nosort
 SELECT SQRT(x) FROM (VALUES (9),(-1)) t(x) WHERE x>=0
 ----
-3.0000
+3
 
 # Invariant: branches need a common type, and aggregate slots with distinct literal types keep their result types.
 statement error TypeMismatch Incompatible types in COALESCE
