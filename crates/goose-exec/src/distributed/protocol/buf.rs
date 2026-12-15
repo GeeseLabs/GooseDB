@@ -86,7 +86,11 @@ impl BufWriter {
         }
     }
 
-    pub(super) fn write_slice<T>(&mut self, items: &[T], mut write: impl FnMut(&mut Self, &T)) {
+    pub(in crate::distributed) fn write_slice<T>(
+        &mut self,
+        items: &[T],
+        mut write: impl FnMut(&mut Self, &T),
+    ) {
         self.u32(items.len() as u32);
         for item in items {
             write(self, item);
@@ -213,7 +217,9 @@ impl<'a> BufReader<'a> {
         Ok(bytes)
     }
 
-    pub(super) fn collection_len(&mut self) -> exn::Result<usize, DistributedError> {
+    pub(in crate::distributed) fn collection_len(
+        &mut self,
+    ) -> exn::Result<usize, DistributedError> {
         const MAX_ITEMS: usize = 1_048_576;
         let len = self.u32()? as usize;
         if len > MAX_ITEMS || len > self.remaining() {
@@ -273,7 +279,7 @@ impl<'a> BufReader<'a> {
         }
     }
 
-    pub(super) fn read_vec<T>(
+    pub(in crate::distributed) fn read_vec<T>(
         &mut self,
         mut decode: impl FnMut(&mut Self) -> exn::Result<T, DistributedError>,
     ) -> exn::Result<Vec<T>, DistributedError> {

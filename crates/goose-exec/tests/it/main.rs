@@ -19,6 +19,7 @@ mod heterogeneous_workers;
 mod memory_pool;
 mod operators_and_rf;
 mod parallel_sink;
+mod pull_shuffle;
 #[path = "../common/rows.rs"]
 mod rows;
 mod scale_components;

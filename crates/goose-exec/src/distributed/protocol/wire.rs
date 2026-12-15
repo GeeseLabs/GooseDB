@@ -36,6 +36,9 @@ use super::plan_codec::encode_schema;
 use crate::MemoryPool;
 use crate::config::StageSplitPolicy;
 use crate::distributed::DistributedError;
+use crate::distributed::partition_store::FetchChunkRequest;
+use crate::distributed::partition_store::FetchChunkResponse;
+use crate::distributed::partition_store::FetchStatus;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
@@ -149,6 +152,32 @@ impl KeyRange {
     /// 4 bits per key, below the saturation cutoff, and fit one 256 MiB frame.
     /// Smaller builds still size proportionally via `capacity()`.
     pub(crate) const MAX_WORDS: usize = 1 << 24;
+    /// Creates an empty range with an explicit power-of-two word buffer.
+    pub fn with_words(words: Vec<u64>, is_bloom: bool) -> Self {
+        Self {
+            min: i64::MAX,
+            max: i64::MIN,
+            mask: 0,
+            is_bloom,
+            words,
+        }
+    }
+
+    /// Returns whether this range's membership buffer is hashed as a blocked Bloom filter.
+    pub fn is_bloom(&self) -> bool {
+        self.is_bloom
+    }
+
+    /// Returns the underlying 64-bit membership words (empty when MinMax-only).
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    /// Inserts one integer equality key into this range summary.
+    pub fn insert_key(&mut self, value: i64, pool: Option<&std::sync::Arc<MemoryPool>>) {
+        self.insert(value, pool);
+    }
+
     /// Power-of-two word count for `rows` distinct keys, at most `MAX_WORDS`.
     pub(crate) fn capacity(rows: Option<f64>) -> usize {
         rows.map_or(4096, |n| {
@@ -523,6 +552,19 @@ impl PeerLinkFeedback {
     }
 }
 
+/// Physical transport lane separating low-latency control messages from stage execution
+/// and bulk shuffle data fetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RpcLane {
+    /// Heartbeats, job open/cancel/clear, dynamic work leases, progress, and runtime filters.
+    #[default]
+    Control,
+    /// Blocking stage execution (`RunStage`, `RunSinkStage`, compaction, coalescing).
+    Stage,
+    /// Bulk pull-based shuffle partition fetches (`FetchShuffleChunk`).
+    Data,
+}
+
 #[derive(Debug, Clone)]
 pub enum WireMessage {
     Authenticate {
@@ -790,6 +832,19 @@ pub enum WireMessage {
     /// Committed chunk runs produced by one Tier-1 object-store shuffle coalescing task.
     CoalescedShuffleResult {
         runs: Vec<ChunkRun>,
+    },
+    /// Upgrades a freshly authenticated TCP connection to the isolated `RpcLane::Data`
+    /// pull-shuffle fetch server, removing it permanently from the control-plane reactor.
+    OpenDataChannel,
+    /// Confirms the socket has been transferred to the worker's isolated `DataFetchServer`.
+    OpenDataChannelAck,
+    /// Pull-based byte-range fetch request over `RpcLane::Data`.
+    FetchShuffleChunk {
+        req: FetchChunkRequest,
+    },
+    /// Zero-copy vectored chunk response for [`Self::FetchShuffleChunk`].
+    FetchShuffleChunkReply {
+        resp: FetchChunkResponse,
     },
 }
 
@@ -1483,11 +1538,25 @@ impl WireMessage {
         }
     }
 
+    /// Classifies this message into its physical transport lane (`Control`, `Stage`, or `Data`).
+    pub fn lane(&self) -> RpcLane {
+        match self {
+            Self::OpenDataChannel
+            | Self::OpenDataChannelAck
+            | Self::FetchShuffleChunk { .. }
+            | Self::FetchShuffleChunkReply { .. } => RpcLane::Data,
+            _ if self.is_blocking_stage_message() => RpcLane::Stage,
+            _ => RpcLane::Control,
+        }
+    }
+
     /// These leaf handlers can wait for a bulk transfer.
     pub(in crate::distributed) fn transfers_shuffle(&self) -> bool {
         matches!(
             self,
-            Self::ReadCommittedChunk { .. } | Self::ReadCommittedChunks { .. }
+            Self::ReadCommittedChunk { .. }
+                | Self::ReadCommittedChunks { .. }
+                | Self::FetchShuffleChunk { .. }
         )
     }
     /// The job of a shuffle transfer request: a committed chunk pull, a pushed chunk or a
@@ -1615,12 +1684,66 @@ impl WireMessage {
     const STOP_RESULT_STREAM_TAG: u8 = 78;
     const COALESCE_SHUFFLE_SEGMENTS_TAG: u8 = 86;
     const COALESCED_SHUFFLE_RESULT_TAG: u8 = 87;
+    const OPEN_DATA_CHANNEL_TAG: u8 = 88;
+    const OPEN_DATA_CHANNEL_ACK_TAG: u8 = 89;
+    const FETCH_SHUFFLE_CHUNK_TAG: u8 = 90;
+    pub(crate) const FETCH_SHUFFLE_CHUNK_REPLY_TAG: u8 = 91;
 
     pub(crate) fn decode_owned(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> exn::Result<Self, DistributedError> {
         let payload = owner.as_ref();
         let tag = payload.first().copied();
+        if tag == Some(Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG) {
+            if payload.len() < 14 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Truncated fetch shuffle chunk reply header"
+                ));
+            }
+            let next_offset = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            let status = FetchStatus::from_wire(payload[9])?;
+            let count = u32::from_le_bytes(payload[10..14].try_into().unwrap()) as usize;
+            let mut pos = 14usize;
+            if count > (payload.len() - pos) / 4 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid fetch shuffle chunk reply count"
+                ));
+            }
+            let mut spans = Vec::with_capacity(count);
+            for _ in 0..count {
+                if payload.len().saturating_sub(pos) < 4 {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Truncated fetch shuffle chunk item length"
+                    ));
+                }
+                let len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if payload.len().saturating_sub(pos) < len {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid fetch shuffle chunk item length"
+                    ));
+                }
+                spans.push((pos, len));
+                pos += len;
+            }
+            if pos != payload.len() {
+                exn::bail!(DistributedError::data_corruption(
+                    "Trailing bytes in fetch shuffle chunk reply"
+                ));
+            }
+            let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(owner);
+            let chunks = spans
+                .into_iter()
+                .map(|(offset, len)| ChunkPayload::from_arc_slice(Arc::clone(&owner), offset, len))
+                .collect();
+            return Ok(Self::FetchShuffleChunkReply {
+                resp: FetchChunkResponse {
+                    chunks,
+                    next_offset,
+                    status,
+                },
+            });
+        }
         if tag == Some(Self::COMMITTED_CHUNKS_TAG) {
             if payload.len() < 5 {
                 exn::bail!(DistributedError::data_corruption(
@@ -2199,6 +2322,32 @@ impl WireMessage {
                 w.u8(Self::COALESCED_SHUFFLE_RESULT_TAG);
                 w.write_slice(runs, write_run);
             }
+            WireMessage::OpenDataChannel => {
+                w.u8(Self::OPEN_DATA_CHANNEL_TAG);
+            }
+            WireMessage::OpenDataChannelAck => {
+                w.u8(Self::OPEN_DATA_CHANNEL_ACK_TAG);
+            }
+            WireMessage::FetchShuffleChunk { req } => {
+                w.u8(Self::FETCH_SHUFFLE_CHUNK_TAG);
+                w.u64(req.job_id);
+                w.u64(req.exchange_id);
+                w.u64(req.attempt_id);
+                w.u16(req.partition_id);
+                w.u64(req.byte_offset);
+                w.u64(req.end_offset);
+                w.u32(req.max_bytes);
+                w.u32(req.wait_ms);
+            }
+            WireMessage::FetchShuffleChunkReply { resp } => {
+                w.u8(Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG);
+                w.u64(resp.next_offset);
+                w.u8(resp.status.to_wire());
+                w.u32(resp.chunks.len() as u32);
+                for chunk in &resp.chunks {
+                    w.bytes(chunk);
+                }
+            }
         }
         if self.carries_layout() {
             w.u32(WORKER_LAYOUT);
@@ -2676,6 +2825,36 @@ impl WireMessage {
             Self::COALESCED_SHUFFLE_RESULT_TAG => Ok(WireMessage::CoalescedShuffleResult {
                 runs: r.read_vec(read_run)?,
             }),
+            Self::OPEN_DATA_CHANNEL_TAG => Ok(WireMessage::OpenDataChannel),
+            Self::OPEN_DATA_CHANNEL_ACK_TAG => Ok(WireMessage::OpenDataChannelAck),
+            Self::FETCH_SHUFFLE_CHUNK_TAG => Ok(WireMessage::FetchShuffleChunk {
+                req: FetchChunkRequest {
+                    job_id: r.u64()?,
+                    exchange_id: r.u64()?,
+                    attempt_id: r.u64()?,
+                    partition_id: r.u16()?,
+                    byte_offset: r.u64()?,
+                    end_offset: r.u64()?,
+                    max_bytes: r.u32()?,
+                    wait_ms: r.u32()?,
+                },
+            }),
+            Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG => {
+                let next_offset = r.u64()?;
+                let status = FetchStatus::from_wire(r.u8()?)?;
+                let count = r.collection_len()?;
+                let mut chunks = Vec::with_capacity(count);
+                for _ in 0..count {
+                    chunks.push(ChunkPayload::from(r.bytes()?));
+                }
+                Ok(WireMessage::FetchShuffleChunkReply {
+                    resp: FetchChunkResponse {
+                        chunks,
+                        next_offset,
+                        status,
+                    },
+                })
+            }
             t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
                 "Unknown WireMessage tag {t}"
             )))),

@@ -759,6 +759,45 @@ impl TimeoutCache {
             })
     }
 
+    fn write_fetch_reply_vectored(
+        &mut self,
+        stream: &mut TcpStream,
+        resp: &crate::distributed::partition_store::FetchChunkResponse,
+        deadline: Instant,
+    ) -> exn::Result<(), DistributedError> {
+        let mut frame_len = 1usize + 8usize + 1usize + 4usize; // tag + next_offset + status + count
+        let mut chunk_lens = Vec::with_capacity(resp.chunks.len());
+        for chunk in &resp.chunks {
+            let len = chunk.len();
+            frame_len = frame_len.saturating_add(4).saturating_add(len);
+            chunk_lens.push((len as u32).to_le_bytes());
+        }
+        if frame_len > MAX_FRAME_BYTES {
+            exn::bail!(DistributedError::transport(format!(
+                "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
+            )));
+        }
+        let mut header = [0u8; 18];
+        header[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
+        header[4] = WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG;
+        header[5..13].copy_from_slice(&resp.next_offset.to_le_bytes());
+        header[13] = resp.status.to_wire();
+        header[14..18].copy_from_slice(&(resp.chunks.len() as u32).to_le_bytes());
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + resp.chunks.len() * 2);
+        slices.push(&header);
+        for (len_bytes, chunk) in chunk_lens.iter().zip(resp.chunks.iter()) {
+            slices.push(len_bytes);
+            if !chunk.is_empty() {
+                slices.push(chunk);
+            }
+        }
+        let tag = Some(WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG);
+        with_scheduled_write(tag, frame_len, deadline, || {
+            self.write_slices_before(stream, &mut slices, deadline)
+                .map_err(|e| link_error("TCP write payload error", e))
+        })
+    }
+
     /// Writes `msg` within the frame timeout of its tag, capped by the query deadline.
     pub(in super::super) fn write_frame(
         &mut self,
@@ -786,6 +825,13 @@ impl TimeoutCache {
     ) -> exn::Result<(), DistributedError> {
         use crate::metrics::shuffle::ShuffleMetric as M;
         use crate::metrics::shuffle::{self};
+        if let WireMessage::FetchShuffleChunkReply { resp } = msg {
+            let deadline = match deadline {
+                Some(deadline) => deadline,
+                None => deadline_after(TRANSFER_TIMEOUT)?,
+            };
+            return self.write_fetch_reply_vectored(stream, resp, deadline);
+        }
         if let WireMessage::CommittedChunks {
             chunks,
             send_profile,

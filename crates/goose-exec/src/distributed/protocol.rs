@@ -49,6 +49,7 @@ pub use wire::ObjectStoreShuffleSpec;
 pub use wire::OutgoingExchange;
 pub use wire::PROTOCOL_VERSION;
 pub use wire::PeerLinkFeedback;
+pub use wire::RpcLane;
 pub use wire::ScanCreditEndpoint;
 pub use wire::ShuffleStreamId;
 pub use wire::SkewChunkSlice;

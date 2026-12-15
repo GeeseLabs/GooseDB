@@ -37,8 +37,12 @@ use super::TRANSFER_TIMEOUT;
 use super::framing::*;
 use super::mux_client;
 use crate::distributed::DistributedError;
+use crate::distributed::partition_store::FetchChunkRequest;
+use crate::distributed::partition_store::FetchChunkResponse;
+use crate::distributed::protocol::RpcLane;
 use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::pull_stream::ShuffleChunkFetcher;
 use crate::distributed::result_stream;
 
 /// Shared bearer token used to authenticate each fresh direct worker connection.
@@ -169,19 +173,26 @@ fn authenticate_stream(
 #[derive(Clone, Default)]
 pub(super) struct ConnectionScope {
     credit: Option<u64>,
+    lane: RpcLane,
     auth: Option<RpcAuthToken>,
 }
 
 impl ConnectionScope {
     pub(super) fn current(credit: Option<u64>) -> Self {
+        Self::current_lane(credit, RpcLane::Control)
+    }
+
+    pub(super) fn current_lane(credit: Option<u64>, lane: RpcLane) -> Self {
         Self {
             credit,
+            lane,
             auth: RPC_AUTH.with(|auth| auth.borrow().clone()),
         }
     }
 
     pub(super) fn matches(&self, other: &Self) -> bool {
         self.credit == other.credit
+            && self.lane == other.lane
             && self.auth.as_ref().map(|auth| auth.fingerprint)
                 == other.auth.as_ref().map(|auth| auth.fingerprint)
             && self.auth == other.auth
@@ -232,7 +243,10 @@ pub(super) fn retain_idle<T>(
     conn: T,
 ) -> bool {
     idle.retain(|(_, _, since, _)| now.saturating_duration_since(*since) < IDLE_CONNECTION_TTL);
-    let same_peer = idle.iter().filter(|entry| entry.0 == addr).count();
+    let same_peer = idle
+        .iter()
+        .filter(|entry| entry.0 == addr && entry.1.lane == scope.lane)
+        .count();
     // A return below either cap needs no census of the other endpoints.
     let wide = same_peer >= 4
         && idle.len() >= 32
@@ -244,21 +258,20 @@ pub(super) fn retain_idle<T>(
             > 32;
     let cap = if wide { 4 } else { MAX_IDLE_PER_PEER };
     if same_peer >= cap {
-        // Retire excess sockets as a formerly small cluster grows. Keep a
-        // socket for a new scope even if the peer was full of another scope.
+        // Retire excess sockets within the same (peer, lane) so bulk data sockets can
+        // never evict or starve control-plane keep-alive connections.
         let mut excess = same_peer - cap;
         idle.retain(|entry| {
-            if entry.0 == addr && excess != 0 {
+            if entry.0 == addr && entry.1.lane == scope.lane && excess != 0 {
                 excess -= 1;
                 false
             } else {
                 true
             }
         });
-        if let Some(i) = idle
-            .iter()
-            .position(|entry| entry.0 == addr && !entry.1.matches(&scope))
-        {
+        if let Some(i) = idle.iter().position(|entry| {
+            entry.0 == addr && entry.1.lane == scope.lane && !entry.1.matches(&scope)
+        }) {
             idle.remove(i);
         } else {
             return false;
@@ -266,7 +279,15 @@ pub(super) fn retain_idle<T>(
     } else if idle.len() >= 16 {
         let limit = max_idle_connections();
         while idle.len() >= limit {
-            idle.remove(0);
+            // Prefer evicting non-control sockets before ever touching a control socket.
+            if let Some(pos) = idle
+                .iter()
+                .position(|entry| entry.1.lane != RpcLane::Control)
+            {
+                idle.remove(pos);
+            } else {
+                idle.remove(0);
+            }
         }
     }
     idle.push((addr.to_owned(), scope, now, conn));
@@ -385,6 +406,29 @@ impl ConnectionPool {
         let mut timeouts = TimeoutCache::default();
         if let Some(token) = &scope.auth {
             authenticate_stream(&mut stream, &mut timeouts, token, deadline)?;
+        }
+        if scope.lane == RpcLane::Data {
+            timeouts.write_frame(&mut stream, &WireMessage::OpenDataChannel)?;
+            match timeouts.read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)? {
+                WireMessage::OpenDataChannelAck => {}
+                WireMessage::Error {
+                    code,
+                    message,
+                    report,
+                } => {
+                    let mut err = DistributedError::new(
+                        code,
+                        format!("Worker {addr} rejected data channel: {message}"),
+                    );
+                    if let Some(rep) = report {
+                        err = err.with_report(*rep);
+                    }
+                    exn::bail!(err);
+                }
+                _ => exn::bail!(DistributedError::transport(format!(
+                    "Worker {addr}: unexpected response to OpenDataChannel"
+                ))),
+            }
         }
         Ok(PooledStream { stream, timeouts })
     }
@@ -608,7 +652,7 @@ fn exchange_payload_typed_timed(
     payload: &[u8],
     timeout: Duration,
     write_timeout: Duration,
-    credit_scope: Option<u64>,
+    scope: ConnectionScope,
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
@@ -620,7 +664,6 @@ fn exchange_payload_typed_timed(
         return session.call_rpc(addr, payload, timeout, output, receive_pool);
     }
     // Never replay a partially written request. A checkout error precedes every byte.
-    let scope = ConnectionScope::current(credit_scope);
     // One deadline bounds writing the request and reading its reply. Each frame of a
     // result stream gets its own timeout instead.
     let now = Instant::now();
@@ -981,6 +1024,77 @@ pub fn send_rpc(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage, Distr
     send_rpc_typed(addr, msg)
 }
 
+/// Sends a control-plane RPC strictly on `RpcLane::Control` (heartbeats, cancel/clear, leases).
+pub fn send_control_rpc(
+    addr: &str,
+    msg: &WireMessage,
+) -> exn::Result<WireMessage, DistributedError> {
+    if msg.lane() != RpcLane::Control {
+        exn::bail!(DistributedError::internal(
+            "send_control_rpc requires a Control-lane WireMessage"
+        ));
+    }
+    send_scoped_rpc_typed(addr, msg, FRAME_TIMEOUT, None)
+}
+
+/// Sends a pull-shuffle data RPC strictly on the isolated `RpcLane::Data` channel.
+pub fn send_data_rpc(
+    addr: &str,
+    msg: &WireMessage,
+    receive_pool: Option<&Arc<crate::MemoryPool>>,
+) -> exn::Result<WireMessage, DistributedError> {
+    if msg.lane() != RpcLane::Data {
+        exn::bail!(DistributedError::internal(
+            "send_data_rpc requires a Data-lane WireMessage"
+        ));
+    }
+    send_scoped_rpc_typed_timed(
+        addr,
+        msg,
+        TRANSFER_TIMEOUT,
+        FRAME_TIMEOUT,
+        None,
+        receive_pool,
+    )
+    .map(|(reply, _)| reply)
+}
+
+/// TCP `RpcLane::Data` fetcher for [`crate::distributed::pull_stream::PullShuffleStream`].
+pub struct DataLaneShuffleFetcher {
+    auth: Option<RpcAuthToken>,
+    receive_pool: Option<Arc<crate::MemoryPool>>,
+}
+
+impl DataLaneShuffleFetcher {
+    /// Creates a fetcher sending `FetchShuffleChunk` requests over isolated data-plane sockets.
+    pub fn new(
+        auth: Option<RpcAuthToken>,
+        receive_pool: Option<Arc<crate::MemoryPool>>,
+    ) -> Arc<Self> {
+        Arc::new(Self { auth, receive_pool })
+    }
+}
+
+impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
+    fn fetch_remote(
+        &self,
+        addr: &str,
+        req: FetchChunkRequest,
+    ) -> exn::Result<FetchChunkResponse, crate::error::ExecError> {
+        let _auth = RpcAuthScope::enter(self.auth.as_ref());
+        let msg = WireMessage::FetchShuffleChunk { req };
+        let reply = send_data_rpc(addr, &msg, self.receive_pool.as_ref())
+            .map_err(crate::error::ExecError::from_distributed)?;
+        match reply {
+            WireMessage::FetchShuffleChunkReply { resp } => Ok(resp),
+            other => Err(crate::error::ExecError::internal(format!(
+                "Worker {addr}: unexpected pull shuffle reply {other:?}"
+            ))
+            .into()),
+        }
+    }
+}
+
 pub(in super::super) fn send_scan_charge(
     endpoint: &ScanCreditEndpoint,
     msg: &WireMessage,
@@ -1018,7 +1132,7 @@ pub(in super::super) fn send_result_stage(
         &msg.encode(),
         STAGE_TIMEOUT,
         FRAME_TIMEOUT,
-        None,
+        ConnectionScope::current_lane(None, msg.lane()),
         Some(ResultReceiver {
             sink: output,
             pool,
@@ -1059,7 +1173,7 @@ fn send_scoped_rpc_typed_timed(
         &msg.encode(),
         timeout,
         write_timeout,
-        credit_scope,
+        ConnectionScope::current_lane(credit_scope, msg.lane()),
         None,
         receive_pool,
     )?;

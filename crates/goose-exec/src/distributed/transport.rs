@@ -16,6 +16,7 @@
 //! and worker listener queues for distributed execution.
 
 mod client;
+pub(crate) mod data_server;
 mod framing;
 mod listener;
 pub(crate) mod mux;
@@ -74,6 +75,7 @@ const INITIAL_FRAME_MAX_WAIT: Duration = Duration::from_secs(5);
 const PUSH_SHUFFLE_HEADER_BYTES: usize = 1 + 8 + 8 + 2 + 4;
 
 pub(crate) use client::ConnectionPool;
+pub use client::DataLaneShuffleFetcher;
 pub use client::RpcAuthScope;
 pub use client::RpcAuthToken;
 pub(super) use client::RpcTiming;
@@ -83,6 +85,8 @@ pub(crate) use client::push_chunk_blocking;
 pub(crate) use client::push_chunk_vectored;
 pub(super) use client::read_static_progress;
 pub(super) use client::restore_exchange_chunks;
+pub use client::send_control_rpc;
+pub use client::send_data_rpc;
 pub(super) use client::send_result_stage;
 pub use client::send_rpc;
 pub use client::send_rpc_typed;
@@ -108,7 +112,9 @@ pub(crate) use listener::TransferScopes;
 #[cfg(test)]
 pub(crate) use listener::start_listener;
 pub(crate) use listener::start_listener_with_auth;
+#[cfg(test)]
 pub(crate) use listener::start_stage_listener;
+pub(crate) use listener::start_stage_listener_with_data;
 pub use tunnel::TUNNEL_ADDR_PREFIX;
 pub use tunnel::TUNNEL_COORDINATOR_ADDR;
 pub use tunnel::TUNNEL_FRAME_CONTROL;

@@ -40,6 +40,7 @@ use super::MAX_QUEUED_STAGES;
 use super::MAX_SPLIT_FRAME_BYTES;
 use super::TRANSFER_TIMEOUT;
 use super::client::RpcAuthToken;
+use super::data_server;
 use super::framing::*;
 use super::mux;
 use super::reactor::IdleReturn;
@@ -195,6 +196,7 @@ struct ListenerQueues {
 /// so inbound `PushShuffleChunk` / `CancelJob` / `Ping` leaf RPCs can never deadlock behind them.
 struct ListenerPolicy {
     mux: Option<Arc<mux::MuxServer>>,
+    data_server: Option<Arc<data_server::DataFetchServer>>,
     max_frame: usize,
     timeout: Duration,
     auth: Option<RpcAuthToken>,
@@ -325,6 +327,20 @@ fn serve_connection(
         }
         return;
     }
+    if matches!(msg, WireMessage::OpenDataChannel) {
+        if let Some(data_server) = &policy.data_server {
+            data_server.accept(stream, shutdown.clone());
+        } else {
+            let _ = timeouts.write_frame(
+                &mut stream,
+                &WireMessage::error(
+                    goose_ir::ErrorCode::Internal,
+                    "Data fetch channel is not enabled on this listener",
+                ),
+            );
+        }
+        return;
+    }
     if let Some(queues) = work_queues
         && (msg.is_blocking_stage_message() || msg.drains_job() || msg.transfers_shuffle())
     {
@@ -438,6 +454,32 @@ pub(crate) fn start_stage_listener(
     scopes: Option<TransferScopes>,
     respond: impl Fn(WireMessage, Option<TcpStream>) -> WireMessage + Send + Sync + 'static,
 ) -> io::Result<JoinHandle<()>> {
+    start_stage_listener_with_data(
+        listener,
+        shutdown,
+        credit_server,
+        auth,
+        mux,
+        scopes,
+        None,
+        respond,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transitional listener entry until legacy mux is removed"
+)]
+pub(crate) fn start_stage_listener_with_data(
+    listener: TcpListener,
+    shutdown: Arc<AtomicBool>,
+    credit_server: bool,
+    auth: Option<RpcAuthToken>,
+    mux: Option<Arc<mux::MuxServer>>,
+    scopes: Option<TransferScopes>,
+    data_server: Option<Arc<data_server::DataFetchServer>>,
+    respond: impl Fn(WireMessage, Option<TcpStream>) -> WireMessage + Send + Sync + 'static,
+) -> io::Result<JoinHandle<()>> {
     listener.set_nonblocking(true)?;
     let (idle_return, mut idle_rx) = IdleReturn::channel(MAX_QUEUED_CONNECTIONS)?;
     let respond = Arc::new(respond);
@@ -454,6 +496,7 @@ pub(crate) fn start_stage_listener(
     };
     let policy = Arc::new(ListenerPolicy {
         mux,
+        data_server,
         max_frame: limit,
         timeout,
         auth,
@@ -708,6 +751,9 @@ pub(crate) fn start_stage_listener(
             }
             if let Some(mux) = &policy.mux {
                 mux.close();
+            }
+            if let Some(data_server) = &policy.data_server {
+                data_server.close();
             }
         })
 }
