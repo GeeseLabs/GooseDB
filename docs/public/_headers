@@ -3,8 +3,12 @@
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: DENY
 
-/assets/*
-  Cache-Control: public, max-age=31536000, immutable
+# Do NOT attach `Cache-Control: ... immutable` to `/assets/*` here.
+# Cloudflare Workers Static Assets applies `_headers` rules solely by URL path,
+# including to HTTP 404 responses; a 1-year `immutable` header on `/assets/*`
+# poisons Cloudflare edge and browser caches whenever a hashed chunk 404s during
+# a deploy window. Cloudflare's default `public, max-age=0, must-revalidate`
+# with strong ETags requires revalidation instead of pinning 404s for a year.
 
 /feed.xml
   Content-Type: application/rss+xml; charset=utf-8
