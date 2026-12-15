@@ -18,9 +18,10 @@ pub(crate) use expr::*;
 pub(crate) use query::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ExplainOptions {
-    pub(crate) analyze: bool,
-    pub(crate) verbose: bool,
+pub struct ExplainOptions {
+    pub analyze: bool,
+    pub verbose: bool,
+    pub format: crate::ExplainFormat,
 }
 
 #[derive(Debug)]

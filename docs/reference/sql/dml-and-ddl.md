@@ -35,7 +35,7 @@ COPY orders FROM './custom/batch.bcol' (FORMAT bcol);
 - `COPY ... TO` defaults to `MODE OVERWRITE` and infers the output format from `.goose`, `.jsonl` / `.ndjson`, or `.csv`, falling back to `Parquet`. `COPY ... FROM` invokes a registered custom format plugin (use `INSERT INTO ... SELECT * FROM read_<fmt>(...)` for built-in formats).
 - Target the enclosing table when writing Hive partitions or Iceberg data. All `COPY` modes reject writes inside these datasets. Every remote write requires access to check each ancestor for Iceberg metadata.
 - Parquet, CSV and JSONL directory overwrites check the format and ownership of every entry, including hidden files and directories. Discovery skips names beginning with a dot or underscore. Choose partition column names without these prefixes.
-- `EXPLAIN [ANALYZE] [VERBOSE]` accepts `INSERT`, `COPY`, and `CREATE TABLE ... AS` (rejected for column-only `CREATE TABLE` or sample loads). Executing a data sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
+- `EXPLAIN [ANALYZE] [VERBOSE] [FORMAT {TEXT | JSON}]` accepts `INSERT`, `COPY`, and `CREATE TABLE ... AS` (rejected for column-only `CREATE TABLE` or sample loads). Executing a data sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
 
 ## Storage & Sink Options
 

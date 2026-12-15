@@ -777,6 +777,7 @@ fn test_bind_cte_explain_analyze() {
         plan,
         analyze,
         verbose,
+        ..
     } = stmt
     else {
         panic!("Expected Explain")

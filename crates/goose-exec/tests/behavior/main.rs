@@ -15,3 +15,19 @@
 mod narrow_types;
 #[path = "../common/rows.rs"]
 mod rows;
+
+#[test]
+fn text_profile_preserves_recorded_cte_ids() {
+    let profile = goose_exec::ExecutionProfile {
+        root: Some(goose_exec::ExecutionProfileNode {
+            kind: goose_exec::ProfileOperatorKind::MaterializeCte { id: Some(73) },
+            operator: "MaterializeCte 73".into(),
+            metrics: Default::default(),
+            rf_meta: Default::default(),
+            children: vec![],
+        }),
+        ..Default::default()
+    };
+    let text = goose_exec::CardinalityProfile::default().format_tree(&profile, false);
+    assert!(text.contains("[1] MaterializeCte 73\n"), "{text}");
+}

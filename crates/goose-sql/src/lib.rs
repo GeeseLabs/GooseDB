@@ -44,6 +44,7 @@ pub use binder::validate_sql_syntax;
 pub use error::SqlError;
 pub use goose_function::FuncRegistry;
 pub use goose_function::temporal::parse_timestamp_literal;
+pub use goose_ir::display::ExplainFormat;
 pub use parameters::BoundSql;
 pub use parameters::bind_named_literals;
 pub use parameters::bind_named_literals_mapped;
@@ -54,6 +55,7 @@ pub use split::split_sql_statement_ranges;
 pub use split::split_sql_statements;
 pub use split::strip_leading_sql_comments;
 pub use syntax::SourceSpan;
+pub use syntax::ast::ExplainOptions;
 
 pub fn sql_to_plan(
     sql: &str,

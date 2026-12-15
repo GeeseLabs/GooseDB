@@ -20,6 +20,17 @@ EXPLAIN ANALYZE VERBOSE CALL tpch(9);
 - **`EXPLAIN ANALYZE`** prints a numbered physical operator tree with input and output row counts, accumulated operator wall time across worker threads, and planner cardinality estimates.
 - **`EXPLAIN ANALYZE VERBOSE`** adds cardinality estimate provenance, certified upper bounds alongside point estimates, join search components, and local scan CPU sampling (`sampled_source_cpu_ms` vs. `sampled_source_wall_ms`).
 
+### Choosing an output format
+
+`FORMAT TEXT` is the default. Use `FORMAT JSON` to return one row with a single UTF-8 column named `plan`. The CLI prints the document directly.
+
+```sql
+EXPLAIN FORMAT JSON SELECT 1;
+EXPLAIN ANALYZE FORMAT JSON SELECT 1;
+```
+
+The `Explain` root groups the optimized logical and physical plans. With `ANALYZE`, the `Execution Profile` root reports query totals and contains the observed operators. Each node has an `operator` name, an ordered `attributes` object and a `children` array. Measured nodes also have a `metrics` object. Attribute and metric values are strings.
+
 ## 2. Offline HTML Operator Profiles (`goose sql --profile`)
 
 Export a self-contained offline HTML operator tree from any local or remote `goose sql` execution:

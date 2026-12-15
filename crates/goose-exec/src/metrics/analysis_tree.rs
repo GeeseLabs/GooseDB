@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Terminal layout for an observed plan and its optimizer estimates.
+//! Assemble observed operators, optimizer estimates and execution counters.
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use goose_ir::display::TreePrefix;
+use goose_ir::display::CteLabels;
+use goose_ir::display::ExplainNode;
 use goose_ir::stats::Estimate;
 use goose_ir::timeline::OperatorCost;
 use goose_vector::source::PlannedFilePruning;
@@ -36,40 +37,6 @@ pub(super) type Estimates<'a> = HashMap<
         Option<PlannedFilePruning>,
     ),
 >;
-
-fn count(n: u64) -> String {
-    let digits = n.to_string();
-    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.char_indices() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(c);
-    }
-    result
-}
-
-fn short(n: f64) -> String {
-    for (unit, suffix) in [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")] {
-        if n >= unit {
-            return format!("{:.2}{suffix}", n / unit);
-        }
-    }
-    format!("{n:.2}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_owned()
-}
-
-fn bytes(n: u64) -> String {
-    if n < 1024 {
-        format!("{n} B")
-    } else if n < 1024 * 1024 {
-        format!("{:.1} KiB", n as f64 / 1024.)
-    } else {
-        format!("{:.1} MiB", n as f64 / (1024. * 1024.))
-    }
-}
 
 fn local_cost(
     metrics: &MetricsSnapshot,
@@ -96,21 +63,21 @@ fn local_cost(
     Some(sum)
 }
 
-pub(super) fn render(
+pub(super) fn build(
     profile: &ExecutionProfile,
     estimates: &Estimates<'_>,
     verbose: bool,
     scans: &mut HashMap<String, Option<usize>>,
-) -> String {
-    let mut out = format!(
-        "Execution Profile   elapsed {:.3} ms   peak reserved {}   spilled {}\n",
-        profile.total_wall_ns as f64 / 1e6,
-        bytes(profile.peak_memory_bytes),
-        bytes(profile.aggregate_spilled_bytes())
+    labels: Option<CteLabels>,
+) -> ExplainNode {
+    let mut result = ExplainNode::new("Execution Profile");
+    result.metric(
+        "elapsed_ms",
+        format!("{:.3}", profile.total_wall_ns as f64 / 1e6),
     );
-    out.push_str(
-        "Timing is summed per operator across threads. A dash marks an unmeasured field.\n",
-    );
+    result.metric("peak_reserved_bytes", profile.peak_memory_bytes);
+    result.metric("spilled_bytes", profile.aggregate_spilled_bytes());
+    let mut out = String::new();
     if let Some(shuffle) = &profile.shuffle {
         if shuffle.prior_attempt_missing {
             out.push_str("Shuffle CPU incomplete: an earlier query attempt was discarded.\n");
@@ -131,6 +98,10 @@ pub(super) fn render(
         )
         .unwrap();
     }
+    if !out.is_empty() {
+        result = result.attr("shuffle_warnings", &out);
+        out.clear();
+    }
     if let Some(root) = &profile.root {
         let mut tree = Tree {
             profile,
@@ -139,9 +110,9 @@ pub(super) fn render(
             next_id: 1,
             scans,
             stages: HashSet::new(),
-            out: &mut out,
+            labels,
         };
-        tree.node(root, TreePrefix::default());
+        result.children.push(tree.node(root));
     }
     if let Some(tails) = &profile.task_tails {
         for (id, stage) in &tails.stages {
@@ -170,8 +141,12 @@ pub(super) fn render(
             out.push_str("Task stage detail truncated.\n");
         }
     }
+    if !out.is_empty() {
+        result = result.attr("task_tails", &out);
+        out.clear();
+    }
     profile.format_sink(&mut out);
-    out
+    result.optional("sink_summary", (!out.is_empty()).then_some(out))
 }
 
 struct Tree<'a, 'b> {
@@ -181,24 +156,21 @@ struct Tree<'a, 'b> {
     next_id: usize,
     scans: &'b mut HashMap<String, Option<usize>>,
     stages: HashSet<u64>,
-    out: &'b mut String,
+    labels: Option<CteLabels>,
 }
 
 impl Tree<'_, '_> {
-    fn estimate(&mut self, prefix: &str, estimate: Option<Estimate<f64>>, actual: u64) {
+    fn estimate(&self, result: &mut ExplainNode, estimate: Option<Estimate<f64>>, actual: u64) {
         let Some(e) = estimate.filter(|e| e.point().is_some() || e.certificate().is_some()) else {
-            writeln!(self.out, "{prefix}    estimate unavailable").unwrap();
             return;
         };
         if let Some(point) = e.point() {
             let error = q_error(point, actual as f64);
+            result.metric("estimated", point);
+            result.metric("actual", actual);
+            result.metric("q_error", error);
             if self.verbose {
-                writeln!(
-                    self.out,
-                    "{prefix}    estimated={point} actual={actual} q_error={error}"
-                )
-                .unwrap();
-                writeln!(self.out, "{prefix}    source={}", e.source()).unwrap();
+                result.metric("source", e.source());
             } else {
                 let basis = match e {
                     Estimate::Exact { .. } => "exact",
@@ -206,40 +178,22 @@ impl Tree<'_, '_> {
                     _ if e.source().uses_default() => "model with defaults",
                     _ => "model",
                 };
-                writeln!(
-                    self.out,
-                    "{prefix}    estimated={} actual={} q_error={} ({basis})",
-                    short(point),
-                    count(actual),
-                    short(error)
-                )
-                .unwrap();
+                result.metric("basis", basis);
             }
         } else {
-            writeln!(self.out, "{prefix}    actual={actual}").unwrap();
+            result.metric("actual", actual);
         }
         if let Some((limit, source)) = e.certificate() {
-            let within = u128::from(actual) <= limit as u128;
+            result.metric("bound", limit);
+            result.metric("within_bound", u128::from(actual) <= limit as u128);
             if self.verbose {
-                writeln!(
-                    self.out,
-                    "{prefix}    bound={limit} within_bound={within} bound_source={source}"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    self.out,
-                    "{prefix}    upper bound {} ({})",
-                    short(limit),
-                    if within { "satisfied" } else { "violated" }
-                )
-                .unwrap();
+                result.metric("bound_source", source);
             }
         }
     }
 
     #[stacksafe::stacksafe]
-    fn node(&mut self, node: &ExecutionProfileNode, pad: TreePrefix) {
+    fn node(&mut self, node: &ExecutionProfileNode) -> ExplainNode {
         let m = &node.metrics;
         let id = self.next_id;
         self.next_id += 1;
@@ -254,111 +208,81 @@ impl Tree<'_, '_> {
             .get(&std::ptr::from_ref(node))
             .copied()
             .unwrap_or_default();
-        let heading = format!("{pad}[{id}] {}", node.operator);
-        let prefix = pad.continuation();
-        match detail {
-            Some(pred) if heading.chars().count() + pred.chars().count() + 3 <= 120 => {
-                writeln!(self.out, "{heading} · {pred}").unwrap();
+        let mut result = match (&self.labels, &node.kind) {
+            (Some(labels), ProfileOperatorKind::CteScan { id: Some(cte) }) => {
+                ExplainNode::new("CteScan").attr("cte", labels.label(*cte))
             }
-            Some(pred) => writeln!(self.out, "{heading}\n{prefix}    {pred}").unwrap(),
-            None => writeln!(self.out, "{heading}").unwrap(),
+            (Some(labels), ProfileOperatorKind::MaterializeCte { id: Some(cte) }) => {
+                ExplainNode::new("MaterializeCte").attr("cte", labels.label(*cte))
+            }
+            _ => ExplainNode::new(&node.operator),
         }
-        writeln!(
-            self.out,
-            "{prefix}    rows in {}   out {}   operator wall {:.3} ms",
-            count(m.rows_in),
-            count(m.rows_out),
-            m.wall_time_ns as f64 / 1e6
-        )
-        .unwrap();
+        .attr("id", id)
+        .optional("detail", detail);
+        result.metric("rows_in", m.rows_in);
+        result.metric("rows_out", m.rows_out);
+        result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
         if let Some(cost) = local_cost(m, goose_ir::timeline::operator_cost) {
             let rows = if node.children.is_empty() {
                 m.rows_out
             } else {
                 m.rows_in
             };
-            let cpu = cost
-                .self_cpu_ns
-                .map_or_else(|| "—".into(), |ns| format!("{:.3} ms", ns as f64 / 1e6));
-            let per_row = cost.self_cpu_ns.filter(|_| rows > 0).map_or_else(
-                || "—".into(),
-                |ns| format!("{:.2} ns", ns as f64 / rows as f64),
-            );
-            write!(self.out, "{prefix}    self CPU {cpu}   CPU/row {per_row}").unwrap();
-            if cost.waits_ns.is_empty() {
-                self.out.push_str("   wait 0 ms\n");
-            } else {
-                self.out.push('\n');
-                for (reason, ns) in cost.waits_ns {
-                    writeln!(
-                        self.out,
-                        "{prefix}    wait {reason} {:.3} ms",
-                        ns as f64 / 1e6
-                    )
-                    .unwrap();
+            if let Some(ns) = cost.self_cpu_ns {
+                result.metric("self_cpu_ms", format!("{:.3}", ns as f64 / 1e6));
+                if rows > 0 {
+                    result.metric("cpu_per_row_ns", format!("{:.2}", ns as f64 / rows as f64));
                 }
             }
-        } else {
-            writeln!(self.out, "{prefix}    self CPU —   CPU/row —   wait —").unwrap();
+            if cost.waits_ns.is_empty() {
+                result.metric("wait_ms", 0);
+            }
+            for (reason, ns) in cost.waits_ns {
+                result.metric(
+                    &format!("wait_{reason}_ms"),
+                    format!("{:.3}", ns as f64 / 1e6),
+                );
+            }
         }
         if let Some(t) = &m.output_schedule {
-            writeln!(self.out, "{prefix}    {t}").unwrap();
+            result.metric("output_schedule", t);
         }
         if m.bytes_scanned != 0
             || m.morsels_processed != 0
             || m.spill_files != 0
             || m.spilled_bytes != 0
         {
-            writeln!(
-                self.out,
-                "{prefix}    planned_bytes {}   morsels {}   spilled={} files={}",
-                bytes(m.bytes_scanned),
-                count(m.morsels_processed),
-                bytes(m.spilled_bytes),
-                count(m.spill_files)
-            )
-            .unwrap();
+            result.metric("planned_bytes", m.bytes_scanned);
+            result.metric("morsels", m.morsels_processed);
+            result.metric("spilled_bytes", m.spilled_bytes);
+            result.metric("spill_files", m.spill_files);
         }
         if matches!(node.kind, ProfileOperatorKind::Scan { .. }) {
-            write!(self.out, "{prefix}    ").unwrap();
             if let Some(files) = planned {
-                write!(
-                    self.out,
-                    "planned_pruned_files={}/{}   ",
-                    files.pruned_files, files.total_files
-                )
-                .unwrap();
+                result.metric(
+                    "planned_pruned_files",
+                    format!("{}/{}", files.pruned_files, files.total_files),
+                );
             }
             if m.file_counts_incomplete {
-                self.out.push_str("executed_pruned_files=unknown");
+                result.metric("executed_pruned_files", "unknown");
             } else {
-                write!(self.out, "executed_pruned_files={}", m.pruned_files).unwrap();
+                result.metric("executed_pruned_files", m.pruned_files);
             }
-            writeln!(
-                self.out,
-                "   executed_pruned_row_groups={}",
-                m.pruned_row_groups
-            )
-            .unwrap();
+            result.metric("executed_pruned_row_groups", m.pruned_row_groups);
         }
         if self.verbose {
-            writeln!(
-                self.out,
-                "{prefix}    batches in {}   out {}",
-                count(m.batches_in),
-                count(m.batches_out)
-            )
-            .unwrap();
+            result.metric("batches_in", m.batches_in);
+            result.metric("batches_out", m.batches_out);
         }
         if m.scan_timing.recorded() {
-            let summary = m.scan_timing.summary();
-            for line in summary.split(", ").collect::<Vec<_>>().chunks(2) {
-                writeln!(self.out, "{prefix}    {}", line.join("   ")).unwrap();
+            for (key, value) in m.scan_timing.fields() {
+                result.metric(key, value);
             }
         }
-        self.estimate(&prefix, estimate, m.rows_out);
+        self.estimate(&mut result, estimate, m.rows_out);
         if let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
-            self.exchange(exchange_id, &prefix, true);
+            self.exchange(exchange_id, &mut result, true);
         }
         let stage = match node.kind {
             ProfileOperatorKind::ExchangeSource { exchange_id }
@@ -368,26 +292,23 @@ impl Tree<'_, '_> {
             }
             _ => None,
         };
-        let n = node.children.len() + usize::from(stage.is_some());
-        for (i, child) in node.children.iter().chain(stage).enumerate() {
-            let child_pad = pad.child(i + 1 == n);
-            if i == node.children.len()
-                && self.profile.shuffle.is_some()
+        result.children = node.children.iter().map(|child| self.node(child)).collect();
+        if let Some(stage) = stage {
+            let mut child = self.node(stage);
+            if self.profile.shuffle.is_some()
                 && let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind
             {
-                writeln!(
-                    self.out,
-                    "{child_pad}ShuffleExchange (exchange {exchange_id})"
-                )
-                .unwrap();
-                self.exchange(exchange_id, &child_pad.continuation(), false);
-                self.node(child, child_pad.child(true));
-                continue;
+                let mut exchange =
+                    ExplainNode::new("ShuffleExchange").attr("exchange", exchange_id);
+                self.exchange(exchange_id, &mut exchange, false);
+                child = exchange.child(child);
             }
-            self.node(child, child_pad);
+            result.children.push(child);
         }
+        result
     }
-    fn exchange(&mut self, id: u64, prefix: &str, receiver: bool) {
+
+    fn exchange(&self, id: u64, node: &mut ExplainNode, receiver: bool) {
         let Some(profile) = &self.profile.shuffle else {
             return;
         };
@@ -401,17 +322,14 @@ impl Tree<'_, '_> {
             }
             let label =
                 |worker: Option<u32>| worker.map_or_else(|| "shared".to_owned(), |n| n.to_string());
-            write!(
-                self.out,
-                "{prefix}    exchange {id} worker {} → {}",
+            let edge = format!(
+                "exchange {id} worker {} → {}",
                 label(edge.sender),
                 label(edge.receiver)
-            )
-            .unwrap();
+            );
             for (metric, value) in values {
-                write!(self.out, " {}={value}", metric.label()).unwrap();
+                node.metric(&format!("{edge} {}", metric.label()), value);
             }
-            writeln!(self.out).unwrap();
         }
     }
 }
@@ -443,7 +361,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let text = render(&profile, &Default::default(), false, &mut HashMap::new());
+        let text = build(
+            &profile,
+            &Default::default(),
+            false,
+            &mut HashMap::new(),
+            None,
+        )
+        .render(goose_ir::display::ExplainFormat::Text);
         assert!(
             text.contains("executed_pruned_files=unknown   executed_pruned_row_groups=2"),
             "{text}"

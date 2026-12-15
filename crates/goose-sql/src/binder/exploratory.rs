@@ -96,6 +96,7 @@ impl DynamicPivot {
                 plan,
                 analyze: opts.analyze,
                 verbose: opts.verbose,
+                format: opts.format,
             },
             None => SqlStatement::Query(plan),
         })

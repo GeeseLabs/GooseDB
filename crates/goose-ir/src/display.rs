@@ -34,36 +34,51 @@ use crate::plan::SortExpr;
 use crate::types::DataType;
 use crate::types::Schema;
 
-// Formatting expressions can recursively format a subquery. Its references
-// must use the same labels as the enclosing tree, including outer CTEs.
-thread_local! {
-    static CTE_LABELS: RefCell<Option<HashMap<u64, u64>>> = const { RefCell::new(None) };
+mod explain;
+pub use explain::ExplainFormat;
+pub use explain::ExplainNode;
+
+/// Shared by a plan and any subqueries nested in its expressions.
+/// Standalone expressions retain raw IDs for use as bound expression names.
+pub struct CteLabels(Option<RefCell<HashMap<u64, u64>>>);
+
+impl Default for CteLabels {
+    fn default() -> Self {
+        Self(Some(RefCell::default()))
+    }
 }
 
-/// Share presentation labels for the duration of a synchronous plan render.
-pub fn with_cte_labels<T>(render: impl FnOnce() -> T) -> T {
-    if CTE_LABELS.with_borrow(Option::is_some) {
-        return render();
+impl CteLabels {
+    pub(crate) fn raw() -> Self {
+        Self(None)
     }
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            CTE_LABELS.set(None);
-        }
-    }
-    CTE_LABELS.set(Some(HashMap::new()));
-    let _reset = Reset;
-    render()
-}
 
-/// Number CTEs by first appearance in a displayed tree. Outside a tree
-/// render, expression names retain the bound ID used to distinguish subqueries.
-pub fn cte_label(id: u64) -> u64 {
-    CTE_LABELS.with_borrow_mut(|labels| {
-        let Some(labels) = labels else { return id };
+    pub fn label(&self, id: u64) -> u64 {
+        let Some(labels) = &self.0 else { return id };
+        let mut labels = labels.borrow_mut();
         let next = labels.len() as u64 + 1;
         *labels.entry(id).or_insert(next)
-    })
+    }
+
+    pub(crate) fn expr<'a>(&'a self, expr: &'a Expr) -> impl fmt::Display + 'a {
+        fmt::from_fn(move |f| expr.fmt_with_labels(f, self))
+    }
+
+    pub(crate) fn list(&self, exprs: &[Expr]) -> String {
+        exprs
+            .iter()
+            .map(|e| self.expr(e).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub(crate) fn sort(&self, exprs: &[SortExpr]) -> String {
+        exprs
+            .iter()
+            .map(|e| e.display_with_labels(self).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl fmt::Display for DataType {
@@ -180,8 +195,14 @@ impl fmt::Display for ScalarFunc {
 }
 
 impl fmt::Display for Expr {
-    #[stacksafe]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_labels(f, &CteLabels::raw())
+    }
+}
+
+impl Expr {
+    #[stacksafe]
+    fn fmt_with_labels(&self, f: &mut fmt::Formatter<'_>, labels: &CteLabels) -> fmt::Result {
         match self {
             Expr::OuterColumn {
                 qualifier,
@@ -196,21 +217,21 @@ impl fmt::Display for Expr {
                     .map(|q| format!("{q}."))
                     .unwrap_or_default()
             ),
-            Expr::Grouping(args) => write!(
-                f,
-                "GROUPING({})",
-                args.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            Expr::Grouping(args) => write!(f, "GROUPING({})", labels.list(args)),
             Expr::WindowFunction(w) => f.write_str(&w.output_name),
-            Expr::ScalarSubquery(p) => write!(f, "scalar({})", p.format_tree().trim()),
+            Expr::ScalarSubquery(p) => write!(
+                f,
+                "scalar({})",
+                p.format_node(labels).render(ExplainFormat::Text).trim()
+            ),
             Expr::Exists { subquery, negated } => write!(
                 f,
                 "{}EXISTS({})",
                 if *negated { "NOT " } else { "" },
-                subquery.format_tree().trim()
+                subquery
+                    .format_node(labels)
+                    .render(ExplainFormat::Text)
+                    .trim()
             ),
             Expr::InSubquery {
                 expr,
@@ -223,8 +244,12 @@ impl fmt::Display for Expr {
                 }
                 write!(
                     f,
-                    "{expr} {comparison} ANY ({})",
-                    subquery.format_tree().trim()
+                    "{} {comparison} ANY ({})",
+                    labels.expr(expr),
+                    subquery
+                        .format_node(labels)
+                        .render(ExplainFormat::Text)
+                        .trim()
                 )?;
                 if *negated {
                     write!(f, ")")?;
@@ -238,9 +263,13 @@ impl fmt::Display for Expr {
                 negated,
             } => write!(
                 f,
-                "{expr} {}IN ({})",
+                "{} {}IN ({})",
+                labels.expr(expr),
                 if *negated { "NOT " } else { "" },
-                subquery.format_tree().trim()
+                subquery
+                    .format_node(labels)
+                    .render(ExplainFormat::Text)
+                    .trim()
             ),
             Expr::Column {
                 qualifier, name, ..
@@ -255,12 +284,16 @@ impl fmt::Display for Expr {
             },
             Expr::BinaryExpr {
                 left, op, right, ..
-            } => write!(f, "({left} {op} {right})"),
-            Expr::UnaryExpr { op, expr, .. } => write!(f, "{op}{expr}"),
-            Expr::Cast { expr, data_type } => write!(f, "CAST({expr} AS {data_type})"),
-            Expr::TryCast { expr, data_type } => write!(f, "TRY_CAST({expr} AS {data_type})"),
-            Expr::Try(expr) => write!(f, "TRY({expr})"),
-            Expr::Alias { expr, name } => write!(f, "{expr} AS {name}"),
+            } => write!(f, "({} {op} {})", labels.expr(left), labels.expr(right)),
+            Expr::UnaryExpr { op, expr, .. } => write!(f, "{op}{}", labels.expr(expr)),
+            Expr::Cast { expr, data_type } => {
+                write!(f, "CAST({} AS {data_type})", labels.expr(expr))
+            }
+            Expr::TryCast { expr, data_type } => {
+                write!(f, "TRY_CAST({} AS {data_type})", labels.expr(expr))
+            }
+            Expr::Try(expr) => write!(f, "TRY({})", labels.expr(expr)),
+            Expr::Alias { expr, name } => write!(f, "{} AS {name}", labels.expr(expr)),
             Expr::Aggregate {
                 func,
                 args,
@@ -272,9 +305,9 @@ impl fmt::Display for Expr {
                 if args.is_empty() {
                     write!(f, "{func}(*)")?
                 } else {
-                    let arg_s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                    let arg_s = labels.list(args);
                     let d = if *distinct { "DISTINCT " } else { "" };
-                    write!(f, "{func}({d}{}", arg_s.join(", "))?;
+                    write!(f, "{func}({d}{}", arg_s)?;
                     if !order_by.is_empty() {
                         write!(f, " ORDER BY ")?;
                         for (i, key) in order_by.iter().enumerate() {
@@ -284,7 +317,7 @@ impl fmt::Display for Expr {
                             write!(
                                 f,
                                 "{} {} NULLS {}",
-                                key.expr,
+                                labels.expr(&key.expr),
                                 if key.asc { "ASC" } else { "DESC" },
                                 if key.nulls_first { "FIRST" } else { "LAST" }
                             )?;
@@ -293,13 +326,13 @@ impl fmt::Display for Expr {
                     write!(f, ")")?
                 }
                 if let Some(predicate) = filter {
-                    write!(f, " FILTER (WHERE {predicate})")?;
+                    write!(f, " FILTER (WHERE {})", labels.expr(predicate))?;
                 }
                 Ok(())
             }
             Expr::ScalarFunction { func, args, .. } => {
-                let arg_s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-                write!(f, "{func}({})", arg_s.join(", "))
+                let arg_s = labels.list(args);
+                write!(f, "{func}({})", arg_s)
             }
             Expr::Case {
                 operand,
@@ -309,18 +342,18 @@ impl fmt::Display for Expr {
             } => {
                 write!(f, "CASE")?;
                 if let Some(op) = operand {
-                    write!(f, " {op}")?;
+                    write!(f, " {}", labels.expr(op))?;
                 }
                 for (w, t) in when_then {
-                    write!(f, " WHEN {w} THEN {t}")?;
+                    write!(f, " WHEN {} THEN {}", labels.expr(w), labels.expr(t))?;
                 }
                 if let Some(el) = else_expr {
-                    write!(f, " ELSE {el}")?;
+                    write!(f, " ELSE {}", labels.expr(el))?;
                 }
                 write!(f, " END")
             }
-            Expr::IsNull(e) => write!(f, "({e} IS NULL)"),
-            Expr::IsNotNull(e) => write!(f, "({e} IS NOT NULL)"),
+            Expr::IsNull(e) => write!(f, "({} IS NULL)", labels.expr(e)),
+            Expr::IsNotNull(e) => write!(f, "({} IS NOT NULL)", labels.expr(e)),
             Expr::Between {
                 expr,
                 negated,
@@ -328,7 +361,13 @@ impl fmt::Display for Expr {
                 high,
             } => {
                 let not_s = if *negated { " NOT" } else { "" };
-                write!(f, "({expr}{not_s} BETWEEN {low} AND {high})")
+                write!(
+                    f,
+                    "({}{not_s} BETWEEN {} AND {})",
+                    labels.expr(expr),
+                    labels.expr(low),
+                    labels.expr(high)
+                )
             }
             Expr::InList {
                 expr,
@@ -336,8 +375,8 @@ impl fmt::Display for Expr {
                 negated,
             } => {
                 let not_s = if *negated { " NOT" } else { "" };
-                let items: Vec<String> = list.iter().map(|e| e.to_string()).collect();
-                write!(f, "({expr}{not_s} IN ({}))", items.join(", "))
+                let items = labels.list(list);
+                write!(f, "({}{not_s} IN ({items}))", labels.expr(expr))
             }
             Expr::Wildcard { qualifier } => match qualifier {
                 Some(q) => write!(f, "{q}.*"),
@@ -379,13 +418,19 @@ impl fmt::Display for JoinType {
 
 impl fmt::Display for SortExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.display_with_labels(&CteLabels::raw()).fmt(f)
+    }
+}
+
+impl SortExpr {
+    fn display_with_labels<'a>(&'a self, labels: &'a CteLabels) -> impl fmt::Display + 'a {
         let dir = if self.asc { "ASC" } else { "DESC" };
         let nulls = if self.nulls_first {
             "NULLS FIRST"
         } else {
             "NULLS LAST"
         };
-        write!(f, "{} {dir} {nulls}", self.expr)
+        fmt::from_fn(move |f| write!(f, "{} {dir} {nulls}", labels.expr(&self.expr)))
     }
 }
 
@@ -475,293 +520,227 @@ impl fmt::Display for TreePrefix {
     }
 }
 
-impl LogicalPlan {
-    pub fn display_tree(&self) -> String {
-        with_cte_labels(|| self.format_tree())
+impl ExplainNode {
+    pub fn scan(operator: &str, spec: &crate::TableScanSpec, labels: &CteLabels) -> Self {
+        let projection = match &spec.projection {
+            Some(idxs) => idxs
+                .iter()
+                .filter_map(|&i| spec.schema.fields.get(i).map(|f| f.name.as_str()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => "*".to_owned(),
+        };
+        Self::new(operator)
+            .attr("table", &spec.table_name)
+            .attr("projection", format!("[{projection}]"))
+            .optional(
+                "filters",
+                (!spec.filters.is_empty()).then(|| format!("[{}]", labels.list(&spec.filters))),
+            )
     }
 
-    fn format_tree(&self) -> String {
-        let mut out = String::new();
-        self.format_node(TreePrefix::default(), &mut out);
-        out
+    pub fn sink_options(self, spec: &crate::SinkSpec) -> Self {
+        self.optional(
+            "partition_by",
+            (!spec.partition_by.is_empty()).then(|| format!("[{}]", spec.partition_by.join(", "))),
+        )
+        .optional("compression", spec.options.compression.as_ref())
+    }
+}
+
+impl LogicalPlan {
+    pub fn display_tree(&self) -> String {
+        self.explain_tree().render(ExplainFormat::Text)
+    }
+
+    pub fn explain_tree(&self) -> ExplainNode {
+        self.format_node(&CteLabels::default())
     }
 
     #[stacksafe]
-    fn format_node(&self, pad: TreePrefix, out: &mut String) {
-        match self {
-            LogicalPlan::TableScan(spec) => {
-                let proj = match &spec.projection {
-                    Some(idxs) => {
-                        let names: Vec<&str> = idxs
-                            .iter()
-                            .filter_map(|&i| spec.schema.fields.get(i).map(|f| f.name.as_str()))
-                            .collect();
-                        format!("projection=[{}]", names.join(", "))
-                    }
-                    None => "projection=[*]".to_string(),
-                };
-                let flts = if spec.filters.is_empty() {
-                    String::new()
-                } else {
-                    let s: Vec<String> = spec.filters.iter().map(|e| e.to_string()).collect();
-                    format!(", filters=[{}]", s.join(", "))
-                };
-                let lim = match spec.limit {
-                    Some(n) => format!(", limit={n}"),
-                    None => String::new(),
-                };
-                out.push_str(&format!(
-                    "{pad}TableScan: {} {proj}{flts}{lim}\n",
-                    spec.table_name
-                ));
+    fn format_node(&self, labels: &CteLabels) -> ExplainNode {
+        let keys = |on: &[(Expr, Expr)]| {
+            let keys = on
+                .iter()
+                .map(|(l, r)| format!("{} = {}", labels.expr(l), labels.expr(r)))
+                .collect::<Vec<_>>();
+            format!("[{}]", keys.join(", "))
+        };
+        let mut node = match self {
+            Self::TableScan(spec) => {
+                ExplainNode::scan("TableScan", spec, labels).optional("limit", spec.limit)
             }
-            LogicalPlan::Filter { input, predicate } => {
-                out.push_str(&format!("{pad}Filter: {predicate}\n"));
-                input.format_node(pad.child(true), out);
+            Self::Filter { predicate, .. } => {
+                ExplainNode::new("Filter").attr("predicate", labels.expr(predicate))
             }
-            LogicalPlan::Project { input, exprs, .. } => {
-                let es: Vec<String> = exprs.iter().map(|e| e.to_string()).collect();
-                out.push_str(&format!("{pad}Project: [{}]\n", es.join(", ")));
-                input.format_node(pad.child(true), out);
+            Self::Project { exprs, .. } => {
+                ExplainNode::new("Project").attr("exprs", format!("[{}]", labels.list(exprs)))
             }
-            LogicalPlan::Aggregate {
-                input,
+            Self::Aggregate {
                 group_exprs,
                 aggr_exprs,
                 ..
-            } => {
-                let gs: Vec<String> = group_exprs.iter().map(|e| e.to_string()).collect();
-                let aggregates: Vec<String> = aggr_exprs.iter().map(|e| e.to_string()).collect();
-                out.push_str(&format!(
-                    "{pad}Aggregate: groupBy=[[{}]], aggr=[[{}]]\n",
-                    gs.join(", "),
-                    aggregates.join(", ")
-                ));
-                input.format_node(pad.child(true), out);
-            }
-            LogicalPlan::Join {
-                left,
-                right,
+            } => ExplainNode::new("Aggregate")
+                .attr("groupBy", format!("[[{}]]", labels.list(group_exprs)))
+                .attr("aggr", format!("[[{}]]", labels.list(aggr_exprs))),
+            Self::Join {
                 join_type,
                 on,
                 filter,
                 ..
-            } => {
-                let ons: Vec<String> = on.iter().map(|(l, r)| format!("{l} = {r}")).collect();
-                let flt = match filter {
-                    Some(e) => format!(", filter={e}"),
-                    None => String::new(),
-                };
-                out.push_str(&format!(
-                    "{pad}Join ({join_type}): on=[{}]{flt}\n",
-                    ons.join(", ")
-                ));
-                left.format_node(pad.child(false), out);
-                right.format_node(pad.child(true), out);
-            }
-            LogicalPlan::AsofJoin {
-                left,
-                right,
+            } => ExplainNode::new("Join")
+                .attr("join_type", join_type)
+                .attr("on", keys(on))
+                .optional("filter", filter.as_ref().map(|e| labels.expr(e))),
+            Self::AsofJoin {
                 join_type,
                 on,
                 left_time,
                 right_time,
                 match_op,
                 ..
-            } => {
-                let ons: Vec<String> = on.iter().map(|(l, r)| format!("{l} = {r}")).collect();
-                out.push_str(&format!(
-                    "{pad}AsofJoin ({join_type:?}): on=[{}], match={left_time} {match_op} {right_time}\n",
-                    ons.join(", ")
-                ));
-                left.format_node(pad.child(false), out);
-                right.format_node(pad.child(true), out);
+            } => ExplainNode::new("AsofJoin")
+                .attr("join_type", format!("{join_type:?}"))
+                .attr("on", keys(on))
+                .attr(
+                    "match",
+                    format!(
+                        "{} {match_op} {}",
+                        labels.expr(left_time),
+                        labels.expr(right_time)
+                    ),
+                ),
+            Self::Sort { exprs, .. } => {
+                ExplainNode::new("Sort").attr("exprs", format!("[{}]", labels.sort(exprs)))
             }
-            LogicalPlan::Sort { input, exprs } => {
-                let es: Vec<String> = exprs.iter().map(|e| e.to_string()).collect();
-                out.push_str(&format!("{pad}Sort: [{}]\n", es.join(", ")));
-                input.format_node(pad.child(true), out);
+            Self::Limit { skip, fetch, .. } => ExplainNode::new("Limit")
+                .attr("skip", skip)
+                .attr("fetch", format!("{fetch:?}")),
+            Self::TopN { exprs, fetch, .. } => ExplainNode::new("TopN")
+                .attr("fetch", fetch)
+                .attr("sort", format!("[{}]", labels.sort(exprs))),
+            Self::Distinct { .. } => ExplainNode::new("Distinct"),
+            Self::SetOperation { op, all, .. } => {
+                ExplainNode::new(format!("{op:?}")).attr("all", all)
             }
-            LogicalPlan::Limit { input, skip, fetch } => {
-                out.push_str(&format!("{pad}Limit: skip={skip}, fetch={fetch:?}\n"));
-                input.format_node(pad.child(true), out);
-            }
-            LogicalPlan::TopN {
-                input,
-                exprs,
-                fetch,
-            } => {
-                let es: Vec<String> = exprs.iter().map(|e| e.to_string()).collect();
-                out.push_str(&format!(
-                    "{pad}TopN: fetch={fetch}, sort=[{}]\n",
-                    es.join(", ")
-                ));
-                input.format_node(pad.child(true), out);
-            }
-            LogicalPlan::Distinct { input } => {
-                out.push_str(&format!("{pad}Distinct\n"));
-                input.format_node(pad.child(true), out);
-            }
-            LogicalPlan::SetOperation {
-                inputs, op, all, ..
-            } => {
-                out.push_str(&format!("{pad}{op:?} (all={all})\n"));
-                for (i, inp) in inputs.iter().enumerate() {
-                    inp.format_node(pad.child(i + 1 == inputs.len()), out);
-                }
-            }
-            LogicalPlan::Union { inputs, all, .. } => {
-                out.push_str(&format!("{pad}Union (all={all})\n"));
-                for (i, inp) in inputs.iter().enumerate() {
-                    inp.format_node(pad.child(i + 1 == inputs.len()), out);
-                }
-            }
-            LogicalPlan::Unnest {
+            Self::Union { all, .. } => ExplainNode::new("Union").attr("all", all),
+            Self::Unnest {
                 outer_on,
-                input,
                 exprs,
                 fields,
+                ..
             } => {
                 let arrays = exprs
                     .iter()
                     .zip(fields)
-                    .map(|(e, f)| format!("{e} AS {}", f.name))
+                    .map(|(e, f)| format!("{} AS {}", labels.expr(e), f.name))
                     .collect::<Vec<_>>();
-                let ord = fields
-                    .get(exprs.len())
-                    .map(|f| format!(" WITH ORDINALITY AS {}", f.name))
-                    .unwrap_or_default();
-                let join = outer_on
-                    .as_ref()
-                    .map(|on| format!(" LEFT ON {on}"))
-                    .unwrap_or_default();
-                out.push_str(&format!("{pad}Unnest: {}{ord}{join}\n", arrays.join(", ")));
-                input.format_node(pad.child(true), out);
+                ExplainNode::new("Unnest")
+                    .attr("exprs", arrays.join(", "))
+                    .optional("ordinality", fields.get(exprs.len()).map(|f| &f.name))
+                    .optional("outer_on", outer_on.as_ref().map(|e| labels.expr(e)))
             }
-            LogicalPlan::Expand {
-                input,
+            Self::Expand {
                 projections,
                 schema,
-            } => {
-                out.push_str(&format!(
-                    "{pad}Expand: {} grouping sets, {schema}\n",
-                    projections.len()
-                ));
-                input.format_node(pad.child(true), out);
-            }
-            LogicalPlan::Window {
-                input,
+                ..
+            } => ExplainNode::new("Expand")
+                .attr("grouping_sets", projections.len())
+                .attr("schema", schema),
+            Self::Window {
                 window_exprs,
                 partition_limit,
                 ..
             } => {
                 let exprs = window_exprs
                     .iter()
-                    .map(|w| format!("{w} AS {}", w.output_name))
+                    .map(|w| {
+                        format!(
+                            "{} AS {}",
+                            fmt::from_fn(|f| w.fmt_with_labels(f, labels)),
+                            w.output_name
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
-                out.push_str(&format!(
-                    "{pad}Window: [{exprs}], partition_limit={partition_limit:?}\n"
-                ));
-                input.format_node(pad.child(true), out);
+                ExplainNode::new("Window")
+                    .attr("exprs", format!("[{exprs}]"))
+                    .attr("partition_limit", format!("{partition_limit:?}"))
             }
-            LogicalPlan::WithCtes { ctes, body } => {
-                out.push_str(&format!("{pad}WithCtes\n"));
-                let child_pad = pad.child(false);
+            Self::WithCtes { ctes, body } => {
+                let mut node = ExplainNode::new("WithCtes");
                 for cte in ctes {
-                    out.push_str(&format!("{child_pad}CTE {}:\n", cte_label(cte.id)));
-                    cte.plan.format_node(child_pad.child(true), out);
+                    node.children.push(
+                        ExplainNode::new("CTE")
+                            .attr("id", labels.label(cte.id))
+                            .child(cte.plan.format_node(labels)),
+                    );
                 }
-                let child_pad = pad.child(true);
-                out.push_str(&format!("{child_pad}Body:\n"));
-                body.format_node(child_pad.child(true), out);
+                return node.child(ExplainNode::new("Body").child(body.format_node(labels)));
             }
-            LogicalPlan::CteRef { id, .. } => {
-                out.push_str(&format!("{pad}CteRef {}\n", cte_label(*id)));
+            Self::CteRef { id, .. } => ExplainNode::new("CteRef").attr("id", labels.label(*id)),
+            Self::SubqueryAlias { alias, .. } => {
+                ExplainNode::new("SubqueryAlias").attr("alias", alias)
             }
-            LogicalPlan::SubqueryAlias { input, alias, .. } => {
-                out.push_str(&format!("{pad}SubqueryAlias: {alias}\n"));
-                input.format_node(pad.child(true), out);
-            }
-            LogicalPlan::Values { rows, schema } => {
-                out.push_str(&format!(
-                    "{pad}Values: {} rows, schema={schema}\n",
-                    rows.len()
-                ));
-            }
-            LogicalPlan::EmptyRelation {
+            Self::Values { rows, schema } => ExplainNode::new("Values")
+                .attr("rows", rows.len())
+                .attr("schema", schema),
+            Self::EmptyRelation {
                 produce_one_row,
                 schema,
-            } => {
-                out.push_str(&format!(
-                    "{pad}EmptyRelation: produce_one_row={produce_one_row}, schema={schema}\n"
-                ));
-            }
-            LogicalPlan::Sink { input, spec } => {
-                let tbl = match &spec.table_name {
-                    Some(t) => format!(", table={t}"),
-                    None => String::new(),
-                };
-                let parts = if spec.partition_by.is_empty() {
-                    String::new()
-                } else {
-                    format!(", partition_by=[{}]", spec.partition_by.join(", "))
-                };
-                let comp = match &spec.options.compression {
-                    Some(c) => format!(", compression={c}"),
-                    None => String::new(),
-                };
-                let encoding = if spec.options.column_options.is_empty() {
-                    String::new()
-                } else {
-                    let entries = spec
-                        .options
-                        .column_options
-                        .iter()
-                        .map(|(name, opts)| {
-                            format!(
-                                "{name}: {}/{}",
-                                opts.encoding.as_deref().unwrap_or("auto"),
-                                opts.compression.as_deref().unwrap_or("default")
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    format!(", col_options={{{}}}", entries.join(", "))
-                };
-                let options = if spec.options.format_options.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        ", format_options={:?}",
-                        spec.options.format_options.keys().collect::<Vec<_>>()
+            } => ExplainNode::new("EmptyRelation")
+                .attr("produce_one_row", produce_one_row)
+                .attr("schema", schema),
+            Self::Sink { spec, .. } => {
+                let options = &spec.options;
+                ExplainNode::new("Sink")
+                    .attr("target", &spec.target_path)
+                    .attr("format", &spec.format)
+                    .attr("mode", spec.write_mode)
+                    .attr("profile", options.profile)
+                    .optional(
+                        "format_version",
+                        (spec.format == SinkFormat::Iceberg)
+                            .then(|| options.effective_iceberg_format_version()),
                     )
-                };
-                let ver = match spec.format {
-                    SinkFormat::Iceberg => {
-                        format!(
-                            ", format_version={}",
-                            spec.options.effective_iceberg_format_version()
-                        )
-                    }
-                    SinkFormat::Parquet
-                    | SinkFormat::Jsonl
-                    | SinkFormat::Csv
-                    | SinkFormat::Goose
-                    | SinkFormat::Memory
-                    | SinkFormat::Custom(_) => String::new(),
-                };
-                out.push_str(&format!(
-                    "{pad}Sink: target='{}', format={}, mode={}, profile={}{ver}{tbl}{parts}{comp}{encoding}{options}\n",
-                    spec.target_path, spec.format, spec.write_mode, spec.options.profile
-                ));
-                input.format_node(pad.child(true), out);
+                    .optional("table", spec.table_name.as_ref())
+                    .sink_options(spec)
+                    .optional(
+                        "col_options",
+                        (!options.column_options.is_empty()).then(|| {
+                            let entries = options
+                                .column_options
+                                .iter()
+                                .map(|(name, opts)| {
+                                    format!(
+                                        "{name}: {}/{}",
+                                        opts.encoding.as_deref().unwrap_or("auto"),
+                                        opts.compression.as_deref().unwrap_or("default")
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            format!("{{{}}}", entries.join(", "))
+                        }),
+                    )
+                    .optional(
+                        "format_options",
+                        (!options.format_options.is_empty()).then(|| {
+                            format!("{:?}", options.format_options.keys().collect::<Vec<_>>())
+                        }),
+                    )
             }
-        }
+        };
+        node.children = self
+            .children()
+            .into_iter()
+            .map(|child| child.format_node(labels))
+            .collect();
+        node
     }
 }
 
 impl fmt::Display for LogicalPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.display_tree())
+        f.write_str(&self.display_tree())
     }
 }
