@@ -356,6 +356,9 @@ impl TimeoutCache {
         slices: &mut [&[u8]],
         deadline: Instant,
     ) -> io::Result<()> {
+        // Cap each socket write so cancellation and deadlines are observed on platforms
+        // (notably Windows Winsock) that otherwise buffer an entire large single send().
+        const MAX_WRITE_CHUNK: usize = 256 << 10;
         let mut idx = 0usize;
         while idx < slices.len() {
             if slices[idx].is_empty() {
@@ -365,9 +368,19 @@ impl TimeoutCache {
             let remaining = time_remaining(deadline)?;
             self.ensure_write_within(stream, remaining)?;
             let mut io_slices = [IoSlice::new(&[]); 160];
-            let count = (slices.len() - idx).min(io_slices.len());
-            for (dst, src) in io_slices.iter_mut().zip(&slices[idx..idx + count]) {
-                *dst = IoSlice::new(src);
+            let mut count = 0usize;
+            let mut budget = MAX_WRITE_CHUNK;
+            for src in &slices[idx..] {
+                if count == io_slices.len() || budget == 0 {
+                    break;
+                }
+                if src.is_empty() {
+                    continue;
+                }
+                let take = src.len().min(budget);
+                io_slices[count] = IoSlice::new(&src[..take]);
+                count += 1;
+                budget -= take;
             }
             match stream.write_vectored(&io_slices[..count]) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
