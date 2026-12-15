@@ -28,18 +28,144 @@ fn bounded_inner(
     key: Expr,
     pool: &Arc<MemoryPool>,
 ) -> exn::Result<HashJoinTable, ExecError> {
-    let schema = batches[0].schema.clone();
-    HashJoinTable::build_with_drivers_and_pool(
+    pooled(
         batches,
-        schema,
         &[key],
         JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
+        (None, 1),
+        Some(pool),
         &[false],
     )
+}
+
+fn table(
+    batches: Vec<RowVector>,
+    schema: Arc<Schema>,
+    keys: &[Expr],
+    join_type: JoinType,
+) -> HashJoinTable {
+    let metrics = OperatorMetrics::new_arc();
+    HashJoinTable::build(batches, schema, keys, join_type, None, metrics).unwrap()
+}
+
+/// Builds without a collector charge; `columns` selects the retained build columns.
+fn pooled(
+    batches: Vec<RowVector>,
+    keys: &[Expr],
+    join_type: JoinType,
+    (columns, drivers): (Option<&[usize]>, usize),
+    pool: Option<&Arc<MemoryPool>>,
+    null_safe: &[bool],
+) -> exn::Result<HashJoinTable, ExecError> {
+    let schema = batches[0].schema.clone();
+    let metrics = OperatorMetrics::new_arc();
+    let pool = pool.cloned();
+    HashJoinTable::build_with_input_charge(
+        batches, schema, keys, join_type, columns, metrics, drivers, pool, None, null_safe,
+    )
+}
+
+/// Builds while borrowing the charge of a caller that retains its input.
+fn charged(
+    batches: Vec<RowVector>,
+    keys: &[Expr],
+    join_type: JoinType,
+    (columns, drivers): (Option<&[usize]>, usize),
+    pool: &Arc<MemoryPool>,
+    (reservation, retained): (&mut MemoryReservation, bool),
+) -> exn::Result<HashJoinTable, ExecError> {
+    let schema = batches[0].schema.clone();
+    let charge = Some(InputCharge {
+        reservation,
+        retained,
+    });
+    let (metrics, pool) = (OperatorMetrics::new_arc(), Some(pool.clone()));
+    HashJoinTable::build_with_input_charge(
+        batches,
+        schema,
+        keys,
+        join_type,
+        columns,
+        metrics,
+        drivers,
+        pool,
+        charge,
+        &[],
+    )
+}
+
+fn assert_oom<T>(result: exn::Result<T, ExecError>) {
+    let code = result.err().expect("memory limit").code;
+    assert_eq!(code, goose_ir::ErrorCode::MemoryLimitExceeded);
+}
+
+fn ints(values: impl IntoIterator<Item = i64>) -> Vec<ScalarValue> {
+    values.into_iter().map(ScalarValue::Int64).collect()
+}
+
+fn int_batch(schema: &Arc<Schema>, values: impl IntoIterator<Item = i64>) -> RowVector {
+    scalar_batch(schema.clone(), &[&ints(values)])
+}
+
+fn const_batch(schema: &Arc<Schema>, value: ScalarValue, rows: usize) -> RowVector {
+    let column = Arc::new(Vector::new_constant(value, rows));
+    RowVector::new(schema.clone(), vec![column]).unwrap()
+}
+
+/// Every build row a lookup probe visits for `row`, in visit order.
+fn hits(probe: &lookup::Probe<'_>, row: usize) -> Vec<u32> {
+    let mut hits = Vec::new();
+    probe.visit(row, |hit| {
+        hits.push(hit);
+        true
+    });
+    hits
+}
+
+/// The first column of the rows a keyed probe emits, with the probe batch as output schema.
+fn probe_values(table: &HashJoinTable, batch: &RowVector, key: &str) -> Vec<ScalarValue> {
+    let spec = ProbeSpec {
+        probe_keys: &[col(key)],
+        residual_filter: None,
+        output_schema: &batch.schema,
+        output_projection: None,
+        batch_size: 4096,
+    };
+    let mut values = Vec::new();
+    table
+        .probe_with_scratch(batch, &spec, &mut JoinProbeScratch::default(), |out| {
+            values.extend(out.active_indices().map(|r| out.column(0).get_scalar(r)));
+            Ok(())
+        })
+        .unwrap();
+    values
+}
+
+fn catalog<const N: usize>(
+    tables: [(&str, &Schema, Vec<RowVector>); N],
+) -> std::collections::HashMap<String, Arc<dyn goose_vector::TableSource>> {
+    let source = |name: &str, schema: &Schema, batches| {
+        let table = goose_vector::MemoryTableSource::new(name, schema.clone(), batches);
+        Arc::new(table) as Arc<dyn goose_vector::TableSource>
+    };
+    (tables.into_iter())
+        .map(|(name, schema, batches)| (name.to_owned(), source(name, schema, batches)))
+        .collect()
+}
+
+fn scan(name: &str, schema: &Schema) -> Box<crate::planner::PhysicalPlan> {
+    Box::new(crate::planner::PhysicalPlan::Scan {
+        spec: goose_ir::TableScanSpec::new(name, schema.clone()),
+    })
+}
+
+/// Runs `check` on a host with the given cgroup memory limit and no query pool.
+fn with_cgroup_limit(limit: Option<usize>, check: impl FnOnce()) {
+    let host = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(limit)
+        .build();
+    let _guard = host.enter();
+    check();
 }
 
 #[test]
@@ -60,15 +186,8 @@ fn computed_keys_admit_decoded_concat_and_share_input_slabs() {
         .unwrap()
     });
     let pool = MemoryPool::new(8 << 20);
-    let result = bounded_inner(
-        Vec::from(batches),
-        scalar_fn(ScalarFunc::ParseJson, vec![col("s")]),
-        &pool,
-    );
-    assert_eq!(
-        result.err().unwrap().code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
-    );
+    let key = scalar_fn(ScalarFunc::ParseJson, vec![col("s")]);
+    assert_oom(bounded_inner(Vec::from(batches), key, &pool));
     assert_eq!(pool.reserved_bytes(), 0);
 
     let pool = MemoryPool::new(1536 << 10);
@@ -82,20 +201,14 @@ fn computed_keys_admit_decoded_concat_and_share_input_slabs() {
         std::slice::from_ref(&batch),
     ))
     .unwrap();
-    let table = HashJoinTable::build_with_input_charge(
-        vec![batch.clone()],
-        batch.schema.clone(),
+    let existence = (Some(&[][..]), 1);
+    let table = charged(
+        vec![batch],
         &[key],
         JoinType::LeftSemi,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        Some(InputCharge {
-            reservation: &mut loan,
-            retained: true,
-        }),
-        &[false],
+        existence,
+        &pool,
+        (&mut loan, true),
     )
     .unwrap();
     assert!(table.retained_bytes() >= 1 << 20);
@@ -106,37 +219,21 @@ fn computed_keys_admit_decoded_concat_and_share_input_slabs() {
 #[test]
 fn constant_keys_admit_flat_descriptors_before_probe_and_build() {
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-    let batch = |n| {
-        RowVector::new(
-            schema.clone(),
-            vec![Arc::new(Vector::new_constant(
-                ScalarValue::Utf8("x".into()),
-                n,
-            ))],
-        )
-        .unwrap()
-    };
+    let batch = |n| const_batch(&schema, ScalarValue::Utf8("x".into()), n);
     let pool = MemoryPool::new(1 << 20);
     let table = bounded_inner(vec![batch(1)], col("s"), &pool).unwrap();
+    let output = Arc::new(schema.merge(&schema));
     for residual in [None, Some(lit(true))] {
-        let result = table.probe(
+        assert_oom(table.probe(
             &batch(262144),
             &[col("s")],
             residual.as_ref(),
-            &Arc::new(schema.merge(&schema)),
+            &output,
             None,
-        );
-        assert_eq!(
-            result.unwrap_err().code,
-            goose_ir::ErrorCode::MemoryLimitExceeded
-        );
+        ));
     }
     drop(table);
-    let result = bounded_inner(vec![batch(262144)], col("s"), &pool);
-    assert_eq!(
-        result.err().unwrap().code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
-    );
+    assert_oom(bounded_inner(vec![batch(262144)], col("s"), &pool));
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
@@ -158,25 +255,16 @@ fn grace_fallback_keeps_dictionary_pinned_after_key_flattening() {
     let pool = MemoryPool::new(input + rows * 8 + 32768);
     let mut loan = MemoryReservation::new(Some(pool.clone()), "Grace input");
     loan.try_grow(input).unwrap();
-    let result = HashJoinTable::build_with_input_charge(
-        vec![batch.clone()],
-        schema,
-        &[Expr::Try(Box::new(col("k")))],
+    let key = [Expr::Try(Box::new(col("k")))];
+    let charge = (&mut loan, true);
+    assert_oom(charged(
+        vec![batch],
+        &key,
         JoinType::Inner,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        Some(InputCharge {
-            reservation: &mut loan,
-            retained: true,
-        }),
-        &[false],
-    );
-    assert_eq!(
-        result.err().unwrap().code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
-    );
+        (Some(&[]), 1),
+        &pool,
+        charge,
+    ));
     assert_eq!(loan.bytes(), input);
     drop(loan);
     assert_eq!(pool.reserved_bytes(), 0);
@@ -185,13 +273,7 @@ fn grace_fallback_keeps_dictionary_pinned_after_key_flattening() {
 #[test]
 fn bare_column_probe_succeeds_with_zero_pool_headroom() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let batch = RowVector::new(
-        schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap(),
-        )],
-    )
-    .unwrap();
+    let batch = int_batch(&schema, [7]);
     let pool = MemoryPool::new(1 << 20);
     let table = bounded_inner(vec![batch.clone()], col("k"), &pool).unwrap();
     let probe = Arc::new(Schema::new(vec![
@@ -238,13 +320,7 @@ fn bare_column_probe_succeeds_with_zero_pool_headroom() {
 #[test]
 fn probe_callbacks_run_outside_key_and_residual_scopes() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let batch = |rows| {
-        RowVector::new(
-            schema.clone(),
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), rows))],
-        )
-        .unwrap()
-    };
+    let batch = |rows| const_batch(&schema, ScalarValue::Int64(7), rows);
     let pool = MemoryPool::new(1 << 20);
     let table = bounded_inner(vec![batch(1000)], col("k"), &pool).unwrap();
     let filter = lit(true);
@@ -319,29 +395,16 @@ fn direct_index_budget_tracks_headroom() {
     let mut other = MemoryReservation::new(Some(pool.clone()), "other join");
     other.try_grow(896 * mib).unwrap();
     assert_eq!(direct_memory_budget_from_pool(Some(&pool)), 64 * mib);
-    {
-        let host = goose_ir::GlobalContext::isolated().build();
-        let _guard = host.enter();
+    with_cgroup_limit(None, || {
         for unbounded in [None, Some(MemoryPool::new(usize::MAX))] {
-            assert_eq!(
-                direct_memory_budget_from_pool(unbounded.as_ref()),
-                lookup::DEFAULT_MAX_DIRECT_BYTES
-            );
+            let budget = direct_memory_budget_from_pool(unbounded.as_ref());
+            assert_eq!(budget, lookup::DEFAULT_MAX_DIRECT_BYTES);
         }
-    }
-    {
-        let host = goose_ir::GlobalContext::isolated()
-            .cgroup_memory_limit_bytes(Some(1024 * mib))
-            .build();
-        let _guard = host.enter();
-        assert_eq!(direct_memory_budget_from_pool(None), 64 * mib);
-    }
-    {
-        let host = goose_ir::GlobalContext::isolated()
-            .cgroup_memory_limit_bytes(Some(16 * 1024 * mib))
-            .build();
-        let _guard = host.enter();
-        assert_eq!(direct_memory_budget_from_pool(None), 512 * mib);
+    });
+    for (limit, budget) in [(1024 * mib, 64 * mib), (16 * 1024 * mib, 512 * mib)] {
+        with_cgroup_limit(Some(limit), || {
+            assert_eq!(direct_memory_budget_from_pool(None), budget);
+        });
     }
 }
 
@@ -367,15 +430,13 @@ fn duplicate_build_keys_share_a_distinct_sized_filter_budget() {
         .collect::<Vec<_>>();
     let batch = scalar_batch(schema.clone(), &[&ints, &strings]);
     let pool = MemoryPool::new(4 * 1024 * 1024);
-    let mut ht = HashJoinTable::build_with_drivers_and_pool(
+    let keys = [col("a"), col("b")];
+    let mut ht = pooled(
         vec![batch],
-        schema,
-        &[col("a"), col("b")],
+        &keys,
         JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(pool.clone()),
+        (None, 4),
+        Some(&pool),
         &[],
     )
     .unwrap();
@@ -417,15 +478,13 @@ fn sparse_integer_membership_reserves_exact_storage_and_falls_back_with_less_roo
     let batch = scalar_batch(schema.clone(), &[&keys]);
     let pool = MemoryPool::new(4 * 1024 * 1024);
     let make_table = || {
-        HashJoinTable::build_with_drivers_and_pool(
-            vec![batch.clone()],
-            schema.clone(),
+        let batches = vec![batch.clone()];
+        pooled(
+            batches,
             &[col("k")],
             JoinType::Inner,
-            None,
-            OperatorMetrics::new_arc(),
-            2,
-            Some(pool.clone()),
+            (None, 2),
+            Some(&pool),
             &[],
         )
         .unwrap()
@@ -481,15 +540,13 @@ fn sparse_row_group_keys_share_the_filter_reservation_and_degrade_to_bloom() {
     let bloom = goose_vector::BloomFilter::estimated_bytes(150);
     let sidecar = values.len() * size_of::<i64>();
     for (budget, admitted) in [(bloom + sidecar, true), (bloom + sidecar - 1, false)] {
-        let mut table = HashJoinTable::build_with_drivers_and_pool(
-            vec![batch.clone()],
-            schema.clone(),
+        let batches = vec![batch.clone()];
+        let mut table = pooled(
+            batches,
             &[col("k")],
             JoinType::Inner,
-            None,
-            OperatorMetrics::new_arc(),
-            1,
-            Some(pool.clone()),
+            (None, 1),
+            Some(&pool),
             &[],
         )
         .unwrap();
@@ -521,15 +578,13 @@ fn selective_integer_filter_keeps_all_build_keys_at_half_capacity() {
     let batch = scalar_batch(schema.clone(), &[&values]);
     for (budget, expected_bytes) in [(2048, 2048), (2047, 0)] {
         let pool = MemoryPool::new(4 << 20);
-        let mut table = HashJoinTable::build_with_drivers_and_pool(
-            vec![batch.clone()],
-            schema.clone(),
+        let batches = vec![batch.clone()];
+        let mut table = pooled(
+            batches,
             &[col("k")],
             JoinType::Inner,
-            None,
-            OperatorMetrics::new_arc(),
-            1,
-            Some(pool.clone()),
+            (None, 1),
+            Some(&pool),
             &[],
         )
         .unwrap();
@@ -559,15 +614,7 @@ fn dense_unfiltered_keys_skip_large_membership_filter_when_bloom_cannot_fit() {
         nulls: None,
     });
     let batch = RowVector::new(schema.clone(), vec![Arc::new(column)]).unwrap();
-    let mut table = HashJoinTable::build(
-        vec![batch],
-        schema,
-        &[col("k")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
+    let mut table = table(vec![batch], schema, &[col("k")], JoinType::Inner);
     table.rf_memory_budget = 128 * 1024;
     assert!(
         table
@@ -650,37 +697,17 @@ fn mixed_numeric_probe_keeps_build_row_ids_and_join_semantics() {
         DataType::Float64,
         true,
     )]));
-    let probe = scalar_batch(
-        Arc::clone(&probe_schema),
-        &[&[
-            ScalarValue::Float64(2.0),
-            ScalarValue::Float64(2.5),
-            ScalarValue::Null(DataType::Float64),
-            ScalarValue::Float64(5.0),
-        ]],
-    );
+    let probe = [Some(2.0), Some(2.5), None, Some(5.0)]
+        .map(|v| v.map_or(ScalarValue::Null(DataType::Float64), ScalarValue::Float64));
+    let probe = scalar_batch(Arc::clone(&probe_schema), &[&probe]);
     let build_key = [col("build_key")];
     let probe_key = [col("probe_key")];
     let residual = lit(ScalarValue::Boolean(true));
 
     for high_key in [3, i64::MAX] {
-        let build = scalar_batch(
-            Arc::clone(&build_schema),
-            &[
-                &[
-                    ScalarValue::Null(DataType::Int64),
-                    ScalarValue::Int64(2),
-                    ScalarValue::Int64(2),
-                    ScalarValue::Int64(high_key),
-                ],
-                &[
-                    ScalarValue::Int64(10),
-                    ScalarValue::Int64(11),
-                    ScalarValue::Int64(12),
-                    ScalarValue::Int64(13),
-                ],
-            ],
-        );
+        let mut keys = ints([0, 2, 2, high_key]);
+        keys[0] = ScalarValue::Null(DataType::Int64);
+        let build = scalar_batch(Arc::clone(&build_schema), &[&keys, &ints(10..14)]);
 
         for join_type in [
             JoinType::Inner,
@@ -690,15 +717,12 @@ fn mixed_numeric_probe_keeps_build_row_ids_and_join_semantics() {
             JoinType::LeftSemi,
             JoinType::LeftAnti,
         ] {
-            let table = HashJoinTable::build(
+            let table = table(
                 vec![build.clone()],
-                Arc::clone(&build_schema),
+                build_schema.clone(),
                 &build_key,
                 join_type,
-                None,
-                OperatorMetrics::new_arc(),
-            )
-            .unwrap();
+            );
             let output = if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
                 Arc::clone(&probe_schema)
             } else {
@@ -810,30 +834,37 @@ fn parallel_hash_join_build_direct_hashed_duplicates_and_exact_rf() {
             .collect()
     };
 
+    let exact_rf = |batches: &[RowVector], join_type| {
+        let metrics = OperatorMetrics::new_arc();
+        let int64 = &DataType::Int64;
+        HashJoinTable::try_build_exact_rf_only(
+            batches,
+            &col("k"),
+            join_type,
+            "pk",
+            int64,
+            0.5,
+            &metrics,
+        )
+        .unwrap()
+    };
+    let build = |batches| table(batches, build_schema.clone(), &[col("k")], JoinType::Inner);
+    let probe = |keys: Vec<i64>| {
+        let rows = keys.len();
+        let keys = Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from(keys),
+            nulls: None,
+        }));
+        RowVector::new_with_rows(probe_schema.clone(), vec![keys], rows).unwrap()
+    };
+
     // 1. Dense unique keys (span = 2*n <= 4*n -> parallel DirectInt unique + parallel exact RF)
     let dense_batches = make_batches(&|i| (i as i64) * 2 + 1, false);
-    let rf_only = HashJoinTable::try_build_exact_rf_only(
-        &dense_batches,
-        &col("k"),
-        JoinType::Inner,
-        "pk",
-        &DataType::Int64,
-        0.5,
-        &OperatorMetrics::new_arc(),
-    )
-    .unwrap()
-    .expect("unique dense keys should produce parallel exact RF");
+    let rf_only = exact_rf(&dense_batches, JoinType::Inner)
+        .expect("unique dense keys should produce parallel exact RF");
     assert!(rf_only.is_exact());
 
-    let ht_direct = HashJoinTable::build(
-        dense_batches,
-        Arc::clone(&build_schema),
-        &[col("k")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
+    let ht_direct = build(dense_batches);
     assert!(ht_direct.index.as_ref().unwrap().is_unique_direct());
     let rf_direct = ht_direct
         .build_runtime_filter("pk", &DataType::Int64, 0.5)
@@ -841,17 +872,8 @@ fn parallel_hash_join_build_direct_hashed_duplicates_and_exact_rf() {
     assert!(rf_direct.is_exact());
 
     let probe_keys = vec![1i64, 2, 3, (n as i64 - 1) * 2 + 1, (n as i64) * 2 + 5];
-    let probe = RowVector::new_with_rows(
-        Arc::clone(&probe_schema),
-        vec![Arc::new(Vector::Flat(FlatVector::Int64 {
-            values: AlignedBuffer::from(probe_keys),
-            nulls: None,
-        }))],
-        5,
-    )
-    .unwrap();
     let res = ht_direct
-        .probe(&probe, &[col("pk")], None, &out_schema, None)
+        .probe(&probe(probe_keys), &[col("pk")], None, &out_schema, None)
         .unwrap()
         .unwrap();
     assert_eq!(res.num_rows, 3);
@@ -861,57 +883,22 @@ fn parallel_hash_join_build_direct_hashed_duplicates_and_exact_rf() {
     // 2. Dense keys with duplicates -> parallel DirectInt fallback to chained `next` and
     //    `try_build_exact_rf_only` returns None for Inner, Some for LeftSemi!
     let dup_batches = make_batches(&|i| (i / 2) as i64 + 10, false);
-    assert!(
-        HashJoinTable::try_build_exact_rf_only(
-            &dup_batches,
-            &col("k"),
-            JoinType::Inner,
-            "pk",
-            &DataType::Int64,
-            0.5,
-            &OperatorMetrics::new_arc(),
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert!(
-        HashJoinTable::try_build_exact_rf_only(
-            &dup_batches,
-            &col("k"),
-            JoinType::LeftSemi,
-            "pk",
-            &DataType::Int64,
-            0.5,
-            &OperatorMetrics::new_arc(),
-        )
-        .unwrap()
-        .is_some()
-    );
+    assert!(exact_rf(&dup_batches, JoinType::Inner).is_none());
+    assert!(exact_rf(&dup_batches, JoinType::LeftSemi).is_some());
 
-    let ht_dup = HashJoinTable::build(
-        dup_batches,
-        Arc::clone(&build_schema),
-        &[col("k")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
+    let ht_dup = build(dup_batches);
     assert!(
         ht_dup.index.as_ref().unwrap().is_direct_int()
             && !ht_dup.index.as_ref().unwrap().is_unique_direct()
     );
-    let probe_dup = RowVector::new_with_rows(
-        Arc::clone(&probe_schema),
-        vec![Arc::new(Vector::Flat(FlatVector::Int64 {
-            values: AlignedBuffer::from(vec![10i64, 15, 999_999_999]),
-            nulls: None,
-        }))],
-        3,
-    )
-    .unwrap();
     let res_dup = ht_dup
-        .probe(&probe_dup, &[col("pk")], None, &out_schema, None)
+        .probe(
+            &probe(vec![10, 15, 999_999_999]),
+            &[col("pk")],
+            None,
+            &out_schema,
+            None,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(res_dup.num_rows, 4);
@@ -919,26 +906,9 @@ fn parallel_hash_join_build_direct_hashed_duplicates_and_exact_rf() {
     // 3. Wide and duplicated keys use the parallel hashed chains. Mixed string
     // widths require preserving distinct backing buffers across build batches.
     let sparse_key = |i| ((i / 2) as i64) * 1_000 + 7;
-    let sparse_batches = make_batches(&sparse_key, true);
-    let ht_hashed = HashJoinTable::build(
-        sparse_batches,
-        Arc::clone(&build_schema),
-        &[col("k")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
+    let ht_hashed = build(make_batches(&sparse_key, true));
     assert!(!ht_hashed.index.as_ref().unwrap().is_direct_int());
-    let probe_sparse = RowVector::new_with_rows(
-        Arc::clone(&probe_schema),
-        vec![Arc::new(Vector::Flat(FlatVector::Int64 {
-            values: AlignedBuffer::from(vec![7i64, 1007, 1008, sparse_key(n - 1)]),
-            nulls: None,
-        }))],
-        4,
-    )
-    .unwrap();
+    let probe_sparse = probe(vec![7, 1007, 1008, sparse_key(n - 1)]);
     let res_sparse = ht_hashed
         .probe(&probe_sparse, &[col("pk")], None, &out_schema, None)
         .unwrap()
@@ -990,17 +960,9 @@ fn parallel_exact_filter_respects_selections_nulls_and_span_boundary() {
     };
     let filter = make_rf(max_small).unwrap();
     assert!(filter.is_exact());
-    let probes = Vector::from_scalars(
-        &DataType::Int64,
-        &[
-            ScalarValue::Int64(min),
-            ScalarValue::Int64(min + 1),
-            ScalarValue::Int64(max_small),
-            ScalarValue::Int64(i64::MAX),
-            ScalarValue::Null(DataType::Int64),
-        ],
-    )
-    .unwrap();
+    let mut probes = ints([min, min + 1, max_small, i64::MAX]);
+    probes.push(ScalarValue::Null(DataType::Int64));
+    let probes = Vector::from_scalars(&DataType::Int64, &probes).unwrap();
     assert_eq!(filter.eval_on_vector(&probes, None).to_indices(), [0, 2]);
     // Sparse 2-key spans above the cache-sized allowance
     // must decline exact bitset allocation to prevent adversarial 4 MiB blowup.
@@ -1026,15 +988,7 @@ fn exact_elision_can_replace_a_larger_hash_lookup() {
     .unwrap();
     assert!(filter.is_exact());
     assert_eq!(filter.allocated_bytes(), 131_080);
-    let probe = Vector::from_scalars(
-        &DataType::Int64,
-        &[
-            ScalarValue::Int64(128),
-            ScalarValue::Int64(129),
-            ScalarValue::Int64(8192 * 128),
-        ],
-    )
-    .unwrap();
+    let probe = Vector::from_scalars(&DataType::Int64, &ints([128, 129, 8192 * 128])).unwrap();
     assert_eq!(filter.eval_on_vector(&probe, None).to_indices(), [0, 2]);
 }
 
@@ -1093,16 +1047,9 @@ fn exact_join_elision_respects_the_query_filter_budget() {
         if let Some(filter) = filter {
             assert_eq!(charge.bytes(), 600_000 * 8);
             assert_eq!(pool.reserved_bytes(), filter.allocated_bytes());
-            let probes = Vector::from_scalars(
-                &DataType::Int32,
-                &[
-                    ScalarValue::Int32(-20_000_000),
-                    ScalarValue::Int32(-19_999_999),
-                    ScalarValue::Int32(18_399_936),
-                    ScalarValue::Null(DataType::Int32),
-                ],
-            )
-            .unwrap();
+            let probes = [Some(-20_000_000), Some(-19_999_999), Some(18_399_936), None]
+                .map(|v| v.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32));
+            let probes = Vector::from_scalars(&DataType::Int32, &probes).unwrap();
             assert_eq!(filter.eval_on_vector(&probes, None).to_indices(), [0, 2]);
         } else {
             assert_eq!(charge.bytes(), 0);
@@ -1115,19 +1062,8 @@ fn exact_join_elision_respects_the_query_filter_budget() {
 #[test]
 fn sparse_adversarial_keys_avoid_direct_int_and_giant_bitset() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let batch = scalar_batch(
-        Arc::clone(&schema),
-        &[&[ScalarValue::Int64(0), ScalarValue::Int64(262_144)]],
-    );
-    let ht = HashJoinTable::build(
-        vec![batch],
-        schema,
-        &[col("k")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
+    let batch = int_batch(&schema, [0, 262_144]);
+    let ht = table(vec![batch], schema, &[col("k")], JoinType::Inner);
     assert!(
         !ht.index.as_ref().unwrap().is_direct_int(),
         "2 adversarial keys spanning 262_144 must use hashed lookup, not direct slots"
@@ -1142,24 +1078,15 @@ fn sparse_adversarial_keys_avoid_direct_int_and_giant_bitset() {
 #[test]
 fn negative_keys_with_nulls_use_direct_lookup_and_probe_chunks_skewed_and_cross_joins() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
-    let neg_build = scalar_batch(
-        Arc::clone(&schema),
-        &[&[
-            ScalarValue::Null(DataType::Int64),
-            ScalarValue::Int64(-50),
-            ScalarValue::Int64(-10),
-            ScalarValue::Int64(5),
-        ]],
-    );
-    let neg_ht = HashJoinTable::build(
+    let mut neg_keys = ints([0, -50, -10, 5]);
+    neg_keys[0] = ScalarValue::Null(DataType::Int64);
+    let neg_build = scalar_batch(Arc::clone(&schema), &[&neg_keys]);
+    let neg_ht = table(
         vec![neg_build],
-        Arc::clone(&schema),
+        schema.clone(),
         &[col("k")],
         JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
+    );
     assert!(
         neg_ht.index.as_ref().unwrap().is_direct_int(),
         "negative keys with NULLs and small span must use direct-array lookup"
@@ -1167,25 +1094,14 @@ fn negative_keys_with_nulls_use_direct_lookup_and_probe_chunks_skewed_and_cross_
 
     // Skewed inner join: 200 build rows with key 7 x 60 probe rows with key 7 = 12,000 rows,
     // emitted in <= 4,096-row chunks.
-    let build_skew = RowVector::new(
-        Arc::clone(&schema),
-        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 200))],
-    )
-    .unwrap();
-    let probe_skew = RowVector::new(
-        Arc::clone(&schema),
-        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 60))],
-    )
-    .unwrap();
-    let skew_ht = HashJoinTable::build(
+    let build_skew = const_batch(&schema, ScalarValue::Int64(7), 200);
+    let probe_skew = const_batch(&schema, ScalarValue::Int64(7), 60);
+    let skew_ht = table(
         vec![build_skew],
-        Arc::clone(&schema),
+        schema.clone(),
         &[col("k")],
         JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
+    );
     let out_schema = Arc::new(schema.merge(&schema));
     let chunks = skew_ht
         .probe_chunks(&probe_skew, &[col("k")], None, &out_schema, None, 4_096)
@@ -1195,25 +1111,9 @@ fn negative_keys_with_nulls_use_direct_lookup_and_probe_chunks_skewed_and_cross_
     assert_eq!(chunks.iter().map(|c| c.num_rows).sum::<usize>(), 12_000);
 
     // Cross join: 100 x 100 = 10,000 rows emitted in <= 4,096-row chunks.
-    let build_cross = RowVector::new(
-        Arc::clone(&schema),
-        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 100))],
-    )
-    .unwrap();
-    let probe_cross = RowVector::new(
-        Arc::clone(&schema),
-        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(2), 100))],
-    )
-    .unwrap();
-    let cross_ht = HashJoinTable::build(
-        vec![build_cross],
-        Arc::clone(&schema),
-        &[],
-        JoinType::Cross,
-        None,
-        OperatorMetrics::new_arc(),
-    )
-    .unwrap();
+    let build_cross = const_batch(&schema, ScalarValue::Int64(1), 100);
+    let probe_cross = const_batch(&schema, ScalarValue::Int64(2), 100);
+    let cross_ht = table(vec![build_cross], schema, &[], JoinType::Cross);
     let cross_chunks = cross_ht
         .probe_chunks(&probe_cross, &[], None, &out_schema, None, 4_096)
         .unwrap();
@@ -1229,16 +1129,8 @@ fn negative_keys_with_nulls_use_direct_lookup_and_probe_chunks_skewed_and_cross_
 fn cross_join_probe_excludes_downstream_emit_time_from_wall_ns() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let out_schema = Arc::new(schema.merge(&schema));
-    let build = RowVector::new(
-        Arc::clone(&schema),
-        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 2))],
-    )
-    .unwrap();
-    let probe = RowVector::new(
-        Arc::clone(&schema),
-        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(2), 2))],
-    )
-    .unwrap();
+    let build = const_batch(&schema, ScalarValue::Int64(1), 2);
+    let probe = const_batch(&schema, ScalarValue::Int64(2), 2);
     let metrics = OperatorMetrics::new_arc();
     let ht = HashJoinTable::build(
         vec![build],
@@ -1313,19 +1205,17 @@ fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_smal
     // Tiny bounded pool: far smaller than flattening all 65,536 physical i64 rows (~512 KiB).
     let pool = crate::MemoryPool::new(64 * 1024);
     let metrics = OperatorMetrics::new_arc();
-    let mut charge = crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "rf");
-    let inner_rf = HashJoinTable::try_build_reserved_exact_rf(
-        &batches,
-        &col("k"),
-        JoinType::Inner,
-        "k",
-        &DataType::Int64,
-        0.1,
-        &metrics,
-        &mut charge,
-    )
-    .unwrap()
-    .expect("unique sparse constant+dict keys should build exact bitset");
+    let reserved_rf = |batches: &[RowVector], join_type, charge: &mut MemoryReservation| {
+        let int64 = &DataType::Int64;
+        let key = col("k");
+        HashJoinTable::try_build_reserved_exact_rf(
+            batches, &key, join_type, "k", int64, 0.1, &metrics, charge,
+        )
+        .unwrap()
+    };
+    let mut charge = MemoryReservation::new(Some(pool.clone()), "rf");
+    let inner_rf = reserved_rf(&batches, JoinType::Inner, &mut charge)
+        .expect("unique sparse constant+dict keys should build exact bitset");
     assert!(inner_rf.is_exact());
     assert!(charge.bytes() <= 64);
 
@@ -1339,34 +1229,14 @@ fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_smal
             .unwrap()
             .with_selection(sparse_sel(&[5, 9])),
     ];
-    let mut dup_charge = crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "rf");
-    let inner_dup = HashJoinTable::try_build_reserved_exact_rf(
-        &dup_batches,
-        &col("k"),
-        JoinType::Inner,
-        "k",
-        &DataType::Int64,
-        0.1,
-        &metrics,
-        &mut dup_charge,
-    )
-    .unwrap();
+    let mut dup_charge = MemoryReservation::new(Some(pool.clone()), "rf");
+    let inner_dup = reserved_rf(&dup_batches, JoinType::Inner, &mut dup_charge);
     assert!(inner_dup.is_none());
     assert_eq!(dup_charge.bytes(), 0);
 
-    let mut semi_charge = crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "rf");
-    let semi_rf = HashJoinTable::try_build_reserved_exact_rf(
-        &dup_batches,
-        &col("k"),
-        JoinType::LeftSemi,
-        "k",
-        &DataType::Int64,
-        0.1,
-        &metrics,
-        &mut semi_charge,
-    )
-    .unwrap()
-    .expect("LeftSemi tolerates duplicate constant rows");
+    let mut semi_charge = MemoryReservation::new(Some(pool.clone()), "rf");
+    let semi_rf = reserved_rf(&dup_batches, JoinType::LeftSemi, &mut semi_charge)
+        .expect("LeftSemi tolerates duplicate constant rows");
     assert!(semi_rf.is_exact());
     assert!(semi_charge.bytes() <= 64);
 
@@ -1381,19 +1251,10 @@ fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_smal
         nulls: Some(outer_nulls.freeze()),
     }));
     let nested_batch = RowVector::new(Arc::clone(&schema), vec![nested_dict]).unwrap();
-    let mut nested_charge = crate::memory_pool::MemoryReservation::new(Some(pool), "rf");
-    let nested_rf = HashJoinTable::try_build_reserved_exact_rf(
-        &[nested_batch],
-        &col("k"),
-        JoinType::Inner,
-        "k",
-        &DataType::Int64,
-        0.1,
-        &metrics,
-        &mut nested_charge,
-    )
-    .unwrap()
-    .expect("short outer dict over huge constant inner must succeed without materializing inner");
+    let mut nested_charge = MemoryReservation::new(Some(pool), "rf");
+    let nested_rf = reserved_rf(&[nested_batch], JoinType::Inner, &mut nested_charge).expect(
+        "short outer dict over huge constant inner must succeed without materializing inner",
+    );
     assert!(nested_rf.is_exact());
     assert!(matches!(
         nested_rf.kind,
@@ -1415,15 +1276,7 @@ fn empty_runtime_filters_preserve_logical_types() {
         DataType::Decimal(15, 2),
     ] {
         let schema = Arc::new(Schema::new(vec![Field::new("k", dt.clone(), true)]));
-        let empty_ht = HashJoinTable::build(
-            vec![],
-            Arc::clone(&schema),
-            &[col("k")],
-            JoinType::Inner,
-            None,
-            OperatorMetrics::new_arc(),
-        )
-        .unwrap();
+        let empty_ht = table(vec![], schema.clone(), &[col("k")], JoinType::Inner);
         let rf = empty_ht.build_runtime_filter_at(0, "k", &dt, 0.1).unwrap();
         assert!(matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty));
         assert_eq!(rf.logical_type(), Some(&dt));
@@ -1433,15 +1286,7 @@ fn empty_runtime_filters_preserve_logical_types() {
             vec![Arc::new(Vector::new_null(dt.clone(), 4))],
         )
         .unwrap();
-        let null_ht = HashJoinTable::build(
-            vec![null_batch],
-            schema,
-            &[col("k")],
-            JoinType::Inner,
-            None,
-            OperatorMetrics::new_arc(),
-        )
-        .unwrap();
+        let null_ht = table(vec![null_batch], schema, &[col("k")], JoinType::Inner);
         let null_rf = null_ht.build_runtime_filter_at(0, "k", &dt, 0.1).unwrap();
         assert!(matches!(
             null_rf.kind,
@@ -1468,45 +1313,32 @@ fn typed_exact_rf_respects_pool_memory_budget() {
         "expected bloom estimate ({bloom_bytes}) between tight and generous pool RF budgets"
     );
 
-    let batch = RowVector::new(
-        Arc::clone(&schema),
-        vec![Arc::new(Vector::new_constant(
-            ScalarValue::TimestampMicros(42),
-            rows,
-        ))],
-    )
-    .unwrap();
+    let batch = const_batch(&schema, ScalarValue::TimestampMicros(42), rows);
     let metrics = OperatorMetrics::new_arc();
-    let mut tight_charge = crate::memory_pool::MemoryReservation::new(Some(tight_pool), "rf");
-    let tight = HashJoinTable::try_build_reserved_exact_rf(
-        std::slice::from_ref(&batch),
-        &col("k"),
-        JoinType::LeftSemi,
-        "k",
-        &DataType::TimestampMicros,
-        0.1,
-        &metrics,
-        &mut tight_charge,
-    )
-    .unwrap();
+    let reserved_rf = |batch: &RowVector, charge: &mut MemoryReservation| {
+        let (ty, batch) = (&DataType::TimestampMicros, std::slice::from_ref(batch));
+        let semi = JoinType::LeftSemi;
+        HashJoinTable::try_build_reserved_exact_rf(
+            batch,
+            &col("k"),
+            semi,
+            "k",
+            ty,
+            0.1,
+            &metrics,
+            charge,
+        )
+        .unwrap()
+    };
+    let mut tight_charge = MemoryReservation::new(Some(tight_pool), "rf");
+    let tight = reserved_rf(&batch, &mut tight_charge);
     assert!(
         tight.is_none(),
         "typed exact RF must respect the bounded pool RF budget"
     );
 
-    let mut generous_charge = crate::memory_pool::MemoryReservation::new(Some(generous_pool), "rf");
-    let generous = HashJoinTable::try_build_reserved_exact_rf(
-        &[batch],
-        &col("k"),
-        JoinType::LeftSemi,
-        "k",
-        &DataType::TimestampMicros,
-        0.1,
-        &metrics,
-        &mut generous_charge,
-    )
-    .unwrap();
-    assert!(generous.is_some());
+    let mut generous_charge = MemoryReservation::new(Some(generous_pool), "rf");
+    assert!(reserved_rf(&batch, &mut generous_charge).is_some());
 
     // Bloom estimate passes the 8 MiB pool budget (262,144 B), while the actual
     // exact bitset for 100,000 TimestampMicros keys spaced by 32 requires 400,000 B.
@@ -1527,18 +1359,8 @@ fn typed_exact_rf_respects_pool_memory_budget() {
         }))],
     )
     .unwrap();
-    let mut spaced_tight_charge = crate::memory_pool::MemoryReservation::new(Some(pool_8m), "rf");
-    let spaced_tight = HashJoinTable::try_build_reserved_exact_rf(
-        std::slice::from_ref(&spaced_batch),
-        &col("k"),
-        JoinType::LeftSemi,
-        "k",
-        &DataType::TimestampMicros,
-        0.1,
-        &metrics,
-        &mut spaced_tight_charge,
-    )
-    .unwrap();
+    let mut spaced_tight_charge = MemoryReservation::new(Some(pool_8m), "rf");
+    let spaced_tight = reserved_rf(&spaced_batch, &mut spaced_tight_charge);
     assert!(
         spaced_tight.is_none(),
         "exact bitset requiring 400,000 B must fall back when pool RF budget is 262,144 B"
@@ -1551,19 +1373,9 @@ fn typed_exact_rf_respects_pool_memory_budget() {
 
     let pool_16m = crate::MemoryPool::new(16 * 1024 * 1024);
     let budget_16m = super::rf_memory_budget_from_pool(Some(&pool_16m));
-    let mut spaced_ok_charge = crate::memory_pool::MemoryReservation::new(Some(pool_16m), "rf");
-    let spaced_ok = HashJoinTable::try_build_reserved_exact_rf(
-        &[spaced_batch],
-        &col("k"),
-        JoinType::LeftSemi,
-        "k",
-        &DataType::TimestampMicros,
-        0.1,
-        &metrics,
-        &mut spaced_ok_charge,
-    )
-    .unwrap()
-    .expect("exact bitset requiring 400,000 B fits inside 16 MiB pool RF budget");
+    let mut spaced_ok_charge = MemoryReservation::new(Some(pool_16m), "rf");
+    let spaced_ok = reserved_rf(&spaced_batch, &mut spaced_ok_charge)
+        .expect("exact bitset requiring 400,000 B fits inside 16 MiB pool RF budget");
     assert!(spaced_ok.is_exact());
     assert!(spaced_ok.allocated_bytes() <= budget_16m);
     assert_eq!(spaced_ok_charge.bytes(), spaced_ok.allocated_bytes());
@@ -1675,15 +1487,12 @@ mod multikey_rf_tests {
             "{tree}"
         );
         let keys = [col("b"), col("z")];
-        let ht = HashJoinTable::build(
+        let ht = super::table(
             vec![build.clone()],
             build.schema.clone(),
             &keys,
             JoinType::Inner,
-            None,
-            OperatorMetrics::new_arc(),
-        )
-        .unwrap();
+        );
         assert!(
             ht.build_runtime_filter_at(1, "d", &DataType::Date32, 1.)
                 .unwrap()
@@ -1715,16 +1524,8 @@ mod multikey_rf_tests {
             .unwrap();
         assert!(rf0.is_exact());
         assert!(rf1.is_exact() && rf1.is_date32());
-        let probe_dates = Vector::from_scalars(
-            &DataType::Date32,
-            &[
-                ScalarValue::Date32(9),
-                ScalarValue::Date32(10),
-                ScalarValue::Date32(11),
-                ScalarValue::Date32(12),
-            ],
-        )
-        .unwrap();
+        let probe_dates = (9..13).map(ScalarValue::Date32).collect::<Vec<_>>();
+        let probe_dates = Vector::from_scalars(&DataType::Date32, &probe_dates).unwrap();
         assert_eq!(rf1.eval_on_vector(&probe_dates, None).to_indices(), [1, 2]);
     }
 
@@ -1740,41 +1541,23 @@ mod multikey_rf_tests {
             Field::new("b_nulls", DataType::Int32, true),
             Field::new("b_min", DataType::Int32, false),
         ]));
+        let mut qty = super::ints([10, 0, 100]);
+        qty[1] = ScalarValue::Null(DataType::Int64);
         let build_batch = scalar_batch(
             Arc::clone(&build_schema),
             &[
-                &[
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(2),
-                    ScalarValue::Int64(3),
-                ],
-                &[
-                    ScalarValue::Int64(10),
-                    ScalarValue::Null(DataType::Int64),
-                    ScalarValue::Int64(100),
-                ],
-                &[
-                    ScalarValue::Null(DataType::Int32),
-                    ScalarValue::Null(DataType::Int32),
-                    ScalarValue::Null(DataType::Int32),
-                ],
-                &[
-                    ScalarValue::Int32(i32::MIN),
-                    ScalarValue::Int32(i32::MIN),
-                    ScalarValue::Int32(i32::MIN),
-                ],
+                &super::ints(1..4),
+                &qty,
+                &vec![ScalarValue::Null(DataType::Int32); 3],
+                &vec![ScalarValue::Int32(i32::MIN); 3],
             ],
         );
+        let table = |join_type| {
+            let batches = vec![build_batch.clone()];
+            super::table(batches, build_schema.clone(), &[col("b_key")], join_type)
+        };
 
-        let ht = HashJoinTable::build(
-            vec![build_batch.clone()],
-            Arc::clone(&build_schema),
-            &[col("b_key")],
-            JoinType::Inner,
-            None,
-            OperatorMetrics::new_arc(),
-        )
-        .unwrap();
+        let ht = table(JoinType::Inner);
 
         // CAST(inv_qty AS BIGINT) < cs_qty (max=100) => inv_qty <= 99
         let rf_lt = ht
@@ -1818,15 +1601,7 @@ mod multikey_rf_tests {
         );
 
         // Left join must never push build-to-probe residual bounds.
-        let ht_left = HashJoinTable::build(
-            vec![build_batch],
-            build_schema,
-            &[col("b_key")],
-            JoinType::Left,
-            None,
-            OperatorMetrics::new_arc(),
-        )
-        .unwrap();
+        let ht_left = table(JoinType::Left);
         assert!(
             ht_left
                 .build_residual_bound_rf(1, BinaryOp::Lt, "inv_qty", &DataType::Int32)
@@ -1835,35 +1610,15 @@ mod multikey_rf_tests {
 
         // End-to-end theta join with CAST(inv_qty AS BIGINT) < cs_qty emits runtime filter
         // on inv_qty and produces exact rows.
-        let mut cat: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
         let inv_schema = Schema::new(vec![
             Field::new("inv_item", DataType::Int64, false),
             Field::new("inv_qty", DataType::Int32, true),
         ]);
+        let inv_qty = [Some(5), Some(10), Some(500), None]
+            .map(|v| v.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32));
         let inv_batch = scalar_batch(
             Arc::new(inv_schema.clone()),
-            &[
-                &[
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(2),
-                ],
-                &[
-                    ScalarValue::Int32(5),
-                    ScalarValue::Int32(10),
-                    ScalarValue::Int32(500),
-                    ScalarValue::Null(DataType::Int32),
-                ],
-            ],
-        );
-        cat.insert(
-            "inv".into(),
-            Arc::new(MemoryTableSource::new(
-                "inv",
-                inv_schema.clone(),
-                vec![inv_batch],
-            )),
+            &[&super::ints([1, 1, 1, 2]), &inv_qty],
         );
         let cs_schema = Schema::new(vec![
             Field::new("cs_item", DataType::Int64, false),
@@ -1871,19 +1626,12 @@ mod multikey_rf_tests {
         ]);
         let cs_batch = scalar_batch(
             Arc::new(cs_schema.clone()),
-            &[
-                &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
-                &[ScalarValue::Int64(10), ScalarValue::Int64(10)],
-            ],
+            &[&super::ints([1, 2]), &super::ints([10, 10])],
         );
-        cat.insert(
-            "cs".into(),
-            Arc::new(MemoryTableSource::new(
-                "cs",
-                cs_schema.clone(),
-                vec![cs_batch],
-            )),
-        );
+        let cat = super::catalog([
+            ("inv", &inv_schema, vec![inv_batch]),
+            ("cs", &cs_schema, vec![cs_batch]),
+        ]);
         let join_schema = inv_schema.merge(&cs_schema);
         let filter = Expr::BinaryExpr {
             left: Box::new(Expr::Cast {
@@ -1897,12 +1645,8 @@ mod multikey_rf_tests {
         let join = PhysicalPlan::HashJoin {
             build_side: Default::default(),
             schema: join_schema.clone(),
-            left: Box::new(PhysicalPlan::Scan {
-                spec: TableScanSpec::new("inv", inv_schema),
-            }),
-            right: Box::new(PhysicalPlan::Scan {
-                spec: TableScanSpec::new("cs", cs_schema),
-            }),
+            left: super::scan("inv", &inv_schema),
+            right: super::scan("cs", &cs_schema),
             join_type: JoinType::Inner,
             on: vec![(col("inv_item"), col("cs_item"))],
             filter: Some(filter),
@@ -1940,70 +1684,19 @@ mod multikey_rf_tests {
             Field::new("rk1", DataType::Int64, true),
             Field::new("rv", DataType::Int32, false),
         ]));
-        let l_batch = scalar_batch(
-            Arc::clone(&l_schema),
-            &[
-                &[
-                    ScalarValue::Int64(10),
-                    ScalarValue::Int64(20),
-                    ScalarValue::Int64(999),
-                    ScalarValue::Null(DataType::Int64),
-                ],
-                &[
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(2),
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(1),
-                ],
-                &[
-                    ScalarValue::Int32(100),
-                    ScalarValue::Int32(200),
-                    ScalarValue::Int32(300),
-                    ScalarValue::Int32(400),
-                ],
-            ],
-        );
-        let r_batch = scalar_batch(
-            Arc::clone(&r_schema),
-            &[
-                &[
-                    ScalarValue::Int64(10),
-                    ScalarValue::Int64(10),
-                    ScalarValue::Int64(30),
-                    ScalarValue::Null(DataType::Int64),
-                ],
-                &[
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(3),
-                    ScalarValue::Int64(1),
-                ],
-                &[
-                    ScalarValue::Int32(10),
-                    ScalarValue::Int32(11),
-                    ScalarValue::Int32(30),
-                    ScalarValue::Int32(40),
-                ],
-            ],
-        );
-
-        let mut cat: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
-        cat.insert(
-            "l".into(),
-            Arc::new(MemoryTableSource::new(
-                "l",
-                (*l_schema).clone(),
-                vec![l_batch.clone()],
-            )),
-        );
-        cat.insert(
-            "r".into(),
-            Arc::new(MemoryTableSource::new(
-                "r",
-                (*r_schema).clone(),
-                vec![r_batch.clone()],
-            )),
-        );
+        // The last row of each side has a NULL first key.
+        let side = |schema: &Arc<Schema>, k0: [i64; 3], k1: [i64; 4], v: [i32; 4]| {
+            let mut k0 = super::ints(k0);
+            k0.push(ScalarValue::Null(DataType::Int64));
+            let v = v.map(ScalarValue::Int32);
+            scalar_batch(schema.clone(), &[&k0, &super::ints(k1), &v])
+        };
+        let l_batch = side(&l_schema, [10, 20, 999], [1, 2, 1, 1], [100, 200, 300, 400]);
+        let r_batch = side(&r_schema, [10, 10, 30], [1, 1, 3, 1], [10, 11, 30, 40]);
+        let cat = super::catalog([
+            ("l", &l_schema, vec![l_batch]),
+            ("r", &r_schema, vec![r_batch.clone()]),
+        ]);
 
         let cfg = ExecutionConfig::default().with_batch_size(2);
         for (jt, expected_rows) in [
@@ -2022,12 +1715,8 @@ mod multikey_rf_tests {
             let plan = PhysicalPlan::HashJoin {
                 build_side: Default::default(),
                 schema: out_schema.clone(),
-                left: Box::new(PhysicalPlan::Scan {
-                    spec: TableScanSpec::new("l", (*l_schema).clone()),
-                }),
-                right: Box::new(PhysicalPlan::Scan {
-                    spec: TableScanSpec::new("r", (*r_schema).clone()),
-                }),
+                left: super::scan("l", &l_schema),
+                right: super::scan("r", &r_schema),
                 join_type: jt,
                 on: vec![(col("lk0"), col("rk0")), (col("lk1"), col("rk1"))],
                 filter: None,
@@ -2047,15 +1736,8 @@ mod multikey_rf_tests {
             }
         }
 
-        let ht_right = HashJoinTable::build(
-            vec![r_batch],
-            r_schema,
-            &[col("rk0"), col("rk1")],
-            JoinType::Right,
-            None,
-            OperatorMetrics::new_arc(),
-        )
-        .unwrap();
+        let keys = [col("rk0"), col("rk1")];
+        let ht_right = super::table(vec![r_batch], r_schema, &keys, JoinType::Right);
         assert!(
             ht_right
                 .build_runtime_filter_at(0, "lk0", &DataType::Int64, 0.2)
@@ -2069,33 +1751,23 @@ fn failed_hash_index_build_returns_the_collector_charge() {
     use crate::memory_pool::estimate_batches_bytes;
 
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let keys = (0..512).map(ScalarValue::Int64).collect::<Vec<_>>();
-    let column = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
-    let batches = vec![RowVector::new(schema.clone(), vec![column]).unwrap()];
+    let batches = vec![int_batch(&schema, 0..512)];
     let bytes = estimate_batches_bytes(&batches);
     let pool = MemoryPool::new(bytes);
     let mut collector = MemoryReservation::new(Some(pool.clone()), "TestCollector");
     collector.try_grow(bytes).unwrap();
 
-    let result = HashJoinTable::build_with_input_charge(
+    // The index must exceed the remaining budget.
+    let charge = (&mut collector, true);
+    let keys = [col("k")];
+    assert_oom(charged(
         batches.clone(),
-        schema,
-        &[col("k")],
+        &keys,
         JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        Some(super::InputCharge {
-            reservation: &mut collector,
-            retained: true,
-        }),
-        &[],
-    );
-    let error = result
-        .err()
-        .expect("index must exceed the remaining budget");
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        (None, 1),
+        &pool,
+        charge,
+    ));
     assert_eq!(collector.bytes(), bytes);
     assert_eq!(pool.reserved_bytes(), bytes);
     assert_eq!(
@@ -2104,6 +1776,19 @@ fn failed_hash_index_build_returns_the_collector_charge() {
     );
     drop(collector);
     assert_eq!(pool.reserved_bytes(), 0);
+}
+
+/// Four batches of 4,096 rows with keys `i * step` and Int32 payloads `i`.
+fn key_value_batches(step: i64) -> Vec<RowVector> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let batch = |rows: std::ops::Range<i64>| {
+        let values: Vec<_> = rows.clone().map(|i| ScalarValue::Int32(i as i32)).collect();
+        scalar_batch(schema.clone(), &[&ints(rows.map(|i| i * step)), &values])
+    };
+    (0..4).map(|b| batch(b * 4096..(b + 1) * 4096)).collect()
 }
 
 #[test]
@@ -2115,27 +1800,7 @@ fn retained_multi_batch_concat_reserves_co_resident_buffers_before_allocating() 
     // concatenating kept + pruned-key columns allocates a full second copy while `batches`
     // stays pinned in memory. Even with `JoinType::Cross` (no lookup table), the pool must
     // reject the build BEFORE concatenation if `input_bytes + concat_bytes > limit`.
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("v", DataType::Int32, false),
-    ]));
-    let batches: Vec<RowVector> = (0..4)
-        .map(|b| {
-            let base = (b * 4096) as i64;
-            let ks: Vec<ScalarValue> = (0..4096).map(|i| ScalarValue::Int64(base + i)).collect();
-            let vs: Vec<ScalarValue> = (0..4096)
-                .map(|i| ScalarValue::Int32((base + i) as i32))
-                .collect();
-            RowVector::new(
-                schema.clone(),
-                vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int32, &vs).unwrap()),
-                ],
-            )
-            .unwrap()
-        })
-        .collect();
+    let batches = key_value_batches(1);
     let input_bytes = estimate_batches_bytes(&batches);
     // 1.75x `input_bytes`: holds the raw build batches plus the largest single column
     // in flight (`k` = 2/3 of row width -> ~1.67x) when `batches` is moved (`retained = false`),
@@ -2147,24 +1812,15 @@ fn retained_multi_batch_concat_reserves_co_resident_buffers_before_allocating() 
 
     // Case 1: Cross join (no lookup index at all) still needs `input + concat_kept` when
     // keeping all columns under `retained = true`.
-    let err = HashJoinTable::build_with_input_charge(
+    let charge = (&mut collector, true);
+    assert_oom(charged(
         batches.clone(),
-        schema.clone(),
         &[],
         JoinType::Cross,
-        None,
-        OperatorMetrics::new_arc(),
-        2,
-        Some(pool.clone()),
-        Some(super::InputCharge {
-            reservation: &mut collector,
-            retained: true,
-        }),
-        &[],
-    )
-    .err()
-    .expect("retained multi-batch concat must fail before exceeding the pool limit");
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        (None, 2),
+        &pool,
+        charge,
+    ));
     assert_eq!(collector.bytes(), input_bytes);
     assert_eq!(pool.reserved_bytes(), input_bytes);
     assert!(pool.peak_bytes() <= limit);
@@ -2172,24 +1828,16 @@ fn retained_multi_batch_concat_reserves_co_resident_buffers_before_allocating() 
     // Case 2: Inner join with pruned key (`right_output_indices = Some(&[1])`) must also
     // include the pruned key column's concatenated buffer in `concat_peak`, rejecting before
     // allocating `v` + `k` on top of pinned `batches`.
-    let err = HashJoinTable::build_with_input_charge(
+    let (keys, charge) = ([col("k")], (&mut collector, true));
+    let pruned = (Some(&[1][..]), 2);
+    assert_oom(charged(
         batches.clone(),
-        schema.clone(),
-        &[col("k")],
+        &keys,
         JoinType::Inner,
-        Some(&[1]),
-        OperatorMetrics::new_arc(),
-        2,
-        Some(pool.clone()),
-        Some(super::InputCharge {
-            reservation: &mut collector,
-            retained: true,
-        }),
-        &[],
-    )
-    .err()
-    .expect("retained multi-batch build with pruned key must fail cleanly into Grace spill");
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        pruned,
+        &pool,
+        charge,
+    ));
     assert_eq!(collector.bytes(), input_bytes);
     assert_eq!(pool.reserved_bytes(), input_bytes);
     assert!(pool.peak_bytes() <= limit);
@@ -2200,22 +1848,9 @@ fn retained_multi_batch_concat_reserves_co_resident_buffers_before_allocating() 
     assert_eq!(pool.reserved_bytes(), 0);
     let mut load_res = MemoryReservation::new(Some(pool.clone()), "GraceLoad");
     load_res.try_grow(input_bytes).unwrap();
-    let table = HashJoinTable::build_with_input_charge(
-        batches,
-        schema,
-        &[],
-        JoinType::Cross,
-        None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        Some(super::InputCharge {
-            reservation: &mut load_res,
-            retained: false,
-        }),
-        &[],
-    )
-    .expect("moved multi-batch build frees columns one at a time and fits in 1.5x budget");
+    let charge = (&mut load_res, false);
+    let table = charged(batches, &[], JoinType::Cross, (None, 1), &pool, charge)
+        .expect("moved multi-batch build frees columns one at a time and fits in 1.5x budget");
     drop(table);
     drop(load_res);
     assert_eq!(pool.reserved_bytes(), 0);
@@ -2227,44 +1862,19 @@ fn retained_multi_batch_lookup_accounts_for_pinned_input_bytes() {
 
     // Verify that even when `input_bytes + concat_bytes` fits, `Lookup::build_reserved`
     // still accounts for `pinned_input_bytes` still held by the caller until `Ok` returns.
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("v", DataType::Int32, false),
-    ]));
-    let batches: Vec<RowVector> = (0..4)
-        .map(|b| {
-            let base = (b * 4096) as i64;
-            // Sparse keys so Lookup uses hashed storage rather than a tiny direct array.
-            let ks: Vec<ScalarValue> = (0..4096)
-                .map(|i| ScalarValue::Int64((base + i) * 100_003))
-                .collect();
-            let vs: Vec<ScalarValue> = (0..4096)
-                .map(|i| ScalarValue::Int32((base + i) as i32))
-                .collect();
-            RowVector::new(
-                schema.clone(),
-                vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int32, &vs).unwrap()),
-                ],
-            )
-            .unwrap()
-        })
-        .collect();
+    // Sparse keys so Lookup uses hashed storage rather than a tiny direct array.
+    let batches = key_value_batches(100_003);
     let input_bytes = estimate_batches_bytes(&batches);
 
     // Measure the final in-memory table size (payload + lookup) under an unbounded pool.
-    let unbounded = MemoryPool::unbounded();
-    let probe_ht = HashJoinTable::build_with_input_charge(
+    let (keys, pruned) = ([col("k")], (Some(&[1][..]), 1));
+    let unbounded = Some(MemoryPool::unbounded());
+    let probe_ht = pooled(
         batches.clone(),
-        schema.clone(),
-        &[col("k")],
+        &keys,
         JoinType::Inner,
-        Some(&[1]),
-        OperatorMetrics::new_arc(),
-        1,
-        Some(unbounded.clone()),
-        None,
+        pruned,
+        unbounded.as_ref(),
         &[],
     )
     .unwrap();
@@ -2283,24 +1893,16 @@ fn retained_multi_batch_lookup_accounts_for_pinned_input_bytes() {
     let mut collector = MemoryReservation::new(Some(pool.clone()), "TestCollector");
     collector.try_grow(input_bytes).unwrap();
 
-    let err = HashJoinTable::build_with_input_charge(
+    // The lookup build must include pinned_input_bytes while the caller retains batches.
+    let charge = (&mut collector, true);
+    assert_oom(charged(
         batches.clone(),
-        schema,
-        &[col("k")],
+        &keys,
         JoinType::Inner,
-        Some(&[1]),
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        Some(super::InputCharge {
-            reservation: &mut collector,
-            retained: true,
-        }),
-        &[],
-    )
-    .err()
-    .expect("lookup build must include pinned_input_bytes while caller retains batches");
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        pruned,
+        &pool,
+        charge,
+    ));
     assert_eq!(collector.bytes(), input_bytes);
     assert_eq!(pool.reserved_bytes(), input_bytes);
     assert!(pool.peak_bytes() <= limit);
@@ -2370,16 +1972,7 @@ fn parallel_direct_lookup_matches_single_worker_for_unique_duplicate_and_nullabl
                 (&mut b64, &mut b128),
             );
             for row in 0..probe_vals.len() {
-                let mut a = Vec::new();
-                let mut b = Vec::new();
-                p_seq.visit(row, |hit| {
-                    a.push(hit);
-                    true
-                });
-                p_par.visit(row, |hit| {
-                    b.push(hit);
-                    true
-                });
+                let (a, b) = (hits(&p_seq, row), hits(&p_par, row));
                 assert_eq!(a, b, "{name} workers={workers} row={row}");
             }
         }
@@ -2418,44 +2011,22 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
         .unwrap()
         .to_flat();
 
-    let probe_k0 = Vector::from_scalars(
-        &DataType::Int64,
-        &[
-            ScalarValue::Int64(7),
-            ScalarValue::Int64(1),
-            ScalarValue::Int64(999_999),
-            ScalarValue::Null(DataType::Int64),
-        ],
-    )
-    .unwrap()
-    .to_flat();
-    let probe_k1 = Vector::from_scalars(
-        &DataType::Int64,
-        &[
-            ScalarValue::Int64(42),
-            ScalarValue::Int64(3),
-            ScalarValue::Int64(999_999),
-            ScalarValue::Int64(42),
-        ],
-    )
-    .unwrap()
-    .to_flat();
+    let mut probe_k0 = ints([7, 1, 999_999]);
+    probe_k0.push(ScalarValue::Null(DataType::Int64));
+    let probe_k0 = Vector::from_scalars(&DataType::Int64, &probe_k0)
+        .unwrap()
+        .to_flat();
+    let probe_k1 = ints([42, 3, 999_999, 42]);
+    let probe_k1 = Vector::from_scalars(&DataType::Int64, &probe_k1)
+        .unwrap()
+        .to_flat();
     let probe_keys = [probe_k0, probe_k1];
 
     let seq =
         Lookup::build_reserved(vec![k0.clone(), k1.clone()], n, 1, 0, &[], |_| Ok(())).unwrap();
     let (mut s64, mut s128) = (Vec::new(), Vec::new());
     let p_seq = seq.probe(&probe_keys, 4, (&mut s64, &mut s128));
-    let expected: Vec<Vec<u32>> = (0..4)
-        .map(|row| {
-            let mut hits = Vec::new();
-            p_seq.visit(row, |hit| {
-                hits.push(hit);
-                true
-            });
-            hits
-        })
-        .collect();
+    let expected: Vec<Vec<u32>> = (0..4).map(|row| hits(&p_seq, row)).collect();
     assert!(!expected[0].is_empty());
     assert!(!expected[1].is_empty());
     assert!(expected[2].is_empty());
@@ -2469,12 +2040,11 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
         let (mut p64, mut p128) = (Vec::new(), Vec::new());
         let p_par = par.probe(&probe_keys, 4, (&mut p64, &mut p128));
         for (row, exp) in expected.iter().enumerate() {
-            let mut got = Vec::new();
-            p_par.visit(row, |hit| {
-                got.push(hit);
-                true
-            });
-            assert_eq!(&got, exp, "sharded workers={workers} row={row}");
+            assert_eq!(
+                &hits(&p_par, row),
+                exp,
+                "sharded workers={workers} row={row}"
+            );
         }
     }
 
@@ -2497,11 +2067,7 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
     let (mut a64, mut a128) = (Vec::new(), Vec::new());
     let p_atomic = atomic.probe(&probe_keys, 4, (&mut a64, &mut a128));
     for (row, exp) in expected.iter().enumerate() {
-        let mut got = Vec::new();
-        p_atomic.visit(row, |hit| {
-            got.push(hit);
-            true
-        });
+        let mut got = hits(&p_atomic, row);
         got.sort_unstable();
         let mut exp_sorted = exp.clone();
         exp_sorted.sort_unstable();
@@ -2514,90 +2080,41 @@ fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() 
     let n = 2048usize;
     let pool = MemoryPool::new(64 * 1024 * 1024);
 
+    let build = |batch: RowVector, keys: &[Expr]| {
+        let pool = Some(&pool);
+        pooled(vec![batch], keys, JoinType::Inner, (None, 1), pool, &[]).unwrap()
+    };
+    let flat =
+        |ty: &DataType, values: &[ScalarValue]| Vector::from_scalars(ty, values).unwrap().to_flat();
+    let (mut p64, mut p128) = (Vec::new(), Vec::new());
+    let mut probe_hits = |table: &HashJoinTable, keys: &[FlatVector], rows: usize| {
+        let probe = (table.index.as_ref().unwrap()).probe(keys, rows, (&mut p64, &mut p128));
+        (0..rows).map(|row| hits(&probe, row)).collect::<Vec<_>>()
+    };
+    // Releases redundant keys for a probe of `probe_types` and checks the charge drops.
+    let release = |table: &mut HashJoinTable, probe_types: &[DataType], shrinks: bool| {
+        let before = table.pool_charge();
+        table.release_redundant_keys(probe_types);
+        assert_eq!(table.pool_charge() < before, shrinks);
+        assert!(table.pool_charge() <= before);
+    };
+
     // 1. Direct (dense unique single Int64 key)
     let direct_schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
     ]));
-    let direct_batch = RowVector::new(
-        direct_schema.clone(),
-        vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..n as i64)
-                        .map(|i| ScalarValue::Int64(i * 10))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-        ],
-    )
-    .unwrap();
-    let mut direct_ht = HashJoinTable::build_with_input_charge(
-        vec![direct_batch],
-        direct_schema,
-        &[col("k")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        None,
-        &[],
-    )
-    .unwrap();
-    assert!(
-        direct_ht
-            .index
-            .as_ref()
-            .unwrap()
-            .unique_direct_info()
-            .is_some()
-    );
-    let before = direct_ht.pool_charge();
-    direct_ht.release_redundant_keys(&[DataType::Int32]);
-    assert!(direct_ht.pool_charge() < before);
-    assert!(
-        direct_ht
-            .index
-            .as_ref()
-            .unwrap()
-            .unique_direct_info()
-            .is_some()
-    );
+    let n = n as i64;
+    let direct_batch = scalar_batch(direct_schema, &[&ints(0..n), &ints((0..n).map(|i| i * 10))]);
+    let mut direct_ht = build(direct_batch, &[col("k")]);
+    let is_direct = |ht: &HashJoinTable| ht.index.as_ref().unwrap().unique_direct_info().is_some();
+    assert!(is_direct(&direct_ht));
+    release(&mut direct_ht, &[DataType::Int32], true);
+    assert!(is_direct(&direct_ht));
     // Cross-type Int32 probe against Int64 Direct lookup still works after releasing keys.
-    let probe_i32 = [Vector::from_scalars(
-        &DataType::Int32,
-        &[ScalarValue::Int32(7), ScalarValue::Int32(9999)],
-    )
-    .unwrap()
-    .to_flat()];
-    let (mut p64, mut p128) = (Vec::new(), Vec::new());
-    let probe = direct_ht
-        .index
-        .as_ref()
-        .unwrap()
-        .probe(&probe_i32, 2, (&mut p64, &mut p128));
-    let mut hits0 = Vec::new();
-    probe.visit(0, |h| {
-        hits0.push(h);
-        true
-    });
-    let mut hits1 = Vec::new();
-    probe.visit(1, |h| {
-        hits1.push(h);
-        true
-    });
-    assert_eq!(hits0, vec![7]);
-    assert!(hits1.is_empty());
+    let probe_i32 = [ScalarValue::Int32(7), ScalarValue::Int32(9999)];
+    let probe_i32 = [flat(&DataType::Int32, &probe_i32)];
+    assert_eq!(probe_hits(&direct_ht, &probe_i32, 2), [vec![7], vec![]]);
     drop(direct_ht);
 
     // 2. DomainU128 (wide multi-key Int64 + Int64)
@@ -2605,220 +2122,38 @@ fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() 
         Field::new("k0", DataType::Int64, false),
         Field::new("k1", DataType::Int64, false),
     ]));
-    let wide_batch = RowVector::new(
-        wide_schema.clone(),
-        vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..n as i64)
-                        .map(|i| ScalarValue::Int64(i * 1_000_000_000_000))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..n as i64)
-                        .map(|i| ScalarValue::Int64(i * 1_000_000_000_000 + 3))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-        ],
-    )
-    .unwrap();
-    let mut wide_ht = HashJoinTable::build_with_input_charge(
-        vec![wide_batch],
-        wide_schema,
-        &[col("k0"), col("k1")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        None,
-        &[],
-    )
-    .unwrap();
-    let before = wide_ht.pool_charge();
-    wide_ht.release_redundant_keys(&[DataType::Int64, DataType::Int64]);
-    assert!(wide_ht.pool_charge() < before);
-    let pk0 = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42_000_000_000_000)])
-        .unwrap()
-        .to_flat();
-    let pk1 = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42_000_000_000_003)])
-        .unwrap()
-        .to_flat();
-    let wide_probe = [pk0, pk1];
-    let probe = wide_ht
-        .index
-        .as_ref()
-        .unwrap()
-        .probe(&wide_probe, 1, (&mut p64, &mut p128));
-    let mut wide_hits = Vec::new();
-    probe.visit(0, |h| {
-        wide_hits.push(h);
-        true
-    });
-    assert_eq!(wide_hits, vec![42]);
+    let wide = |offset| ints((0..n).map(|i| i * 1_000_000_000_000 + offset));
+    let wide_batch = scalar_batch(wide_schema, &[&wide(0), &wide(3)]);
+    let mut wide_ht = build(wide_batch, &[col("k0"), col("k1")]);
+    release(&mut wide_ht, &[DataType::Int64, DataType::Int64], true);
+    let wide_probe =
+        [42_000_000_000_000, 42_000_000_000_003].map(|key| flat(&DataType::Int64, &ints([key])));
+    assert_eq!(probe_hits(&wide_ht, &wide_probe, 1), [vec![42]]);
     drop(wide_ht);
 
     // 3. DomainU64 ShortUtf8 frees redundant keys; Generic (>16B Utf8) retains keys and charge.
     let utf8_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-    let short_utf8_batch = RowVector::new(
-        utf8_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Utf8,
-                &(0..64)
-                    .map(|i| ScalarValue::Utf8(format!("key_{i}")))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
-    let mut short_ht = HashJoinTable::build_with_input_charge(
-        vec![short_utf8_batch],
-        utf8_schema.clone(),
-        &[col("s")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        None,
-        &[],
-    )
-    .unwrap();
-    let before = short_ht.pool_charge();
-    short_ht.release_redundant_keys(&[DataType::Utf8]);
-    assert!(short_ht.pool_charge() < before);
-    let ps_short =
-        Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("key_19".to_string())])
-            .unwrap()
-            .to_flat();
-    let short_probe = [ps_short];
-    let probe = short_ht
-        .index
-        .as_ref()
-        .unwrap()
-        .probe(&short_probe, 1, (&mut p64, &mut p128));
-    let mut short_hits = Vec::new();
-    probe.visit(0, |h| {
-        short_hits.push(h);
-        true
-    });
-    assert_eq!(short_hits, vec![19]);
-    drop(short_ht);
-
-    let long_utf8_batch = RowVector::new(
-        utf8_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Utf8,
-                &(0..64)
-                    .map(|i| ScalarValue::Utf8(format!("long_generic_key_value_{i:016}")))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
-    let mut utf8_ht = HashJoinTable::build_with_input_charge(
-        vec![long_utf8_batch],
-        utf8_schema,
-        &[col("s")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        None,
-        &[],
-    )
-    .unwrap();
-    let before = utf8_ht.pool_charge();
-    utf8_ht.release_redundant_keys(&[DataType::Utf8]);
-    assert_eq!(utf8_ht.pool_charge(), before);
-    let ps = Vector::from_scalars(
-        &DataType::Utf8,
-        &[ScalarValue::Utf8(format!(
-            "long_generic_key_value_{:016}",
-            19
-        ))],
-    )
-    .unwrap()
-    .to_flat();
-    let utf8_probe = [ps];
-    let probe = utf8_ht
-        .index
-        .as_ref()
-        .unwrap()
-        .probe(&utf8_probe, 1, (&mut p64, &mut p128));
-    let mut utf8_hits = Vec::new();
-    probe.visit(0, |h| {
-        utf8_hits.push(h);
-        true
-    });
-    assert_eq!(utf8_hits, vec![19]);
-    drop(utf8_ht);
+    let utf8 = |name: &dyn Fn(i32) -> String, rows: std::ops::Range<i32>| {
+        rows.map(|i| ScalarValue::Utf8(name(i))).collect::<Vec<_>>()
+    };
+    let short = |i| format!("key_{i}");
+    let long = |i| format!("long_generic_key_value_{i:016}");
+    for (name, shrinks) in [(&short as &dyn Fn(i32) -> String, true), (&long, false)] {
+        let batch = scalar_batch(utf8_schema.clone(), &[&utf8(name, 0..64)]);
+        let mut utf8_ht = build(batch, &[col("s")]);
+        release(&mut utf8_ht, &[DataType::Utf8], shrinks);
+        let probe = [flat(&DataType::Utf8, &utf8(name, 19..20))];
+        assert_eq!(probe_hits(&utf8_ht, &probe, 1), [vec![19]]);
+    }
 
     // 4. Incompatible probe type (Int64 probe against Float64 DomainU64 Scalar build)
     // must retain keys so the linear cross-type fallback compares actual values.
     let f64_schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, false)]));
-    let f64_batch = RowVector::new(
-        f64_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Float64,
-                &[ScalarValue::Float64(1.0), ScalarValue::Float64(3.0)],
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
-    let mut f64_ht = HashJoinTable::build_with_input_charge(
-        vec![f64_batch],
-        f64_schema,
-        &[col("f")],
-        JoinType::Inner,
-        None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        None,
-        &[],
-    )
-    .unwrap();
-    let before = f64_ht.pool_charge();
-    f64_ht.release_redundant_keys(&[DataType::Int64]);
-    assert_eq!(f64_ht.pool_charge(), before);
-    let probe_i64 = [Vector::from_scalars(
-        &DataType::Int64,
-        &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
-    )
-    .unwrap()
-    .to_flat()];
-    let probe = f64_ht
-        .index
-        .as_ref()
-        .unwrap()
-        .probe(&probe_i64, 2, (&mut p64, &mut p128));
-    let mut hits0 = Vec::new();
-    probe.visit(0, |h| {
-        hits0.push(h);
-        true
-    });
-    let mut hits1 = Vec::new();
-    probe.visit(1, |h| {
-        hits1.push(h);
-        true
-    });
-    assert_eq!(hits0, vec![0]);
-    assert!(hits1.is_empty());
+    let f64_batch = scalar_batch(f64_schema, &[&[1.0, 3.0].map(ScalarValue::Float64)]);
+    let mut f64_ht = build(f64_batch, &[col("f")]);
+    release(&mut f64_ht, &[DataType::Int64], false);
+    let probe_i64 = [flat(&DataType::Int64, &ints([1, 2]))];
+    assert_eq!(probe_hits(&f64_ht, &probe_i64, 2), [vec![0], vec![]]);
     drop(f64_ht);
     assert_eq!(pool.reserved_bytes(), 0);
 }
@@ -2903,15 +2238,13 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
 
         for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
             let pool = MemoryPool::new(64 << 20);
-            let table = HashJoinTable::build_with_drivers_and_pool(
-                build_batches.clone(),
-                build_schema.clone(),
+            let (batches, existence) = (build_batches.clone(), (Some(&[][..]), 4));
+            let table = pooled(
+                batches,
                 &[col("rk")],
                 join_type,
-                Some(&[]),
-                OperatorMetrics::new_arc(),
-                4,
-                Some(pool.clone()),
+                existence,
+                Some(&pool),
                 &[],
             )
             .unwrap();
@@ -2949,28 +2282,14 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
                 .map(|(_, opt)| *opt)
                 .collect();
 
-            let mut scratch = JoinProbeScratch::default();
-            let mut got = Vec::new();
-            let spec = ProbeSpec {
-                probe_keys: &[col("lk")],
-                residual_filter: None,
-                output_schema: &probe_schema,
-                output_projection: None,
-                batch_size: 4096,
-            };
-            table
-                .probe_with_scratch(&probe_batch, &spec, &mut scratch, |out| {
-                    for r in out.active_indices() {
-                        got.push(match out.column(0).get_scalar(r) {
-                            ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Some(v),
-                            ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(i64::from(v)),
-                            ScalarValue::Null(_) => None,
-                            other => panic!("unexpected scalar {other:?}"),
-                        });
-                    }
-                    Ok(())
+            let got: Vec<_> = (probe_values(&table, &probe_batch, "lk").into_iter())
+                .map(|value| match value {
+                    ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Some(v),
+                    ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(i64::from(v)),
+                    ScalarValue::Null(_) => None,
+                    other => panic!("unexpected scalar {other:?}"),
                 })
-                .unwrap();
+                .collect();
             assert_eq!(
                 got, expected,
                 "mismatch for {join_type:?} {dt:?}->{probe_dt:?}"
@@ -2980,30 +2299,15 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
 
     // 2. Dictionary probe key exercises Lookup::probe + Probe::visit fallback on IntBitset.
     let i64_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
-    let b_vec = Arc::new(
-        Vector::from_scalars(
-            &DataType::Int64,
-            &[
-                ScalarValue::Int64(10),
-                ScalarValue::Int64(20),
-                ScalarValue::Int64(30),
-            ],
-        )
-        .unwrap(),
-    );
-    let b_batch = RowVector::new(i64_schema.clone(), vec![b_vec]).unwrap();
-    let anti_table = HashJoinTable::build_with_drivers_and_pool(
-        vec![b_batch],
-        i64_schema.clone(),
-        &[col("k")],
+    let existence = |batch: &RowVector, join_type, null_safe: &[bool]| {
+        let (batches, columns) = (vec![batch.clone()], (Some(&[][..]), 2));
+        pooled(batches, &[col("k")], join_type, columns, None, null_safe).unwrap()
+    };
+    let anti_table = existence(
+        &int_batch(&i64_schema, [10, 20, 30]),
         JoinType::LeftAnti,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        2,
-        None,
         &[],
-    )
-    .unwrap();
+    );
     assert!(
         anti_table
             .index
@@ -3012,74 +2316,23 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
             .int_bitset_info()
             .is_some()
     );
-    let dict_vals = Vector::from_scalars(
-        &DataType::Int64,
-        &[
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(15),
-            ScalarValue::Null(DataType::Int64),
-        ],
-    )
-    .unwrap();
-    let dict_indices = goose_vector::AlignedBuffer::from_slice(&[0u32, 1, 2, 1, 0, 1]);
+    let mut dict_vals = ints([10, 15]);
+    dict_vals.push(ScalarValue::Null(DataType::Int64));
     let dict_vec = Arc::new(Vector::Dictionary(DictionaryVector {
-        indices: dict_indices,
-        values: Arc::new(dict_vals),
+        indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1, 2, 1, 0, 1]),
+        values: Arc::new(Vector::from_scalars(&DataType::Int64, &dict_vals).unwrap()),
         nulls: None,
     }));
     let dict_probe = RowVector::new(i64_schema.clone(), vec![dict_vec]).unwrap();
-    let mut dict_got = Vec::new();
-    let mut scratch = JoinProbeScratch::default();
-    let spec = ProbeSpec {
-        probe_keys: &[col("k")],
-        residual_filter: None,
-        output_schema: &i64_schema,
-        output_projection: None,
-        batch_size: 4096,
-    };
-    anti_table
-        .probe_with_scratch(&dict_probe, &spec, &mut scratch, |out| {
-            for r in out.active_indices() {
-                dict_got.push(out.column(0).get_scalar(r));
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        dict_got,
-        vec![
-            ScalarValue::Int64(15),
-            ScalarValue::Null(DataType::Int64),
-            ScalarValue::Int64(15),
-            ScalarValue::Int64(15),
-        ]
-    );
+    let mut expected = ints([15, 0, 15, 15]);
+    expected[1] = ScalarValue::Null(DataType::Int64);
+    assert_eq!(probe_values(&anti_table, &dict_probe, "k"), expected);
 
     // 3. All-null build produces Storage::Empty (zero bytes) + empty LeftSemi RF; sparse
     //    i64::MIN..i64::MAX falls back to general lookup; null_equals_null skips bitset.
-    let null_batch = RowVector::new(
-        i64_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &vec![ScalarValue::Null(DataType::Int64); 8],
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
-    let empty_semi = HashJoinTable::build_with_drivers_and_pool(
-        vec![null_batch],
-        i64_schema.clone(),
-        &[col("k")],
-        JoinType::LeftSemi,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        2,
-        None,
-        &[],
-    )
-    .unwrap();
+    let nulls = vec![ScalarValue::Null(DataType::Int64); 8];
+    let null_batch = scalar_batch(i64_schema.clone(), &[&nulls]);
+    let empty_semi = existence(&null_batch, JoinType::LeftSemi, &[]);
     assert!(empty_semi.index.as_ref().unwrap().is_empty_storage());
     assert!(
         empty_semi
@@ -3087,58 +2340,11 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
             .is_some()
     );
 
-    let sparse_batch = RowVector::new(
-        i64_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &[ScalarValue::Int64(i64::MIN), ScalarValue::Int64(i64::MAX)],
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
-    let sparse_table = HashJoinTable::build_with_drivers_and_pool(
-        vec![sparse_batch.clone()],
-        i64_schema.clone(),
-        &[col("k")],
-        JoinType::LeftAnti,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        2,
-        None,
-        &[],
-    )
-    .unwrap();
-    assert!(
-        sparse_table
-            .index
-            .as_ref()
-            .unwrap()
-            .int_bitset_info()
-            .is_none()
-    );
-
-    let null_safe_table = HashJoinTable::build_with_drivers_and_pool(
-        vec![sparse_batch],
-        i64_schema,
-        &[col("k")],
-        JoinType::LeftAnti,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        2,
-        None,
-        &[true],
-    )
-    .unwrap();
-    assert!(
-        null_safe_table
-            .index
-            .as_ref()
-            .unwrap()
-            .int_bitset_info()
-            .is_none()
-    );
+    let sparse_batch = int_batch(&i64_schema, [i64::MIN, i64::MAX]);
+    for null_safe in [false, true] {
+        let table = existence(&sparse_batch, JoinType::LeftAnti, &[null_safe]);
+        assert!(table.index.as_ref().unwrap().int_bitset_info().is_none());
+    }
 }
 
 #[test]
@@ -3147,77 +2353,33 @@ fn existence_int_bitset_budget_admits_wide_dense_domain_and_respects_guards() {
     // Single 16K-row chunk shallow-cloned across batches keeps test input allocation tiny (~128
     // KiB) while driving realistic SF100-scale active row counts (9.5M) over a 600M integer
     // span (~71.5 MiB).
-    let chunk_vals: Vec<ScalarValue> = (1_i64..=16_384).map(ScalarValue::Int64).collect();
-    let chunk_batch = RowVector::new(
-        i64_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &chunk_vals).unwrap(),
-        )],
-    )
-    .unwrap();
+    let chunk_batch = int_batch(&i64_schema, 1..=16_384);
     let span: i64 = 600_000_000;
-    let bounds_batch = RowVector::new(
-        i64_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &[ScalarValue::Int64(1), ScalarValue::Int64(1 + span)],
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
+    let bounds_batch = int_batch(&i64_schema, [1, 1 + span]);
     let expected_bitset_bytes = ((span as usize) / 64 + 1) * std::mem::size_of::<u64>();
     assert!(
         expected_bitset_bytes > 64 * 1024 * 1024,
         "test domain must exceed the legacy 64 MiB cap"
     );
 
-    let probe_batch = RowVector::new(
-        i64_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &[
-                    ScalarValue::Int64(0),
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(42),
-                    ScalarValue::Int64(16_385),
-                    ScalarValue::Int64(span),
-                    ScalarValue::Int64(1 + span),
-                    ScalarValue::Int64(2 + span),
-                    ScalarValue::Null(DataType::Int64),
-                ],
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
-    let probe_spec = ProbeSpec {
-        probe_keys: &[col("k")],
-        residual_filter: None,
-        output_schema: &i64_schema,
-        output_projection: None,
-        batch_size: 4096,
+    let mut probe_keys = ints([0, 1, 42, 16_385, span, 1 + span, 2 + span]);
+    probe_keys.push(ScalarValue::Null(DataType::Int64));
+    let probe_batch = scalar_batch(i64_schema.clone(), &[&probe_keys]);
+    let run_probe = |table: &HashJoinTable| probe_values(table, &probe_batch, "k");
+    let expected_hits = ints([1, 42, 1 + span]);
+    let semi = |batches, pool: &Arc<MemoryPool>| {
+        let existence = (Some(&[][..]), 4);
+        pooled(
+            batches,
+            &[col("k")],
+            JoinType::LeftSemi,
+            existence,
+            Some(pool),
+            &[],
+        )
     };
-    let run_probe = |table: &HashJoinTable| {
-        let mut got = Vec::new();
-        let mut scratch = JoinProbeScratch::default();
-        table
-            .probe_with_scratch(&probe_batch, &probe_spec, &mut scratch, |out| {
-                for r in out.active_indices() {
-                    got.push(out.column(0).get_scalar(r));
-                }
-                Ok(())
-            })
-            .unwrap();
-        got
-    };
-    let expected_hits = vec![
-        ScalarValue::Int64(1),
-        ScalarValue::Int64(42),
-        ScalarValue::Int64(1 + span),
-    ];
+    let has_bitset =
+        |table: &HashJoinTable| table.index.as_ref().unwrap().int_bitset_info().is_some();
 
     // 1. Dense >64 MiB domain (9.5M active rows => density_cap ~76 MiB > 71.5 MiB) is admitted into
     //    IntBitset, accounts for the full bitset in MemoryPool reservation & peak_bytes, and probes
@@ -3225,25 +2387,9 @@ fn existence_int_bitset_budget_admits_wide_dense_domain_and_respects_guards() {
     let mut dense_batches = vec![chunk_batch.clone(); 580];
     dense_batches.push(bounds_batch.clone());
     let wide_pool = MemoryPool::new(512 * 1024 * 1024);
-    let wide_table = HashJoinTable::build_with_drivers_and_pool(
-        dense_batches.clone(),
-        i64_schema.clone(),
-        &[col("k")],
-        JoinType::LeftSemi,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(wide_pool.clone()),
-        &[],
-    )
-    .unwrap();
+    let wide_table = semi(dense_batches.clone(), &wide_pool).unwrap();
     assert!(
-        wide_table
-            .index
-            .as_ref()
-            .unwrap()
-            .int_bitset_info()
-            .is_some(),
+        has_bitset(&wide_table),
         "dense 600M-span LeftSemi build should use IntBitset under DEFAULT_MAX_DIRECT_BYTES"
     );
     assert!(
@@ -3265,25 +2411,9 @@ fn existence_int_bitset_budget_admits_wide_dense_domain_and_respects_guards() {
     let mut sparse_batches = vec![chunk_batch.clone(); 61];
     sparse_batches.push(bounds_batch);
     let sparse_pool = MemoryPool::new(512 * 1024 * 1024);
-    let sparse_table = HashJoinTable::build_with_drivers_and_pool(
-        sparse_batches,
-        i64_schema.clone(),
-        &[col("k")],
-        JoinType::LeftSemi,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(sparse_pool.clone()),
-        &[],
-    )
-    .unwrap();
+    let sparse_table = semi(sparse_batches, &sparse_pool).unwrap();
     assert!(
-        sparse_table
-            .index
-            .as_ref()
-            .unwrap()
-            .int_bitset_info()
-            .is_none(),
+        !has_bitset(&sparse_table),
         "sparse 600M-span build with ~1M rows must be rejected by density_cap"
     );
     assert_eq!(run_probe(&sparse_table), expected_hits);
@@ -3294,88 +2424,30 @@ fn existence_int_bitset_budget_admits_wide_dense_domain_and_respects_guards() {
     //    triggers MemoryLimitExceeded cleanly (allowing build_one_join to Grace-spill) with zero
     //    leaked reservation.
     let tight_pool = MemoryPool::new(128 * 1024 * 1024);
-    let tight_err = match HashJoinTable::build_with_drivers_and_pool(
-        dense_batches,
-        i64_schema,
-        &[col("k")],
-        JoinType::LeftSemi,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(tight_pool.clone()),
-        &[],
-    ) {
-        Ok(_) => panic!(
-            "128 MiB pool must reject 71.5 MiB bitset via pool/2 guard and fail fallback build cleanly for Grace spill"
-        ),
-        Err(err) => err,
-    };
-    assert_eq!(tight_err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    // It rejects the 71.5 MiB bitset via the pool/2 guard and fails the fallback build cleanly.
+    assert_oom(semi(dense_batches, &tight_pool));
     assert_eq!(tight_pool.reserved_bytes(), 0);
 
     // 4. End-to-end execution through `build_one_join`: when a tight memory pool (`pool / 2`)
     //    rejects `IntBitset` and the fallback build hits `MemoryLimitExceeded`, `build_one_join`
     //    catches the error and completes via Grace hash-join spill with exact output parity.
     let e2e_span: i64 = 32_000_000; // ~3.81 MiB bitset
-    let e2e_bounds = RowVector::new(
-        Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)])),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &[ScalarValue::Int64(1), ScalarValue::Int64(1 + e2e_span)],
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
-    let e2e_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let e2e_schema = i64_schema.clone();
+    let e2e_bounds = int_batch(&e2e_schema, [1, 1 + e2e_span]);
     // 37 × 16,384 ≈ 606K rows => density_cap ≈ 4.6 MiB > 3.81 MiB bitset;
     // 6 MiB pool => max_direct_bytes ≈ 3 MiB < 3.81 MiB (rejects IntBitset, triggers Grace spill).
     let mut e2e_build_batches = vec![chunk_batch; 37];
     e2e_build_batches.push(e2e_bounds);
-    let e2e_probe_batch = RowVector::new(
-        e2e_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &[
-                    ScalarValue::Int64(0),
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(42),
-                    ScalarValue::Int64(16_385),
-                    ScalarValue::Int64(1 + e2e_span),
-                    ScalarValue::Null(DataType::Int64),
-                ],
-            )
-            .unwrap(),
-        )],
-    )
-    .unwrap();
-    let mut catalog: std::collections::HashMap<String, Arc<dyn goose_vector::TableSource>> =
-        std::collections::HashMap::new();
-    catalog.insert(
-        "probe_t".to_string(),
-        Arc::new(goose_vector::MemoryTableSource::new(
-            "probe_t",
-            e2e_schema.as_ref().clone(),
-            vec![e2e_probe_batch],
-        )),
-    );
-    catalog.insert(
-        "build_t".to_string(),
-        Arc::new(goose_vector::MemoryTableSource::new(
-            "build_t",
-            e2e_schema.as_ref().clone(),
-            e2e_build_batches,
-        )),
-    );
+    let mut e2e_probe_keys = ints([0, 1, 42, 16_385, 1 + e2e_span]);
+    e2e_probe_keys.push(ScalarValue::Null(DataType::Int64));
+    let e2e_probe_batch = scalar_batch(e2e_schema.clone(), &[&e2e_probe_keys]);
+    let catalog = catalog([
+        ("probe_t", &e2e_schema, vec![e2e_probe_batch]),
+        ("build_t", &e2e_schema, e2e_build_batches),
+    ]);
     let plan = crate::planner::PhysicalPlan::HashJoin {
-        left: Box::new(crate::planner::PhysicalPlan::Scan {
-            spec: goose_ir::TableScanSpec::new("probe_t", e2e_schema.as_ref().clone()),
-        }),
-        right: Box::new(crate::planner::PhysicalPlan::Scan {
-            spec: goose_ir::TableScanSpec::new("build_t", e2e_schema.as_ref().clone()),
-        }),
+        left: scan("probe_t", &e2e_schema),
+        right: scan("build_t", &e2e_schema),
         join_type: JoinType::LeftSemi,
         on: vec![(col("k"), col("k"))],
         null_equals_null: vec![false],
@@ -3471,18 +2543,19 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
     //    rows.
     let (batches, weaks) = make_batches(true);
     let pool = MemoryPool::new(64 * 1024 * 1024);
-    let table = HashJoinTable::build_with_drivers_and_pool(
-        batches,
-        build_schema.clone(),
-        &[col("k0"), col("k1")],
-        JoinType::Right,
-        Some(&[2, 3]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(pool.clone()),
-        &[false, false],
-    )
-    .unwrap();
+    let build = |batches, keys: &[Expr], join_type, columns: &[usize]| {
+        let columns = (Some(columns), 4);
+        pooled(
+            batches,
+            keys,
+            join_type,
+            columns,
+            Some(&pool),
+            &[false, false],
+        )
+        .unwrap()
+    };
+    let table = build(batches, &[col("k0"), col("k1")], JoinType::Right, &[2, 3]);
     assert!(
         weaks.iter().all(|w| w.strong_count() == 0),
         "all multi-batch input column Arcs must be released after column-by-column drain"
@@ -3495,34 +2568,15 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
         Field::new("pk1", DataType::Int32, false),
     ]));
     // id=0 (in batch 0, kept), id=256 (batch 1 r=0, even -> kept), id=257 (batch 1 r=1, filtered).
-    let probe_batch = RowVector::new(
+    let int32s = |ids: &[i32], scale| {
+        ids.iter()
+            .map(|id| ScalarValue::Int32(id * scale))
+            .collect::<Vec<_>>()
+    };
+    let probe_batch = scalar_batch(
         probe_schema.clone(),
-        vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(0),
-                        ScalarValue::Int32(256),
-                        ScalarValue::Int32(257),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(0),
-                        ScalarValue::Int32(256 * 3),
-                        ScalarValue::Int32(257 * 3),
-                    ],
-                )
-                .unwrap(),
-            ),
-        ],
-    )
-    .unwrap();
+        &[&int32s(&[0, 256, 257], 1), &int32s(&[0, 256, 257], 3)],
+    );
     let out_schema = Arc::new(Schema::new(vec![
         Field::new("pk0", DataType::Int32, true),
         Field::new("v0", DataType::Int64, true),
@@ -3571,18 +2625,7 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
     // 2. Duplicate pruned bare-column key (`k0` used twice) must deduplicate cleanly without
     //    double-taking `col_vecs[0]`.
     let (dup_batches, dup_weaks) = make_batches(false);
-    let dup_table = HashJoinTable::build_with_drivers_and_pool(
-        dup_batches,
-        build_schema.clone(),
-        &[col("k0"), col("k0")],
-        JoinType::Inner,
-        Some(&[2]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(pool.clone()),
-        &[false, false],
-    )
-    .unwrap();
+    let dup_table = build(dup_batches, &[col("k0"), col("k0")], JoinType::Inner, &[2]);
     assert!(dup_weaks.iter().all(|w| w.strong_count() == 0));
     assert_eq!(dup_table.build_batch.num_rows, 8 * 256);
     drop(dup_table);
@@ -3596,27 +2639,9 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
         right: Box::new(Expr::Literal(ScalarValue::Int32(1))),
         data_type: DataType::Int32,
     };
-    let expr_table = HashJoinTable::build_with_drivers_and_pool(
-        expr_batches,
-        build_schema.clone(),
-        &[expr_key, col("k1")],
-        JoinType::Inner,
-        Some(&[2]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(pool.clone()),
-        &[false, false],
-    )
-    .unwrap();
+    let expr_table = build(expr_batches, &[expr_key, col("k1")], JoinType::Inner, &[2]);
     assert!(expr_weaks.iter().all(|w| w.strong_count() == 0));
-    let expr_probe = RowVector::new(
-        probe_schema,
-        vec![
-            Arc::new(Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(11)]).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(30)]).unwrap()),
-        ],
-    )
-    .unwrap();
+    let expr_probe = scalar_batch(probe_schema, &[&int32s(&[11], 1), &int32s(&[10], 3)]);
     let expr_out_schema = Arc::new(Schema::new(vec![
         Field::new("pk0", DataType::Int32, true),
         Field::new("v0", DataType::Int64, true),
@@ -3644,15 +2669,13 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
 
     // 4. Cross join with pruned columns skips key evaluation and drains cleanly.
     let (cross_batches, cross_weaks) = make_batches(false);
-    let cross_table = HashJoinTable::build_with_drivers_and_pool(
+    let columns = (Some(&[2][..]), 4);
+    let cross_table = pooled(
         cross_batches,
-        build_schema,
         &[],
         JoinType::Cross,
-        Some(&[2]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(pool.clone()),
+        columns,
+        Some(&pool),
         &[],
     )
     .unwrap();
@@ -3664,91 +2687,78 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
 }
 
 #[test]
-fn int_bitset_semi_anti_match_cross_type_numeric_probes() {
-    let build_values = [-3i64, 0, 7, 40];
-    let probes: Vec<(DataType, Vec<ScalarValue>, Vec<bool>)> = vec![
+fn int_bitset_semi_anti_match_cross_type_probes() {
+    use ScalarValue::*;
+    let nullable = |mut values: Vec<ScalarValue>| {
+        values.push(Null(values[0].data_type()));
+        values
+    };
+    let (t, f) = (true, false);
+    let numeric = vec![
         (
-            DataType::Int16,
-            vec![
-                ScalarValue::Int16(-3),
-                ScalarValue::Int16(1),
-                ScalarValue::Int16(40),
-                ScalarValue::Null(DataType::Int16),
-            ],
-            vec![true, false, true, false],
+            nullable(vec![Int16(-3), Int16(1), Int16(40)]),
+            vec![t, f, t, f],
+        ),
+        ([7, u32::MAX, 0].map(UInt32).to_vec(), vec![t, f, t]),
+        ([u64::MAX, 40, 6].map(UInt64).to_vec(), vec![f, t, f]),
+        (
+            nullable(
+                [7.0, 7.5, -0.0, f64::NAN, f64::INFINITY, -3.0]
+                    .map(Float64)
+                    .to_vec(),
+            ),
+            vec![t, f, t, f, f, t, f],
         ),
         (
-            DataType::UInt32,
-            vec![
-                ScalarValue::UInt32(7),
-                ScalarValue::UInt32(u32::MAX),
-                ScalarValue::UInt32(0),
-            ],
-            vec![true, false, true],
-        ),
-        (
-            DataType::UInt64,
-            vec![
-                ScalarValue::UInt64(u64::MAX),
-                ScalarValue::UInt64(40),
-                ScalarValue::UInt64(6),
-            ],
-            vec![false, true, false],
-        ),
-        (
-            DataType::Float64,
-            vec![
-                ScalarValue::Float64(7.0),
-                ScalarValue::Float64(7.5),
-                ScalarValue::Float64(-0.0),
-                ScalarValue::Float64(f64::NAN),
-                ScalarValue::Float64(f64::INFINITY),
-                ScalarValue::Float64(-3.0),
-                ScalarValue::Null(DataType::Float64),
-            ],
-            vec![true, false, true, false, false, true, false],
-        ),
-        (
-            DataType::Decimal(10, 2),
-            vec![
-                ScalarValue::Decimal128(700, 10, 2),
-                ScalarValue::Decimal128(701, 10, 2),
-                ScalarValue::Decimal128(-300, 10, 2),
-                ScalarValue::Decimal128(4_000, 10, 2),
-                ScalarValue::Null(DataType::Decimal(10, 2)),
-            ],
-            vec![true, false, true, true, false],
+            nullable(
+                [700, 701, -300, 4_000]
+                    .map(|v| Decimal128(v, 10, 2))
+                    .to_vec(),
+            ),
+            vec![t, f, t, t, f],
         ),
     ];
-    for build_dt in [DataType::Int32, DataType::Int64] {
+    // 1970-01-01 = 0, 1970-01-11 = 10, 1970-01-21 = 20
+    let day = 86_400_000_000;
+    let dates = ["1970-01-11", "1970-01-12", "not-a-date", "1970-01-01"];
+    let temporal = vec![
+        (
+            nullable(dates.map(|d| Utf8(d.into())).to_vec()),
+            vec![t, f, f, t, f],
+        ),
+        (
+            nullable(
+                [10 * day, 10 * day + 1, 20 * day]
+                    .map(TimestampMicros)
+                    .to_vec(),
+            ),
+            vec![t, f, t, f],
+        ),
+    ];
+    let builds = [
+        (
+            DataType::Int32,
+            [-3, 0, 7, 40].map(Int32).to_vec(),
+            &numeric,
+        ),
+        (DataType::Int64, ints([-3, 0, 7, 40]), &numeric),
+        (
+            DataType::Date32,
+            [0, 10, 20].map(Date32).to_vec(),
+            &temporal,
+        ),
+    ];
+    for (build_dt, build_scalars, probes) in builds {
         let build_schema = Arc::new(Schema::new(vec![Field::new("rk", build_dt.clone(), true)]));
-        let build_scalars: Vec<ScalarValue> = build_values
-            .iter()
-            .map(|&v| match build_dt {
-                DataType::Int32 => ScalarValue::Int32(v as i32),
-                _ => ScalarValue::Int64(v),
-            })
-            .collect();
-        let build_vec = Arc::new(Vector::from_scalars(&build_dt, &build_scalars).unwrap());
-        let build_batch = RowVector::new(build_schema.clone(), vec![build_vec]).unwrap();
-        for (probe_dt, probe_scalars, hits) in &probes {
+        let build_batch = scalar_batch(build_schema, &[&build_scalars]);
+        for (probe_scalars, hits) in probes {
+            let probe_dt = probe_scalars[0].data_type();
             let probe_schema =
                 Arc::new(Schema::new(vec![Field::new("lk", probe_dt.clone(), true)]));
-            let probe_vec = Arc::new(Vector::from_scalars(probe_dt, probe_scalars).unwrap());
-            let probe_batch = RowVector::new(probe_schema.clone(), vec![probe_vec]).unwrap();
+            let probe_batch = scalar_batch(probe_schema, &[probe_scalars]);
             for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
-                let table = HashJoinTable::build_with_drivers_and_pool(
-                    vec![build_batch.clone()],
-                    build_schema.clone(),
-                    &[col("rk")],
-                    join_type,
-                    Some(&[]),
-                    OperatorMetrics::new_arc(),
-                    2,
-                    None,
-                    &[],
-                )
-                .unwrap();
+                let (batches, existence) = (vec![build_batch.clone()], (Some(&[][..]), 2));
+                let table = pooled(batches, &[col("rk")], join_type, existence, None, &[]).unwrap();
                 assert!(
                     table.index.as_ref().unwrap().int_bitset_info().is_some(),
                     "expected an integer bitset for {build_dt:?}"
@@ -3756,129 +2766,24 @@ fn int_bitset_semi_anti_match_cross_type_numeric_probes() {
                 let expected: Vec<usize> = (0..probe_scalars.len())
                     .filter(|&row| hits[row] == (join_type == JoinType::LeftSemi))
                     .collect();
-                let spec = ProbeSpec {
-                    probe_keys: &[col("lk")],
-                    residual_filter: None,
-                    output_schema: &probe_schema,
-                    output_projection: None,
-                    batch_size: 4096,
-                };
-                let mut got = Vec::new();
-                table
-                    .probe_with_scratch(
-                        &probe_batch,
-                        &spec,
-                        &mut JoinProbeScratch::default(),
-                        |out| {
-                            for r in out.active_indices() {
-                                let value = out.column(0).get_scalar(r);
-                                let row = probe_scalars
-                                    .iter()
-                                    .position(|s| match (s, &value) {
-                                        (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
-                                            a.to_bits() == b.to_bits()
-                                        }
-                                        _ => *s == value,
-                                    })
-                                    .unwrap();
-                                got.push(row);
+                let mut got: Vec<_> = probe_values(&table, &probe_batch, "lk")
+                    .into_iter()
+                    .map(|value| {
+                        let same = |s: &ScalarValue| match (s, &value) {
+                            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
+                                a.to_bits() == b.to_bits()
                             }
-                            Ok(())
-                        },
-                    )
-                    .unwrap();
+                            _ => *s == value,
+                        };
+                        probe_scalars.iter().position(same).unwrap()
+                    })
+                    .collect();
                 got.sort_unstable();
                 assert_eq!(
                     got, expected,
                     "{join_type:?} {build_dt:?} build against {probe_dt:?} probe"
                 );
             }
-        }
-    }
-}
-
-#[test]
-fn int_bitset_semi_anti_match_date32_utf8_and_timestamp_probes() {
-    let build_schema = Arc::new(Schema::new(vec![Field::new("rk", DataType::Date32, true)]));
-    // 1970-01-01 = 0, 1970-01-11 = 10, 1970-01-21 = 20
-    let build_scalars = vec![
-        ScalarValue::Date32(0),
-        ScalarValue::Date32(10),
-        ScalarValue::Date32(20),
-    ];
-    let build_vec = Arc::new(Vector::from_scalars(&DataType::Date32, &build_scalars).unwrap());
-    let build_batch = RowVector::new(build_schema.clone(), vec![build_vec]).unwrap();
-
-    let probes: Vec<(DataType, Vec<ScalarValue>, Vec<bool>)> = vec![
-        (
-            DataType::Utf8,
-            vec![
-                ScalarValue::Utf8("1970-01-11".into()),
-                ScalarValue::Utf8("1970-01-12".into()),
-                ScalarValue::Utf8("not-a-date".into()),
-                ScalarValue::Utf8("1970-01-01".into()),
-                ScalarValue::Null(DataType::Utf8),
-            ],
-            vec![true, false, false, true, false],
-        ),
-        (
-            DataType::TimestampMicros,
-            vec![
-                ScalarValue::TimestampMicros(10 * 86_400_000_000),
-                ScalarValue::TimestampMicros(10 * 86_400_000_000 + 1),
-                ScalarValue::TimestampMicros(20 * 86_400_000_000),
-                ScalarValue::Null(DataType::TimestampMicros),
-            ],
-            vec![true, false, true, false],
-        ),
-    ];
-
-    for (probe_dt, probe_scalars, hits) in &probes {
-        let probe_schema = Arc::new(Schema::new(vec![Field::new("lk", probe_dt.clone(), true)]));
-        let probe_vec = Arc::new(Vector::from_scalars(probe_dt, probe_scalars).unwrap());
-        let probe_batch = RowVector::new(probe_schema.clone(), vec![probe_vec]).unwrap();
-        for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
-            let table = HashJoinTable::build_with_drivers_and_pool(
-                vec![build_batch.clone()],
-                build_schema.clone(),
-                &[col("rk")],
-                join_type,
-                Some(&[]),
-                OperatorMetrics::new_arc(),
-                2,
-                None,
-                &[],
-            )
-            .unwrap();
-            assert!(table.index.as_ref().unwrap().int_bitset_info().is_some());
-            let expected: Vec<usize> = (0..probe_scalars.len())
-                .filter(|&row| hits[row] == (join_type == JoinType::LeftSemi))
-                .collect();
-            let spec = ProbeSpec {
-                probe_keys: &[col("lk")],
-                residual_filter: None,
-                output_schema: &probe_schema,
-                output_projection: None,
-                batch_size: 4096,
-            };
-            let mut got = Vec::new();
-            table
-                .probe_with_scratch(
-                    &probe_batch,
-                    &spec,
-                    &mut JoinProbeScratch::default(),
-                    |out| {
-                        for r in out.active_indices() {
-                            let value = out.column(0).get_scalar(r);
-                            let row = probe_scalars.iter().position(|s| *s == value).unwrap();
-                            got.push(row);
-                        }
-                        Ok(())
-                    },
-                )
-                .unwrap();
-            got.sort_unstable();
-            assert_eq!(got, expected, "{join_type:?} Date32 vs {probe_dt:?}");
         }
     }
 }
@@ -3905,34 +2810,12 @@ fn hot_key_grace_semi_and_anti_joins_record_only_matching_probe_rows() {
         (Some(1), BUILD_ROWS - 2),
         (Some(1), BUILD_ROWS - 1),
     ];
-    let probe = RowVector::new(
+    let keys =
+        probe_rows.map(|(k, _)| k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64));
+    let probe = scalar_batch(
         Arc::new(probe_schema.clone()),
-        vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &probe_rows
-                        .iter()
-                        .map(|(k, _)| {
-                            k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64)
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &probe_rows
-                        .iter()
-                        .map(|(_, v)| ScalarValue::Int64(*v))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-        ],
-    )
-    .unwrap();
+        &[&keys, &ints(probe_rows.map(|(_, v)| v))],
+    );
     let build: Vec<RowVector> = (0..BUILD_ROWS)
         .step_by(16_384)
         .map(|start| {
@@ -3956,24 +2839,10 @@ fn hot_key_grace_semi_and_anti_joins_record_only_matching_probe_rows() {
             .unwrap()
         })
         .collect();
-    let mut catalog: std::collections::HashMap<String, Arc<dyn goose_vector::TableSource>> =
-        std::collections::HashMap::new();
-    catalog.insert(
-        "probe_t".into(),
-        Arc::new(goose_vector::MemoryTableSource::new(
-            "probe_t",
-            probe_schema.clone(),
-            vec![probe],
-        )),
-    );
-    catalog.insert(
-        "build_t".into(),
-        Arc::new(goose_vector::MemoryTableSource::new(
-            "build_t",
-            build_schema.clone(),
-            build,
-        )),
-    );
+    let catalog = catalog([
+        ("probe_t", &probe_schema, vec![probe]),
+        ("build_t", &build_schema, build),
+    ]);
     for (join_type, expected) in [
         (
             JoinType::LeftSemi,
@@ -3990,12 +2859,8 @@ fn hot_key_grace_semi_and_anti_joins_record_only_matching_probe_rows() {
         ),
     ] {
         let plan = crate::planner::PhysicalPlan::HashJoin {
-            left: Box::new(crate::planner::PhysicalPlan::Scan {
-                spec: goose_ir::TableScanSpec::new("probe_t", probe_schema.clone()),
-            }),
-            right: Box::new(crate::planner::PhysicalPlan::Scan {
-                spec: goose_ir::TableScanSpec::new("build_t", build_schema.clone()),
-            }),
+            left: scan("probe_t", &probe_schema),
+            right: scan("build_t", &build_schema),
             join_type,
             on: vec![(col("k"), col("bk"))],
             null_equals_null: vec![false],
@@ -4065,66 +2930,31 @@ fn rf_memory_budget_scales_with_large_pools_and_bloom_steps_down_gracefully() {
     let pool_4g = MemoryPool::new(4usize * 1024 * 1024 * 1024);
     let pool_96g = MemoryPool::new(96usize * 1024 * 1024 * 1024);
 
-    assert_eq!(
-        super::rf_memory_budget_from_pool(Some(&pool_8m)),
-        256 * 1024
-    );
-    assert_eq!(
-        super::rf_memory_budget_from_pool(Some(&pool_32m)),
-        1024 * 1024
-    );
-    assert_eq!(
-        super::rf_memory_budget_from_pool(Some(&pool_4g)),
-        128 * 1024 * 1024
-    );
-    assert_eq!(
-        super::rf_memory_budget_from_pool(Some(&pool_96g)),
-        512 * 1024 * 1024
-    );
-    {
-        let host = goose_ir::GlobalContext::isolated().build();
-        let _guard = host.enter();
-        assert_eq!(super::rf_memory_budget_from_pool(None), 128 * 1024 * 1024);
+    let mib = 1024 * 1024;
+    for (pool, budget) in [
+        (pool_8m, 256 * 1024),
+        (pool_32m, mib),
+        (pool_4g, 128 * mib),
+        (pool_96g, 512 * mib),
+    ] {
+        assert_eq!(super::rf_memory_budget_from_pool(Some(&pool)), budget);
     }
-    {
-        let host = goose_ir::GlobalContext::isolated()
-            .cgroup_memory_limit_bytes(Some(4 * 1024 * 1024 * 1024))
-            .build();
-        let _guard = host.enter();
-        assert_eq!(super::rf_memory_budget_from_pool(None), 128 * 1024 * 1024);
-    }
-    {
-        let host = goose_ir::GlobalContext::isolated()
-            .cgroup_memory_limit_bytes(Some(64 * 1024 * 1024 * 1024))
-            .build();
-        let _guard = host.enter();
-        assert_eq!(super::rf_memory_budget_from_pool(None), 512 * 1024 * 1024);
+    for (limit, budget) in [
+        (None, 128 * mib),
+        (Some(4096 * mib), 128 * mib),
+        (Some(64 * 1024 * mib), 512 * mib),
+    ] {
+        with_cgroup_limit(limit, || {
+            assert_eq!(super::rf_memory_budget_from_pool(None), budget);
+        });
     }
 
     // 150,000 wide-span keys: default Bloom needs 512 KiB, half-Bloom needs 256 KiB;
     // under a 128 KiB budget (16,384 blocks = ~6.99 bits/key >= 6 bits/key), graceful step-down
     // must still build a selective Bloom instead of dropping to a no-op min-max range.
-    let n = 150_000usize;
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let vals: Vec<i64> = (0..n as i64).map(|i| i * 10_000 + 1).collect();
-    let batch = RowVector::new(
-        Arc::clone(&schema),
-        vec![Arc::new(Vector::Flat(FlatVector::Int64 {
-            values: goose_vector::AlignedBuffer::from_slice(&vals),
-            nulls: None,
-        }))],
-    )
-    .unwrap();
-    let metrics = OperatorMetrics::new_arc();
-    let mut table = HashJoinTable::build(
-        vec![batch],
-        schema,
-        &[col("k")],
-        JoinType::Inner,
-        None,
-        metrics,
-    )
-    .unwrap();
+    let batch = int_batch(&schema, (0..150_000).map(|i| i * 10_000 + 1));
+    let mut table = table(vec![batch], schema, &[col("k")], JoinType::Inner);
     table.rf_memory_budget = 128 * 1024;
     let rf = table
         .build_runtime_filter_at(0, "k", &DataType::Int64, 0.1)
@@ -4152,9 +2982,6 @@ fn rf_memory_budget_scales_with_large_pools_and_bloom_steps_down_gracefully() {
 #[test]
 fn right_semi_join_matches_left_semi_join_with_swapped_inputs() {
     use std::collections::HashMap;
-
-    use goose_vector::MemoryTableSource;
-    use goose_vector::TableSource;
 
     use crate::planner::PhysicalPlan;
 
@@ -4205,29 +3032,10 @@ fn right_semi_join_matches_left_semi_join_with_swapped_inputs() {
             })
             .collect::<Vec<_>>()
     };
-    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
-        (
-            "a".to_owned(),
-            Arc::new(MemoryTableSource::new(
-                "a",
-                a_schema.clone(),
-                batches(&a_schema, &a_cols),
-            )) as Arc<dyn TableSource>,
-        ),
-        (
-            "b".to_owned(),
-            Arc::new(MemoryTableSource::new(
-                "b",
-                b_schema.clone(),
-                batches(&b_schema, &b_cols),
-            )) as Arc<dyn TableSource>,
-        ),
+    let catalog = catalog([
+        ("a", &a_schema, batches(&a_schema, &a_cols)),
+        ("b", &b_schema, batches(&b_schema, &b_cols)),
     ]);
-    let scan = |name: &str, schema: &Schema| {
-        Box::new(PhysicalPlan::Scan {
-            spec: goose_ir::TableScanSpec::new(name, schema.clone()),
-        })
-    };
     let join = |kind: JoinType, filter: Option<Expr>, null_safe: bool| {
         let (left, right, on) = if kind == JoinType::LeftSemi {
             (
@@ -4400,26 +3208,39 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
     // 32 morsels: morsel 0 contains keys {1, 2} matching every matchable build row;
     // morsels 1..31 contain key 99; morsel 31 also contains 0 to trigger division-by-zero
     // when a fallible filter is present.
-    let mut probe_batches = Vec::with_capacity(32);
-    for m in 0..32usize {
-        let vals: Vec<ScalarValue> = if m == 0 {
-            vec![1i64.into(), 2i64.into()]
-        } else if m == 31 {
-            vec![99i64.into(), 0i64.into()]
-        } else {
-            vec![99i64.into(), 99i64.into()]
-        };
-        probe_batches.push(
-            RowVector::new(
-                Arc::clone(&probe_schema),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
-                )],
-            )
-            .unwrap(),
-        );
-    }
+    let probe_batches: Vec<_> = (0..32)
+        .map(|m| match m {
+            0 => int_batch(&probe_schema, [1, 2]),
+            31 => int_batch(&probe_schema, [99, 0]),
+            _ => int_batch(&probe_schema, [99, 99]),
+        })
+        .collect();
 
+    let build_batch = |rows: &[(Option<i64>, i64)]| {
+        let keys: Vec<_> = (rows.iter())
+            .map(|(k, _)| k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
+            .collect();
+        scalar_batch(
+            build_schema.clone(),
+            &[&keys, &ints(rows.iter().map(|r| r.1))],
+        )
+    };
+    // Sorted (key, value) build rows a right semi join returns.
+    let rows = |batches: &[RowVector]| {
+        let mut rows: Vec<(Option<i64>, i64)> = (batches.iter())
+            .flat_map(|b| {
+                (0..b.num_rows).map(|r| {
+                    match (b.columns[0].get_scalar(r), b.columns[1].get_scalar(r)) {
+                        (ScalarValue::Null(_), ScalarValue::Int64(v)) => (None, v),
+                        (ScalarValue::Int64(k), ScalarValue::Int64(v)) => (Some(k), v),
+                        other => panic!("unexpected row {other:?}"),
+                    }
+                })
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
     let make_catalog = |build_rows: Vec<(Option<i64>, i64)>| {
         let reads = Arc::new(AtomicUsize::new(0));
         let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
@@ -4434,22 +3255,10 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
                 reads: Arc::clone(&reads),
             }),
         );
-        let bks: Vec<ScalarValue> = build_rows
-            .iter()
-            .map(|(k, _)| k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
-            .collect();
-        let bvs: Vec<ScalarValue> = build_rows.iter().map(|(_, v)| (*v).into()).collect();
         let build_batch = if build_rows.is_empty() {
             RowVector::empty(Arc::clone(&build_schema))
         } else {
-            RowVector::new(
-                Arc::clone(&build_schema),
-                vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &bks).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &bvs).unwrap()),
-                ],
-            )
-            .unwrap()
+            build_batch(&build_rows)
         };
         catalog.insert(
             "build".to_string(),
@@ -4488,19 +3297,8 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
     });
     let cfg1 = crate::ExecutionConfig::default().with_num_drivers(1);
     let (batches, _) = crate::Coordinator::execute(&plan, &cfg1, &catalog).unwrap();
-    let mut got: Vec<(i64, i64)> = batches
-        .iter()
-        .flat_map(|b| {
-            (0..b.num_rows).map(|r| {
-                match (b.columns[0].get_scalar(r), b.columns[1].get_scalar(r)) {
-                    (ScalarValue::Int64(k), ScalarValue::Int64(v)) => (k, v),
-                    other => panic!("unexpected row {other:?}"),
-                }
-            })
-        })
-        .collect();
-    got.sort_unstable();
-    assert_eq!(got, vec![(1, 10), (1, 40), (2, 20)]);
+    let matched = [(Some(1), 10), (Some(1), 40), (Some(2), 20)];
+    assert_eq!(rows(&batches), matched);
     assert_eq!(
         reads.load(Ordering::Relaxed),
         1,
@@ -4509,21 +3307,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
 
     // Multi-driver execution: give every morsel `{1, 2}` across 64 morsels so whichever
     // driver finishes a morsel first trips early stop independently of scheduling order.
-    let multi_batches: Vec<RowVector> = (0..64)
-        .map(|_| {
-            RowVector::new(
-                Arc::clone(&probe_schema),
-                vec![Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
-                    )
-                    .unwrap(),
-                )],
-            )
-            .unwrap()
-        })
-        .collect();
+    let multi_batches = vec![int_batch(&probe_schema, [1, 2]); 64];
     let multi_reads = Arc::new(AtomicUsize::new(0));
     let mut multi_catalog = catalog.clone();
     multi_catalog.insert(
@@ -4535,19 +3319,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
     );
     let cfg4 = crate::ExecutionConfig::default().with_num_drivers(4);
     let (batches, _) = crate::Coordinator::execute(&plan, &cfg4, &multi_catalog).unwrap();
-    let mut got4: Vec<(i64, i64)> = batches
-        .iter()
-        .flat_map(|b| {
-            (0..b.num_rows).map(|r| {
-                match (b.columns[0].get_scalar(r), b.columns[1].get_scalar(r)) {
-                    (ScalarValue::Int64(k), ScalarValue::Int64(v)) => (k, v),
-                    other => panic!("unexpected row {other:?}"),
-                }
-            })
-        })
-        .collect();
-    got4.sort_unstable();
-    assert_eq!(got4, vec![(1, 10), (1, 40), (2, 20)]);
+    assert_eq!(rows(&batches), matched);
     assert!(
         multi_reads.load(Ordering::Relaxed) < 64,
         "expected early probe termination across drivers, scanned {}",
@@ -4589,22 +3361,10 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         Arc::new(MemoryTableSource::new(
             "mid",
             mid_schema.clone(),
-            vec![
-                RowVector::new(
-                    Arc::new(mid_schema.clone()),
-                    vec![
-                        Arc::new(
-                            Vector::from_scalars(&DataType::Int64, &[99i64.into(), 777i64.into()])
-                                .unwrap(),
-                        ),
-                        Arc::new(
-                            Vector::from_scalars(&DataType::Int64, &[1i64.into(), 2i64.into()])
-                                .unwrap(),
-                        ),
-                    ],
-                )
-                .unwrap(),
-            ],
+            vec![scalar_batch(
+                Arc::new(mid_schema.clone()),
+                &[&ints([99, 777]), &ints([1, 2])],
+            )],
         )),
     );
     let full_schema = probe_schema.merge(&mid_schema);
@@ -4636,25 +3396,16 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
     // so early stop waits until a NULL probe row arrives (morsel 5) and stops before morsel 31.
     let nullable_probe_schema =
         Arc::new(Schema::new(vec![Field::new("pk", DataType::Int64, true)]));
-    let mut nullable_batches = Vec::with_capacity(32);
-    for m in 0..32usize {
-        let vals: Vec<ScalarValue> = if m == 0 {
-            vec![1i64.into(), 2i64.into()]
-        } else if m == 5 {
-            vec![ScalarValue::Null(DataType::Int64), 99i64.into()]
-        } else {
-            vec![99i64.into(), 99i64.into()]
-        };
-        nullable_batches.push(
-            RowVector::new(
-                Arc::clone(&nullable_probe_schema),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
-                )],
-            )
-            .unwrap(),
-        );
-    }
+    let nullable_batches: Vec<_> = (0..32)
+        .map(|m| match m {
+            0 => int_batch(&nullable_probe_schema, [1, 2]),
+            5 => scalar_batch(
+                nullable_probe_schema.clone(),
+                &[&[ScalarValue::Null(DataType::Int64), 99i64.into()]],
+            ),
+            _ => int_batch(&nullable_probe_schema, [99, 99]),
+        })
+        .collect();
     let ns_reads = Arc::new(AtomicUsize::new(0));
     let mut ns_catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
     ns_catalog.insert(
@@ -4673,28 +3424,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         Arc::new(MemoryTableSource::new(
             "build",
             build_schema.as_ref().clone(),
-            vec![
-                RowVector::new(
-                    Arc::clone(&build_schema),
-                    vec![
-                        Arc::new(
-                            Vector::from_scalars(
-                                &DataType::Int64,
-                                &[1i64.into(), 2i64.into(), ScalarValue::Null(DataType::Int64)],
-                            )
-                            .unwrap(),
-                        ),
-                        Arc::new(
-                            Vector::from_scalars(
-                                &DataType::Int64,
-                                &[10i64.into(), 20i64.into(), 30i64.into()],
-                            )
-                            .unwrap(),
-                        ),
-                    ],
-                )
-                .unwrap(),
-            ],
+            vec![build_batch(&[(Some(1), 10), (Some(2), 20), (None, 30)])],
         )),
     );
     let ns_plan = PhysicalPlan::HashJoin {
@@ -4713,20 +3443,7 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         output_projection: Some((vec![], vec![0, 1])),
     };
     let (batches, _) = crate::Coordinator::execute(&ns_plan, &cfg1, &ns_catalog).unwrap();
-    let mut got_ns: Vec<(Option<i64>, i64)> = batches
-        .iter()
-        .flat_map(|b| {
-            (0..b.num_rows).map(|r| {
-                match (b.columns[0].get_scalar(r), b.columns[1].get_scalar(r)) {
-                    (ScalarValue::Null(_), ScalarValue::Int64(v)) => (None, v),
-                    (ScalarValue::Int64(k), ScalarValue::Int64(v)) => (Some(k), v),
-                    other => panic!("unexpected row {other:?}"),
-                }
-            })
-        })
-        .collect();
-    got_ns.sort_unstable();
-    assert_eq!(got_ns, vec![(None, 30), (Some(1), 10), (Some(2), 20)]);
+    assert_eq!(rows(&batches), [(None, 30), (Some(1), 10), (Some(2), 20)]);
     assert_eq!(
         ns_reads.load(Ordering::Relaxed),
         6,
