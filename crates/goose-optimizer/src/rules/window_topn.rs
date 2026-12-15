@@ -41,53 +41,31 @@ impl OptimizerRule for WindowTopNPushdown {
                 let conjuncts = predicates.len();
                 let filter_safe =
                     goose_function::expr_is_infallible(predicate, Some(&input.schema_ref()));
-                loop {
-                    match input {
-                        LogicalPlan::Project {
-                            input: child,
-                            exprs,
-                            schema,
-                        } => {
-                            let source = child.schema_ref();
-                            if !exprs
-                                .iter()
-                                .all(|e| goose_function::expr_is_infallible(e, Some(&source)))
-                            {
-                                return Ok(Transformed::no(node));
-                            }
-                            predicates = predicates
-                                .iter()
-                                .filter_map(|p| {
-                                    super::bindings::map_columns(p, |column| {
-                                        let expr = super::bindings::unalias(
-                                            exprs.get(super::bindings::slot(column, schema)?)?,
-                                        );
-                                        matches!(expr, Expr::Column { .. }).then(|| expr.clone())
-                                    })
-                                })
-                                .collect();
-                            input = child;
-                        }
-                        LogicalPlan::SubqueryAlias {
-                            input: child,
-                            alias,
-                            schema,
-                        } => {
-                            let output = schema.with_qualifier(alias.as_str());
-                            let inner = child.schema();
-                            predicates = predicates
-                                .iter()
-                                .filter_map(|p| {
-                                    super::bindings::map_columns(p, |column| {
-                                        let index = super::bindings::slot(column, &output)?;
-                                        inner.fields.get(index).map(goose_ir::col_ref)
-                                    })
-                                })
-                                .collect();
-                            input = child;
-                        }
-                        _ => break,
+                while let LogicalPlan::Project {
+                    input: child,
+                    exprs,
+                    schema,
+                } = input
+                {
+                    let source = child.schema_ref();
+                    if !exprs
+                        .iter()
+                        .all(|e| goose_function::expr_is_infallible(e, Some(&source)))
+                    {
+                        return Ok(Transformed::no(node));
                     }
+                    predicates = predicates
+                        .iter()
+                        .filter_map(|p| {
+                            super::bindings::map_columns(p, |column| {
+                                let expr = super::bindings::unalias(
+                                    exprs.get(super::bindings::slot(column, schema)?)?,
+                                );
+                                matches!(expr, Expr::Column { .. }).then(|| expr.clone())
+                            })
+                        })
+                        .collect();
+                    input = child;
                 }
                 if let LogicalPlan::Window {
                     window_exprs,

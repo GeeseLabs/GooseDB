@@ -76,19 +76,13 @@ fn plain(e: &Expr, schema: &Schema) -> Option<Expr> {
 }
 fn branch(mut p: &LogicalPlan) -> Option<Branch> {
     let mut outputs: Vec<usize> = (0..p.schema().len()).collect();
-    loop {
-        match p {
-            LogicalPlan::SubqueryAlias { input, .. } => p = input,
-            LogicalPlan::Project { input, exprs, .. } => {
-                let schema = input.schema();
-                outputs = outputs
-                    .iter()
-                    .map(|&i| slot(super::bindings::unalias(exprs.get(i)?), &schema))
-                    .collect::<Option<_>>()?;
-                p = input;
-            }
-            _ => break,
-        }
+    while let LogicalPlan::Project { input, exprs, .. } = p {
+        let schema = input.schema();
+        outputs = outputs
+            .iter()
+            .map(|&i| slot(super::bindings::unalias(exprs.get(i)?), &schema))
+            .collect::<Option<_>>()?;
+        p = input;
     }
     let LogicalPlan::Aggregate {
         input,
@@ -105,15 +99,9 @@ fn branch(mut p: &LogicalPlan) -> Option<Branch> {
     }
     let mut source = input.as_ref();
     let mut predicates = Vec::new();
-    loop {
-        match source {
-            LogicalPlan::SubqueryAlias { input, .. } => source = input,
-            LogicalPlan::Filter { input, predicate } => {
-                predicates.push(plain(predicate, &input.schema())?);
-                source = input;
-            }
-            _ => break,
-        }
+    while let LogicalPlan::Filter { input, predicate } = source {
+        predicates.push(plain(predicate, &input.schema())?);
+        source = input;
     }
     let source = match source {
         LogicalPlan::TableScan(scan) if scan.limit.is_none() => {
@@ -179,9 +167,7 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
                 default_groups,
                 ..
             } => group_exprs.is_empty() && default_groups.is_empty(),
-            LogicalPlan::Project { input, .. } | LogicalPlan::SubqueryAlias { input, .. } => {
-                scalar(input)
-            }
+            LogicalPlan::Project { input, .. } => scalar(input),
             LogicalPlan::Join {
                 left,
                 right,

@@ -240,9 +240,12 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
         };
         let input = match projection {
             Some(exprs) => L::Project {
-                input: Box::new(L::SubqueryAlias {
-                    input: Box::new(input),
-                    alias: "q".into(),
+                input: Box::new(L::Union {
+                    inputs: vec![
+                        L::TableScan(TableScanSpec::new("l", left.clone())),
+                        L::TableScan(TableScanSpec::new("r", right.clone())),
+                    ],
+                    all: true,
                     schema: out.with_qualifier("q"),
                 }),
                 exprs,
@@ -2611,27 +2614,19 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
         all: true,
         schema: cte_schema.clone(),
     };
-    let ref_a = L::SubqueryAlias {
-        input: Box::new(L::Filter {
-            input: Box::new(L::CteRef {
-                id: 1,
-                schema: cte_schema.clone(),
-            }),
-            predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2001i64)),
+    let ref_a = L::Filter {
+        input: Box::new(L::CteRef {
+            id: 1,
+            schema: cte_schema.with_qualifier("a"),
         }),
-        alias: "a".into(),
-        schema: cte_schema.with_qualifier("a"),
+        predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2001i64)),
     };
-    let ref_b = L::SubqueryAlias {
-        input: Box::new(L::Filter {
-            input: Box::new(L::CteRef {
-                id: 1,
-                schema: cte_schema.clone(),
-            }),
-            predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2002i64)),
+    let ref_b = L::Filter {
+        input: Box::new(L::CteRef {
+            id: 1,
+            schema: cte_schema.with_qualifier("b"),
         }),
-        alias: "b".into(),
-        schema: cte_schema.with_qualifier("b"),
+        predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2002i64)),
     };
     let body_schema = Schema::new(
         cte_schema
@@ -4690,12 +4685,8 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
     cfg_4w_no_bcast.broadcast_threshold_bytes = 0;
 
     let alias_ref = |id: u64, schema: &Schema, alias: &str| -> L {
-        L::SubqueryAlias {
-            input: Box::new(L::CteRef {
-                id,
-                schema: schema.clone(),
-            }),
-            alias: alias.into(),
+        L::CteRef {
+            id,
             schema: schema.with_qualifier(alias),
         }
     };
@@ -4857,20 +4848,16 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         schema: agg_cte_schema.clone(),
     };
     let tiny_k1 = |alias: &str, v1: i64, v2: i64| -> L {
-        L::SubqueryAlias {
-            input: Box::new(L::Filter {
-                input: Box::new(L::CteRef {
-                    id: 3,
-                    schema: agg_cte_schema.clone(),
-                }),
-                predicate: binary(
-                    binary(col("p_flag"), BinaryOp::Eq, lit(v1)),
-                    BinaryOp::And,
-                    binary(col("p_k1"), BinaryOp::Eq, lit(v2)),
-                ),
+        L::Filter {
+            input: Box::new(L::CteRef {
+                id: 3,
+                schema: agg_cte_schema.with_qualifier(alias),
             }),
-            alias: alias.into(),
-            schema: agg_cte_schema.with_qualifier(alias),
+            predicate: binary(
+                binary(col("p_flag"), BinaryOp::Eq, lit(v1)),
+                BinaryOp::And,
+                binary(col("p_k1"), BinaryOp::Eq, lit(v2)),
+            ),
         }
     };
     let k1_pair_schema = agg_cte_schema
@@ -4937,20 +4924,16 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
     // 4. Negative cost guard: heavily filtered consumers (`p_flag = 1 AND p_k2 = 3`) must NOT
     //    trigger wasteful pre-partitioning of the full Scan CTE.
     let filtered_ref = |alias: &str, fval: i64| -> L {
-        L::SubqueryAlias {
-            input: Box::new(L::Filter {
-                input: Box::new(L::CteRef {
-                    id: 4,
-                    schema: big_schema.clone(),
-                }),
-                predicate: binary(
-                    binary(col("p_flag"), BinaryOp::Eq, lit(fval)),
-                    BinaryOp::And,
-                    binary(col("p_k2"), BinaryOp::Eq, lit(3i64)),
-                ),
+        L::Filter {
+            input: Box::new(L::CteRef {
+                id: 4,
+                schema: big_schema.with_qualifier(alias),
             }),
-            alias: alias.into(),
-            schema: big_schema.with_qualifier(alias),
+            predicate: binary(
+                binary(col("p_flag"), BinaryOp::Eq, lit(fval)),
+                BinaryOp::And,
+                binary(col("p_k2"), BinaryOp::Eq, lit(3i64)),
+            ),
         }
     };
     let filtered_logical = L::WithCtes {

@@ -181,7 +181,6 @@ fn operator_name(plan: &LogicalPlan) -> &'static str {
         LogicalPlan::Limit { .. } => "Limit",
         LogicalPlan::TopN { .. } => "TopN",
         LogicalPlan::Distinct { .. } => "Distinct",
-        LogicalPlan::SubqueryAlias { .. } => "SubqueryAlias",
         LogicalPlan::Sink { .. } => "Sink",
         LogicalPlan::CteRef { .. } => "CteRef",
         LogicalPlan::Values { .. } => "Values",

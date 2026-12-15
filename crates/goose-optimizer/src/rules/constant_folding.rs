@@ -55,7 +55,6 @@ impl OptimizerRule for ConstantFolding {
                     | LogicalPlan::Distinct { .. }
                     | LogicalPlan::WithCtes { .. }
                     | LogicalPlan::CteRef { .. }
-                    | LogicalPlan::SubqueryAlias { .. }
                     | LogicalPlan::Union { .. }
                     | LogicalPlan::SetOperation { .. }
                     | LogicalPlan::Sink { .. }

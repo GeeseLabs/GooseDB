@@ -146,12 +146,6 @@ fn rebase_scan(
         }
     };
     match plan {
-        LogicalPlan::SubqueryAlias { input, schema, .. } => {
-            if schema != source || !rebase_scan(input, source, bindings) {
-                return false;
-            }
-            rebind(schema);
-        }
         LogicalPlan::Filter { input, predicate } => {
             if predicate.contains_subquery() || !rebase_scan(input, source, bindings) {
                 return false;
@@ -485,7 +479,7 @@ fn strip_covered_sort(input: &mut LogicalPlan, keys: &[goose_ir::SortExpr]) -> b
     loop {
         candidate = match candidate {
             LogicalPlan::Sort { .. } => break,
-            LogicalPlan::Project { input, .. } | LogicalPlan::SubqueryAlias { input, .. } => input,
+            LogicalPlan::Project { input, .. } => input,
             _ => return false,
         };
     }
@@ -495,7 +489,6 @@ fn strip_covered_sort(input: &mut LogicalPlan, keys: &[goose_ir::SortExpr]) -> b
     #[stacksafe::stacksafe]
     fn strip(child: &mut LogicalPlan, count: usize) -> bool {
         match child {
-            LogicalPlan::SubqueryAlias { input, .. } => strip(input, count),
             LogicalPlan::Project { input, exprs, .. } if exprs.iter().all(is_trivial_copy) => {
                 strip(input, count)
             }
@@ -523,7 +516,6 @@ impl OptimizerRule for RedundantElimination {
             | LogicalPlan::TopN { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::Distinct { input }
-            | LogicalPlan::SubqueryAlias { input, .. }
             | LogicalPlan::Window { input, .. }
             | LogicalPlan::Unnest { input, .. }
                 if is_empty(input) =>
@@ -578,18 +570,12 @@ impl OptimizerRule for RedundantElimination {
                 schema,
             } => {
                 let mut changed = false;
-                // Alias layers change bindings but preserve slot order. Resolve
-                // the outer expressions in the visible schema before substitution.
                 let visible = input.schema();
-                let mut child = input.as_mut();
-                while let LogicalPlan::SubqueryAlias { input, .. } = child {
-                    child = input;
-                }
                 if let LogicalPlan::Project {
                     input: inner_input,
                     exprs: inner_exprs,
                     schema: inner_schema,
-                } = child
+                } = input.as_mut()
                     && schemas_type_compatible(inner_schema, &visible)
                 {
                     let base_schema = inner_input.schema();
@@ -1002,11 +988,6 @@ mod tests {
             input: Box::new(node),
             window_exprs: vec![],
             partition_limit: None,
-            schema: src.clone(),
-        };
-        node = LogicalPlan::SubqueryAlias {
-            input: Box::new(node),
-            alias: "q".into(),
             schema: src,
         };
         node = LogicalPlan::Unnest {
@@ -1102,15 +1083,10 @@ mod tests {
         assert!(matches!(single, LogicalPlan::Project { .. }));
         let distinct = optimize(union(vec![zero, scan], false));
         assert!(matches!(distinct, LogicalPlan::Union { all: false, .. }));
-        let alias = LogicalPlan::SubqueryAlias {
-            input: Box::new(single),
-            schema: schema.with_global_ids(),
-            alias: "q".into(),
-        };
         let output = schema.with_global_ids().with_qualifier("out");
         let result = optimize(LogicalPlan::Project {
-            exprs: vec![col_ref(alias.schema().field(0))],
-            input: Box::new(alias),
+            exprs: vec![col_ref(single.schema().field(0))],
+            input: Box::new(single),
             schema: output.clone(),
         });
         assert_eq!(result.schema(), output);

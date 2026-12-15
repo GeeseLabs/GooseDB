@@ -390,9 +390,9 @@ fn compare_interior(
 fn has_outer_order(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Sort { .. } | LogicalPlan::TopN { .. } => true,
-        LogicalPlan::Project { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. } => has_outer_order(input),
+        LogicalPlan::Project { input, .. } | LogicalPlan::Limit { input, .. } => {
+            has_outer_order(input)
+        }
         LogicalPlan::WithCtes { body, .. } => has_outer_order(body),
         _ => false,
     }

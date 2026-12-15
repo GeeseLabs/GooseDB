@@ -484,7 +484,6 @@ fn collect_cte_uses<'a>(
             collect_cte_uses(left, &left_req, found)?;
             collect_cte_uses(right, &right_req, found)
         }
-        LogicalPlan::SubqueryAlias { input, .. } => collect_cte_uses(input, required, found),
         LogicalPlan::CteRef { id, schema } => {
             found.consumers.entry(*id).or_default().push(schema);
             found
@@ -921,18 +920,6 @@ fn prune(
             changed |= body_changed;
             **body = new_body;
             Ok((plan, changed))
-        }
-        LogicalPlan::SubqueryAlias {
-            input,
-            schema,
-            alias,
-        } => {
-            let (new_input, changed) = prune(input.take(), required, uses)?;
-            let new_schema = new_input.schema().with_qualifier(alias.as_str());
-            let sch_changed = new_schema != *schema;
-            **input = new_input;
-            *schema = new_schema;
-            Ok((plan, changed || sch_changed))
         }
         LogicalPlan::SetOperation { inputs, .. } => {
             let (new_inputs, any_changed) = prune_set_inputs(std::mem::take(inputs), uses)?;

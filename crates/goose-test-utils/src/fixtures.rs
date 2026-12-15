@@ -128,9 +128,9 @@ pub fn format_rows(rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<String>> {
 pub fn plan_is_ordered(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Sort { .. } | LogicalPlan::TopN { .. } => true,
-        LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. } => plan_is_ordered(input),
+        LogicalPlan::Limit { input, .. } | LogicalPlan::Project { input, .. } => {
+            plan_is_ordered(input)
+        }
         _ => false,
     }
 }

@@ -42,7 +42,6 @@ fn columns(mut p: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
                 }
                 p = input;
             }
-            LogicalPlan::SubqueryAlias { input, .. } => p = input,
             _ => return Some((p, cols)),
         }
     }

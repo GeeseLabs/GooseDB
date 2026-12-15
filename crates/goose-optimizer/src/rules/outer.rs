@@ -131,20 +131,12 @@ fn rejects(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
 /// Resolve output slots positionally. An alias can change every ID and name,
 /// while a column projection can also reorder, duplicate or omit slots.
 pub(super) fn projected_join(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
-    if !matches!(
-        plan,
-        LogicalPlan::Join { .. } | LogicalPlan::Project { .. } | LogicalPlan::SubqueryAlias { .. }
-    ) {
+    if !matches!(plan, LogicalPlan::Join { .. } | LogicalPlan::Project { .. }) {
         return None;
     }
     let mut slots: Vec<_> = (0..plan.schema_ref().len()).collect();
     loop {
         match plan {
-            LogicalPlan::SubqueryAlias { input, schema, .. }
-                if schema.len() == input.schema_ref().len() =>
-            {
-                plan = input
-            }
             LogicalPlan::Project {
                 input,
                 exprs,
@@ -259,7 +251,7 @@ fn strengthen<'a>(
         (JoinType::Full, false, true) => JoinType::Right,
         _ => return false,
     };
-    while let LogicalPlan::Project { input, .. } | LogicalPlan::SubqueryAlias { input, .. } = plan {
+    while let LogicalPlan::Project { input, .. } = plan {
         plan = input;
     }
     let LogicalPlan::Join { join_type, .. } = plan else {
@@ -934,17 +926,13 @@ mod tests {
         assert!(!filtered(ak.clone()).transformed);
         assert!(filtered(bk.clone()).transformed);
         let renamed = Schema::new(vec![
-            Field::new("payload", DataType::Int64, true),
-            Field::new("key", DataType::Int64, false),
+            Field::new("payload", DataType::Int64, true).with_qualifier("q"),
+            Field::new("key", DataType::Int64, false).with_qualifier("q"),
         ]);
-        let projected = LogicalPlan::SubqueryAlias {
-            input: Box::new(LogicalPlan::Project {
-                input: Box::new(ab),
-                exprs: vec![bk.clone().alias("payload"), ak.clone().alias("key")],
-                schema: renamed.clone(),
-            }),
+        let projected = LogicalPlan::Project {
+            input: Box::new(ab),
+            exprs: vec![bk.clone().alias("payload"), ak.clone().alias("key")],
             schema: renamed,
-            alias: "q".into(),
         };
         let inner = |filter| {
             test_join(

@@ -340,7 +340,6 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
     use LogicalPlan::*;
     let input_schema = match p {
         TableScan(s) if s.limit.is_none() => scan_schema(s),
-        SubqueryAlias { input, .. } => return canonical(input),
         Values { rows, .. } if rows.iter().flatten().any(is_repr_sensitive) => return None,
         CteRef { .. } | Values { .. } | EmptyRelation { .. } => return Some(p.clone()),
         WithCtes { .. } => return None,

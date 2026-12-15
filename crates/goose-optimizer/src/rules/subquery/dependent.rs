@@ -328,10 +328,6 @@ impl DependentJoin {
                 exprs.extend(self.fields().map(|f| col_ref(&f)));
                 *schema = self.extended(original);
             }
-            LogicalPlan::SubqueryAlias { input, schema, .. } => {
-                **input = self.push(input.take(), rewrite)?;
-                *schema = self.extended(original);
-            }
             LogicalPlan::Union { inputs, schema, .. }
             | LogicalPlan::SetOperation { inputs, schema, .. } => {
                 for branch in inputs {

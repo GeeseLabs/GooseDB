@@ -7,12 +7,10 @@ Sort: [total DESC NULLS LAST]
    └─ Aggregate: groupBy=[[region]], aggr=[[SUM(score)]]
       └─ Project: [region, score]
          └─ Join (Inner): on=[user_id = id]
-            ├─ SubqueryAlias: e
-            │  └─ Project: [column1 AS user_id, column2 AS score]
-            │     └─ Values: 3 rows, schema=[column1: Int64, column2: Int64]
-            └─ SubqueryAlias: u
-               └─ Project: [column1 AS id, column2 AS region]
-                  └─ Values: 2 rows, schema=[column1: Int64, column2: Utf8]
+            ├─ Project: [column1 AS user_id, column2 AS score]
+            │  └─ Values: 3 rows, schema=[column1: Int64, column2: Int64]
+            └─ Project: [column1 AS id, column2 AS region]
+               └─ Values: 2 rows, schema=[column1: Int64, column2: Utf8]
 
 == Physical Plan ==
 SortExec: [total DESC NULLS LAST]

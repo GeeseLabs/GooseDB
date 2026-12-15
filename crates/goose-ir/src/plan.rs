@@ -769,11 +769,6 @@ pub enum LogicalPlan {
         all: bool,
         schema: Schema,
     },
-    SubqueryAlias {
-        input: Box<LogicalPlan>,
-        alias: String,
-        schema: Schema,
-    },
     Values {
         schema: Schema,
         rows: Vec<Vec<ScalarValue>>,
@@ -839,7 +834,6 @@ impl_plan_traits! {
     Distinct { input },
     SetOperation { inputs, op, all, schema },
     Union { inputs, all, schema },
-    SubqueryAlias { input, alias, schema },
     Values { schema, rows },
     EmptyRelation { produce_one_row, schema },
     Sink { input, spec }
@@ -885,7 +879,7 @@ macro_rules! logical_inputs {
                 | Self::Project { input, .. } | Self::Aggregate { input, .. }
                 | Self::Sort { input, .. } | Self::Limit { input, .. }
                 | Self::TopN { input, .. } | Self::Distinct { input }
-                | Self::SubqueryAlias { input, .. } | Self::Sink { input, .. } => visit(input),
+                | Self::Sink { input, .. } => visit(input),
                 Self::TableScan(_) | Self::CteRef { .. } | Self::Values { .. } | Self::EmptyRelation { .. } => Ok(()),
             }
         }
@@ -914,7 +908,7 @@ macro_rules! logical_inputs {
                 Self::Sort { exprs, .. } | Self::TopN { exprs, .. } =>
                     exprs.$iter().try_for_each(|key| visit(&$($mutable)? key.expr)),
                 Self::WithCtes { .. } | Self::CteRef { .. } | Self::Limit { .. } | Self::Distinct { .. }
-                | Self::SetOperation { .. } | Self::Union { .. } | Self::SubqueryAlias { .. }
+                | Self::SetOperation { .. } | Self::Union { .. }
                 | Self::Values { .. } | Self::EmptyRelation { .. } | Self::Sink { .. } => Ok(()),
             }
         }
@@ -1250,9 +1244,6 @@ impl LogicalPlan {
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::TopN { input, .. }
             | LogicalPlan::Distinct { input } => input.schema_ref(),
-            LogicalPlan::SubqueryAlias { alias, schema, .. } => {
-                Cow::Owned(schema.with_qualifier(alias))
-            }
             LogicalPlan::Unnest { input, fields, .. } => {
                 let mut schema = input.schema();
                 schema.fields.extend(fields.iter().cloned());
@@ -1446,9 +1437,6 @@ impl LogicalPlan {
                         })
                         .collect(),
                 }
-            }
-            Self::SubqueryAlias { alias, schema, .. } => {
-                unary!(SubqueryAlias, "SubqueryAlias takes 1 child", alias, schema)
             }
             Self::Sink { spec, .. } => unary!(Sink, "Sink takes 1 child", spec),
         })

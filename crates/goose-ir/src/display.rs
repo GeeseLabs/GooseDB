@@ -641,10 +641,6 @@ impl LogicalPlan {
             LogicalPlan::CteRef { id, .. } => {
                 out.push_str(&format!("{pad}CteRef {}\n", cte_label(*id)));
             }
-            LogicalPlan::SubqueryAlias { input, alias, .. } => {
-                out.push_str(&format!("{pad}SubqueryAlias: {alias}\n"));
-                input.format_node(pad.child(true), out);
-            }
             LogicalPlan::Values { rows, schema } => {
                 out.push_str(&format!(
                     "{pad}Values: {} rows, schema={schema}\n",

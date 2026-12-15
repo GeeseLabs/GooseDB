@@ -456,7 +456,11 @@ impl<'a> PhysicalPlanner<'a> {
                             }
                         }
                     }
-                    sizes.record_cte_partitioning(cte.id, cte_delivered_partitioning(&plan));
+                    sizes.record_cte_partitioning(
+                        cte.id,
+                        plan.schema(),
+                        cte_delivered_partitioning(&plan),
+                    );
                     phys_ctes.push(PhysicalCteDef { id: cte.id, plan });
                 }
                 let body = self.plan_with_preference(body, num_workers, sizes, preferred)?;
@@ -468,19 +472,8 @@ impl<'a> PhysicalPlanner<'a> {
             LogicalPlan::CteRef { id, schema } => Ok(PhysicalPlan::CteRef {
                 id: *id,
                 schema: schema.clone(),
-                partitioning: sizes.cte_partitioning(*id),
+                partitioning: sizes.cte_partitioning(*id, schema),
             }),
-            LogicalPlan::SubqueryAlias {
-                input,
-                alias,
-                schema,
-            } => {
-                let qualified = schema.with_qualifier(alias);
-                let child = input.schema();
-                let mapped =
-                    remap_preference(preferred, &qualified, |i| Some(col(&child.field(i).name)));
-                self.plan_with_preference(input, num_workers, sizes, &mapped)
-            }
             LogicalPlan::Filter { input, predicate } => {
                 let inp = self.plan_with_preference(input, num_workers, sizes, preferred)?;
                 Ok(self.push_filter_into_scan(inp, predicate))
@@ -888,7 +881,7 @@ fn rewrite_expr_columns(expr: Expr, resolve: &impl Fn(&Expr) -> Option<Expr>) ->
 
 impl PhysicalPlanner<'_> {
     /// When a distributed pure ranking `Window` with `partition_limit` sits directly
-    /// over a prefix-chain `ROLLUP` (through optional `SubqueryAlias` and `Project`),
+    /// over a prefix-chain `ROLLUP` (through optional `Project`),
     /// pass the remapped prefix window into `plan_aggregate_with_window_prune` so
     /// complete lower rollup levels prune in-place without a `SharedCte` or full
     /// `RollupOutput` materialization.
@@ -930,39 +923,6 @@ impl PhysicalPlanner<'_> {
 
         loop {
             match cur {
-                LogicalPlan::SubqueryAlias {
-                    input: inner,
-                    alias,
-                    schema,
-                } => {
-                    let qualified = schema.with_qualifier(alias);
-                    let child_schema = inner.schema();
-                    let map_col = |e: &Expr| {
-                        let slot = goose_ir::properties::column_slot(e, &qualified)
-                            .or_else(|| goose_ir::properties::column_slot(e, schema))?;
-                        Some(col_ref(child_schema.fields.get(slot)?))
-                    };
-                    let Some(next_part) = part_exprs
-                        .into_iter()
-                        .map(|e| rewrite_expr_columns(e, &map_col))
-                        .collect::<Option<Vec<_>>>()
-                    else {
-                        return Ok(None);
-                    };
-                    let Some(next_order) = order_exprs
-                        .into_iter()
-                        .map(|mut s| {
-                            s.expr = rewrite_expr_columns(s.expr, &map_col)?;
-                            Some(s)
-                        })
-                        .collect::<Option<Vec<_>>>()
-                    else {
-                        return Ok(None);
-                    };
-                    part_exprs = next_part;
-                    order_exprs = next_order;
-                    cur = inner;
-                }
                 LogicalPlan::Project {
                     input: inner,
                     exprs,
@@ -1143,10 +1103,7 @@ fn push_local_window_prefix(
     })
 }
 
-fn set_input_provably_distinct(mut logical: &LogicalPlan, physical: &PhysicalPlan) -> bool {
-    while let LogicalPlan::SubqueryAlias { input, .. } = logical {
-        logical = input;
-    }
+fn set_input_provably_distinct(logical: &LogicalPlan, physical: &PhysicalPlan) -> bool {
     matches!(
         logical,
         LogicalPlan::Distinct { .. }
@@ -1155,7 +1112,7 @@ fn set_input_provably_distinct(mut logical: &LogicalPlan, physical: &PhysicalPla
     ) || matches!(physical, PhysicalPlan::Distinct { partial: false, .. })
 }
 
-/// Resolve a join key expression through pass-through `Filter`/`Project`/`SubqueryAlias`
+/// Resolve a join key expression through pass-through `Filter`/`Project`
 /// wrappers down to a column slot in `CteRef { id: cte_id }`.
 fn resolve_cte_key_slot(mut plan: &LogicalPlan, cte_id: u64, expr: &Expr) -> Option<usize> {
     let mut current = expr.clone();
@@ -1165,17 +1122,6 @@ fn resolve_cte_key_slot(mut plan: &LogicalPlan, cte_id: u64, expr: &Expr) -> Opt
                 return goose_ir::properties::column_slot(&current, schema);
             }
             LogicalPlan::Filter { input, .. } => {
-                plan = input;
-            }
-            LogicalPlan::SubqueryAlias {
-                input,
-                alias,
-                schema,
-            } => {
-                let qualified = schema.with_qualifier(alias);
-                let slot = goose_ir::properties::column_slot(&current, &qualified)
-                    .or_else(|| goose_ir::properties::column_slot(&current, schema))?;
-                current = col_ref(input.schema().fields.get(slot)?);
                 plan = input;
             }
             LogicalPlan::Project {
@@ -1223,32 +1169,23 @@ fn extract_hash_slots(plan: &PhysicalPlan, cte_schema: &Schema) -> Option<Vec<us
     (!slots.is_empty()).then_some(slots)
 }
 
-/// Returns true if `plan` is a pure pass-through (`Filter`/`Project`/`SubqueryAlias`)
+/// Returns true if `plan` is a pure pass-through (`Filter`/`Project`)
 /// directly over `CteRef { id: cte_id }`.
 fn is_direct_cte_ref(mut plan: &LogicalPlan, cte_id: u64) -> bool {
     loop {
         match plan {
             LogicalPlan::CteRef { id, .. } => return *id == cte_id,
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::SubqueryAlias { input, .. } => plan = input,
+            LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => plan = input,
             _ => return false,
         }
     }
 }
 
-/// Returns true if `plan` reaches `CteRef { id: cte_id }` through `SubqueryAlias` only
-/// (which is erased during physical planning), without intervening physical unary operators
-/// like `Filter` or `Project` that cannot safely consume a pre-broadcasted stream without
-/// triggering `LayoutRepair` or wasting wire bytes on filtered rows.
-fn is_direct_broadcast_cte_ref(mut plan: &LogicalPlan, cte_id: u64) -> bool {
-    loop {
-        match plan {
-            LogicalPlan::CteRef { id, .. } => return *id == cte_id,
-            LogicalPlan::SubqueryAlias { input, .. } => plan = input,
-            _ => return false,
-        }
-    }
+/// Returns true if `plan` is directly `CteRef { id: cte_id }`, without intervening physical unary
+/// operators like `Filter` or `Project` that cannot safely consume a pre-broadcasted stream
+/// without triggering `LayoutRepair` or wasting wire bytes on filtered rows.
+fn is_direct_broadcast_cte_ref(plan: &LogicalPlan, cte_id: u64) -> bool {
+    matches!(plan, LogicalPlan::CteRef { id, .. } if *id == cte_id)
 }
 
 #[derive(Debug, Clone)]
@@ -1294,17 +1231,6 @@ fn visit_cte_consumers(
             if !in_broadcast_right_context {
                 summary.all_broadcast_right_builds = false;
             }
-        }
-        LogicalPlan::SubqueryAlias { input, .. } => {
-            visit_cte_consumers(
-                input,
-                cte_id,
-                in_broadcast_right_context,
-                sizes,
-                broadcast_threshold,
-                num_workers,
-                summary,
-            );
         }
         LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
             visit_cte_consumers(

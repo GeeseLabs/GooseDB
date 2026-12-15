@@ -223,9 +223,7 @@ impl<'a> JoinBag<'a> {
                 self.collect(input)?;
                 self.predicates.extend(split_conjunction(predicate.clone()));
             }
-            LogicalPlan::TableScan(_)
-            | LogicalPlan::CteRef { .. }
-            | LogicalPlan::SubqueryAlias { .. } => self.inputs.push(plan),
+            LogicalPlan::TableScan(_) | LogicalPlan::CteRef { .. } => self.inputs.push(plan),
             _ => return None,
         }
         Some(())
@@ -494,9 +492,9 @@ fn repeatable_input(plan: &LogicalPlan) -> bool {
         LogicalPlan::CteRef { .. }
         | LogicalPlan::Values { .. }
         | LogicalPlan::EmptyRelation { .. } => true,
-        LogicalPlan::SubqueryAlias { input, .. }
-        | LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. } => repeatable_input(input),
+        LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
+            repeatable_input(input)
+        }
         LogicalPlan::Join {
             left,
             right,

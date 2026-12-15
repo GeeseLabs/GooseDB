@@ -51,10 +51,9 @@ fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
             default_groups,
             ..
         } if !group_exprs.is_empty() && aggr_exprs.is_empty() && default_groups.is_empty() => true,
-        LogicalPlan::Project { .. }
-        | LogicalPlan::Filter { .. }
-        | LogicalPlan::WithCtes { .. }
-        | LogicalPlan::SubqueryAlias { .. } => insensitive,
+        LogicalPlan::Project { .. } | LogicalPlan::Filter { .. } | LogicalPlan::WithCtes { .. } => {
+            insensitive
+        }
         LogicalPlan::Join {
             join_type:
                 JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn,
@@ -73,16 +72,6 @@ fn lineage(p: &LogicalPlan, e: &Expr) -> Option<(LogicalPlan, ExprKey)> {
     use super::bindings::map_columns;
     use super::bindings::slot;
     match p {
-        LogicalPlan::SubqueryAlias {
-            input,
-            alias,
-            schema,
-        } => {
-            let qualified = schema.with_qualifier(alias);
-            let inner = input.schema();
-            let translated = map_columns(e, |c| resolved_col_ref(&inner, slot(c, &qualified)?))?;
-            lineage(input, &translated)
-        }
         LogicalPlan::Project {
             input,
             exprs,

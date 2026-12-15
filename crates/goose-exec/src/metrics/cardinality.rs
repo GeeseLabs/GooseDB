@@ -120,7 +120,6 @@ impl CardinalityProfile {
                 goose_ir::SetOp::Except => K::Except,
             },
             L::CteRef { id, .. } => K::CteScan { id: Some(*id) },
-            L::SubqueryAlias { .. } => return sources[0],
             L::WithCtes { .. } => return *sources.last().expect("CTE body"),
             L::Sink { .. } => K::Sink,
         };

@@ -426,15 +426,13 @@ fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {
     let cte_plan = scan("t", &["v"]);
     let cte_ref = LogicalPlan::CteRef {
         id: 7,
-        schema: cte_plan.schema(),
+        schema: cte_plan.schema().with_qualifier("q"),
     };
     let consumer = |n| {
-        let p = LogicalPlan::SubqueryAlias {
-            input: Box::new(cte_ref.clone()),
-            alias: "q".into(),
-            schema: cte_ref.schema(),
-        };
-        let p = project(p, vec![qualified_col("q", "v").alias("renamed")]);
+        let p = project(
+            cte_ref.clone(),
+            vec![qualified_col("q", "v").alias("renamed")],
+        );
         filter(
             filter(p, col("renamed").lt(lit(9i64))),
             unary(UnaryOp::Not, col("renamed").eq(lit(n))),
@@ -515,18 +513,7 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
             partition_limit: None,
             schema,
         };
-        let wrap = |input: LogicalPlan, alias: &str| LogicalPlan::SubqueryAlias {
-            schema: input.schema(),
-            input: Box::new(input),
-            alias: alias.into(),
-        };
-        let p = wrap(
-            project(
-                wrap(window, "inner"),
-                vec![col("r").alias("alias"), col("s")],
-            ),
-            "outer",
-        );
+        let p = project(window, vec![col("r").alias("alias"), col("s")]);
         for predicate in [
             Expr::Between {
                 expr: Box::new(col("alias")),

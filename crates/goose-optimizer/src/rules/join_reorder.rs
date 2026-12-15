@@ -363,7 +363,7 @@ fn filter_desired_for_schema(desired: &[ColumnKey], schema: &Schema) -> Vec<Colu
 /// planning for a multi-worker pool, propagating probe partitioning through
 /// `Left`, `LeftSemi`, `LeftAnti`, `LeftMark`, `LeftMarkIn`, `Single`,
 /// `Right`, `RightSemi`, and distribution-preserving unary operators (`Filter`,
-/// `SubqueryAlias`, `Project`). Operators that gather to `Single` (`Sort`,
+/// `Project`). Operators that gather to `Single` (`Sort`,
 /// `Limit`, `TopN`) or repartition globally (`Distinct`) stop propagation.
 fn estimated_leaf_layout(
     plan: &LogicalPlan,
@@ -375,9 +375,7 @@ fn estimated_leaf_layout(
         return None;
     }
     match plan {
-        LogicalPlan::Filter { input, .. } | LogicalPlan::SubqueryAlias { input, .. } => {
-            estimated_leaf_layout(input, cx, cte_plans, cte_ests)
-        }
+        LogicalPlan::Filter { input, .. } => estimated_leaf_layout(input, cx, cte_plans, cte_ests),
         LogicalPlan::Project {
             input,
             exprs,
@@ -581,9 +579,7 @@ fn reorder(
                 transformed: lr.transformed || rr.transformed,
             })
         }
-        LogicalPlan::Filter { input, .. } | LogicalPlan::SubqueryAlias { input, .. }
-            if cx.pool.workers > 1 && !desired.is_empty() =>
-        {
+        LogicalPlan::Filter { input, .. } if cx.pool.workers > 1 && !desired.is_empty() => {
             let r = reorder(input.take(), cx, cte_plans, cte_ests, desired)?;
             **input = r.data;
             Ok(Transformed {
@@ -820,7 +816,6 @@ impl<'a> LeafBounds<'a> {
         let facts = match plan {
             LogicalPlan::Project { input, .. }
             | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::SubqueryAlias { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. } => {
                 Self::prepare_properties(input, cache);
@@ -871,7 +866,6 @@ impl<'a> LeafBounds<'a> {
                 })
             }
             LogicalPlan::Filter { input, .. }
-            | LogicalPlan::SubqueryAlias { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. } => self.column(input, slot),
             LogicalPlan::CteRef { id, .. } => self.column(self.ctes.get(id)?, slot),
@@ -2570,21 +2564,18 @@ fn admission_leaf(input: &LogicalPlan) -> Option<&str> {
 }
 
 fn scan_leaf(mut input: &LogicalPlan) -> Option<(&str, &str)> {
-    let mut name = None;
     loop {
         match input {
             LogicalPlan::Filter { input: child, .. }
             | LogicalPlan::Project { input: child, .. } => input = child,
-            LogicalPlan::SubqueryAlias {
-                input: child,
-                alias,
-                ..
-            } => {
-                name.get_or_insert(alias.as_str());
-                input = child;
-            }
             LogicalPlan::TableScan(s) => {
-                return Some((name.unwrap_or(&s.table_name), &s.table_name));
+                let alias = s
+                    .schema
+                    .fields
+                    .first()
+                    .and_then(|f| f.qualifier.as_deref())
+                    .unwrap_or(&s.table_name);
+                return Some((alias, &s.table_name));
             }
             _ => return None,
         }

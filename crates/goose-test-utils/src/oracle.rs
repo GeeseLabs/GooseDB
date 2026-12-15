@@ -212,7 +212,6 @@ pub fn eval_oracle(
             eval_oracle(body, ctx)
         }
         LogicalPlan::CteRef { id, .. } => oracle_cte_lookup(*id),
-        LogicalPlan::SubqueryAlias { input, .. } => eval_oracle(input, ctx),
         LogicalPlan::Sink { .. } => Err(TestUtilError::invalid_sql(
             "Oracle does not execute side-effecting Sink plans",
         )
