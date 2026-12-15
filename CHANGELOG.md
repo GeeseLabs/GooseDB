@@ -29,6 +29,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Distributed Execution, Shuffle & Control Plane
 
+- Distributed query profiles now include files and row groups pruned by scans below shuffle exchanges.
 - `POST /api/v1/query` accepts parameters, workspace overrides and resource limits. Set `dry_run` to preview the schema, plan and estimates without executing SQL or creating a job.
 - **Distributed physical planner & AQE**: Propagated multi-hop distribution preferences with two-step join alignment lookahead, cost-weighted shared CTE pre-partitioning and broadcast reuse, memory-window and confidence materialization gates for `Auto` stage mode, memory-aware automatic object-store shuffle offload with two-tier segment coalescing, extended AQE skew splitting (nested broadcast, chained hash, partial operators), opt-in build/probe swap (`GOOSE_AQE_SWAP_BUILD=1`), and `ExecutionProfile::aqe` decision reporting.
 - **Shuffle backpressure & worker budgets**: Added shuffle frame offloading to scratch storage to keep build tables in memory, live shuffle backpressure with 15-second unfunded-input diagnostics, deterministic worker stage draining on `CancelJob`/`ClearJob`, explicit worker stage budgets above 50% host RAM up to container/host limits, and parallel output writing for unordered partial aggregates.

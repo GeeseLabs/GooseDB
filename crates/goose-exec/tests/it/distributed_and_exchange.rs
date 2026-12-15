@@ -220,6 +220,8 @@ fn profile_totals_distinguish_root_and_exchange_counters() {
         rf_meta: Default::default(),
         metrics: MetricsSnapshot {
             bytes_scanned: amount,
+            pruned_files: 1,
+            pruned_row_groups: amount,
             spilled_bytes: amount,
             spill_files: 1,
             ..Default::default()
@@ -235,8 +237,12 @@ fn profile_totals_distinguish_root_and_exchange_counters() {
     };
     profile.exchange_profiles.insert(1, node(21));
     assert_eq!(profile.aggregate_bytes_scanned(), 8);
+    assert_eq!(profile.aggregate_pruned_files(), 3);
+    assert_eq!(profile.aggregate_pruned_row_groups(), 29);
     assert_eq!(profile.aggregate_spilled_bytes(), 29);
     assert_eq!(profile.aggregate_spill_files(), 5);
     profile.exchange_profiles.insert(2, node(u64::MAX));
+    assert_eq!(profile.aggregate_pruned_files(), 4);
+    assert_eq!(profile.aggregate_pruned_row_groups(), u64::MAX);
     assert_eq!(profile.aggregate_spilled_bytes(), u64::MAX);
 }
