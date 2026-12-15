@@ -387,19 +387,12 @@ impl CatalogGate {
     }
 }
 
-fn parse_tenant(
-    id: Option<&str>,
-    weight: Option<&str>,
-) -> Result<goose_ir::TenantTag, ControlError> {
-    let weight = match weight {
-        None => goose_ir::tenant::DEFAULT_TENANT_WEIGHT,
-        Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s
-            .parse()
-            .map_err(|_| ControlError::invalid_sql("Invalid tenant weight"))?,
-        Some(_) => return Err(ControlError::invalid_sql("Invalid tenant weight")),
-    };
-    goose_ir::TenantTag::new(id.unwrap_or(goose_ir::tenant::DEFAULT_TENANT_ID), weight)
-        .map_err(|e| ControlError::invalid_sql(e.to_string()))
+fn parse_tenant(id: Option<&str>) -> Result<goose_ir::TenantTag, ControlError> {
+    goose_ir::TenantTag::new(
+        id.unwrap_or(goose_ir::tenant::DEFAULT_TENANT_ID),
+        goose_ir::tenant::DEFAULT_TENANT_WEIGHT,
+    )
+    .map_err(|e| ControlError::invalid_sql(e.to_string()))
 }
 
 fn spawn_blocking<F, T>(run: F) -> tokio::task::JoinHandle<T>

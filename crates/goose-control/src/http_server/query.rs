@@ -317,15 +317,7 @@ async fn execute(
         ));
     }
     if job.state != JobState::Succeeded {
-        let code = job
-            .error_code
-            .as_deref()
-            .and_then(ErrorCode::from_str_name)
-            .unwrap_or(ErrorCode::Internal);
-        let mut failure =
-            ControlError::new(code, job.error.unwrap_or_else(|| "Query failed".into()));
-        failure.sql_location = job.sql_location;
-        return Err(failure.into());
+        return Err(super::jobs::failed_job_error(&job, "Query failed").into());
     }
     let ctrl = control.clone();
     spawn_checked("Query result failed", move || {

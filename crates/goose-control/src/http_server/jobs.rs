@@ -21,6 +21,7 @@ use serde_json::json;
 use super::HttpOut;
 use super::ParsedHttpRequest;
 use super::query;
+use super::spawn_checked;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::JobRecord;
@@ -143,16 +144,40 @@ fn stream_results(
     encoder.finish()
 }
 
-fn stream_error(job: &JobRecord) -> HttpOut {
+pub(super) fn failed_job_error(job: &JobRecord, default_message: &str) -> ControlError {
     let code = job
         .error_code
         .as_deref()
         .and_then(goose_ir::ErrorCode::from_str_name)
         .unwrap_or(goose_ir::ErrorCode::Internal);
-    HttpOut::error(&ControlError::new(
-        code,
-        job.error.as_deref().unwrap_or("Result stream failed"),
-    ))
+    let mut err = ControlError::new(code, job.error.as_deref().unwrap_or(default_message));
+    err.sql_location = job.sql_location.clone();
+    err
+}
+
+fn ensure_materialized(record: &JobRecord, subject: &str) -> Result<(), HttpOut> {
+    if record.result_uri.as_deref() == Some("stream://consumed") {
+        return Err(error(410, "Result stream already consumed"));
+    }
+    if record.result_uri.as_deref() == Some("stream://pending")
+        || record.state != JobState::Succeeded
+    {
+        return Err(error(
+            409,
+            format!("{subject} are available after the job succeeds"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_optional_json<T: Default + serde::de::DeserializeOwned>(
+    body: &[u8],
+    label: &str,
+) -> Result<T, HttpOut> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|e| error(400, format!("Invalid {label} request: {e}")))
 }
 
 async fn results(
@@ -182,11 +207,7 @@ async fn results(
         use crate::jobs::live::Attachment;
         match output.attach(format) {
             Attachment::Attached(body, guard) => {
-                let mut response = HttpOut::empty(200);
-                response.stream = Some(body);
-                response.live = Some(guard);
-                response.content_type = format.media().into();
-                return response.with_header("Vary", "Accept");
+                return HttpOut::streamed(format.media(), body, Some(guard));
             }
             Attachment::AlreadyAttached => return error(409, "Result stream already attached"),
             Attachment::Pending | Attachment::Closed => {}
@@ -204,13 +225,10 @@ async fn results(
         record = current;
     }
     if record.result_uri.as_deref() == Some("stream://pending") && record.state.terminal() {
-        return stream_error(&record);
+        return HttpOut::error(&failed_job_error(&record, "Result stream failed"));
     }
-    if record.result_uri.as_deref() == Some("stream://consumed") {
-        return error(410, "Result stream already consumed");
-    }
-    if record.state != JobState::Succeeded {
-        return error(409, "Results are available after the job succeeds");
+    if let Err(response) = ensure_materialized(&record, "Results") {
+        return response;
     }
     let Some(format) = Format::negotiate(req.headers.get("accept")) else {
         return error(406, "Unsupported result format");
@@ -256,16 +274,24 @@ async fn results(
         source_total_rows: None,
     };
     let manager = control.jobs.clone();
-    let source = match crate::spawn_blocking(move || manager.data(&record)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(PageError::Expired)) => return error(410, "Results expired"),
-        Ok(Err(e)) => return error(500, e),
-        Err(e) => return error(500, e),
+    let source = match spawn_checked("Result fetch failed", move || {
+        manager.data(&record).map_err(|e| {
+            exn::Exn::new(match e {
+                PageError::Expired => ControlError::expired("Results expired"),
+                PageError::Io(message) => ControlError::internal(message),
+            })
+        })
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => return HttpOut::error(&e),
     };
-    let mut response = HttpOut::empty(200);
-    response.content_type = format.media().into();
-    response.stream = Some(spawn_result_stream(source, format, window));
-    response.with_header("Vary", "Accept")
+    HttpOut::streamed(
+        format.media(),
+        spawn_result_stream(source, format, window),
+        None,
+    )
 }
 
 pub(super) fn validate_workspace(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
@@ -363,15 +389,17 @@ pub(super) async fn route(
                     .min(5_000);
                 q.tenant = tenant.clone();
                 let ctrl = control.clone();
-                let mut j =
-                    match crate::spawn_blocking(move || ctrl.jobs.submit(ctrl.clone(), q)).await {
-                        Ok(Ok(j)) => j,
-                        Ok(Err(e)) if e.code == goose_ir::ErrorCode::QuotaExceeded => {
-                            return HttpOut::error(&e).with_header("Retry-After", "1");
-                        }
-                        Ok(Err(e)) => return HttpOut::error(&e),
-                        Err(e) => return error(500, e),
-                    };
+                let mut j = match spawn_checked("Job submission failed", move || {
+                    ctrl.jobs.submit(ctrl.clone(), q)
+                })
+                .await
+                {
+                    Ok(j) => j,
+                    Err(e) if e.code == goose_ir::ErrorCode::QuotaExceeded => {
+                        return HttpOut::error(&e).with_header("Retry-After", "1");
+                    }
+                    Err(e) => return HttpOut::error(&e),
+                };
                 if wait > 0 {
                     let Some(record) = control
                         .jobs
@@ -496,10 +524,13 @@ pub(super) async fn route(
             }
             Operation::Cancel => {
                 let ctrl = control.clone();
-                match crate::spawn_blocking(move || ctrl.jobs.cancel_job(&j.job_id)).await {
-                    Ok(Ok(j)) => HttpOut::json(200, &control.jobs.live_record(j)),
-                    Ok(Err(e)) => HttpOut::error(&e),
-                    Err(e) => error(500, format!("Cancel task failed: {e}")),
+                match spawn_checked("Cancel task failed", move || {
+                    ctrl.jobs.cancel_job(&j.job_id)
+                })
+                .await
+                {
+                    Ok(j) => HttpOut::json(200, &control.jobs.live_record(j)),
+                    Err(e) => HttpOut::error(&e),
                 }
             }
             Operation::Results => results(req, control, j).await,
@@ -514,40 +545,30 @@ async fn query_results(
     control: &ControlPlane,
     record: JobRecord,
 ) -> HttpOut {
-    if record.result_uri.as_deref() == Some("stream://pending") {
-        return error(409, "Results are available after the job succeeds");
-    }
-    if record.result_uri.as_deref() == Some("stream://consumed") {
-        return error(410, "Result stream already consumed");
-    }
-    if record.state != JobState::Succeeded {
-        return error(409, "Results are available after the job succeeds");
+    if let Err(response) = ensure_materialized(&record, "Results") {
+        return response;
     }
     let Some(format) = Format::negotiate(req.headers.get("accept")) else {
         return error(406, "Unsupported result format");
     };
-    let query: ResultQueryRequest = if req.body.is_empty() {
-        ResultQueryRequest::default()
-    } else {
-        match serde_json::from_slice(&req.body) {
-            Ok(q) => q,
-            Err(e) => return error(400, format!("Invalid result query request: {e}")),
-        }
+    let query: ResultQueryRequest = match parse_optional_json(&req.body, "result query") {
+        Ok(q) => q,
+        Err(response) => return response,
     };
     let source_total_rows = record.total_rows;
     let manager = control.jobs.clone();
     let id = record.job_id.clone();
-    let (source, filtered_total, query) = match crate::spawn_blocking(move || {
-        manager
-            .query_view(&record, &query.filters, query.sort.as_ref())
-            .map(|(source, total)| (source, total, query))
-    })
-    .await
-    {
-        Ok(Ok(view)) => view,
-        Ok(Err(e)) => return HttpOut::error(&e),
-        Err(e) => return error(500, format!("Result query task failed: {e}")),
-    };
+    let (source, filtered_total, query) =
+        match spawn_checked("Result query task failed", move || {
+            manager
+                .query_view(&record, &query.filters, query.sort.as_ref())
+                .map(|(source, total)| (source, total, query))
+        })
+        .await
+        {
+            Ok(view) => view,
+            Err(e) => return HttpOut::error(&e),
+        };
     let count = filtered_total.div_ceil(crate::jobs::CHUNK_ROWS);
     let offset = query.offset.unwrap_or(0).min(filtered_total);
     let limit = query
@@ -571,10 +592,11 @@ async fn query_results(
             (end, next)
         }),
     };
-    let mut response = HttpOut::empty(200);
-    response.content_type = format.media().into();
-    response.stream = Some(spawn_result_stream(source, format, window));
-    response.with_header("Vary", "Accept")
+    HttpOut::streamed(
+        format.media(),
+        spawn_result_stream(source, format, window),
+        None,
+    )
 }
 
 async fn query_column_stats(
@@ -582,27 +604,23 @@ async fn query_column_stats(
     control: &ControlPlane,
     record: JobRecord,
 ) -> HttpOut {
-    if record.result_uri.as_deref() == Some("stream://consumed") {
-        return error(410, "Result stream already consumed");
+    if let Err(response) = ensure_materialized(&record, "Column stats") {
+        return response;
     }
-    if record.state != JobState::Succeeded {
-        return error(409, "Column stats are available after the job succeeds");
-    }
-    let body: ResultQueryRequest = if req.body.is_empty() {
-        ResultQueryRequest::default()
-    } else {
-        match serde_json::from_slice(&req.body) {
-            Ok(b) => b,
-            Err(e) => return error(400, format!("Invalid column-stats request: {e}")),
-        }
+    let body: ResultQueryRequest = match parse_optional_json(&req.body, "column-stats") {
+        Ok(b) => b,
+        Err(response) => return response,
     };
     let ctrl = control.clone();
     // Sorting and paging do not change statistics for the full filtered result.
     let filters = body.filters;
-    match crate::spawn_blocking(move || ctrl.jobs.column_stats_filtered(&record, &filters)).await {
-        Ok(Ok(stats)) => HttpOut::json(200, &stats),
-        Ok(Err(e)) => HttpOut::error(&e),
-        Err(e) => error(500, format!("Column stats task failed: {e}")),
+    match spawn_checked("Column stats task failed", move || {
+        ctrl.jobs.column_stats_filtered(&record, &filters)
+    })
+    .await
+    {
+        Ok(stats) => HttpOut::json(200, &stats),
+        Err(e) => HttpOut::error(&e),
     }
 }
 
