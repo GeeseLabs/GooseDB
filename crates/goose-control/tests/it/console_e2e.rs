@@ -252,7 +252,7 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
     let html_lower = html.to_ascii_lowercase();
     for css_token in [
         r#"data-palette="paper""#,
-        "#f8f7f4",
+        "#f5f6f7",
         "#26272b",
         "#18181b",
         "#dcfce7",
