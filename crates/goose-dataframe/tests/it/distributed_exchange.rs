@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use goose_dataframe::SessionContext;
+use goose_dataframe::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ShuffleMode;
@@ -35,6 +36,62 @@ use crate::parquet_fixture::write_parquet_file;
 use crate::test_dir::TestDir;
 use crate::worker_fixture::local_worker;
 use crate::worker_fixture::start_worker;
+
+#[test]
+fn iceberg_join_merges_shared_and_worker_local_file_pruning() {
+    ensure_wire_chunk_compression();
+    let dir = TestDir::new("iceberg-worker-pruning");
+    let config = ExecutionConfig {
+        num_drivers: 1,
+        aqe_enabled: false,
+        pipeline_overlap_enabled: false,
+        ..ExecutionConfig::default()
+    };
+    let mut local = SessionContext::with_config(config.clone());
+    local
+        .execute_etl_sql(&format!(
+            "CREATE ICEBERG TABLE readings(id BIGINT NOT NULL ENCODING 'plain')
+             LOCATION '{}' WITH (row_group_rows=1024);
+             INSERT INTO readings SELECT id FROM range(4096) r(id);
+             INSERT INTO readings SELECT id+4096 FROM range(4096) r(id);
+             INSERT INTO readings SELECT id+8192 FROM range(4096) r(id)",
+            dir.path().display()
+        ))
+        .unwrap();
+
+    // Both workers see the broadcast key. Only the owner of the last file
+    // should count its exclusion, even though neither worker opens the file.
+    let [mut first, mut second] = std::array::from_fn(|_| local_worker(config.clone()));
+    let mut dist =
+        SessionContext::with_config(config.with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: vec![first.addr(), second.addr()],
+        }));
+    dist.register_iceberg("readings", dir.path(), None).unwrap();
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let batch = make_batch(&schema, [vec![ScalarValue::Int64(5100)]]);
+    dist.register_memory("keys", schema, vec![batch]);
+    let SqlOutput::Explain(text) = dist
+        .execute_etl_sql(
+            "EXPLAIN ANALYZE VERBOSE SELECT r.id FROM readings r
+             JOIN keys d ON r.id = d.k WHERE r.id >= 4096",
+        )
+        .unwrap()
+    else {
+        panic!("expected the merged execution profile");
+    };
+    assert!(text.contains("runtime filters: id"), "{text}");
+    assert_eq!(
+        text.matches(
+            "planned_pruned_files=1/3   executed_pruned_files=2   executed_pruned_row_groups=3"
+        )
+        .count(),
+        1,
+        "{text}"
+    );
+    assert!(text.lines().any(|line| line == "Output rows: 1"), "{text}");
+    first.stop();
+    second.stop();
+}
 
 #[test]
 fn spillable_shuffle_queue_and_exchange_stream_under_tight_inbox_limit() {

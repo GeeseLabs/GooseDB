@@ -38,6 +38,94 @@ use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
 
 #[test]
+fn split_file_charges_local_pruning_to_owned_row_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+    let values: Vec<_> = (0..128).map(ScalarValue::Int64).collect();
+    let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    goose_io::IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 32, &[])
+        .unwrap();
+    let source: Arc<dyn TableSource> =
+        Arc::new(goose_io::IcebergTableSource::open("t", dir.path(), None).unwrap());
+    // Price each whole row group independently of the workers' split boundaries.
+    let (groups, _) = source.plan_morsels(None, &[], 32).unwrap();
+    assert_eq!(groups.len(), 4);
+    let catalog = [("t".to_owned(), source)].into_iter().collect();
+    let plan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("t", schema),
+    };
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_morsel_size(8);
+    let mut policy = cfg.stage_split_policy(2);
+    policy.worker_ring = vec![21, 22].into();
+    policy.all_loopback = true;
+
+    // One file forces split placement. The shared filter skips two groups,
+    // leaving one group of four morsels per worker.
+    let run = |shard, empty_filter_producer: Option<u64>| {
+        let mut ctx = ExecutionContext::local(&cfg, &catalog);
+        ctx.worker_shard = Some((shard, 2));
+        ctx.stage_split_policy = Some(policy.clone());
+        let mut filters =
+            vec![RuntimeFilter::from_i64_range("v", 64, 127, 0.5).with_producer_join_id(0)];
+        if let Some(producer) = empty_filter_producer {
+            filters.push(RuntimeFilter::empty("v").with_producer_join_id(producer));
+        }
+        let result =
+            run_pipeline_with_filters(&plan, PipelineSinkKind::Collect, &ctx, filters).unwrap();
+        let GlobalSinkResult::Batches(stream) = result.sink_result else {
+            panic!("expected batches");
+        };
+        let mut rows = 0;
+        let mut group = None;
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for row in batch.active_indices() {
+                let ScalarValue::Int64(value) = batch.column(0).get_scalar(row) else {
+                    panic!("expected an integer");
+                };
+                let index = value as usize / 32;
+                assert_eq!(*group.get_or_insert(index), index);
+                rows += 1;
+            }
+        }
+        let expected_rows = if empty_filter_producer.is_some() {
+            0
+        } else {
+            32
+        };
+        assert_eq!(rows, expected_rows);
+        let bytes = group.map_or(0, |index| groups[index].planned_scan_bytes().unwrap());
+        assert_eq!(result.profile.metrics.bytes_scanned, bytes);
+        (result.profile, bytes)
+    };
+    for (left, right) in [(Some(1), None), (None, Some(1))] {
+        let (mut root, left_bytes) = run(0, left);
+        let (other, right_bytes) = run(1, right);
+        root.metrics.merge_from(&other.metrics);
+        assert!(root.metrics.bytes_scanned > 0);
+        assert_eq!(root.metrics.bytes_scanned, left_bytes + right_bytes);
+        let profile = crate::ExecutionProfile {
+            root: Some(root),
+            ..Default::default()
+        };
+        let text = crate::CardinalityProfile::default().format(&profile);
+        assert!(
+            text.contains("executed_pruned_files=0   executed_pruned_row_groups=3"),
+            "{text}"
+        );
+    }
+    // A committed empty domain excludes the file once, before split placement.
+    let (mut root, _) = run(0, Some(0));
+    let (other, _) = run(1, Some(0));
+    root.metrics.merge_from(&other.metrics);
+    assert_eq!(root.metrics.bytes_scanned, 0);
+    assert_eq!(root.metrics.pruned_files, 1);
+    assert_eq!(root.metrics.pruned_row_groups, 0);
+}
+
+#[test]
 fn mixed_committed_and_worker_local_filters_keep_every_shared_row_once() {
     let path = std::env::temp_dir().join(format!("{}.parquet", goose_io::new_run_id()));
     let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
@@ -378,4 +466,320 @@ fn left_build_reuses_only_a_completed_inner_domain_and_preserves_unmatched_rows(
         assert_eq!(rows, [(false, false), (false, false), (false, true)]);
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn distributed_split_scan_preserves_total_bytes_for_partial_or_overhead_sources() {
+    use goose_vector::CustomMorsel;
+    use goose_vector::IoMorsel;
+    use goose_vector::ScanPlanStats;
+
+    #[derive(Debug, Clone)]
+    struct WeightedSplit(Option<u64>);
+
+    impl CustomMorsel for WeightedSplit {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn planned_scan_bytes(&self) -> Option<u64> {
+            self.0
+        }
+
+        fn locality_key(&self) -> Option<&str> {
+            Some("split-file")
+        }
+    }
+
+    struct SplitBytesSource {
+        schema: Schema,
+        weights: Vec<Option<u64>>,
+        total_bytes: u64,
+        from_ranges: bool,
+    }
+
+    impl TableSource for SplitBytesSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            "split_bytes"
+        }
+
+        fn schema(&self) -> &Schema {
+            &self.schema
+        }
+
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            Some(self.total_bytes)
+        }
+
+        fn split_scan_bytes_from_ranges(&self) -> bool {
+            self.from_ranges
+        }
+
+        fn plan_morsels(
+            &self,
+            _projection: Option<&[usize]>,
+            _filters: &[goose_ir::Expr],
+            _morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
+            let morsels = self
+                .weights
+                .iter()
+                .map(|w| IoMorsel::Custom(Arc::new(WeightedSplit(*w))))
+                .collect();
+            Ok((
+                morsels,
+                ScanPlanStats {
+                    bytes_scanned: self.total_bytes,
+                    ..Default::default()
+                },
+            ))
+        }
+
+        fn read_morsel(
+            &self,
+            _morsel: &IoMorsel,
+            _batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
+            Ok(vec![])
+        }
+    }
+
+    let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+    let cfg = ExecutionConfig::default().with_morsel_size(8);
+    let cases = [
+        // Partial range weights with opt-in range accounting: must fall back to 100.
+        (vec![None, Some(40)], 100_u64, true),
+        (vec![Some(40), None], 100_u64, true),
+        // Partial range weights on non-opt-in source: must still aggregate to 100.
+        (vec![None, Some(40)], 100_u64, false),
+        // Header overhead excluded from range weights (e.g. CSV): aggregate must stay 100.
+        (vec![Some(40), Some(40)], 100_u64, false),
+    ];
+    for (weights, total_bytes, from_ranges) in cases {
+        let source: Arc<dyn TableSource> = Arc::new(SplitBytesSource {
+            schema: schema.clone(),
+            weights: weights.clone(),
+            total_bytes,
+            from_ranges,
+        });
+        let catalog = [("split_bytes".to_string(), source)].into_iter().collect();
+        let spec = TableScanSpec::new("split_bytes", schema.clone());
+        let plan = PhysicalPlan::Scan { spec };
+        let run = |worker_shard| {
+            let mut ctx = ExecutionContext::local(&cfg, &catalog);
+            ctx.worker_shard = worker_shard;
+            run_pipeline_with_filters(&plan, PipelineSinkKind::Collect, &ctx, vec![])
+                .unwrap()
+                .profile
+        };
+        assert_eq!(
+            run(None).metrics.bytes_scanned,
+            total_bytes,
+            "local weights={weights:?}"
+        );
+        assert_eq!(
+            run(Some((0, 1))).metrics.bytes_scanned,
+            total_bytes,
+            "single-worker weights={weights:?}"
+        );
+        let mut root = run(Some((0, 2)));
+        let other = run(Some((1, 2)));
+        root.metrics.merge_from(&other.metrics);
+        assert_eq!(
+            root.metrics.bytes_scanned, total_bytes,
+            "split weights={weights:?}"
+        );
+    }
+
+    // Columnar source where partial page pruning shrinks range weights below the
+    // whole-row-group total (`40 < 100`), and an empty filter rejects all ranges (`0`):
+    // local, single-worker, whole-file, and split modes must all report the same bytes.
+    struct PagePrunedColumnarSource {
+        schema: Schema,
+        whole_files: bool,
+        whole_file_assignments: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TableSource for PagePrunedColumnarSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            "page_pruned"
+        }
+
+        fn schema(&self) -> &Schema {
+            &self.schema
+        }
+
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            Some(100)
+        }
+
+        fn prefers_cache_affinity(&self) -> bool {
+            true
+        }
+
+        fn supports_unprojected_filters(&self) -> bool {
+            true
+        }
+
+        fn split_scan_bytes_from_ranges(&self) -> bool {
+            true
+        }
+
+        fn plan_morsels(
+            &self,
+            _projection: Option<&[usize]>,
+            _filters: &[goose_ir::Expr],
+            _morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
+            Ok((
+                vec![IoMorsel::Custom(Arc::new(WeightedSplit(Some(40))))],
+                ScanPlanStats {
+                    bytes_scanned: 100,
+                    ..Default::default()
+                },
+            ))
+        }
+
+        fn plan_morsels_with_runtime_filters(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[goose_ir::Expr],
+            runtime_filters: &[RuntimeFilter],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
+            if runtime_filters
+                .iter()
+                .any(|rf| matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty))
+            {
+                return Ok((vec![], ScanPlanStats::default()));
+            }
+            self.plan_morsels(projection, filters, morsel_size)
+        }
+
+        fn plan_worker_files(
+            &self,
+            _projection: Option<&[usize]>,
+            _filters: &[goose_ir::Expr],
+            runtime_filters: &[RuntimeFilter],
+            _shared_filters: usize,
+            _morsel_size: usize,
+            _drivers: usize,
+            assign: &mut goose_vector::source::FileOwners<'_>,
+        ) -> exn::Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, goose_vector::IoError> {
+            if !self.whole_files {
+                return Ok(None);
+            }
+            let Some(owners) = assign(&[("part-0.parquet", 50), ("part-1.parquet", 50)]) else {
+                return Ok(None);
+            };
+            self.whole_file_assignments
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if runtime_filters
+                .iter()
+                .any(|rf| matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty))
+            {
+                return Ok(Some((vec![], ScanPlanStats::default())));
+            }
+            let owned = owners.iter().filter(|&&own| own).count();
+            let morsels = (0..owned)
+                .map(|_| IoMorsel::Custom(Arc::new(WeightedSplit(Some(20)))))
+                .collect();
+            Ok(Some((
+                morsels,
+                ScanPlanStats {
+                    bytes_scanned: (owned as u64) * 50,
+                    ..Default::default()
+                },
+            )))
+        }
+
+        fn read_morsel(
+            &self,
+            _morsel: &IoMorsel,
+            _batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
+            Ok(vec![])
+        }
+    }
+
+    let mut policy = cfg.stage_split_policy(2);
+    policy.worker_ring = vec![21, 22].into();
+    policy.all_loopback = true;
+    let whole_file_assignments = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let run_pruned = |whole_files, worker_shard, with_policy, with_local_empty| {
+        let source: Arc<dyn TableSource> = Arc::new(PagePrunedColumnarSource {
+            schema: schema.clone(),
+            whole_files,
+            whole_file_assignments: Arc::clone(&whole_file_assignments),
+        });
+        let catalog = [("page_pruned".to_string(), source)].into_iter().collect();
+        let spec = TableScanSpec::new("page_pruned", schema.clone());
+        let plan = PhysicalPlan::Scan { spec };
+        let mut ctx = ExecutionContext::local(&cfg, &catalog);
+        ctx.worker_shard = worker_shard;
+        if with_policy {
+            ctx.stage_split_policy = Some(policy.clone());
+        }
+        let mut filters =
+            vec![RuntimeFilter::from_i64_range("v", 0, 63, 0.5).with_producer_join_id(0)];
+        if with_local_empty {
+            filters.push(RuntimeFilter::empty("v").with_producer_join_id(1));
+        }
+        let profile = run_pipeline_with_filters(&plan, PipelineSinkKind::Collect, &ctx, filters)
+            .unwrap()
+            .profile;
+        assert!(
+            profile.operator.starts_with("MorselScanExec"),
+            "{}",
+            profile.operator
+        );
+        profile
+    };
+
+    for (with_local_empty, expected) in [(false, 40_u64), (true, 0_u64)] {
+        assert_eq!(
+            run_pruned(false, None, false, with_local_empty)
+                .metrics
+                .bytes_scanned,
+            expected,
+            "local with_local_empty={with_local_empty}"
+        );
+        assert_eq!(
+            run_pruned(false, Some((0, 1)), false, with_local_empty)
+                .metrics
+                .bytes_scanned,
+            expected,
+            "single-worker with_local_empty={with_local_empty}"
+        );
+
+        let mut split_root = run_pruned(false, Some((0, 2)), true, with_local_empty);
+        let split_other = run_pruned(false, Some((1, 2)), true, with_local_empty);
+        split_root.metrics.merge_from(&split_other.metrics);
+        assert_eq!(
+            split_root.metrics.bytes_scanned, expected,
+            "two-worker split with_local_empty={with_local_empty}"
+        );
+
+        let before = whole_file_assignments.load(std::sync::atomic::Ordering::Relaxed);
+        let mut whole_root = run_pruned(true, Some((0, 2)), true, with_local_empty);
+        let whole_other = run_pruned(true, Some((1, 2)), true, with_local_empty);
+        assert_eq!(
+            whole_file_assignments.load(std::sync::atomic::Ordering::Relaxed) - before,
+            2,
+            "expected whole-file placement on both shards"
+        );
+        whole_root.metrics.merge_from(&whole_other.metrics);
+        assert_eq!(
+            whole_root.metrics.bytes_scanned, expected,
+            "whole-file placement with_local_empty={with_local_empty}"
+        );
+    }
 }

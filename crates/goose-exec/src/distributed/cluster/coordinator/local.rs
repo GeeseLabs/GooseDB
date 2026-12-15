@@ -79,6 +79,17 @@ impl LocalStages<'_> {
             .config
             .clone()
             .with_execution_mode(ExecutionMode::Local);
+        let mut split_policy = self.config.stage_split_policy(n);
+        if n > 1 && sources.has_leaf {
+            // A local join can remove different groups on each worker. Use logical
+            // worker IDs for stable ownership before any worker publishes its filter.
+            let mut has_join = false;
+            plan.visit(&mut |node| has_join |= matches!(node, PhysicalPlan::HashJoin { .. }));
+            if has_join {
+                split_policy.worker_ring = (0..n as u64).collect();
+                split_policy.all_loopback = true;
+            }
+        }
         let run = |wid: usize| -> exn::Result<_, ExecError> {
             let started = Instant::now();
             let mut cfg = cfg.clone();
@@ -90,7 +101,7 @@ impl LocalStages<'_> {
             ctx.parent_cancelled = self.state.parent_cancelled;
             ctx.shared_cancelled = Some(self.state.cancelled.clone());
             ctx.worker_shard = Some((wid, n));
-            ctx.stage_split_policy = Some(self.config.stage_split_policy(n));
+            ctx.stage_split_policy = Some(split_policy.clone());
             ctx.exchange_override = Some(build_in_process_exchange_override(
                 &sources.exchanges,
                 &self.inboxes,

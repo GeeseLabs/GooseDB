@@ -586,6 +586,7 @@ impl LocalSql {
                 .sum(),
             bytes_scanned: goose_control::aggregate_bytes_scanned(&profile),
             pruned_files: profile.aggregate_pruned_files(),
+            file_counts_incomplete: profile.aggregate_file_counts_incomplete(),
             pruned_row_groups: profile.aggregate_pruned_row_groups(),
             profile: goose_control::execution_profile_to_dto(&profile),
             sink_summary: profile

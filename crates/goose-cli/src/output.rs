@@ -906,6 +906,7 @@ pub(crate) struct QueryOutput {
     pub total_rows: usize,
     pub bytes_scanned: u64,
     pub pruned_files: u64,
+    pub file_counts_incomplete: bool,
     pub pruned_row_groups: u64,
     pub plans: String,
     pub profile: Option<ProfileNodeDto>,
@@ -928,6 +929,7 @@ impl From<goose_control::QueryExecutionResponse> for QueryOutput {
             total_rows: res.total_rows,
             bytes_scanned: res.bytes_scanned,
             pruned_files: res.pruned_files,
+            file_counts_incomplete: res.file_counts_incomplete,
             pruned_row_groups: res.pruned_row_groups,
             profile: res.profile,
             sink_summary: res.sink_summary,
@@ -1054,15 +1056,15 @@ pub(crate) fn render_sql_output(
 
     if show_profile && format != OutputFormat::Json {
         out.flush()?;
+        let pruned_files = if res.file_counts_incomplete {
+            "unknown".to_owned()
+        } else {
+            res.pruned_files.to_string()
+        };
         writeln!(
             err,
-            "\nWhite-Box Profile [routing={:?}, wall={:.2} ms, rows={}, bytes_scanned={}, pruned_rgs={}, pruned_files={}]:",
-            res.routing_mode,
-            res.wall_ms,
-            res.total_rows,
-            res.bytes_scanned,
-            res.pruned_row_groups,
-            res.pruned_files
+            "\nWhite-Box Profile [routing={:?}, wall={:.2} ms, rows={}, bytes_scanned={}, pruned_rgs={}, pruned_files={pruned_files}]:",
+            res.routing_mode, res.wall_ms, res.total_rows, res.bytes_scanned, res.pruned_row_groups
         )?;
         if let Some(ref root) = res.profile {
             print_profile_node(root, 0, err)?;
@@ -1148,7 +1150,9 @@ fn print_profile_node(node: &ProfileNodeDto, indent: usize, out: &mut dyn Write)
     if m.pruned_row_groups > 0 {
         extras.push(format!("pruned_rgs={}", m.pruned_row_groups));
     }
-    if m.pruned_files > 0 {
+    if m.file_counts_incomplete {
+        extras.push("pruned_files=unknown".into());
+    } else if m.pruned_files > 0 {
         extras.push(format!("pruned_files={}", m.pruned_files));
     }
     let extra_str = if extras.is_empty() {

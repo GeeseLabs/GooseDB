@@ -82,6 +82,7 @@ fn plan_with_backend(
             format_version: meta.format_version.max(2) as u8,
             total_data_files_before: 0,
             total_delete_files_before: 0,
+            total_data_bytes_before: 0,
             groups: Vec::new(),
         });
     };
@@ -96,10 +97,11 @@ fn plan_with_backend(
         }
     }
 
-    let loaded = backend.load_snapshot_entries(&meta.location, snapshot)?;
+    let mut loaded = backend.load_snapshot_entries(&meta.location, snapshot)?;
     let partition_specs = partition_specs_map(meta);
     let total_data_files_before = loaded.data.len();
     let total_delete_files_before = loaded.deletes.len();
+    let total_data_bytes_before = backend.data_file_bytes(&meta.location, &mut loaded.data)?;
     let target_bytes = config.target_file_size_bytes.max(1);
 
     // Group live data files by `(partition_spec_id, canonical_partition_tuple)`.
@@ -133,8 +135,7 @@ fn plan_with_backend(
             .filter(|(item, has_del)| {
                 config.force_rewrite_all
                     || (config.rewrite_files_with_deletes && *has_del)
-                    || (item.entry.data_file.file_size_in_bytes.max(0) as u64)
-                        < config.min_file_size_bytes
+                    || (item.entry.data_file.file_size_in_bytes as u64) < config.min_file_size_bytes
             })
             .collect();
 
@@ -171,7 +172,7 @@ fn plan_with_backend(
         }
         let mut bins: Vec<Bin> = Vec::new();
         for (item, has_del) in candidates {
-            let sz = item.entry.data_file.file_size_in_bytes.max(0) as u64;
+            let sz = item.entry.data_file.file_size_in_bytes as u64;
             let rc = item.entry.data_file.record_count.max(0) as u64;
             let fp = item.entry.data_file.file_path;
             if let Some(bin) = bins
@@ -218,6 +219,7 @@ fn plan_with_backend(
         format_version: meta.format_version.max(2) as u8,
         total_data_files_before,
         total_delete_files_before,
+        total_data_bytes_before,
         groups,
     })
 }

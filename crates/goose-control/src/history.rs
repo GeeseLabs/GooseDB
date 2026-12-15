@@ -92,6 +92,9 @@ pub struct MetricsDto {
     pub bytes_scanned: u64,
     pub pruned_row_groups: u64,
     pub pruned_files: u64,
+    /// When true, `pruned_files` is a lower bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_counts_incomplete: bool,
 }
 
 /// Sample totals cover only source intervals with a working thread CPU clock.
@@ -190,6 +193,8 @@ pub struct QueryRecord {
     pub bytes_scanned: u64,
     pub pruned_row_groups: u64,
     pub pruned_files: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_counts_incomplete: bool,
     pub logical_plan: Option<String>,
     pub optimized_plan: Option<String>,
     pub rbo_trace: Vec<RboTraceDto>,
@@ -318,6 +323,7 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
         bytes_scanned: m.bytes_scanned,
         pruned_row_groups: m.pruned_row_groups,
         pruned_files: m.pruned_files,
+        file_counts_incomplete: m.file_counts_incomplete,
     }
 }
 
@@ -510,4 +516,53 @@ pub fn batches_to_json_rows(
     }
 
     (columns, rows, total_rows, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_exec::ProfileOperatorKind;
+
+    use super::*;
+
+    #[test]
+    fn incomplete_file_counts_survive_exchange_aggregation_and_profile_json() {
+        let mut profile = ExecutionProfile {
+            root: Some(ExecutionProfileNode {
+                kind: ProfileOperatorKind::ExchangeSource { exchange_id: 1 },
+                operator: "exchange".into(),
+                rf_meta: Default::default(),
+                metrics: Default::default(),
+                children: vec![],
+            }),
+            ..Default::default()
+        };
+        assert!(!profile.aggregate_file_counts_incomplete());
+        profile.exchange_profiles.insert(
+            1,
+            ExecutionProfileNode {
+                kind: ProfileOperatorKind::Scan {
+                    table_name: "t".into(),
+                },
+                operator: "scan".into(),
+                rf_meta: Default::default(),
+                metrics: MetricsSnapshot {
+                    pruned_files: 2,
+                    file_counts_incomplete: true,
+                    ..Default::default()
+                },
+                children: vec![],
+            },
+        );
+        assert_eq!(profile.aggregate_pruned_files(), 2);
+        assert!(profile.aggregate_file_counts_incomplete());
+
+        let json = serde_json::to_value(execution_profile_to_dto(&profile).unwrap()).unwrap();
+        assert!(json["metrics"].get("file_counts_incomplete").is_none());
+        let scan = &json["children"][0]["metrics"];
+        assert_eq!(scan["pruned_files"], 2);
+        assert_eq!(scan["file_counts_incomplete"], true);
+        let restored: ProfileNodeDto = serde_json::from_value(json).unwrap();
+        assert!(!restored.metrics.file_counts_incomplete);
+        assert!(restored.children[0].metrics.file_counts_incomplete);
+    }
 }

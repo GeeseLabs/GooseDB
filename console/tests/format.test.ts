@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatCell, formatNumericText, isNumericDataType, isTerminalJobState } from "../src/lib/format.ts";
+import {
+  fmtPrunedFiles,
+  formatCell,
+  formatNumericText,
+  isNumericDataType,
+  isTerminalJobState,
+} from "../src/lib/format.ts";
+
+test("file pruning distinguishes exact counts, lower bounds and unknown totals", () => {
+  assert.equal(fmtPrunedFiles(0), null);
+  assert.equal(fmtPrunedFiles(1, false), "1 file pruned");
+  assert.equal(fmtPrunedFiles(2), "2 files pruned");
+  assert.equal(fmtPrunedFiles(0, true), "Files pruned: unknown");
+  assert.equal(fmtPrunedFiles(2, true), "≥ 2 files pruned (incomplete)");
+});
 
 test("cells distinguish NULL from text and keep markup as literal text", () => {
   assert.deepEqual(formatCell(null), { text: "NULL", kind: "null" });

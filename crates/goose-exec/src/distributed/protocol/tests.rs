@@ -767,6 +767,7 @@ mod profile_tests {
             (K::AsofJoin, &[28]),
         ];
         for (kind, expected) in cases {
+            let incomplete = matches!(kind, K::Scan { .. });
             let node = ExecutionProfileNode {
                 kind: kind.clone(),
                 rf_meta: ProfileRuntimeFilterMeta {
@@ -775,7 +776,10 @@ mod profile_tests {
                     applied_producer_join_ids: vec![3, 8],
                 },
                 operator: "presentation only".into(),
-                metrics: Default::default(),
+                metrics: crate::metrics::MetricsSnapshot {
+                    file_counts_incomplete: incomplete,
+                    ..Default::default()
+                },
                 children: vec![],
             };
             let mut w = BufWriter::new();
@@ -788,7 +792,9 @@ mod profile_tests {
             fixture.extend(2u32.to_le_bytes());
             fixture.extend(3u64.to_le_bytes());
             fixture.extend(8u64.to_le_bytes());
-            fixture.extend([0; 12 * 8 + 1 + 4]); // counters, absent output schedule and zero children
+            fixture.extend([0; 10 * 8]); // counters through pruned files
+            fixture.push(u8::from(incomplete));
+            fixture.extend([0; 2 * 8 + 1 + 4]); // spills, absent output schedule and zero children
             assert_eq!(w.buf, fixture, "{kind:?}");
             let mut measured = node.clone();
             measured.metrics.scan_timing.cpu_samples = 1;
@@ -798,6 +804,7 @@ mod profile_tests {
             assert_eq!(measured_wire.buf, w.buf);
             let read = decode_profile_node(&mut BufReader::new(&w.buf)).unwrap();
             assert!(!read.metrics.scan_timing.recorded());
+            assert_eq!(read.metrics.file_counts_incomplete, incomplete);
             assert_eq!(read.kind, node.kind);
             assert_eq!(read.rf_meta, node.rf_meta);
             assert_eq!(read.operator, node.operator);

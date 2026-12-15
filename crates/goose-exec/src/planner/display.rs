@@ -18,19 +18,67 @@ use std::fmt::Write as _;
 
 use goose_ir::display::cte_label;
 use goose_ir::display::with_cte_labels;
+use goose_vector::source::PlannedFilePruning;
 
 use super::*;
 
+/// Metadata captured once for the selected physical scans, before execution.
+#[derive(Default)]
+pub struct ScanPruning<'a> {
+    tables: HashMap<&'a str, HashMap<&'a [Expr], Option<PlannedFilePruning>>>,
+}
+
+impl ScanPruning<'_> {
+    /// Profiles identify a scan by table only. Avoid attaching a different scan's
+    /// counts when the same table occurs with several predicates.
+    pub(crate) fn for_profile(&self, table: &str) -> Option<PlannedFilePruning> {
+        let mut scans = self.tables.get(table)?.values().copied();
+        let first = scans.next()??;
+        scans.all(|counts| counts == Some(first)).then_some(first)
+    }
+}
+
 impl PhysicalPlan {
+    pub fn scan_pruning(
+        &self,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+    ) -> exn::Result<ScanPruning<'_>, ExecError> {
+        let mut scans = Vec::new();
+        self.visit(&mut |node| {
+            if let Self::Scan { spec } = node {
+                scans.push(spec);
+            }
+        });
+        let mut pruning = ScanPruning::default();
+        for spec in scans {
+            if let Some(source) = catalog.get(&spec.table_name) {
+                let table = pruning.tables.entry(&spec.table_name).or_default();
+                if let std::collections::hash_map::Entry::Vacant(slot) = table.entry(&spec.filters)
+                {
+                    slot.insert(
+                        source
+                            .planned_file_pruning(&spec.filters)
+                            .map_err(ExecError::from_io)?,
+                    );
+                }
+            }
+        }
+        Ok(pruning)
+    }
+
     pub fn display_tree(&self) -> String {
+        self.display_tree_with_pruning(&ScanPruning::default())
+    }
+
+    pub fn display_tree_with_pruning(&self, pruning: &ScanPruning<'_>) -> String {
         with_cte_labels(|| {
             let mut out = String::new();
-            self.fmt_node(0, &mut out);
+            self.fmt_node(0, &mut out, pruning);
             out
         })
     }
 
-    fn fmt_node(&self, indent: usize, out: &mut String) {
+    fn fmt_node(&self, indent: usize, out: &mut String, pruning: &ScanPruning<'_>) {
         let pad = "  ".repeat(indent);
         match self {
             PhysicalPlan::Scan { spec } => {
@@ -53,6 +101,17 @@ impl PhysicalPlan {
                 }
                 if let Some(limit) = spec.limit {
                     let _ = write!(out, ", limit={limit}");
+                }
+                if let Some(Some(counts)) = pruning
+                    .tables
+                    .get(spec.table_name.as_str())
+                    .and_then(|scans| scans.get(spec.filters.as_slice()))
+                {
+                    let _ = write!(
+                        out,
+                        ", planned_pruned_files={}/{}",
+                        counts.pruned_files, counts.total_files
+                    );
                 }
                 out.push('\n');
             }
@@ -236,10 +295,10 @@ impl PhysicalPlan {
                 let child_pad = "  ".repeat(indent + 1);
                 for cte in ctes {
                     let _ = writeln!(out, "{child_pad}SharedCteExec {}:", cte_label(cte.id));
-                    cte.plan.fmt_node(indent + 2, out);
+                    cte.plan.fmt_node(indent + 2, out, pruning);
                 }
                 let _ = writeln!(out, "{child_pad}Body:");
-                body.fmt_node(indent + 2, out);
+                body.fmt_node(indent + 2, out, pruning);
                 return;
             }
             PhysicalPlan::CteRef { id, .. } => {
@@ -286,6 +345,6 @@ impl PhysicalPlan {
                 );
             }
         }
-        self.for_each_child(|child| child.fmt_node(indent + 1, out));
+        self.for_each_child(|child| child.fmt_node(indent + 1, out, pruning));
     }
 }

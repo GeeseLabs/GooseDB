@@ -60,20 +60,10 @@ impl IcebergTableSource {
             return Ok(Vec::new());
         }
 
-        let snapshot_may_have_deletes = self
-            .active_snapshot_summary
-            .get("total-delete-files")
-            .is_none_or(|s| s != "0");
-
         let mut surviving_data_manifests: Vec<usize> = Vec::new();
         for &m_idx in &self.data_manifest_indices {
             let manifest = &self.manifest_list[m_idx];
-            let may_carry_legacy_deletes = snapshot_may_have_deletes
-                && manifest
-                    .partitions
-                    .as_ref()
-                    .is_none_or(|ps| ps.is_empty() || ps.iter().any(|p| p.contains_null));
-            if !may_carry_legacy_deletes && self.can_prune_manifest(manifest, zone_filters) {
+            if self.can_prune_data_manifest(manifest, zone_filters) {
                 continue;
             }
             surviving_data_manifests.push(m_idx);

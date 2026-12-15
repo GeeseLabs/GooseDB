@@ -208,12 +208,6 @@ impl IcebergTableSource {
             Goose,
         }
         let mut raw_morsels: Vec<PendingIcebergMorsel> = Vec::new();
-        let mut stats = ScanPlanStats {
-            total_files: self.pre_pruned_files,
-            pruned_files: self.pre_pruned_files,
-            ..Default::default()
-        };
-
         let (zone_filters, has_empty_rf) = self.zone_filters(filters, runtime_filters);
         let rf_arc = Arc::new(runtime_filters.to_vec());
         let sf_arc = Arc::new(filters.to_vec());
@@ -227,26 +221,18 @@ impl IcebergTableSource {
             true,
             owned,
         )?;
-        let surviving_manifests = self.prune_data_manifests(
-            &zone_filters,
-            has_empty_rf,
-            &mut stats.pruned_files,
-            &mut stats.total_files,
-        )?;
+        let (surviving_manifests, mut stats) =
+            self.prune_data_manifests(&zone_filters, has_empty_rf, owned)?;
         let PrunedManifestScan {
-            surviving: mut surviving_entries,
+            surviving: surviving_entries,
             legacy_pos_deletes,
             legacy_eq_deletes,
         } = self.collect_surviving_data_entries(
             &surviving_manifests,
             &zone_filters,
-            has_empty_rf,
-            &mut stats.pruned_files,
-            &mut stats.total_files,
+            owned,
+            &mut stats,
         )?;
-        if let Some(owned) = owned {
-            surviving_entries.retain(|entry| owned.contains(&entry.tracked.file.file_path));
-        }
 
         if surviving_entries.is_empty() {
             return Ok((Vec::new(), stats));

@@ -211,6 +211,7 @@ export interface MetricsDto {
   bytes_scanned: number;
   pruned_row_groups: number;
   pruned_files: number;
+  file_counts_incomplete?: boolean;
   scan_timing?: ScanTimingDto | null;
 }
 
@@ -392,6 +393,7 @@ export interface JobRecord {
   bytes_scanned: number;
   pruned_row_groups: number;
   pruned_files: number;
+  file_counts_incomplete?: boolean;
   needed_workers?: number | null;
   schema: FieldDto[];
   coordinator_id: string;

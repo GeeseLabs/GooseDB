@@ -717,50 +717,47 @@ impl ParquetTableSource {
                 None
             };
 
-            let mut start = 0usize;
-            while start < rg_rows {
-                let count = (rg_rows - start).min(stride);
-                if pages
-                    .as_ref()
-                    .is_some_and(|p| !p.intersects(start..start + count))
-                {
-                    start += count;
-                    continue;
+            let all = 0..rg_rows;
+            let ranges = pages
+                .as_ref()
+                .map_or(std::slice::from_ref(&all), |p| p.rows.as_slice());
+            for range in ranges {
+                for start in range.clone().step_by(stride) {
+                    let count = (range.end - start).min(stride);
+                    let inner = ParquetMorsel {
+                        file_key: Arc::clone(&file_key),
+                        row_group_idx: rg_idx,
+                        start_row_in_rg: start,
+                        num_rows: count,
+                        rg_file_row_offset: rg_offset,
+                        rg_planned_bytes,
+                        rg_rows,
+                        projection: plan.morsel_projection.map(Arc::clone),
+                        struct_leaf_paths: None,
+                        full_schema: Arc::clone(plan.full_schema),
+                        delete_positions: None,
+                        cached_reader: cf.reader.as_ref().map(Arc::clone),
+                        cached_metadata: Some(Arc::clone(&cf.metadata)),
+                        pread_file: cf.pread.clone(),
+                        runtime_filters: Arc::clone(plan.runtime_filters),
+                        scan_filters: Arc::clone(plan.scan_filters),
+                        filter_feedback: plan.filter_feedback.map(Arc::clone),
+                        object_store: make_os_morsel_ctx(
+                            cf,
+                            self.object_store.as_ref(),
+                            &self.object_store_opts,
+                        ),
+                    };
+                    pending.push((
+                        PlannedParquetMorsel {
+                            inner,
+                            alignment: plan.alignment.cloned(),
+                            pages: pages.clone(),
+                            arrow_cache: cf.arrow_cache.clone(),
+                        },
+                        slot_id_opt,
+                    ));
                 }
-                let inner = ParquetMorsel {
-                    file_key: Arc::clone(&file_key),
-                    row_group_idx: rg_idx,
-                    start_row_in_rg: start,
-                    num_rows: count,
-                    rg_file_row_offset: rg_offset,
-                    rg_planned_bytes,
-                    rg_rows,
-                    projection: plan.morsel_projection.map(Arc::clone),
-                    struct_leaf_paths: None,
-                    full_schema: Arc::clone(plan.full_schema),
-                    delete_positions: None,
-                    cached_reader: cf.reader.as_ref().map(Arc::clone),
-                    cached_metadata: Some(Arc::clone(&cf.metadata)),
-                    pread_file: cf.pread.clone(),
-                    runtime_filters: Arc::clone(plan.runtime_filters),
-                    scan_filters: Arc::clone(plan.scan_filters),
-                    filter_feedback: plan.filter_feedback.map(Arc::clone),
-                    object_store: make_os_morsel_ctx(
-                        cf,
-                        self.object_store.as_ref(),
-                        &self.object_store_opts,
-                    ),
-                };
-                pending.push((
-                    PlannedParquetMorsel {
-                        inner,
-                        alignment: plan.alignment.cloned(),
-                        pages: pages.clone(),
-                        arrow_cache: cf.arrow_cache.clone(),
-                    },
-                    slot_id_opt,
-                ));
-                start += count;
             }
         }
         if !file_had_surviving_rg && meta.num_row_groups() > 0 {

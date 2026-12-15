@@ -15,6 +15,7 @@
 mod comparison_semantics;
 mod distributed_plan_golden;
 mod dynamic_pivot;
+mod iceberg;
 mod optimizer_plans;
 mod real_stats_plans;
 #[path = "../common/rows.rs"]

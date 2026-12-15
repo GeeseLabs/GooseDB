@@ -520,12 +520,14 @@ fn parse_manifest_list_reader<R: std::io::Read>(
             min_sequence_number: get_i64(&map, "min_sequence_number").unwrap_or(0),
             added_snapshot_id: get_i64(&map, "added_snapshot_id").unwrap_or(0),
             // The counts are optional in a v1 manifest list; -1 means "not stated",
-            // which is different from a writer that recorded zero.
+            // which is different from a writer that recorded zero. Preserve negative
+            // row counts as Some(n) so downstream checks distinguish invalid negative
+            // counters from absent optional v1 fields.
             added_files_count: get_i32(&map, "added_files_count").unwrap_or(-1),
             existing_files_count: get_i32(&map, "existing_files_count").unwrap_or(-1),
             deleted_files_count: get_i32(&map, "deleted_files_count").unwrap_or(-1),
-            added_rows_count: get_i64(&map, "added_rows_count").filter(|&n| n >= 0),
-            existing_rows_count: get_i64(&map, "existing_rows_count").filter(|&n| n >= 0),
+            added_rows_count: get_i64(&map, "added_rows_count"),
+            existing_rows_count: get_i64(&map, "existing_rows_count"),
             deleted_rows_count: get_i64(&map, "deleted_rows_count").unwrap_or(0),
             partitions,
             first_row_id: get_i64(&map, "first_row_id"),

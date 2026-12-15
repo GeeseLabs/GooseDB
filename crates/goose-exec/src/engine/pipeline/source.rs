@@ -355,7 +355,7 @@ pub(super) fn build_scan_source(
         return Err(error);
     }
     let placed_files = owned_files.is_some();
-    let (mut morsels, scan_stats) = match owned_files {
+    let (mut morsels, mut scan_stats) = match owned_files {
         Some((morsels, stats)) => (ScanMorsels::Fixed(morsels), stats),
         None if ctx.worker_shard.is_none() && ctx.stage_split_policy.is_none() => ts
             .plan_local_morsels(
@@ -404,25 +404,29 @@ pub(super) fn build_scan_source(
         name.push_str(&format!(" [runtime filters: {routed}]"));
     }
     let rf_meta = RfMeta::applied(&runtime_filters);
-    if let Some((shard, width)) = ctx.worker_shard.filter(|_| !placed_files) {
+    let split_shard = ctx
+        .worker_shard
+        .filter(|&(_, width)| !placed_files && width > 1);
+    // Attribute bytes per retained range consistently across local, single-worker,
+    // whole-file, and split scans for columnar sources whose ranges all carry weights
+    // (preserving source-reported totals for incomplete weights and overhead-bearing sources).
+    let mut use_range_bytes = ts.split_scan_bytes_from_ranges();
+    if let Some((shard, width)) = split_shard {
         let ScanMorsels::Fixed(fixed) = &mut morsels else {
             unreachable!("Distributed scans plan indexed morsels");
         };
         let mut placements = None;
-        if places_ranges && width > 1 && !fixed.is_empty() {
+        let shared_inventory;
+        let splits = if places_ranges {
             if ring.len() != width {
                 return Err(exn::Exn::new(ExecError::internal(
                     "Scan affinity ring does not match the stage width",
                 )));
             }
-            // Only a committed exchange filter is shared by every shard. A
-            // worker-local build may prune a different set of row groups. Price
-            // the common storage ranges, then retain each owner's surviving work.
-            let row_bytes = spec.schema.nominal_row_bytes().max(1);
-            let shared_inventory;
-            let splits = if shared_count < runtime_filters.len() || projection != shared_projection
-            {
-                (shared_inventory, _) = ts
+            // Even a shard with no surviving splits needs the shared inventory.
+            // A local rejection of a shared file only skips this shard's row groups.
+            if shared_count < runtime_filters.len() || projection != shared_projection {
+                (shared_inventory, scan_stats) = ts
                     .plan_morsels_for_drivers(
                         shared_projection,
                         &spec.filters,
@@ -434,18 +438,33 @@ pub(super) fn build_scan_source(
                 &shared_inventory
             } else {
                 &*fixed
-            };
+            }
+        } else {
+            &*fixed
+        };
+        // Decide byte accounting consistently across all workers from the shared split
+        // inventory so every shard agrees when any range lacks a weight.
+        use_range_bytes = use_range_bytes
+            && splits
+                .iter()
+                .all(|range| range.planned_scan_bytes().is_some());
+        if places_ranges && !splits.is_empty() {
             placements = crate::engine::affinity::Placements::inventory(
                 splits,
-                row_bytes,
+                spec.schema.nominal_row_bytes().max(1),
                 width,
                 ctx.stage_can_subdivide_scan_ranges,
                 ctx.memory_pool.clone(),
             )?;
         }
+        // Shard zero reports exclusions from shared predicates once. Each owner
+        // adds the groups that disappeared under its local filters.
+        if shard != 0 {
+            scan_stats = Default::default();
+        }
         if let Some(placements) = placements {
-            placements.retain(fixed, ring, shard, shared_cache)?;
-        } else if width > 1 {
+            scan_stats.pruned_row_groups += placements.retain(fixed, ring, shard, shared_cache)?;
+        } else {
             let mut index = 0;
             fixed.retain(|_| {
                 let keep = index % width == shard;
@@ -474,26 +493,24 @@ pub(super) fn build_scan_source(
     if let ScanMorsels::Fixed(fixed) = &morsels {
         ts.arm_morsels(fixed);
     }
-    // Weight exactly the ranges retained by file, Bloom, page, runtime and shard pruning.
+    // Progress and split owners use the same projected bytes after all pruning and placement.
+    let range_bytes = std::cell::LazyCell::new(|| match &morsels {
+        ScanMorsels::Fixed(fixed) => fixed.iter().try_fold(0_u64, |sum, range| {
+            sum.checked_add(range.planned_scan_bytes()?)
+        }),
+        ScanMorsels::Deferred(_) => None,
+    });
+    if use_range_bytes && let Some(bytes) = *range_bytes {
+        scan_stats.bytes_scanned = bytes;
+    }
     let scan_pass = ctx.scan_occurrences.as_ref().map(|scans| {
         scans.open(
             std::ptr::from_ref(spec) as usize,
             &ctx.config.scan_byte_budget,
-            || match &morsels {
-                ScanMorsels::Fixed(fixed) => fixed.iter().try_fold(0_u64, |sum, range| {
-                    sum.checked_add(range.planned_scan_bytes()?)
-                }),
-                ScanMorsels::Deferred(_) => None,
-            },
+            || *range_bytes,
         )
     });
-    // Workers that planned only their own files each report them.
-    let report_scan_stats = placed_files || ctx.worker_shard.is_none_or(|(wid, _)| wid == 0);
-    if report_scan_stats {
-        metrics.add_bytes_scanned(scan_stats.bytes_scanned);
-        metrics.add_pruned_row_groups(scan_stats.pruned_row_groups as u64);
-        metrics.add_pruned_files(scan_stats.pruned_files as u64);
-    }
+    metrics.add_scan_stats(&scan_stats);
     let scan_output_schema = match projection {
         Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
         None => Arc::new(spec.schema.clone()),

@@ -154,10 +154,19 @@ pub const STAGE_SOURCE_KIND_IO: u8 = 2;
 /// `(location_prefix, sorted_key_value_pairs, optional_expiry_epoch_ms)`.
 pub type WireGrantEntry = (String, Vec<(String, String)>, Option<i64>);
 
+/// Exact data file counts from static scan predicates, before runtime filters or split planning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlannedFilePruning {
+    pub pruned_files: usize,
+    pub total_files: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScanPlanStats {
     pub total_files: usize,
     pub pruned_files: usize,
+    /// Both file counters are lower bounds when a skipped manifest has no live data count.
+    pub file_counts_incomplete: bool,
     pub total_row_groups: usize,
     pub pruned_row_groups: usize,
     pub bytes_scanned: u64,
@@ -620,6 +629,15 @@ pub trait TableSource: Send + Sync {
     }
     fn estimated_size_bytes(&self) -> Option<u64>;
 
+    /// Optional EXPLAIN detail for a selected scan. Only bounded metadata reads are permitted.
+    /// Return None when the complete counts cannot be established without opening data files.
+    fn planned_file_pruning(
+        &self,
+        _filters: &[Expr],
+    ) -> exn::Result<Option<PlannedFilePruning>, IoError> {
+        Ok(None)
+    }
+
     /// Source bytes for the requested input columns in surviving storage units, when known
     /// from resident metadata. The projection includes columns used only by predicates.
     fn estimated_scan_input_bytes(
@@ -732,6 +750,14 @@ pub trait TableSource: Send + Sync {
         false
     }
 
+    /// Returns true when distributed split scans should charge `bytes_scanned` from each
+    /// shard's retained `IoMorsel::planned_scan_bytes()` rather than keeping the source-level
+    /// total on shard 0. Sources whose range weights exclude file overhead (such as text
+    /// headers) or are partially unpopulated keep the default `false`.
+    fn split_scan_bytes_from_ranges(&self) -> bool {
+        false
+    }
+
     fn plan_morsels(
         &self,
         projection: Option<&[usize]>,
@@ -806,11 +832,11 @@ pub trait TableSource: Send + Sync {
     /// of `runtime_filters`, which every worker of the stage holds, may read. Each entry is
     /// a `(name, stored bytes)` pair that every worker derives identically. `assign` returns
     /// whether this worker owns each listed file, or `None` to decline. The source then
-    /// opens and plans only the owned files, under all `runtime_filters`. Row group and byte
-    /// statistics cover the owned files, and only the owner of the first listed file reports
-    /// the listing's file counts. Returns `None` when the source cannot list whole files
-    /// before opening them or `assign` declines, and the caller plans and places the splits
-    /// itself.
+    /// opens and plans only the owned files, under all `runtime_filters`. Each worker reports
+    /// its own pruning, row groups and bytes. Only the owner of the first listed file reports
+    /// files excluded from the shared listing. Returns `None` when the source cannot list whole
+    /// files before opening them or `assign` declines, and the caller plans and places the
+    /// splits itself.
     #[expect(
         clippy::too_many_arguments,
         reason = "extends `plan_morsels_for_drivers` with the stage's shared filters and file owners"
@@ -1124,10 +1150,9 @@ impl TableSource for MemoryTableSource {
         }
         let stats = ScanPlanStats {
             total_files: 1,
-            pruned_files: 0,
             total_row_groups: self.batches.len(),
-            pruned_row_groups: 0,
             bytes_scanned: self.estimated_size_bytes().unwrap_or(0),
+            ..Default::default()
         };
         Ok((morsels, stats))
     }

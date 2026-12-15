@@ -10,7 +10,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
-import { fmtBytes, fmtMs, fmtNum, tokenizePlan, tokenizeSql } from "../lib/format";
+import { fmtBytes, fmtMs, fmtNum, fmtPrunedFiles, tokenizePlan, tokenizeSql } from "../lib/format";
 import { extractExchangeId, heatStrokeColor, summarizeShuffle } from "../lib/shuffleHeatmap";
 import type { JobRecord, ProfileNodeDto, RboTraceDto } from "../types";
 import { ShuffleHeatmap } from "./ShuffleHeatmap";
@@ -111,6 +111,7 @@ function buildProfileModel(root: ProfileNodeDto): {
   totalBytes: number;
   totalPrunedRgs: number;
   totalPrunedFiles: number;
+  fileCountsIncomplete: boolean;
   hotspotId: number;
   graphW: number;
   graphH: number;
@@ -166,12 +167,14 @@ function buildProfileModel(root: ProfileNodeDto): {
   let totalBytes = 0;
   let totalPrunedRgs = 0;
   let totalPrunedFiles = 0;
+  let fileCountsIncomplete = false;
   for (const en of nodes) {
     en.totalSharePct = Math.min(100, (en.wallMs / rootWall) * 100);
     en.selfSharePct = Math.min(100, (en.selfMs / rootWall) * 100);
     totalBytes += en.node.metrics.bytes_scanned;
     totalPrunedRgs += en.node.metrics.pruned_row_groups;
     totalPrunedFiles += en.node.metrics.pruned_files;
+    fileCountsIncomplete ||= en.node.metrics.file_counts_incomplete === true;
     if (en.selfMs > maxSelf) {
       maxSelf = en.selfMs;
       hotspotId = en.id;
@@ -230,6 +233,7 @@ function buildProfileModel(root: ProfileNodeDto): {
     totalBytes,
     totalPrunedRgs,
     totalPrunedFiles,
+    fileCountsIncomplete,
     hotspotId,
     graphW: maxRight + PAD,
     graphH: maxBottom + PAD,
@@ -238,6 +242,12 @@ function buildProfileModel(root: ProfileNodeDto): {
 
 function OperatorDetailPane({ entry, rootWall }: { entry: EnrichedNode; rootWall: number }) {
   const m = entry.node.metrics;
+  const pruning = [
+    m.pruned_row_groups > 0 && `${fmtNum(m.pruned_row_groups)} row group${m.pruned_row_groups === 1 ? "" : "s"} pruned`,
+    fmtPrunedFiles(m.pruned_files, m.file_counts_incomplete),
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const selectivity = m.rows_in > 0 ? (m.rows_out / m.rows_in) * 100 : null;
   const selfRatio = entry.wallMs > 0 ? (entry.selfMs / entry.wallMs) * 100 : 100;
   const st = m.scan_timing;
@@ -321,14 +331,12 @@ function OperatorDetailPane({ entry, rootWall }: { entry: EnrichedNode; rootWall
       </div>
 
       {/* Pruning */}
-      {(m.pruned_row_groups > 0 || m.pruned_files > 0) && (
+      {pruning && (
         <div
           className="mb-3 flex flex-wrap gap-1.5 rounded p-2.5"
           style={{ background: "var(--ok-soft)", color: "var(--ok-text)" }}
         >
-          <span className="mono text-[11px] font-bold">
-            Pruned: {fmtNum(m.pruned_row_groups)} row groups · {fmtNum(m.pruned_files)} files
-          </span>
+          <span className="mono text-[11px] font-bold">{pruning}</span>
         </div>
       )}
 
@@ -581,6 +589,10 @@ export function ProfileDag({
   const effectiveSelectedId = selectedId != null && model.byId.has(selectedId) ? selectedId : model.hotspotId;
   const activeEntry = model.byId.get(effectiveSelectedId) ?? model.nodes[0];
   const hotspot = model.byId.get(model.hotspotId);
+  const prunedFiles = fmtPrunedFiles(
+    model.totalPrunedFiles,
+    model.fileCountsIncomplete || job?.file_counts_incomplete,
+  );
 
   const sortedNodes = [...model.nodes].sort((a, b) => {
     if (sortKey === "self") return b.selfMs - a.selfMs;
@@ -623,9 +635,7 @@ export function ProfileDag({
           {model.totalPrunedRgs > 0 && (
             <span className="pill accent">{fmtNum(model.totalPrunedRgs)} RGs pruned</span>
           )}
-          {model.totalPrunedFiles > 0 && (
-            <span className="pill accent">{fmtNum(model.totalPrunedFiles)} files pruned</span>
-          )}
+          {prunedFiles && <span className="pill accent">{prunedFiles}</span>}
         </div>
 
         <div className="flex items-center gap-2">

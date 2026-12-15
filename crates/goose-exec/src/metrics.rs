@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -81,6 +82,7 @@ pub struct OperatorMetrics {
     pub bytes_scanned: AtomicU64,
     pub pruned_row_groups: AtomicU64,
     pub pruned_files: AtomicU64,
+    file_counts_incomplete: AtomicBool,
     pub spilled_bytes: AtomicU64,
     pub spill_files: AtomicU64,
 }
@@ -183,6 +185,15 @@ impl OperatorMetrics {
         self.pruned_files.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub(crate) fn add_scan_stats(&self, stats: &goose_vector::ScanPlanStats) {
+        self.add_bytes_scanned(stats.bytes_scanned);
+        self.add_pruned_row_groups(stats.pruned_row_groups as u64);
+        self.add_pruned_files(stats.pruned_files as u64);
+        if stats.file_counts_incomplete {
+            self.file_counts_incomplete.store(true, Ordering::Relaxed);
+        }
+    }
+
     #[inline]
     pub fn add_spilled_bytes(&self, n: u64) {
         self.spilled_bytes.fetch_add(n, Ordering::Relaxed);
@@ -210,6 +221,7 @@ impl OperatorMetrics {
             bytes_scanned: self.bytes_scanned.load(Ordering::Relaxed),
             pruned_row_groups: self.pruned_row_groups.load(Ordering::Relaxed),
             pruned_files: self.pruned_files.load(Ordering::Relaxed),
+            file_counts_incomplete: self.file_counts_incomplete.load(Ordering::Relaxed),
             spilled_bytes: self.spilled_bytes.load(Ordering::Relaxed),
             spill_files: self.spill_files.load(Ordering::Relaxed),
         }
@@ -311,6 +323,8 @@ pub struct MetricsSnapshot {
     pub bytes_scanned: u64,
     pub pruned_row_groups: u64,
     pub pruned_files: u64,
+    /// At least one skipped manifest had an unknown number of live data files.
+    pub file_counts_incomplete: bool,
     pub spilled_bytes: u64,
     pub spill_files: u64,
 }
@@ -349,6 +363,7 @@ impl MetricsSnapshot {
         self.bytes_scanned += other.bytes_scanned;
         self.pruned_row_groups += other.pruned_row_groups;
         self.pruned_files += other.pruned_files;
+        self.file_counts_incomplete |= other.file_counts_incomplete;
         self.spilled_bytes += other.spilled_bytes;
         self.spill_files += other.spill_files;
     }
@@ -594,7 +609,9 @@ impl ExecutionProfile {
         if m.pruned_row_groups > 0 {
             extras.push(format!("pruned_rgs={}", m.pruned_row_groups));
         }
-        if m.pruned_files > 0 {
+        if m.file_counts_incomplete {
+            extras.push("pruned_files=unknown".into());
+        } else if m.pruned_files > 0 {
             extras.push(format!("pruned_files={}", m.pruned_files));
         }
         if m.spilled_bytes > 0 || m.spill_files > 0 {
@@ -634,8 +651,14 @@ impl ExecutionProfile {
         self.stage_metric(|n| n.metrics.pruned_row_groups)
     }
 
+    /// Known exclusions, a lower bound when [`Self::aggregate_file_counts_incomplete`] is true.
     pub fn aggregate_pruned_files(&self) -> u64 {
         self.stage_metric(|n| n.metrics.pruned_files)
+    }
+
+    /// Whether any scan in the final stage or an exchange producer has incomplete file counts.
+    pub fn aggregate_file_counts_incomplete(&self) -> bool {
+        self.stage_metric(|n| u64::from(n.metrics.file_counts_incomplete)) != 0
     }
 
     pub fn aggregate_bytes_scanned(&self) -> u64 {

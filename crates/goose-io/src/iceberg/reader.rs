@@ -44,6 +44,7 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use goose_vector::source::PlannedFilePruning;
 pub use morsel::IcebergAdaptedMorsel;
 use morsel::ParquetTail;
 use morsel::stream_adapted_iceberg_morsel;
@@ -145,6 +146,22 @@ struct ParsedManifest {
     eq_deletes: Vec<TrackedFile>,
 }
 
+fn live_entries(manifest: &ManifestListEntry) -> Option<usize> {
+    let added = usize::try_from(manifest.added_files_count).ok()?;
+    let existing = usize::try_from(manifest.existing_files_count).ok()?;
+    if manifest.added_rows_count.is_some_and(|rows| rows < 0)
+        || manifest.existing_rows_count.is_some_and(|rows| rows < 0)
+    {
+        return None;
+    }
+    if (added == 0 && manifest.added_rows_count.is_some_and(|rows| rows > 0))
+        || (existing == 0 && manifest.existing_rows_count.is_some_and(|rows| rows > 0))
+    {
+        return None;
+    }
+    added.checked_add(existing)
+}
+
 struct CachedIcebergFooter {
     indexes: PageIndexCache,
     file_len: u64,
@@ -188,7 +205,7 @@ pub struct IcebergTableSource {
     manifests_loaded: AtomicUsize,
     delete_files_loaded: AtomicUsize,
     footer_reads: AtomicUsize,
-    pre_pruned_files: usize,
+    pre_pruned: ScanPlanStats,
 }
 
 impl IcebergTableSource {
@@ -405,7 +422,12 @@ impl IcebergTableSource {
             manifests_loaded: AtomicUsize::new(0),
             delete_files_loaded: AtomicUsize::new(0),
             footer_reads: AtomicUsize::new(0),
-            pre_pruned_files: scan.pre_pruned_files,
+            pre_pruned: ScanPlanStats {
+                total_files: scan.pre_pruned_files,
+                pruned_files: scan.pre_pruned_files,
+                file_counts_incomplete: scan.file_counts_incomplete,
+                ..Default::default()
+            },
         })
     }
 
@@ -783,7 +805,7 @@ impl IcebergTableSource {
             manifests_loaded: AtomicUsize::new(0),
             delete_files_loaded: AtomicUsize::new(0),
             footer_reads: AtomicUsize::new(0),
-            pre_pruned_files: 0,
+            pre_pruned: ScanPlanStats::default(),
         })
     }
 
@@ -895,22 +917,26 @@ impl IcebergTableSource {
         {
             return Ok(total);
         }
-        if !self.delete_manifest_indices.is_empty() {
-            return Ok(self
-                .delete_manifest_indices
-                .iter()
-                .map(|&idx| {
-                    let m = &self.manifest_list[idx];
-                    m.added_files_count.max(0) as usize + m.existing_files_count.max(0) as usize
-                })
-                .sum());
-        }
-        let mut count = 0usize;
-        for &idx in &self.data_manifest_indices {
+        // List counts can understate live deletes, and legacy data manifests can contain them too.
+        let mut count = 0;
+        for idx in 0..self.manifest_list.len() {
             let parsed = self.load_manifest_cached(idx)?;
             count += parsed.pos_deletes.len() + parsed.eq_deletes.len();
         }
         Ok(count)
+    }
+
+    fn listed_delete_file_count(&self) -> Option<usize> {
+        let cache = self.manifest_cache.read();
+        self.delete_manifest_indices
+            .iter()
+            .try_fold(0usize, |total, &idx| {
+                let files = match cache.get(&idx) {
+                    Some(parsed) => parsed.pos_deletes.len() + parsed.eq_deletes.len(),
+                    None => live_entries(&self.manifest_list[idx])?,
+                };
+                total.checked_add(files)
+            })
     }
 
     /// Returns the Iceberg field IDs corresponding to each column in `self.schema()`.
@@ -1208,13 +1234,7 @@ impl IcebergTableSource {
         pruner.can_prune(zone_filters)
     }
 
-    fn prune_data_manifests(
-        &self,
-        zone_filters: &[Expr],
-        has_empty_rf: bool,
-        pruned_counter: &mut usize,
-        total_counter: &mut usize,
-    ) -> exn::Result<Vec<Arc<ParsedManifest>>, IoError> {
+    fn can_prune_data_manifest(&self, manifest: &ManifestListEntry, filters: &[Expr]) -> bool {
         // Guard against legacy mixed `content == 0` manifests that may embed deletes with unset
         // partition tuples (`contains_null` or missing partition summaries) when the snapshot may
         // contain delete files.
@@ -1222,37 +1242,77 @@ impl IcebergTableSource {
             .active_snapshot_summary
             .get("total-delete-files")
             .is_none_or(|s| s != "0");
+        let may_carry_legacy_deletes = snapshot_may_have_deletes
+            && manifest
+                .partitions
+                .as_ref()
+                .is_none_or(|ps| ps.is_empty() || ps.iter().any(|p| p.contains_null));
+        !may_carry_legacy_deletes && self.can_prune_manifest(manifest, filters)
+    }
+
+    // Legacy writers could mix deletes into data manifests. A list count is usable
+    // only when separate delete manifests account for all live deletes.
+    fn data_manifests_may_mix_deletes(&self) -> bool {
+        let Some(deletes) = self
+            .active_snapshot_summary
+            .get("total-delete-files")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return true;
+        };
+        self.listed_delete_file_count() != Some(deletes)
+    }
+
+    fn live_data_file_count(&self, idx: usize, may_mix_deletes: bool) -> Option<usize> {
+        if let Some(parsed) = self.manifest_cache.read().get(&idx) {
+            return Some(parsed.data.len());
+        }
+        let count = live_entries(&self.manifest_list[idx])?;
+        (count == 0 || !may_mix_deletes).then_some(count)
+    }
+
+    fn prune_data_manifests(
+        &self,
+        zone_filters: &[Expr],
+        has_empty_rf: bool,
+        owned: Option<&HashSet<String>>,
+    ) -> exn::Result<(Vec<Arc<ParsedManifest>>, ScanPlanStats), IoError> {
         let mut surviving_manifests = Vec::new();
+        // A worker's assignment already excludes every file pruned by the shared listing.
+        let mut stats = match owned {
+            Some(files) => ScanPlanStats {
+                total_files: files.len(),
+                ..Default::default()
+            },
+            None => self.pre_pruned.clone(),
+        };
+        let may_mix_deletes = owned.is_none() && self.data_manifests_may_mix_deletes();
         for &m_idx in &self.data_manifest_indices {
             let manifest = &self.manifest_list[m_idx];
-            let may_carry_legacy_deletes = snapshot_may_have_deletes
-                && manifest
-                    .partitions
-                    .as_ref()
-                    .is_none_or(|ps| ps.is_empty() || ps.iter().any(|p| p.contains_null));
-            if has_empty_rf
-                || (!may_carry_legacy_deletes && self.can_prune_manifest(manifest, zone_filters))
-            {
-                let est_files = (manifest.added_files_count.max(0)
-                    + manifest.existing_files_count.max(0))
-                    as usize;
-                let count = est_files.max(1);
-                *total_counter += count;
-                *pruned_counter += count;
+            if has_empty_rf || self.can_prune_data_manifest(manifest, zone_filters) {
+                if owned.is_none() {
+                    match self.live_data_file_count(m_idx, may_mix_deletes) {
+                        Some(count) => stats.total_files += count,
+                        None => stats.file_counts_incomplete = true,
+                    }
+                }
                 continue;
             }
-            surviving_manifests.push(self.load_manifest_cached(m_idx)?);
+            let parsed = self.load_manifest_cached(m_idx)?;
+            if owned.is_none() {
+                stats.total_files += parsed.data.len();
+            }
+            surviving_manifests.push(parsed);
         }
-        Ok(surviving_manifests)
+        Ok((surviving_manifests, stats))
     }
 
     fn collect_surviving_data_entries<'a>(
         &self,
         surviving_manifests: &'a [Arc<ParsedManifest>],
         zone_filters: &[Expr],
-        has_empty_rf: bool,
-        pruned_counter: &mut usize,
-        total_counter: &mut usize,
+        owned: Option<&HashSet<String>>,
+        stats: &mut ScanPlanStats,
     ) -> exn::Result<PrunedManifestScan<'a>, IoError> {
         let mut surviving = Vec::new();
         let mut legacy_pos_deletes = Vec::new();
@@ -1263,22 +1323,16 @@ impl IcebergTableSource {
             legacy_pos_deletes.extend(parsed.pos_deletes.iter().cloned());
             legacy_eq_deletes.extend(parsed.eq_deletes.iter().cloned());
             for (tracked, origin) in &parsed.data {
-                *total_counter += 1;
+                if owned.is_some_and(|files| !files.contains(&tracked.file.file_path)) {
+                    continue;
+                }
                 let file_key = self.data_file_key(&tracked.file.file_path);
                 if !seen_data_keys.insert(file_key.clone()) {
                     return Err(exn::Exn::new(IoError::internal(
                         "Iceberg snapshot lists a data file more than once",
                     )));
                 }
-                let part_spec = self.partition_specs.get(&tracked.spec_id);
-                let file_stats = self.build_data_file_stats(&tracked.file);
-                if has_empty_rf
-                    || can_prune_with_filters(zone_filters, &self.schema, &file_stats)
-                    || part_spec.is_some_and(|spec| {
-                        self.can_prune_data_partition(&tracked.file, spec, zone_filters)
-                    })
-                {
-                    *pruned_counter += 1;
+                if self.is_data_file_pruned(tracked, zone_filters) {
                     continue;
                 }
                 surviving.push(SurvivingDataEntry {
@@ -1289,6 +1343,9 @@ impl IcebergTableSource {
             }
         }
 
+        // Count files before row-group pruning. An empty runtime filter may
+        // reject every owned file without visiting its individual manifest entry.
+        stats.pruned_files = stats.total_files - surviving.len();
         Ok(PrunedManifestScan {
             surviving,
             legacy_pos_deletes,
@@ -1663,22 +1720,13 @@ impl TableSource for IcebergTableSource {
         use crate::stage_scan::WireTrackedFile;
         use crate::stage_scan::encode_io_stage_scan;
 
-        let mut pre_pruned_files = self.pre_pruned_files;
-        let mut _ignored_total = self.pre_pruned_files;
         self.prefetch_staged_manifests_and_footers(filters, false, true, false, None)?;
-        let surviving_manifests =
-            self.prune_data_manifests(filters, false, &mut pre_pruned_files, &mut _ignored_total)?;
+        let (surviving_manifests, mut stats) = self.prune_data_manifests(filters, false, None)?;
         let PrunedManifestScan {
             surviving: surviving_data,
             legacy_pos_deletes,
             legacy_eq_deletes,
-        } = self.collect_surviving_data_entries(
-            &surviving_manifests,
-            filters,
-            false,
-            &mut pre_pruned_files,
-            &mut _ignored_total,
-        )?;
+        } = self.collect_surviving_data_entries(&surviving_manifests, filters, None, &mut stats)?;
 
         let mut applicable_pos_deletes: Vec<WireTrackedFile> = Vec::new();
         let mut applicable_eq_deletes: Vec<WireTrackedFile> = Vec::new();
@@ -1755,7 +1803,8 @@ impl TableSource for IcebergTableSource {
             surviving_data: wire_data,
             applicable_pos_deletes,
             applicable_eq_deletes,
-            pre_pruned_files,
+            pre_pruned_files: stats.pruned_files,
+            file_counts_incomplete: stats.file_counts_incomplete,
         };
         let encoded = encode_io_stage_scan(
             &IoStageScanPayload::Iceberg(scan),
@@ -1936,6 +1985,13 @@ impl TableSource for IcebergTableSource {
         Ok(())
     }
 
+    fn planned_file_pruning(
+        &self,
+        filters: &[Expr],
+    ) -> exn::Result<Option<PlannedFilePruning>, IoError> {
+        self.manifest_file_pruning(filters)
+    }
+
     fn ignored_statistics(&self) -> &[&'static str] {
         self.statistics
             .as_ref()
@@ -2027,6 +2083,10 @@ impl TableSource for IcebergTableSource {
     }
 
     fn supports_unprojected_filters(&self) -> bool {
+        true
+    }
+
+    fn split_scan_bytes_from_ranges(&self) -> bool {
         true
     }
 
@@ -2177,26 +2237,10 @@ impl TableSource for IcebergTableSource {
         if has_empty_rf {
             return Ok(None);
         }
-        let mut listed = ScanPlanStats {
-            total_files: self.pre_pruned_files,
-            pruned_files: self.pre_pruned_files,
-            ..Default::default()
-        };
         self.prefetch_staged_manifests_and_footers(&zone_filters, false, false, false, None)?;
-        let manifests = self.prune_data_manifests(
-            &zone_filters,
-            false,
-            &mut listed.pruned_files,
-            &mut listed.total_files,
-        )?;
+        let (manifests, mut listed) = self.prune_data_manifests(&zone_filters, false, None)?;
         let surviving = self
-            .collect_surviving_data_entries(
-                &manifests,
-                &zone_filters,
-                false,
-                &mut listed.pruned_files,
-                &mut listed.total_files,
-            )?
+            .collect_surviving_data_entries(&manifests, &zone_filters, None, &mut listed)?
             .surviving;
         let files: Vec<(&str, u64)> = surviving
             .iter()
@@ -2226,11 +2270,13 @@ impl TableSource for IcebergTableSource {
             drivers,
             Some(&owned),
         )?;
-        (stats.total_files, stats.pruned_files) = if owners[0] {
-            (listed.total_files, listed.pruned_files)
-        } else {
-            (0, 0)
-        };
+        // Each worker counted its owned files. Charge shared exclusions once, even
+        // if the first listed file was itself rejected by its owner's local filter.
+        if owners[0] {
+            stats.total_files += listed.pruned_files;
+            stats.pruned_files += listed.pruned_files;
+            stats.file_counts_incomplete |= listed.file_counts_incomplete;
+        }
         Ok(Some((morsels, stats)))
     }
 }

@@ -24,6 +24,12 @@ export function fmtNum(n: number | null | undefined): string {
   return n.toLocaleString();
 }
 
+export function fmtPrunedFiles(count: number, incomplete = false): string | null {
+  if (count === 0) return incomplete ? "Files pruned: unknown" : null;
+  const label = `${fmtNum(count)} ${count === 1 ? "file" : "files"} pruned`;
+  return incomplete ? `≥ ${label} (incomplete)` : label;
+}
+
 export function fmtPct(pct: number | null | undefined): string {
   if (pct == null || !Number.isFinite(pct)) return "—";
   return `${pct.toFixed(1)}%`;
