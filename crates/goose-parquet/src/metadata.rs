@@ -33,6 +33,7 @@ use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescriptor;
 
 use crate::ColumnChunkSlice;
+use crate::endpoints::FooterExactness;
 use crate::schema::*;
 use crate::stats::ColumnStats;
 
@@ -85,8 +86,41 @@ pub fn read_with_scratch(
     label: impl std::fmt::Display,
     scratch: &mut Vec<u8>,
     prefetch_bytes: usize,
-    mut read_exact: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
+    read_exact: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
 ) -> exn::Result<ParquetMetaData, IoError> {
+    read_footer(reader, label, scratch, prefetch_bytes, read_exact, None).map(|(meta, _)| meta)
+}
+
+/// [`read_with_scratch`], also returning the statistics exactness flags decoded from the
+/// same footer bytes as the metadata. The flags are `None` when the general metadata
+/// reader parsed the footer or the flags are malformed. `interrupt` is polled while the
+/// flags are decoded, and its error is returned.
+pub fn read_with_scratch_and_exactness(
+    reader: &impl parquet::file::reader::ChunkReader,
+    label: impl std::fmt::Display,
+    scratch: &mut Vec<u8>,
+    prefetch_bytes: usize,
+    read_exact: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
+    interrupt: &dyn Fn() -> exn::Result<(), IoError>,
+) -> exn::Result<(ParquetMetaData, Option<FooterExactness>), IoError> {
+    read_footer(
+        reader,
+        label,
+        scratch,
+        prefetch_bytes,
+        read_exact,
+        Some(interrupt),
+    )
+}
+
+fn read_footer(
+    reader: &impl parquet::file::reader::ChunkReader,
+    label: impl std::fmt::Display,
+    scratch: &mut Vec<u8>,
+    prefetch_bytes: usize,
+    mut read_exact: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
+    exactness: Option<&dyn Fn() -> exn::Result<(), IoError>>,
+) -> exn::Result<(ParquetMetaData, Option<FooterExactness>), IoError> {
     // Limit the retained allocation across files in a parallel scan.
     const MAX_REUSED_FOOTER_BYTES: u64 = 64 * 1024 * 1024;
     let file_size = reader.len();
@@ -110,15 +144,19 @@ pub fn read_with_scratch(
                 scratch.copy_within(0..already, prefix);
                 read_exact(file_size - total, &mut scratch[..prefix])?;
             }
-            return Ok(
-                ParquetMetaDataReader::decode_metadata(&scratch[start..start + footer_len])
-                    .map_err(map_err)?,
-            );
+            let footer = &scratch[start..start + footer_len];
+            let metadata = ParquetMetaDataReader::decode_metadata(footer).map_err(map_err)?;
+            let exactness = match exactness {
+                Some(interrupt) => FooterExactness::decode_interruptible(footer, interrupt)?,
+                None => None,
+            };
+            return Ok((metadata, exactness));
         }
     }
-    Ok(ParquetMetaDataReader::new()
+    let metadata = ParquetMetaDataReader::new()
         .parse_and_finish(reader)
-        .map_err(map_err)?)
+        .map_err(map_err)?;
+    Ok((metadata, None))
 }
 
 pub fn decode_parquet_footer_metadata(
@@ -275,7 +313,7 @@ pub fn extract_rg_col_stats_with_order(
     })
 }
 
-fn stats_bytes_to_scalar(
+pub(crate) fn stats_bytes_to_scalar(
     stats: &Statistics,
     is_min: bool,
     dt: &DataType,

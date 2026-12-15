@@ -22,6 +22,7 @@ pub mod sql_fixture;
 #[path = "../../../goose-test-utils/src/test_dir.rs"]
 mod test_dir;
 
+mod parquet_extrema;
 mod parquet_fixture;
 
 fn fixture_output(

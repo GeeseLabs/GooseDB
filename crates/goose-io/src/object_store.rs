@@ -1161,15 +1161,19 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
     let store = Arc::clone(store);
     let key = key.to_owned();
     let deadline = io_deadline();
-    run_io(before_deadline(deadline, async move {
-        let io = crate::IoGlobalContext::current();
-        io.read(
-            store.as_ref(),
-            PARQUET_FOOTER_PREFETCH_BYTES,
-            read_parquet_footer(&store, &key, footer_only, listed_len, None),
-        )
+    let budget = goose_vector::ScanByteBudget::current();
+    run_io(async move {
+        query_read(&budget, deadline, async move {
+            let io = crate::IoGlobalContext::current();
+            io.read(
+                store.as_ref(),
+                PARQUET_FOOTER_PREFETCH_BYTES,
+                read_parquet_footer(&store, &key, footer_only, listed_len, None),
+            )
+            .await
+        })
         .await
-    }))
+    })
 }
 
 pub(crate) struct RawParquetFooter {

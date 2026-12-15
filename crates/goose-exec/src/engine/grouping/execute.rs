@@ -283,7 +283,10 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         None
     };
 
-    let (source, mut steps) = decompose_pipeline(req.input, ctx, filters)?;
+    let (source, mut steps) = match super::extrema::witness_source(&req, &filters, ctx)? {
+        Some(witness) => (witness, Vec::new()),
+        None => decompose_pipeline(req.input, ctx, filters)?,
+    };
     if let Some(semi) = semi_filter {
         try_insert_group_semi_filter(&source, &mut steps, &req, semi);
     }

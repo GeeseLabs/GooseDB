@@ -40,6 +40,7 @@ use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_parquet::filter;
 use goose_parquet::schema::is_direct_fixed_storage;
+use goose_vector::ColumnEndpoints;
 use goose_vector::ConstantVector;
 use goose_vector::LocalScanPrefetcher;
 use goose_vector::MorselBatchCursor;
@@ -60,7 +61,6 @@ use self::metadata::build_cached_parquet_file;
 pub(crate) use self::metadata::extract_rg_col_stats_with_order;
 pub use self::metadata::extract_rg_stats;
 pub(crate) use self::metadata::extract_rg_stats_with_metadata;
-use self::metadata::load_single_parquet_file;
 pub(crate) use self::metadata::map_parquet_type;
 pub use self::metadata::parquet_schema_from_metadata;
 pub use self::metadata::read_parquet_schema;
@@ -109,8 +109,18 @@ pub struct CachedParquetFile {
     pub(crate) col_map: Vec<Option<usize>>,
     root_leaf_ranges: Vec<Range<usize>>,
     unsupported: Vec<Option<IoError>>,
+    /// Statistics exactness flags read from the footer bytes `metadata` was decoded from.
+    exactness: Option<Arc<goose_parquet::endpoints::FooterExactness>>,
     pub total_rows: u64,
     pub file_size: u64,
+}
+
+/// Polled during long metadata work; its error ends the work and is returned.
+pub(crate) type Interrupt<'a> = &'a (dyn Fn() -> exn::Result<(), IoError> + Sync);
+
+/// The [`Interrupt`] of work that nothing cancels.
+pub(crate) fn uninterrupted() -> exn::Result<(), IoError> {
+    Ok(())
 }
 
 /// The common physical representation must preserve every value of each source type.
@@ -962,6 +972,15 @@ impl ParquetTableSource {
     }
 
     fn prefetch_lazy_files(&self, indices: &[usize]) -> exn::Result<(), IoError> {
+        self.prefetch_lazy_files_with(indices, &uninterrupted)
+    }
+
+    /// Loads deferred footers, polling `interrupt` for every file and while decoding it.
+    fn prefetch_lazy_files_with(
+        &self,
+        indices: &[usize],
+        interrupt: Interrupt<'_>,
+    ) -> exn::Result<(), IoError> {
         let uncached: Vec<usize> = indices
             .iter()
             .copied()
@@ -984,13 +1003,14 @@ impl ParquetTableSource {
                 &self.object_store_opts,
                 false,
                 Some(&self.physical_schema),
+                interrupt,
             )?
         } else {
             let keys: Vec<String> = uncached
                 .iter()
                 .map(|&idx| self.lazy_files[idx].key.clone())
                 .collect();
-            metadata::load_local_files_parallel(&keys, Some(&self.physical_schema))?
+            metadata::load_local_files_parallel_with(&keys, Some(&self.physical_schema), interrupt)?
         };
         for (idx, cf) in uncached.into_iter().zip(loaded) {
             let _ = self.lazy_files[idx].loaded.set(cf);
@@ -999,16 +1019,25 @@ impl ParquetTableSource {
     }
 
     fn ensure_lazy_file(&self, idx: usize) -> exn::Result<&CachedParquetFile, IoError> {
+        self.ensure_lazy_file_with(idx, &uninterrupted)
+    }
+
+    fn ensure_lazy_file_with(
+        &self,
+        idx: usize,
+        interrupt: Interrupt<'_>,
+    ) -> exn::Result<&CachedParquetFile, IoError> {
         let lf = &self.lazy_files[idx];
         if let Some(cf) = lf.loaded.get() {
             return Ok(cf);
         }
-        let cf = load_single_parquet_file(
+        let cf = metadata::load_single_parquet_file_with(
             &lf.key,
             self.object_store.as_ref(),
             lf.known_size,
             Some(&self.physical_schema),
             false,
+            interrupt,
         )?;
         let _ = lf.loaded.set(cf);
         Ok(lf.loaded.get().expect("lazy file initialized"))
@@ -2301,6 +2330,97 @@ impl TableSource for ParquetTableSource {
         ))
     }
 
+    fn exact_column_endpoints(
+        &self,
+        name: &str,
+        interrupt: &(dyn Fn() -> exn::Result<(), IoError> + Sync),
+        reserve: &mut dyn FnMut(usize) -> bool,
+    ) -> exn::Result<Option<ColumnEndpoints>, IoError> {
+        use goose_parquet::endpoints::EndpointFold;
+
+        /// Deferred footers loaded together, or row groups folded, between two interrupt
+        /// checks. Loading also checks for every file and while decoding its footer.
+        const INTERRUPT_EVERY: usize = 1024;
+
+        let Some(col) = self.physical_schema.index_of(name) else {
+            return Ok(None);
+        };
+        let data_type = &self.physical_schema.field(col).data_type;
+        // Nested values are not ordered by their leaves, and a NULL leaf in every row
+        // does not make its parent NULL.
+        let Some(mut fold) = EndpointFold::new(data_type) else {
+            return Ok(None);
+        };
+        // Footers are metadata: loading a deferred one decodes no data page.
+        let mut batch = Vec::with_capacity(self.lazy_files.len().min(INTERRUPT_EVERY));
+        for start in (0..self.lazy_files.len()).step_by(INTERRUPT_EVERY) {
+            interrupt()?;
+            let end = (start + INTERRUPT_EVERY).min(self.lazy_files.len());
+            batch.clear();
+            batch.extend(start..end);
+            self.prefetch_lazy_files_with(&batch, interrupt)?;
+        }
+        for idx in 0..self.files.len().max(self.lazy_files.len()) {
+            interrupt()?;
+            let file = match self.files.get(idx) {
+                Some(file) => file,
+                None => self.ensure_lazy_file_with(idx, interrupt)?,
+            };
+            // Report the schema errors an ordinary scan reports, including for empty files.
+            file.validate_selected(&self.physical_schema, &[col])?;
+            let Some(root) = file.col_map[col] else {
+                // Schema alignment materializes a missing column as NULL.
+                continue;
+            };
+            let roots = file.metadata.file_metadata().schema_descr().root_schema();
+            let primitive = roots.get_fields().get(root).is_some_and(|field| {
+                field.is_primitive()
+                    && field.get_basic_info().repetition() != parquet::basic::Repetition::REPEATED
+            });
+            let leaves = &file.root_leaf_ranges[root];
+            if !primitive
+                || leaves.len() != 1
+                || file.file_schema.field(root).data_type != *data_type
+            {
+                return Ok(None);
+            }
+            let groups = file.metadata.row_groups();
+            let Some(exactness) = &file.exactness else {
+                return Ok(None);
+            };
+            if exactness.row_groups() != groups.len() {
+                return Ok(None);
+            }
+            let leaf = leaves.start;
+            let order = file.metadata.file_metadata().column_order(leaf);
+            for (i, group) in groups.iter().enumerate() {
+                if i % INTERRUPT_EVERY == INTERRUPT_EVERY - 1 {
+                    interrupt()?;
+                }
+                let Ok(rows) = u64::try_from(group.num_rows()) else {
+                    return Ok(None);
+                };
+                if rows == 0 {
+                    continue;
+                }
+                let (Some(chunk), Some(flags)) =
+                    (group.columns().get(leaf), exactness.get(i, leaf))
+                else {
+                    return Ok(None);
+                };
+                if !fold.add(chunk, rows, order, flags) {
+                    return Ok(None);
+                }
+            }
+        }
+        interrupt()?;
+        // Only the two winning values are copied, once admitted.
+        if !reserve(fold.payload_bytes()) {
+            return Ok(None);
+        }
+        Ok(fold.finish())
+    }
+
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.physical_schema.index_of(name)?;
         if !self.lazy_files.is_empty() {
@@ -2876,5 +2996,7 @@ pub(super) fn requested_columns(
     indices
 }
 
+#[cfg(test)]
+mod endpoint_tests;
 #[cfg(test)]
 mod worker_file_tests;

@@ -37,6 +37,7 @@
 
 pub mod chunk;
 pub mod decoder;
+pub mod endpoints;
 pub mod filter;
 pub mod metadata;
 pub mod pruning;
