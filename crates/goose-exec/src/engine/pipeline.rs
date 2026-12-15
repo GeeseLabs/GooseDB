@@ -42,6 +42,7 @@ use std::sync::Arc;
 
 use goose_ir::Schema;
 use goose_ir::SinkSpec;
+use goose_ir::SortExpr;
 use goose_vector::RuntimeFilter;
 use goose_vector::SinkDriverWriter;
 use goose_vector::SinkRuntime;
@@ -53,6 +54,7 @@ pub(super) use self::decompose::decompose_pipeline;
 pub(super) use self::join_build::join_materialized_probe;
 pub(super) use self::join_filters::UnionSemiFilterSpec;
 pub(super) use self::sink::topn_state;
+pub(super) use self::source::ScanTopN;
 pub(super) use self::stage::run_decomposed_pipeline;
 pub(super) use self::stage::run_decomposed_pipeline_in_stage;
 pub(super) use self::union::execute_filtered_union;
@@ -70,7 +72,17 @@ use crate::operators::hash_join::spill::GraceBuildCollector;
 use crate::operators::hash_join::spill::GracePartitionWriters;
 use crate::operators::project::ProjectOp;
 use crate::operators::sort::SortPrograms;
+use crate::operators::sort::TopNCutoff;
 use crate::planner::PhysicalPlan;
+
+/// A global TopN consuming a pipeline: the rows it keeps, their order, and the primary-key
+/// cutoff its drivers share with the pipeline's scan.
+#[derive(Clone, Copy)]
+pub(super) struct Rank<'a> {
+    pub(super) fetch: usize,
+    pub(super) order: &'a [SortExpr],
+    pub(super) cutoff: Option<&'a Arc<TopNCutoff>>,
+}
 
 #[derive(Clone)]
 pub(super) enum PipelineSinkKind<'a> {
@@ -95,7 +107,13 @@ pub(super) enum PipelineSinkKind<'a> {
     HashAgg(Arc<HashAggExec>, Option<Arc<AggSpillCoordinator>>),
     HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
     GroupedTopK(super::grouped_topk::Spec),
-    TopN(usize, Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
+    TopN(
+        usize,
+        Arc<Schema>,
+        Arc<SortPrograms>,
+        Arc<OperatorMetrics>,
+        Option<Arc<TopNCutoff>>,
+    ),
     Sort(Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
     SetInput(
         crate::operators::distinct::SetResources,
@@ -189,7 +207,11 @@ pub(super) fn run_pipeline_with_filters(
     filters: Vec<RuntimeFilter>,
 ) -> exn::Result<PipelineResult, ExecError> {
     let rank = match &sink_kind {
-        PipelineSinkKind::TopN(fetch, _, order, _) => Some((*fetch, order.exprs.as_slice())),
+        PipelineSinkKind::TopN(fetch, _, order, _, cutoff) => Some(Rank {
+            fetch: *fetch,
+            order: order.exprs.as_slice(),
+            cutoff: cutoff.as_ref(),
+        }),
         _ => None,
     };
     let (source, steps) = decompose_for_sink(plan, ctx, filters, rank)?;

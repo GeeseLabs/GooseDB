@@ -95,6 +95,7 @@ fn into_owned_pipeline_source<'plan>(source: PipelineSource<'_>) -> Option<Pipel
             infallible_filters,
             metrics,
             name,
+            topn,
         } => Some(PipelineSource::Table {
             scan_table,
             scan_pass,
@@ -105,6 +106,7 @@ fn into_owned_pipeline_source<'plan>(source: PipelineSource<'_>) -> Option<Pipel
             infallible_filters,
             metrics,
             name,
+            topn,
         }),
         PipelineSource::ExchangeStream {
             exchange_id,

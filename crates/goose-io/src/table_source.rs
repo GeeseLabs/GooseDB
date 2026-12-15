@@ -72,6 +72,9 @@ pub(crate) fn emit_window(
 pub use goose_parquet::filter::AdaptiveFilterFeedback;
 pub use goose_parquet::filter::ColumnFilterFeedback;
 
+/// Bytes of a UUID decoded to its hyphenated text form.
+const UUID_TEXT_BYTES: usize = 36;
+
 #[derive(Clone)]
 pub struct ObjectStoreMorselContext {
     pub file_metadata: Arc<ParquetMetaData>,
@@ -180,6 +183,107 @@ impl ParquetMorsel {
         self.cached_metadata
             .as_deref()
             .or_else(|| self.cached_reader.as_ref().map(|r| r.metadata()))
+    }
+
+    /// Conservative bounds of one output column over every stored row of this row group,
+    /// from footer statistics. Filters and deletes only remove rows, so the bounds also
+    /// enclose the rows this split emits.
+    ///
+    /// Byte-array bounds must be flagged exact: a truncated bound, or one from a writer that
+    /// omits the flag, yields no bounds. The bytes their decoded values allocate are offered
+    /// to `reserve` before they are decoded. Fixed-width bounds need no flag: whether or not a
+    /// writer attains them, they enclose every stored value.
+    pub(crate) fn sort_bounds(
+        &self,
+        output: usize,
+        reserve: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<goose_vector::SplitSortBounds> {
+        use goose_ir::ScalarValue;
+        let root = match &self.projection {
+            Some(cols) => *cols.get(output)?,
+            None => output,
+        };
+        let field = self.full_schema.fields.get(root)?;
+        let meta = match &self.object_store {
+            Some(ctx) => ctx.file_metadata.as_ref(),
+            None => self.local_metadata()?,
+        };
+        let rg = meta.row_groups().get(self.row_group_idx)?;
+        let leaf = rg
+            .columns()
+            .iter()
+            .position(|c| c.column_path().parts() == [field.name.as_str()])?;
+        let column = rg.column(leaf);
+        if column.column_descr().max_rep_level() != 0 {
+            return None;
+        }
+        let stats = column.statistics()?;
+        let rows = u64::try_from(rg.num_rows()).ok()?;
+        let nulls = stats.null_count_opt();
+        let may_contain_nulls = nulls != Some(0);
+        if nulls == Some(rows) {
+            return Some(goose_vector::SplitSortBounds {
+                values: None,
+                may_contain_nulls: rows != 0,
+            });
+        }
+        // Writers may truncate byte-array bounds; those are no longer column values.
+        let byte_array = matches!(
+            column.column_descr().physical_type(),
+            parquet::basic::Type::BYTE_ARRAY | parquet::basic::Type::FIXED_LEN_BYTE_ARRAY
+        );
+        if byte_array {
+            if !stats.min_is_exact() || !stats.max_is_exact() {
+                return None;
+            }
+            // Charge what decoding a bound allocates: a UUID becomes its 36-byte text, a
+            // string or binary value keeps its bytes, and a fixed-width value needs none.
+            let uuid = matches!(
+                column.column_descr().logical_type_ref(),
+                Some(parquet::basic::LogicalType::Uuid)
+            );
+            let decoded = |b: Option<&[u8]>| match b {
+                None => 0,
+                Some(_) if uuid => UUID_TEXT_BYTES,
+                Some(b) if field.data_type.is_variable_width() => b.len(),
+                Some(_) => 0,
+            };
+            if !reserve(
+                decoded(stats.min_bytes_opt()).saturating_add(decoded(stats.max_bytes_opt())),
+            ) {
+                return None;
+            }
+        }
+        let order = meta.file_metadata().column_order(leaf);
+        let bounds = crate::parquet_reader::extract_rg_col_stats_with_order(
+            rg,
+            leaf,
+            &field.data_type,
+            Some(order),
+        )?;
+        let is_nan = |v: &ScalarValue| match v {
+            ScalarValue::Float32(f) => f.is_nan(),
+            ScalarValue::Float64(f) => f.is_nan(),
+            _ => false,
+        };
+        let (min, max) = (bounds.min?, bounds.max?);
+        if is_nan(&min) || min.is_null() || max.is_null() {
+            return None;
+        }
+        // Footer bounds omit NaN, which sorts above every other value.
+        let max = match max {
+            ScalarValue::Float32(_) if bounds.nan_count != Some(0) => {
+                ScalarValue::Float32(f32::NAN)
+            }
+            ScalarValue::Float64(_) if bounds.nan_count != Some(0) => {
+                ScalarValue::Float64(f64::NAN)
+            }
+            max => max,
+        };
+        Some(goose_vector::SplitSortBounds {
+            values: Some((min, max)),
+            may_contain_nulls,
+        })
     }
 
     pub(crate) fn integer_bounds(&self, output: usize) -> Option<(i64, i64)> {

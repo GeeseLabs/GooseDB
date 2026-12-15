@@ -30,6 +30,7 @@ use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 
 use super::PipelineSinkKind;
+use super::ScanTopN;
 use super::scheduling::run_sink_driver_tasks_quanta;
 use crate::engine::ExecutionContext;
 use crate::engine::ProfileStart;
@@ -151,6 +152,7 @@ pub(super) fn run_table_source<'a>(
     morsels: ScanMorsels,
     scan_schema_override: Option<Arc<Schema>>,
     scan_pass: Option<goose_vector::ScanPass>,
+    topn: Option<ScanTopN>,
     source_metrics: &Arc<OperatorMetrics>,
     steps: &[StreamStep],
     ordered: bool,
@@ -343,6 +345,20 @@ pub(super) fn run_table_source<'a>(
         source_metrics.add_morsels(1);
         if let Some(pass) = &scan_pass
             && let Some(bytes) = active.planned_bytes
+        {
+            if early_stop_bytes.is_some() {
+                retired.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+            pass.complete(budget, bytes);
+        }
+        budget.finish_split();
+    };
+
+    // A split skipped by the TopN cutoff settles its planned work without being read.
+    let skip_split = |morsel: &IoMorsel| {
+        tbl_src.release_morsel(morsel);
+        if let Some(pass) = &scan_pass
+            && let Some(bytes) = morsel.planned_scan_bytes()
         {
             if early_stop_bytes.is_some() {
                 retired.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -607,7 +623,17 @@ pub(super) fn run_table_source<'a>(
          -> exn::Result<ClaimedSplit, ExecError> {
             use std::sync::atomic::Ordering;
             let started = ProfileStart::now();
-            let next = dispatcher.pop_ready(worker, driver, |(m, _)| m.io_state());
+            // A split the TopN cutoff skips is ready: it is never read.
+            let next = dispatcher.pop_ready(worker, driver, |(m, _)| {
+                if topn
+                    .as_ref()
+                    .is_some_and(|topn| topn.would_exclude(tbl_src.as_ref(), m))
+                {
+                    goose_vector::MorselIoState::Ready
+                } else {
+                    m.io_state()
+                }
+            });
             source_metrics.record_claim_ns(started.elapsed_ns());
             let (mut morsel, mut prepaid) = match next {
                 ReadyPop::Ready(pair) => pair,
@@ -617,7 +643,12 @@ pub(super) fn run_table_source<'a>(
             let split = (|| -> exn::Result<(), ExecError> {
                 let _deadline = ctx.config.query_deadline.enter();
                 let _budget = budget.enter();
-                if !allow_tail {
+                // Splitting a tail loads page indexes; a split the cutoff skips needs none.
+                if !allow_tail
+                    || topn
+                        .as_ref()
+                        .is_some_and(|topn| topn.would_exclude(tbl_src.as_ref(), &morsel))
+                {
                     return Ok(());
                 }
                 loop {
@@ -697,6 +728,9 @@ pub(super) fn run_table_source<'a>(
         },
         |state| {
             use std::sync::atomic::Ordering;
+            // Splits skipped by the TopN cutoff before this step yields to the scheduler.
+            const SKIPS_PER_STEP: usize = 64;
+            let mut skipped = 0;
             loop {
                 ctx.check_cancelled()?;
                 let (worker, driver, pending, active, guard) = &mut state.cursor;
@@ -727,6 +761,23 @@ pub(super) fn run_table_source<'a>(
                                 }
                             }
                         };
+
+                    if topn
+                        .as_ref()
+                        .is_some_and(|topn| topn.excludes(tbl_src.as_ref(), &morsel))
+                    {
+                        if let (Some(p), Some(h)) = (&mut guard.prefetcher, prefetched_handle) {
+                            p.discard(h);
+                        }
+                        skip_split(&morsel);
+                        skipped += 1;
+                        if skipped == SKIPS_PER_STEP {
+                            // Let the quantum check run, so a long dominated inventory
+                            // cannot monopolize this worker.
+                            return Ok(true);
+                        }
+                        continue;
+                    }
 
                     if let goose_vector::MorselIoState::Pending(sig) = morsel.io_state() {
                         if let (Some(p), Some(h)) = (&mut guard.prefetcher, prefetched_handle) {
@@ -763,7 +814,11 @@ pub(super) fn run_table_source<'a>(
                             ctx.memory_pool.clone(),
                             "MorselScanExec lookahead",
                         );
+                        // Never prefetch a split the TopN cutoff will skip.
                         let (handle, res_opt) = if next_morsel.waiting_for_io()
+                            || topn.as_ref().is_some_and(|topn| {
+                                topn.would_exclude(tbl_src.as_ref(), &next_morsel)
+                            })
                             || (reserve_bytes > 0
                                 && lookahead_res.try_resize(reserve_bytes).is_err())
                         {

@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cutoff;
 mod merge;
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+pub(crate) use cutoff::SplitRank;
+pub(crate) use cutoff::TopNCutoff;
 use fastant::Instant;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
@@ -42,6 +45,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::estimate_batches_bytes;
+use crate::metrics::TopNCounters;
 use crate::operators::exchange::PreparedValue;
 use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
@@ -100,7 +104,13 @@ pub(super) fn compare_vector_row_to_scalar(
             }
         }
         (false, false) => {
+            // Compare the stored value in place: a dictionary row resolves to its value, and
+            // variable-width values are compared as borrowed bytes rather than copied.
+            let (vec, row) = vec.decoded_row(row).unwrap_or((vec, row));
             let base = match (vec, other) {
+                (Vector::Constant(constant), _) => {
+                    return compare_scalars_with_sort(&constant.value, other, s);
+                }
                 (Vector::Flat(FlatVector::Int32 { values, .. }), ScalarValue::Int32(b))
                 | (Vector::Flat(FlatVector::Date32 { values, .. }), ScalarValue::Date32(b)) => {
                     values[row].cmp(b)
@@ -132,6 +142,14 @@ pub(super) fn compare_vector_row_to_scalar(
                 (Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), ScalarValue::Utf8(b)) => {
                     views[row].as_bytes(buffers).cmp(b.as_bytes())
                 }
+                (
+                    Vector::Flat(FlatVector::Binary { views, buffers, .. }),
+                    ScalarValue::Binary(b),
+                ) => views[row].0.as_bytes(buffers).cmp(b.as_slice()),
+                (
+                    Vector::Flat(FlatVector::Variant { slices, arena, .. }),
+                    ScalarValue::Variant(b),
+                ) => slices[row].as_variant(arena.as_slice()).cmp(&b.as_ref()),
                 _ => {
                     let a = vec.get_scalar(row);
                     return compare_scalars_with_sort(&a, other, s);
@@ -537,6 +555,78 @@ struct HeapItem {
     bytes: usize,
 }
 
+/// A candidate's slot in a heap's backing allocation, counted in its `bytes`.
+const HEAP_SLOT: usize = std::mem::size_of::<HeapItem>();
+
+/// Heap bytes `get_scalar(row)` allocates for a variable-width value, read from the vector
+/// without copying the value.
+fn value_heap_bytes(vector: &Vector, row: usize) -> usize {
+    match vector.decoded_row(row) {
+        Some((Vector::Constant(constant), _)) => {
+            scalar_slice_bytes(std::slice::from_ref(&constant.value))
+                .saturating_sub(std::mem::size_of::<ScalarValue>())
+        }
+        Some((Vector::Flat(FlatVector::Utf8 { views, .. }), i)) => views[i].len as usize,
+        Some((Vector::Flat(FlatVector::Binary { views, .. }), i)) => views[i].0.len as usize,
+        Some((Vector::Flat(FlatVector::Variant { slices, .. }), i)) => slices[i].len as usize,
+        _ => 0,
+    }
+}
+
+/// Marks a refused charge as one a smaller input slice may avoid.
+fn note_key_oom<T>(
+    result: exn::Result<T, ExecError>,
+    key_oom: &mut bool,
+) -> exn::Result<T, ExecError> {
+    if let Err(err) = &result
+        && err.code == ErrorCode::MemoryLimitExceeded
+    {
+        *key_oom = true;
+    }
+    result
+}
+
+/// Sorts candidates best first in place, checking `check` every 256 steps so a large fetch
+/// stops promptly once the query is cancelled.
+fn sort_candidates(
+    heap: BinaryHeap<HeapItem>,
+    check: &dyn Fn() -> exn::Result<(), ExecError>,
+) -> exn::Result<Vec<HeapItem>, ExecError> {
+    fn sift_down(items: &mut [HeapItem], mut root: usize) {
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= items.len() {
+                return;
+            }
+            if child + 1 < items.len() && items[child] < items[child + 1] {
+                child += 1;
+            }
+            if items[root] >= items[child] {
+                return;
+            }
+            items.swap(root, child);
+            root = child;
+        }
+    }
+    check()?;
+    let mut items = heap.into_vec();
+    let len = items.len();
+    for (step, root) in (0..len / 2).rev().enumerate() {
+        if step % 256 == 255 {
+            check()?;
+        }
+        sift_down(&mut items, root);
+    }
+    for (step, end) in (1..len).rev().enumerate() {
+        if step % 256 == 255 {
+            check()?;
+        }
+        items.swap(0, end);
+        sift_down(&mut items[..end], 0);
+    }
+    Ok(items)
+}
+
 /// Heap candidates own both their output row and their ordering keys as scalar values.
 pub(crate) fn heap_candidate_bytes(columns: usize, keys: usize) -> usize {
     std::mem::size_of::<HeapItem>().saturating_add(
@@ -605,10 +695,21 @@ pub struct LocalTopNState {
     compiled: Arc<SortPrograms>,
     fetch: usize,
     heap: BinaryHeap<HeapItem>,
+    /// Every retained candidate's `bytes`, its heap slot included.
     reservation: MemoryReservation,
+    /// The heap allocation's unused slots.
+    slots: MemoryReservation,
+    /// With a spill fallback, room to convert the largest candidate alone, so spilling
+    /// the candidates can always proceed.
+    headroom: MemoryReservation,
     fallback: Option<Box<LocalSortState>>,
     sorting: bool,
     cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    cutoff: Option<Arc<TopNCutoff>>,
+    /// The shared cutoff as of `cutoff_version`, cached to avoid locking per batch.
+    global: Option<Arc<cutoff::PublishedCutoff>>,
+    cutoff_version: u64,
+    counters: TopNCounters,
 }
 
 pub(crate) fn exprs_referenced_columns<'a>(
@@ -1074,10 +1175,16 @@ impl LocalTopNState {
             fetch,
             compiled,
             heap: BinaryHeap::new(),
+            slots: MemoryReservation::new(memory_pool.clone(), "TopN heap slots"),
+            headroom: MemoryReservation::new(memory_pool.clone(), "TopN spill headroom"),
             reservation: MemoryReservation::new(memory_pool, "TopNExec"),
             fallback: None,
             sorting: false,
             cancelled: None,
+            cutoff: None,
+            global: None,
+            cutoff_version: 0,
+            counters: TopNCounters::default(),
         }
     }
 
@@ -1094,12 +1201,68 @@ impl LocalTopNState {
         self
     }
 
+    /// Share this driver's `fetch`-th primary key with the other drivers and scans of the
+    /// same TopN, and skip rows that sort after theirs.
+    pub(crate) fn with_cutoff(mut self, cutoff: Option<Arc<TopNCutoff>>) -> Self {
+        self.cutoff = cutoff;
+        self
+    }
+
+    fn refresh_global_cutoff(&mut self) {
+        if let Some(cutoff) = &self.cutoff {
+            let version = cutoff.version();
+            if version != self.cutoff_version {
+                self.cutoff_version = version;
+                self.global = cutoff.current();
+            }
+        }
+    }
+
+    /// Ingestion is over: drop this driver's handles on the shared cutoff so the published
+    /// value's charge is released before the final merge.
+    fn release_cutoff(&mut self) {
+        self.cutoff = None;
+        self.global = None;
+    }
+
+    /// Grows the heap's allocation to hold `needed` candidates. The new allocation is
+    /// charged before it exists, while the old one is still charged, since both are live
+    /// while the heap moves.
+    fn reserve_heap(&mut self, needed: usize) -> exn::Result<(), ExecError> {
+        let capacity = self.heap.capacity();
+        if needed <= capacity {
+            return Ok(());
+        }
+        let target = needed.max(capacity.saturating_mul(2).min(self.fetch));
+        self.slots.try_grow(target.saturating_mul(HEAP_SLOT))?;
+        self.heap.reserve_exact(target - self.heap.len());
+        self.slots
+            .try_resize((self.heap.capacity() - self.heap.len()).saturating_mul(HEAP_SLOT))
+    }
+
+    /// Releases the charge of heap slots that candidates now occupy.
+    fn release_used_slots(&mut self) {
+        let free = (self.heap.capacity() - self.heap.len()).saturating_mul(HEAP_SLOT);
+        self.slots.shrink(self.slots.bytes().saturating_sub(free));
+    }
+
+    /// Selects this slice's winners before copying any row. Rows that sort after the shared
+    /// cutoff or the retained `fetch`-th row are rejected by their keys alone, compared in
+    /// place. At most `fetch` survivors are selected, then copied into the heap while the
+    /// rows they evict stay charged.
+    ///
+    /// Memory is charged before it is allocated: each key is evaluated under the pool's
+    /// bounded evaluation scope, and its flattening workspace is charged before it is
+    /// flattened; the candidate and eviction lists and any heap growth are charged before
+    /// they grow; the fixed size of every entering row is charged before any is copied, and
+    /// each row's variable-width bytes, read from the vectors without copying, before that
+    /// row is copied. A refused charge leaves the heap and its reservations exactly as before
+    /// the slice, so the caller can retry a smaller slice or spill.
     fn ingest_heap(
         &mut self,
         input: (&RowVector, usize, usize),
         preserve_dictionaries: bool,
         referenced: &[bool],
-        next_row: &mut usize,
         evaluated_keys: &mut usize,
         key_oom: &mut bool,
     ) -> exn::Result<(), ExecError> {
@@ -1121,100 +1284,230 @@ impl LocalTopNState {
         let mut seen = input_allocations(batch);
         let compacted;
         let eval_batch = if preserve_dictionaries {
-            match compact_dictionary_columns(
-                batch,
-                batch.selection.as_ref(),
-                referenced,
-                &mut scratch,
-                &mut seen,
-                None,
-            ) {
-                Ok(c) => {
-                    compacted = c;
-                    &compacted
-                }
-                Err(err) => {
-                    if err.code == ErrorCode::MemoryLimitExceeded {
-                        *key_oom = true;
-                    }
-                    return Err(err);
-                }
-            }
+            compacted = note_key_oom(
+                compact_dictionary_columns(
+                    batch,
+                    batch.selection.as_ref(),
+                    referenced,
+                    &mut scratch,
+                    &mut seen,
+                    None,
+                ),
+                key_oom,
+            )?;
+            &compacted
         } else {
             batch
         };
-        let mut key_vecs = Vec::with_capacity(self.compiled.exprs.len());
-        for index in 0..self.compiled.exprs.len() {
+        let exprs = Arc::clone(&self.compiled.exprs);
+        let mut flat: Vec<FlatVector> = Vec::with_capacity(exprs.len());
+        for index in 0..exprs.len() {
+            let live = scratch.bytes();
             let eval_scope = scratch.pool().and_then(MemoryPool::enter_eval_memory_scope);
-            let value = match self
-                .compiled
-                .eval_one(index, eval_batch, preserve_dictionaries)
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    if err.code == ErrorCode::MemoryLimitExceeded {
-                        *key_oom = true;
-                    }
-                    return Err(err);
-                }
-            };
+            let value = note_key_oom(
+                self.compiled
+                    .eval_one(index, eval_batch, preserve_dictionaries),
+                key_oom,
+            )?;
             *evaluated_keys = index + 1;
-            let mut extra = 0usize;
+            let mut temporary = goose_ir::hash::TableSet::default();
+            let mut peak = live;
             value.visit_allocations(&mut |id, bytes| {
-                if seen.insert(id) {
-                    extra = extra.saturating_add(bytes);
+                if !seen.contains(&id) && temporary.insert(id) {
+                    peak = peak.saturating_add(bytes);
                 }
             });
-            if let Err(err) = scratch.absorb_eval_scope(eval_scope, extra) {
-                if err.code == ErrorCode::MemoryLimitExceeded {
-                    *key_oom = true;
+            note_key_oom(scratch.absorb_eval_scope_resize(eval_scope, peak), key_oom)?;
+            // A constant flattens to one copy of its value plus a view per row.
+            note_key_oom(
+                scratch.try_grow(super::window::flatten_workspace_bytes(&value)),
+                key_oom,
+            )?;
+            let key = value.try_to_flat_shared().map_err(ExecError::from_vector)?;
+            drop(value);
+            let mut retained = live;
+            key.visit_allocations(&mut |id, bytes| {
+                if seen.insert(id) {
+                    retained = retained.saturating_add(bytes);
                 }
-                return Err(err);
-            }
-            key_vecs.push(value);
+            });
+            note_key_oom(scratch.try_resize(retained), key_oom)?;
+            flat.push(key);
         }
 
+        let active = batch.active_rows();
+        note_key_oom(
+            scratch.try_grow(
+                active
+                    .saturating_mul(std::mem::size_of::<usize>())
+                    .saturating_add(exprs.len().saturating_mul(std::mem::size_of::<Vector>())),
+            ),
+            key_oom,
+        )?;
+        let keys: Vec<Vector> = flat.iter().cloned().map(Vector::Flat).collect();
+        self.refresh_global_cutoff();
+        let global = self.global.as_deref().zip(exprs.first());
+        let ties = exprs.len() > 1;
+        let below = |row: usize, item: &HeapItem| {
+            exprs
+                .iter()
+                .enumerate()
+                .map(|(i, se)| compare_vector_row_to_scalar(&keys[i], row, &item.keys[i], se))
+                .find(|order| !order.is_eq())
+                .unwrap_or(Ordering::Equal)
+                .is_lt()
+        };
+
+        let worst = (self.heap.len() == self.fetch)
+            .then(|| self.heap.peek())
+            .flatten();
+        let mut candidates: Vec<usize> = Vec::with_capacity(active);
+        // Every comparison made is counted, including a row tested against both thresholds.
+        let mut comparisons = 0u64;
         let all = goose_vector::SelectivityVector::all(batch.num_rows);
         for row in batch.selection.as_ref().unwrap_or(&all).iter_selected() {
-            *next_row = row;
-            let mut evicted = 0;
-            if self.heap.len() == self.fetch {
-                let worst = self.heap.peek().expect("full TopN heap");
-                let order = self
-                    .compiled
-                    .exprs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, se)| {
-                        compare_vector_row_to_scalar(&key_vecs[i], row, &worst.keys[i], se)
-                    })
-                    .find(|order| !order.is_eq())
-                    .unwrap_or(Ordering::Equal);
-                if !order.is_lt() {
+            if let Some((global, primary)) = global {
+                comparisons += 1;
+                let order = compare_vector_row_to_scalar(&keys[0], row, global.value(), primary);
+                if order.is_gt() || (order.is_eq() && !ties) {
                     continue;
                 }
-                evicted = worst.bytes;
             }
-            let item = HeapItem::new(
-                key_vecs.iter().map(|key| key.get_scalar(row)).collect(),
-                source.get_row(start + row),
-                Arc::clone(&self.compiled.exprs),
-            );
-            let new_bytes = self
-                .reservation
-                .bytes()
-                .saturating_sub(evicted)
-                .saturating_add(item.bytes);
-            if let Err(err) = self.reservation.try_resize(new_bytes) {
-                if err.code == ErrorCode::MemoryLimitExceeded && scratch.bytes() > 0 {
-                    *key_oom = true;
+            if let Some(worst) = worst {
+                comparisons += 1;
+                if !below(row, worst) {
+                    continue;
                 }
-                return Err(err);
             }
-            if evicted != 0 {
-                self.heap.pop();
+            candidates.push(row);
+        }
+        if !candidates.is_empty() {
+            // Equal keys keep input order, so an earlier row wins a tie as it would row by
+            // row.
+            let order = comparator(&flat, &exprs);
+            let calls = std::cell::Cell::new(0u64);
+            let cmp = |a: &usize, b: &usize| {
+                calls.set(calls.get() + 1);
+                order(*a, *b).then_with(|| a.cmp(b))
+            };
+            if candidates.len() > self.fetch {
+                candidates.select_nth_unstable_by(self.fetch - 1, cmp);
+                candidates.truncate(self.fetch);
             }
-            self.heap.push(item);
+            candidates.sort_unstable_by(cmp);
+            comparisons += calls.get();
+        }
+        self.counters.comparisons = self.counters.comparisons.saturating_add(comparisons);
+
+        // Candidates enter best first. Each one that finds the heap full replaces the
+        // current root; an earlier candidate is never evicted by a later one.
+        let room = self.fetch - self.heap.len();
+        let mut entering = candidates.len().min(room);
+        let contenders = candidates.len() - entering;
+        let mut evicted: Vec<HeapItem> = Vec::new();
+        if contenders > 0 {
+            note_key_oom(
+                scratch.try_grow(contenders.saturating_mul(HEAP_SLOT)),
+                key_oom,
+            )?;
+            evicted.reserve_exact(contenders);
+        }
+        let mut entry_comparisons = 0u64;
+        for &row in &candidates[entering..] {
+            let Some(root) = self.heap.peek() else {
+                break;
+            };
+            entry_comparisons += 1;
+            if !below(row, root) {
+                break;
+            }
+            evicted.push(self.heap.pop().expect("peeked TopN root"));
+            entering += 1;
+        }
+        self.counters.comparisons = self.counters.comparisons.saturating_add(entry_comparisons);
+        if entering == 0 {
+            return Ok(());
+        }
+
+        let before = self.reservation.bytes();
+        let headroom_before = self.headroom.bytes();
+        let spills = self.fallback.is_some();
+        let columns = source.schema.len();
+        let fixed = heap_candidate_bytes(columns, exprs.len());
+        let mut items: Vec<HeapItem> = Vec::new();
+        let mut copies = 0u64;
+        let charged = (|| -> exn::Result<(), ExecError> {
+            scratch.try_grow(entering.saturating_mul(HEAP_SLOT))?;
+            self.reserve_heap(self.heap.len() + entering)?;
+            self.reservation.try_grow(entering.saturating_mul(fixed))?;
+            items.reserve_exact(entering);
+            for &row in &candidates[..entering] {
+                let variable = keys
+                    .iter()
+                    .map(|key| value_heap_bytes(key, row))
+                    .chain(
+                        source
+                            .columns
+                            .iter()
+                            .map(|column| value_heap_bytes(column, start + row)),
+                    )
+                    .fold(0usize, usize::saturating_add);
+                self.reservation.try_grow(variable)?;
+                if spills {
+                    let room = topn_row_workspace(fixed.saturating_add(variable), columns);
+                    if room > self.headroom.bytes() {
+                        self.headroom.try_resize(room)?;
+                    }
+                }
+                let item = HeapItem::new(
+                    keys.iter().map(|key| key.get_scalar(row)).collect(),
+                    source.get_row(start + row),
+                    Arc::clone(&exprs),
+                );
+                copies += 1;
+                // Charged sizes are exact for every supported type; cover any excess.
+                let excess = item.bytes.saturating_sub(fixed.saturating_add(variable));
+                let room = topn_row_workspace(item.bytes, columns);
+                items.push(item);
+                self.reservation.try_grow(excess)?;
+                if spills && room > self.headroom.bytes() {
+                    self.headroom.try_resize(room)?;
+                }
+            }
+            Ok(())
+        })();
+        // Copies made before a refusal still happened.
+        self.counters.payload_copies = self.counters.payload_copies.saturating_add(copies);
+        if let Err(error) = charged {
+            drop(items);
+            let grown = self.reservation.bytes().saturating_sub(before);
+            self.reservation.shrink(grown);
+            let grown = self.headroom.bytes().saturating_sub(headroom_before);
+            self.headroom.shrink(grown);
+            self.heap.extend(evicted);
+            self.release_used_slots();
+            // A smaller slice needs less of every charge but the heap's own.
+            if error.code == ErrorCode::MemoryLimitExceeded && scratch.bytes() > 0 {
+                *key_oom = true;
+            }
+            return Err(error);
+        }
+        let removed: usize = evicted.iter().map(|item| item.bytes).sum();
+        self.counters.replacements = self
+            .counters
+            .replacements
+            .saturating_add(evicted.len() as u64);
+        self.heap.extend(items);
+        drop(evicted);
+        self.reservation.shrink(removed);
+        self.release_used_slots();
+        if self.heap.len() == self.fetch
+            && let (Some(cutoff), Some(primary)) = (
+                &self.cutoff,
+                self.heap.peek().and_then(|root| root.keys.first()),
+            )
+        {
+            cutoff.publish(primary);
         }
         Ok(())
     }
@@ -1232,6 +1525,50 @@ impl LocalTopNState {
         if self.fetch == 0 || batch.active_rows() == 0 {
             return Ok(());
         }
+        let start = Instant::now();
+        let result = self.ingest_timed(batch, cancelled, parent_cancelled);
+        self.counters.ingest_ns = self
+            .counters
+            .ingest_ns
+            .saturating_add(start.elapsed().as_nanos() as u64);
+        result
+    }
+
+    /// Moves every candidate to the spill fallback, which takes the rest of the input.
+    fn switch_to_sort(
+        &mut self,
+        schema: &Arc<Schema>,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        parent_cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> exn::Result<(), ExecError> {
+        let sort = self.fallback.as_mut().expect("spill fallback");
+        let candidates = sort_candidates(std::mem::take(&mut self.heap), &|| {
+            merge::check_sort_cancelled(cancelled, parent_cancelled)
+        })?;
+        let headroom = std::mem::replace(
+            &mut self.headroom,
+            MemoryReservation::new(self.reservation.pool().cloned(), "TopN spill headroom"),
+        );
+        spill_topn_candidates(
+            sort,
+            schema,
+            candidates,
+            &mut self.reservation,
+            headroom,
+            cancelled,
+            parent_cancelled,
+        )?;
+        self.slots.clear();
+        self.sorting = true;
+        Ok(())
+    }
+
+    fn ingest_timed(
+        &mut self,
+        batch: &RowVector,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        parent_cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> exn::Result<(), ExecError> {
         let self_cancelled = self.cancelled.clone();
         let eff_cancelled = cancelled.or(self_cancelled.as_deref());
         merge::check_sort_cancelled(eff_cancelled, parent_cancelled)?;
@@ -1266,14 +1603,13 @@ impl LocalTopNState {
             merge::check_sort_cancelled(eff_cancelled, parent_cancelled)?;
             let len = step.min(batch.num_rows - start);
             let is_full = start == 0 && len == batch.num_rows;
-            let mut slice_next = 0;
             let mut evaluated_keys = 0;
             let mut key_oom = false;
+            // A refused slice leaves the heap as it was, so the fallback resumes at `start`.
             match self.ingest_heap(
                 (batch, start, len),
                 bounded || !is_full,
                 &referenced,
-                &mut slice_next,
                 &mut evaluated_keys,
                 &mut key_oom,
             ) {
@@ -1282,9 +1618,7 @@ impl LocalTopNState {
                     step = len;
                 }
                 Err(error)
-                    if error.code == ErrorCode::MemoryLimitExceeded
-                        && key_oom
-                        && (slice_next > 0 || len > 1) =>
+                    if error.code == ErrorCode::MemoryLimitExceeded && key_oom && len > 1 =>
                 {
                     if !slice_safe && is_full {
                         let remaining_ops: usize = fallible_ops[evaluated_keys..].iter().sum();
@@ -1310,23 +1644,13 @@ impl LocalTopNState {
                         }
                     }
                     if slice_safe {
-                        start += slice_next;
                         step = (len / 2).max(1);
-                    } else if let Some(sort) = self.fallback.as_mut() {
-                        let candidates = std::mem::take(&mut self.heap).into_sorted_vec();
-                        spill_topn_candidates(
-                            sort,
-                            &batch.schema,
-                            candidates,
-                            &mut self.reservation,
-                            eff_cancelled,
-                            parent_cancelled,
-                        )?;
-                        self.sorting = true;
+                    } else if self.fallback.is_some() {
+                        self.switch_to_sort(&batch.schema, eff_cancelled, parent_cancelled)?;
                         return ingest_fallback_suffix(
-                            sort,
+                            self.fallback.as_mut().expect("spill fallback"),
                             batch,
-                            start + slice_next,
+                            start,
                             self.reservation.pool(),
                             eff_cancelled,
                             parent_cancelled,
@@ -1338,21 +1662,11 @@ impl LocalTopNState {
                 Err(error)
                     if error.code == ErrorCode::MemoryLimitExceeded && self.fallback.is_some() =>
                 {
-                    let sort = self.fallback.as_mut().expect("spill fallback");
-                    let candidates = std::mem::take(&mut self.heap).into_sorted_vec();
-                    spill_topn_candidates(
-                        sort,
-                        &batch.schema,
-                        candidates,
-                        &mut self.reservation,
-                        eff_cancelled,
-                        parent_cancelled,
-                    )?;
-                    self.sorting = true;
+                    self.switch_to_sort(&batch.schema, eff_cancelled, parent_cancelled)?;
                     return ingest_fallback_suffix(
-                        sort,
+                        self.fallback.as_mut().expect("spill fallback"),
                         batch,
-                        start + slice_next,
+                        start,
                         self.reservation.pool(),
                         eff_cancelled,
                         parent_cancelled,
@@ -1365,15 +1679,52 @@ impl LocalTopNState {
     }
 }
 
-fn topn_batch(items: &[HeapItem], schema: &Arc<Schema>) -> exn::Result<RowVector, ExecError> {
+/// Builds a batch from candidates' output rows, moving each value out of its candidate
+/// rather than copying it.
+fn topn_batch(items: &mut [HeapItem], schema: &Arc<Schema>) -> exn::Result<RowVector, ExecError> {
     let mut cols = Vec::with_capacity(schema.len());
     for (index, field) in schema.fields.iter().enumerate() {
-        let scalars: Vec<ScalarValue> = items.iter().map(|item| item.row[index].clone()).collect();
+        let scalars: Vec<ScalarValue> = items
+            .iter_mut()
+            .map(|item| {
+                std::mem::replace(
+                    &mut item.row[index],
+                    ScalarValue::Null(field.data_type.clone()),
+                )
+            })
+            .collect();
         let column =
             Vector::from_scalars(&field.data_type, &scalars).map_err(ExecError::from_vector)?;
         cols.push(Arc::new(column));
     }
     RowVector::new_with_rows(Arc::clone(schema), cols, items.len()).map_err(ExecError::from_vector)
+}
+
+/// Memory converting `items` to a batch needs beyond the candidates themselves: their
+/// slots in the chunk being converted, one column's scalar list, and the output vectors,
+/// which hold no more than the candidates' own bytes plus each column's handles.
+fn topn_batch_workspace(items: &[HeapItem]) -> usize {
+    let columns = items.first().map_or(0, |item| item.row.len());
+    items
+        .iter()
+        .map(|item| item.bytes)
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(
+            items
+                .len()
+                .saturating_mul(HEAP_SLOT + std::mem::size_of::<ScalarValue>()),
+        )
+        .saturating_add(columns.saturating_mul(TOPN_COLUMN_HANDLE))
+}
+
+/// A converted column's handles: its vector and the shared pointer holding it.
+const TOPN_COLUMN_HANDLE: usize = std::mem::size_of::<Vector>() + 4 * std::mem::size_of::<usize>();
+
+/// The conversion workspace of a one-row chunk of a candidate of `bytes` over `columns`.
+fn topn_row_workspace(bytes: usize, columns: usize) -> usize {
+    bytes
+        .saturating_add(HEAP_SLOT + std::mem::size_of::<ScalarValue>())
+        .saturating_add(columns.saturating_mul(TOPN_COLUMN_HANDLE))
 }
 
 fn ingest_fallback_suffix(
@@ -1417,22 +1768,53 @@ fn ingest_fallback_suffix(
     Ok(())
 }
 
+/// Writes candidates, sorted best first, as one ordered spill run. Each chunk's conversion
+/// workspace is charged before the chunk is converted, halving the chunk while the charge
+/// is refused, and the candidates' own bytes are released once their chunk is converted.
+/// `reservation` holds every candidate's `bytes`; their slots in `sorted` stay charged until
+/// the whole run is written, since that allocation lives until then. `headroom`, held for
+/// the largest candidate's one-row conversion while the candidates were collected, is kept
+/// as the workspace's floor, so the run can always proceed a row at a time.
 fn spill_topn_candidates(
     sort: &mut LocalSortState,
     schema: &Arc<Schema>,
     sorted: Vec<HeapItem>,
     reservation: &mut MemoryReservation,
+    headroom: MemoryReservation,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     parent_cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> exn::Result<(), ExecError> {
-    sort.spill_ordered_batches(
-        sorted
-            .chunks(sort.spill_batch_size())
-            .map(|items| topn_batch(items, schema)),
-        cancelled,
-        parent_cancelled,
-    )?;
-    drop(sorted);
+    let mut workspace = headroom;
+    let floor = workspace.bytes();
+    let max_rows = sort.spill_batch_size().max(1);
+    let mut items = sorted.into_iter();
+    let batches = std::iter::from_fn(|| {
+        // The previous batch has been written and dropped by now.
+        let remaining = items.as_mut_slice();
+        if remaining.is_empty() {
+            return None;
+        }
+        let mut rows = max_rows.min(remaining.len());
+        loop {
+            let need = topn_batch_workspace(&remaining[..rows]).max(floor);
+            match workspace.try_resize(need) {
+                Ok(()) => break,
+                Err(err) if err.code == ErrorCode::MemoryLimitExceeded && rows > 1 => {
+                    rows /= 2;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        let batch = topn_batch(&mut remaining[..rows], schema);
+        let converted = remaining[..rows]
+            .iter()
+            .map(|item| item.bytes - HEAP_SLOT)
+            .fold(0usize, usize::saturating_add);
+        items.by_ref().take(rows).for_each(drop);
+        reservation.shrink(converted);
+        Some(batch)
+    });
+    sort.spill_ordered_batches(batches, cancelled, parent_cancelled)?;
     reservation.clear();
     Ok(())
 }
@@ -1452,15 +1834,48 @@ fn topn_sort_fallback(
     )
 }
 
+/// The merged candidates, or sorts that finish a merge that spilled.
+enum MergedTopN {
+    Done(BatchStream),
+    Spilled(Vec<LocalSortState>),
+}
+
+/// Merges the driver candidates and records the TopN work counters on `params.metrics`.
+///
+/// Driver ingestion and the merge, up to any spilled sort that finishes it, are this
+/// operator's wall time, and the merge is measured once for both. A spilled merge adds the
+/// time of the sort that finishes it.
 pub(crate) fn merge_topn_states(
-    states: Vec<LocalTopNState>,
+    mut states: Vec<LocalTopNState>,
     params: FinishSortParams<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
     let start = Instant::now();
+    let metrics = Arc::clone(params.metrics);
+    let mut counters = TopNCounters::default();
+    for state in &mut states {
+        counters.merge(&state.counters);
+        state.release_cutoff();
+    }
+    let merged = merge_topn_candidates(states, &params, &mut counters);
+    counters.merge_ns = start.elapsed().as_nanos() as u64;
+    metrics.add_wall_ns(counters.ingest_ns.saturating_add(counters.merge_ns));
+    metrics.record_topn(&counters);
+    match merged? {
+        MergedTopN::Done(stream) => Ok(stream),
+        MergedTopN::Spilled(sorts) => finish_sort_states(sorts, params),
+    }
+}
+
+fn merge_topn_candidates(
+    states: Vec<LocalTopNState>,
+    params: &FinishSortParams<'_>,
+    counters: &mut TopNCounters,
+) -> exn::Result<MergedTopN, ExecError> {
     let fetch = params.fetch.expect("TopN always has a fetch bound");
     if fetch == 0 || states.is_empty() {
-        return Ok(BatchStream::default());
+        return Ok(MergedTopN::Done(BatchStream::default()));
     }
+    let check = || merge::check_sort_cancelled(params.cancelled, params.parent_cancelled);
     if states.iter().any(|state| state.sorting) {
         let mut sort_states = Vec::with_capacity(states.len());
         for state in states {
@@ -1468,105 +1883,135 @@ pub(crate) fn merge_topn_states(
                 heap,
                 fallback,
                 mut reservation,
+                mut slots,
+                headroom,
                 ..
             } = state;
             let mut sort = *fallback.expect("every driver shares the spill runtime");
             spill_topn_candidates(
                 &mut sort,
                 &params.schema,
-                heap.into_sorted_vec(),
+                sort_candidates(heap, &check)?,
                 &mut reservation,
+                headroom,
                 params.cancelled,
                 params.parent_cancelled,
             )?;
+            slots.clear();
             sort_states.push(sort);
         }
-        return finish_sort_states(sort_states, params);
+        return Ok(MergedTopN::Spilled(sort_states));
     }
 
     let compiled = states[0].compiled.clone();
-    let mut combined: BinaryHeap<HeapItem> = BinaryHeap::new();
+    // `charge` holds the merged heap's whole allocation, charged before it exists, plus
+    // each merged candidate's bytes apart from its slot.
+    let capacity = states
+        .iter()
+        .map(|state| state.heap.len())
+        .fold(0usize, usize::saturating_add)
+        .min(fetch);
     let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
+    charge.try_grow(capacity.saturating_mul(HEAP_SLOT))?;
+    let mut combined: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(capacity);
+    let mut steps = 0usize;
+    // The largest driver headroom covers converting any one candidate.
+    let mut headroom = MemoryReservation::new(params.memory_pool.clone(), "TopN spill headroom");
     for state in states {
+        // A driver heap's allocation lives until all its candidates have moved out, so each
+        // candidate's slot there stays charged to `reservation` and the free ones to `_slots`.
         let LocalTopNState {
             heap,
             mut reservation,
+            slots: _slots,
+            headroom: driver_headroom,
             ..
         } = state;
+        if driver_headroom.bytes() > headroom.bytes() {
+            headroom = driver_headroom;
+        }
         for item in heap {
-            let evicted = if combined.len() < fetch {
-                0
-            } else {
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                check()?;
+            }
+            let payload = item.bytes - HEAP_SLOT;
+            if combined.len() == fetch {
                 let worst = combined.peek().expect("full TopN heap");
+                counters.comparisons = counters.comparisons.saturating_add(1);
                 if !item.cmp(worst).is_lt() {
-                    reservation.shrink(item.bytes);
+                    reservation.shrink(payload);
                     continue;
                 }
-                worst.bytes
-            };
-            if item.bytes > evicted {
-                charge.take_charge(&mut reservation, item.bytes - evicted)?;
-            } else {
-                charge.shrink(evicted - item.bytes);
+                counters.replacements = counters.replacements.saturating_add(1);
+                let worst = combined.pop().expect("full TopN heap");
+                charge.shrink(worst.bytes - HEAP_SLOT);
             }
-            reservation.shrink(evicted.min(item.bytes));
-            if evicted != 0 {
-                combined.pop();
-            }
+            charge.take_charge(&mut reservation, payload)?;
             combined.push(item);
         }
     }
 
-    let sorted = combined.into_sorted_vec();
+    let sorted = sort_candidates(combined, &check)?;
     let chunk_rows = params.batch_size.max(1);
     let skip = params.skip.min(sorted.len());
     let workspace = sorted[skip..]
         .chunks(chunk_rows)
-        .map(|items| items.iter().map(|item| item.bytes).sum::<usize>())
+        .map(topn_batch_workspace)
         .max()
         .unwrap_or_default();
-    let mut workspace_reservation = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
-    if let Err(error) = workspace_reservation.try_grow(workspace) {
+    let mut workspace_reservation = headroom;
+    let floor = workspace_reservation.bytes();
+    if let Err(error) = workspace_reservation.try_resize(workspace.max(floor)) {
         if error.code != ErrorCode::MemoryLimitExceeded {
             return Err(error);
         }
         let Some(runtime) = params.spill_runtime.clone() else {
             return Err(error);
         };
-        let mut sort = topn_sort_fallback(&params, runtime, compiled);
+        let mut sort = topn_sort_fallback(params, runtime, compiled);
         spill_topn_candidates(
             &mut sort,
             &params.schema,
             sorted,
             &mut charge,
+            workspace_reservation,
             params.cancelled,
             params.parent_cancelled,
         )?;
-        return finish_sort_states(vec![sort], params);
+        return Ok(MergedTopN::Spilled(vec![sort]));
     }
 
     let mut out = SpillableBatchBuffer::new(
-        params.memory_pool,
-        params.spill_runtime,
+        params.memory_pool.clone(),
+        params.spill_runtime.clone(),
         params.metrics.clone(),
         "TopNOutput",
     );
     let mut items = sorted.into_iter();
-    let skipped_bytes = items.by_ref().take(skip).map(|item| item.bytes).sum();
+    let skipped_bytes = items
+        .by_ref()
+        .take(skip)
+        .map(|item| item.bytes - HEAP_SLOT)
+        .fold(0usize, usize::saturating_add);
     charge.shrink(skipped_bytes);
     let mut batch = Vec::with_capacity(chunk_rows.min(fetch));
     loop {
+        check()?;
         batch.extend(items.by_ref().take(chunk_rows));
         if batch.is_empty() {
             break;
         }
-        let values = topn_batch(&batch, &params.schema)?;
+        let values = topn_batch(&mut batch, &params.schema)?;
         if crate::flow::is_active() {
             params
                 .metrics
                 .add_output_bytes(values.decoded_bytes() as u64);
         }
-        let released = batch.iter().map(|item| item.bytes).sum();
+        let released = batch
+            .iter()
+            .map(|item| item.bytes - HEAP_SLOT)
+            .fold(0usize, usize::saturating_add);
         batch.clear();
         charge.shrink(released);
         out.push(values)?;
@@ -1574,10 +2019,7 @@ pub(crate) fn merge_topn_states(
     let out = out.finish()?;
     params.metrics.add_rows_out(out.num_rows() as u64);
     params.metrics.add_batches_out(out.num_batches() as u64);
-    params
-        .metrics
-        .add_wall_ns(start.elapsed().as_nanos() as u64);
-    Ok(out)
+    Ok(MergedTopN::Done(out))
 }
 
 pub fn split_row_vector(batch: RowVector, batch_size: usize) -> Vec<RowVector> {
@@ -3813,5 +4255,817 @@ mod topn_budget_tests {
             .unwrap();
         assert_eq!(flat_ws.get_scalar(0), ScalarValue::Utf8("7".into()));
         assert_eq!(const_ws.get_scalar(0), ScalarValue::Utf8("7".into()));
+    }
+}
+#[cfg(test)]
+mod topn_selection_tests {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_vector::Bitmap;
+    use goose_vector::SelectivityVector;
+
+    use super::*;
+    use crate::metrics::OperatorMetrics;
+
+    fn schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("t", DataType::Int64, false),
+            Field::new("p", DataType::Utf8, false),
+        ]))
+    }
+
+    fn batch(rows: &[(Option<i64>, i64)], keep: Option<&[bool]>) -> RowVector {
+        padded(rows, keep, 0)
+    }
+
+    /// Rows whose payload `row-{t}` is followed by `pad` dashes.
+    fn padded(rows: &[(Option<i64>, i64)], keep: Option<&[bool]>, pad: usize) -> RowVector {
+        let schema = schema();
+        let k: Vec<_> = rows
+            .iter()
+            .map(|(k, _)| k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
+            .collect();
+        let t: Vec<_> = rows.iter().map(|&(_, t)| ScalarValue::Int64(t)).collect();
+        let p: Vec<_> = rows
+            .iter()
+            .map(|&(_, t)| ScalarValue::Utf8(format!("row-{t}{}", "-".repeat(pad))))
+            .collect();
+        let columns = vec![
+            Arc::new(Vector::from_scalars(&DataType::Int64, &k).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Int64, &t).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Utf8, &p).unwrap()),
+        ];
+        let mut batch = RowVector::new_with_rows(schema, columns, rows.len()).unwrap();
+        batch.selection = keep.map(|keep| SelectivityVector::from_bitmap(Bitmap::from_bools(keep)));
+        batch
+    }
+
+    fn order(asc: bool, nulls_first: bool) -> Arc<Vec<SortExpr>> {
+        let schema = schema();
+        Arc::new(vec![
+            SortExpr::new(goose_ir::col_ref(&schema.fields[0]), asc, nulls_first),
+            SortExpr::new(goose_ir::col_ref(&schema.fields[1]), false, false),
+        ])
+    }
+
+    fn params<'a>(
+        sort_exprs: &'a [SortExpr],
+        fetch: usize,
+        metrics: &'a Arc<OperatorMetrics>,
+    ) -> FinishSortParams<'a> {
+        FinishSortParams {
+            schema: schema(),
+            sort_exprs,
+            batch_size: 64,
+            drivers: 1,
+            fetch: Some(fetch),
+            skip: 0,
+            memory_pool: None,
+            spill_runtime: None,
+            cancelled: None,
+            parent_cancelled: None,
+            metrics,
+        }
+    }
+
+    fn collect(stream: BatchStream) -> Vec<(ScalarValue, ScalarValue)> {
+        let mut rows = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for r in 0..batch.num_rows {
+                let t = batch.column(1).get_scalar(r);
+                let ScalarValue::Utf8(payload) = batch.column(2).get_scalar(r) else {
+                    panic!("payload")
+                };
+                assert_eq!(
+                    payload.trim_end_matches('-'),
+                    format!("row-{}", t.as_integer().unwrap())
+                );
+                rows.push((batch.column(0).get_scalar(r), t));
+            }
+        }
+        rows
+    }
+
+    /// Batch-local selection keeps exactly the rows of a full sort, including NULLs, ties
+    /// on the primary key and rows hidden by a selection vector, and copies at most `fetch`
+    /// rows per batch.
+    #[test]
+    fn topn_batch_selection_matches_full_sort_with_ties_nulls_and_selection() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut batches = Vec::new();
+        let mut visible = Vec::new();
+        for b in 0..12_i64 {
+            let rows: Vec<_> = (0..100_i64)
+                .map(|i| {
+                    let r = next();
+                    let k = (r % 11 != 0).then_some((r >> 8) as i64 % 40);
+                    (k, b * 100 + i)
+                })
+                .collect();
+            let keep: Option<Vec<bool>> =
+                (b % 3 == 1).then(|| (0..100).map(|i| i % 3 != 0).collect());
+            for (i, row) in rows.iter().enumerate() {
+                if keep.as_ref().is_none_or(|keep| keep[i]) {
+                    visible.push(*row);
+                }
+            }
+            batches.push(batch(&rows, keep.as_deref()));
+        }
+        for (asc, nulls_first) in [(true, false), (true, true), (false, false), (false, true)] {
+            let sort_exprs = order(asc, nulls_first);
+            let fetch = 17;
+            let metrics = OperatorMetrics::new_arc();
+            let mut topn = LocalTopNState::new(fetch, sort_exprs.clone());
+            for batch in &batches {
+                topn.ingest(batch).unwrap();
+            }
+            let copies = topn.counters.payload_copies;
+            assert!(copies <= (batches.len() * fetch) as u64);
+            assert_eq!(
+                topn.counters.replacements,
+                copies - fetch as u64,
+                "every copy beyond the first fetch evicts one candidate"
+            );
+            let got = collect(
+                merge_topn_states(vec![topn], params(&sort_exprs, fetch, &metrics)).unwrap(),
+            );
+            let key = |(k, t): &(Option<i64>, i64)| {
+                (
+                    k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
+                    ScalarValue::Int64(*t),
+                )
+            };
+            let mut expected: Vec<_> = visible.iter().map(key).collect();
+            expected.sort_by(|a, b| {
+                compare_scalars_with_sort(&a.0, &b.0, &sort_exprs[0])
+                    .then_with(|| compare_scalars_with_sort(&a.1, &b.1, &sort_exprs[1]))
+            });
+            expected.truncate(fetch);
+            assert_eq!(got, expected, "asc={asc} nulls_first={nulls_first}");
+            let counters = metrics.snapshot().topn;
+            assert_eq!(counters.payload_copies, copies);
+            assert!(counters.comparisons > 0);
+        }
+    }
+
+    /// A driver whose rows all sort after another driver's published cutoff copies none.
+    #[test]
+    fn topn_shared_cutoff_rejects_rows_without_copying_them() {
+        let sort_exprs = order(false, false);
+        let fetch = 10;
+        let cutoff = TopNCutoff::new(&sort_exprs, fetch, None);
+        let mut first = LocalTopNState::new(fetch, sort_exprs.clone()).with_cutoff(cutoff.clone());
+        let mut second = LocalTopNState::new(fetch, sort_exprs.clone()).with_cutoff(cutoff.clone());
+        let high: Vec<_> = (100..200).map(|t| (Some(t), t)).collect();
+        let low: Vec<_> = (0..100).map(|t| (Some(t), t)).collect();
+        first.ingest(&batch(&high, None)).unwrap();
+        assert_eq!(
+            cutoff.as_ref().unwrap().current().unwrap().value(),
+            &ScalarValue::Int64(190)
+        );
+        second.ingest(&batch(&low, None)).unwrap();
+        assert_eq!(second.counters.payload_copies, 0);
+        assert_eq!(second.counters.comparisons, 100);
+        assert!(second.heap.is_empty());
+        let metrics = OperatorMetrics::new_arc();
+        let got = collect(
+            merge_topn_states(vec![first, second], params(&sort_exprs, fetch, &metrics)).unwrap(),
+        );
+        let expected: Vec<_> = (190..200)
+            .rev()
+            .map(|t| (ScalarValue::Int64(t), ScalarValue::Int64(t)))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(metrics.snapshot().topn.payload_copies, 10);
+    }
+
+    fn retained(topn: &LocalTopNState) -> Vec<i64> {
+        let mut kept: Vec<i64> = topn
+            .heap
+            .iter()
+            .map(|item| item.row[1].as_integer().unwrap() as i64)
+            .collect();
+        kept.sort_unstable();
+        kept
+    }
+
+    fn rows(range: std::ops::Range<i64>) -> RowVector {
+        let rows: Vec<_> = range.map(|t| (Some(t), t)).collect();
+        batch(&rows, None)
+    }
+
+    /// The scratch space a batch of `rows` charges once every row would enter a full heap
+    /// of `fetch`: key handles, candidates, evicted and entering rows. Its keys are flat
+    /// columns of the batch, so they add nothing.
+    fn scratch_need(rows: usize, fetch: usize) -> usize {
+        2 * std::mem::size_of::<Vector>()
+            + rows * std::mem::size_of::<usize>()
+            + 2 * fetch * std::mem::size_of::<HeapItem>()
+    }
+
+    /// Leaves exactly `headroom` bytes of `pool` free until the returned reservation drops.
+    fn hog_pool(pool: &Arc<MemoryPool>, headroom: usize) -> MemoryReservation {
+        let mut hog = MemoryReservation::new(Some(pool.clone()), "hog");
+        hog.try_grow(pool.available_bytes() - headroom).unwrap();
+        hog
+    }
+
+    /// Offers a whole batch to the heap once, as one slice, without the caller's retries.
+    fn ingest_once(topn: &mut LocalTopNState, batch: &RowVector) -> exn::Result<bool, ExecError> {
+        let referenced = vec![true; batch.schema.len()];
+        let (mut evaluated, mut key_oom) = (0, false);
+        topn.ingest_heap(
+            (batch, 0, batch.num_rows),
+            true,
+            &referenced,
+            &mut evaluated,
+            &mut key_oom,
+        )?;
+        Ok(key_oom)
+    }
+
+    /// Asserts the heap's reservations match what it holds: every candidate's bytes, and
+    /// the free slots of its allocation.
+    fn assert_charged(topn: &LocalTopNState) {
+        let held: usize = topn.heap.iter().map(|item| item.bytes).sum();
+        assert_eq!(topn.reservation.bytes(), held);
+        assert_eq!(
+            topn.slots.bytes(),
+            (topn.heap.capacity() - topn.heap.len()) * HEAP_SLOT
+        );
+    }
+
+    /// A slice that would evict every retained candidate is refused once its charge fails.
+    /// The evicted candidates return to the heap, and the heap's reservations and the pool
+    /// hold exactly what they held before the slice.
+    #[test]
+    fn topn_refused_batch_charge_restores_evicted_candidates() {
+        let sort_exprs = order(false, false);
+        let fetch = 50;
+        let pool = MemoryPool::new(4 << 20);
+        let mut topn = LocalTopNState::new_with_pool(
+            fetch,
+            SortPrograms::new(sort_exprs.clone()),
+            Some(pool.clone()),
+        );
+        topn.ingest(&rows(0..fetch as i64)).unwrap();
+        let before = retained(&topn);
+        let held = topn.reservation.bytes();
+        assert_charged(&topn);
+        let counters = topn.counters;
+
+        // Leave room for the slice's scratch space, but not for 50 new candidates.
+        let fixed = heap_candidate_bytes(3, 2);
+        let scratch = scratch_need(fetch, fetch);
+        let slack = 2_048;
+        assert!(slack < fetch * fixed);
+        let hog = hog_pool(&pool, scratch + slack);
+        let reserved = pool.reserved_bytes();
+
+        // Every row of the better batch would replace a retained one.
+        let better = rows(1_000..1_000 + fetch as i64);
+        let error = ingest_once(&mut topn, &better).unwrap_err();
+        assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
+        assert_eq!(retained(&topn), before);
+        assert_eq!(topn.heap.len(), fetch);
+        assert_eq!(topn.reservation.bytes(), held);
+        assert_charged(&topn);
+        assert_eq!(pool.reserved_bytes(), reserved);
+        assert_eq!(topn.counters.replacements, counters.replacements);
+        assert_eq!(topn.counters.payload_copies, counters.payload_copies);
+        // The eviction list was charged, so every candidate had been evicted.
+        assert!(pool.peak_bytes() >= reserved + scratch);
+
+        // Smaller slices fit the same budget and replace every candidate.
+        topn.ingest(&better).unwrap();
+        assert_eq!(
+            retained(&topn),
+            (1_000..1_000 + fetch as i64).collect::<Vec<_>>()
+        );
+        assert_eq!(topn.counters.replacements, fetch as u64);
+        assert_charged(&topn);
+        drop(hog);
+    }
+
+    /// A batch no slice of which fits, with a spill fallback, is ingested exactly once: the
+    /// retained candidates spill in chunks whose conversion fits what is left, and the
+    /// result equals a full sort of every row.
+    #[test]
+    fn topn_refused_batch_with_fallback_spills_and_keeps_exact_results() {
+        let sort_exprs = order(false, false);
+        let fetch = 50;
+        let limit = 4 << 20;
+        let pool = MemoryPool::new(limit);
+        let dir = tempfile::tempdir().unwrap();
+        let spill: Arc<dyn SpillRuntime> =
+            Arc::new(goose_io::DiskSpillRuntime::new(dir.path().to_path_buf()));
+        let metrics = OperatorMetrics::new_arc();
+        let fallback = LocalSortState::new(
+            schema(),
+            sort_exprs.clone(),
+            16,
+            Some(pool.clone()),
+            Some(spill.clone()),
+            metrics.clone(),
+        );
+        let mut topn = LocalTopNState::new_with_pool(
+            fetch,
+            SortPrograms::new(sort_exprs.clone()),
+            Some(pool.clone()),
+        )
+        .with_fallback(Some(fallback));
+        topn.ingest(&rows(0..fetch as i64)).unwrap();
+        // Each better row's payload alone exceeds what is left.
+        let better: Vec<_> = (1_000..1_000 + fetch as i64 / 2)
+            .map(|t| (Some(t), t))
+            .collect();
+        let hog = hog_pool(&pool, 2_048);
+        topn.ingest(&padded(&better, None, 4_000)).unwrap();
+        assert!(topn.sorting);
+        assert_eq!(topn.reservation.bytes(), 0);
+        assert_eq!(topn.slots.bytes(), 0);
+        drop(hog);
+        topn.ingest(&rows(500..520)).unwrap();
+        let mut params = params(&sort_exprs, fetch, &metrics);
+        params.memory_pool = Some(pool.clone());
+        params.spill_runtime = Some(spill);
+        let got = collect(merge_topn_states(vec![topn], params).unwrap());
+        let mut expected: Vec<i64> = (0..fetch as i64)
+            .chain(1_000..1_000 + fetch as i64 / 2)
+            .chain(500..520)
+            .collect();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        expected.truncate(fetch);
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|t| (ScalarValue::Int64(t), ScalarValue::Int64(t)))
+            .collect();
+        assert_eq!(got, expected);
+        assert!(metrics.snapshot().spill_files > 0);
+        assert!(pool.peak_bytes() <= limit);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    /// Long string payloads are charged before they are copied. With room for the fixed size
+    /// of every entering row but not for its payload, the slice is refused before its first
+    /// payload is copied and the heap is restored; smaller slices or the spill fallback then
+    /// keep exact results within the same budget.
+    #[test]
+    fn topn_variable_width_payloads_are_charged_before_they_are_copied() {
+        let sort_exprs = order(false, false);
+        let fetch = 50;
+        let pad = 4_000;
+        let limit = 4 << 20;
+        let fixed = heap_candidate_bytes(3, 2);
+        let headroom = scratch_need(fetch, fetch) + fetch * fixed + 2_048;
+        let better: Vec<_> = (1_000..1_000 + fetch as i64)
+            .map(|t| (Some(t), t))
+            .collect();
+        let better = padded(&better, None, pad);
+
+        let pool = MemoryPool::new(limit);
+        let mut topn = LocalTopNState::new_with_pool(
+            fetch,
+            SortPrograms::new(sort_exprs.clone()),
+            Some(pool.clone()),
+        );
+        topn.ingest(&rows(0..fetch as i64)).unwrap();
+        let before = retained(&topn);
+        let held = topn.reservation.bytes();
+        let copies = topn.counters.payload_copies;
+        let hog = hog_pool(&pool, headroom);
+        let reserved = pool.reserved_bytes();
+        let error = ingest_once(&mut topn, &better).unwrap_err();
+        assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
+        assert_eq!(retained(&topn), before);
+        assert_eq!(topn.reservation.bytes(), held);
+        assert_eq!(pool.reserved_bytes(), reserved);
+        assert_eq!(topn.counters.payload_copies, copies);
+        assert_charged(&topn);
+        assert!(pool.peak_bytes() <= limit);
+        drop(hog);
+        drop(topn);
+
+        let pool = MemoryPool::new(limit);
+        let dir = tempfile::tempdir().unwrap();
+        let spill: Arc<dyn SpillRuntime> =
+            Arc::new(goose_io::DiskSpillRuntime::new(dir.path().to_path_buf()));
+        let metrics = OperatorMetrics::new_arc();
+        let fallback = LocalSortState::new(
+            schema(),
+            sort_exprs.clone(),
+            16,
+            Some(pool.clone()),
+            Some(spill.clone()),
+            metrics.clone(),
+        );
+        let mut topn = LocalTopNState::new_with_pool(
+            fetch,
+            SortPrograms::new(sort_exprs.clone()),
+            Some(pool.clone()),
+        )
+        .with_fallback(Some(fallback));
+        topn.ingest(&rows(0..fetch as i64)).unwrap();
+        let hog = hog_pool(&pool, headroom);
+        topn.ingest(&better).unwrap();
+        drop(hog);
+        let mut params = params(&sort_exprs, fetch, &metrics);
+        params.memory_pool = Some(pool.clone());
+        params.spill_runtime = Some(spill);
+        let got = collect(merge_topn_states(vec![topn], params).unwrap());
+        let expected: Vec<_> = (1_000..1_000 + fetch as i64)
+            .rev()
+            .map(|t| (ScalarValue::Int64(t), ScalarValue::Int64(t)))
+            .collect();
+        assert_eq!(got, expected);
+        assert!(metrics.snapshot().spill_files > 0);
+        assert!(pool.peak_bytes() <= limit);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    /// A TopN without sort keys keeps any `fetch` rows: the first ones, as their order ties.
+    #[test]
+    fn topn_without_sort_keys_keeps_fetch_rows() {
+        let sort_exprs: Arc<Vec<SortExpr>> = Arc::new(Vec::new());
+        let fetch = 5;
+        assert!(TopNCutoff::new(&sort_exprs, fetch, None).is_none());
+        let mut topn = LocalTopNState::new(fetch, sort_exprs.clone());
+        topn.ingest(&rows(0..8)).unwrap();
+        topn.ingest(&rows(8..16)).unwrap();
+        assert_eq!(retained(&topn), (0..fetch as i64).collect::<Vec<_>>());
+        let metrics = OperatorMetrics::new_arc();
+        let got =
+            collect(merge_topn_states(vec![topn], params(&sort_exprs, fetch, &metrics)).unwrap());
+        let mut got: Vec<i64> = got
+            .into_iter()
+            .map(|(_, t)| t.as_integer().unwrap() as i64)
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, (0..fetch as i64).collect::<Vec<_>>());
+    }
+
+    fn utf8_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]))
+    }
+
+    fn utf8_batch(values: &[String]) -> RowVector {
+        let scalars: Vec<_> = values.iter().cloned().map(ScalarValue::Utf8).collect();
+        RowVector::new(
+            utf8_schema(),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Utf8, &scalars).unwrap(),
+            )],
+        )
+        .unwrap()
+    }
+
+    fn utf8_params<'a>(
+        sort_exprs: &'a [SortExpr],
+        metrics: &'a Arc<OperatorMetrics>,
+        pool: &Arc<MemoryPool>,
+    ) -> FinishSortParams<'a> {
+        FinishSortParams {
+            schema: utf8_schema(),
+            sort_exprs,
+            batch_size: 16,
+            drivers: 1,
+            fetch: Some(1),
+            skip: 0,
+            memory_pool: Some(pool.clone()),
+            spill_runtime: None,
+            cancelled: None,
+            parent_cancelled: None,
+            metrics,
+        }
+    }
+
+    /// Variable-width keys compare to a retained value in place, for flat, dictionary and
+    /// constant vectors, exactly as their copied scalars would.
+    #[test]
+    fn topn_row_comparisons_borrow_variable_width_values() {
+        use goose_ir::variant::VariantValue;
+        let binary: Vec<_> = [&b"b"[..], b"", b"ab", b"\xff", b"a"]
+            .iter()
+            .map(|b| ScalarValue::Binary(b.to_vec()))
+            .collect();
+        let variant: Vec<_> = vec![
+            ScalarValue::Variant(VariantValue::int(3)),
+            ScalarValue::Variant(VariantValue::string("x").unwrap()),
+            ScalarValue::Variant(VariantValue::int(-1)),
+            ScalarValue::Variant(VariantValue::string("").unwrap()),
+            ScalarValue::Null(DataType::Variant),
+        ];
+        let utf8: Vec<_> = ["b", "", "ab", "\u{e9}", "a"]
+            .iter()
+            .map(|s| ScalarValue::Utf8((*s).to_owned()))
+            .collect();
+        for (data_type, values) in [
+            (DataType::Binary, binary),
+            (DataType::Variant, variant),
+            (DataType::Utf8, utf8),
+        ] {
+            let flat = Arc::new(Vector::from_scalars(&data_type, &values).unwrap());
+            let reversed: Vec<u32> = (0..values.len() as u32).rev().collect();
+            let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
+                values: flat.clone(),
+                indices: goose_vector::AlignedBuffer::from_slice(&reversed),
+                nulls: None,
+            });
+            for asc in [true, false] {
+                let field = Field::new("v", data_type.clone(), true);
+                let spec = SortExpr::new(goose_ir::col_ref(&field), asc, !asc);
+                for (row, value) in values.iter().enumerate() {
+                    let constant = Vector::new_constant(value.clone(), 2);
+                    for other in &values {
+                        let expected = compare_scalars_with_sort(value, other, &spec);
+                        assert_eq!(
+                            compare_vector_row_to_scalar(&flat, row, other, &spec),
+                            expected
+                        );
+                        assert_eq!(
+                            compare_vector_row_to_scalar(
+                                &dictionary,
+                                values.len() - 1 - row,
+                                other,
+                                &spec
+                            ),
+                            expected
+                        );
+                        assert_eq!(
+                            compare_vector_row_to_scalar(&constant, 1, other, &spec),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows whose large keys lose to the retained one are rejected by an in-place
+    /// comparison: none is copied, and the pool never holds more than the one candidate.
+    #[test]
+    fn topn_large_rejected_keys_are_neither_copied_nor_charged() {
+        let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Binary, false)]));
+        let key = |byte: u8| ScalarValue::Binary(vec![byte; 64 << 10]);
+        let batch = |bytes: &[u8]| {
+            let values: Vec<_> = bytes.iter().map(|&b| key(b)).collect();
+            RowVector::new(
+                schema.clone(),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Binary, &values).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let sort_exprs = Arc::new(vec![SortExpr::new(
+            goose_ir::col_ref(&schema.fields[0]),
+            true,
+            false,
+        )]);
+        let limit = 512 << 10;
+        let pool = MemoryPool::new(limit);
+        let mut topn =
+            LocalTopNState::new_with_pool(1, SortPrograms::new(sort_exprs), Some(pool.clone()));
+        topn.ingest(&batch(&[1])).unwrap();
+        let held = pool.reserved_bytes();
+        let losers: Vec<u8> = (2..=64).collect();
+        topn.ingest(&batch(&losers)).unwrap();
+        assert_eq!(topn.counters.payload_copies, 1);
+        assert_eq!(topn.counters.comparisons, losers.len() as u64);
+        assert_eq!(topn.heap.peek().unwrap().keys[0], key(1));
+        assert_eq!(pool.reserved_bytes(), held);
+        assert!(pool.peak_bytes() < held + (64 << 10));
+    }
+
+    /// A key expression that expands its input is evaluated under the pool's limit: slices
+    /// shrink until each evaluation fits, and the pool never exceeds its limit.
+    #[test]
+    fn topn_expanding_key_expression_stays_within_the_pool() {
+        use goose_ir::ScalarFunc;
+        use goose_ir::col;
+        use goose_ir::lit;
+        use goose_ir::scalar_fn;
+
+        let values: Vec<String> = (0..64_u32).rev().map(|i| format!("{i:04}")).collect();
+        let key = scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(50_000_i64)]);
+        let sort_exprs = Arc::new(vec![SortExpr::new(key, true, false)]);
+        let limit = 1 << 20;
+        let pool = MemoryPool::new(limit);
+        let mut topn = LocalTopNState::new_with_pool(
+            1,
+            SortPrograms::new(sort_exprs.clone()),
+            Some(pool.clone()),
+        );
+        topn.ingest(&utf8_batch(&values)).unwrap();
+        assert!(pool.peak_bytes() <= limit, "peak {}", pool.peak_bytes());
+        assert_eq!(
+            topn.heap.peek().unwrap().keys[0],
+            ScalarValue::Utf8("0000".repeat(50_000))
+        );
+        assert_charged(&topn);
+        drop(topn);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    /// A constant key is charged as what flattening it allocates, one copy of its value
+    /// plus a view per row, not as one copy per row.
+    #[test]
+    fn topn_constant_key_charges_its_flattened_size() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c", DataType::Utf8, false),
+            Field::new("t", DataType::Int64, false),
+        ]));
+        let rows = 1_024;
+        let wide = "x".repeat(64 << 10);
+        let t: Vec<_> = (0..rows as i64).rev().map(ScalarValue::Int64).collect();
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![
+                Arc::new(Vector::new_constant(ScalarValue::Utf8(wide.clone()), rows)),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &t).unwrap()),
+            ],
+        )
+        .unwrap();
+        let sort_exprs = Arc::new(vec![
+            SortExpr::new(goose_ir::col_ref(&schema.fields[0]), true, false),
+            SortExpr::new(goose_ir::col_ref(&schema.fields[1]), true, false),
+        ]);
+        // Far below one copy per row (64 MiB), above one copy plus the views.
+        let limit = 1 << 20;
+        let pool = MemoryPool::new(limit);
+        let mut topn =
+            LocalTopNState::new_with_pool(1, SortPrograms::new(sort_exprs), Some(pool.clone()));
+        topn.ingest(&batch).unwrap();
+        let best = topn.heap.peek().unwrap();
+        assert_eq!(
+            best.keys,
+            vec![ScalarValue::Utf8(wide), ScalarValue::Int64(0)]
+        );
+        assert!(pool.peak_bytes() <= limit);
+    }
+
+    /// The heap's allocation is charged as it grows, the new one before it exists, and
+    /// its unused slots stay charged; the merge charges its own heap's allocation.
+    #[test]
+    fn topn_heap_allocations_are_charged_as_they_grow() {
+        let sort_exprs = order(false, false);
+        let fetch = 64;
+        let pool = MemoryPool::new(64 << 20);
+        let state = |range| {
+            let mut topn = LocalTopNState::new_with_pool(
+                fetch,
+                SortPrograms::new(sort_exprs.clone()),
+                Some(pool.clone()),
+            );
+            topn.ingest(&rows(range)).unwrap();
+            assert_charged(&topn);
+            topn
+        };
+        let mut first = state(0..40);
+        assert_eq!(first.heap.capacity(), 40);
+        let before = pool.reserved_bytes();
+        first.ingest(&rows(40..50)).unwrap();
+        assert_eq!(first.heap.capacity(), fetch);
+        assert_charged(&first);
+        // The grown allocation was charged while the old one was still held.
+        assert!(pool.peak_bytes() >= before + fetch * HEAP_SLOT);
+        let second = state(100..140);
+        let metrics = OperatorMetrics::new_arc();
+        let mut params = params(&sort_exprs, fetch, &metrics);
+        params.memory_pool = Some(pool.clone());
+        let got = collect(merge_topn_states(vec![first, second], params).unwrap());
+        assert_eq!(got.len(), fetch);
+        assert_eq!(got[0], (ScalarValue::Int64(139), ScalarValue::Int64(139)));
+        assert_eq!(
+            got[fetch - 1],
+            (ScalarValue::Int64(26), ScalarValue::Int64(26))
+        );
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    /// Sorting the merged candidates checks for cancellation every 256 steps, and the
+    /// merge returns promptly once cancelled.
+    #[test]
+    fn topn_merge_stops_once_cancelled() {
+        let sort_exprs = order(false, false);
+        let fetch = 2_000;
+        let full = || {
+            let mut topn = LocalTopNState::new(fetch, sort_exprs.clone());
+            topn.ingest(&rows(0..fetch as i64)).unwrap();
+            topn
+        };
+        let calls = std::cell::Cell::new(0usize);
+        let sorted = sort_candidates(std::mem::take(&mut full().heap), &|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        let checks = calls.get();
+        assert!(
+            checks > (fetch / 2) / 256 + (fetch - 1) / 256,
+            "{checks} checks"
+        );
+        let kept: Vec<i64> = sorted
+            .iter()
+            .map(|item| item.row[1].as_integer().unwrap() as i64)
+            .collect();
+        assert_eq!(kept, (0..fetch as i64).rev().collect::<Vec<_>>());
+        for stop in 1..=checks {
+            calls.set(0);
+            let result = sort_candidates(std::mem::take(&mut full().heap), &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == stop {
+                    exn::bail!(ExecError::cancelled("stop"));
+                }
+                Ok(())
+            });
+            assert_eq!(result.err().unwrap().code, ErrorCode::Cancelled);
+            assert_eq!(calls.get(), stop);
+        }
+
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let metrics = OperatorMetrics::new_arc();
+        let mut params = params(&sort_exprs, fetch, &metrics);
+        params.cancelled = Some(&cancelled);
+        let error = merge_topn_states(vec![full(), full()], params)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+    }
+
+    /// Once ingestion ends, a retired cutoff's value is released as the merge starts, even
+    /// while a driver had cached it, so it cannot crowd out the merge's workspace.
+    #[test]
+    fn topn_merge_releases_the_retired_cutoff_first() {
+        let schema = utf8_schema();
+        let sort_exprs = Arc::new(vec![SortExpr::new(
+            goose_ir::col_ref(&schema.fields[0]),
+            true,
+            false,
+        )]);
+        let pool = MemoryPool::new(64 << 20);
+        let cutoff = TopNCutoff::new(&sort_exprs, 1, Some(pool.clone())).unwrap();
+        let mut topn = LocalTopNState::new_with_pool(
+            1,
+            SortPrograms::new(sort_exprs.clone()),
+            Some(pool.clone()),
+        )
+        .with_cutoff(Some(cutoff.clone()));
+        let best = "a".repeat(200_000);
+        topn.ingest(&utf8_batch(std::slice::from_ref(&best)))
+            .unwrap();
+        // A later batch caches the published value in the driver.
+        topn.ingest(&utf8_batch(&["b".repeat(200_000)])).unwrap();
+        assert!(topn.global.is_some());
+        let value = scalar_slice_bytes(&[ScalarValue::Utf8(best.clone())]);
+        // The pool also holds the compiled key program's charge.
+        let held = pool.reserved_bytes();
+        assert!(held >= topn.reservation.bytes() + topn.slots.bytes() + value);
+        cutoff.retire();
+        assert!(cutoff.current().is_none());
+        assert_eq!(pool.reserved_bytes(), held);
+
+        // Room for the merge only once the cutoff's value is released.
+        let merge = HEAP_SLOT + topn_batch_workspace(topn.heap.as_slice());
+        assert!(merge > value / 2);
+        let hog = hog_pool(&pool, merge - value / 2);
+        let metrics = OperatorMetrics::new_arc();
+        let stream =
+            merge_topn_states(vec![topn], utf8_params(&sort_exprs, &metrics, &pool)).unwrap();
+        drop(hog);
+        let out = stream.next_batch().unwrap().unwrap();
+        assert_eq!(out.column(0).get_scalar(0), ScalarValue::Utf8(best));
+        drop(out);
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(cutoff);
+    }
+
+    /// The operator's wall time is exactly its ingest and merge time, measured once, even
+    /// when nothing was ingested.
+    #[test]
+    fn topn_wall_time_is_ingest_plus_merge() {
+        let sort_exprs = order(true, false);
+        for ingested in [false, true] {
+            let mut topn = LocalTopNState::new(5, sort_exprs.clone());
+            if ingested {
+                topn.ingest(&rows(0..100)).unwrap();
+            }
+            let metrics = OperatorMetrics::new_arc();
+            collect(merge_topn_states(vec![topn], params(&sort_exprs, 5, &metrics)).unwrap());
+            let snapshot = metrics.snapshot();
+            assert_eq!(
+                snapshot.wall_time_ns,
+                snapshot.topn.ingest_ns + snapshot.topn.merge_ns
+            );
+            assert_eq!(snapshot.topn.ingest_ns > 0, ingested);
+        }
     }
 }

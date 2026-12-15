@@ -95,6 +95,23 @@ pub struct MetricsDto {
     /// When true, `pruned_files` is a lower bound.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_counts_incomplete: bool,
+    /// Work counters of a global TopN; absent for other operators and in older profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topn: Option<TopNDto>,
+}
+
+/// A global TopN's work: time spent ingesting and merging candidates, sort-key
+/// comparisons, candidates replaced, rows copied into candidate sets, and scan splits
+/// skipped. Every field defaults to zero when missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TopNDto {
+    pub ingest_ns: u64,
+    pub merge_ns: u64,
+    pub comparisons: u64,
+    pub replacements: u64,
+    pub payload_copies: u64,
+    pub pruned_splits: u64,
 }
 
 /// Sample totals cover only source intervals with a working thread CPU clock.
@@ -324,6 +341,14 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
         pruned_row_groups: m.pruned_row_groups,
         pruned_files: m.pruned_files,
         file_counts_incomplete: m.file_counts_incomplete,
+        topn: (m.topn != goose_exec::TopNCounters::default()).then_some(TopNDto {
+            ingest_ns: m.topn.ingest_ns,
+            merge_ns: m.topn.merge_ns,
+            comparisons: m.topn.comparisons,
+            replacements: m.topn.replacements,
+            payload_copies: m.topn.payload_copies,
+            pruned_splits: m.topn.pruned_splits,
+        }),
     }
 }
 
@@ -564,5 +589,81 @@ mod tests {
         let restored: ProfileNodeDto = serde_json::from_value(json).unwrap();
         assert!(!restored.metrics.file_counts_incomplete);
         assert!(restored.children[0].metrics.file_counts_incomplete);
+    }
+
+    /// Every TopN counter reaches exported profile JSON and reads back; nodes without TopN
+    /// work omit the object, and profiles written before it existed still parse.
+    #[test]
+    fn topn_counters_survive_profile_json() {
+        let counters = goose_exec::TopNCounters {
+            ingest_ns: 11,
+            merge_ns: 12,
+            comparisons: 13,
+            replacements: 14,
+            payload_copies: 15,
+            pruned_splits: 16,
+        };
+        let profile = ExecutionProfile {
+            root: Some(ExecutionProfileNode {
+                kind: ProfileOperatorKind::TopN,
+                operator: "TopNExec (fetch=10)".into(),
+                rf_meta: Default::default(),
+                metrics: MetricsSnapshot {
+                    topn: counters,
+                    ..Default::default()
+                },
+                children: vec![ExecutionProfileNode {
+                    kind: ProfileOperatorKind::Scan {
+                        table_name: "t".into(),
+                    },
+                    operator: "scan".into(),
+                    rf_meta: Default::default(),
+                    metrics: Default::default(),
+                    children: vec![],
+                }],
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(execution_profile_to_dto(&profile).unwrap()).unwrap();
+        let topn = &json["metrics"]["topn"];
+        for (field, value) in [
+            ("ingest_ns", 11),
+            ("merge_ns", 12),
+            ("comparisons", 13),
+            ("replacements", 14),
+            ("payload_copies", 15),
+            ("pruned_splits", 16),
+        ] {
+            assert_eq!(topn[field], value, "{field}");
+        }
+        assert!(json["children"][0]["metrics"].get("topn").is_none());
+        let restored: ProfileNodeDto = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            restored.metrics.topn,
+            Some(TopNDto {
+                ingest_ns: 11,
+                merge_ns: 12,
+                comparisons: 13,
+                replacements: 14,
+                payload_copies: 15,
+                pruned_splits: 16,
+            })
+        );
+        assert_eq!(restored.children[0].metrics.topn, None);
+
+        // An older profile without the object, and a partial one, still parse.
+        let mut older = json;
+        older["metrics"].as_object_mut().unwrap().remove("topn");
+        let restored: ProfileNodeDto = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(restored.metrics.topn, None);
+        older["metrics"]["topn"] = serde_json::json!({ "pruned_splits": 3 });
+        let restored: ProfileNodeDto = serde_json::from_value(older).unwrap();
+        assert_eq!(
+            restored.metrics.topn,
+            Some(TopNDto {
+                pruned_splits: 3,
+                ..Default::default()
+            })
+        );
     }
 }

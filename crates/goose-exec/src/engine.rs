@@ -1432,11 +1432,27 @@ fn execute_ordered_topn(
     ctx.register_flow_plan(plan, &metrics);
     let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
     let schema = Arc::new(input.schema());
+    let cutoff = crate::operators::sort::TopNCutoff::new(exprs, fetch, ctx.memory_pool.clone());
     let pipe_res = run_streaming_pipeline(
         input,
-        PipelineSinkKind::TopN(fetch, Arc::clone(&schema), programs, Arc::clone(&metrics)),
+        PipelineSinkKind::TopN(
+            fetch,
+            Arc::clone(&schema),
+            programs,
+            Arc::clone(&metrics),
+            cutoff.clone(),
+        ),
         ctx,
     )?;
+    // Ingestion is over. Release the published cutoff before the merge, which may need its
+    // memory; the drivers drop their own handles as the merge starts.
+    if let Some(cutoff) = cutoff {
+        metrics.record_topn(&crate::metrics::TopNCounters {
+            pruned_splits: cutoff.pruned_splits(),
+            ..Default::default()
+        });
+        cutoff.retire();
+    }
     let GlobalSinkResult::TopNStates(states) = pipe_res.sink_result else {
         unreachable!()
     };

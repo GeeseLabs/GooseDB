@@ -1118,6 +1118,7 @@ mod tests {
             scan_table: "sorted_sales".into(),
             rf_meta: Default::default(),
             scan_pass: None,
+            topn: None,
         };
         let cfg = ExecutionConfig::default().with_batch_size(2_048);
         let catalog = std::collections::HashMap::new();
@@ -1285,6 +1286,7 @@ mod tests {
             scan_table: "sparse".into(),
             rf_meta: Default::default(),
             scan_pass: None,
+            topn: None,
         };
         let filter_step = StreamStep::Filter {
             op: crate::operators::filter::FilterOp::new(

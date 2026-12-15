@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -382,9 +383,21 @@ struct MorselPrefetchHubInner {
     byte_cap: usize,
     io_sem: Arc<Semaphore>,
     global_io_sem: Arc<Semaphore>,
+    /// Position in the speculative order of the next slot to read ahead.
     next_speculative_slot: Mutex<usize>,
+    speculative_plan: OnceLock<SpeculativePlan>,
     wake_signal: Arc<crate::io_channel::AsyncIoSignal>,
     driver_handle: OnceLock<JoinHandle<()>>,
+}
+
+/// The order in which read-ahead visits slots, and per-slot checks that skip a slot whose
+/// rows a consumer has already ruled out, such as a row group dominated by a TopN cutoff.
+/// Read-ahead visits the planned slots first, then every other slot in planning order. The
+/// plan holds only the slots a consumer listed, however large the hub.
+struct SpeculativePlan {
+    order: Vec<usize>,
+    planned: HashSet<usize>,
+    skip: HashMap<usize, goose_vector::SplitSkipCheck>,
 }
 
 struct FetchGuard {
@@ -419,19 +432,46 @@ impl MorselPrefetchHubInner {
         self.driver_handle.get().is_some()
     }
 
+    /// The slot read ahead at `position`: planning order unless a plan puts its slots
+    /// first.
+    fn speculative_slot(&self, position: usize) -> Option<usize> {
+        let position = match self.speculative_plan.get() {
+            Some(plan) if position < plan.order.len() => return Some(plan.order[position]),
+            Some(plan) => position - plan.order.len(),
+            None => position,
+        };
+        (position < self.slots.len()).then_some(position)
+    }
+
+    /// Whether read-ahead should pass over `slot_id` at `position`: no morsel remains, the
+    /// plan already visited it, or its consumer has ruled out every row of it.
+    fn skips_speculatively(&self, position: usize, slot_id: usize) -> bool {
+        if self.slots[slot_id]
+            .remaining_morsels
+            .load(Ordering::Acquire)
+            == 0
+        {
+            return true;
+        }
+        let Some(plan) = self.speculative_plan.get() else {
+            return false;
+        };
+        (position >= plan.order.len() && plan.planned.contains(&slot_id))
+            || plan.skip.get(&slot_id).is_some_and(|check| check())
+    }
+
     fn pump_ready_window(self: &Arc<Self>) {
         let Some(mut next_guard) = self.next_speculative_slot.try_lock() else {
             return;
         };
-        while *next_guard < self.slots.len() {
+        while let Some(slot_id) = self.speculative_slot(*next_guard) {
             if self.cancelled.load(Ordering::Acquire)
                 || self.speculative_stopped.load(Ordering::Acquire)
             {
                 break;
             }
-            let slot_id = *next_guard;
             let slot = &self.slots[slot_id];
-            if slot.remaining_morsels.load(Ordering::Acquire) == 0 {
+            if self.skips_speculatively(*next_guard, slot_id) {
                 *next_guard += 1;
                 continue;
             }
@@ -444,6 +484,12 @@ impl MorselPrefetchHubInner {
                 drop(window);
                 break;
             };
+            // A cutoff may have tightened while the permits were taken.
+            if self.skips_speculatively(*next_guard, slot_id) {
+                drop((bytes, window));
+                *next_guard += 1;
+                continue;
+            }
             let mut state = slot.state.lock();
             self.start_slot(
                 slot_id,
@@ -773,10 +819,38 @@ impl MorselPrefetchHub {
             io_sem: Arc::new(Semaphore::new(io_cap)),
             global_io_sem,
             next_speculative_slot: Mutex::new(0),
+            speculative_plan: OnceLock::new(),
             wake_signal: Arc::new(crate::io_channel::AsyncIoSignal::default()),
             driver_handle: OnceLock::new(),
         });
         Arc::new(Self { inner })
+    }
+
+    /// Orders read-ahead by `order`, which lists slot ids best first, and skips a slot
+    /// while its check in `skip` holds. Slots missing from `order` follow in planning
+    /// order. Only the first plan, set before the hub is armed, applies. The plan's size
+    /// follows `order`, not the hub's.
+    fn plan_speculation(
+        &self,
+        order: Vec<usize>,
+        skip: HashMap<usize, goose_vector::SplitSkipCheck>,
+    ) {
+        if self.inner.is_armed() {
+            return;
+        }
+        let slots = self.inner.slots.len();
+        let mut planned = HashSet::with_capacity(order.len());
+        let mut ordered = Vec::with_capacity(order.len());
+        for slot in order {
+            if slot < slots && planned.insert(slot) {
+                ordered.push(slot);
+            }
+        }
+        let _ = self.inner.speculative_plan.set(SpeculativePlan {
+            order: ordered,
+            planned,
+            skip,
+        });
     }
 
     fn arm(&self) {
@@ -802,17 +876,19 @@ impl MorselPrefetchHub {
             spawn_io(async move {
                 loop {
                     driver_inner.pump_ready_window();
-                    let slot_id = *driver_inner.next_speculative_slot.lock();
-                    if slot_id >= driver_inner.slots.len()
-                        || driver_inner.cancelled.load(Ordering::Acquire)
+                    let position = *driver_inner.next_speculative_slot.lock();
+                    let Some(slot_id) = driver_inner.speculative_slot(position) else {
+                        break;
+                    };
+                    if driver_inner.cancelled.load(Ordering::Acquire)
                         || driver_inner.speculative_stopped.load(Ordering::Acquire)
                     {
                         break;
                     }
                     let slot = &driver_inner.slots[slot_id];
-                    if slot.remaining_morsels.load(Ordering::Acquire) == 0 {
+                    if driver_inner.skips_speculatively(position, slot_id) {
                         let mut g = driver_inner.next_speculative_slot.lock();
-                        if *g == slot_id {
+                        if *g == position {
                             *g += 1;
                         }
                         continue;
@@ -830,7 +906,15 @@ impl MorselPrefetchHub {
                         break;
                     }
                     let mut g = driver_inner.next_speculative_slot.lock();
-                    if *g != slot_id {
+                    if *g != position {
+                        drop(g);
+                        drop(bytes);
+                        drop(window);
+                        continue;
+                    }
+                    // A cutoff may have tightened while this waited for its permits.
+                    if driver_inner.skips_speculatively(position, slot_id) {
+                        *g += 1;
                         drop(g);
                         drop(bytes);
                         drop(window);
@@ -919,6 +1003,24 @@ impl PrefetchMorselTicket {
     pub(crate) fn arm(&self) {
         self.touched.store(true, Ordering::Release);
         self.hub.arm();
+    }
+
+    pub(crate) fn slot_id(&self) -> usize {
+        self.slot_id
+    }
+
+    /// Identifies this ticket's hub among live hubs.
+    pub(crate) fn hub_id(&self) -> usize {
+        Arc::as_ptr(&self.hub) as usize
+    }
+
+    /// Sets the read-ahead order and skip checks of this ticket's hub before it is armed.
+    pub(crate) fn plan_speculation(
+        &self,
+        order: Vec<usize>,
+        skip: HashMap<usize, goose_vector::SplitSkipCheck>,
+    ) {
+        self.hub.plan_speculation(order, skip);
     }
 
     pub(crate) fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {

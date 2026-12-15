@@ -624,3 +624,117 @@ fn object_store_scan_options_default_follows_global_context_and_env_overrides() 
         );
     }
 }
+
+fn observed_store() -> (Arc<ObservedStore>, std::sync::mpsc::Receiver<u64>) {
+    let (started_tx, started) = channel();
+    let (finished_tx, _finished) = channel();
+    let store = Arc::new(ObservedStore {
+        started: started_tx,
+        finished: finished_tx,
+        first_gate: Semaphore::new(1),
+        panic_first: false,
+    });
+    (store, started)
+}
+
+/// A row group whose skip check starts to hold while read-ahead waits for its permits is
+/// not fetched once the permits arrive; read-ahead moves on to the next one.
+#[test]
+fn lookahead_rechecks_skip_after_waiting_for_permits() {
+    let (store, started) = observed_store();
+    let plans: Vec<RgPrefetchPlan> = (0..3_u64)
+        .map(|slot| RgPrefetchPlan {
+            file_key: "skip.parquet".to_owned(),
+            file_len: 1024 * 1024,
+            cols: vec![(0, slot * 10_000, 10_000)],
+            morsel_count: 1,
+            ..Default::default()
+        })
+        .collect();
+    // The byte budget fits one row group at a time.
+    let hub = MorselPrefetchHub::new_deferred(
+        store,
+        ObjectStoreScanOptions {
+            io_concurrency: 16,
+            prefetch_morsels: 16,
+            max_prefetch_bytes: 12_000,
+            ..Default::default()
+        },
+        plans,
+    );
+    let tickets: Vec<_> = (0..3).map(|slot| hub.new_ticket(slot)).collect();
+    let skip = Arc::new(AtomicBool::new(false));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let check: goose_vector::SplitSkipCheck = {
+        let (skip, checks) = (Arc::clone(&skip), Arc::clone(&checks));
+        Arc::new(move || {
+            checks.fetch_add(1, Ordering::AcqRel);
+            skip.load(Ordering::Acquire)
+        })
+    };
+    tickets[0].plan_speculation(vec![0, 1, 2], HashMap::from([(1, check)]));
+    tickets[0].arm();
+    let wait = Duration::from_secs(2);
+    assert_eq!(started.recv_timeout(wait).unwrap(), 0);
+    // Arming and the read-ahead task each tried slot 1 without permits; the task's third
+    // check passed, and it now waits for byte permits held by slot 0.
+    for waited in 0.. {
+        if checks.load(Ordering::Acquire) >= 3 {
+            break;
+        }
+        assert!(waited < 2_000, "read-ahead never reached slot 1");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    skip.store(true, Ordering::Release);
+    assert_eq!(tickets[0].get_chunks().unwrap()[&0].data().len(), 10_000);
+    tickets[0].release();
+    assert_eq!(started.recv_timeout(wait).unwrap(), 20_000);
+    assert!(started.try_recv().is_err());
+    // Past the three planned slots, and past each again where planning order revisits it.
+    let wait_end = (0..2_000).find(|_| {
+        let done = *hub.inner.next_speculative_slot.lock() == 6;
+        if !done {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        done
+    });
+    assert!(wait_end.is_some());
+    assert!(started.try_recv().is_err());
+}
+
+/// A read-ahead plan holds only the slots it lists, however many the hub has, and visits
+/// every other slot afterwards in planning order.
+#[test]
+fn speculative_plan_is_sized_by_its_planned_slots() {
+    let (store, _started) = observed_store();
+    let plans: Vec<RgPrefetchPlan> = (0..1_000_u64)
+        .map(|slot| RgPrefetchPlan {
+            file_key: "sparse.parquet".to_owned(),
+            file_len: 1_000,
+            cols: vec![(0, slot, 1)],
+            morsel_count: 1,
+            ..Default::default()
+        })
+        .collect();
+    let hub = MorselPrefetchHub::new_deferred(store, ObjectStoreScanOptions::default(), plans);
+    let tickets: Vec<_> = (0..1_000).map(|slot| hub.new_ticket(slot)).collect();
+    let never: goose_vector::SplitSkipCheck = Arc::new(|| false);
+    tickets[5].plan_speculation(vec![999, 5, 999, 2_000], HashMap::from([(5, never)]));
+    let inner = &hub.inner;
+    let plan = inner.speculative_plan.get().unwrap();
+    assert_eq!(plan.order, vec![999, 5]);
+    assert_eq!(plan.planned.len(), 2);
+    assert_eq!(plan.skip.len(), 1);
+    assert_eq!(inner.speculative_slot(0), Some(999));
+    assert_eq!(inner.speculative_slot(1), Some(5));
+    assert_eq!(inner.speculative_slot(2), Some(0));
+    assert_eq!(inner.speculative_slot(2 + 999), Some(999));
+    assert_eq!(inner.speculative_slot(2 + 1_000), None);
+    // Planned slots are read once, in the plan.
+    assert!(!inner.skips_speculatively(1, 5));
+    assert!(inner.skips_speculatively(2 + 5, 5));
+    assert!(!inner.skips_speculatively(2 + 6, 6));
+    // A later plan is ignored.
+    tickets[0].plan_speculation(vec![1], HashMap::new());
+    assert_eq!(inner.speculative_plan.get().unwrap().order, vec![999, 5]);
+}

@@ -181,6 +181,8 @@ pub use source::SinkRuntime;
 pub use source::SpillFileReader;
 pub use source::SpillFileWriter;
 pub use source::SpillRuntime;
+pub use source::SplitSkipCheck;
+pub use source::SplitSortBounds;
 pub use source::TableSource;
 pub use source::VariantLeaf;
 pub use source::WireChunkCompression;
