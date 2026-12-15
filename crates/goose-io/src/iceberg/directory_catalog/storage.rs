@@ -152,10 +152,11 @@ impl CatalogStorage {
             let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
             metadata::remote_metadata_names(&store, &format!("{dir}/"))?
         } else {
+            let dir = LocalPathPolicy::resolve_path(&crate::local_path_from_location(&dir)?)?;
             let policy = LocalPathPolicy::Confined {
-                roots: vec![PathBuf::from(&dir)],
+                roots: vec![dir.clone()],
             };
-            metadata::local_metadata_names(Path::new(&dir), &policy)?
+            metadata::local_metadata_names(&dir, &policy)?
         };
         Ok(names
             .iter()
@@ -179,7 +180,9 @@ impl CatalogStorage {
                     IoError::table_not_found("No Iceberg metadata in table directory").into()
                 });
         }
-        let dir = Path::new(root).join("metadata");
+        let dir = LocalPathPolicy::resolve_path(
+            &crate::local_path_from_location(root)?.join("metadata"),
+        )?;
         let policy = LocalPathPolicy::Confined {
             roots: vec![dir.clone()],
         };
