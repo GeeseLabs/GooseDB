@@ -1,0 +1,224 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Plan verification with function-registry typing, and the per-rule checks that debug
+//! builds run inside the optimizer.
+
+use std::sync::OnceLock;
+
+use goose_ir::ColumnId;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::IrError;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::Transformed;
+use goose_ir::UnaryOp;
+use goose_ir::map_expr_children_infallible;
+pub use goose_ir::verify::ExprTypeOracle;
+pub use goose_ir::verify::Phase;
+pub use goose_ir::verify::PlanVerifyError;
+pub use goose_ir::verify::VerifyErrorKind;
+pub use goose_ir::verify::VerifyReport;
+
+/// Types one operator, function, aggregate, CASE or cast node with the same rules the
+/// binder used, taking each non-literal child at its stored type.
+pub struct RegistryTypeOracle;
+
+fn is_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::UnaryExpr {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => matches!(expr.as_ref(), Expr::Literal(_)),
+        _ => false,
+    }
+}
+
+impl ExprTypeOracle for RegistryTypeOracle {
+    fn derive_type(&self, node: &Expr) -> Result<Option<DataType>, IrError> {
+        if !matches!(
+            node,
+            Expr::BinaryExpr { .. }
+                | Expr::UnaryExpr { .. }
+                | Expr::Cast { .. }
+                | Expr::TryCast { .. }
+                | Expr::Aggregate { .. }
+                | Expr::ScalarFunction { .. }
+                | Expr::Case { .. }
+                | Expr::Between { .. }
+                | Expr::InList { .. }
+                | Expr::IsNull(_)
+                | Expr::IsNotNull(_)
+        ) {
+            return Ok(None);
+        }
+        // Children are verified separately, so stand each one in by a column of its stored
+        // type. Literals stay in place because some signatures read their values, and equal
+        // children share a column because some signatures compare them.
+        let mut children: Vec<Expr> = Vec::new();
+        let mut fields = Vec::new();
+        let shallow = map_expr_children_infallible(node.clone(), |child| {
+            if is_literal(&child) {
+                return Transformed::no(child);
+            }
+            let slot = match children.iter().position(|seen| *seen == child) {
+                Some(slot) => slot,
+                None => {
+                    fields.push(Field::new(
+                        format!("\u{1}verify{}", fields.len()),
+                        child.get_type(),
+                        true,
+                    ));
+                    children.push(child);
+                    fields.len() - 1
+                }
+            };
+            let field = &fields[slot];
+            Transformed::yes(Expr::Column {
+                id: ColumnId::UNBOUND,
+                qualifier: None,
+                name: field.name.clone(),
+                data_type: field.data_type.clone(),
+            })
+        })
+        .data;
+        let checked = goose_function::type_check_expr(shallow, &Schema::new(fields))
+            .map_err(|error| IrError::type_mismatch(error.to_string()))?;
+        Ok(Some(checked.get_type()))
+    }
+}
+
+/// Verifies `plan` for `phase`, re-deriving every typed expression with the function registry.
+pub fn verify_plan(plan: &LogicalPlan, phase: Phase) -> Result<VerifyReport, PlanVerifyError> {
+    plan.verify_with(phase, &RegistryTypeOracle)
+}
+
+/// A rule defect that the debug-build checks tolerate until it is fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownViolation {
+    /// Name of the rule that introduces the violation.
+    pub rule: &'static str,
+    /// Part of the verification error, without column IDs.
+    pub error: &'static str,
+}
+
+static KNOWN_VIOLATIONS: OnceLock<&'static [KnownViolation]> = OnceLock::new();
+
+/// Registers the known rule defects of a test process. Debug builds then accept a plan
+/// that one of them breaks and skip the remaining checks of that optimization, whose
+/// later rules inherit the same inconsistency. Only the first registration takes effect.
+pub fn tolerate_known_violations(known: &'static [KnownViolation]) {
+    let _ = KNOWN_VIOLATIONS.set(known);
+}
+
+/// Debug builds verify the plan after every rule that changes it, so a broken rewrite is
+/// reported by name. An input that is not a valid bound plan, such as a hand-built test
+/// plan without types, cannot attribute a failure to a rule and is not checked further.
+/// Release builds compile every check away.
+#[derive(Debug, Clone)]
+pub(crate) struct RuleChecks {
+    #[cfg(debug_assertions)]
+    enabled: std::cell::Cell<bool>,
+}
+
+impl RuleChecks {
+    #[cfg(debug_assertions)]
+    pub(crate) fn for_input(plan: &LogicalPlan) -> Self {
+        Self {
+            enabled: std::cell::Cell::new(verify_plan(plan, Phase::Bound).is_ok()),
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    pub(crate) fn for_input(_: &LogicalPlan) -> Self {
+        Self {}
+    }
+
+    /// Plans observed before a rule runs, kept to report a failure.
+    #[cfg(debug_assertions)]
+    pub(crate) fn before(&self, plan: &LogicalPlan) -> Option<LogicalPlan> {
+        self.enabled.get().then(|| plan.clone())
+    }
+
+    #[cfg(not(debug_assertions))]
+    pub(crate) fn before(&self, _: &LogicalPlan) -> Option<LogicalPlan> {
+        None
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn after(
+        &self,
+        rule: &str,
+        before: Option<LogicalPlan>,
+        after: &LogicalPlan,
+        changed: bool,
+    ) -> Result<(), IrError> {
+        let Some(before) = before.filter(|_| changed) else {
+            return Ok(());
+        };
+        let Err(error) = verify_plan(after, Phase::Bound) else {
+            return Ok(());
+        };
+        let message = error.to_string();
+        let known = KNOWN_VIOLATIONS.get().copied().unwrap_or_default();
+        if known
+            .iter()
+            .any(|k| k.rule == rule && message.contains(k.error))
+        {
+            self.enabled.set(false);
+            return Ok(());
+        }
+        Err(IrError::invalid_plan(format!(
+            "Optimizer rule {rule} produced an invalid plan: {message}\n\
+             --- plan before {rule} ---\n{}\n--- plan after {rule} ---\n{}",
+            before.display_tree(),
+            after.display_tree()
+        )))
+    }
+
+    #[cfg(not(debug_assertions))]
+    pub(crate) fn after(
+        &self,
+        _: &str,
+        _: Option<LogicalPlan>,
+        _: &LogicalPlan,
+        _: bool,
+    ) -> Result<(), IrError> {
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn output(&self, plan: &LogicalPlan) -> Result<(), IrError> {
+        if !self.enabled.get() {
+            return Ok(());
+        }
+        verify_plan(plan, Phase::Optimized)
+            .map(|_| ())
+            .map_err(|error| {
+                IrError::invalid_plan(format!(
+                    "Optimizer output is not a valid optimized plan: {error}\n{}",
+                    plan.display_tree()
+                ))
+            })
+    }
+
+    #[cfg(not(debug_assertions))]
+    pub(crate) fn output(&self, _: &LogicalPlan) -> Result<(), IrError> {
+        Ok(())
+    }
+}

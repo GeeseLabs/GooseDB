@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "common/known_violations.rs"]
+mod known_violations;
 #[path = "common/sql_logic.rs"]
 mod sql_logic;
 
@@ -38,4 +40,51 @@ fn sqllogictest_local() {
 #[test]
 fn sqllogictest_parallel() {
     run_suites(ExecutionConfig::default().with_num_drivers(4), None);
+}
+
+/// Each tolerated defect still breaks verification after the named rule. Remove the entry
+/// from `known_violations.rs` and its query here once the rule is fixed.
+#[test]
+fn known_rule_violations_still_reproduce() {
+    use goose_optimizer::Optimizer;
+    use goose_optimizer::verify::Phase;
+    use goose_optimizer::verify::verify_plan;
+
+    known_violations::register();
+    let reproducers = [
+        "WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22)) \
+         SELECT a.id, (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g) \
+         FROM a ORDER BY a.id",
+        "SELECT ROUND(x,n) FROM (VALUES (123.45, -1), (125.00,-1)) t(x,n) ORDER BY x",
+        "WITH t(day,d) AS (VALUES ('year',DATE '2019-04-27')) \
+         SELECT DATE_ADD(\"day\",2,d)=DATE '2021-04-27' FROM t",
+    ];
+    assert_eq!(
+        known_violations::KNOWN_RULE_VIOLATIONS.len(),
+        reproducers.len()
+    );
+    let ctx = SessionContext::new();
+    for (known, sql) in known_violations::KNOWN_RULE_VIOLATIONS
+        .iter()
+        .zip(reproducers)
+    {
+        let bound = ctx.query_logical_plan(sql).unwrap();
+        verify_plan(&bound, Phase::Bound).unwrap();
+        let mut first = None;
+        Optimizer::new()
+            .optimize_with_observer((*bound).clone(), None, |_, rule, changed, plan| {
+                if changed
+                    && first.is_none()
+                    && let Err(error) = verify_plan(plan, Phase::Bound)
+                {
+                    first = Some((rule, error.to_string()));
+                }
+            })
+            .unwrap();
+        let (rule, error) = first.unwrap_or_else(|| panic!("{known:?} no longer reproduces"));
+        assert!(
+            rule == known.rule && error.contains(known.error),
+            "{known:?} became {rule}: {error}"
+        );
+    }
 }

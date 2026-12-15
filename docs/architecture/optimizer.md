@@ -47,6 +47,12 @@ The search is bounded: it keeps a limited frontier of candidate plans. It enumer
 
 After join ordering, the pass repeats the rewrites that depend on join order: pushdown, join reductions and projection pruning.
 
+## Plan verification
+
+`LogicalPlan::verify` checks the invariants a plan carries in its own nodes. Every column reference resolves against its input, every stored schema matches the schema its inputs and expressions produce (a stored field may be nullable where the derivation proves it is not, but not the reverse), predicates are Boolean, join keys are comparable, set inputs and `VALUES` rows match their schema, and each CTE reference names a definition that precedes it in an enclosing `WithCtes`. In the `Optimized` phase it also rejects expressions that only the binder may produce, such as subqueries and outer references. `goose_optimizer::verify::verify_plan` adds a type check of every operator, function, aggregate, `CASE` and cast against the function registry, including decimal precision and scale, and lists references that still resolve by name instead of by column ID.
+
+Debug builds verify the bound input, the plan after every rule application that reports a change, and the output of the complete pipeline in the `Optimized` phase. A failure is an internal error that names the rule and the failing node and shows the plan before and after the rule. A hand-built input that does not verify is optimized without these checks, and a test process can register rule defects it tolerates with `tolerate_known_violations`. Release builds do not run the checks.
+
 ## Statistics
 
 Row-count estimates come from shared code in `goose-ir::stats`, including cardinality and scan statistics. The optimizer and the [physical planner](physical-plan.md#cardinality-and-size) use the same derivation.
@@ -56,6 +62,7 @@ Iceberg tables can supply extra statistics to join ordering; see [Storage and fo
 ## Code entry points
 
 - `crates/goose-optimizer/src/lib.rs`: the two passes.
+- `crates/goose-ir/src/verify.rs` and `crates/goose-optimizer/src/verify.rs`: plan verification.
 - `crates/goose-optimizer/src/rules/`: rewrite rules; `join_reorder/` for join ordering; `subquery/` and `cte.rs` for subqueries and CTEs.
 - `crates/goose-ir/src/properties.rs`: logical properties.
 - `crates/goose-ir/src/stats/`: shared statistics.

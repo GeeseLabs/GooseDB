@@ -17,6 +17,7 @@
 
 pub mod cardinality;
 pub mod rules;
+pub mod verify;
 
 #[cfg(test)]
 mod test_utils;
@@ -36,6 +37,7 @@ use crate::rules::LimitPushdown;
 use crate::rules::PredicatePushdown;
 use crate::rules::ProjectionPruning;
 use crate::rules::RedundantElimination;
+use crate::verify::RuleChecks;
 
 pub trait OptimizerRule: Send + Sync {
     fn name(&self) -> &'static str;
@@ -62,6 +64,7 @@ pub struct PreRoutingPlan {
     pub plan: LogicalPlan,
     pub trace: Option<Vec<RuleTraceEntry>>,
     next_iteration: usize,
+    checks: RuleChecks,
 }
 
 fn record(
@@ -235,12 +238,12 @@ impl Optimizer {
         let mut observe = |iteration, name, changed, p: &LogicalPlan| {
             record(&mut trace, iteration, name, changed, p)
         };
-        let (plan, iteration) = self.normalize(plan, stats, &mut observe)?;
+        let (plan, iteration, checks) = self.normalize(plan, stats, &mut observe)?;
         let plan = self.finish(
             plan,
             self.topology,
             stats,
-            iteration,
+            (iteration, &checks),
             Some(&join_trace),
             &mut observe,
         )?;
@@ -261,7 +264,7 @@ impl Optimizer {
         trace: bool,
     ) -> Result<PreRoutingPlan, IrError> {
         let mut trace = trace.then(Vec::new);
-        let (plan, next_iteration) =
+        let (plan, next_iteration, checks) =
             self.normalize(plan, stats, &mut |iteration, name, changed, plan| {
                 if let Some(trace) = &mut trace {
                     record(trace, iteration, name, changed, plan);
@@ -271,6 +274,7 @@ impl Optimizer {
             plan,
             trace,
             next_iteration,
+            checks,
         })
     }
 
@@ -286,6 +290,7 @@ impl Optimizer {
             plan,
             mut trace,
             next_iteration,
+            checks,
         } = prepared;
         let pool = self.topology.map(|_| JoinReorder {
             workers,
@@ -298,7 +303,7 @@ impl Optimizer {
             plan,
             pool,
             stats,
-            next_iteration,
+            (next_iteration, &checks),
             join_trace.as_ref(),
             &mut |iteration, name, changed, plan| {
                 if let Some(trace) = &mut trace {
@@ -327,12 +332,12 @@ impl Optimizer {
         stats: Option<&dyn StatisticsProvider>,
         mut observe: impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<LogicalPlan, IrError> {
-        let (plan, next_iteration) = self.normalize(plan, stats, &mut observe)?;
+        let (plan, next_iteration, checks) = self.normalize(plan, stats, &mut observe)?;
         self.finish(
             plan,
             self.topology,
             stats,
-            next_iteration,
+            (next_iteration, &checks),
             None,
             &mut observe,
         )
@@ -342,7 +347,7 @@ impl Optimizer {
         &self,
         mut plan: LogicalPlan,
         rules: &[&dyn OptimizerRule],
-        iteration: usize,
+        (iteration, checks): (usize, &RuleChecks),
         stats: Option<&dyn StatisticsProvider>,
         observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<(LogicalPlan, bool), IrError> {
@@ -351,7 +356,9 @@ impl Optimizer {
             if self.skipped_rule == Some(rule.name()) {
                 continue;
             }
+            let before = checks.before(&plan);
             let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
+            checks.after(rule.name(), before, &next_plan, changed)?;
             observe(iteration, rule.name(), changed, &next_plan);
             plan = next_plan;
             any_changed |= changed;
@@ -364,15 +371,16 @@ impl Optimizer {
         mut plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
         observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
-    ) -> Result<(LogicalPlan, usize), IrError> {
+    ) -> Result<(LogicalPlan, usize, RuleChecks), IrError> {
+        let checks = RuleChecks::for_input(&plan);
         let norm: Vec<_> = self.normalize_rules.iter().map(|r| r.as_ref()).collect();
-        (plan, _) = self.apply_rules(plan, &norm, 0, stats, observe)?;
+        (plan, _) = self.apply_rules(plan, &norm, (0, &checks), stats, observe)?;
         let main: Vec<_> = self.rules.iter().map(|r| r.as_ref()).collect();
         let mut next_iter = 0usize;
         for iteration in 0..self.max_iterations {
             next_iter = iteration + 1;
             let (next_plan, any_changed) =
-                self.apply_rules(plan, &main, iteration, stats, observe)?;
+                self.apply_rules(plan, &main, (iteration, &checks), stats, observe)?;
             plan = next_plan;
             if !any_changed {
                 break;
@@ -387,11 +395,16 @@ impl Optimizer {
                 &rules::aggregate_membership::GroupedMembership,
                 &rules::intersect_inputs::IntersectInputs,
             ];
-            (plan, _) = self.apply_rules(plan, pre, next_iter, stats, observe)?;
-            (plan, _) =
-                self.apply_rules(plan, PRE_REORDER_LAYOUT_RULES, next_iter, stats, observe)?;
+            (plan, _) = self.apply_rules(plan, pre, (next_iter, &checks), stats, observe)?;
+            (plan, _) = self.apply_rules(
+                plan,
+                PRE_REORDER_LAYOUT_RULES,
+                (next_iter, &checks),
+                stats,
+                observe,
+            )?;
         }
-        Ok((plan, next_iter))
+        Ok((plan, next_iter, checks))
     }
 
     fn finish(
@@ -399,7 +412,7 @@ impl Optimizer {
         mut plan: LogicalPlan,
         pool: Option<JoinReorder>,
         stats: Option<&dyn StatisticsProvider>,
-        next_iter: usize,
+        (next_iter, checks): (usize, &RuleChecks),
         join_trace: Option<&std::cell::RefCell<JoinTrace>>,
         observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<LogicalPlan, IrError> {
@@ -416,7 +429,9 @@ impl Optimizer {
         }
         if let Some(rule) = pool {
             if self.skipped_rule != Some(JoinReorder::NAME) {
+                let before = checks.before(&plan);
                 let (next, changed) = rule.search(plan, stats, join_trace)?;
+                checks.after(JoinReorder::NAME, before, &next, changed)?;
                 observe(next_iter, JoinReorder::NAME, changed, &next);
                 plan = next;
                 // Reordering exposes new join inputs for predicate and aggregate
@@ -428,12 +443,23 @@ impl Optimizer {
                         &rules::existential::ExistentialSelfJoin,
                         &PredicatePushdown,
                     ];
-                    (plan, _) = self.apply_rules(plan, dependent, next_iter + 1, stats, observe)?;
+                    (plan, _) =
+                        self.apply_rules(plan, dependent, (next_iter + 1, checks), stats, observe)?;
                 }
             }
             // Lift shared inner-join subplans after JoinReorder has placed selective
             // dimensions at the bottom of each branch.
-            (plan, _) = self.apply_rules(plan, POST_LAYOUT_RULES, next_iter + 1, stats, observe)?;
+            (plan, _) = self.apply_rules(
+                plan,
+                POST_LAYOUT_RULES,
+                (next_iter + 1, checks),
+                stats,
+                observe,
+            )?;
+        }
+        // Only the complete pipeline promises a plan that physical planning accepts.
+        if pool.is_some() && self.skipped_rule.is_none() {
+            checks.output(&plan)?;
         }
         Ok(plan)
     }
@@ -446,7 +472,7 @@ mod tests;
 fn assert_converges(plan: &LogicalPlan) {
     let opt = Optimizer::new();
     let mut changed = [false; 8];
-    let (_, rounds) = opt
+    let (_, rounds, _) = opt
         .normalize(plan.clone(), None, &mut |round, _, did_change, _| {
             if let Some(flag) = changed.get_mut(round) {
                 *flag |= did_change;

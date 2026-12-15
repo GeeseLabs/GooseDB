@@ -66,7 +66,7 @@ use crate::rows::collect_rows;
 use crate::rows::rows_from_columns;
 use crate::sql_fixture::SqlFixture;
 
-struct RealStatsCatalog {
+pub(crate) struct RealStatsCatalog {
     sources: HashMap<String, Arc<dyn TableSource>>,
 }
 
@@ -247,7 +247,7 @@ impl StatisticsProvider for RealStatsCatalog {
 }
 
 impl RealStatsCatalog {
-    fn load(json: &str, expected_tables: usize) -> Self {
+    pub(crate) fn load(json: &str, expected_tables: usize) -> Self {
         let fixture = parse_json(json).unwrap();
         let tables = fixture
             .as_ref()

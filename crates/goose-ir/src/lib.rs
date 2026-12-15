@@ -82,6 +82,7 @@ pub mod tree;
 pub mod types;
 pub mod untyped_expr;
 pub mod variant;
+pub mod verify;
 
 mod window;
 pub use error::ErrorCategory;
