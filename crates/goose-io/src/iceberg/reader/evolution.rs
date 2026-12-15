@@ -61,18 +61,47 @@ pub(crate) enum FileColumnSource {
     },
 }
 
+fn parquet_type_has_id(ty: &parquet::schema::types::Type) -> bool {
+    if ty.get_basic_info().has_id() {
+        return true;
+    }
+    ty.is_group()
+        && ty
+            .get_fields()
+            .iter()
+            .any(|child| parquet_type_has_id(child))
+}
+
+fn parquet_root_matches(
+    root: &parquet::schema::types::Type,
+    root_idx: usize,
+    any_has_id: bool,
+    ice_field: &IcebergField,
+    name_mapping: Option<&HashMap<String, i32>>,
+) -> bool {
+    let info = root.get_basic_info();
+    if any_has_id {
+        info.has_id() && info.id() == ice_field.id
+    } else if let Some(map) = name_mapping {
+        map.get(root.name()) == Some(&ice_field.id)
+    } else {
+        i32::try_from(root_idx + 1).ok() == Some(ice_field.id)
+    }
+}
+
 pub(super) fn find_parquet_col(
     cols: &[Arc<ColumnDescriptor>],
     field_id: i32,
     name: &str,
 ) -> Option<usize> {
+    let any_has_id = cols.iter().any(|c| c.self_type().get_basic_info().has_id());
     cols.iter().position(|c| {
         if c.path().parts().len() != 1 {
             return false;
         }
         let info = c.self_type().get_basic_info();
-        if info.has_id() {
-            info.id() == field_id
+        if any_has_id {
+            info.has_id() && info.id() == field_id
         } else {
             c.name() == name
         }
@@ -80,23 +109,23 @@ pub(super) fn find_parquet_col(
 }
 
 pub(super) fn match_parquet_column(
-    pq_cols: &[Arc<ColumnDescriptor>],
-    any_has_id: bool,
+    meta: &ParquetMetaData,
     ice_field: &IcebergField,
-    name_mapping: &HashMap<String, i32>,
+    name_mapping: Option<&HashMap<String, i32>>,
 ) -> Option<usize> {
-    pq_cols.iter().position(|col| {
-        if col.path().parts().len() != 1 {
-            return false;
+    let roots = meta
+        .file_metadata()
+        .schema_descr()
+        .root_schema()
+        .get_fields();
+    let ranges = crate::parquet_variant::root_leaf_ranges(meta);
+    let any_has_id = roots.iter().any(|root| parquet_type_has_id(root));
+    roots.iter().enumerate().find_map(|(root_idx, root)| {
+        if root.is_group() {
+            return None;
         }
-        let info = col.self_type().get_basic_info();
-        if info.has_id() {
-            info.id() == ice_field.id
-        } else if !name_mapping.is_empty() {
-            name_mapping.get(col.name()) == Some(&ice_field.id)
-        } else {
-            !any_has_id && col.name() == ice_field.name
-        }
+        parquet_root_matches(root, root_idx, any_has_id, ice_field, name_mapping)
+            .then(|| ranges[root_idx].start)
     })
 }
 
@@ -123,7 +152,7 @@ pub(super) fn build_file_column_mapping(
     meta: &ParquetMetaData,
     table_schema: &Schema,
     ice_fields: &[IcebergField],
-    name_mapping: &HashMap<String, i32>,
+    name_mapping: Option<&HashMap<String, i32>>,
     df: &DataFileEntry,
     part_spec: Option<&PartitionSpec>,
     lineage: (Option<i64>, i64),
@@ -135,10 +164,7 @@ pub(super) fn build_file_column_mapping(
         .root_schema()
         .get_fields();
     let ranges = crate::parquet_variant::root_leaf_ranges(meta);
-    let any_has_id = roots.iter().any(|root| root.get_basic_info().has_id())
-        || pq_cols
-            .iter()
-            .any(|c| c.self_type().get_basic_info().has_id());
+    let any_has_id = roots.iter().any(|root| parquet_type_has_id(root));
 
     let mut mapping = Vec::with_capacity(table_schema.len());
     let mut is_identity = pq_cols.len() == table_schema.len();
@@ -166,18 +192,9 @@ pub(super) fn build_file_column_mapping(
             is_identity = false;
             continue;
         }
-        if let Some((index, _)) = roots.iter().enumerate().find(|(_, root)| {
-            if !root.is_group() {
-                return false;
-            }
-            let info = root.get_basic_info();
-            if info.has_id() {
-                info.id() == ice_field.id
-            } else if !name_mapping.is_empty() {
-                name_mapping.get(root.name()) == Some(&ice_field.id)
-            } else {
-                !any_has_id && root.name() == ice_field.name
-            }
+        if let Some((index, _)) = roots.iter().enumerate().find(|(root_idx, root)| {
+            root.is_group()
+                && parquet_root_matches(root, *root_idx, any_has_id, ice_field, name_mapping)
         }) {
             validate_iceberg_type_compat(&DataType::Variant, &field.data_type, &field.name)?;
             mapping.push(FileColumnSource::Nested {
@@ -187,9 +204,13 @@ pub(super) fn build_file_column_mapping(
             is_identity = false;
             continue;
         }
-        if let Some(file_col_idx) =
-            match_parquet_column(pq_cols, any_has_id, ice_field, name_mapping)
-        {
+        if let Some(file_col_idx) = roots.iter().enumerate().find_map(|(root_idx, root)| {
+            if root.is_group() {
+                return None;
+            }
+            parquet_root_matches(root, root_idx, any_has_id, ice_field, name_mapping)
+                .then(|| ranges[root_idx].start)
+        }) {
             let file_dt = map_parquet_type(&pq_cols[file_col_idx])?;
             validate_iceberg_type_compat(&file_dt, &field.data_type, &field.name)?;
             if file_dt == field.data_type {
@@ -228,7 +249,7 @@ pub(super) fn build_goose_column_mapping(
     file_ids: Option<&[u32]>,
     table_schema: &Schema,
     ice_fields: &[IcebergField],
-    name_mapping: &HashMap<String, i32>,
+    name_mapping: Option<&HashMap<String, i32>>,
     df: &DataFileEntry,
     part_spec: Option<&PartitionSpec>,
     lineage: (Option<i64>, i64),
@@ -259,13 +280,16 @@ pub(super) fn build_goose_column_mapping(
         }
         let file_col_idx = if file_ids.is_some() {
             by_id(ice_field.id)
-        } else if !name_mapping.is_empty() {
+        } else if let Some(map) = name_mapping {
             file_schema
                 .fields
                 .iter()
-                .position(|f| name_mapping.get(&f.name) == Some(&ice_field.id))
+                .position(|f| map.get(&f.name) == Some(&ice_field.id))
         } else {
-            file_schema.index_of(&ice_field.name)
+            usize::try_from(ice_field.id)
+                .ok()
+                .and_then(|id| id.checked_sub(1))
+                .filter(|&idx| idx < file_schema.len())
         };
         let Some(file_col_idx) = file_col_idx else {
             is_identity = false;

@@ -474,7 +474,8 @@ pub(crate) struct IcebergStageScan {
     pub(crate) next_row_id: Option<i64>,
     pub(crate) ice_fields: Vec<IcebergField>,
     pub(crate) all_schemas: Vec<IcebergSchema>,
-    pub(crate) name_mapping: Vec<(String, i32)>,
+    #[serde(default)]
+    pub(crate) name_mapping: Option<Vec<(String, i32)>>,
     pub(crate) default_spec_id: i32,
     pub(crate) partition_specs: Vec<(i32, PartitionSpec)>,
     pub(crate) surviving_data: Vec<IcebergStageDataEntry>,

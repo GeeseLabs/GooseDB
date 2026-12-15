@@ -464,7 +464,7 @@ impl IcebergTableSource {
             file.field_ids.as_deref(),
             &target_schema,
             &target_fields,
-            &self.name_mapping,
+            self.name_mapping.as_deref(),
             df,
             self.partition_specs.get(&tracked.spec_id),
             lineage,

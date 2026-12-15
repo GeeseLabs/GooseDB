@@ -40,7 +40,7 @@ pub(crate) struct ArrowScanCache {
 #[derive(Debug)]
 struct EvolvedField {
     logical: crate::iceberg::metadata::IcebergField,
-    names: Arc<std::collections::HashMap<String, i32>>,
+    names: Option<Arc<std::collections::HashMap<String, i32>>>,
     leaf_start: usize,
 }
 
@@ -51,15 +51,15 @@ impl ArrowScanCache {
         root: usize,
         leaf_start: usize,
         selected: &crate::iceberg::metadata::IcebergField,
-        names: &Arc<std::collections::HashMap<String, i32>>,
+        names: Option<&Arc<std::collections::HashMap<String, i32>>>,
     ) -> exn::Result<Vec<usize>, IoError> {
         let schema = self.inner.schema(metadata)?;
         let field = EvolvedField {
             logical: selected.clone(),
-            names: Arc::clone(names),
+            names: names.map(Arc::clone),
             leaf_start,
         };
-        let (layout, leaves) = field.plan(schema.field(root))?;
+        let (layout, leaves) = field.plan(&schema, root)?;
         self.inner.set_projection(root, layout, leaves.clone());
         self.iceberg_fields.insert(root, Arc::new(field));
         Ok(leaves)
@@ -77,7 +77,13 @@ impl ArrowScanCache {
             let paths = paths.iter().map(Vec::as_slice).collect::<Vec<_>>();
             iceberg_evolution::project_struct(&mut field.field_type, &paths);
             cache
-                .select_iceberg_children(meta, *root, source.leaf_start, &field, &source.names)
+                .select_iceberg_children(
+                    meta,
+                    *root,
+                    source.leaf_start,
+                    &field,
+                    source.names.as_ref(),
+                )
                 .ok()?;
         }
         Some(cache)
@@ -343,7 +349,7 @@ mod tests {
             .collect();
         let mut cache = ArrowScanCache::default();
         let full = cache
-            .select_iceberg_children(meta, 1, 1, &field, &Arc::new(names))
+            .select_iceberg_children(meta, 1, 1, &field, Some(&Arc::new(names)))
             .unwrap();
         assert_eq!(full, [1, 2]);
         let projected = cache

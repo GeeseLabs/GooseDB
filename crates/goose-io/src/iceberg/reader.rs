@@ -190,7 +190,7 @@ pub struct IcebergTableSource {
     ice_fields: Vec<IcebergField>,
     all_schemas: Vec<IcebergSchema>,
     id_to_col_idx: HashMap<i32, usize>,
-    name_mapping: Arc<HashMap<String, i32>>,
+    name_mapping: Option<Arc<HashMap<String, i32>>>,
     default_spec_id: i32,
     partition_specs: HashMap<i32, PartitionSpec>,
     manifest_list: Vec<ManifestListEntry>,
@@ -275,7 +275,9 @@ impl IcebergTableSource {
         for (idx, f) in scan.ice_fields.iter().enumerate() {
             id_to_col_idx.insert(f.id, idx);
         }
-        let name_mapping: HashMap<String, i32> = scan.name_mapping.into_iter().collect();
+        let name_mapping: Option<Arc<HashMap<String, i32>>> = scan
+            .name_mapping
+            .map(|entries| Arc::new(entries.into_iter().collect()));
         let partition_specs: HashMap<i32, PartitionSpec> =
             scan.partition_specs.into_iter().collect();
 
@@ -431,7 +433,7 @@ impl IcebergTableSource {
             ice_fields: scan.ice_fields,
             all_schemas: scan.all_schemas,
             id_to_col_idx,
-            name_mapping: Arc::new(name_mapping),
+            name_mapping,
             default_spec_id: scan.default_spec_id,
             partition_specs,
             manifest_list,
@@ -816,7 +818,7 @@ impl IcebergTableSource {
             ice_fields,
             all_schemas: metadata.schemas,
             id_to_col_idx,
-            name_mapping: Arc::new(name_mapping),
+            name_mapping: name_mapping.map(Arc::new),
             default_spec_id,
             partition_specs,
             manifest_list,
@@ -1841,12 +1843,12 @@ impl TableSource for IcebergTableSource {
             }
         }
 
-        let mut name_mapping: Vec<(String, i32)> = self
-            .name_mapping
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
-        name_mapping.sort_by(|a, b| a.0.cmp(&b.0));
+        let name_mapping = self.name_mapping.as_ref().map(|map| {
+            let mut entries: Vec<(String, i32)> =
+                map.iter().map(|(k, &v)| (k.clone(), v)).collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        });
 
         let mut partition_specs: Vec<(i32, PartitionSpec)> = self
             .partition_specs
@@ -2027,7 +2029,7 @@ impl TableSource for IcebergTableSource {
                 meta,
                 &projected,
                 ice_field,
-                &self.name_mapping,
+                self.name_mapping.as_deref(),
                 &tracked.file,
                 self.partition_specs.get(&tracked.spec_id),
                 origin.lineage,

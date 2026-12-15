@@ -323,7 +323,7 @@ impl IcebergTableSource {
                 meta,
                 &target_schema,
                 &target_fields,
-                &self.name_mapping,
+                self.name_mapping.as_deref(),
                 df,
                 part_spec,
                 lineage,
@@ -373,7 +373,7 @@ impl IcebergTableSource {
                             *root,
                             first,
                             field,
-                            &self.name_mapping,
+                            self.name_mapping.as_ref(),
                         )?;
                     }
                 }

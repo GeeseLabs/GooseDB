@@ -1184,26 +1184,18 @@ impl IcebergTableSource {
         get_rg: impl Fn(usize) -> exn::Result<Box<dyn RowGroupReader + 'a>, IoError>,
     ) -> exn::Result<EqualityDeleteSet, IoError> {
         let pq_cols = meta.file_metadata().schema_descr().columns();
-        let any_has_id = pq_cols
-            .iter()
-            .any(|c| c.self_type().get_basic_info().has_id());
 
         let mut col_bindings: Vec<(usize, DataType, DataType)> =
             Vec::with_capacity(equality_ids.len());
         for &eq_id in equality_ids {
             let (ice_field, target_dt) = self.resolve_iceberg_field_by_id(eq_id)?;
-            let file_col_idx = match_parquet_column(
-                pq_cols,
-                any_has_id,
-                &ice_field,
-                &self.name_mapping,
-            )
-            .ok_or_else(|| {
-                IoError::internal(format!(
-                    "Equality delete file '{del_key}' missing column '{}' (field_id={eq_id})",
-                    ice_field.name
-                ))
-            })?;
+            let file_col_idx = match_parquet_column(meta, &ice_field, self.name_mapping.as_deref())
+                .ok_or_else(|| {
+                    IoError::internal(format!(
+                        "Equality delete file '{del_key}' missing column '{}' (field_id={eq_id})",
+                        ice_field.name
+                    ))
+                })?;
             let file_dt = map_parquet_type(&pq_cols[file_col_idx])?;
             validate_iceberg_type_compat(&file_dt, &target_dt, &ice_field.name)?;
             col_bindings.push((file_col_idx, file_dt, target_dt));
