@@ -292,10 +292,14 @@ impl ExtendedAgg {
                 self.overflow = disc.allocated() > MAX_VALUE_BYTES;
             }
             State::Ordered(slot) => {
+                #[cfg(test)]
+                super::filtered::arg_stats::record(|s| s.scalar_at += 1);
                 let Some(order) = extra.map(|v| v.scalar_at(row)).filter(|v| !v.is_null()) else {
                     return;
                 };
                 if wins(self.func, slot, &order) {
+                    #[cfg(test)]
+                    super::filtered::arg_stats::record(|s| s.scalar_at += 1);
                     let value = value.scalar_at(row);
                     if !value.is_null() {
                         *slot = Some((value, order));
@@ -335,6 +339,25 @@ impl ExtendedAgg {
                 extra.map(|v| v.scalar_at(row)).as_ref(),
             ),
         }
+    }
+
+    /// The ordering key of the current ARG_MIN / ARG_MAX winner: `Some(None)`
+    /// before any row qualifies, and None for every other aggregate.
+    pub(super) fn arg_order(&self) -> Option<Option<&ScalarValue>> {
+        match &self.state {
+            State::Ordered(slot) => Some(slot.as_ref().map(|(_, order)| order)),
+            _ => None,
+        }
+    }
+
+    /// Replaces the ARG_MIN / ARG_MAX winner. The caller has checked that the
+    /// payload and key are non-NULL and that the key strictly beats the current one.
+    pub(super) fn set_arg_winner(&mut self, value: ScalarValue, order: ScalarValue) {
+        debug_assert!(!value.is_null() && !order.is_null());
+        let State::Ordered(slot) = &mut self.state else {
+            unreachable!("ARG_MIN and ARG_MAX keep an ordered state")
+        };
+        *slot = Some((value, order));
     }
 
     pub(super) fn add(&mut self, value: &ScalarValue, extra: Option<&ScalarValue>) {

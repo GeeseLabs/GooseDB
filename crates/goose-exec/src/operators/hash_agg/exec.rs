@@ -374,7 +374,11 @@ pub(super) fn should_use_radix_scatter_with_threshold(
 
 enum IngestValues {
     Final(Vec<Arc<Vector>>),
-    Raw(Vec<filtered::Argument>),
+    Raw {
+        args: Vec<filtered::Argument>,
+        /// Whether ARG_MIN / ARG_MAX may allocate their reserved ranking scratch.
+        rank_args: bool,
+    },
 }
 
 impl IngestValues {
@@ -386,8 +390,8 @@ impl IngestValues {
     ) -> exn::Result<(), ExecError> {
         match self {
             Self::Final(partials) => accs.merge_partials(gids, rows, partials),
-            Self::Raw(args) => {
-                filtered::update(accs, gids.len(), Some(gids), rows, args);
+            Self::Raw { args, rank_args } => {
+                filtered::update_with(accs, gids.len(), Some(gids), rows, args, *rank_args);
                 Ok(())
             }
         }
@@ -1600,10 +1604,10 @@ impl HashAggExec {
         let DriverAggState::Radix(stage) = state else {
             unreachable!()
         };
-        let raw = matches!(&values_in, IngestValues::Raw(_));
+        let raw = matches!(&values_in, IngestValues::Raw { .. });
         let arg_vecs: Vec<Option<Arc<Vector>>> = match values_in {
             IngestValues::Final(partials) => partials.into_iter().map(Some).collect(),
-            IngestValues::Raw(args) => args
+            IngestValues::Raw { args, .. } => args
                 .into_iter()
                 .map(|a| match a {
                     filtered::Argument::Ordinary(v) => v,
@@ -2295,15 +2299,15 @@ impl HashAggExec {
         let scratch_per_row = usize::from(sparse.is_some()) * size_of::<usize>()
             + usize::from(final_stage && matches!(state, DriverAggState::Global { .. }))
                 * size_of::<u32>();
-        let scratch = active_n.saturating_mul(scratch_per_row);
+        let row_scratch = active_n.saturating_mul(scratch_per_row);
         let mut transient = if let Some(credit) = credit {
             let mut reserved = MemoryReservation::new(credit.pool().cloned(), "HashAggRowIndices");
-            reserved.take_charge(credit, scratch)?;
+            reserved.take_charge(credit, row_scratch)?;
             reserved
         } else {
             MemoryReservation::new(self.memory_pool.clone(), "HashAggRowIndices")
         };
-        if let Err(error) = transient.try_resize(scratch) {
+        if let Err(error) = transient.try_resize(row_scratch) {
             if batch.num_rows <= 1 {
                 return Err(error);
             }
@@ -2324,6 +2328,18 @@ impl HashAggExec {
             }
             return Ok(());
         }
+        // ARG_MIN / ARG_MAX ranking scratch is optional: when the pool refuses
+        // it, they update row at a time without any scratch, and only retained
+        // state growth can ask the caller to spill.
+        let grouped = !matches!(state, DriverAggState::Global { .. });
+        let rank_args = final_stage
+            || transient
+                .try_grow(filtered::arg_scratch_bytes(
+                    &self.agg_specs,
+                    active_n,
+                    grouped,
+                ))
+                .is_ok();
         let mut active_indices = Vec::new();
         if let Some(selected) = sparse {
             active_indices.reserve_exact(active_n);
@@ -2381,12 +2397,13 @@ impl HashAggExec {
                             true,
                         )?;
                         *rows_seen += active_n;
-                        filtered::update(
+                        filtered::update_with(
                             &mut table.accs,
                             active_n,
                             Some(gids_buf),
                             &active_indices,
                             &args,
+                            rank_args,
                         );
                         return Ok(());
                     }
@@ -2408,21 +2425,24 @@ impl HashAggExec {
                     .collect(),
             )
         } else {
-            IngestValues::Raw(filtered::arguments_for_execution(
-                &self.agg_specs,
-                batch,
-                self.prepared_args.as_ref().filter(|_| match state {
-                    DriverAggState::Global { accs, .. } => {
-                        super::shifted_sum::has_headroom(accs, active_n)
-                    }
-                    DriverAggState::Radix(stage) if stage.pre_agg.is_none() => false,
-                    _ => true,
-                }),
-                !raw_radix,
-            )?)
+            IngestValues::Raw {
+                args: filtered::arguments_for_execution(
+                    &self.agg_specs,
+                    batch,
+                    self.prepared_args.as_ref().filter(|_| match state {
+                        DriverAggState::Global { accs, .. } => {
+                            super::shifted_sum::has_headroom(accs, active_n)
+                        }
+                        DriverAggState::Radix(stage) if stage.pre_agg.is_none() => false,
+                        _ => true,
+                    }),
+                    !raw_radix,
+                )?,
+                rank_args,
+            }
         };
         let mut active_n = active_n;
-        if let ([key], IngestValues::Raw(args)) = (key_vecs, &values_in)
+        if let ([key], IngestValues::Raw { args, .. }) = (key_vecs, &values_in)
             && sparse.is_none()
             && super::runs::fold_majority(state, key, args, &mut active_indices, &mut transient)
                 .is_some()
@@ -2444,8 +2464,15 @@ impl HashAggExec {
                     IngestValues::Final(partials) => {
                         accs.merge_partials(&vec![0; active_count], &active_indices, partials)?;
                     }
-                    IngestValues::Raw(args) => {
-                        filtered::update(accs, active_count, None, &active_indices, args);
+                    IngestValues::Raw { args, rank_args } => {
+                        filtered::update_with(
+                            accs,
+                            active_count,
+                            None,
+                            &active_indices,
+                            args,
+                            *rank_args,
+                        );
                     }
                 }
             }

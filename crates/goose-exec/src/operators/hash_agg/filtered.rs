@@ -14,6 +14,8 @@
 
 //! Keep source row numbers through group lookup. A filtered argument can then
 //! update ordinary typed accumulators without scattering CASE results into a vector.
+use std::ops::Range;
+
 use goose_ir::hash::TableMap;
 use goose_vector::SelectivityVector;
 
@@ -1256,90 +1258,736 @@ fn reduce_bools(values: &Bitmap, nulls: Option<&Bitmap>, and: bool) -> Option<bo
     seen.then_some(and)
 }
 
-// Bound temporary storage independently of the total number of groups.
-const MAX_BATCH_GROUPS: usize = 64;
+/// Work done by ARG_MIN / ARG_MAX updates on the current thread. Tests read
+/// these counts to check that losing rows never materialize scalars.
+#[cfg(test)]
+pub(super) mod arg_stats {
+    use std::cell::Cell;
 
-/// Borrow the ordering keys and keep only the winning (row, key index) for
-/// each group. Dictionary keys can have a different index from the input row.
-fn extreme_rows(
-    payload: &Value,
-    order: &Vector,
-    min: bool,
-    gids: Option<&[u32]>,
-    winners: &mut [Option<(usize, usize)>],
-) {
-    use goose_ir::types::OrderedF32;
-    use goose_ir::types::OrderedF64;
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(in crate::operators::hash_agg) struct ArgStats {
+        /// Candidate rows ranked by borrowed typed ordering keys.
+        pub ranked_rows: u64,
+        /// Batch scans of an ordering key.
+        pub scans: u64,
+        /// Accumulators that reused another accumulator's batch scan.
+        pub shared_scans: u64,
+        /// Group states replaced by a strictly better row.
+        pub updates: u64,
+        /// `Value::scalar_at` calls while updating ARG_MIN / ARG_MAX.
+        pub scalar_at: u64,
+        /// Ordering keys materialized as scalars.
+        pub key_scalars: u64,
+        /// Probe steps spent mapping group IDs to window-local groups.
+        pub probes: u64,
+        /// Windows whose colliding group IDs fell back to row-at-a-time updates.
+        pub probe_fallbacks: u64,
+        /// Candidate rows offered to their group's state one at a time.
+        pub unranked_rows: u64,
+        /// The most ranking scratch one batch update allocated, in bytes.
+        pub scratch_bytes: u64,
+    }
 
-    fn pick<T: Ord>(
-        rows: impl Iterator<Item = (usize, usize)>,
-        min: bool,
-        gids: Option<&[u32]>,
-        winners: &mut [Option<(usize, usize)>],
-        key: impl Fn(usize) -> T,
-    ) {
-        // Strict comparisons keep the first row on ties in both directions.
-        let wins = |next: &T, best: &T| if min { next < best } else { next > best };
-        if let Some(gids) = gids {
-            for (row, index) in rows {
-                let slot = &mut winners[gids[row] as usize];
-                if slot.is_none_or(|(_, prev)| wins(&key(index), &key(prev))) {
-                    *slot = Some((row, index));
-                }
-            }
+    thread_local! {
+        static STATS: Cell<ArgStats> = Cell::new(ArgStats::default());
+    }
+
+    pub(in crate::operators::hash_agg) fn record(update: impl FnOnce(&mut ArgStats)) {
+        STATS.with(|stats| {
+            let mut next = stats.get();
+            update(&mut next);
+            stats.set(next);
+        });
+    }
+
+    pub(in crate::operators::hash_agg) fn take() -> ArgStats {
+        STATS.with(Cell::take)
+    }
+}
+
+/// Rows ranked per window. Every ARG_MIN / ARG_MAX scratch buffer holds at most
+/// one entry per window row, so the scratch has a fixed bound for any batch size
+/// and any number of groups. Callers reserve [`arg_scratch_bytes`] for it.
+pub(super) const ARG_WINDOW: usize = 1024;
+
+/// Probe steps a window may spend mapping its group IDs before it falls back
+/// to row-at-a-time updates. Half-full linear probing averages under two steps.
+pub(super) const ARG_PROBE_BUDGET: usize = 8;
+
+/// Whether [`update_with`] ranks `spec` with typed keys when it may allocate
+/// ranking scratch.
+fn ranks(spec: &AggSpec) -> bool {
+    matches!(spec.func, AggFunc::ArgMin | AggFunc::ArgMax) && !spec.distinct
+}
+
+/// The bytes [`update_with`] allocates to rank the ARG_MIN / ARG_MAX
+/// accumulators among `specs` over `rows` input rows: one entry per ranked
+/// accumulator, plus the window buffers of [`BatchGroups`] and one winner per
+/// window row when `grouped`. A global aggregate keeps its single winner on the
+/// stack. Callers that cannot reserve these bytes pass `rank_args = false`,
+/// which updates the same accumulators row at a time without any scratch.
+pub(super) fn arg_scratch_bytes(specs: &[AggSpec], rows: usize, grouped: bool) -> usize {
+    let count = specs.iter().filter(|s| ranks(s)).count();
+    if count == 0 || rows == 0 {
+        return 0;
+    }
+    let inputs = count * size_of::<ArgInput<'static>>();
+    if !grouped {
+        return inputs;
+    }
+    let window = rows.min(ARG_WINDOW);
+    inputs + BatchGroups::bytes(window) + window * size_of::<Option<(usize, usize)>>()
+}
+
+/// Input positions of one batch and the table group of each.
+#[derive(Clone, Copy)]
+struct BatchRows<'a> {
+    n: usize,
+    gids: Option<&'a [u32]>,
+    rows: &'a [usize],
+}
+
+impl BatchRows<'_> {
+    fn row(&self, position: usize) -> usize {
+        if self.rows.is_empty() {
+            position
         } else {
-            winners[0] = rows
-                .map(|pair| (pair, key(pair.1)))
-                .reduce(|best, next| if wins(&next.1, &best.1) { next } else { best })
-                .map(|(pair, _)| pair);
+            self.rows[position]
         }
     }
 
-    let mut base = order;
-    while let Vector::Dictionary(dict) = base {
-        base = &dict.values;
+    fn group(&self, position: usize) -> usize {
+        self.gids.map_or(0, |gids| gids[position] as usize)
     }
-    let nullable = match payload {
-        Value::Literal(v) if v.is_null() => return,
-        Value::Column(v) if v.may_have_nulls() => Some(v),
-        Value::Column(_) | Value::Literal(_) => None,
-        Value::Compact { .. } => unreachable!("unfiltered input"),
-    };
-    let rows = (0..order.len()).filter(|&i| nullable.is_none_or(|v| !v.is_null(i)));
-    let Vector::Flat(keys) = base else {
-        // All valid rows reference the same constant.
-        for row in rows.filter(|&i| !order.is_null(i)) {
-            let group = gids.map_or(0, |g| g[row] as usize);
-            winners[group].get_or_insert((row, 0));
-            if gids.is_none() {
+}
+
+/// Dense window-local indexes of the groups one window touches. The buffers
+/// are sized once per batch for its largest window and reused by every window.
+struct BatchGroups {
+    /// Open-addressing slots holding window-local groups; u32::MAX when empty.
+    probe: Vec<u32>,
+    /// Window-local group of each window position.
+    local: Vec<u32>,
+    /// Table group of each window-local group, unless indexed directly.
+    groups: Vec<u32>,
+    /// A table with no more groups than the window indexes them directly.
+    direct: bool,
+    /// The number of window-local groups.
+    width: usize,
+}
+
+impl BatchGroups {
+    /// Probe slots for a window of `rows` rows, at load factor <= 1/2.
+    fn slots(rows: usize) -> usize {
+        (rows * 2).next_power_of_two().max(2)
+    }
+
+    /// The bytes [`Self::with_window`] allocates.
+    fn bytes(window: usize) -> usize {
+        (Self::slots(window) + 2 * window) * size_of::<u32>()
+    }
+
+    fn with_window(window: usize) -> Self {
+        Self {
+            probe: Vec::with_capacity(Self::slots(window)),
+            local: Vec::with_capacity(window),
+            groups: Vec::with_capacity(window),
+            direct: true,
+            width: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn allocated(&self) -> usize {
+        (self.probe.capacity() + self.local.capacity() + self.groups.capacity()) * size_of::<u32>()
+    }
+
+    /// The table group of window-local group `local`.
+    fn group(&self, local: usize) -> usize {
+        if self.direct {
+            local
+        } else {
+            self.groups[local] as usize
+        }
+    }
+
+    /// Maps the group IDs of one window in first-seen order. Returns false
+    /// when colliding IDs exhaust the probe budget.
+    fn map(&mut self, gids: &[u32], table_groups: usize) -> bool {
+        self.local.clear();
+        self.direct = table_groups <= gids.len();
+        if self.direct {
+            self.local.extend_from_slice(gids);
+            self.width = table_groups;
+            return true;
+        }
+        let slots = Self::slots(gids.len());
+        let bits = slots.trailing_zeros();
+        self.probe.clear();
+        self.probe.resize(slots, u32::MAX);
+        self.groups.clear();
+        let budget = gids.len() * ARG_PROBE_BUDGET;
+        let mut spent = 0;
+        for &gid in gids {
+            let hash = u64::from(gid).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut at = (hash >> (64 - bits)) as usize;
+            loop {
+                if spent == budget {
+                    #[cfg(test)]
+                    arg_stats::record(|s| s.probes += spent as u64);
+                    return false;
+                }
+                spent += 1;
+                match self.probe[at] {
+                    u32::MAX => {
+                        let index = self.groups.len() as u32;
+                        self.probe[at] = index;
+                        self.local.push(index);
+                        self.groups.push(gid);
+                        break;
+                    }
+                    index if self.groups[index as usize] == gid => {
+                        self.local.push(index);
+                        break;
+                    }
+                    _ => at = (at + 1) & (slots - 1),
+                }
+            }
+        }
+        #[cfg(test)]
+        arg_stats::record(|s| s.probes += spent as u64);
+        self.width = self.groups.len();
+        true
+    }
+}
+
+/// The rows of one window whose payload and ordering key are both non-NULL.
+struct Candidates<'a> {
+    batch: BatchRows<'a>,
+    window: std::ops::Range<usize>,
+    selected: Option<&'a SelectivityVector>,
+    /// A NULL literal payload or ordering key admits no row.
+    none: bool,
+    payload_nulls: Option<(&'a Vector, Option<&'a [usize]>)>,
+    /// None for a literal key; otherwise the key vector and compacted offsets.
+    order: Option<(&'a Vector, Option<&'a [usize]>)>,
+    flat_valid: Option<Option<&'a Bitmap>>,
+}
+
+impl<'a> Candidates<'a> {
+    fn new(input: &ArgInput<'a>, batch: BatchRows<'a>, window: std::ops::Range<usize>) -> Self {
+        let source = |value: &'a Value| match value {
+            Value::Literal(_) => None,
+            Value::Column(v) => Some((v.as_ref(), None)),
+            Value::Compact { vector, offsets } => Some((vector.as_ref(), Some(offsets.as_slice()))),
+        };
+        let literal_null = |value: &Value| matches!(value, Value::Literal(v) if v.is_null());
+        let order = source(input.order);
+        Self {
+            batch,
+            window,
+            selected: input.selected,
+            none: literal_null(input.value) || literal_null(input.order),
+            payload_nulls: source(input.value).filter(|(v, _)| v.may_have_nulls()),
+            order,
+            flat_valid: match order {
+                Some((Vector::Flat(flat), _)) => Some(flat.nulls()),
+                _ => None,
+            },
+        }
+    }
+
+    /// The key index of `position`, or None when the row does not qualify.
+    /// Dictionary keys index their values.
+    #[inline]
+    fn index(&self, position: usize) -> Option<usize> {
+        let row = self.batch.row(position);
+        if self.selected.is_some_and(|mask| !mask.is_selected(row))
+            || self
+                .payload_nulls
+                .is_some_and(|(v, at)| v.is_null(at.map_or(row, |at| at[row])))
+        {
+            return None;
+        }
+        let Some((order, offsets)) = self.order else {
+            return Some(0);
+        };
+        let at = offsets.map_or(row, |offsets| offsets[row]);
+        match self.flat_valid {
+            Some(valid) => valid.is_none_or(|bits| bits.is_set(at)).then_some(at),
+            None => order.decoded_row(at).map(|(_, index)| index),
+        }
+    }
+}
+
+/// ARG_MIN / ARG_MAX ordering keys borrowed from one batch. Comparisons agree
+/// with `ScalarValue` order, so they match the per-row scalar path exactly.
+trait RankKeys {
+    /// Keeps the first strictly best `(position, key index)` of each
+    /// window-local group.
+    fn rank(
+        &self,
+        candidates: &Candidates<'_>,
+        groups: Option<&BatchGroups>,
+        min: bool,
+        best: &mut [Option<(usize, usize)>],
+    );
+
+    /// Whether key `index` strictly beats a group's current key. None when the
+    /// state holds a different kind of scalar.
+    fn beats(&self, index: usize, current: &ScalarValue, min: bool) -> Option<bool>;
+
+    fn scalar(&self, index: usize) -> ScalarValue;
+
+    /// Whether every row has the same key, so a global aggregate keeps the
+    /// first candidate of a batch.
+    fn is_constant(&self) -> bool;
+}
+
+struct Keys<T, K, C, M> {
+    key: K,
+    cmp: C,
+    make: M,
+    constant: bool,
+    _key: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T, K, C, M> RankKeys for Keys<T, K, C, M>
+where
+    T: Ord,
+    K: Fn(usize) -> T,
+    C: Fn(usize, &ScalarValue) -> Option<std::cmp::Ordering>,
+    M: Fn(usize) -> ScalarValue,
+{
+    fn rank(
+        &self,
+        candidates: &Candidates<'_>,
+        groups: Option<&BatchGroups>,
+        min: bool,
+        best: &mut [Option<(usize, usize)>],
+    ) {
+        if candidates.none {
+            return;
+        }
+        let start = candidates.window.start;
+        for position in candidates.window.clone() {
+            let Some(index) = candidates.index(position) else {
+                continue;
+            };
+            #[cfg(test)]
+            arg_stats::record(|s| s.ranked_rows += 1);
+            let local = groups.map_or(0, |g| g.local[position - start] as usize);
+            let slot = &mut best[local];
+            let next = (self.key)(index);
+            // Strict comparisons keep the first row on ties in both directions.
+            if slot.is_none_or(|(_, prev)| {
+                let prev = (self.key)(prev);
+                if min { next < prev } else { next > prev }
+            }) {
+                *slot = Some((position, index));
+            }
+            // A later row ties a constant key, so a global ranking stops here.
+            if self.constant && groups.is_none() {
                 break;
             }
         }
-        return;
+    }
+
+    fn beats(&self, index: usize, current: &ScalarValue, min: bool) -> Option<bool> {
+        (self.cmp)(index, current).map(|order| if min { order.is_lt() } else { order.is_gt() })
+    }
+
+    fn scalar(&self, index: usize) -> ScalarValue {
+        (self.make)(index)
+    }
+
+    fn is_constant(&self) -> bool {
+        self.constant
+    }
+}
+
+/// Passes typed keys to `visit` without boxing them.
+fn keys<T: Ord, R>(
+    key: impl Fn(usize) -> T,
+    cmp: impl Fn(usize, &ScalarValue) -> Option<std::cmp::Ordering>,
+    make: impl Fn(usize) -> ScalarValue,
+    visit: impl FnOnce(&dyn RankKeys) -> R,
+) -> R {
+    visit(&Keys {
+        key,
+        cmp,
+        make,
+        constant: false,
+        _key: std::marker::PhantomData,
+    })
+}
+
+fn constant_keys<R>(value: &ScalarValue, visit: impl FnOnce(&dyn RankKeys) -> R) -> R {
+    visit(&Keys {
+        key: move |_: usize| value,
+        cmp: move |_: usize, s: &ScalarValue| Some(value.cmp(s)),
+        make: move |_: usize| value.clone(),
+        constant: true,
+        _key: std::marker::PhantomData,
+    })
+}
+
+/// Passes the keys of the base vector of a (possibly dictionary-encoded)
+/// ordering key to `visit`. The keys borrow the batch and allocate nothing.
+fn with_order_keys<R>(order: &Value, visit: impl FnOnce(&dyn RankKeys) -> R) -> R {
+    use goose_ir::types::OrderedF32;
+    use goose_ir::types::OrderedF64;
+
+    let mut base = match order {
+        Value::Literal(value) => return constant_keys(value, visit),
+        Value::Column(vector) | Value::Compact { vector, .. } => vector.as_ref(),
     };
-    let valid = keys.nulls();
-    let rows = rows.filter_map(|row| {
-        if matches!(order, Vector::Flat(_)) {
-            valid
-                .is_none_or(|bits| bits.is_set(row))
-                .then_some((row, row))
-        } else {
-            order.decoded_row(row).map(|(_, index)| (row, index))
-        }
-    });
-    goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Decimal128, Date32, TimestampMicros] {
-        match keys {
-            #(FlatVector::Kind { values, .. } => pick(rows, min, gids, winners, |i| values[i]),)*
-            FlatVector::Boolean { values, .. } => pick(rows, min, gids, winners, |i| values.is_set(i)),
-            FlatVector::Float32 { values, .. } => pick(rows, min, gids, winners, |i| OrderedF32(values[i])),
-            FlatVector::Float64 { values, .. } => pick(rows, min, gids, winners, |i| OrderedF64(values[i])),
-            FlatVector::Utf8 { views, buffers, .. } => pick(rows, min, gids, winners, |i| views[i].as_str(buffers)),
-            FlatVector::Binary { views, buffers, .. } => pick(rows, min, gids, winners, |i| views[i].0.as_bytes(buffers)),
-            FlatVector::Variant { slices, arena, .. } => pick(rows, min, gids, winners, |i| slices[i].as_variant(arena.as_slice())),
+    while let Vector::Dictionary(dict) = base {
+        base = &dict.values;
+    }
+    let flat = match base {
+        Vector::Flat(flat) => flat,
+        Vector::Constant(c) => return constant_keys(&c.value, visit),
+        Vector::Dictionary(_) => unreachable!("dictionary values were decoded"),
+    };
+    let make = move |i| flat.get_scalar(i);
+    goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Date32, TimestampMicros] {
+        match flat {
+            #(FlatVector::Kind { values, .. } => keys(
+                move |i| values[i],
+                move |i, s| match s {
+                    ScalarValue::Kind(v) => Some(values[i].cmp(v)),
+                    _ => None,
+                },
+                make,
+                visit,
+            ),)*
+            FlatVector::Decimal128 { values, scale, .. } => keys(
+                move |i| values[i],
+                move |i, s| match s {
+                    ScalarValue::Decimal128(v, _, t) => {
+                        Some(goose_ir::decimal::compare(values[i], *scale, *v, *t))
+                    }
+                    _ => None,
+                },
+                make,
+                visit,
+            ),
+            FlatVector::Boolean { values, .. } => keys(
+                move |i| values.is_set(i),
+                move |i, s| match s {
+                    ScalarValue::Boolean(v) => Some(values.is_set(i).cmp(v)),
+                    _ => None,
+                },
+                make,
+                visit,
+            ),
+            FlatVector::Float32 { values, .. } => keys(
+                move |i| OrderedF32(values[i]),
+                move |i, s| match s {
+                    ScalarValue::Float32(v) => Some(OrderedF32(values[i]).cmp(&OrderedF32(*v))),
+                    _ => None,
+                },
+                make,
+                visit,
+            ),
+            FlatVector::Float64 { values, .. } => keys(
+                move |i| OrderedF64(values[i]),
+                move |i, s| match s {
+                    ScalarValue::Float64(v) => Some(OrderedF64(values[i]).cmp(&OrderedF64(*v))),
+                    _ => None,
+                },
+                make,
+                visit,
+            ),
+            FlatVector::Utf8 { views, buffers, .. } => keys(
+                move |i| views[i].as_str(buffers),
+                move |i, s| match s {
+                    ScalarValue::Utf8(v) => Some(views[i].as_str(buffers).cmp(v.as_str())),
+                    _ => None,
+                },
+                make,
+                visit,
+            ),
+            FlatVector::Binary { views, buffers, .. } => keys(
+                move |i| views[i].0.as_bytes(buffers),
+                move |i, s| match s {
+                    ScalarValue::Binary(v) => Some(views[i].0.as_bytes(buffers).cmp(v.as_slice())),
+                    _ => None,
+                },
+                make,
+                visit,
+            ),
+            FlatVector::Variant { slices, arena, .. } => keys(
+                move |i| slices[i].as_variant(arena.as_slice()),
+                move |i, s| match s {
+                    ScalarValue::Variant(v) => {
+                        Some(slices[i].as_variant(arena.as_slice()).cmp(&v.as_ref()))
+                    }
+                    _ => None,
+                },
+                make,
+                visit,
+            ),
         }
     })
 }
 
+/// One ARG_MIN / ARG_MAX accumulator of a batch.
+struct ArgInput<'a> {
+    column: usize,
+    min: bool,
+    input_type: &'a DataType,
+    value: &'a Value,
+    order: &'a Value,
+    selected: Option<&'a SelectivityVector>,
+    /// Accumulators with the same key rank the batch once together.
+    share: Option<(usize, bool)>,
+}
+
+impl<'a> ArgInput<'a> {
+    fn new(
+        column: usize,
+        spec: &'a AggSpec,
+        value: &'a Value,
+        order: &'a Value,
+        selected: Option<&'a SelectivityVector>,
+    ) -> Self {
+        let min = spec.func == AggFunc::ArgMin;
+        // Accumulators share one ranking when their payloads have no NULLs in
+        // the batch and no filter, because their winners then depend only on
+        // the ordering key vector and the direction.
+        let payload_valid = match value {
+            Value::Column(v) => !v.may_have_nulls(),
+            Value::Literal(v) => !v.is_null(),
+            Value::Compact { .. } => false,
+        };
+        let share = match order {
+            Value::Column(order) if payload_valid && selected.is_none() => {
+                Some((Arc::as_ptr(order).addr(), min))
+            }
+            _ => None,
+        };
+        Self {
+            column,
+            min,
+            input_type: &spec.input_type,
+            value,
+            order,
+            selected,
+            share,
+        }
+    }
+
+    /// Orders the accumulators that share a ranking next to each other. Every
+    /// other accumulator has a key of its own.
+    fn cluster_key(&self) -> (bool, usize, bool, usize) {
+        match self.share {
+            Some((key, min)) => (false, key, min, 0),
+            None => (true, 0, false, self.column),
+        }
+    }
+
+    /// Replaces the state of `group` when the row at `position` strictly beats
+    /// it. Only a winner materializes its payload and key, and only a changed
+    /// state adjusts the tracked memory.
+    fn apply(
+        &self,
+        col: &mut TypedAccCol,
+        keys: &dyn RankKeys,
+        group: usize,
+        (position, index): (usize, usize),
+        batch: BatchRows<'_>,
+    ) {
+        let TypedAccCol::Fallback(slots) = col else {
+            unreachable!("ARG_MIN and ARG_MAX keep row states")
+        };
+        let typed = match &(**slots)[group] {
+            AggSlot::Extended(state) => match state.arg_order() {
+                Some(None) => Some(true),
+                Some(Some(current)) => keys.beats(index, current, self.min),
+                None => None,
+            },
+            _ => None,
+        };
+        let row = batch.row(position);
+        match typed {
+            Some(false) => {}
+            Some(true) => slots.update(group, |slot| {
+                let AggSlot::Extended(state) = slot else {
+                    unreachable!("checked above")
+                };
+                #[cfg(test)]
+                arg_stats::record(|s| {
+                    s.updates += 1;
+                    s.scalar_at += 1;
+                    s.key_scalars += 1;
+                });
+                state.set_arg_winner(self.value.scalar_at(row), keys.scalar(index));
+            }),
+            None => self.add_row(col, group, row),
+        }
+    }
+
+    /// The scalar path for a state of another scalar kind.
+    fn add_row(&self, col: &mut TypedAccCol, group: usize, row: usize) {
+        let TypedAccCol::Fallback(slots) = col else {
+            unreachable!("ARG_MIN and ARG_MAX keep row states")
+        };
+        slots.update(group, |slot| match slot {
+            AggSlot::Extended(state) => {
+                state.add_input(self.value, Some(self.order), row, self.input_type)
+            }
+            other => other.add_row(
+                self.value.scalar_at(row),
+                Some(self.order.scalar_at(row)),
+                Vec::new(),
+            ),
+        });
+    }
+
+    /// Offers each candidate row in `positions` to its group's state, one at
+    /// a time and without scratch. Rows outside the filter are skipped before
+    /// their compacted payload or key is read, keys are compared borrowed, and
+    /// only a row that beats the state materializes its payload and key.
+    fn update_rows(&self, col: &mut TypedAccCol, batch: BatchRows<'_>, positions: Range<usize>) {
+        with_order_keys(self.order, |keys| {
+            let candidates = Candidates::new(self, batch, positions.clone());
+            if candidates.none {
+                return;
+            }
+            for position in positions {
+                let Some(index) = candidates.index(position) else {
+                    continue;
+                };
+                #[cfg(test)]
+                arg_stats::record(|s| s.unranked_rows += 1);
+                self.apply(col, keys, batch.group(position), (position, index), batch);
+                // A later row ties a constant key, so a global state is settled.
+                if keys.is_constant() && batch.gids.is_none() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// The runs of sorted `inputs` that share one ranking.
+fn clusters<'s>(inputs: &'s [ArgInput<'_>]) -> impl Iterator<Item = Range<usize>> + 's {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let lead = inputs.get(start)?;
+        let len = match lead.share {
+            Some(_) => inputs[start..]
+                .iter()
+                .take_while(|input| input.share == lead.share)
+                .count(),
+            None => 1,
+        };
+        start += len;
+        Some(start - len..start)
+    })
+}
+
+/// Ranks `window` once for the accumulators `members` and offers each
+/// window-local group's winner to every member. `best` starts empty.
+fn rank_cluster(
+    cols: &mut [TypedAccCol],
+    members: &[ArgInput<'_>],
+    batch: BatchRows<'_>,
+    window: Range<usize>,
+    groups: Option<&BatchGroups>,
+    best: &mut [Option<(usize, usize)>],
+) {
+    let lead = &members[0];
+    with_order_keys(lead.order, |keys| {
+        keys.rank(
+            &Candidates::new(lead, batch, window),
+            groups,
+            lead.min,
+            best,
+        );
+        #[cfg(test)]
+        arg_stats::record(|s| {
+            s.scans += 1;
+            s.shared_scans += (members.len() - 1) as u64;
+        });
+        for input in members {
+            let col = &mut cols[input.column];
+            for (local, winner) in best.iter().enumerate() {
+                if let Some(winner) = *winner {
+                    let group = groups.map_or(0, |g| g.group(local));
+                    input.apply(col, keys, group, winner, batch);
+                }
+            }
+        }
+    });
+}
+
+/// Updates every ARG_MIN / ARG_MAX accumulator of one batch. A global
+/// aggregate ranks the batch into one winner on the stack. A grouped one ranks
+/// window by window into buffers that [`arg_scratch_bytes`] accounts for.
+fn update_arg_extrema(
+    cols: &mut [TypedAccCol],
+    inputs: &mut Vec<ArgInput<'_>>,
+    batch: BatchRows<'_>,
+) {
+    if inputs.is_empty() || batch.n == 0 {
+        return;
+    }
+    // An unstable sort allocates nothing; only shared rankings have equal keys.
+    inputs.sort_unstable_by_key(ArgInput::cluster_key);
+    #[cfg(test)]
+    let inputs_bytes = inputs.capacity() * size_of::<ArgInput<'_>>();
+    let Some(gids) = batch.gids else {
+        #[cfg(test)]
+        arg_stats::record(|s| s.scratch_bytes = s.scratch_bytes.max(inputs_bytes as u64));
+        for members in clusters(inputs) {
+            rank_cluster(cols, &inputs[members], batch, 0..batch.n, None, &mut [None]);
+        }
+        return;
+    };
+    let table_groups = match &cols[inputs[0].column] {
+        TypedAccCol::Fallback(slots) => slots.len(),
+        _ => unreachable!("ARG_MIN and ARG_MAX keep row states"),
+    };
+    let window_rows = batch.n.min(ARG_WINDOW);
+    let mut groups = BatchGroups::with_window(window_rows);
+    let mut best = Vec::with_capacity(window_rows);
+    #[cfg(test)]
+    arg_stats::record(|s| {
+        let winners = best.capacity() * size_of::<Option<(usize, usize)>>();
+        let bytes = (inputs_bytes + groups.allocated() + winners) as u64;
+        s.scratch_bytes = s.scratch_bytes.max(bytes);
+    });
+    for start in (0..batch.n).step_by(ARG_WINDOW) {
+        let window = start..(start + ARG_WINDOW).min(batch.n);
+        if !groups.map(&gids[window.clone()], table_groups) {
+            #[cfg(test)]
+            arg_stats::record(|s| s.probe_fallbacks += 1);
+            for input in inputs.iter() {
+                input.update_rows(&mut cols[input.column], batch, window.clone());
+            }
+            continue;
+        }
+        for members in clusters(inputs) {
+            best.clear();
+            best.resize(groups.width, None);
+            let members = &inputs[members];
+            rank_cluster(
+                cols,
+                members,
+                batch,
+                window.clone(),
+                Some(&groups),
+                &mut best,
+            );
+        }
+    }
+}
+
+/// [`update_with`] ranking without a memory pool, as tests do.
+#[cfg(test)]
 pub(super) fn update(
     accs: &mut ColumnarAccs,
     n: usize,
@@ -1347,8 +1995,31 @@ pub(super) fn update(
     rows: &[usize],
     args: &[Argument],
 ) {
+    update_with(accs, n, gids, rows, args, true);
+}
+
+/// Updates the accumulators with one batch. ARG_MIN / ARG_MAX rank the batch
+/// with typed keys only when `rank_args` says the caller reserved
+/// [`arg_scratch_bytes`]. Otherwise each
+/// candidate row is offered to its group's state with borrowed keys, which
+/// needs no scratch and materializes only winners.
+pub(super) fn update_with(
+    accs: &mut ColumnarAccs,
+    n: usize,
+    gids: Option<&[u32]>,
+    rows: &[usize],
+    args: &[Argument],
+    rank_args: bool,
+) {
     let mut matched = Vec::new();
     let mut groups = Vec::new();
+    // An empty batch ranks nothing, so it allocates nothing either.
+    let rank_args = rank_args && n > 0;
+    let mut arg_inputs = if rank_args {
+        Vec::with_capacity(accs.specs.iter().filter(|s| ranks(s)).count())
+    } else {
+        Vec::new()
+    };
     let (handled, group_counts) = if let Some(gids) = gids.filter(|_| n >= 512) {
         update_decimal_pairs(accs, gids, rows, args)
     } else {
@@ -1411,30 +2082,15 @@ pub(super) fn update(
                     update_global_value(state, spec.func, value, selected.as_ref(), n, rows);
                     continue;
                 }
-                if matches!(spec.func, AggFunc::ArgMin | AggFunc::ArgMax)
+                if ranks(spec)
                     && order_keys.is_empty()
-                    && rows.is_empty()
-                    && selected.is_none()
-                    && let Some(Value::Column(order)) = extra
-                    && order.len() == n
-                    && slots.len() <= MAX_BATCH_GROUPS
-                    && slots.len() < n
-                    && slots
-                        .iter()
-                        .all(|slot| matches!(slot, AggSlot::Extended(_)))
+                    && let Some(order) = extra
                 {
-                    let mut winners = [None; MAX_BATCH_GROUPS];
-                    extreme_rows(
-                        value,
-                        order,
-                        spec.func == AggFunc::ArgMin,
-                        gids,
-                        &mut winners[..slots.len()],
-                    );
-                    for (slot, winner) in slots.iter_mut().zip(winners.iter()) {
-                        if let (AggSlot::Extended(state), Some((row, _))) = (slot, winner) {
-                            state.add_input(value, extra.as_ref(), *row, &spec.input_type);
-                        }
+                    let input = ArgInput::new(i, spec, value, order, selected.as_ref());
+                    if rank_args {
+                        arg_inputs.push(input);
+                    } else {
+                        input.update_rows(col, BatchRows { n, gids, rows }, 0..n);
                     }
                     continue;
                 }
@@ -1592,6 +2248,7 @@ pub(super) fn update(
             }
         }
     }
+    update_arg_extrema(&mut accs.cols, &mut arg_inputs, BatchRows { n, gids, rows });
 }
 
 #[cfg(test)]
@@ -1991,11 +2648,19 @@ mod tests {
 
         for (lo, hi) in [
             (Boolean(false), Boolean(true)),
+            (Int8(i8::MIN), Int8(i8::MAX)),
+            (Int16(i16::MIN), Int16(i16::MAX)),
+            (Int32(i32::MIN), Int32(i32::MAX)),
             (Int64(i64::MIN), Int64(i64::MAX)),
+            (UInt8(0), UInt8(u8::MAX)),
+            (UInt16(0), UInt16(u16::MAX)),
+            (UInt32(0), UInt32(u32::MAX)),
             (UInt64(0), UInt64(u64::MAX)),
             (Float32(f32::INFINITY), Float32(f32::NAN)),
             (Float64(-0.0), Float64(0.0)),
             (Float64(f64::NEG_INFINITY), Float64(f64::NAN)),
+            (Date32(-1), Date32(19_000)),
+            (TimestampMicros(i64::MIN), TimestampMicros(0)),
             (Decimal128(-121, 8, 2), Decimal128(42, 8, 2)),
             (Utf8("a long out-of-line key".into()), Utf8("界".into())),
             (Binary(vec![0, 255]), Binary(vec![255, 0])),
@@ -2005,9 +2670,9 @@ mod tests {
             ),
         ] {
             let ty = lo.data_type();
-            let keys = [hi.clone(), Null(ty.clone()), lo.clone(), lo, hi];
-            let flat = Vector::from_scalars(&ty, &keys).unwrap();
-            let constant = Vector::new_constant(keys[0].clone(), keys.len());
+            let keys_in = [hi.clone(), Null(ty.clone()), lo.clone(), lo, hi];
+            let flat = Vector::from_scalars(&ty, &keys_in).unwrap();
+            let constant = Vector::new_constant(keys_in[0].clone(), keys_in.len());
             let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
                 values: Arc::new(flat.clone()),
                 indices: goose_vector::AlignedBuffer::from_slice(&[2, 4, 1, 0, 3]),
@@ -2028,25 +2693,127 @@ mod tests {
                 ));
                 for min in [true, false] {
                     for order in [&flat, &dictionary, &constant] {
-                        let groups = [1, 0, 1, 0, 1];
-                        for gids in [None, Some(groups.as_slice())] {
-                            let mut winners = [None; 3];
-                            extreme_rows(&payload, order, min, gids, &mut winners);
-                            for (group, winner) in winners.iter().enumerate() {
-                                let expected = (0..5)
-                                    .filter(|&i| gids.map_or(0, |g| g[i] as usize) == group)
-                                    .filter(|&i| !values[i].is_null() && !order.is_null(i))
-                                    .min_by(|&a, &b| {
-                                        let cmp = order.get_scalar(a).cmp(&order.get_scalar(b));
-                                        if min { cmp } else { cmp.reverse() }
-                                    });
-                                assert_eq!(winner.map(|(row, _)| row), expected, "{ty:?} {mask}");
-                            }
-                        }
+                        let order_value = Value::Column(Arc::new(order.clone()));
+                        with_order_keys(&order_value, |keys| {
+                            check_ranking(
+                                keys,
+                                order,
+                                &values,
+                                &keys_in,
+                                &payload,
+                                &order_value,
+                                min,
+                            )
+                        });
                     }
                 }
             }
         }
+    }
+
+    /// Ranks five rows into two groups and compares every winner with the
+    /// first strictly best row in scalar order.
+    fn check_ranking(
+        keys: &dyn RankKeys,
+        order: &Vector,
+        values: &[ScalarValue],
+        keys_in: &[ScalarValue],
+        payload: &Value,
+        order_value: &Value,
+        min: bool,
+    ) {
+        let ty = order.data_type();
+        let ids = [1, 0, 1, 0, 1];
+        // Three table groups index directly; a larger table probes.
+        for (gids, table_groups) in [(None, 1), (Some(&ids[..]), 3), (Some(&ids[..]), 1000)] {
+            let batch = BatchRows {
+                n: 5,
+                gids,
+                rows: &[],
+            };
+            let groups = gids.map(|g| {
+                let mut groups = BatchGroups::with_window(5);
+                assert!(groups.map(g, table_groups));
+                groups
+            });
+            let input = ArgInput {
+                column: 0,
+                min,
+                input_type: &DataType::Int64,
+                value: payload,
+                order: order_value,
+                selected: None,
+                share: None,
+            };
+            let candidates = Candidates::new(&input, batch, 0..5);
+            let width = groups.as_ref().map_or(1, |g| g.width);
+            let mut best = vec![None; width];
+            keys.rank(&candidates, groups.as_ref(), min, &mut best);
+            for (local, winner) in best.iter().enumerate() {
+                let group = groups.as_ref().map_or(0, |g| g.group(local));
+                let expected = (0..5)
+                    .filter(|&i| gids.map_or(0, |g| g[i] as usize) == group)
+                    .filter(|&i| !values[i].is_null() && !order.is_null(i))
+                    .min_by(|&a, &b| {
+                        let cmp = order.get_scalar(a).cmp(&order.get_scalar(b));
+                        if min { cmp } else { cmp.reverse() }
+                    });
+                let found = winner.map(|(position, _)| position);
+                assert_eq!(found, expected, "{ty:?} {values:?}");
+                // Typed comparisons with a group's state follow scalar order.
+                let Some((row, index)) = *winner else {
+                    continue;
+                };
+                let key = order.get_scalar(row);
+                assert_eq!(keys.scalar(index), key);
+                for current in keys_in.iter().filter(|k| !k.is_null()) {
+                    let strict = if min { key < *current } else { key > *current };
+                    assert_eq!(keys.beats(index, current, min), Some(strict));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_groups_keep_first_seen_order_and_bound_colliding_probes() {
+        // Large valid IDs map like small ones; repeats reuse their local index.
+        let ids = [u32::MAX - 1, 0, u32::MAX - 1, 7, 0, u32::MAX - 2];
+        let mut groups = BatchGroups::with_window(ids.len());
+        assert!(groups.map(&ids, u32::MAX as usize));
+        assert!(!groups.direct);
+        assert_eq!(groups.groups, [u32::MAX - 1, 0, 7, u32::MAX - 2]);
+        assert_eq!(groups.local, [0, 1, 0, 2, 1, 3]);
+        assert_eq!((groups.width, groups.group(3)), (4, u32::MAX as usize - 2));
+        // A small table indexes its groups directly.
+        let mut direct = BatchGroups::with_window(3);
+        assert!(direct.map(&[2, 0, 2], 3));
+        assert!(direct.direct);
+        assert_eq!(direct.local, [2, 0, 2]);
+        assert_eq!((direct.width, direct.group(2)), (3, 2));
+
+        // Distinct IDs that all hash to bucket 0 of a 2,048-slot table make
+        // every insert probe the whole cluster.
+        let bits = 11;
+        let colliding: Vec<u32> = (0..u32::MAX)
+            .filter(|&gid| u64::from(gid).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits) == 0)
+            .take(ARG_WINDOW)
+            .collect();
+        assert_eq!(colliding.len(), ARG_WINDOW);
+        let mut groups = BatchGroups::with_window(ARG_WINDOW);
+        arg_stats::take();
+        assert!(!groups.map(&colliding, usize::MAX));
+        // The walk stops exactly at the budget, long before it would complete.
+        let quadratic = ARG_WINDOW * (ARG_WINDOW + 1) / 2;
+        let budget = ARG_WINDOW * ARG_PROBE_BUDGET;
+        assert!(budget < quadratic / 64);
+        assert_eq!(arg_stats::take().probes, budget as u64);
+        // The next window reuses the buffers without growing them.
+        let spread: Vec<u32> = (0..ARG_WINDOW as u32).map(|g| g * 7919).collect();
+        assert!(groups.map(&spread, usize::MAX));
+        assert_eq!(groups.groups, spread);
+        let probes = arg_stats::take().probes;
+        assert!(probes < 2 * ARG_WINDOW as u64, "{probes}");
+        assert_eq!(groups.allocated(), BatchGroups::bytes(ARG_WINDOW));
     }
 
     #[test]

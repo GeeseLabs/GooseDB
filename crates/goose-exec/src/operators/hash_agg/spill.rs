@@ -982,6 +982,8 @@ impl DistinctAggregation<'_> {
                     batch_size: self.batch_size,
                 };
                 let empty = self.resources.collector(1).finish()?;
+                // Replay reserves no ranking scratch, so ARG_MIN / ARG_MAX
+                // below compare borrowed keys row by row.
                 accs = super::ColumnarAccs::new(Arc::new(vec![spec]));
                 accs.push_group();
                 dedup.evaluate(values.finish()?, empty, 0)?.visit_batches(
@@ -990,7 +992,14 @@ impl DistinctAggregation<'_> {
                         check_cancelled(self.cancelled, self.parent_cancelled)?;
                         let b = b.compact();
                         let args = super::filtered::arguments(&accs.specs, &b)?;
-                        super::filtered::update(&mut accs, b.num_rows, None, &[], &args);
+                        super::filtered::update_with(
+                            &mut accs,
+                            b.num_rows,
+                            None,
+                            &[],
+                            &args,
+                            false,
+                        );
                         charge.try_resize(accs.approx_memory_bytes())
                     },
                 )?;
@@ -999,7 +1008,7 @@ impl DistinctAggregation<'_> {
                     check_cancelled(self.cancelled, self.parent_cancelled)?;
                     let b = b.compact();
                     let args = super::filtered::arguments(&accs.specs, &b)?;
-                    super::filtered::update(&mut accs, b.num_rows, None, &[], &args);
+                    super::filtered::update_with(&mut accs, b.num_rows, None, &[], &args, false);
                     charge.try_resize(accs.approx_memory_bytes())
                 })?;
             }
