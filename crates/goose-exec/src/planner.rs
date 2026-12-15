@@ -57,7 +57,7 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::properties::OrderKey;
 use goose_ir::split_conjunction;
-use goose_types::ColumnKey;
+use goose_types::ColumnId;
 use goose_types::DataType;
 use goose_types::Field;
 use goose_types::Schema;
@@ -79,8 +79,13 @@ fn join_display<T: Display>(items: &[T]) -> String {
         .join(", ")
 }
 
-fn all_field_keys(schema: &Schema) -> HashSet<ColumnKey> {
-    schema.fields.iter().map(Field::key).collect()
+fn all_field_keys(schema: &Schema) -> HashSet<ColumnId> {
+    schema
+        .fields
+        .iter()
+        .map(Field::column_id)
+        .filter(|id| id.is_bound())
+        .collect()
 }
 
 fn uses_cte_as_asof_build(plan: &LogicalPlan) -> bool {
@@ -848,7 +853,7 @@ fn has_unique_column_keys(schema: &Schema) -> bool {
         .fields
         .iter()
         .enumerate()
-        .all(|(i, f)| schema.index_of_key(&f.key()) == Some(i))
+        .all(|(i, f)| schema.index_of_id(f.column_id()) == Some(i))
 }
 
 fn can_lower_set_operation_to_join(children: &[PhysicalPlan], schema: &Schema) -> bool {

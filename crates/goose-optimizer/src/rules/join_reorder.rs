@@ -48,11 +48,11 @@ use goose_ir::stats::cardinality::source_column;
 use goose_ir::stats::cardinality::uncertain_join;
 use goose_ir::stats::estimate_join_cardinality_with_ndvs;
 use goose_ir::stats::estimate_predicate_selectivity;
-use goose_types::ColumnKey;
+use goose_types::ColumnId;
 use goose_types::Schema;
 
-use super::bindings::column_key;
-use super::bindings::substitute_by_key;
+use super::bindings::column_id;
+use super::bindings::substitute_by_id;
 use super::bindings::unalias;
 use crate::OptimizerRule;
 use crate::cardinality::CardinalityEstimate;
@@ -330,11 +330,11 @@ fn likely_broadcasts(build_bytes: u64, probe_bytes: u64, pool: JoinReorder) -> b
 }
 
 fn remap_desired_through_project(
-    desired: &[ColumnKey],
+    desired: &[ColumnId],
     exprs: &[Expr],
     schema: &Schema,
     input_schema: &Schema,
-) -> Vec<ColumnKey> {
+) -> Vec<ColumnId> {
     if desired.is_empty() {
         return Vec::new();
     }
@@ -343,16 +343,16 @@ fn remap_desired_through_project(
     };
     desired
         .iter()
-        .map(|key| mapping.get(key).and_then(bare_column_key))
+        .map(|key| mapping.get(key).and_then(bare_column_id))
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default()
 }
 
-fn filter_desired_for_schema(desired: &[ColumnKey], schema: &Schema) -> Vec<ColumnKey> {
+fn filter_desired_for_schema(desired: &[ColumnId], schema: &Schema) -> Vec<ColumnId> {
     if desired.is_empty() {
         return Vec::new();
     }
-    if desired.iter().all(|key| schema.index_of_key(key).is_some()) {
+    if desired.iter().all(|&key| schema.index_of_id(key).is_some()) {
         desired.to_vec()
     } else {
         Vec::new()
@@ -490,7 +490,7 @@ fn reorder(
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
-    desired: &[ColumnKey],
+    desired: &[ColumnId],
 ) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
     let stats = cx.stats;
     match &mut plan {
@@ -540,8 +540,14 @@ fn reorder(
             let r_bytes = estimated_plan_bytes(right, cx, cte_plans, cte_ests);
             let pairs = join_distribution_keys(*join_type, on);
             let bare_keys = same_typed_bare_slots(pairs, &ls, &rs).map(|(l_slots, r_slots)| {
-                let lk: Vec<_> = l_slots.into_iter().map(|i| ls.field(i).key()).collect();
-                let rk: Vec<_> = r_slots.into_iter().map(|i| rs.field(i).key()).collect();
+                let lk: Vec<_> = l_slots
+                    .into_iter()
+                    .map(|i| ls.field(i).column_id())
+                    .collect();
+                let rk: Vec<_> = r_slots
+                    .into_iter()
+                    .map(|i| rs.field(i).column_id())
+                    .collect();
                 (lk, rk)
             });
             let (l_desired, r_desired) = match join_type {
@@ -618,23 +624,27 @@ fn trivial_project_map(
     exprs: &[Expr],
     schema: &Schema,
     input_schema: &Schema,
-) -> Option<HashMap<ColumnKey, Expr>> {
+) -> Option<HashMap<ColumnId, Expr>> {
     if exprs.len() != schema.len() {
         return None;
     }
     let mut map = HashMap::with_capacity(exprs.len());
     for (expr, field) in exprs.iter().zip(&schema.fields) {
+        let id = field.column_id();
+        if !id.is_bound() {
+            return None;
+        }
         let in_idx = goose_ir::properties::column_slot(unalias(expr), input_schema)?;
         let target = col_ref(input_schema.field(in_idx));
-        if map.insert(field.key(), target).is_some() {
+        if map.insert(id, target).is_some() {
             return None;
         }
     }
     Some(map)
 }
 
-fn rewrite_with_map(expr: &Expr, remap: &HashMap<ColumnKey, Expr>) -> Expr {
-    substitute_by_key(expr.clone(), remap, false)
+fn rewrite_with_map(expr: &Expr, remap: &HashMap<ColumnId, Expr>) -> Expr {
+    substitute_by_id(expr.clone(), remap)
 }
 
 // Node addresses identify occurrences within a single borrowed input tree.
@@ -652,7 +662,7 @@ struct JoinRegion<'a> {
     leaves: Vec<&'a LogicalPlan>,
     on: Vec<(Expr, Expr)>,
     filters: Vec<Residual>,
-    aliases: Vec<ColumnKey>,
+    aliases: Vec<ColumnId>,
 }
 
 impl<'a> JoinRegion<'a> {
@@ -660,7 +670,7 @@ impl<'a> JoinRegion<'a> {
         &mut self,
         plan: &'a LogicalPlan,
         opaque: &PlanNodes,
-    ) -> Option<HashMap<ColumnKey, Expr>> {
+    ) -> Option<HashMap<ColumnId, Expr>> {
         let node = std::ptr::from_ref(plan);
         if opaque.contains(&node) {
             return None;
@@ -702,9 +712,9 @@ impl<'a> JoinRegion<'a> {
                     let child = self.collect(input, opaque)?;
                     // Reserve even names hidden by a later projection. An identity
                     // projection simply forwards the existing key.
-                    for (key, source) in &mapping {
-                        if column_key(source).as_ref() != Some(key) {
-                            self.aliases.push(key.clone());
+                    for (&key, source) in &mapping {
+                        if column_id(source) != Some(key) {
+                            self.aliases.push(key);
                         }
                     }
                     return Some(
@@ -875,17 +885,17 @@ impl<'a> LeafBounds<'a> {
 }
 
 fn covered_by(predicate: &Expr, schema: &Schema) -> bool {
-    let mut refs = HashSet::new();
-    predicate.referenced_column_keys(&mut refs);
-    refs.iter().all(|key| schema.index_of_key(key).is_some())
+    !predicate.any_expr(&mut |e| {
+        matches!(e, Expr::Column { id, .. } if !id.is_bound() || schema.index_of_id(*id).is_none())
+    })
 }
 
-fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnKey, usize>) -> Option<usize> {
-    if let Some(key) = column_key(expr) {
+fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnId, usize>) -> Option<usize> {
+    if let Some(key) = column_id(expr) {
         return owners.get(&key).copied();
     }
     let mut refs = HashSet::new();
-    expr.referenced_column_keys(&mut refs);
+    expr.referenced_column_ids(&mut refs);
     let mut refs = refs.iter();
     let owner = owners.get(refs.next()?)?;
     refs.all(|key| owners.get(key) == Some(owner))
@@ -1094,7 +1104,7 @@ fn join_plan_cost(
 /// A lower residual spanning groups that were disconnected at its original join.
 struct Bridge {
     node: *const LogicalPlan,
-    refs: HashSet<ColumnKey>,
+    refs: HashSet<ColumnId>,
     subtree_leaves: Range<usize>,
 }
 
@@ -1103,7 +1113,7 @@ impl Bridge {
         &self,
         candidate: &LogicalPlan,
         leaves: &PlanNodes,
-        owners: &HashMap<ColumnKey, usize>,
+        owners: &HashMap<ColumnId, usize>,
         stats: Option<&dyn StatisticsProvider>,
         ctes: &HashMap<u64, &LogicalPlan>,
     ) -> Result<bool, &'static str> {
@@ -1113,16 +1123,21 @@ impl Bridge {
             let schema = p.schema_ref();
             self.refs
                 .iter()
-                .all(|key| schema.index_of_key(key).is_some())
+                .all(|&key| schema.index_of_id(key).is_some())
         }) {
             at = child;
         }
-        let outside = |key: &ColumnKey| {
+        let outside = |key: ColumnId| {
             owners
-                .get(key)
+                .get(&key)
                 .is_some_and(|i| !self.subtree_leaves.contains(i))
         };
-        if !at.schema_ref().fields.iter().any(|f| outside(&f.key())) {
+        if !at
+            .schema_ref()
+            .fields
+            .iter()
+            .any(|f| outside(f.column_id()))
+        {
             return Ok(false);
         }
         // Check each newly crossed join step. Any one of its equality keys
@@ -1300,7 +1315,7 @@ fn reorder_component(
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
-    desired: &[ColumnKey],
+    desired: &[ColumnId],
     visited: &mut VisitedLeaves,
 ) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
     use std::fmt::Write;
@@ -1368,7 +1383,7 @@ fn region_candidate(
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
-    desired: &[ColumnKey],
+    desired: &[ColumnId],
     opaque: &PlanNodes,
     optimized: &mut VisitedLeaves,
 ) -> Result<Option<Candidate>, goose_common::IrError> {
@@ -1401,11 +1416,11 @@ fn region_candidate(
     let mut bridges = Vec::new();
     let mut owners = HashMap::new();
     let groups = {
-        // Require pairwise-disjoint leaf ColumnKeys (ColumnIds when bound) so references never
-        // collide.
+        // Require pairwise-disjoint bound leaf ColumnIds so references never collide.
         for (i, leaf) in leaf_refs.iter().enumerate() {
             for field in &leaf.schema_ref().fields {
-                if owners.insert(field.key(), i).is_some() {
+                let id = field.column_id();
+                if !id.is_bound() || owners.insert(id, i).is_some() {
                     return reject("ambiguous column ownership");
                 }
             }
@@ -1421,11 +1436,11 @@ fn region_candidate(
         if !root_remap.is_empty() {
             seen.clear();
             for field in &orig_schema.fields {
-                let key = field.key();
-                let source = root_remap
-                    .get(&key)
-                    .and_then(column_key)
-                    .unwrap_or_else(|| key.clone());
+                let key = field.column_id();
+                if !key.is_bound() {
+                    return reject("ambiguous output mapping");
+                }
+                let source = root_remap.get(&key).and_then(column_id).unwrap_or(key);
                 if !seen.insert(key) || !owners.contains_key(&source) {
                     return reject("ambiguous output mapping");
                 }
@@ -1508,7 +1523,7 @@ fn region_candidate(
                 through = residual.edge_count;
                 for part in &parts {
                     let mut refs = HashSet::new();
-                    part.referenced_column_keys(&mut refs);
+                    part.referenced_column_ids(&mut refs);
                     let mut groups = refs
                         .iter()
                         .filter_map(|key| owners.get(key).map(|&i| connectivity.root(i)));
@@ -1562,9 +1577,9 @@ fn region_candidate(
             [left, right].into_iter().all(|e| {
                 matches!(
                     expr_numeric_bound(e, &schema, false, &|i| {
-                        let key = schema.field(i).key();
+                        let key = schema.field(i).column_id();
                         let leaf = leaf_refs[*owners.get(&key)?];
-                        bounds.column(leaf, leaf.schema_ref().index_of_key(&key)?)
+                        bounds.column(leaf, leaf.schema_ref().index_of_id(key)?)
                     }),
                     Some(NumericBound::Integer(..))
                 )
@@ -1587,12 +1602,7 @@ fn region_candidate(
     let target: Vec<_> = desired
         .iter()
         .filter(|_| !disconnected)
-        .map(|key| {
-            root_remap
-                .get(key)
-                .and_then(bare_column_key)
-                .unwrap_or_else(|| key.clone())
-        })
+        .map(|key| root_remap.get(key).and_then(bare_column_id).unwrap_or(*key))
         .collect();
     let guard_cost = disconnected || !bridges.is_empty();
     let mut leaf_nodes = PlanNodes::new();
@@ -1695,7 +1705,7 @@ fn region_candidate(
             .iter()
             .map(|f| {
                 let base = root_remap
-                    .get(&f.key())
+                    .get(&f.column_id())
                     .cloned()
                     .unwrap_or_else(|| col_ref(f));
                 if base.output_name() == f.name {
@@ -1726,7 +1736,7 @@ fn search_connected(
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
-    desired: &[ColumnKey],
+    desired: &[ColumnId],
 ) -> Option<(JoinTree, Vec<EquiEdge>)> {
     use std::fmt::Write;
     let stats = cx.stats;
@@ -1935,9 +1945,9 @@ fn search_connected(
                         .then(|| {
                             desired
                                 .iter()
-                                .map(|key| {
+                                .map(|&key| {
                                     leaves.iter().enumerate().find_map(|(i, leaf)| {
-                                        Some((i, leaf.schema_ref().index_of_key(key)?))
+                                        Some((i, leaf.schema_ref().index_of_id(key)?))
                                     })
                                 })
                                 .collect()
@@ -2141,11 +2151,11 @@ struct PairRisk {
 struct FanoutEdge {
     left_leaf: usize,
     right_leaf: usize,
-    fanout_key_cols: Option<(ColumnKey, ColumnKey)>,
+    fanout_key_cols: Option<(ColumnId, ColumnId)>,
 }
 
-fn bare_column_key(expr: &Expr) -> Option<ColumnKey> {
-    column_key(unalias(expr))
+fn bare_column_id(expr: &Expr) -> Option<ColumnId> {
+    column_id(unalias(expr))
 }
 
 /// Returns `true` when `set` contains an alternative path between `pf.left_leaf` and
@@ -2166,11 +2176,11 @@ fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> boo
             if set & (1 << e.left_leaf) == 0 || set & (1 << e.right_leaf) == 0 {
                 continue;
             }
-            if let Some((ref ki, ref kj)) = pf.fanout_key_cols {
+            if let Some((ki, kj)) = pf.fanout_key_cols {
                 // Wrapping the fanout key in a predicate or cast still depends
                 // on that key. Such an edge cannot establish a second constraint.
-                let uses_key = |expr: &Expr, key: &ColumnKey| {
-                    expr.any_expr(&mut |node| column_key(node).as_ref() == Some(key))
+                let uses_key = |expr: &Expr, key: ColumnId| {
+                    expr.any_expr(&mut |node| column_id(node) == Some(key))
                 };
                 let touches_same_left = (e.left_leaf == pf.left_leaf && uses_key(&e.left_expr, ki))
                     || (e.right_leaf == pf.left_leaf && uses_key(&e.right_expr, ki));
@@ -2298,7 +2308,7 @@ fn price_join_pairs(
             let tuple_size = ei.base_rows.min(ej.base_rows);
             let uncertainty = match keys.as_slice() {
                 [(l, _, evidence)] => {
-                    let size = bare_column_key(l)
+                    let size = bare_column_id(l)
                         .and_then(|key| domain_sizes.get(&(i, key)).copied())
                         .unwrap_or(tuple_size);
                     uncertain_join(ei, ej, size, *evidence, limits)
@@ -2320,8 +2330,8 @@ fn price_join_pairs(
                 // on both sides. Keep ordinary dimension-key uncertainty intact.
                 let cycle_edge = match keys.as_slice() {
                     [(l, r, _)] if estimate.capped_floor.source() == Provenance::KeyDomain => {
-                        bare_column_key(l)
-                            .zip(bare_column_key(r))
+                        bare_column_id(l)
+                            .zip(bare_column_id(r))
                             .map(|columns| FanoutEdge {
                                 left_leaf: i,
                                 right_leaf: j,
@@ -2362,14 +2372,14 @@ fn price_join_pairs(
                     })
                 };
                 let (factor, model) = single_key_factor(ei, ej, a, b, ranges_overlap)?;
-                let cols = bare_column_key(l).zip(bare_column_key(r));
+                let cols = bare_column_id(l).zip(bare_column_id(r));
                 (factor, model, cols)
             } else {
                 let mut domain = 1.;
                 let mut left_keys = HashSet::new();
                 let mut right_keys = HashSet::new();
                 for (l, r, values) in keys {
-                    if !left_keys.insert(column_key(l)?) || !right_keys.insert(column_key(r)?) {
+                    if !left_keys.insert(column_id(l)?) || !right_keys.insert(column_id(r)?) {
                         return None;
                     }
                     let (a, b) = ndvs(l, r, values)?;

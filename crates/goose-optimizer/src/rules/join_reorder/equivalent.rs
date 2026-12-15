@@ -70,7 +70,7 @@ pub(super) fn domain_sizes(
     leaves: &[LogicalPlan],
     edges: &[EquiEdge],
     estimates: &[CardinalityEstimate],
-) -> HashMap<(usize, ColumnKey), f64> {
+) -> HashMap<(usize, ColumnId), f64> {
     let schemas: Vec<_> = leaves.iter().map(LogicalPlan::schema).collect();
     let mut sizes = HashMap::new();
     for (members, _) in classes(&schemas, edges) {
@@ -79,7 +79,10 @@ pub(super) fn domain_sizes(
             .map(|&(i, _)| estimates[i].base_rows)
             .fold(f64::INFINITY, f64::min);
         for (i, slot) in members {
-            sizes.insert((i, schemas[i].field(slot).key()), smallest);
+            let id = schemas[i].field(slot).column_id();
+            if id.is_bound() {
+                sizes.insert((i, id), smallest);
+            }
         }
     }
     sizes
@@ -238,7 +241,10 @@ mod tests {
             .map(|(i, dt)| {
                 LogicalPlan::TableScan(TableScanSpec::new(
                     format!("t{i}"),
-                    Schema::new(vec![Field::new(format!("k{i}"), dt, true)]),
+                    Schema::new(vec![
+                        Field::new(format!("k{i}"), dt, true)
+                            .with_id(goose_types::next_column_id()),
+                    ]),
                 ))
             })
             .collect()

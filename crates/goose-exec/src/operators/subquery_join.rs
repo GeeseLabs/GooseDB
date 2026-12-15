@@ -51,13 +51,13 @@ impl<'a> ResidualProjection<'a> {
     fn new(predicate: &'a Expr, left: &Schema, right: &Schema) -> exn::Result<Self, ExecError> {
         let combined = left.merge(right);
         let mut keys = HashSet::new();
-        predicate.referenced_keys_in(&combined, &mut keys);
+        predicate.referenced_ids_in(&combined, &mut keys);
         let columns = |schema: &Schema| {
             schema
                 .fields
                 .iter()
                 .enumerate()
-                .filter_map(|(index, field)| keys.contains(&field.key()).then_some(index))
+                .filter_map(|(index, field)| keys.contains(&field.column_id()).then_some(index))
                 .collect::<Vec<_>>()
         };
         let left_filter_cols = columns(left);
@@ -632,7 +632,7 @@ mod tests {
     }
 
     fn int_field(name: &str) -> Field {
-        Field::new(name, DataType::Int64, true)
+        Field::new(name, DataType::Int64, true).with_id(goose_types::next_column_id())
     }
 
     #[test]

@@ -28,7 +28,7 @@ use goose_ir::is_not_null;
 use goose_ir::max;
 use goose_ir::min;
 use goose_ir::split_conjunction;
-use goose_types::ColumnKey;
+use goose_types::ColumnId;
 use goose_types::Schema;
 use goose_types::next_column_id;
 
@@ -375,8 +375,18 @@ fn dedup_unprojected_join_side(
     }
     let ls = left.schema();
     let rs = right.schema();
-    let left_keys: HashSet<ColumnKey> = ls.fields.iter().map(|f| f.key()).collect();
-    let right_keys: HashSet<ColumnKey> = rs.fields.iter().map(|f| f.key()).collect();
+    let left_keys: HashSet<ColumnId> = ls
+        .fields
+        .iter()
+        .map(|f| f.column_id())
+        .filter(|id| id.is_bound())
+        .collect();
+    let right_keys: HashSet<ColumnId> = rs
+        .fields
+        .iter()
+        .map(|f| f.column_id())
+        .filter(|id| id.is_bound())
+        .collect();
     if left_keys.len() != ls.len()
         || right_keys.len() != rs.len()
         || !left_keys.is_disjoint(&right_keys)
@@ -385,7 +395,7 @@ fn dedup_unprojected_join_side(
     }
     let mut refs = HashSet::new();
     for e in exprs {
-        e.referenced_keys_in(join_schema, &mut refs);
+        e.referenced_ids_in(join_schema, &mut refs);
     }
     if refs.is_empty() {
         return None;
@@ -417,7 +427,7 @@ fn dedup_unprojected_join_side(
         };
         let slot = super::bindings::slot(unalias(fk), fact_schema)?;
         let field = fact_schema.field(slot);
-        if seen.insert(field.key()) {
+        if seen.insert(field.column_id()) {
             key_fields.push(field.clone());
         }
     }
@@ -540,8 +550,18 @@ fn semi_unprojected_join_side(
     }
     let ls = left.schema();
     let rs = right.schema();
-    let left_keys: HashSet<ColumnKey> = ls.fields.iter().map(|f| f.key()).collect();
-    let right_keys: HashSet<ColumnKey> = rs.fields.iter().map(|f| f.key()).collect();
+    let left_keys: HashSet<ColumnId> = ls
+        .fields
+        .iter()
+        .map(|f| f.column_id())
+        .filter(|id| id.is_bound())
+        .collect();
+    let right_keys: HashSet<ColumnId> = rs
+        .fields
+        .iter()
+        .map(|f| f.column_id())
+        .filter(|id| id.is_bound())
+        .collect();
     if left_keys.len() != ls.len()
         || right_keys.len() != rs.len()
         || !left_keys.is_disjoint(&right_keys)
@@ -553,15 +573,15 @@ fn semi_unprojected_join_side(
     let kept_project_slots = if let Some((proj_exprs, proj_schema)) = project_opt {
         let mut agg_refs = HashSet::new();
         for g in group_exprs {
-            g.referenced_keys_in(proj_schema, &mut agg_refs);
+            g.referenced_ids_in(proj_schema, &mut agg_refs);
         }
         if agg_refs.is_empty() {
             return None;
         }
         let mut kept = Vec::new();
         for (idx, field) in proj_schema.fields.iter().enumerate() {
-            if agg_refs.contains(&field.key()) {
-                proj_exprs[idx].referenced_keys_in(join_schema, &mut refs);
+            if agg_refs.contains(&field.column_id()) {
+                proj_exprs[idx].referenced_ids_in(join_schema, &mut refs);
                 kept.push(idx);
             } else if !matches!(unalias(&proj_exprs[idx]), Expr::Column { .. }) {
                 // Do not drop an unused projection expression that may fail at runtime.
@@ -571,7 +591,7 @@ fn semi_unprojected_join_side(
         Some(kept)
     } else {
         for g in group_exprs {
-            g.referenced_keys_in(join_schema, &mut refs);
+            g.referenced_ids_in(join_schema, &mut refs);
         }
         None
     };
@@ -804,12 +824,12 @@ mod tests {
                 schema: Schema::new(vec![Field::new("i_brand_id", DataType::Int32, true)]),
             }
         };
-        let intersect = LogicalPlan::SetOperation {
+        let intersect = goose_ir::test_support::bind_test_plan(LogicalPlan::SetOperation {
             inputs: vec![branch(), branch()],
             op: SetOp::Intersect,
             all: false,
             schema: Schema::new(vec![Field::new("i_brand_id", DataType::Int32, true)]),
-        };
+        });
         let stats = MockStats::rows([("sales", 50_000_000), ("item", 200_000)]);
         let unique = MockStats::rows([("sales", 50_000_000), ("item", 200_000)]).with_ndvs([(
             "sales",
@@ -856,7 +876,7 @@ mod tests {
         let agg_schema = Schema::new(vec![Field::new("i_item_id", DataType::Utf8, false)]);
 
         // Direct `Aggregate -> Join(Inner)` with unprojected `store_sales` on right.
-        let direct_plan = LogicalPlan::Aggregate {
+        let direct_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
             input: Box::new(LogicalPlan::Join {
                 schema: dim.schema().merge(&sales.schema()),
                 left: Box::new(dim.clone()),
@@ -869,7 +889,7 @@ mod tests {
             aggr_exprs: vec![],
             default_groups: vec![],
             schema: agg_schema.clone(),
-        };
+        });
         let stats = MockStats::rows([
             ("item", 500),
             ("inventory", 1_000),
@@ -895,7 +915,9 @@ mod tests {
         assert_eq!(*join_type, JoinType::LeftSemi);
         assert!(matches!(left.as_ref(), LogicalPlan::Join { .. }));
         assert!(matches!(right.as_ref(), LogicalPlan::TableScan(_)));
-        assert_eq!(on, &vec![(col("i_item_sk"), col("ss_item_sk"))]);
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].0.to_string(), "i_item_sk");
+        assert_eq!(on[0].1.to_string(), "ss_item_sk");
 
         // Post-`JoinReorder` shape: `Aggregate -> Project -> Join(Inner, left=sales, right=dim)`
         // where `Project` still carries unused `ss_item_sk` before `FinalProjectionPruning`.
@@ -903,7 +925,7 @@ mod tests {
             Field::new("i_item_id", DataType::Utf8, false),
             Field::new("ss_item_sk", DataType::Int32, false),
         ]);
-        let flipped_plan = LogicalPlan::Aggregate {
+        let flipped_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
             input: Box::new(LogicalPlan::Project {
                 input: Box::new(LogicalPlan::Join {
                     schema: sales.schema().merge(&dim.schema()),
@@ -920,7 +942,7 @@ mod tests {
             aggr_exprs: vec![],
             default_groups: vec![],
             schema: agg_schema.clone(),
-        };
+        });
         let (out, changed) = ExistentialSelfJoin
             .optimize_with_stats(flipped_plan, Some(&stats))
             .unwrap();

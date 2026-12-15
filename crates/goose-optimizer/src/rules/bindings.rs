@@ -28,13 +28,14 @@ use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_expr_up_opt;
 use goose_ir::transform_plan_exprs_opt;
 use goose_types::ColumnId;
-use goose_types::ColumnKey;
 use goose_types::Schema;
 use goose_value::ScalarValue;
 
-pub(super) fn column_key(e: &Expr) -> Option<ColumnKey> {
-    if let Expr::Column { id, name, .. } = e {
-        Some(ColumnKey::from_column(*id, name))
+pub(super) fn column_id(e: &Expr) -> Option<ColumnId> {
+    if let Expr::Column { id, .. } = e
+        && id.is_bound()
+    {
+        Some(*id)
     } else {
         None
     }
@@ -82,25 +83,16 @@ pub(super) fn push_child_filter(child: &mut LogicalPlan, predicates: Vec<Expr>) 
     true
 }
 
-pub(super) fn substitute_by_key(
-    expr: Expr,
-    replacements: &HashMap<ColumnKey, Expr>,
-    fallback_name: bool,
-) -> Expr {
+pub(super) fn substitute_by_id(expr: Expr, replacements: &HashMap<ColumnId, Expr>) -> Expr {
     if replacements.is_empty() {
         return expr;
     }
     transform_expr_up_infallible(expr, &mut |e| {
-        if let Expr::Column { id, name, .. } = &e {
-            let key = ColumnKey::from_column(*id, name);
-            let found = replacements.get(&key).or_else(|| {
-                fallback_name
-                    .then(|| replacements.get(&ColumnKey::Name(name.clone())))
-                    .flatten()
-            });
-            if let Some(replacement) = found {
-                return Transformed::yes(replacement.clone());
-            }
+        if let Expr::Column { id, .. } = &e
+            && id.is_bound()
+            && let Some(replacement) = replacements.get(id)
+        {
+            return Transformed::yes(replacement.clone());
         }
         Transformed::no(e)
     })

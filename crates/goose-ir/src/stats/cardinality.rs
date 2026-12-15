@@ -253,9 +253,9 @@ fn resolve_column_origin<'a>(
             let schema = input.schema_ref();
             let key = schema
                 .field(schema.resolve_column(id, qualifier, name)?)
-                .key();
+                .column_id();
             let mut referenced = HashSet::new();
-            predicate.referenced_keys_in(&schema, &mut referenced);
+            predicate.referenced_ids_in(&schema, &mut referenced);
             let mut origin = resolve_column_origin(input, id, qualifier, name, ctes)?;
             if referenced.contains(&key) {
                 origin.filtered = true;

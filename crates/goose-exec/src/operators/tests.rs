@@ -292,19 +292,27 @@ fn window_shards_keep_selected_deferred_payloads_aligned() {
             (0..n).map(|i| S::Int64(7 * i as i64)).collect(),
         ),
     ]);
-    let b = b.with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(
-        &(0..n).map(|i| i % 5 != 0).collect::<Vec<_>>(),
-    )));
+    let b = RowVector::new(Arc::new(b.schema.with_global_ids()), b.columns.clone())
+        .unwrap()
+        .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(
+            &(0..n).map(|i| i % 5 != 0).collect::<Vec<_>>(),
+        )));
     let batches: Vec<_> = (0..n)
         .step_by(501)
         .map(|i| b.slice(i, 501.min(n - i)))
         .collect();
+    let g_col = goose_ir::col_ref(b.schema.field(0));
+    let key_col = goose_ir::col_ref(b.schema.field(1));
     for partitioned in [true, false] {
         let rank = WindowExpr {
             func: WindowFunc::RowNumber,
             args: vec![],
-            partition_by: if partitioned { vec![col("g")] } else { vec![] },
-            order_by: vec![SortExpr::new(col("key"), false, true)],
+            partition_by: if partitioned {
+                vec![g_col.clone()]
+            } else {
+                vec![]
+            },
+            order_by: vec![SortExpr::new(key_col.clone(), false, true)],
             frame: None,
             filter: None,
             output_name: "rn".into(),
@@ -312,7 +320,7 @@ fn window_shards_keep_selected_deferred_payloads_aligned() {
         };
         let sum = WindowExpr {
             func: WindowFunc::Sum,
-            args: vec![col("key")],
+            args: vec![key_col.clone()],
             output_name: "total".into(),
             ..rank.clone()
         };

@@ -39,4 +39,5 @@ goose-vector = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]
+goose-ir = { workspace = true, features = ["test-utils"] }
 insta.workspace = true

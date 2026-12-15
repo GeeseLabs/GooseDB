@@ -16,7 +16,6 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Partitioning;
 use goose_ir::SetOp;
-use goose_ir::col;
 use goose_types::DataType;
 use goose_types::Field;
 use goose_types::Schema;
@@ -42,7 +41,9 @@ pub(crate) enum Layout {
 }
 
 pub(crate) fn columns(schema: &Schema, keys: &[usize]) -> Vec<Expr> {
-    keys.iter().map(|&i| col(&schema.field(i).name)).collect()
+    keys.iter()
+        .map(|&i| goose_ir::col_ref(schema.field(i)))
+        .collect()
 }
 
 impl Layout {
@@ -69,7 +70,9 @@ pub(crate) fn arb_schema() -> impl Strategy<Value = Schema> {
         Schema::new(
             cols.into_iter()
                 .enumerate()
-                .map(|(i, (ty, nullable))| Field::new(format!("c{i}"), ty, nullable))
+                .map(|(i, (ty, nullable))| {
+                    Field::new(format!("c{i}"), ty, nullable).with_id(goose_types::next_column_id())
+                })
                 .collect(),
         )
     })
@@ -87,7 +90,7 @@ pub(crate) fn compatible_schema(schema: &Schema) -> Schema {
                     DataType::Decimal(p, s) => DataType::Decimal(p + 1, (s + 1) % 5),
                     ty => ty.clone(),
                 };
-                Field::new(f.name.clone(), ty, f.nullable)
+                Field::new(f.name.clone(), ty, f.nullable).with_id(goose_types::next_column_id())
             })
             .collect(),
     )

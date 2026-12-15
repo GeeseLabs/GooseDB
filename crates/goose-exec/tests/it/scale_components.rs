@@ -366,6 +366,7 @@ fn window_spills_256_partitions_with_a_hot_partition_exactly() {
         .with_batch_size(1024)
         .with_morsel_size(BATCH_ROWS)
         .with_memory_limit_bytes(Some(LIMIT));
+    let logical = goose_ir::test_support::bind_test_plan(logical);
     let plan = PhysicalPlanner::new(&config, &catalog)
         .plan(&logical)
         .unwrap();
@@ -446,7 +447,10 @@ fn plan_wide_join(edges: &[(usize, usize)], rows: impl Fn(usize) -> usize) -> us
     }
     let stats = FixedStats(sizes);
     let logical = Optimizer::for_worker_pool(WORKERS, 1 << 20)
-        .optimize_with_stats(joined.unwrap(), Some(&stats))
+        .optimize_with_stats(
+            goose_ir::test_support::bind_test_plan(joined.unwrap()),
+            Some(&stats),
+        )
         .unwrap();
     let config = ExecutionConfig::default().with_num_drivers(2);
     let physical = PhysicalPlanner::new_with_stats(&config, &catalog, Some(&stats))

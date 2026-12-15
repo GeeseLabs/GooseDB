@@ -25,7 +25,6 @@ use goose_ir::BinaryOp;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::binary;
-use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_test_utils::eval_oracle;
@@ -404,11 +403,12 @@ fn only_root_residuals_can_follow_the_rebuilt_product() {
 }
 
 #[test]
-fn unbound_alias_and_sibling_keep_distinct_values() {
-    // Build unbound IR directly. The SQL binder normally assigns distinct IDs.
-    let field = |name: &str| Field::new(name, DataType::Int64, false);
-    let values = |names: &[&str], row: &[i64]| LogicalPlan::Values {
-        schema: Schema::new(names.iter().map(|name| field(name)).collect()),
+fn alias_and_sibling_keep_distinct_values_by_column_id() {
+    use goose_ir::col_ref;
+    use goose_types::next_column_id;
+    let field = |name: &str| Field::new(name, DataType::Int64, false).with_id(next_column_id());
+    let values = |fields: Vec<Field>, row: &[i64]| LogicalPlan::Values {
+        schema: Schema::new(fields),
         rows: vec![row.iter().copied().map(ScalarValue::Int64).collect()],
     };
     let join = |left: LogicalPlan, right: LogicalPlan, join_type, on| LogicalPlan::Join {
@@ -419,22 +419,27 @@ fn unbound_alias_and_sibling_keep_distinct_values() {
         on,
         filter: None,
     };
+    let a = field("a");
+    let d = field("d");
+    let left_x = field("x");
+    let b = field("b");
+    let right_x = field("x");
     let ad = join(
-        values(&["a"], &[1]),
-        values(&["d"], &[10]),
+        values(vec![a.clone()], &[1]),
+        values(vec![d.clone()], &[10]),
         JoinType::Cross,
         vec![],
     );
     let left = LogicalPlan::Project {
         input: Box::new(ad),
-        exprs: vec![col("a"), col("d").alias("x")],
-        schema: Schema::new(vec![field("a"), field("x")]),
+        exprs: vec![col_ref(&a), col_ref(&d).alias("x")],
+        schema: Schema::new(vec![a.clone(), left_x]),
     };
     let root = join(
         left,
-        values(&["b", "x"], &[1, 20]),
+        values(vec![b.clone(), right_x], &[1, 20]),
         JoinType::Inner,
-        vec![(col("a"), col("b"))],
+        vec![(col_ref(&a), col_ref(&b))],
     );
     let ctx = SessionContext::new();
     let expected = vec![

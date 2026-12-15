@@ -22,7 +22,8 @@ use goose_ir::LogicalPlan;
 use goose_ir::col_ref;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
-use goose_types::ColumnKey;
+use goose_types::ColumnId;
+use goose_types::Field;
 use goose_types::Schema;
 
 use super::cte::Replay;
@@ -58,13 +59,19 @@ impl OptimizerRule for FinalProjectionPruning {
 }
 
 fn prune_output(plan: LogicalPlan, join_payloads: bool) -> Result<(LogicalPlan, bool), IrError> {
-    let required = plan.schema_ref().fields.iter().map(|f| f.key()).collect();
+    let required = plan
+        .schema_ref()
+        .fields
+        .iter()
+        .map(Field::column_id)
+        .filter(|id| id.is_bound())
+        .collect();
     prune_node(plan, &required, join_payloads)
 }
 
 fn prune_node(
     plan: LogicalPlan,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     join_payloads: bool,
 ) -> Result<(LogicalPlan, bool), IrError> {
     let mut uses = CteUses::default();
@@ -116,19 +123,20 @@ fn projection_refs(schema: &Schema, keep: &[usize]) -> Option<Vec<Expr>> {
         .collect()
 }
 
-fn required_indices(schema: &Schema, required: &HashSet<ColumnKey>) -> Vec<usize> {
+fn required_indices(schema: &Schema, required: &HashSet<ColumnId>) -> Vec<usize> {
     count_fields(schema.len());
     schema.required_indices(required)
 }
 
-fn producer_keys(schema: &Schema, slots: Option<&HashSet<usize>>) -> HashSet<ColumnKey> {
+fn producer_keys(schema: &Schema, slots: Option<&HashSet<usize>>) -> HashSet<ColumnId> {
     count_fields(schema.len());
     schema
         .fields
         .iter()
         .enumerate()
         .filter(|(i, _)| slots.is_none_or(|s| s.contains(i)))
-        .map(|(_, f)| f.key())
+        .map(|(_, f)| f.column_id())
+        .filter(|id| id.is_bound())
         .collect()
 }
 
@@ -144,7 +152,7 @@ fn window_keep_flags(
     window_exprs: &[goose_ir::WindowExpr],
     partition_limit: Option<usize>,
     schema: &Schema,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
 ) -> Vec<bool> {
     let base_len = schema.len().saturating_sub(window_exprs.len());
     let win_required = |idx: usize, w: &goose_ir::WindowExpr| {
@@ -152,8 +160,7 @@ fn window_keep_flags(
             || schema
                 .fields
                 .get(base_len + idx)
-                .map(|f| required.contains(&f.key()))
-                .unwrap_or_else(|| required.contains(&ColumnKey::Name(w.output_name.clone())))
+                .is_some_and(|f| required.contains(&f.column_id()))
     };
     let selected = window_exprs
         .iter()
@@ -185,20 +192,20 @@ fn may_fail(expr: &Expr, input: &Schema) -> bool {
 fn keeps_projection(
     expr: &Expr,
     field: &goose_types::Field,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     input: &Schema,
 ) -> bool {
-    required.contains(&field.key()) || may_fail(expr, input)
+    required.contains(&field.column_id()) || may_fail(expr, input)
 }
 
 /// Whether pruning keeps an aggregate output; see [`keeps_projection`].
 fn keeps_aggregate(
     agg: &Expr,
     field: &goose_types::Field,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     input: &Schema,
 ) -> bool {
-    required.contains(&field.key()) || aggregate_inputs_may_fail(agg, input)
+    required.contains(&field.column_id()) || aggregate_inputs_may_fail(agg, input)
 }
 
 /// Whether an unused aggregate reads an input expression that can fail. The
@@ -226,9 +233,9 @@ fn window_may_fail(w: &goose_ir::WindowExpr, schema: &Schema) -> bool {
 
 fn required_for<'a>(
     input: &LogicalPlan,
-    mut keys: HashSet<ColumnKey>,
+    mut keys: HashSet<ColumnId>,
     expressions: impl IntoIterator<Item = &'a Expr>,
-) -> HashSet<ColumnKey> {
+) -> HashSet<ColumnId> {
     add_required_keys(&input.schema_ref(), &mut keys, expressions);
     keys
 }
@@ -237,7 +244,7 @@ fn required_for<'a>(
 // synthesizing a new reference. Share one index across all projection outputs.
 fn add_required_keys<'a>(
     schema: &Schema,
-    keys: &mut HashSet<ColumnKey>,
+    keys: &mut HashSet<ColumnId>,
     expressions: impl IntoIterator<Item = &'a Expr>,
 ) {
     let mut index = None;
@@ -252,18 +259,17 @@ fn add_required_keys<'a>(
                 } => {
                     let index = index.get_or_insert_with(|| slot_index(schema));
                     count_fields(1);
-                    let key = index
+                    let resolved = index
                         .resolve_column(*id, qualifier.as_deref(), name)
-                        .map_or_else(
-                            || ColumnKey::from_column(*id, name),
-                            |i| schema.field(i).key(),
-                        );
-                    keys.insert(key);
+                        .map_or(*id, |i| schema.field(i).column_id());
+                    if resolved.is_bound() {
+                        keys.insert(resolved);
+                    }
                 }
                 Expr::ScalarSubquery(p)
                 | Expr::Exists { subquery: p, .. }
                 | Expr::InSubquery { subquery: p, .. } => {
-                    p.outer_reference_keys_in(1, schema, keys);
+                    p.outer_reference_ids_in(1, schema, keys);
                 }
                 _ => {}
             }
@@ -282,7 +288,7 @@ fn narrow_union_indices(
     inputs: &[LogicalPlan],
     all: bool,
     schema: &Schema,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
 ) -> Option<Vec<usize>> {
     if !all {
         return None;
@@ -314,22 +320,19 @@ fn narrow_union_indices(
     valid.then_some(keep)
 }
 
-fn sink_required_keys(in_schema: &Schema, spec: &goose_ir::SinkSpec) -> HashSet<ColumnKey> {
-    let mut child_req: HashSet<ColumnKey> = in_schema.fields.iter().map(|f| f.key()).collect();
-    for part_col in &spec.partition_by {
-        if let Some(f) = in_schema.field_by_name(part_col) {
-            child_req.insert(f.key());
-        } else {
-            child_req.insert(ColumnKey::Name(part_col.clone()));
-        }
-    }
-    child_req
+fn sink_required_keys(in_schema: &Schema, _spec: &goose_ir::SinkSpec) -> HashSet<ColumnId> {
+    in_schema
+        .fields
+        .iter()
+        .map(Field::column_id)
+        .filter(|id| id.is_bound())
+        .collect()
 }
 
 fn expand_indices(
     projections: &[Vec<Expr>],
     schema: &Schema,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     input: &Schema,
 ) -> Result<Vec<usize>, IrError> {
     if projections.iter().any(|set| set.len() != schema.len()) {
@@ -338,7 +341,7 @@ fn expand_indices(
     count_fields(schema.len());
     Ok((0..schema.len())
         .filter(|&i| {
-            required.contains(&schema.field(i).key())
+            required.contains(&schema.field(i).column_id())
                 || projections.iter().any(|set| may_fail(&set[i], input))
         })
         .collect())
@@ -347,8 +350,8 @@ fn expand_indices(
 /// Input requirements for operators whose own schema and expressions need no rewrite.
 fn passthrough_input<'a>(
     plan: &'a LogicalPlan,
-    required: &HashSet<ColumnKey>,
-) -> Option<(&'a LogicalPlan, HashSet<ColumnKey>)> {
+    required: &HashSet<ColumnId>,
+) -> Option<(&'a LogicalPlan, HashSet<ColumnId>)> {
     match plan {
         LogicalPlan::Filter { input, predicate } => {
             Some((input, required_for(input, required.clone(), [predicate])))
@@ -369,7 +372,13 @@ fn passthrough_input<'a>(
         LogicalPlan::Limit { input, .. } => Some((input, required.clone())),
         LogicalPlan::Distinct { input } => Some((
             input,
-            input.schema_ref().fields.iter().map(|f| f.key()).collect(),
+            input
+                .schema_ref()
+                .fields
+                .iter()
+                .map(Field::column_id)
+                .filter(|id| id.is_bound())
+                .collect(),
         )),
         LogicalPlan::Sink { input, spec } => {
             Some((input, sink_required_keys(&input.schema_ref(), spec)))
@@ -381,7 +390,7 @@ fn passthrough_input<'a>(
 #[stacksafe::stacksafe]
 fn collect_cte_uses<'a>(
     plan: &'a LogicalPlan,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     found: &mut CteUses<'a>,
 ) -> Result<(), IrError> {
     #[cfg(test)]
@@ -528,8 +537,13 @@ fn collect_cte_uses<'a>(
         }
         LogicalPlan::SetOperation { inputs, .. } => {
             for branch in inputs {
-                let all_cols: HashSet<ColumnKey> =
-                    branch.schema_ref().fields.iter().map(|f| f.key()).collect();
+                let all_cols: HashSet<ColumnId> = branch
+                    .schema_ref()
+                    .fields
+                    .iter()
+                    .map(Field::column_id)
+                    .filter(|id| id.is_bound())
+                    .collect();
                 collect_cte_uses(branch, &all_cols, found)?;
             }
             Ok(())
@@ -543,9 +557,18 @@ fn collect_cte_uses<'a>(
             for branch in inputs {
                 let s = branch.schema_ref();
                 count_fields(keep.as_ref().map_or(s.len(), Vec::len));
-                let req: HashSet<ColumnKey> = match &keep {
-                    Some(indices) => indices.iter().map(|&i| s.fields[i].key()).collect(),
-                    None => s.fields.iter().map(|f| f.key()).collect(),
+                let req: HashSet<ColumnId> = match &keep {
+                    Some(indices) => indices
+                        .iter()
+                        .map(|&i| s.fields[i].column_id())
+                        .filter(|id| id.is_bound())
+                        .collect(),
+                    None => s
+                        .fields
+                        .iter()
+                        .map(Field::column_id)
+                        .filter(|id| id.is_bound())
+                        .collect(),
                 };
                 collect_cte_uses(branch, &req, found)?;
             }
@@ -560,7 +583,7 @@ fn collect_cte_uses<'a>(
 #[stacksafe::stacksafe]
 fn prune_join_input(
     plan: LogicalPlan,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     uses: &PruneState,
 ) -> Result<(LogicalPlan, bool), IrError> {
     let (plan, changed) = prune(plan, required, uses)?;
@@ -588,7 +611,7 @@ fn prune_join_input(
 #[stacksafe::stacksafe]
 fn prune(
     mut plan: LogicalPlan,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     uses: &PruneState,
 ) -> Result<(LogicalPlan, bool), IrError> {
     #[cfg(test)]
@@ -613,7 +636,7 @@ fn prune(
                     spec.schema
                         .fields
                         .get(i)
-                        .is_none_or(|f| needed.contains(&f.key()))
+                        .is_none_or(|f| needed.contains(&f.column_id()))
                 });
                 let changed = indices.len() != before;
                 return Ok((plan, changed));
@@ -642,19 +665,28 @@ fn prune(
                 }
             }
             // A constant carries cardinality without keeping payloads alive under COUNT(*).
-            let (final_exprs, final_schema, proj_changed) =
-                if kept_exprs.is_empty() && !exprs.is_empty() {
-                    let constant = vec![goose_ir::lit(true).alias("__const")];
-                    let fields = Schema::new(vec![goose_types::Field::new(
-                        "__const",
-                        goose_types::DataType::Boolean,
-                        false,
-                    )]);
-                    let changed = constant != *exprs || fields != *schema;
-                    (constant, fields, changed)
+            let (final_exprs, final_schema, proj_changed) = if kept_exprs.is_empty()
+                && !exprs.is_empty()
+            {
+                let constant = vec![goose_ir::lit(true).alias("__const")];
+                let already_const = *exprs == constant
+                    && schema.len() == 1
+                    && schema.field(0).name == "__const"
+                    && schema.field(0).data_type == goose_types::DataType::Boolean
+                    && !schema.field(0).nullable
+                    && schema.field(0).column_id().is_bound();
+                if already_const {
+                    (constant, schema.clone(), false)
                 } else {
-                    (kept_exprs, Schema::new(kept_fields), dropped)
-                };
+                    let fields = Schema::new(vec![
+                        goose_types::Field::new("__const", goose_types::DataType::Boolean, false)
+                            .with_id(goose_types::next_column_id()),
+                    ]);
+                    (constant, fields, true)
+                }
+            } else {
+                (kept_exprs, Schema::new(kept_fields), dropped)
+            };
 
             let child_req = required_for(input, HashSet::new(), &final_exprs);
             let (new_input, child_changed) = prune(input.take(), &child_req, uses)?;
@@ -832,8 +864,8 @@ fn prune(
                 };
                 let kept_index = slot_index(kept);
                 let other_index = slot_index(other);
-                if required.iter().all(|k| {
-                    kept_index.first_by_key(k).is_some() && other_index.first_by_key(k).is_none()
+                if required.iter().all(|&k| {
+                    kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
                 }) {
                     let keys = on
                         .iter()
@@ -909,7 +941,12 @@ fn prune(
                 let output = child.schema_ref();
                 if output.len() < original.len() {
                     count_fields(output.len());
-                    let retained = output.fields.iter().map(|f| f.key()).collect();
+                    let retained = output
+                        .fields
+                        .iter()
+                        .map(Field::column_id)
+                        .filter(|id| id.is_bound())
+                        .collect();
                     local
                         .projections
                         .insert(cte.id, required_indices(&original, &retained));
@@ -941,7 +978,12 @@ fn prune(
                         exprs: fields.fields.iter().map(col_ref).collect(),
                         schema: fields.clone(),
                     };
-                    let wanted = fields.fields.iter().map(|f| f.key()).collect();
+                    let wanted = fields
+                        .fields
+                        .iter()
+                        .map(Field::column_id)
+                        .filter(|id| id.is_bound())
+                        .collect();
                     branches.push(prune(projected, &wanted, uses)?.0);
                 }
                 *inputs = branches;
@@ -965,7 +1007,13 @@ fn prune_set_inputs(
     let mut changed = false;
     let mut children = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let required = input.schema_ref().fields.iter().map(|f| f.key()).collect();
+        let required = input
+            .schema_ref()
+            .fields
+            .iter()
+            .map(Field::column_id)
+            .filter(|id| id.is_bound())
+            .collect();
         let (child, pruned) = prune(input, &required, uses)?;
         changed |= pruned;
         children.push(child);
@@ -1013,7 +1061,8 @@ mod tests {
         let schema = Schema::new(vec![
             Field::new("payload", DataType::Utf8, true),
             Field::new("flag", DataType::Boolean, true),
-        ]);
+        ])
+        .with_global_ids();
         let scan = || LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
         let reference = || LogicalPlan::CteRef {
             id: 1,
@@ -1075,7 +1124,12 @@ mod tests {
             }),
         };
         for width in [WIDTH, WIDTH / 2] {
-            let required = consumer.fields.iter().take(width).map(Field::key).collect();
+            let required = consumer
+                .fields
+                .iter()
+                .take(width)
+                .map(Field::column_id)
+                .collect();
             let mut found = CteUses::default();
             TEST_REPLAY_FIELDS.set(0);
             TEST_PRUNE_FIELD_COMPARISONS.set(0);
@@ -1095,7 +1149,7 @@ mod tests {
             .fields
             .iter()
             .take(WIDTH / 2)
-            .map(Field::key)
+            .map(Field::column_id)
             .collect();
         for values in [false, true] {
             let mut input = plan.clone();
@@ -1127,8 +1181,8 @@ mod tests {
     #[test]
     fn swapped_cte_keys_prevent_positional_pruning() {
         let producer = Schema::new(vec![
-            Field::new("k", DataType::Int64, true),
-            Field::new("n", DataType::Int64, true),
+            Field::new("k", DataType::Int64, true).with_id(ColumnId(1)),
+            Field::new("n", DataType::Int64, true).with_id(ColumnId(2)),
         ]);
         let consumer = Schema::new(vec![producer.field(1).clone(), producer.field(0).clone()]);
         let plan = LogicalPlan::WithCtes {
@@ -1142,7 +1196,7 @@ mod tests {
                 schema: consumer.clone(),
             }),
         };
-        let required = HashSet::from([consumer.field(1).key()]);
+        let required = HashSet::from([consumer.field(1).column_id()]);
         let (out, changed) = prune_node(plan, &required, false).unwrap();
         assert!(!changed);
         let LogicalPlan::WithCtes { ctes, body } = &out else {
@@ -1155,11 +1209,11 @@ mod tests {
 
     #[test]
     fn cte_replay_checks_every_slot_retained_by_a_duplicate_key() {
-        let field = |name| Field::new(name, DataType::Int64, false);
+        let field = |name, id| Field::new(name, DataType::Int64, false).with_id(ColumnId(id));
         let schema = Schema::new(vec![
-            field("x").with_qualifier("l"),
-            field("x").with_qualifier("r"),
-            field("unused"),
+            field("x", 1).with_qualifier("l"),
+            field("x", 1).with_qualifier("r"),
+            field("unused", 3),
         ]);
         // The requested x agrees at position zero, but retaining x also
         // retains position one, where the consumer expects y.
@@ -1174,10 +1228,10 @@ mod tests {
             }],
             body: Box::new(LogicalPlan::CteRef {
                 id: 1,
-                schema: Schema::new(vec![field("x"), field("y"), field("unused")]),
+                schema: Schema::new(vec![field("x", 1), field("y", 2), field("unused", 3)]),
             }),
         };
-        let required = HashSet::from([field("x").key()]);
+        let required = HashSet::from([ColumnId(1)]);
         TEST_CTE_USE_VISITS.set(0);
         assert_eq!(
             prune_node(plan.clone(), &required, false).unwrap(),
@@ -1188,58 +1242,54 @@ mod tests {
 
     #[test]
     fn cte_projection_requires_each_retained_reference_to_round_trip() {
-        for qualifier in [Some("r"), None] {
-            let mut x = Field::new("x", DataType::Int64, false);
-            x.qualifier = qualifier.map(String::from);
-            let schema = Schema::new(vec![
-                Field::new("x", DataType::Int64, false).with_id(goose_types::ColumnId(17)),
-                x,
-            ]);
-            let plan = LogicalPlan::WithCtes {
-                ctes: vec![goose_ir::CteDef {
-                    id: 1,
-                    materialized: true,
-                    plan: LogicalPlan::Values {
-                        schema: schema.clone(),
-                        rows: vec![],
-                    },
-                }],
-                body: Box::new(LogicalPlan::CteRef {
-                    id: 1,
+        let schema = Schema::new(vec![
+            Field::new("x", DataType::Int64, false).with_id(goose_types::ColumnId(17)),
+            Field::new("x", DataType::Int64, false)
+                .with_id(goose_types::ColumnId(18))
+                .with_qualifier("r"),
+        ]);
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![goose_ir::CteDef {
+                id: 1,
+                materialized: true,
+                plan: LogicalPlan::Values {
                     schema: schema.clone(),
-                }),
-            };
-            TEST_PRUNE_VISITS.set(0);
-            let (out, changed) =
-                prune_node(plan, &HashSet::from([schema.field(1).key()]), false).unwrap();
-            assert_eq!(TEST_PRUNE_VISITS.get(), 3);
-            assert_eq!(changed, qualifier.is_some());
-            let LogicalPlan::WithCtes { ctes, body } = &out else {
-                panic!()
-            };
-            assert_eq!(ctes[0].plan.schema(), body.schema());
-            if changed {
-                let LogicalPlan::Project { exprs, .. } = &ctes[0].plan else {
-                    panic!()
-                };
-                assert_eq!(exprs.len(), 1);
-                assert_eq!(super::super::bindings::slot(&exprs[0], &schema), Some(1));
-            }
-        }
+                    rows: vec![],
+                },
+            }],
+            body: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: schema.clone(),
+            }),
+        };
+        TEST_PRUNE_VISITS.set(0);
+        let (out, changed) =
+            prune_node(plan, &HashSet::from([schema.field(1).column_id()]), false).unwrap();
+        assert_eq!(TEST_PRUNE_VISITS.get(), 3);
+        assert!(changed);
+        let LogicalPlan::WithCtes { ctes, body } = &out else {
+            panic!()
+        };
+        assert_eq!(ctes[0].plan.schema(), body.schema());
+        let LogicalPlan::Project { exprs, .. } = &ctes[0].plan else {
+            panic!()
+        };
+        assert_eq!(exprs.len(), 1);
+        assert_eq!(super::super::bindings::slot(&exprs[0], &schema), Some(1));
     }
 
     #[test]
     fn pruning_only_removes_visible_scan_slots() {
         let schema = Schema::new(vec![
             Field::new("hidden", DataType::Int64, false).with_id(goose_types::ColumnId(17)),
-            Field::new("k", DataType::Int64, false),
-            Field::new("unused", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false).with_id(goose_types::ColumnId(18)),
+            Field::new("unused", DataType::Int64, false).with_id(goose_types::ColumnId(19)),
         ]);
         let mut scan = TableScanSpec::new("t", schema.clone());
         scan.projection = Some(vec![2, 1]);
         scan.filters
             .push(col_ref(schema.field(0)).gt(goose_ir::lit(0i64)));
-        let required = HashSet::from([schema.field(1).key()]);
+        let required = HashSet::from([schema.field(1).column_id()]);
         TEST_PRUNE_VISITS.set(0);
         let (out, changed) = prune_node(LogicalPlan::TableScan(scan), &required, false).unwrap();
         assert!(changed);
@@ -1251,7 +1301,9 @@ mod tests {
     #[test]
     fn deep_union_cte_is_visited_once_per_pruning_walk() {
         const DEPTH: usize = 4096;
-        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(ColumnId(1)),
+        ]);
         let leaf = LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
         let mut producer = leaf.clone();
         for _ in 0..DEPTH {
@@ -1281,8 +1333,12 @@ mod tests {
 
     #[test]
     fn right_join_requires_a_unique_infallible_left_key() {
-        let left = Schema::new(vec![Field::new("l", DataType::Int64, false)]);
-        let right = Schema::new(vec![Field::new("r", DataType::Int64, false)]);
+        let left = Schema::new(vec![
+            Field::new("l", DataType::Int64, false).with_id(ColumnId(1)),
+        ]);
+        let right = Schema::new(vec![
+            Field::new("r", DataType::Int64, false).with_id(ColumnId(2)),
+        ]);
         for rows in [1, 2] {
             let plan = LogicalPlan::Join {
                 left: Box::new(LogicalPlan::Values {
@@ -1294,12 +1350,12 @@ mod tests {
                     right.clone(),
                 ))),
                 join_type: JoinType::Right,
-                on: vec![(col("l"), col("r"))],
+                on: vec![(col_ref(left.field(0)), col_ref(right.field(0)))],
                 filter: None,
                 schema: left.merge(&right),
             };
             let (plan, _) =
-                prune_node(plan, &HashSet::from([right.field(0).key()]), false).unwrap();
+                prune_node(plan, &HashSet::from([right.field(0).column_id()]), false).unwrap();
             assert_eq!(matches!(plan, LogicalPlan::TableScan(_)), rows == 1);
         }
     }

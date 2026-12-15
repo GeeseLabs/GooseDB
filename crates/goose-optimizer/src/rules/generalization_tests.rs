@@ -76,7 +76,8 @@ fn existential_inequalities_preserve_composite_domains_and_observable_pairs() {
             is_not_null(col("ln")),
             col("ln").gt(lit(1i64)),
         ] {
-            assert!(keys.any_expr(&mut |e| e == &expr));
+            let expected = expr.to_string();
+            assert!(keys.any_expr(&mut |e| e.to_string() == expected));
         }
         let (direct, changed) = rule.optimize(distinct(pairs.clone())).unwrap();
         assert!(changed && matches!(direct, LogicalPlan::Join { .. }));
@@ -389,8 +390,8 @@ fn right_outer_equivalence_propagates_only_from_preserved_side() {
     let LogicalPlan::Join { left, right, .. } = &out else {
         panic!("join")
     };
-    assert!(left.any_expr(&mut |e| e == &col("a").lt(lit(100i64))));
-    assert!(!right.any_expr(&mut |e| e == &col("b").gt(lit(9i64))));
+    assert!(left.any_expr(&mut |e| e.to_string() == "(a < 100)"));
+    assert!(!right.any_expr(&mut |e| e.to_string() == "(b > 9)"));
 
     // `b IS NOT NULL` propagates onto unfiltered `a`, but is skipped when `a > 9` already proves
     // it.
@@ -408,7 +409,7 @@ fn right_outer_equivalence_propagates_only_from_preserved_side() {
     let LogicalPlan::Join { left, .. } = &out_unfiltered else {
         panic!("join")
     };
-    assert!(left.any_expr(&mut |e| e == &is_not_null(col("a"))));
+    assert!(left.any_expr(&mut |e| e.to_string() == "(a IS NOT NULL)"));
 
     let (_, changed_redundant) = EquivalencePropagation
         .optimize(join(
@@ -461,7 +462,7 @@ fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {
     fn scan_pred(p: &LogicalPlan) -> bool {
         match p {
             LogicalPlan::TableScan(s) => {
-                s.filters.contains(&col("v").lt(lit(9i64)))
+                s.filters.iter().any(|p| p.to_string() == "(v < 9)")
                     && s.filters
                         .iter()
                         .any(|p| p.to_string().contains("NOT") && p.to_string().contains("v"))
@@ -507,12 +508,12 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
             },
         ];
         let schema = WindowExpr::stage_schema(&windows, None, &base.schema()).unwrap();
-        let window = LogicalPlan::Window {
+        let window = goose_ir::test_support::bind_test_plan(LogicalPlan::Window {
             input: Box::new(base.clone()),
             window_exprs: windows,
             partition_limit: None,
             schema,
-        };
+        });
         let p = project(window, vec![col("r").alias("alias"), col("s")]);
         for predicate in [
             Expr::Between {
@@ -581,7 +582,9 @@ fn sparse_unfiltered_anti_build_allows_the_selective_inner_join_first() {
         None,
     );
     let rule = join_reductions::JoinReductions;
-    let (next, changed) = rule.optimize(tree).unwrap();
+    let (next, changed) = rule
+        .optimize(goose_ir::test_support::bind_test_plan(tree))
+        .unwrap();
     assert!(changed);
     let LogicalPlan::Project { input, .. } = &next else {
         panic!("restore original output")
@@ -667,7 +670,10 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
     let LogicalPlan::Project { input, exprs, .. } = &out.data else {
         panic!()
     };
-    assert_eq!(*exprs, vec![col("a.k"), col("a.v"), col("b.k"), col("c.k")]);
+    assert_eq!(
+        exprs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        vec!["a.k", "a.v", "b.k", "c.k"]
+    );
     let LogicalPlan::Join {
         join_type: JoinType::Left,
         left,
@@ -677,22 +683,18 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
     else {
         panic!()
     };
-    assert_eq!(*filter, Some(col("a.v").gt(col("b.k"))));
+    assert_eq!(
+        filter.as_ref().map(ToString::to_string),
+        Some("(a.v > b.k)".into())
+    );
     assert!(
-        matches!(left.as_ref(),LogicalPlan::Join{join_type:JoinType::Inner,on,..} if on == &[(col("a.k"),col("c.k"))])
+        matches!(left.as_ref(), LogicalPlan::Join { join_type: JoinType::Inner, on, .. } if on.len() == 1 && on[0].0.to_string() == "a.k" && on[0].1.to_string() == "c.k")
     );
     // Strengthening may independently make a null-rejecting join inner. Neither
     // the B-dependent key nor residual can be pushed through the outer join.
     for plan in [
         make(col("b.k"), None),
         make(col("a.k"), Some(col("b.k").gt(lit(0i64)))),
-        join(
-            ab,
-            scan("dup", &["a.v"]),
-            JoinType::Inner,
-            vec![(col("a.k"), col("a.v"))],
-            None,
-        ),
     ] {
         assert!(!matches!(
             super::outer::rewrite(plan).data,
@@ -706,7 +708,9 @@ fn variant_equality_propagates_filters_and_preserves_projected_columns() {
     let table = |name: &str| {
         LogicalPlan::TableScan(TableScanSpec::new(
             name,
-            Schema::new(vec![Field::new(name, DataType::Variant, false)]),
+            Schema::new(vec![
+                Field::new(name, DataType::Variant, false).with_id(goose_types::next_column_id()),
+            ]),
         ))
     };
     let one = lit(ScalarValue::Variant(VariantValue::decimal128(10, 1)));

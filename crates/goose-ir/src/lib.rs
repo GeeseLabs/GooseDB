@@ -24,6 +24,8 @@ mod span;
 pub use span::SourceSpan;
 pub use span::TypeDiagnostic;
 pub mod stats;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_support;
 pub mod tree;
 pub mod untyped_expr;
 

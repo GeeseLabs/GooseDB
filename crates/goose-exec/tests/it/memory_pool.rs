@@ -342,17 +342,19 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
     let scan = || LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
 
     let agg_plan = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&LogicalPlan::Aggregate {
-            input: Box::new(scan()),
-            group_exprs: vec![col("k")],
-            default_groups: vec![],
-            aggr_exprs: vec![count(col("v")), sum(col("v"))],
-            schema: Schema::new(vec![
-                Field::new("k", DataType::Int64, false),
-                Field::new("c", DataType::Int64, false),
-                Field::new("s", DataType::Int64, true),
-            ]),
-        })
+        .plan(&goose_ir::test_support::bind_test_plan(
+            LogicalPlan::Aggregate {
+                input: Box::new(scan()),
+                group_exprs: vec![col("k")],
+                default_groups: vec![],
+                aggr_exprs: vec![count(col("v")), sum(col("v"))],
+                schema: Schema::new(vec![
+                    Field::new("k", DataType::Int64, false),
+                    Field::new("c", DataType::Int64, false),
+                    Field::new("s", DataType::Int64, true),
+                ]),
+            },
+        ))
         .unwrap();
 
     let join_schema = Schema::new(vec![
@@ -362,7 +364,7 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
         Field::new("rv", DataType::Int64, false),
     ]);
     let join_plan = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&LogicalPlan::Join {
+        .plan(&goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(scan()),
             right: Box::new(LogicalPlan::Project {
                 input: Box::new(scan()),
@@ -376,14 +378,14 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
             on: vec![(col("k"), col("rk"))],
             filter: None,
             schema: join_schema,
-        })
+        }))
         .unwrap();
 
     let sort_plan = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&LogicalPlan::Sort {
+        .plan(&goose_ir::test_support::bind_test_plan(LogicalPlan::Sort {
             input: Box::new(scan()),
             exprs: vec![SortExpr::new(col("v"), false, false)],
-        })
+        }))
         .unwrap();
 
     let win_schema = Schema::new(vec![
@@ -392,21 +394,23 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
         Field::new("rn", DataType::Int64, false),
     ]);
     let win_plan = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&LogicalPlan::Window {
-            input: Box::new(scan()),
-            window_exprs: vec![WindowExpr {
-                func: WindowFunc::RowNumber,
-                args: vec![],
-                partition_by: vec![],
-                order_by: vec![SortExpr::new(col("v"), true, false)],
-                frame: None,
-                filter: None,
-                output_name: "rn".into(),
-                data_type: DataType::Int64,
-            }],
-            partition_limit: None,
-            schema: win_schema,
-        })
+        .plan(&goose_ir::test_support::bind_test_plan(
+            LogicalPlan::Window {
+                input: Box::new(scan()),
+                window_exprs: vec![WindowExpr {
+                    func: WindowFunc::RowNumber,
+                    args: vec![],
+                    partition_by: vec![],
+                    order_by: vec![SortExpr::new(col("v"), true, false)],
+                    frame: None,
+                    filter: None,
+                    output_name: "rn".into(),
+                    data_type: DataType::Int64,
+                }],
+                partition_limit: None,
+                schema: win_schema,
+            },
+        ))
         .unwrap();
 
     for (name, plan) in [
@@ -847,6 +851,7 @@ fn physical_pull_stream_backpressures_project_filter_limit_and_cleans_up_on_drop
         .with_num_drivers(1)
         .with_batch_size(batch_size)
         .with_morsel_size(batch_size * 4);
+    let logical = goose_ir::test_support::bind_test_plan(logical);
     let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
     let pool = MemoryPool::new(192 * 1024);
     let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());

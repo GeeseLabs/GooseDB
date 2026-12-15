@@ -1196,7 +1196,7 @@ fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
 pub(super) struct KeyFacts {
     global: UniqueKeySet,
     local: UniqueKeySet,
-    lineage: Vec<(usize, Option<String>, ColumnKey)>,
+    lineage: Vec<(usize, Option<String>, ColumnId)>,
 }
 
 impl KeyFacts {
@@ -1243,7 +1243,7 @@ impl KeyFacts {
                     PhysicalPlan::Scan { spec } => Some(spec.table_name.clone()),
                     _ => None,
                 };
-                lineage.push((slot, table, field.key()));
+                lineage.push((slot, table, field.column_id()));
             }
         }
         Self {

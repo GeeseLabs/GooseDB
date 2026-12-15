@@ -15,7 +15,6 @@
 use std::collections::HashSet;
 
 use goose_types::ColumnId;
-use goose_types::ColumnKey;
 use goose_types::Schema;
 
 use crate::expr::Expr;
@@ -189,28 +188,30 @@ impl Expr {
         });
     }
 
-    /// Collect column keys after resolving references against the input,
-    /// including qualified fallback when the input has no matching ID.
-    pub fn referenced_keys_in(&self, schema: &Schema, out: &mut HashSet<ColumnKey>) {
+    /// Collect bound [`ColumnId`]s referenced after resolving against `schema`.
+    pub fn referenced_ids_in(&self, schema: &Schema, out: &mut HashSet<ColumnId>) {
         self.walk_scope_refs(&mut |node| match node {
             ScopeRef::Column(id, qualifier, name) => {
-                let key = schema.resolve_column(id, qualifier, name).map_or_else(
-                    || ColumnKey::from_column(id, name),
-                    |idx| schema.field(idx).key(),
-                );
-                out.insert(key);
+                let resolved = schema
+                    .resolve_column(id, qualifier, name)
+                    .map_or(id, |idx| schema.field(idx).column_id());
+                if resolved.is_bound() {
+                    out.insert(resolved);
+                }
             }
-            ScopeRef::Subquery(subquery) => subquery.outer_reference_keys_in(1, schema, out),
+            ScopeRef::Subquery(subquery) => subquery.outer_reference_ids_in(1, schema, out),
         });
     }
 
-    /// Collects authoritative [`ColumnKey`]s referenced by this expression.
-    pub fn referenced_column_keys(&self, out: &mut HashSet<ColumnKey>) {
+    /// Collects authoritative bound [`ColumnId`]s referenced by this expression.
+    pub fn referenced_column_ids(&self, out: &mut HashSet<ColumnId>) {
         self.walk_scope_refs(&mut |node| match node {
-            ScopeRef::Column(id, _qualifier, name) => {
-                out.insert(ColumnKey::from_column(id, name));
+            ScopeRef::Column(id, _qualifier, _name) => {
+                if id.is_bound() {
+                    out.insert(id);
+                }
             }
-            ScopeRef::Subquery(subquery) => subquery.outer_reference_keys(1, out),
+            ScopeRef::Subquery(subquery) => subquery.outer_reference_ids(1, out),
         });
     }
 

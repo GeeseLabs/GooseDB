@@ -217,11 +217,12 @@ fn test_cost_based_join_reorder_star_schema_and_outer_safety() {
         Field::new("d_year", DataType::Int32, false),
         Field::new("lo_revenue", DataType::Int64, false),
     ]);
-    let root = LogicalPlan::Project {
+    let root = goose_ir::test_support::bind_test_plan(LogicalPlan::Project {
         input: Box::new(top_filter),
         exprs: vec![col("d_year"), col("lo_revenue")],
-        schema: proj_schema.clone(),
-    };
+        schema: proj_schema,
+    });
+    let proj_schema = root.schema();
 
     let optimizer = Optimizer::new();
     let no_catalog = optimizer.optimize_with_trace(root.clone()).unwrap();
@@ -311,10 +312,14 @@ fn test_optimizer_rules_through_sink_preserve_output_and_prune_deep() {
     );
     spec.partition_by = vec!["c_mktsegment".into()];
     spec.options = SinkOptions::new().with_profile(ParquetEncoderProfile::FastQuery);
-    let sink = LogicalPlan::Sink {
+    let sink = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
         input: Box::new(proj),
         spec,
+    });
+    let LogicalPlan::Sink { input: orig_in, .. } = &sink else {
+        panic!("expected Sink");
     };
+    let proj_schema = orig_in.schema();
 
     let opt = Optimizer::new().optimize_with_trace(sink).unwrap();
     let tree = opt.plan.display_tree();
@@ -406,6 +411,7 @@ fn test_join_reorder_seeds_by_estimated_rows_not_raw_base_rows() {
         ("selective_join_window", windowed),
         ("selective_join", j2),
     ] {
+        let plan = goose_ir::test_support::bind_test_plan(plan);
         let tree = Optimizer::new()
             .optimize_with_stats(plan, Some(&stats))
             .unwrap()
@@ -541,14 +547,14 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
         Field::new("promotions", DataType::Float64, true),
         Field::new("total", DataType::Float64, true),
     ]);
-    let plan = LogicalPlan::Join {
+    let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
         left: Box::new(left),
         right: Box::new(right),
         join_type: JoinType::Cross,
         on: vec![],
         filter: None,
         schema,
-    };
+    });
 
     let opt = Optimizer::new();
     let pre = opt.optimize_pre_routing(plan, Some(&stats), false).unwrap();
@@ -593,11 +599,11 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
         ]),
     };
     let union_schema = dup_agg.schema();
-    let dup_plan = LogicalPlan::Union {
+    let dup_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Union {
         all: true,
         inputs: vec![dup_agg.clone(), dup_agg],
         schema: union_schema,
-    };
+    });
     let pre_non_join = opt
         .optimize_pre_routing(dup_plan, Some(&stats), false)
         .unwrap();

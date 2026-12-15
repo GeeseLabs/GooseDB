@@ -201,13 +201,12 @@ fn defer_build_keys(
             .iter()
             .filter(|e| bare_column_index(e, group_input).is_none()),
     ) {
-        expr.referenced_keys_in(group_input, &mut referenced);
+        expr.referenced_ids_in(group_input, &mut referenced);
     }
     for key in referenced {
-        // A name-only key omits its qualifier. Protect every matching occurrence.
-        group_input.index_of_key(&key)?;
+        group_input.index_of_id(key)?;
         for (field, &slot) in group_input.fields.iter().zip(&columns) {
-            if field.key() == key {
+            if field.column_id() == key {
                 protected.extend(slot);
             }
         }

@@ -401,15 +401,15 @@ pub(super) fn detect_disjunctive_left_semi_filter(
                             continue;
                         }
                         let mut refs = std::collections::HashSet::new();
-                        conjunct.referenced_keys_in(&cur_schema, &mut refs);
+                        conjunct.referenced_ids_in(&cur_schema, &mut refs);
                         if refs.is_empty() {
                             continue;
                         }
                         let mut used_indices: Vec<usize> = Vec::new();
                         let mut all_from_left_builds = true;
-                        for k in &refs {
+                        for &k in &refs {
                             let Some(join_idx) = cur_schema
-                                .index_of_key(k)
+                                .index_of_id(k)
                                 .and_then(|idx| from_left_build[idx])
                             else {
                                 all_from_left_builds = false;

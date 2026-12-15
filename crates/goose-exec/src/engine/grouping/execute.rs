@@ -773,11 +773,11 @@ fn try_enable_narrow_decimal_scan(
     }
     let mut group_keys = std::collections::HashSet::new();
     for g in &agg_exec.group_exprs {
-        g.referenced_keys_in(input_schema, &mut group_keys);
+        g.referenced_ids_in(input_schema, &mut group_keys);
     }
     let mut group_slots = vec![false; input_schema.len()];
     for key in group_keys {
-        if let Some(slot) = input_schema.index_of_key(&key) {
+        if let Some(slot) = input_schema.index_of_id(key) {
             group_slots[slot] = true;
         }
     }

@@ -24,7 +24,7 @@ use goose_ir::binary;
 use goose_ir::cast;
 use goose_ir::col_ref;
 use goose_ir::lit;
-use goose_types::ColumnKey;
+use goose_types::ColumnId;
 use goose_types::DataType;
 use goose_types::Field;
 use goose_types::Schema;
@@ -276,8 +276,8 @@ impl SqlBinder<'_> {
                 .collect::<exn::Result<Vec<_>, _>>()?
         } else {
             let mut used = HashSet::new();
-            on.referenced_column_keys(&mut used);
-            aggregate.referenced_column_keys(&mut used);
+            on.referenced_column_ids(&mut used);
+            aggregate.referenced_column_ids(&mut used);
             Self::exploratory_columns(scope, &used)
                 .iter()
                 .map(col_ref)
@@ -305,7 +305,7 @@ impl SqlBinder<'_> {
                 let expr = self.bind_expr(&value.expr, &BindScope::default())?;
                 validate_exploratory_key(&expr)?;
                 let mut references = HashSet::new();
-                expr.referenced_column_keys(&mut references);
+                expr.referenced_column_ids(&mut references);
                 if !references.is_empty()
                     || expr.any_expr(&mut |e| {
                         matches!(
@@ -399,7 +399,7 @@ impl SqlBinder<'_> {
         )
     }
 
-    fn exploratory_columns(scope: &BindScope, exclude: &HashSet<ColumnKey>) -> Vec<Field> {
+    fn exploratory_columns(scope: &BindScope, exclude: &HashSet<ColumnId>) -> Vec<Field> {
         scope
             .cols
             .iter()
@@ -407,7 +407,7 @@ impl SqlBinder<'_> {
             .map(|col| {
                 Field::new(&col.ir_name, col.data_type.clone(), col.nullable).with_id(col.id)
             })
-            .filter(|f| !exclude.contains(&f.key()))
+            .filter(|f| !exclude.contains(&f.column_id()))
             .collect()
     }
 
@@ -429,7 +429,7 @@ impl SqlBinder<'_> {
         for item in columns {
             let expr = self.bind_expr(&item.expr, scope)?;
             validate_exploratory_key(&expr)?;
-            expr.referenced_column_keys(&mut removed);
+            expr.referenced_column_ids(&mut removed);
             ty = DataType::super_type(&ty, &expr.get_type()).unwrap_or(DataType::Utf8);
             let label = item
                 .alias

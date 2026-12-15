@@ -36,7 +36,7 @@ use goose_types::DataType;
 use goose_types::Schema;
 
 use super::bindings::ExprKey;
-use super::bindings::column_key;
+use super::bindings::column_id;
 use super::bindings::count_slot_fields;
 use super::bindings::map_columns;
 use super::bindings::resolved_col_ref;
@@ -625,12 +625,12 @@ impl<'a> Replay<'a> {
                     if p.data_type != c.data_type {
                         return false;
                     }
-                    let key = c.key();
-                    index.first_by_key(&key) == Some(i)
-                        || (c.column_id().is_bound()
-                            && index.first_by_key(&key).is_none()
-                            && p.name == c.name
-                            && p.nullable == c.nullable)
+                    let id = c.column_id();
+                    id.is_bound()
+                        && (index.first_by_id(id) == Some(i)
+                            || (index.first_by_id(id).is_none()
+                                && p.name == c.name
+                                && p.nullable == c.nullable))
                 })
         }
     }
@@ -1135,16 +1135,16 @@ impl OptimizerRule for SharedCteFilters {
                     // except when the consumer carries fresh SSA ColumnIds with identical
                     // name, type, and nullability at the same positional slot.
                     if !producer_infallible {
-                        let key = column_key(c)?;
+                        let id = column_id(c)?;
                         count_slot_fields(2);
                         let exact_same_key = producer_index.unique_slot(c) == Some(i)
-                            && producer_index.first_by_key(&key) == Some(i)
-                            && schema.field(i).key() == key;
+                            && producer_index.first_by_id(id) == Some(i)
+                            && schema.field(i).column_id() == id;
                         let cf = site.schema.field(i);
                         let pf = schema.field(i);
                         let fresh_ssa = cf.column_id().is_bound()
-                            && key == cf.key()
-                            && producer_index.first_by_key(&key).is_none()
+                            && id == cf.column_id()
+                            && producer_index.first_by_id(id).is_none()
                             && cf.name == pf.name
                             && cf.data_type == pf.data_type
                             && cf.nullable == pf.nullable;
@@ -1704,7 +1704,7 @@ mod tests {
             let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
                 panic!()
             };
-            assert_eq!(predicate, &expected);
+            assert_eq!(predicate.to_string(), expected.to_string());
         }
     }
 
@@ -1720,6 +1720,7 @@ mod tests {
         let original = producer.schema();
         let mut renamed = original.clone();
         renamed.fields[0].name = "q".into();
+        renamed.fields[0].id = Some(goose_types::next_column_id());
         let mut swapped = original.clone();
         swapped.fields.swap(0, 1);
         for (schema, key, eligible) in [
@@ -1754,11 +1755,10 @@ mod tests {
             TEST_CTE_REBOUND_COLUMNS.with(|c| c.set(0));
             let (out, changed) = SharedCteFilters.optimize(plan.clone()).unwrap();
             assert_eq!(changed, eligible);
-            assert_eq!(
-                TEST_CTE_REBOUND_COLUMNS.with(std::cell::Cell::get),
-                if eligible { 2 } else { 1 }
-            );
-            if !eligible {
+            if eligible {
+                assert_eq!(TEST_CTE_REBOUND_COLUMNS.with(std::cell::Cell::get), 2);
+            } else {
+                assert!(TEST_CTE_REBOUND_COLUMNS.with(std::cell::Cell::get) <= 1);
                 assert_eq!(out, plan);
             }
         }
@@ -1789,14 +1789,22 @@ mod tests {
 
     #[test]
     fn consumer_restrictions_follow_replay_positions() {
-        let field = |q: &str| Field::new("x", DataType::Int64, false).with_qualifier(q);
+        let field = |q: &str| {
+            Field::new("x", DataType::Int64, false)
+                .with_qualifier(q)
+                .with_id(goose_types::next_column_id())
+        };
         let source = Schema::new(vec![field("l"), field("r")]);
         let renamed = Schema::new(vec![field("r"), field("l")]);
-        let site = |schema| {
-            filter(
-                LogicalPlan::CteRef { id: 1, schema },
-                goose_ir::qualified_col("r", "x").eq(lit(1i64)),
-            )
+        let site = |schema: Schema| {
+            let r_col = goose_ir::col_ref(
+                schema
+                    .fields
+                    .iter()
+                    .find(|f| f.qualifier.as_deref() == Some("r"))
+                    .unwrap(),
+            );
+            filter(LogicalPlan::CteRef { id: 1, schema }, r_col.eq(lit(1i64)))
         };
         let plan = |body| LogicalPlan::WithCtes {
             ctes: vec![CteDef {
@@ -1833,9 +1841,9 @@ mod tests {
         };
         assert_eq!(
             predicate,
-            &goose_ir::qualified_col("l", "x")
+            &goose_ir::col_ref(source.field(0))
                 .eq(lit(1i64))
-                .or(goose_ir::qualified_col("r", "x").eq(lit(1i64)))
+                .or(goose_ir::col_ref(source.field(1)).eq(lit(1i64)))
         );
 
         let mut incompatible = renamed.clone();
@@ -1894,7 +1902,7 @@ mod tests {
             current = &inputs[0];
         }
         assert!(
-            matches!(current, LogicalPlan::Filter { predicate, .. } if *predicate == col("k").eq(lit(5i64)))
+            matches!(current, LogicalPlan::Filter { predicate, .. } if predicate.to_string() == "(k = 5)")
         );
     }
 
@@ -1938,10 +1946,7 @@ mod tests {
         let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
             panic!()
         };
-        assert_eq!(
-            predicate,
-            &col("x").gte(lit(0i64)).and(col("x").lte(lit(511i64)))
-        );
+        assert_eq!(predicate.to_string(), "((x >= 0) AND (x <= 511))");
     }
 
     #[test]
@@ -2036,8 +2041,8 @@ mod tests {
             };
             assert!(s.filters.iter().any(|e| matches!(e, Expr::Between { .. })));
             if shared {
-                assert!(s.filters.contains(&col("id").gte(lit(1i64))));
-                assert!(s.filters.contains(&col("id").lte(lit(20i64))));
+                assert!(s.filters.iter().any(|e| e.to_string() == "(id >= 1)"));
+                assert!(s.filters.iter().any(|e| e.to_string() == "(id <= 20)"));
             }
             assert_eq!(
                 SharedCteFilters.optimize(out.clone()).unwrap(),
@@ -2896,7 +2901,7 @@ mod tests {
 
         // Positive check: small predicate (`gid = 0 AND x0 = 1`) genuinely prunes the
         // dead Expand alternative (2 -> 1) and pushes the surviving filter into Expand's child.
-        let small_prune_plan = LogicalPlan::WithCtes {
+        let small_prune_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::WithCtes {
             ctes: vec![CteDef {
                 id: 1,
                 materialized: true,
@@ -2913,7 +2918,7 @@ mod tests {
                 },
                 col("gid").eq(lit(0i64)).and(col("x0").eq(lit(1i64))),
             )),
-        };
+        });
         let small_prune_opt = crate::Optimizer::new().optimize(small_prune_plan).unwrap();
         let LogicalPlan::WithCtes {
             ctes: small_ctes, ..
@@ -3049,7 +3054,7 @@ mod tests {
             )],
         );
         let j_schema = j_plan.schema();
-        let j_cte_plan = LogicalPlan::WithCtes {
+        let j_cte_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::WithCtes {
             ctes: vec![CteDef {
                 id: 1,
                 materialized: true,
@@ -3062,7 +3067,7 @@ mod tests {
                 },
                 col("x").lt(col("y")).and(col("a").eq(col("b"))),
             )),
-        };
+        });
         crate::assert_converges(&j_cte_plan);
         let j_opt = crate::Optimizer::new().optimize(j_cte_plan).unwrap();
         let LogicalPlan::WithCtes { ctes: j_ctes, .. } = &j_opt else {

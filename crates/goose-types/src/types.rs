@@ -264,34 +264,6 @@ pub fn next_column_id() -> ColumnId {
     GLOBAL_COLUMN_ID_GEN.next_id()
 }
 
-/// Authoritative column identity key used across optimizer and planner maps/sets.
-///
-/// Bound columns carry [`ColumnKey::Id`], eliminating display-name collisions across self-joins,
-/// duplicate aliases, and aggregate outputs; unbound test-constructed columns fall back to
-/// [`ColumnKey::Name`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ColumnKey {
-    Id(ColumnId),
-    Name(String),
-}
-
-impl ColumnKey {
-    pub fn from_field(field: &Field) -> Self {
-        match field.id {
-            Some(id) if id.is_bound() => Self::Id(id),
-            _ => Self::Name(field.name.clone()),
-        }
-    }
-
-    pub fn from_column(id: ColumnId, name: &str) -> Self {
-        if id.is_bound() {
-            Self::Id(id)
-        } else {
-            Self::Name(name.to_owned())
-        }
-    }
-}
-
 /// A column field inside a `Schema`.
 #[derive(Debug, Clone)]
 pub struct Field {
@@ -348,11 +320,6 @@ impl Field {
         self.id.unwrap_or(ColumnId::UNBOUND)
     }
 
-    #[inline]
-    pub fn key(&self) -> ColumnKey {
-        ColumnKey::from_field(self)
-    }
-
     pub fn with_qualifier(mut self, qualifier: impl Into<String>) -> Self {
         self.qualifier = Some(qualifier.into());
         self
@@ -385,11 +352,14 @@ impl Schema {
     }
 
     /// Physical positions of the requested columns in schema order.
-    pub fn required_indices(&self, required: &HashSet<ColumnKey>) -> Vec<usize> {
+    pub fn required_indices(&self, required: &HashSet<ColumnId>) -> Vec<usize> {
         self.fields
             .iter()
             .enumerate()
-            .filter_map(|(index, field)| required.contains(&field.key()).then_some(index))
+            .filter_map(|(index, field)| {
+                let id = field.column_id();
+                (id.is_bound() && required.contains(&id)).then_some(index)
+            })
             .collect()
     }
 
@@ -453,13 +423,6 @@ impl Schema {
             return None;
         }
         self.fields.iter().position(|f| f.id == Some(id))
-    }
-
-    pub fn index_of_key(&self, key: &ColumnKey) -> Option<usize> {
-        match key {
-            ColumnKey::Id(id) => self.index_of_id(*id),
-            ColumnKey::Name(name) => self.index_of(name),
-        }
     }
 
     /// Resolves a bound reference by [`ColumnId`]. Fields supplied by Arrow and other

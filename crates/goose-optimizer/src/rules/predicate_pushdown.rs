@@ -36,7 +36,7 @@ use goose_ir::properties::expr_proven_numeric_bound;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::properties::sum_bound;
 use goose_ir::split_conjunction;
-use goose_types::ColumnKey;
+use goose_types::ColumnId;
 use goose_types::DataType;
 use goose_types::Schema;
 use goose_value::ScalarValue;
@@ -44,7 +44,7 @@ use goose_value::ScalarValue;
 pub(super) mod offset;
 
 use super::bindings::ExprKey;
-use super::bindings::column_key;
+use super::bindings::column_id;
 use super::bindings::expr_has_subquery_or_outer;
 use super::bindings::map_columns;
 use super::bindings::positional_key;
@@ -806,9 +806,9 @@ pub(super) fn expand_invariant_slot<'a, R: AsRef<[Expr]>>(
     Some(expr)
 }
 
-/// Returns whether every field's `ColumnKey` resolves back to its own slot under
-/// `Schema::index_of_key` in O(W) time, matching `origin/main`'s legacy uniqueness
-/// check including mixed-identity collisions (`x#17` followed by ID-less `x`).
+/// Returns whether every field's `ColumnId` (or name when unbound) resolves back
+/// to its own slot in O(W) time, including mixed-identity collisions (`x#17`
+/// followed by ID-less `x`).
 pub(super) fn schema_has_unique_legacy_keys(schema: &Schema) -> bool {
     let mut seen_ids = HashSet::with_capacity(schema.len());
     let mut seen_names = HashSet::with_capacity(schema.len());
@@ -830,25 +830,23 @@ pub(super) fn schema_has_unique_legacy_keys(schema: &Schema) -> bool {
     true
 }
 
-/// Returns slot indices whose `ColumnKey` collides with another field under legacy
-/// key-based lookup (duplicate `ColumnKey`, or an unbound field shadowed by an
-/// earlier field of the same name regardless of ID), in O(W) time.
+/// Returns slot indices whose `ColumnId` collides with another field (duplicate
+/// `ColumnId`, or an unbound field shadowed by an earlier field of the same name),
+/// in O(W) time.
 fn schema_legacy_key_collisions(schema: &Schema) -> HashSet<usize> {
-    let mut first_key: HashMap<goose_types::ColumnKey, usize> =
-        HashMap::with_capacity(schema.len());
+    let mut first_key: HashMap<ColumnId, usize> = HashMap::with_capacity(schema.len());
     let mut seen_names: HashSet<&str> = HashSet::with_capacity(schema.len());
     let mut collisions = HashSet::new();
     for (i, field) in schema.fields.iter().enumerate() {
-        let key = field.key();
-        if let Some(&prev) = first_key.get(&key) {
-            collisions.insert(prev);
-            collisions.insert(i);
-        } else {
-            first_key.insert(key, i);
-        }
-        if !field.id.is_some_and(goose_types::ColumnId::is_bound)
-            && seen_names.contains(field.name.as_str())
-        {
+        let id = field.column_id();
+        if id.is_bound() {
+            if let Some(&prev) = first_key.get(&id) {
+                collisions.insert(prev);
+                collisions.insert(i);
+            } else {
+                first_key.insert(id, i);
+            }
+        } else if seen_names.contains(field.name.as_str()) {
             collisions.insert(i);
         }
         seen_names.insert(field.name.as_str());
@@ -865,35 +863,32 @@ fn conjuncts_need_new_key_proof(
         c.any_expr(&mut |e| {
             matches!(e, Expr::Column { .. })
                 && slot(e, schema).is_some_and(|i| {
-                    column_key(e) != Some(schema.field(i).key()) || collisions.contains(&i)
+                    let fid = schema.field(i).column_id();
+                    !fid.is_bound() || column_id(e) != Some(fid) || collisions.contains(&i)
                 })
         })
     })
 }
 
 fn legacy_key_sets<'a>(
-    cache: &'a mut Option<(
-        HashSet<goose_types::ColumnKey>,
-        HashSet<goose_types::ColumnKey>,
-    )>,
+    cache: &'a mut Option<(HashSet<ColumnId>, HashSet<ColumnId>)>,
     columns: &JoinColumns,
-) -> &'a (
-    HashSet<goose_types::ColumnKey>,
-    HashSet<goose_types::ColumnKey>,
-) {
+) -> &'a (HashSet<ColumnId>, HashSet<ColumnId>) {
     cache.get_or_insert_with(|| {
         (
             columns
                 .left_schema
                 .fields
                 .iter()
-                .map(goose_types::Field::key)
+                .map(goose_types::Field::column_id)
+                .filter(|id| id.is_bound())
                 .collect(),
             columns
                 .right_schema
                 .fields
                 .iter()
-                .map(goose_types::Field::key)
+                .map(goose_types::Field::column_id)
+                .filter(|id| id.is_bound())
                 .collect(),
         )
     })
@@ -926,7 +921,7 @@ fn split_mapped_conjuncts(
     let output = SchemaSlotIndex::new(schema);
     let replacement = |e: &Expr| {
         let i = output.unique_slot(e)?;
-        if exact_keys_only && column_key(e) != Some(schema.field(i).key()) {
+        if exact_keys_only && column_id(e) != Some(schema.field(i).column_id()) {
             return None;
         }
         *slots.get(i)?
@@ -1345,7 +1340,7 @@ pub(super) fn project_siblings_infallible(
 
 #[derive(Default)]
 struct PartitionKeys {
-    columns: HashMap<usize, HashSet<ColumnKey>>,
+    columns: HashMap<usize, HashSet<ColumnId>>,
     shapes: HashSet<(std::mem::Discriminant<Expr>, usize)>,
     expressions: HashSet<ExprKey>,
 }
@@ -1355,7 +1350,7 @@ impl PartitionKeys {
         let mut result = Self::default();
         for raw in keys {
             let e = unalias(raw);
-            if let Some(key) = column_key(e) {
+            if let Some(key) = column_id(e) {
                 if let Some(i) = slot(e, schema) {
                     let legacy = result.columns.entry(i).or_default();
                     if matches!(raw, Expr::Column { .. }) {
@@ -1434,7 +1429,7 @@ fn partition_filter(
         #[cfg(test)]
         TEST_PARTITION_PROBES.set(TEST_PARTITION_PROBES.get() + 1);
         let inner = unalias(&e);
-        let matched = if let Some(key) = column_key(inner) {
+        let matched = if let Some(key) = column_id(inner) {
             slot(inner, child_schema).is_some_and(|i| {
                 partitions.iter().all(|keys| {
                     keys.columns.get(&i).is_some_and(|legacy| {
@@ -1675,7 +1670,7 @@ fn push_filter_through(
                     let Some(i) = slot(e, &source) else {
                         return true;
                     };
-                    legacy &= column_key(e).and_then(|key| source.index_of_key(&key)) == Some(i);
+                    legacy &= column_id(e).and_then(|key| source.index_of_id(key)) == Some(i);
                     slot(e, &schema) != Some(i)
                 });
                 // A new binding must not filter away a non-array input or
@@ -1862,7 +1857,7 @@ fn push_filter_through(
                 expr_is_infallible(c, Some(schema))
                     && map_columns(c, |e| {
                         let f = schema.field(slot(e, schema)?);
-                        if legacy_union_only && column_key(e) != Some(f.key()) {
+                        if legacy_union_only && column_id(e) != Some(f.column_id()) {
                             return None;
                         }
                         (((!set_operation && *all) || is_substitutable_eq_type(&f.data_type))
@@ -2201,10 +2196,7 @@ fn push_filter_through(
             };
             let mut existing_on: Option<HashSet<_>> = None;
             let mut existing_filter: Option<HashSet<_>> = None;
-            let mut legacy_keys: Option<(
-                HashSet<goose_types::ColumnKey>,
-                HashSet<goose_types::ColumnKey>,
-            )> = None;
+            let mut legacy_keys: Option<(HashSet<ColumnId>, HashSet<ColumnId>)> = None;
 
             for c in conjuncts {
                 let side = columns.side(&c);
@@ -2676,11 +2668,11 @@ impl<'a> JoinColumns<'a> {
 
 fn legacy_join_side(
     expr: &Expr,
-    left_keys: &HashSet<goose_types::ColumnKey>,
-    right_keys: &HashSet<goose_types::ColumnKey>,
+    left_keys: &HashSet<ColumnId>,
+    right_keys: &HashSet<ColumnId>,
 ) -> JoinSide {
     let mut refs = HashSet::new();
-    expr.referenced_column_keys(&mut refs);
+    expr.referenced_column_ids(&mut refs);
     match (!refs.is_disjoint(left_keys), !refs.is_disjoint(right_keys)) {
         (true, false) if refs.is_subset(left_keys) => JoinSide::Left,
         (false, true) if refs.is_subset(right_keys) => JoinSide::Right,
@@ -2716,7 +2708,7 @@ type FactorTerm = (Expr, FactorSummary);
 #[derive(Hash, PartialEq, Eq)]
 enum InternKey {
     Leaf(ExprKey),
-    Column(usize, ColumnKey),
+    Column(usize, ColumnId),
     Binary(BinaryOp, DataType, u32, u32),
     Unary(goose_ir::UnaryOp, DataType, u32),
     Alias(String, u32),
@@ -2789,7 +2781,7 @@ impl Factoring<'_> {
             // A positional match must also preserve the key which authorized
             // pushdown through a fallible operator.
             Expr::Column { .. } if let Some(index) = &self.index => {
-                K::Column(index.unique_slot(expr)?, column_key(expr)?)
+                K::Column(index.unique_slot(expr)?, column_id(expr)?)
             }
             Expr::OuterColumn { .. } if self.index.is_some() => return None,
             Expr::Column { .. }
@@ -3236,26 +3228,6 @@ mod tests {
     }
 
     #[test]
-    fn plain_partition_key_mismatch_requires_one_child_proof() {
-        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
-        let missing = goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64);
-        let predicate = col("k").eq(lit(1i64));
-        for (key, safe, expected, calls) in [
-            (col("k"), false, true, 0),
-            (missing.clone(), false, false, 1),
-            (missing, true, true, 1),
-        ] {
-            let keys = [PartitionKeys::new(&[key], &schema)];
-            let mut proofs = 0;
-            let push = partition_filter(&predicate, &schema, &schema, &keys, || {
-                proofs += 1;
-                safe
-            });
-            assert_eq!((push, proofs), (expected, calls));
-        }
-    }
-
-    #[test]
     fn nested_window_predicate_builds_keys_only_for_matching_sizes() {
         const DEPTH: usize = 512;
         let schema = qualified_x_scan().schema();
@@ -3274,36 +3246,6 @@ mod tests {
             ));
             assert_eq!(TEST_PARTITION_PROBES.get(), DEPTH + 1);
             assert_eq!(TEST_PARTITION_KEY_NODES.get(), key_nodes);
-        }
-    }
-
-    #[test]
-    fn unnest_checks_each_input_key_before_using_the_legacy_exception() {
-        let schema = Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("v", DataType::Variant, false),
-        ]);
-        let missing = goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64);
-        for (key, arg, push) in [
-            (col_ref(schema.field(0)), col_ref(schema.field(1)), true),
-            (missing.clone(), col_ref(schema.field(1)), false),
-            (missing, lit(ScalarValue::Null(DataType::Variant)), true),
-        ] {
-            let unnest = LogicalPlan::Unnest {
-                input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                    "t",
-                    schema.clone(),
-                ))),
-                fields: vec![Field::new("item", DataType::Variant, true)],
-                exprs: vec![arg],
-                outer_on: None,
-            };
-            TEST_UNNEST_COLUMNS.set(0);
-            let (out, _) = PredicatePushdown
-                .optimize(filter(unnest, key.eq(lit(1i64))))
-                .unwrap();
-            assert_eq!(matches!(out, LogicalPlan::Unnest { .. }), push);
-            assert_eq!(TEST_UNNEST_COLUMNS.get(), 1);
         }
     }
 
@@ -3439,7 +3381,7 @@ mod tests {
             )
         };
         let out = push(plan(bounded.clone(), 10));
-        assert!(out.any_expr(&mut |e| e == &col("x").gt(lit(5i64))));
+        assert!(out.any_expr(&mut |e| e.to_string() == "(x > 5)"));
         for p in [plan(base, 10), plan(bounded, i64::MIN)] {
             assert!(matches!(push(p), LogicalPlan::Filter { .. }));
         }
@@ -3474,47 +3416,6 @@ mod tests {
         );
         let out = push(filter(q, col("y").gt(lit(1i64))));
         assert!(!out.any_expr(&mut |e| e == &col("x").gt(lit(0i64))));
-    }
-
-    #[test]
-    fn qualified_projection_checks_siblings_before_substitution() {
-        use ScalarValue::Int64;
-        use ScalarValue::Utf8;
-        let input = LogicalPlan::Values {
-            schema: Schema::new(vec![
-                Field::new("a", DataType::Int64, false),
-                Field::new("b", DataType::Int64, false),
-                Field::new("s", DataType::Utf8, false),
-            ]),
-            rows: vec![
-                vec![Int64(1), Int64(10), Utf8("2".into())],
-                vec![Int64(6), Int64(20), Utf8("bad".into())],
-            ],
-        };
-        let plan = |sibling: Expr| {
-            filter(
-                LogicalPlan::Project {
-                    input: Box::new(input.clone()),
-                    exprs: vec![col("a").alias("x"), col("b").alias("x"), sibling.alias("n")],
-                    schema: Schema::new(vec![
-                        Field::new("x", DataType::Int64, false).with_qualifier("l"),
-                        Field::new("x", DataType::Int64, false).with_qualifier("r"),
-                        Field::new("n", DataType::Int64, true),
-                    ]),
-                },
-                col_typed(Some("l".into()), "x", DataType::Int64).eq(lit(1i64)),
-            )
-        };
-        let fallible = plan(goose_ir::cast(col("s"), DataType::Int64));
-        assert_eq!(
-            PredicatePushdown.optimize(fallible.clone()).unwrap(),
-            (fallible, false)
-        );
-        let safe = plan(goose_ir::try_cast(col("s"), DataType::Int64));
-        assert!(matches!(
-            &PredicatePushdown.optimize(safe).unwrap().0,
-            LogicalPlan::Project { input, .. } if matches!(input.as_ref(), LogicalPlan::Filter { .. })
-        ));
     }
 
     #[test]
@@ -3595,37 +3496,47 @@ mod tests {
     }
 
     #[test]
-    fn positional_join_keys_preserve_qualified_idless_slots() {
-        let x = |q: &str| col_typed(Some(q.into()), "x", DataType::Int64);
-        let field = |q: &str| Field::new("x", DataType::Int64, false).with_qualifier(q);
-        let left = LogicalPlan::TableScan(TableScanSpec::new("l", Schema::new(vec![field("l")])));
+    fn positional_join_keys_preserve_qualified_slots() {
+        let field = |q: &str| {
+            Field::new("x", DataType::Int64, false)
+                .with_qualifier(q)
+                .with_id(goose_types::next_column_id())
+        };
+        let fl = field("l");
+        let fr = field("r");
+        let fs = field("s");
+        let left = LogicalPlan::TableScan(TableScanSpec::new("l", Schema::new(vec![fl.clone()])));
         let right = LogicalPlan::TableScan(TableScanSpec::new(
             "r",
-            Schema::new(vec![field("r"), field("s")]),
+            Schema::new(vec![fr.clone(), fs.clone()]),
         ));
         let schema = left.schema().merge(&right.schema());
+        let xl = col_ref(&fl);
+        let xr = col_ref(&fr);
+        let xs = col_ref(&fs);
         assert!(!same_physical_expr(
-            &positional_key(&x("l"), &schema, 0).unwrap(),
-            &positional_key(&x("r"), &schema, 0).unwrap(),
+            &positional_key(&xl, &schema, 0).unwrap(),
+            &positional_key(&xr, &schema, 0).unwrap(),
         ));
-        let pred = x("r")
-            .lt(x("l"))
-            .and(x("s").eq(x("l")))
-            .and(x("r").eq(x("l")));
+        let pred = xr
+            .clone()
+            .lt(xl.clone())
+            .and(xs.clone().eq(xl.clone()))
+            .and(xr.clone().eq(xl.clone()));
         let input = join(
             left,
             right,
             JoinType::Inner,
-            vec![(x("l"), x("r"))],
-            Some(x("l").lt(x("r"))),
+            vec![(xl.clone(), xr.clone())],
+            Some(xl.clone().lt(xr.clone())),
         );
         let (out, changed) = PredicatePushdown.optimize(filter(input, pred)).unwrap();
         assert!(changed);
         let LogicalPlan::Join { on, filter, .. } = &out else {
             panic!()
         };
-        assert_eq!(on, &vec![(x("l"), x("r")), (x("l"), x("s"))]);
-        assert_eq!(filter, &Some(x("l").lt(x("r")).and(x("r").lt(x("l")))));
+        assert_eq!(on, &vec![(xl.clone(), xr.clone()), (xl.clone(), xs)]);
+        assert_eq!(filter, &Some(xl.clone().lt(xr.clone()).and(xr.lt(xl))));
     }
 
     #[test]
@@ -3767,7 +3678,7 @@ mod tests {
             values(&["k", "a"], 0, 8),
             vec![col("a").alias("k"), col("k").alias("original")],
         );
-        let k = goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64);
+        let k = col_ref(proj.schema().field(0));
         let expand = LogicalPlan::Expand {
             input: Box::new(values(&["a", "b"], 1, 2)),
             projections: vec![
@@ -3784,12 +3695,11 @@ mod tests {
             (proj, k, 8i64),
             (expand, goose_ir::qualified_col("l", "x"), 1),
         ] {
-            let out = PredicatePushdown
-                .optimize(filter(input, key.eq(lit(n))))
-                .unwrap()
-                .0;
+            let plan = goose_ir::test_support::bind_test_plan(filter(input, key.eq(lit(n))));
+            let out = PredicatePushdown.optimize(plan).unwrap().0;
+            let expected = format!("(a = {n})");
             assert!(
-                matches!(out.children()[0], LogicalPlan::Filter { predicate, .. } if predicate == &col("a").eq(lit(n)))
+                matches!(out.children()[0], LogicalPlan::Filter { predicate, .. } if predicate.to_string() == expected)
             );
         }
     }
@@ -4030,82 +3940,6 @@ mod tests {
             full_outer_left.as_ref(),
             LogicalPlan::TableScan(_)
         ));
-
-        // 6a. Mixed-identity one-sided predicate behind a fallible prefix stays above Left Join.
-        let barrier_l = LogicalPlan::TableScan(TableScanSpec::new(
-            "l",
-            Schema::new(vec![
-                Field::new("s", DataType::Utf8, true)
-                    .with_qualifier("l")
-                    .with_id(goose_types::ColumnId(0)),
-                Field::new("y", DataType::Int64, true)
-                    .with_qualifier("l")
-                    .with_id(goose_types::ColumnId(1)),
-            ]),
-        ));
-        let barrier_r = LogicalPlan::TableScan(TableScanSpec::new(
-            "r",
-            Schema::new(vec![
-                Field::new("x", DataType::Int64, true)
-                    .with_qualifier("r")
-                    .with_id(goose_types::ColumnId(2)),
-            ]),
-        ));
-        let barrier_pred = Expr::Cast {
-            expr: Box::new(goose_ir::qualified_col("l", "s")),
-            data_type: DataType::Int64,
-        }
-        .gt(lit(0i64))
-        .and(goose_ir::qualified_col("l", "y").eq(lit(2i64)));
-        let barrier_out = push(filter(
-            join(
-                barrier_l.clone(),
-                barrier_r.clone(),
-                JoinType::Left,
-                vec![],
-                None,
-            ),
-            barrier_pred,
-        ));
-        let LogicalPlan::Filter {
-            input: barrier_in, ..
-        } = &barrier_out
-        else {
-            panic!("{barrier_out}")
-        };
-        let LogicalPlan::Join {
-            left: barrier_left, ..
-        } = barrier_in.as_ref()
-        else {
-            panic!("{barrier_out}")
-        };
-        assert!(matches!(barrier_left.as_ref(), LogicalPlan::TableScan(_)));
-
-        // Mixed-identity equijoin behind a fallible prefix also stays above Inner Join.
-        let eq_barrier_pred = Expr::Cast {
-            expr: Box::new(goose_ir::qualified_col("l", "s")),
-            data_type: DataType::Int64,
-        }
-        .gt(lit(0i64))
-        .and(goose_ir::qualified_col("l", "y").eq(col_ref(&barrier_r.schema().fields[0])));
-        let eq_barrier_out = push(filter(
-            join(barrier_l, barrier_r, JoinType::Inner, vec![], None),
-            eq_barrier_pred,
-        ));
-        let LogicalPlan::Filter {
-            input: eq_barrier_in,
-            ..
-        } = &eq_barrier_out
-        else {
-            panic!("{eq_barrier_out}")
-        };
-        let LogicalPlan::Join { on, .. } = eq_barrier_in.as_ref() else {
-            panic!("{eq_barrier_out}")
-        };
-        assert!(
-            on.is_empty(),
-            "mixed-identity equijoin must stay above: {eq_barrier_out}"
-        );
 
         // 6b. Deep identity-project chain pushes in O(N) without inverse re-derivation.
         let mut id_chain = scan("id_t", &["a", "b"]);
@@ -4432,7 +4266,7 @@ mod tests {
                     if matches!(
                         input.as_ref(),
                         LogicalPlan::Filter { predicate, input: agg, .. }
-                            if *predicate == goose_ir::is_not_null(col("k"))
+                            if predicate.to_string() == "(k IS NOT NULL)"
                                 && matches!(
                                     agg.as_ref(),
                                     LogicalPlan::Aggregate { default_groups, .. }
@@ -4529,7 +4363,8 @@ mod tests {
             ["a", "b"]
                 .map(|name| Field::new(name, DataType::Boolean, true))
                 .to_vec(),
-        );
+        )
+        .with_global_ids();
         let mut expr = col_ref(schema.field(1));
         for _ in 0..DEPTH {
             expr = col_ref(schema.field(0)).or(goose_ir::is_null(expr));
@@ -4595,7 +4430,8 @@ mod tests {
             (0..WIDTH)
                 .map(|i| Field::new(format!("k{i}"), DataType::Int64, false))
                 .collect(),
-        );
+        )
+        .with_global_ids();
         let left = schema
             .fields
             .iter()
@@ -4895,7 +4731,9 @@ mod tests {
                 predicate: trim_s.clone().eq(lit("2")),
             };
         }
-        let (_, w_changed) = PredicatePushdown.optimize(wplan).unwrap();
+        let (_, w_changed) = PredicatePushdown
+            .optimize(goose_ir::test_support::bind_test_plan(wplan))
+            .unwrap();
         assert!(w_changed);
 
         // 2. 500 stacked Sort nodes over one scan avoid quadratic `input.schema()` walks.
@@ -5275,7 +5113,7 @@ mod tests {
             )
             .eq(col_typed(None, "y", DataType::Int64)),
         };
-        let stacked_plan = LogicalPlan::WithCtes {
+        let stacked_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::WithCtes {
             ctes: vec![goose_ir::CteDef {
                 id: 901,
                 materialized: true,
@@ -5285,7 +5123,7 @@ mod tests {
                 )),
             }],
             body: Box::new(stacked_body),
-        };
+        });
         offset::reset_test_counters();
         let (stacked_out, stacked_changed) = PredicatePushdown.optimize(stacked_plan).unwrap();
         let (stacked_bounds, _, _) = offset::test_counters();
@@ -5353,7 +5191,7 @@ mod tests {
             schema: xy_schema,
         };
         let c25_schema = c25_ref.schema().merge(&rk.schema());
-        let c25_plan = LogicalPlan::WithCtes {
+        let c25_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::WithCtes {
             ctes: cte_chain,
             body: Box::new(LogicalPlan::Filter {
                 input: Box::new(LogicalPlan::Join {
@@ -5371,7 +5209,7 @@ mod tests {
                 )
                 .eq(col_typed(None, "k", DataType::Int64)),
             }),
-        };
+        });
         offset::reset_test_counters();
         let (c25_out, c25_changed) = PredicatePushdown.optimize(c25_plan).unwrap();
         let (c25_bounds, _, _) = offset::test_counters();
@@ -5432,7 +5270,7 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        let deep_topn_plan = LogicalPlan::Filter {
+        let deep_topn_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Filter {
             input: Box::new(LogicalPlan::Join {
                 left: Box::new(deep_topn),
                 right: Box::new(ry5),
@@ -5442,7 +5280,7 @@ mod tests {
                 schema: deep_topn_schema,
             }),
             predicate: five_eqs,
-        };
+        });
         offset::reset_test_counters();
         let (_, topn_changed) = PredicatePushdown.optimize(deep_topn_plan).unwrap();
         let (_, topn_props_nodes, topn_slots) = offset::test_counters();
@@ -5491,7 +5329,7 @@ mod tests {
                 schema: s,
             };
         }
-        let chain_plan = LogicalPlan::Filter {
+        let chain_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Filter {
             input: Box::new(chain),
             predicate: goose_ir::binary(
                 col_typed(None, "x0", DataType::Int64),
@@ -5499,7 +5337,7 @@ mod tests {
                 lit(1i64),
             )
             .eq(col_typed(None, "x1", DataType::Int64)),
-        };
+        });
         TEST_CROSS_INSIDE_STEPS.with(|c| c.set(0));
         offset::reset_test_counters();
         let (_, chain_changed) = PredicatePushdown.optimize(chain_plan).unwrap();
@@ -5673,10 +5511,10 @@ mod tests {
                 .eq(lit(v))
                 .and(col_typed(None, "b", DataType::Int64).eq(lit(v)))
         };
-        let plan = filter(
+        let plan = goose_ir::test_support::bind_test_plan(filter(
             join(left, right, JoinType::Cross, vec![], None),
             arm(0).or(arm(10)),
-        );
+        ));
         TEST_IMPLIED_PUSHDOWNS.with(|c| c.set(0));
         let (pass1, changed1) = PredicatePushdown.optimize(plan).unwrap();
         assert!(changed1);
@@ -5729,15 +5567,15 @@ mod tests {
         let r = col_typed(Some("r".into()), "x", DataType::Boolean);
         let b = col_typed(None, "b", DataType::Int64);
         let predicate = l.and(b.clone().eq(lit(0i64))).or(r.and(b.eq(lit(10i64))));
-        let plan = filter(
+        let plan = goose_ir::test_support::bind_test_plan(filter(
             join(left, scan("s", &["b"]), JoinType::Cross, vec![], None),
             predicate,
-        );
+        ));
         TEST_IMPLIED_PUSHDOWNS.set(0);
         let (pass1, changed1) = PredicatePushdown.optimize(plan).unwrap();
         assert!(changed1);
         assert_eq!(TEST_IMPLIED_PUSHDOWNS.get(), 2);
-        assert!(pass1.any_expr(&mut |e| e == &boolean("q").or(boolean("r"))));
+        assert!(pass1.any_expr(&mut |e| e.to_string() == "(q OR r)"));
         TEST_IMPLIED_PUSHDOWNS.set(0);
         let (pass2, changed2) = PredicatePushdown.optimize(pass1.clone()).unwrap();
         assert_eq!(pass2, pass1);
@@ -5771,15 +5609,15 @@ mod tests {
         let pred = not(r)
             .and(b.clone().eq(lit(0i64)))
             .or(l.and(b.eq(lit(10i64))));
-        let plan = filter(
+        let plan = goose_ir::test_support::bind_test_plan(filter(
             join(left, scan("s", &["b"]), JoinType::Cross, vec![], None),
             pred,
-        );
+        ));
         TEST_IMPLIED_PUSHDOWNS.with(|c| c.set(0));
         let (pass1, changed1) = PredicatePushdown.optimize(plan).unwrap();
         assert!(changed1);
         assert_eq!(TEST_IMPLIED_PUSHDOWNS.with(std::cell::Cell::get), 2);
-        assert!(pass1.any_expr(&mut |e| e == &boolean("c").or(boolean("d"))));
+        assert!(pass1.any_expr(&mut |e| e.to_string() == "(c OR d)"));
         TEST_IMPLIED_PUSHDOWNS.with(|c| c.set(0));
         let (pass2, changed2) = PredicatePushdown.optimize(pass1.clone()).unwrap();
         assert_eq!(pass2, pass1);

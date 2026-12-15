@@ -214,7 +214,7 @@ fn strengthen<'a>(
         || ls
             .fields
             .iter()
-            .any(|f| rs.index_of_key(&f.key()).is_some())
+            .any(|f| rs.index_of_id(f.column_id()).is_some())
     {
         return false;
     }
@@ -391,11 +391,13 @@ fn push_inner_below_left_side(
         || ab.fields[sa.len()..]
             .iter()
             .zip(&sb.fields)
-            .any(|(out, input)| out.key() != input.key() || out.data_type != input.data_type)
+            .any(|(out, input)| {
+                out.column_id() != input.column_id() || out.data_type != input.data_type
+            })
         || acb
             .fields
             .iter()
-            .map(goose_types::Field::key)
+            .map(goose_types::Field::column_id)
             .collect::<std::collections::HashSet<_>>()
             .len()
             != acb.len()
@@ -512,7 +514,7 @@ mod tests {
     fn test_scan(name: &str, cols: &[&str]) -> LogicalPlan {
         let fields = cols
             .iter()
-            .map(|c| Field::new(*c, DataType::Int64, false))
+            .map(|c| Field::new(*c, DataType::Int64, false).with_id(goose_types::next_column_id()))
             .collect();
         LogicalPlan::TableScan(goose_ir::TableScanSpec::new(name, Schema::new(fields)))
     }
@@ -531,14 +533,14 @@ mod tests {
             }
         }
         let schema = left.schema().merge(&r_schema);
-        LogicalPlan::Join {
+        goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
             join_type,
             on,
             filter,
             schema,
-        }
+        })
     }
 
     #[test]
@@ -578,7 +580,7 @@ mod tests {
             panic!("expected Left join under top Project");
         };
         assert!(
-            matches!(left.as_ref(), LogicalPlan::Join { join_type: JoinType::Inner, on, .. } if on == &[(col("a_i"), col("i_k"))]),
+            matches!(left.as_ref(), LogicalPlan::Join { join_type: JoinType::Inner, on, .. } if on.len() == 1 && on[0].0.to_string() == "a_i" && on[0].1.to_string() == "i_k"),
             "expected item inner join pushed below Left, got: {left:?}"
         );
 

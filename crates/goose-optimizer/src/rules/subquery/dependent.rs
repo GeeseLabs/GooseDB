@@ -80,8 +80,8 @@ pub(super) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
         | Expr::Exists { subquery: q, .. }
         | Expr::InSubquery { subquery: q, .. } => {
             let mut refs = std::collections::HashSet::new();
-            q.outer_reference_keys_in(2, source, &mut refs);
-            refs.iter().any(|key| source.index_of_key(key).is_some())
+            q.outer_reference_ids_in(2, source, &mut refs);
+            refs.iter().any(|&id| source.index_of_id(id).is_some())
         }
         _ => false,
     })
@@ -362,7 +362,7 @@ impl DependentJoin {
                     let l = col_ref(&left_key);
                     let r = col_ref(&right_key);
                     right_exprs.push(l.clone().alias(&right_key.name));
-                    aliases.insert(left_key.key(), r.clone());
+                    aliases.insert(left_key.column_id(), r.clone());
                     conditions.push(binary(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()));
                     output.push(match kind {
                         JoinType::Full => conditional(is_null(l.clone()), r, l),
