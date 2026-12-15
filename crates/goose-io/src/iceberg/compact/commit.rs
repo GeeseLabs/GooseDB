@@ -425,6 +425,7 @@ fn commit_data_compaction_with_backend(
     let manifest_ctx = SnapshotManifestWriteCtx {
         base_uri: &base_uri,
         active_schema: &active_schema,
+        all_schemas: &metadata.schemas,
         partition_specs: &partition_specs,
         next_snap: ids.next_snap,
         next_seq: ids.next_seq,
@@ -777,6 +778,7 @@ fn rewrite_manifests_with_backend(
     let manifest_ctx = SnapshotManifestWriteCtx {
         base_uri: &base_uri,
         active_schema: &active_schema,
+        all_schemas: &metadata.schemas,
         partition_specs: &partition_specs,
         next_snap: ids.next_snap,
         next_seq: ids.next_seq,

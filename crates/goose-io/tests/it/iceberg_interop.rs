@@ -2325,3 +2325,488 @@ fn adapted_iceberg_morsel_streams_incrementally_via_cursor() {
     assert_eq!(seen_ids, ids);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn write_avro_zigzag(out: &mut Vec<u8>, v: i64) {
+    let mut u = ((v << 1) ^ (v >> 63)) as u64;
+    while u >= 0x80 {
+        out.push((u as u8 & 0x7F) | 0x80);
+        u >>= 7;
+    }
+    out.push(u as u8);
+}
+
+fn write_avro_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_avro_zigzag(out, bytes.len() as i64);
+    out.extend_from_slice(bytes);
+}
+
+fn build_raw_ocf(
+    schema_json: &str,
+    block_count: i64,
+    declared_len: i64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let sync = [0xABu8; 16];
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Obj\x01");
+    write_avro_zigzag(&mut out, 1);
+    write_avro_bytes(&mut out, b"avro.schema");
+    write_avro_bytes(&mut out, schema_json.as_bytes());
+    write_avro_zigzag(&mut out, 0);
+    out.extend_from_slice(&sync);
+    write_avro_zigzag(&mut out, block_count);
+    write_avro_zigzag(&mut out, declared_len);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&sync);
+    out
+}
+
+#[test]
+fn avro_ocf_rejects_zero_byte_amplification_trailing_bytes_and_truncated_blocks() {
+    let dir = unique_dir("avro-ocf-hardening");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Zero-wire-byte array element amplification (5-byte block claiming 16M null-field records).
+    let mut null_fields = Vec::new();
+    for i in 0..64 {
+        null_fields.push(format!(r#"{{"name":"f{i}","type":"null"}}"#));
+    }
+    let bomb_schema = format!(
+        r#"{{"type":"record","name":"manifest_entry","fields":[{{"name":"pad","type":{{"type":"array","items":{{"type":"record","name":"z","fields":[{}]}}}}}}]}}"#,
+        null_fields.join(",")
+    );
+    let mut bomb_payload = Vec::new();
+    write_avro_zigzag(&mut bomb_payload, 16_777_216);
+    write_avro_zigzag(&mut bomb_payload, 0);
+    let bomb_path = dir.join("bomb.avro");
+    std::fs::write(
+        &bomb_path,
+        build_raw_ocf(&bomb_schema, 1, bomb_payload.len() as i64, &bomb_payload),
+    )
+    .unwrap();
+    let err = read_manifest_file(&bomb_path).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+
+    // 2. Non-zero block object count with empty payload.
+    let empty_block_path = dir.join("empty_block.avro");
+    std::fs::write(
+        &empty_block_path,
+        build_raw_ocf(
+            r#"{"type":"record","name":"empty","fields":[]}"#,
+            1_000_000,
+            0,
+            &[],
+        ),
+    )
+    .unwrap();
+    let err = read_manifest_file(&empty_block_path).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+
+    // 3. Trailing unconsumed bytes inside an OCF block.
+    let trailing_path = dir.join("trailing.avro");
+    let mut trailing_payload = Vec::new();
+    write_avro_zigzag(&mut trailing_payload, 42);
+    trailing_payload.extend_from_slice(&[0xDE, 0xAD]);
+    std::fs::write(
+        &trailing_path,
+        build_raw_ocf(
+            r#"{"type":"record","name":"single","fields":[{"name":"x","type":"int"}]}"#,
+            1,
+            trailing_payload.len() as i64,
+            &trailing_payload,
+        ),
+    )
+    .unwrap();
+    let err = read_manifest_file(&trailing_path).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+
+    // 4. Truncated file declaring a 256 MiB block must fail immediately without OOM.
+    let trunc_path = dir.join("truncated_huge.avro");
+    std::fs::write(
+        &trunc_path,
+        build_raw_ocf(
+            r#"{"type":"record","name":"single","fields":[{"name":"x","type":"int"}]}"#,
+            1,
+            256 * 1024 * 1024,
+            &[0x01, 0x02],
+        ),
+    )
+    .unwrap();
+    let err = read_manifest_file(&trunc_path).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn decode_iceberg_bound_requires_exact_fixed_widths() {
+    use goose_io::iceberg::manifest::decode_iceberg_bound;
+
+    // Valid exact lengths still decode.
+    assert_eq!(
+        decode_iceberg_bound(&[1], &DataType::Boolean),
+        Some(ScalarValue::Boolean(true))
+    );
+    assert_eq!(
+        decode_iceberg_bound(&7i32.to_le_bytes(), &DataType::Int32),
+        Some(ScalarValue::Int32(7))
+    );
+    assert_eq!(
+        decode_iceberg_bound(&7i64.to_le_bytes(), &DataType::Int64),
+        Some(ScalarValue::Int64(7))
+    );
+    assert_eq!(
+        decode_iceberg_bound(&1.5f32.to_le_bytes(), &DataType::Float32),
+        Some(ScalarValue::Float32(1.5))
+    );
+    assert_eq!(
+        decode_iceberg_bound(&2.5f64.to_le_bytes(), &DataType::Float64),
+        Some(ScalarValue::Float64(2.5))
+    );
+
+    // Oversized / mismatched widths must return None instead of truncating prefix bytes.
+    assert_eq!(decode_iceberg_bound(&[1, 0], &DataType::Boolean), None);
+    assert_eq!(
+        decode_iceberg_bound(&4_294_967_297i64.to_le_bytes(), &DataType::Int32),
+        None
+    );
+    assert_eq!(
+        decode_iceberg_bound(&4_294_967_297i64.to_le_bytes(), &DataType::Date32),
+        None
+    );
+    assert_eq!(
+        decode_iceberg_bound(&1.5f64.to_le_bytes(), &DataType::Float32),
+        None
+    );
+    assert_eq!(decode_iceberg_bound(&[0u8; 9], &DataType::Int64), None);
+    assert_eq!(
+        decode_iceberg_bound(&[0u8; 9], &DataType::TimestampMicros),
+        None
+    );
+    assert_eq!(decode_iceberg_bound(&[0u8; 9], &DataType::Float64), None);
+}
+
+#[test]
+fn manifest_entry_count_overflow_does_not_bypass_truncation_check() {
+    use goose_io::credentials::StorageCredentials;
+    use goose_io::iceberg::manifest::write_manifest_file_to_bytes;
+    use goose_io::iceberg::manifest::write_manifest_list_to_bytes;
+    use goose_io::iceberg::metadata::IcebergField;
+    use goose_io::iceberg::metadata::IcebergSchema;
+    use goose_io::object_store::ObjectStore;
+    use goose_io::opendal_store::OpenDalObjectStore;
+
+    let dir = unique_dir("overflow-count-table");
+    let meta_dir = dir.join("metadata");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    let base = dir.to_string_lossy().to_string();
+    let ice_schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        fields: vec![IcebergField {
+            id: 1,
+            name: "id".into(),
+            required: false,
+            field_type: serde_json::json!("int"),
+            initial_default: None,
+            write_default: None,
+        }],
+    };
+    let manifest_bytes = write_manifest_file_to_bytes(&ice_schema, None, &[], 2).unwrap();
+    let manifest_path = meta_dir.join("m0.avro");
+    let ml_path = meta_dir.join("snap-1-ml.avro");
+    let meta_path = meta_dir.join("v1.metadata.json");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let ml_entry = ManifestListEntry {
+        manifest_path: manifest_path.to_string_lossy().to_string(),
+        manifest_length: manifest_bytes.len() as i64,
+        partition_spec_id: 0,
+        content: 0,
+        sequence_number: 1,
+        min_sequence_number: 1,
+        added_snapshot_id: 1,
+        // Wraps to 0 in 32-bit signed arithmetic if summed as i32.
+        added_files_count: i32::MAX,
+        existing_files_count: i32::MAX,
+        deleted_files_count: 2,
+        added_rows_count: Some(0),
+        existing_rows_count: Some(0),
+        deleted_rows_count: 0,
+        partitions: None,
+        first_row_id: None,
+    };
+    let ml_bytes = write_manifest_list_to_bytes(&[ml_entry], 2, 1, None, 1).unwrap();
+    std::fs::write(&ml_path, ml_bytes).unwrap();
+    let metadata_json = serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "00000000-0000-0000-0000-000000000001",
+        "location": base,
+        "last-sequence-number": 1,
+        "last-updated-ms": 1,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": false, "type": "int"}]}],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 999,
+        "current-snapshot-id": 1,
+        "snapshots": [{
+            "snapshot-id": 1,
+            "sequence-number": 1,
+            "timestamp-ms": 1,
+            "manifest-list": ml_path.to_string_lossy(),
+            "summary": {"operation": "append"},
+            "schema-id": 0
+        }],
+        "snapshot-log": [{"timestamp-ms": 1, "snapshot-id": 1}]
+    })
+    .to_string();
+    std::fs::write(&meta_path, metadata_json).unwrap();
+
+    let store: Arc<dyn ObjectStore> = Arc::new(OpenDalObjectStore::new());
+    let source = IcebergTableSource::open_with_store(
+        "overflow",
+        meta_path.to_str().unwrap(),
+        None,
+        store,
+        StorageCredentials::default(),
+    )
+    .unwrap();
+    let err = source.plan_morsels(None, &[], 1024).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rewrite_manifests_preserves_existing_null_origin_and_dropped_decimal_partition() {
+    use goose_io::iceberg::compact::rewrite_manifests;
+    use goose_io::iceberg::manifest::DataFileEntry;
+    use goose_io::iceberg::manifest::ManifestEntry;
+    use goose_io::iceberg::manifest::write_manifest_file_with_version;
+    use goose_io::iceberg::manifest::write_manifest_list_with_meta;
+    use goose_io::iceberg::metadata::IcebergField;
+    use goose_io::iceberg::metadata::IcebergSchema;
+    use goose_io::iceberg::metadata::PartitionField;
+    use goose_io::iceberg::metadata::PartitionSpec;
+
+    let dir = unique_dir("rewrite-existing-and-dropped-decimal");
+    let table = dir.join("table");
+    let data_dir = table.join("data");
+    let meta_dir = table.join("metadata");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&meta_dir).unwrap();
+
+    // Write a tiny Parquet file matching schema 0 (id INT, price DECIMAL(10, 2)).
+    let p_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("price", DataType::Decimal(10, 2), true),
+    ]));
+    let batch = RowVector::new(
+        p_schema.clone(),
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)]).unwrap()),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Decimal(10, 2),
+                    &[ScalarValue::Decimal128(12345, 10, 2)],
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let data_file_path = data_dir.join("f1.parquet");
+    write_parquet_file(&data_file_path, &p_schema, &[batch], 10).unwrap();
+    let file_size = std::fs::metadata(&data_file_path).unwrap().len() as i64;
+
+    let schema0 = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("int"),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "price".into(),
+                required: false,
+                field_type: serde_json::json!("decimal(10, 2)"),
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let spec0 = PartitionSpec {
+        spec_id: 0,
+        fields: vec![PartitionField {
+            source_id: Some(2),
+            source_ids: None,
+            field_id: 1000,
+            name: "price".into(),
+            transform: "identity".into(),
+        }],
+    };
+
+    // Manifest has an EXISTING entry (status = 0) with snapshot_id = None,
+    // sequence_number = Some(0), file_sequence_number = None under a snapshot 2 manifest.
+    let mut part = HashMap::new();
+    part.insert(
+        "price".to_string(),
+        Some(ScalarValue::Decimal128(12345, 10, 2)),
+    );
+    let entry = ManifestEntry {
+        status: 0,
+        snapshot_id: None,
+        sequence_number: Some(0),
+        file_sequence_number: None,
+        first_row_id: None,
+        data_file: DataFileEntry {
+            content: 0,
+            file_path: data_file_path.to_string_lossy().to_string(),
+            file_format: "PARQUET".into(),
+            partition: part,
+            record_count: 1,
+            file_size_in_bytes: file_size,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::new(),
+            null_value_counts: HashMap::new(),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::new(),
+            upper_bounds: HashMap::new(),
+            split_offsets: Vec::new(),
+            equality_ids: Vec::new(),
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        },
+    };
+    let m0_path = meta_dir.join("m0.avro");
+    write_manifest_file_with_version(&m0_path, &schema0, Some(&spec0), &[entry], 2).unwrap();
+    let m0_len = std::fs::metadata(&m0_path).unwrap().len() as i64;
+    let ml_path = meta_dir.join("snap-2-ml.avro");
+    write_manifest_list_with_meta(
+        &ml_path,
+        &[ManifestListEntry {
+            manifest_path: m0_path.to_string_lossy().to_string(),
+            manifest_length: m0_len,
+            partition_spec_id: 0,
+            content: 0,
+            sequence_number: 2,
+            min_sequence_number: 0,
+            added_snapshot_id: 2,
+            added_files_count: 0,
+            existing_files_count: 1,
+            deleted_files_count: 0,
+            added_rows_count: Some(0),
+            existing_rows_count: Some(1),
+            deleted_rows_count: 0,
+            partitions: None,
+            first_row_id: None,
+        }],
+        2,
+        2,
+        None,
+        2,
+    )
+    .unwrap();
+
+    // Active schema 1 dropped `price`, and default partition spec 1 is unpartitioned.
+    let meta_json = serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "00000000-0000-0000-0000-000000000002",
+        "location": table.to_string_lossy(),
+        "last-sequence-number": 2,
+        "last-updated-ms": 2,
+        "last-column-id": 2,
+        "current-schema-id": 1,
+        "schemas": [
+            {
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "int"},
+                    {"id": 2, "name": "price", "required": false, "type": "decimal(10, 2)"}
+                ]
+            },
+            {
+                "type": "struct",
+                "schema-id": 1,
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "int"}
+                ]
+            }
+        ],
+        "default-spec-id": 1,
+        "partition-specs": [
+            {
+                "spec-id": 0,
+                "fields": [
+                    {"source-id": 2, "field-id": 1000, "name": "price", "transform": "identity"}
+                ]
+            },
+            {
+                "spec-id": 1,
+                "fields": []
+            }
+        ],
+        "last-partition-id": 1000,
+        "current-snapshot-id": 2,
+        "snapshots": [{
+            "snapshot-id": 2,
+            "sequence-number": 2,
+            "timestamp-ms": 2,
+            "manifest-list": ml_path.to_string_lossy(),
+            "summary": {"operation": "replace"},
+            "schema-id": 1
+        }],
+        "snapshot-log": [{"timestamp-ms": 2, "snapshot-id": 2}]
+    })
+    .to_string();
+    std::fs::write(meta_dir.join("v1.metadata.json"), meta_json).unwrap();
+    std::fs::write(meta_dir.join("version-hint.text"), "1").unwrap();
+
+    // P1-4 write side: rewrite_manifests must resolve dropped `price` from historical schemas.
+    rewrite_manifests(&table, 8 * 1024 * 1024).unwrap();
+
+    // P1-3 & P1-4 read side: rewritten manifest has user_metadata["schema"] = schema 1 (no
+    // `price`), yet reading it must decode `price` from Avro decimal logicalType AND preserve
+    // None origin fields.
+    let meta = IcebergTableMetadata::load_from_table_dir(&table).unwrap();
+    let snap = meta.resolve_snapshot(None).unwrap().unwrap();
+    let new_ml =
+        resolve_iceberg_path_with_location(&table, Some(&meta.location), &snap.manifest_list);
+    let list = read_manifest_list(&new_ml).unwrap();
+    assert_eq!(list.len(), 1);
+    let new_m =
+        resolve_iceberg_path_with_location(&table, Some(&meta.location), &list[0].manifest_path);
+    let entries = read_manifest_file(&new_m).unwrap();
+    assert_eq!(entries.len(), 1);
+    let rewritten = &entries[0];
+    assert_eq!(rewritten.status, 0);
+    assert_eq!(
+        rewritten.snapshot_id, None,
+        "EXISTING entry must not inherit rewritten manifest snapshot_id"
+    );
+    assert_eq!(rewritten.sequence_number, Some(0));
+    assert_eq!(
+        rewritten.file_sequence_number, None,
+        "EXISTING entry must not inherit rewritten manifest file_sequence_number"
+    );
+    assert_eq!(
+        rewritten.data_file.partition.get("price"),
+        Some(&Some(ScalarValue::Decimal128(12345, 10, 2)))
+    );
+
+    // Table must remain readable end-to-end.
+    let source = IcebergTableSource::open("dropped_dec", &table, None).unwrap();
+    assert_eq!(
+        scan_all_rows(&source, None, &[]),
+        vec![vec![ScalarValue::Int32(1)]]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

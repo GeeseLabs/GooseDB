@@ -129,25 +129,25 @@ pub fn decode_iceberg_bound(bytes: &[u8], dt: &DataType) -> Option<ScalarValue> 
         DataType::Decimal(p, s) => {
             goose_ir::decimal::checked(goose_ir::decimal::from_be_bytes(bytes).ok()?, *p, *s).ok()
         }
-        DataType::Boolean if !bytes.is_empty() => Some(ScalarValue::Boolean(bytes[0] != 0)),
+        DataType::Boolean if bytes.len() == 1 => Some(ScalarValue::Boolean(bytes[0] != 0)),
         DataType::Binary => Some(ScalarValue::Binary(bytes.to_vec())),
-        DataType::Int32 if bytes.len() >= 4 => Some(ScalarValue::Int32(i32::from_le_bytes(
-            bytes[..4].try_into().ok()?,
+        DataType::Int32 if bytes.len() == 4 => Some(ScalarValue::Int32(i32::from_le_bytes(
+            bytes.try_into().ok()?,
         ))),
-        DataType::Date32 if bytes.len() >= 4 => Some(ScalarValue::Date32(i32::from_le_bytes(
-            bytes[..4].try_into().ok()?,
+        DataType::Date32 if bytes.len() == 4 => Some(ScalarValue::Date32(i32::from_le_bytes(
+            bytes.try_into().ok()?,
         ))),
-        DataType::Int64 if bytes.len() >= 8 => Some(ScalarValue::Int64(i64::from_le_bytes(
-            bytes[..8].try_into().ok()?,
+        DataType::Int64 if bytes.len() == 8 => Some(ScalarValue::Int64(i64::from_le_bytes(
+            bytes.try_into().ok()?,
         ))),
-        DataType::TimestampMicros if bytes.len() >= 8 => Some(ScalarValue::TimestampMicros(
-            i64::from_le_bytes(bytes[..8].try_into().ok()?),
+        DataType::TimestampMicros if bytes.len() == 8 => Some(ScalarValue::TimestampMicros(
+            i64::from_le_bytes(bytes.try_into().ok()?),
         )),
-        DataType::Float32 if bytes.len() >= 4 => Some(ScalarValue::Float32(f32::from_le_bytes(
-            bytes[..4].try_into().ok()?,
+        DataType::Float32 if bytes.len() == 4 => Some(ScalarValue::Float32(f32::from_le_bytes(
+            bytes.try_into().ok()?,
         ))),
-        DataType::Float64 if bytes.len() >= 8 => Some(ScalarValue::Float64(f64::from_le_bytes(
-            bytes[..8].try_into().ok()?,
+        DataType::Float64 if bytes.len() == 8 => Some(ScalarValue::Float64(f64::from_le_bytes(
+            bytes.try_into().ok()?,
         ))),
         DataType::Utf8 => std::str::from_utf8(bytes)
             .ok()
@@ -621,12 +621,36 @@ pub fn write_manifest_file_with_version(
     entries: &[ManifestEntry],
     format_version: u8,
 ) -> exn::Result<(), IoError> {
+    write_manifest_file_with_partition_schema(
+        path,
+        ice_schema,
+        ice_schema,
+        part_spec,
+        entries,
+        format_version,
+    )
+}
+
+pub(crate) fn write_manifest_file_with_partition_schema(
+    path: &Path,
+    ice_schema: &IcebergSchema,
+    partition_schema: &IcebergSchema,
+    part_spec: Option<&PartitionSpec>,
+    entries: &[ManifestEntry],
+    format_version: u8,
+) -> exn::Result<(), IoError> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| {
             IoError::data_corruption(format!("Failed to create {}: {e}", p.display()))
         })?;
     }
-    let bytes = write_manifest_file_to_bytes(ice_schema, part_spec, entries, format_version)?;
+    let bytes = write_manifest_file_to_bytes_with_partition_schema(
+        ice_schema,
+        partition_schema,
+        part_spec,
+        entries,
+        format_version,
+    )?;
     crate::local_io::AdmittedFile::write_file(path, bytes)
         .map_err(|e| exn::Exn::new(crate::local_access_error(path, e)))
 }
@@ -637,15 +661,31 @@ pub fn write_manifest_file_to_bytes(
     entries: &[ManifestEntry],
     format_version: u8,
 ) -> exn::Result<Vec<u8>, IoError> {
+    write_manifest_file_to_bytes_with_partition_schema(
+        ice_schema,
+        ice_schema,
+        part_spec,
+        entries,
+        format_version,
+    )
+}
+
+pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
+    ice_schema: &IcebergSchema,
+    partition_schema: &IcebergSchema,
+    part_spec: Option<&PartitionSpec>,
+    entries: &[ManifestEntry],
+    format_version: u8,
+) -> exn::Result<Vec<u8>, IoError> {
     let fields = part_spec
         .map(|spec| spec.fields.as_slice())
         .unwrap_or_default();
     let names = partition_avro_names(fields);
     let result_types: Vec<_> = fields
         .iter()
-        .map(|field| field.resolve(&ice_schema.fields).map(|(_, _, ty)| ty))
+        .map(|field| field.resolve(&partition_schema.fields).map(|(_, _, ty)| ty))
         .collect();
-    let schema = manifest_entry_avro_schema(ice_schema, fields, &names, format_version)?;
+    let schema = manifest_entry_avro_schema(partition_schema, fields, &names, format_version)?;
     let mut writer = AvroWriter::with_codec(&schema, AvroCodec::Deflate);
     let content = if entries
         .first()
@@ -801,7 +841,11 @@ pub fn write_manifest_file_to_bytes(
             (
                 "file_sequence_number".into(),
                 avro_opt(
-                    entry.file_sequence_number.or(entry.sequence_number),
+                    if entry.status == 1 {
+                        entry.file_sequence_number.or(entry.sequence_number)
+                    } else {
+                        entry.file_sequence_number
+                    },
                     AvroValue::Long,
                 ),
             ),
@@ -982,11 +1026,16 @@ fn check_manifest_entry_count(
         manifest.existing_files_count,
         manifest.deleted_files_count,
     );
-    if added < 0 || existing < 0 || deleted < 0 {
+    if added < -1 || existing < -1 || deleted < -1 {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Iceberg manifest {key} has invalid negative file counts ({added}, {existing}, {deleted})"
+        ))));
+    }
+    if added == -1 || existing == -1 || deleted == -1 {
         return Ok(());
     }
-    let expected = (added + existing + deleted) as usize;
-    if entries.len() < expected {
+    let expected = (added as u64) + (existing as u64) + (deleted as u64);
+    if (entries.len() as u64) < expected {
         return Err(exn::Exn::new(IoError::data_corruption(format!(
             "Iceberg manifest {key} has {} entries, but the manifest list records {expected}",
             entries.len()
@@ -1003,6 +1052,12 @@ fn parse_manifest_file_reader<R: std::io::Read>(
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
     let reader = AvroReader::new(reader)
         .map_err(|e| IoError::data_corruption(format!("Failed to parse manifest {label}: {e}")))?;
+    let avro_decimal_types: HashMap<String, (u8, i8)> = reader
+        .record_fields(&["data_file", "partition"])
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|f| Some((f.name.clone(), f.schema.decimal_precision_scale()?)))
+        .collect();
     let mut partition_fields = HashMap::new();
     if let Some(spec) = reader.user_metadata().get("partition-spec") {
         // V1 manifest schemas can omit the schema ID.
@@ -1093,22 +1148,31 @@ fn parse_manifest_file_reader<R: std::io::Read>(
                     {
                         Some(ScalarValue::Date32(*days))
                     }
-                    AvroValue::Decimal(bytes) => match field {
-                        Some((_, _, Some(DataType::Decimal(p, s)))) => Some(
-                            goose_ir::decimal::checked(
-                                goose_ir::decimal::from_be_bytes(bytes).map_err(IoError::from)?,
-                                *p,
-                                *s,
-                            )
-                            .map_err(IoError::from)?,
-                        ),
-                        // Keep opaque partition keys comparable for deletes. Unknown
-                        // transforms cannot supply a source type for pruning.
-                        Some((_, None, _)) => Some(ScalarValue::Binary(bytes.clone())),
-                        _ => {
-                            exn::bail!(IoError::data_corruption("Missing decimal partition type"))
+                    AvroValue::Decimal(bytes) => {
+                        let decimal_ty = match field {
+                            Some((_, _, Some(DataType::Decimal(p, s)))) => Some((*p, *s)),
+                            _ => avro_decimal_types.get(k).copied(),
+                        };
+                        match (decimal_ty, field) {
+                            (Some((p, s)), _) => Some(
+                                goose_ir::decimal::checked(
+                                    goose_ir::decimal::from_be_bytes(bytes)
+                                        .map_err(IoError::from)?,
+                                    p,
+                                    s,
+                                )
+                                .map_err(IoError::from)?,
+                            ),
+                            // Keep opaque partition keys comparable for deletes. Unknown
+                            // transforms cannot supply a source type for pruning.
+                            (None, Some((_, None, _))) => Some(ScalarValue::Binary(bytes.clone())),
+                            _ => {
+                                exn::bail!(IoError::data_corruption(
+                                    "Missing decimal partition type"
+                                ))
+                            }
                         }
-                    },
+                    }
                     other => Some(avro_to_scalar(other).ok_or_else(|| {
                         IoError::data_corruption(format!(
                             "Unsupported Avro value for Iceberg partition field '{name}'"
