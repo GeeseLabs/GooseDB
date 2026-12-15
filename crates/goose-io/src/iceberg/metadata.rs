@@ -1180,12 +1180,14 @@ pub fn parse_iceberg_default_value(
         )),
         DataType::Date32 => {
             if let Some(s) = val.as_str() {
-                let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                let date = s
+                    .parse::<jiff::civil::Date>()
                     .map_err(|e| IoError::data_corruption(e.to_string()))?;
-                Ok(ScalarValue::Date32(
-                    date.signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
-                        .num_days() as i32,
-                ))
+                let days = date
+                    .since(jiff::civil::date(1970, 1, 1))
+                    .map_err(|e| IoError::data_corruption(e.to_string()))?
+                    .get_days();
+                Ok(ScalarValue::Date32(days))
             } else if let Some(d) = val.as_i64().and_then(|v| i32::try_from(v).ok()) {
                 Ok(ScalarValue::Date32(d))
             } else {
@@ -1211,13 +1213,13 @@ pub fn parse_iceberg_default_value(
 
 fn parse_iso_timestamp_micros(raw: &str) -> exn::Result<i64, IoError> {
     let raw = raw.trim();
-    if let Ok(zoned) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Ok(zoned.timestamp_micros());
+    if let Ok(ts) = raw.parse::<jiff::Timestamp>() {
+        return Ok(ts.as_microsecond());
     }
-    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, format) {
-            return Ok(naive.and_utc().timestamp_micros());
-        }
+    if let Ok(naive) = raw.parse::<jiff::civil::DateTime>()
+        && let Ok(ts) = jiff::tz::Offset::UTC.to_timestamp(naive)
+    {
+        return Ok(ts.as_microsecond());
     }
     Err(exn::Exn::new(IoError::data_corruption(format!(
         "Invalid ISO-8601 timestamp '{raw}'"

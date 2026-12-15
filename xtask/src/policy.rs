@@ -62,6 +62,15 @@ fn dependencies(package: &Package) -> Result<(), String> {
     let path = &package.manifest_path;
     let source = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
     check_inheritance(&source).map_err(|err| format!("{path}: {err}"))?;
+    for dep in &package.dependencies {
+        if dep.name == "chrono" {
+            return Err(format!(
+                "{} must not directly depend on chrono; use jiff or goose_ir temporal helpers instead",
+                package.name
+            ));
+        }
+    }
+
     // Only normal (non-dev, non-build) dependencies define runtime crate boundaries.
     // Cargo reports the package name even for renamed, optional, and target-specific dependencies.
     let normal: BTreeSet<_> = package
@@ -287,7 +296,29 @@ fn dependencies(package: &Package) -> Result<(), String> {
     Ok(())
 }
 
+fn check_workspace_manifest() -> Result<(), String> {
+    let source =
+        std::fs::read_to_string("Cargo.toml").map_err(|err| format!("Cargo.toml: {err}"))?;
+    let manifest = source
+        .parse::<toml::Table>()
+        .map_err(|err| format!("Cargo.toml: {err}"))?;
+    if manifest
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|w| w.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .is_some_and(|deps| deps.contains_key("chrono"))
+    {
+        return Err(
+            "Cargo.toml: chrono is forbidden in [workspace.dependencies]; use jiff or goose_ir temporal helpers instead"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn check() -> Result<(), String> {
+    check_workspace_manifest()?;
     let metadata = crate::workspace::metadata()?;
     for pkg in &metadata.packages {
         dependencies(pkg)?;

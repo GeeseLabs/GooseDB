@@ -42,7 +42,7 @@ blake3 = { workspace = true }
 bsize = { workspace = true }
 bytes = { workspace = true }
 cache2 = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 crc32fast = { workspace = true }
 datasketches = { workspace = true, features = ["theta"] }
 exn = { workspace = true }
