@@ -623,6 +623,28 @@ pub(super) fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<E
                 args: checked_args,
                 data_type: DataType::Null,
             })?;
+            // Constant propagation can replace a column `digits` argument in `ROUND(x, n)`
+            // with a literal while keeping the binder's wider output scale on `data_type`.
+            if *func == ScalarFunc::Round
+                && let DataType::Decimal(dp, ds) = data_type
+                && let Expr::ScalarFunction {
+                    args: checked_args,
+                    data_type: DataType::Decimal(cp, cs),
+                    ..
+                } = &checked
+                && let Some(DataType::Decimal(in_p, in_s)) =
+                    checked_args.first().map(Expr::get_type)
+                && *dp == *cp
+                && *dp == in_p
+                && *ds >= *cs
+                && *ds <= in_s
+            {
+                return Ok(Expr::ScalarFunction {
+                    func: *func,
+                    args: checked_args.clone(),
+                    data_type: data_type.clone(),
+                });
+            }
             if *data_type != goose_ir::scalar_fn(*func, args.clone()).get_type() {
                 check_declared_type(data_type, &checked.get_type())?;
             }

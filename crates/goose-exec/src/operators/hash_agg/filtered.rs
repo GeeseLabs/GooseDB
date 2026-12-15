@@ -2446,7 +2446,7 @@ mod tests {
             assert_eq!(selected.to_indices(), [0]);
         }
 
-        // Aliased fallible right conjunct preserves exact interpreted error behavior.
+        // Aliased fallible right conjunct consistently short-circuits across both paths.
         let aliased_pred = col("g").and(
             col("p")
                 .and(binary(lit(8i64), BinaryOp::IntDiv, col("d")).gt(lit(0i64)))
@@ -2458,16 +2458,14 @@ mod tests {
         let aliased_specs = Arc::new(vec![aliased_spec]);
         let p_aliased =
             PreparedArguments::compile_with_schema(&aliased_specs, false, Some(&schema));
-        for res in [
-            arguments_for_execution(&aliased_specs, &batch, p_aliased.as_ref(), true),
-            arguments(&aliased_specs, &batch),
+        for args in [
+            arguments_for_execution(&aliased_specs, &batch, p_aliased.as_ref(), true).unwrap(),
+            arguments(&aliased_specs, &batch).unwrap(),
         ] {
-            assert_eq!(
-                res.err()
-                    .expect("aliased fallible right conjunct must match interpreted error")
-                    .code,
-                goose_ir::ErrorCode::DivisionByZero
-            );
+            let Argument::Filtered { selected, .. } = &args[0] else {
+                panic!()
+            };
+            assert_eq!(selected.to_indices(), [0]);
         }
     }
 

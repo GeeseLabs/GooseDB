@@ -235,11 +235,14 @@ pub fn eval_filter_with_active(
 
 #[stacksafe]
 pub(crate) fn filter_with<'a>(
-    expr: &'a Expr,
+    mut expr: &'a Expr,
     batch: &RowVector,
     active: Option<&SelectivityVector>,
     value: &mut impl FnMut(&'a Expr, Option<&SelectivityVector>) -> exn::Result<Arc<Vector>, ExecError>,
 ) -> exn::Result<SelectivityVector, ExecError> {
+    while let Expr::Alias { expr: inner, .. } = expr {
+        expr = inner;
+    }
     let n = batch.num_rows;
     if n == 0 {
         return Ok(SelectivityVector::all(0));
