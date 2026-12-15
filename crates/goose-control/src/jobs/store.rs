@@ -33,44 +33,6 @@ pub trait JobStore: Send + Sync {
         self.get(id).is_some()
     }
     fn list(&self, state: Option<JobState>, limit: usize) -> Vec<JobRecord>;
-    /// Return a bounded page and its matching total from one snapshot.
-    fn list_page(&self, state: Option<JobState>, limit: usize) -> (Vec<JobRecord>, usize) {
-        let mut rows = self.list(state, usize::MAX);
-        let total = rows.len();
-        rows.truncate(limit);
-        (rows, total)
-    }
-    fn list_tenant_page(
-        &self,
-        state: Option<JobState>,
-        limit: usize,
-        tenant: Option<&str>,
-    ) -> (Vec<JobRecord>, usize) {
-        let Some(id) = tenant else {
-            return self.list_page(state, limit);
-        };
-        let mut rows = self.list(state, usize::MAX);
-        rows.retain(|r| r.tenant_id == id);
-        let total = rows.len();
-        rows.truncate(limit);
-        (rows, total)
-    }
-    fn list_owner_page(
-        &self,
-        state: Option<JobState>,
-        limit: usize,
-        tenant: Option<&str>,
-        subject: Option<&str>,
-    ) -> (Vec<JobRecord>, usize) {
-        let Some(subject) = subject else {
-            return self.list_tenant_page(state, limit, tenant);
-        };
-        let mut records = self.list(state, usize::MAX);
-        records.retain(|r| r.owner_subject == subject && tenant.is_none_or(|id| id == r.tenant_id));
-        let total = records.len();
-        records.truncate(limit);
-        (records, total)
-    }
     /// The total includes matching records on both sides of the cursor.
     fn list_before(
         &self,
@@ -80,11 +42,15 @@ pub trait JobStore: Send + Sync {
         subject: Option<&str>,
         cursor: Option<&str>,
     ) -> (Vec<JobRecord>, usize) {
-        let Some(cursor) = cursor else {
-            return self.list_owner_page(state, limit, tenant, subject);
-        };
-        let (mut rows, total) = self.list_owner_page(state, usize::MAX, tenant, subject);
-        rows.retain(|r| r.job_id.as_str() < cursor);
+        let mut rows = self.list(state, usize::MAX);
+        rows.retain(|r| {
+            tenant.is_none_or(|id| id == r.tenant_id)
+                && subject.is_none_or(|id| id == r.owner_subject)
+        });
+        let total = rows.len();
+        if let Some(cursor) = cursor {
+            rows.retain(|r| r.job_id.as_str() < cursor);
+        }
         rows.truncate(limit);
         (rows, total)
     }
@@ -95,7 +61,6 @@ pub trait JobStore: Send + Sync {
                 && r.idempotency_key.as_deref() == Some(key)
         })
     }
-    fn find_by_idempotency_key(&self, key: &str) -> Option<JobRecord>;
     fn find_for_tenant(&self, tenant: &str, key: &str) -> Option<JobRecord> {
         self.list(None, usize::MAX)
             .into_iter()
@@ -112,13 +77,6 @@ fn list(index: &Index, state: Option<JobState>, limit: usize) -> Vec<JobRecord> 
         .take(limit)
         .cloned()
         .collect()
-}
-fn page(index: &Index, state: Option<JobState>, limit: usize) -> (Vec<JobRecord>, usize) {
-    let total = state.map_or_else(
-        || index.len(),
-        |s| index.values().filter(|j| j.state == s).count(),
-    );
-    (list(index, state, limit), total)
 }
 fn keyed(index: &Index, tenant: &str, subject: Option<&str>, key: &str) -> Option<JobRecord> {
     index
@@ -190,26 +148,6 @@ impl JobStore for MemoryJobStore {
     fn list(&self, s: Option<JobState>, n: usize) -> Vec<JobRecord> {
         list(&self.rows.lock(), s, n)
     }
-    fn list_page(&self, state: Option<JobState>, limit: usize) -> (Vec<JobRecord>, usize) {
-        page(&self.rows.lock(), state, limit)
-    }
-    fn list_tenant_page(
-        &self,
-        state: Option<JobState>,
-        limit: usize,
-        tenant: Option<&str>,
-    ) -> (Vec<JobRecord>, usize) {
-        self.list_owner_page(state, limit, tenant, None)
-    }
-    fn list_owner_page(
-        &self,
-        state: Option<JobState>,
-        limit: usize,
-        tenant: Option<&str>,
-        subject: Option<&str>,
-    ) -> (Vec<JobRecord>, usize) {
-        self.list_before(state, limit, tenant, subject, None)
-    }
     fn list_before(
         &self,
         state: Option<JobState>,
@@ -241,9 +179,6 @@ impl JobStore for MemoryJobStore {
     }
     fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
         keyed(&self.rows.lock(), tenant, Some(subject), key)
-    }
-    fn find_by_idempotency_key(&self, k: &str) -> Option<JobRecord> {
-        self.find_for_tenant(goose_ir::tenant::DEFAULT_TENANT_ID, k)
     }
     fn find_for_tenant(&self, tenant: &str, key: &str) -> Option<JobRecord> {
         keyed(&self.rows.lock(), tenant, None, key)
@@ -436,29 +371,6 @@ impl JobStore for ObjectStoreJobStore {
         self.hot.list(state, limit)
     }
 
-    fn list_page(&self, state: Option<JobState>, limit: usize) -> (Vec<JobRecord>, usize) {
-        self.hot.list_page(state, limit)
-    }
-
-    fn list_tenant_page(
-        &self,
-        state: Option<JobState>,
-        limit: usize,
-        tenant: Option<&str>,
-    ) -> (Vec<JobRecord>, usize) {
-        self.hot.list_tenant_page(state, limit, tenant)
-    }
-
-    fn list_owner_page(
-        &self,
-        state: Option<JobState>,
-        limit: usize,
-        tenant: Option<&str>,
-        subject: Option<&str>,
-    ) -> (Vec<JobRecord>, usize) {
-        self.hot.list_owner_page(state, limit, tenant, subject)
-    }
-
     fn list_before(
         &self,
         state: Option<JobState>,
@@ -468,9 +380,5 @@ impl JobStore for ObjectStoreJobStore {
         cursor: Option<&str>,
     ) -> (Vec<JobRecord>, usize) {
         self.hot.list_before(state, limit, tenant, subject, cursor)
-    }
-
-    fn find_by_idempotency_key(&self, key: &str) -> Option<JobRecord> {
-        self.hot.find_by_idempotency_key(key)
     }
 }

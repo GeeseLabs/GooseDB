@@ -159,11 +159,7 @@ impl ViewCache {
     }
 
     pub(super) fn remove_job(&mut self, job_id: &str) {
-        self.entries.retain(|e| e.key.job_id != job_id);
-        self.bytes = self
-            .entries
-            .iter()
-            .fold(0usize, |acc, e| acc.saturating_add(e.bytes));
+        self.retain_jobs(|id| id != job_id);
     }
 
     pub(super) fn retain_jobs(&mut self, mut keep: impl FnMut(&str) -> bool) {
@@ -646,10 +642,7 @@ pub(super) fn execute_view(
     if let Some(err) = limit_err {
         return Err(err.into());
     }
-    visit_res.map_err(|err| match err {
-        PageError::Expired => ControlError::new(goose_ir::ErrorCode::Expired, "Results expired"),
-        PageError::Io(msg) => ControlError::internal(msg),
-    })?;
+    visit_res.map_err(ControlError::from)?;
 
     let final_batches = if let Some(sort) = &compiled.sort {
         if matched_rows <= 1 {
