@@ -26,7 +26,6 @@ use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
 use crate::expr_eval::eval_on_rows;
 use crate::expr_eval::filter_with;
-use crate::expr_eval::integer::IntegerProgram;
 use crate::expr_eval::simple_predicate;
 
 pub(super) enum Argument {
@@ -640,7 +639,6 @@ fn eval_cached_arg<'a>(
 #[derive(Clone)]
 enum Program {
     ShiftedSum(ShiftedSum),
-    Integer(IntegerProgram),
     // Reuse the finished vector of a previous unfiltered aggregate in this batch.
     Binary {
         left: Option<usize>,
@@ -710,10 +708,7 @@ impl PreparedArguments {
                 if index + 1 < specs.len() {
                     completed.insert(expr, index);
                 }
-                if left.is_some() || right.is_some() {
-                    return Some(Program::Binary { left, right });
-                }
-                IntegerProgram::compile(expr).map(Program::Integer)
+                (left.is_some() || right.is_some()).then_some(Program::Binary { left, right })
             })
             .collect();
         let fused_decimal = super::fused_decimal::FusedDecimalPlan::compile(specs);
@@ -754,10 +749,7 @@ impl PreparedArguments {
                 let ordinary = spec.arg_expr.as_ref().filter(|expr| {
                     predicate.is_none()
                         && !spec.func.is_extended()
-                        && !matches!(
-                            programs[index],
-                            Some(Program::ShiftedSum(_) | Program::Integer(_))
-                        )
+                        && !matches!(programs[index], Some(Program::ShiftedSum(_)))
                         && (spec.distinct
                             || !spec.order_by.is_empty()
                             || !matches!(expr, Expr::Column { .. }))
@@ -1033,9 +1025,6 @@ fn arguments_with_programs<'a>(
                 if let Some(value) = sum.evaluate(batch, &mut subtotals) {
                     return Ok(Argument::GlobalSum(value));
                 }
-            }
-            Some(Program::Integer(program)) => {
-                return Ok(Argument::Ordinary(Some(program.evaluate(batch)?)));
             }
             Some(Program::Binary { left, right }) => {
                 let Some(Expr::BinaryExpr {
@@ -2367,9 +2356,11 @@ mod tests {
         );
         let p = PreparedArguments::compile_with_schema(&specs, true, Some(&schema)).unwrap();
         assert!(matches!(p.programs[0], Some(Program::ShiftedSum(_))));
-        assert!(matches!(p.programs[1], Some(Program::Integer(_))));
+        // Shared integer subexpressions use the compiled DAG of the fallible argument.
+        assert!(p.programs[1].is_none());
         assert!(p.compiled_ordinary_segments.is_empty());
-        assert!(p.compiled_ordinary_fallible.iter().all(Option::is_none));
+        assert!(p.compiled_ordinary_fallible[0].is_none());
+        assert!(p.compiled_ordinary_fallible[1].is_some());
     }
 
     #[test]
