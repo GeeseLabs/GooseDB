@@ -222,6 +222,8 @@ pub struct IcebergCatalogWrite {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SinkOptions {
+    /// A named SQL table bound to an explicit LOCATION follows that path across writes.
+    pub explicit_location: bool,
     pub iceberg_catalog: Option<IcebergCatalogWrite>,
     pub profile: ParquetEncoderProfile,
     pub target_row_group_bytes: Option<u64>,

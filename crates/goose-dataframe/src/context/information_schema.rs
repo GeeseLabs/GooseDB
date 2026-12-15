@@ -104,7 +104,7 @@ impl InformationView {
                     continue;
                 };
                 let (catalog, namespace) = match path.split_first() {
-                    Some((catalog, [])) => (catalog.as_str(), "default".to_owned()),
+                    Some((catalog, [])) => (catalog.as_str(), ctx.root_schema(catalog).to_owned()),
                     Some((catalog, namespaces)) => (catalog.as_str(), namespaces.join(".")),
                     None => ("memory", "default".to_owned()),
                 };
@@ -123,7 +123,9 @@ impl InformationView {
                             .get(table)
                             .is_some_and(|target| target.format == goose_ir::SinkFormat::Memory);
                     row.push(text(
-                        if temporary {
+                        if path.is_empty() && ctx.view_schema(table).is_some() {
+                            "VIEW"
+                        } else if temporary {
                             "LOCAL TEMPORARY"
                         } else {
                             "BASE TABLE"
@@ -168,9 +170,32 @@ impl SessionContext {
                     view.snapshot(self, name)?
                 };
                 catalog.insert(name.clone(), Arc::new(source));
+            } else if self.workspace_digest().is_some()
+                && !catalog.contains_key(name)
+                && let Some(source) = self
+                    .resolve_adhoc_uri_source_checked(name)
+                    .map_err(DataFrameError::from_io)?
+            {
+                catalog.insert(name.clone(), source);
             }
         }
         Ok(catalog)
+    }
+
+    // Preserve the conventional root label unless the directory namespace
+    // itself uses that name. An empty namespace can only denote the root.
+    fn root_schema(&self, catalog: &str) -> &'static str {
+        if self
+            .runtime
+            .mounts()
+            .resolve(catalog)
+            .and_then(|mount| self.active_directory_namespace(mount))
+            == Some("default")
+        {
+            ""
+        } else {
+            "default"
+        }
     }
 
     pub(super) fn catalog_schemas(
@@ -211,7 +236,14 @@ impl SessionContext {
                         .into_iter()
                         .map(|d| d.as_str().to_owned())
                         .collect(),
-                    _ => vec!["default".to_owned()],
+                    _ => self
+                        .metadata_namespaces(mount)
+                        .map(|namespace| {
+                            namespace
+                                .unwrap_or_else(|| self.root_schema(&mount.alias))
+                                .to_owned()
+                        })
+                        .collect::<Vec<_>>(),
                 })
             })();
             match namespaces {
@@ -221,10 +253,11 @@ impl SessionContext {
             }
         }
         if database.is_none_or(|db| db == "memory")
-            && self.table_storage.iter().any(|(name, storage)| {
-                matches!(storage, TableStorageOwnership::Memory)
-                    || self.runtime_mount_for_table(name).is_none()
-            })
+            && (self.views().any(|(name, _)| self.visible_table(name))
+                || self.table_storage.iter().any(|(name, storage)| {
+                    matches!(storage, TableStorageOwnership::Memory)
+                        || self.runtime_mount_for_table(name).is_none()
+                }))
         {
             found = true;
             schemas.insert(("memory".into(), "default".into()));

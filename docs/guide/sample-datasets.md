@@ -76,12 +76,16 @@ Both `key = value` and `key => value` accept 12 canonical options (16 keys with 
 | `temp` | `temporary` | `FALSE` | Load session `TEMP` tables (no `location`/durable `format`) |
 | `prefix` / `suffix` | — | `""` | Identifier prefix/suffix on leaf names |
 | `tables` | `table` | all tables | Subset (`'region, nation'` or `('region', 'nation')`) |
-| `format` | — | inferred | `'temp'`/`'memory'`, `'goose'`, `'parquet'`, `'iceberg'`, `'csv'`, `'jsonl'`, or custom format |
+| `format` | — | inferred | `'temp'`/`'memory'`, `'goose'`, `'parquet'`, `'iceberg'`, or custom format |
 | `location` | — | active default | `.goose` file, directory, or single file |
 | `catalog` | `database` | active database | Target mounted catalog alias |
 | `schema` | — | active namespace | Target schema |
 
 GooseDB validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` and `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Workspace DSL](../reference/workspace-dsl.md).
+
+With `if_not_exists = true`, existing relations are skipped even when they have no writable destination. The summary reports the existing storage format for rediscovered tables. Before writing the first table, GooseDB checks each overwrite destination for unrelated files and verifies the current Iceberg schema and next sequence number. For Iceberg v3, it checks that the row IDs can accommodate every generated row. GooseDB checks write access to each existing local `.goose` file it will modify, including files that will receive a new table. Each table commits separately.
+
+When you specify the active catalog and omit `schema`, the load keeps the active namespace. A load into a directory Iceberg catalog publishes both new and replaced tables to the catalog. For an existing table, an explicit `location` must resolve to the registered table directory after GooseDB appends the table name.
 
 ## Built-In Queries
 

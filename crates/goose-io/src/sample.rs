@@ -284,6 +284,11 @@ pub struct SampleTableSource {
 }
 
 impl SampleTableSource {
+    /// Exact number of rows produced by a full scan at the configured scale.
+    pub fn generated_rows(&self) -> u64 {
+        self.rows.len
+    }
+
     pub fn new(
         name: &str,
         dataset: SampleDataset,

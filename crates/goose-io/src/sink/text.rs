@@ -329,15 +329,3 @@ fn write_scalar_as_csv(out: &mut Vec<u8>, sv: &ScalarValue) {
         }
     }
 }
-
-pub(super) fn text_sink_matches_extension(path: &str, format: SinkFormat) -> bool {
-    let clean = path.split(['?', '#']).next().unwrap_or(path);
-    let ext = clean.rsplit('.').next().unwrap_or("");
-    match format {
-        SinkFormat::Jsonl => {
-            ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson")
-        }
-        SinkFormat::Csv => ext.eq_ignore_ascii_case("csv"),
-        _ => false,
-    }
-}

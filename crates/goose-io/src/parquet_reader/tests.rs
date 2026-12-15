@@ -2282,6 +2282,7 @@ fn remote_opens_skip_size_probes_and_read_every_row() {
             Some(Arc::clone(&store)),
             Default::default(),
             Default::default(),
+            true,
         )
         .unwrap();
         let opened = log.requests();
@@ -2957,6 +2958,44 @@ fn local_lookahead_preserves_logical_progress_and_tail_budgets() {
         Some(crate::uring::local_read_budget(stats.bytes_scanned, 1))
     );
     assert!(whole[0].local_prefetch_bytes().unwrap() > stats.bytes_scanned);
+
+    // Supply a resident chunk directly so this also runs without a kernel read ring.
+    let pm = whole[0]
+        .downcast_custom::<crate::table_source::ParquetMorsel>()
+        .unwrap();
+    let (file, ranges) = super::morsel::plan_local_morsel_prefetch(pm, None).unwrap();
+    let range = &ranges[0];
+    let chunk = file.read_column_chunk(range.start, range.len).unwrap();
+    let scan = |prefetched| -> exn::Result<usize, crate::IoError> {
+        let mut cursor =
+            super::open_scan_cursor(&whole[0], prefetched, None, 128, usize::MAX)?.unwrap();
+        let mut rows = 0;
+        loop {
+            match cursor.poll_next_batch()? {
+                goose_vector::MorselPoll::Batch(batch) => rows += batch.num_rows,
+                goose_vector::MorselPoll::Done => return Ok(rows),
+                goose_vector::MorselPoll::PendingIo { .. } => unreachable!(),
+            }
+        }
+    };
+    let mut charges = Vec::new();
+    for prefetched in [None, Some([(range.col_idx, chunk)].into())] {
+        let denied = goose_vector::ScanByteBudget::new(Some(4));
+        let _scope = denied.enter();
+        assert!(
+            scan(prefetched.clone())
+                .unwrap_err()
+                .message
+                .contains("max_scan_bytes 4")
+        );
+        let allowed = goose_vector::ScanByteBudget::new(Some(4096));
+        let _scope = allowed.enter();
+        assert_eq!(scan(prefetched).unwrap(), 128);
+        charges.push(allowed.charged_bytes().unwrap());
+    }
+    assert!(charges[0] > 0);
+    assert_eq!(charges[0], charges[1]);
+
     let (splits, _) = table.plan_morsels(Some(&[0]), &[], 32).unwrap();
     assert_eq!(splits.len(), 4);
     for split in splits {

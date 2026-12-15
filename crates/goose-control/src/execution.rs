@@ -30,7 +30,7 @@ enum ExecutionDispatch<'a> {
 
 #[derive(Clone)]
 pub(super) struct SinkRegistration {
-    table_name: String,
+    table_name: Option<String>,
     target_location: String,
     format: SinkFormat,
     options: goose_ir::SinkOptions,
@@ -84,7 +84,8 @@ impl goose_io::storage_provider::SinkCommitter for CatalogSinkCommitter {
             ));
         }
         let summary = goose_io::commit_sink(config, schema, outcomes)?;
-        self.control.invalidate_adhoc_epoch();
+        self.control
+            .publish_storage_changes([config.target_location()]);
         if let Some(update) = &self.update {
             // The executor must disarm its staging cleanup once storage has committed,
             // even if reopening the published table fails.
@@ -240,7 +241,6 @@ impl ControlPlane {
         let _trace_span = Span::root("control_plane.execute_sql", SpanContext::random())
             .with_property(|| ("query_id", query_id.to_string()));
         let _active_guard = self.cluster.begin_query();
-        self.sync_adhoc_epoch();
 
         let mut chosen_route = RoutingMode::LocalScaleUp;
         let read_only = goose_sql::validate_read_only_sql(sql).is_ok();
@@ -272,6 +272,7 @@ impl ControlPlane {
                 )
             };
             let guards = lock_catalog();
+            self.sync_adhoc_epoch()?;
             let candidate = {
                 let live = self.catalog.read_state();
                 match prepared {
@@ -609,19 +610,41 @@ impl ControlPlane {
     }
 
     fn register_committed_sink(&self, sink: SinkRegistration) -> exn::Result<(), ControlError> {
-        self.catalog
-            .register_sink_location_with_options(
-                sink.table_name,
-                &sink.target_location,
-                sink.format,
-                sink.partition_by,
-                sink.credentials,
-                sink.options,
-            )
-            .map_err(|e| {
-                let msg = format!("Sink committed but catalog refresh failed: {e}");
-                e.raise(ControlError::internal(msg))
-            })?;
+        let staged =
+            ControlCatalog::from_session(self.catalog.read_session().registration_context());
+        let mut changes = if sink.format == SinkFormat::Goose {
+            self.catalog.refresh_goose_readers(
+                &staged,
+                |path| goose_io::same_storage_location(path, &sink.target_location),
+                sink.table_name.as_deref(),
+            )?
+        } else {
+            Default::default()
+        };
+        if let Some(name) = sink.table_name {
+            let explicit_location = sink.options.explicit_location;
+            let mut record = staged
+                .register_sink_location_with_options(
+                    name,
+                    &sink.target_location,
+                    sink.format,
+                    sink.partition_by,
+                    sink.credentials,
+                    sink.options,
+                )
+                .map_err(|e| {
+                    let msg = format!("Sink committed but catalog refresh failed: {e}");
+                    e.raise(ControlError::internal(msg))
+                })?;
+            record.sink_options.explicit_location = explicit_location;
+            changes.records.push(record);
+        }
+        self.catalog.install_storage_changes(
+            &staged,
+            changes,
+            self.adhoc_write_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         Ok(())
     }
 
@@ -662,6 +685,7 @@ impl ControlPlane {
             dispatch
         };
         let mut rows = Vec::with_capacity(tables.len());
+        let mut sources = Vec::new();
         let mut bytes_scanned = 0u64;
         let mut committed = false;
         if track_job {
@@ -707,6 +731,7 @@ impl ControlPlane {
                 *chosen_route = route;
             }
             let (result, post_commit) = executed?;
+            sources.extend(result.referenced_tables.unwrap_or_default());
             committed |= result.committed;
             if let Some(update) = post_commit {
                 self.register_committed_sink(*update)?;
@@ -733,6 +758,7 @@ impl ControlPlane {
             "LoadSample".into(),
             None,
         )?;
+        response.referenced_tables = Some(sources);
         response.committed = committed;
         response.routing_mode = *chosen_route;
         response.bytes_scanned = bytes_scanned;
@@ -799,6 +825,7 @@ impl ControlPlane {
                 logical_tree,
                 optimized: opt_res,
                 bytes: est_bytes,
+                ..
             } = prepared;
             let plan = match &opt_res.plan {
                 LogicalPlan::Sink { input, spec } if spec.format == SinkFormat::Memory => {
@@ -992,26 +1019,19 @@ impl ControlPlane {
                         goose_io::IoStorageProvider::with_credentials(effective_creds.clone())
                             .with_spill_dir(self.spill_dir.clone())
                             .with_format_registry(Arc::clone(guard.format_registry()));
-                    let mut post = if let Some(table) = &spec.table_name {
-                        if spec.options.iceberg_catalog.is_some()
-                            || guard
-                                .mounted_goose_table_name(table, &spec.target_path)
-                                .is_some()
-                        {
-                            None
-                        } else {
-                            Some(Box::new(SinkRegistration {
-                                table_name: table.clone(),
+                    let runtime = guard.configure_sink_runtime(runtime, spec);
+                    let table_name = guard.sink_registration_name(spec);
+                    let mut post =
+                        (table_name.is_some() || spec.format == SinkFormat::Goose).then(|| {
+                            Box::new(SinkRegistration {
+                                table_name: table_name.map(str::to_owned),
                                 target_location: spec.target_path.clone(),
                                 format: spec.format.clone(),
                                 options: spec.options.clone(),
                                 partition_by: spec.partition_by.clone(),
                                 credentials: effective_creds,
-                            }))
-                        }
-                    } else {
-                        None
-                    };
+                            })
+                        });
                     let staged_commit = stage_create.then(|| {
                         Arc::new(CatalogSinkCommitter {
                             control: self.clone(),
@@ -1136,6 +1156,7 @@ impl ControlPlane {
                     optimized_plan: opt_tree,
                     physical_plan: phys_tree,
                     rbo_trace,
+                    referenced_tables: prepared.referenced_tables,
                     explain_text: Some(explain_text),
                     ..QueryExecutionResponse::empty(query_id, routing_mode, wall_ms)
                 },
@@ -1260,10 +1281,15 @@ impl ControlPlane {
             .as_ref()
             .map(SinkCommitSummary::from_commit_info);
         if sink_summary.is_some() && staged_commit.is_none() {
-            self.invalidate_adhoc_epoch();
+            self.publish_storage_changes(
+                sink_post_commit
+                    .as_ref()
+                    .map(|sink| sink.target_location.clone()),
+            );
         }
 
         let mut response = QueryExecutionResponse {
+            referenced_tables: prepared.referenced_tables,
             committed: profile.sink_summary.is_some(),
             bytes_scanned,
             spilled_bytes,
@@ -1420,6 +1446,52 @@ fn log_dispatch(job: &str, execution: u64, observation: goose_exec::config::Disp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_registration_controls_both_sides_of_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.goose");
+        let control = ControlPlane::new(ControlPlaneConfig {
+            allow_local_paths: true,
+            ..Default::default()
+        });
+        goose_io::GooseDb::open_or_create_local(&path).unwrap();
+        control.reload_workspace(path.to_str(), None).unwrap();
+        let control = control.session_overlay();
+        for (name, id) in [("customers", 42), ("orders", 17)] {
+            control
+                .execute_sql(
+                    &format!("CREATE TABLE {name} USING GOOSE AS SELECT {id} AS id"),
+                    None,
+                )
+                .unwrap();
+        }
+        control
+            .catalog
+            .write_state()
+            .session
+            .register_goose("customers", &path, Some("orders"))
+            .unwrap();
+        control.execute_sql("CREATE OR REPLACE TABLE customers USING GOOSE AS SELECT id + 1 AS id FROM customers", None).unwrap();
+        assert_eq!(
+            control
+                .execute_sql("SELECT id FROM customers", Some(1))
+                .unwrap()
+                .rows[0][0],
+            serde_json::json!(18)
+        );
+        drop(control);
+        let mut reopened = SessionContext::open_goose(&path).unwrap();
+        for (name, id) in [("customers", 42), ("orders", 18)] {
+            let goose_dataframe::SqlOutput::Rows { batches, .. } = reopened
+                .execute_etl_sql(&format!("SELECT id FROM {name}"))
+                .unwrap()
+            else {
+                panic!("expected rows");
+            };
+            assert_eq!(batches[0].get_row(0)[0], goose_ir::ScalarValue::Int64(id));
+        }
+    }
 
     #[test]
     fn direct_sql_charges_the_callers_scan_budget() {

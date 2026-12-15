@@ -191,7 +191,11 @@ impl Input {
         );
         let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
         let physical = planner.plan(plan).map_err(|e| e.code)?;
-        let (batches, _) = ctx.execute_physical(&physical).map_err(|e| e.code)?;
+        let (batches, _) = ctx
+            .execute_physical(goose_dataframe::context::StatementPlan::standalone(
+                &physical,
+            ))
+            .map_err(|e| e.code)?;
         Ok(self.checked(
             concat_batches_to_rows(Arc::new(plan.schema()), &batches),
             sql,

@@ -679,13 +679,24 @@ impl ParquetTableSource {
         locations: Vec<String>,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let listing = ParquetListing::expand(&locations, &credentials)?;
+        Self::open_locations_with_hive(name, &locations, credentials, true)
+    }
+
+    /// Open the same listing and reader grants with optional partition discovery.
+    pub fn open_locations_with_hive(
+        name: impl Into<String>,
+        locations: &[String],
+        credentials: crate::credentials::StorageCredentials,
+        hive_partitioning: bool,
+    ) -> exn::Result<Self, IoError> {
+        let listing = ParquetListing::expand(locations, &credentials)?;
         Self::open_expanded_locations(
             name,
             &listing.files,
             &listing.sizes,
             credentials,
             listing.has_glob_or_dir,
+            hive_partitioning,
         )
     }
 
@@ -695,6 +706,7 @@ impl ParquetTableSource {
         listed_sizes: &HashMap<String, u64>,
         credentials: crate::credentials::StorageCredentials,
         has_glob_or_dir: bool,
+        hive_partitioning: bool,
     ) -> exn::Result<Self, IoError> {
         let any_remote = expanded.iter().any(|e| crate::is_remote_uri(&e.uri));
         if !any_remote && !has_glob_or_dir && !expanded.iter().any(|file| file.uri.contains('=')) {
@@ -728,6 +740,7 @@ impl ParquetTableSource {
             store,
             Default::default(),
             credentials,
+            hive_partitioning,
         )
     }
 
@@ -738,6 +751,7 @@ impl ParquetTableSource {
         store: Option<Arc<dyn ObjectStore>>,
         opts: ObjectStoreScanOptions,
         credentials: crate::credentials::StorageCredentials,
+        hive_partitioning: bool,
     ) -> exn::Result<Self, IoError> {
         if expanded.is_empty() {
             return Err(exn::Exn::new(IoError::data_corruption(
@@ -746,8 +760,9 @@ impl ParquetTableSource {
         }
         // Other partition files may extend the physical schema. For remote Hive discovery,
         // read only the trailer and footer so pruned files never supply data pages.
-        let footer_only =
-            store.is_some() && !discover_hive_partitions(expanded, &Schema::new(vec![])).is_empty();
+        let partition_files = if hive_partitioning { expanded } else { &[] };
+        let footer_only = store.is_some()
+            && !discover_hive_partitions(partition_files, &Schema::empty()).is_empty();
         let mut files = if let Some(store) = store.as_ref() {
             metadata::load_remote_files(
                 store,
@@ -761,7 +776,7 @@ impl ParquetTableSource {
             metadata::load_local_files_parallel(&local_keys, None)?
         };
         let physical_schema = unify_file_schemas(&mut files)?;
-        let hive = discover_hive_partitions(expanded, &physical_schema);
+        let hive = discover_hive_partitions(partition_files, &physical_schema);
         let mut schema = physical_schema.clone();
         schema.fields.extend(hive.fields.iter().cloned());
         Ok(Self {

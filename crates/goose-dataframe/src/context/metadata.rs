@@ -91,6 +91,7 @@ impl SessionContext {
     }
 
     fn build_show_tables_batch(&self) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
+        let registered = self.registered_catalog();
         if let Some(
             ref statement @ goose_sql::ContextStatement::ShowTablesFrom {
                 ref database,
@@ -104,7 +105,21 @@ impl SessionContext {
                 .map_err(DataFrameError::from_io)?
                 .into_iter()
                 .collect();
-            for name in self.catalog.keys().filter(|name| self.visible_table(name)) {
+            for name in registered
+                .keys()
+                .chain(self.views().map(|(name, _)| name))
+                .filter(|name| self.visible_table(name))
+            {
+                if let Some((mount, ns, leaf)) = self.runtime_mount_for_table(name)
+                    && mount.alias == *database
+                    && ns == namespace.as_deref()
+                    && name != leaf
+                    && tables.contains_key(leaf)
+                    && let Ok(Some(resolved)) = self.inspect_mount_table(database, ns, leaf, name)
+                    && self.registration_matches_mount(name, database, &resolved)
+                {
+                    continue;
+                }
                 tables.entry(name.clone()).or_default();
             }
             let rows = tables
@@ -125,9 +140,9 @@ impl SessionContext {
             return Ok((batches, schema));
         }
         let schema = show_tables_schema();
-        let mut names: Vec<&String> = self
-            .catalog
+        let mut names: Vec<&String> = registered
             .keys()
+            .chain(self.views().map(|(name, _)| name))
             .filter(|name| self.visible_table(name))
             .collect();
         names.sort();
@@ -137,20 +152,33 @@ impl SessionContext {
         let mut rows_col = Vec::with_capacity(names.len());
         let mut bytes_col = Vec::with_capacity(names.len());
         for name in names {
-            let src = &self.catalog[name];
-            let target = self.sink_targets.get(name);
-            let kind = match target.map(|t| &t.format) {
+            if self.view_schema(name).is_some() {
+                t_names.push(ScalarValue::Utf8(name.clone()));
+                kinds.push(ScalarValue::Utf8("view".into()));
+                locs.push(ScalarValue::Utf8(String::new()));
+                rows_col.push(ScalarValue::Null(goose_ir::DataType::Int64));
+                bytes_col.push(ScalarValue::Null(goose_ir::DataType::Int64));
+                continue;
+            }
+            let src = &registered[name];
+            let target = self.registered_target(name);
+            let kind = match target.as_ref().map(|t| &t.format) {
                 Some(SinkFormat::Custom(driver)) => driver.as_ref(),
                 Some(SinkFormat::Memory) if src.as_any().is::<MemoryTableSource>() => "temp",
                 _ => goose_io::source_format_name(src.as_ref()),
             };
-            let loc = target.map(|t| t.path.clone()).unwrap_or_else(|| {
-                if kind == "memory" {
-                    "memory://".into()
-                } else {
-                    String::new()
-                }
-            });
+            let loc = target
+                .as_ref()
+                .map(|t| t.path.as_str())
+                .or_else(|| self.external_locations(name)?.first().map(String::as_str))
+                .map(goose_io::redact_uri)
+                .unwrap_or_else(|| {
+                    if kind == "memory" {
+                        "memory://".into()
+                    } else {
+                        String::new()
+                    }
+                });
             t_names.push(goose_ir::ScalarValue::Utf8(name.clone()));
             kinds.push(goose_ir::ScalarValue::Utf8(kind.to_string()));
             locs.push(goose_ir::ScalarValue::Utf8(loc));
@@ -229,13 +257,15 @@ impl SessionContext {
         &self,
         table_name: &str,
     ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
+        if let Some(schema) = self.view_schema(table_name) {
+            return describe_fields_batch(schema, &[]);
+        }
         if let Some(output) = self.describe_goose_location(table_name)? {
             return Ok(output);
         }
         let matched = self
-            .catalog
-            .get(table_name)
-            .map(|s| (table_name.to_owned(), Arc::clone(s)));
+            .registered_source(table_name)
+            .map(|s| (table_name.to_owned(), s));
         let (canonical, src) = match matched {
             Some(pair) => pair,
             None => match self

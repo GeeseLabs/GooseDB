@@ -33,6 +33,21 @@ pub enum TextCompression {
 }
 
 impl TextCompression {
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn encode_fixture(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        match self {
+            Self::None => Ok(bytes.to_vec()),
+            Self::Gzip => {
+                let mut encoded = Vec::new();
+                flate2::read::GzEncoder::new(bytes, flate2::Compression::fast())
+                    .read_to_end(&mut encoded)?;
+                Ok(encoded)
+            }
+            Self::Zstd => zstd::stream::encode_all(bytes, 1),
+        }
+    }
+
     pub(crate) fn detect(bytes: &[u8]) -> Self {
         if bytes.starts_with(&[0x1f, 0x8b]) {
             Self::Gzip
@@ -93,7 +108,7 @@ impl TextCompression {
 
 pub(crate) fn metered_reader(reader: Box<dyn Read + Send>) -> Box<dyn Read + Send> {
     let budget = goose_vector::ScanByteBudget::current();
-    if budget.remaining().is_some() {
+    if budget.requires_scan_credit() {
         Box::new(BudgetedReader { reader, budget })
     } else {
         reader

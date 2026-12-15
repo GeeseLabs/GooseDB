@@ -17,6 +17,7 @@ mod lock;
 pub use lock::commit_custom_local_directory;
 pub use lock::commit_custom_single_file;
 mod dataset;
+pub use dataset::validate_sample_target;
 mod parquet;
 #[cfg(test)]
 mod tests;
@@ -54,6 +55,7 @@ pub use lock::cleanup_staging_dir;
 use lock::delete_remote_objects;
 use lock::dir_is_empty;
 pub(crate) use lock::ensure_directories;
+pub(crate) use lock::is_generated_run_id;
 pub(crate) use lock::lock_sink_target;
 pub use lock::new_run_id;
 pub use lock::open_lock_file;
@@ -69,7 +71,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use text::TextPartWriter;
 use text::empty_text_encode_report;
-use text::text_sink_matches_extension;
 
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
@@ -146,6 +147,9 @@ pub struct SinkConfig {
     pub target_path: PathBuf,
     #[serde(default)]
     pub table_name: Option<String>,
+    /// Directory aliases established by the coordinator for anonymous native COPY.
+    #[serde(skip)]
+    pub goose_aliases: Option<Arc<[String]>>,
     pub format: SinkFormat,
     pub write_mode: SinkWriteMode,
     pub partition_by: Vec<String>,
@@ -174,6 +178,7 @@ impl SinkConfig {
         Self {
             target_path: target_path.into(),
             table_name: None,
+            goose_aliases: None,
             format: SinkFormat::Parquet,
             write_mode: SinkWriteMode::Overwrite,
             partition_by: Vec::new(),
@@ -319,6 +324,15 @@ impl SinkConfig {
 
     fn is_custom(&self) -> bool {
         self.custom_driver.is_some() || self.format == SinkFormat::Custom
+    }
+
+    fn validate_dataset_target(&self, location: &str) -> exn::Result<(), IoError> {
+        crate::location::dataset::validate_write_ancestors(
+            location,
+            &self.credentials,
+            self.write_mode,
+            self.is_single_file_target(),
+        )
     }
 
     fn check_target_write(&self, location: &str) -> exn::Result<(), IoError> {
@@ -681,16 +695,18 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                 "Cannot partition a single-file custom sink"
             ));
         }
+        config.validate_dataset_target(&target_loc)?;
         if is_remote_uri(&target_loc) {
             return driver.prepare_remote_sink(config, schema);
         }
         return Ok(());
     }
     config.validate_write_options(schema)?;
+    validate_partition_columns(config, schema)?;
+    config.validate_dataset_target(&target_loc)?;
     if !is_remote_uri(&target_loc) {
         return Ok(());
     }
-    validate_partition_columns(config, schema)?;
     if config.is_single_file_target() && !config.partition_by.is_empty() {
         return Err(exn::Exn::new(IoError::data_corruption(format!(
             "Cannot use PARTITION BY with a single {} file target; use a directory path",
@@ -1218,15 +1234,11 @@ impl DriverSinkWriter {
         if custom_driver.is_none() {
             config.validate_write_options(&schema)?;
         }
-        let mut partition_col_indices = Vec::with_capacity(config.partition_by.len());
-        for col_name in &config.partition_by {
-            let idx = schema.index_of(col_name).ok_or_else(|| {
-                IoError::data_corruption(format!(
-                    "PARTITION BY column '{col_name}' not found in schema"
-                ))
-            })?;
-            partition_col_indices.push(idx);
-        }
+        let partition_col_indices = config
+            .partition_by
+            .iter()
+            .map(|name| hive::partition_column(&schema, name))
+            .collect::<exn::Result<_, _>>()?;
         let single_file_target = custom_driver.as_ref().map_or_else(
             || config.is_single_file_target(),
             |driver| driver.is_single_file_sink_target(&target_loc),
@@ -1976,6 +1988,11 @@ pub fn commit_sink(
     if !config.is_custom() {
         config.validate_write_options(schema)?;
     }
+    if remote {
+        cleanup.remote_abort = Some(config);
+        config.validate_dataset_target(&target_loc)?;
+        cleanup.remote_abort = None;
+    }
     let summary = if config.is_custom() {
         let mut custom = config.clone();
         custom.format = SinkFormat::Custom;
@@ -1990,7 +2007,7 @@ pub fn commit_sink(
     } else {
         let mut local = config.clone();
         local.target_path = local_path_from_location(&target_loc)?;
-        let _lock = lock_sink_target(&local.target_path)?;
+        let _lock = lock::lock_dataset_target(&local)?;
         commit_sink_inner(&local, schema, outcomes)?
     };
     if remote {
@@ -2061,7 +2078,7 @@ fn commit_custom(
         driver.commit_sink(&config, schema, files)
     } else {
         config.target_path = local_path_from_location(target_location)?;
-        let _lock = lock_sink_target(&config.target_path)?;
+        let _lock = lock::lock_dataset_target(&config)?;
         driver.commit_sink(&config, schema, files)
     }
 }
@@ -2145,11 +2162,7 @@ fn collect_and_validate_staged_files(
 
 fn validate_partition_columns(config: &SinkConfig, schema: &Schema) -> exn::Result<(), IoError> {
     for col_name in &config.partition_by {
-        if schema.index_of(col_name).is_none() {
-            return Err(exn::Exn::new(IoError::data_corruption(format!(
-                "PARTITION BY column '{col_name}' not found in schema"
-            ))));
-        }
+        hive::partition_column(schema, col_name)?;
     }
     Ok(())
 }
@@ -2193,20 +2206,9 @@ fn commit_sink_inner(
     }
 }
 
-fn commit_goose(
-    config: &SinkConfig,
-    schema: &Schema,
-    fragments: Vec<StagedDataFile>,
-    remote: Option<&str>,
-) -> exn::Result<SinkCommitSummary, IoError> {
-    if !config.partition_by.is_empty() {
-        exn::bail!(IoError::invalid_sql(
-            "PARTITION BY is unsupported for Goose tables"
-        ));
-    }
-    let default_name = config
-        .target_path
-        .file_stem()
+/// Physical table name for a native COPY without an explicit TABLE option.
+pub fn default_goose_table_name(path: &Path) -> String {
+    path.file_stem()
         .and_then(|name| name.to_str())
         .map(|name| {
             name.chars()
@@ -2220,8 +2222,25 @@ fn commit_goose(
                 .collect::<String>()
         })
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "data".into());
-    let table = config.table_name.as_deref().unwrap_or(&default_name);
+        .unwrap_or_else(|| "data".into())
+}
+
+fn commit_goose(
+    config: &SinkConfig,
+    schema: &Schema,
+    fragments: Vec<StagedDataFile>,
+    remote: Option<&str>,
+) -> exn::Result<SinkCommitSummary, IoError> {
+    if !config.partition_by.is_empty() {
+        exn::bail!(IoError::invalid_sql(
+            "PARTITION BY is unsupported for Goose tables"
+        ));
+    }
+    let default_name = default_goose_table_name(&config.target_path);
+    let table = crate::goose_db::GooseDestination {
+        name: config.table_name.as_deref().unwrap_or(&default_name),
+        aliases: config.goose_aliases.as_deref(),
+    };
     let options = config.goose_write_options();
     options.validate_for_schema(schema)?;
     match remote {
@@ -2275,6 +2294,7 @@ fn commit_iceberg_remote(
         }
     }
 
+    dataset::validate_iceberg_overwrite(config, &staged_files)?;
     let (ice_staged, encode_reports, rows_written, bytes_written) =
         staged_files_to_iceberg(schema, staged_files, true)?;
 
@@ -2333,6 +2353,7 @@ fn commit_iceberg(
         SinkWriteMode::Append => IcebergCommitMode::Append,
         SinkWriteMode::Overwrite | SinkWriteMode::ErrorIfExists => IcebergCommitMode::Overwrite,
     };
+    dataset::validate_iceberg_overwrite(config, &staged_files)?;
     let (ice_staged, encode_reports, rows_written, bytes_written) =
         staged_files_to_iceberg(schema, staged_files, false)?;
 

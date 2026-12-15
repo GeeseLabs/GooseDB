@@ -715,8 +715,18 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
 
     let sink_uri = format!("s3://{BUCKET}/{sink_prefix}");
     let compact_uri = format!("s3://{BUCKET}/{compact_prefix}");
-    let sink_creds = per_table_creds(sink_prefix);
-    let compact_creds = per_table_creds(compact_prefix);
+    // Each write inspects ancestor metadata without granting access to sibling tables.
+    let write_credentials = |tables: &[&str]| {
+        let grants = tables
+            .iter()
+            .copied()
+            .chain(["lake/metadata", "metadata"])
+            .flat_map(|prefix| per_table_creds(prefix).to_wire_entries())
+            .collect();
+        StorageCredentials::from_wire_entries(grants).unwrap()
+    };
+    let sink_creds = write_credentials(&[sink_prefix]);
+    let compact_creds = write_credentials(&[compact_prefix]);
 
     let ctrl_setup = control.clone();
     let sink_uri_bg = sink_uri.clone();
@@ -854,7 +864,7 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
 
     // 3. Distributed fresh-location CTAS (Iceberg + Parquet) with Coordinator default credentials
     //    shipped on the wire to the SAME 2 zero-credential stateless workers.
-    let fresh_creds = per_table_creds("lake");
+    let fresh_creds = write_credentials(&["lake/fresh_ice", "lake/fresh_pq"]);
     let ctrl_fresh = ControlPlane::new(ControlPlaneConfig {
         allow_local_paths: true,
         mode: "coordinator".into(),
@@ -1118,6 +1128,40 @@ fn goose_warehouse(
         .reload_workspace(Some(&path.to_string_lossy()), None)
         .unwrap();
     control.session_overlay()
+}
+
+#[test]
+fn native_warehouse_replacement_preserves_other_physical_tables() {
+    let work = TestDir::new("shared_goose_warehouse");
+    let path = work.join("shared.goose");
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        warehouse_location: Some(path.to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    control
+        .execute_sql(
+            "CREATE TABLE customers USING GOOSE AS SELECT 42 AS id",
+            None,
+        )
+        .unwrap();
+    control
+        .execute_sql(
+            "CREATE OR REPLACE TABLE orders USING GOOSE AS SELECT 7 AS id",
+            None,
+        )
+        .unwrap();
+    drop(control);
+    let reopened = goose_warehouse(ControlPlaneConfig::default(), &path, false);
+    for (name, id) in [("customers", 42), ("orders", 7)] {
+        assert_eq!(
+            reopened
+                .execute_sql(&format!("SELECT id FROM {name}"), Some(10))
+                .unwrap()
+                .rows,
+            vec![vec![json!(id)]]
+        );
+    }
 }
 
 #[test]
@@ -1566,5 +1610,100 @@ fn parquet_keeps_ctas_options_on_insert_after_catalog_refresh() {
             .unwrap()
             .rows,
         vec![vec![json!(6)]]
+    );
+}
+
+fn native_directory(work: &Path) -> ControlPlane {
+    let control = common::local_coordinator(2, u64::MAX);
+    let workspace = common::workspace(&format!(
+        r#"mount files directory "{}"; use files"#,
+        work.display()
+    ));
+    control.reload_workspace(None, Some(&workspace)).unwrap();
+    let control = control.session_overlay();
+    control
+        .execute_sql(
+            "CREATE TABLE files.events USING GOOSE AS SELECT 42 AS id",
+            None,
+        )
+        .unwrap();
+    control
+}
+
+#[test]
+fn native_directory_show_tables_lists_qualified_creation_once() {
+    let work = TestDir::new("native_show_tables");
+    let control = native_directory(&work);
+    let tables = control.execute_sql("SHOW TABLES", Some(10)).unwrap();
+    assert_eq!(tables.rows.len(), 1);
+    assert_eq!(tables.rows[0][0], json!("events"));
+}
+
+#[test]
+fn native_directory_copy_refreshes_registered_and_discovered_names() {
+    let work = TestDir::new("native_copy");
+    let control = native_directory(&work);
+    control
+        .execute_sql(
+            &format!(
+                "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
+                work.join("events.goose").display()
+            ),
+            None,
+        )
+        .unwrap();
+    for name in ["events", "files.events"] {
+        assert_eq!(
+            control
+                .execute_sql(&format!("SELECT id FROM {name}"), Some(10))
+                .unwrap()
+                .rows,
+            vec![vec![json!(7)]]
+        );
+    }
+}
+
+#[test]
+fn native_copy_invalidates_another_sessions_registered_reader() {
+    let work = TestDir::new("native_session_copy");
+    let control = common::local_coordinator(2, u64::MAX);
+    let workspace = common::workspace(&format!(
+        r#"mount files directory "{}"; use files"#,
+        work.display()
+    ));
+    control.reload_workspace(None, Some(&workspace)).unwrap();
+    let a = control.session_overlay();
+    let b = control.session_overlay();
+    a.execute_sql(
+        "CREATE TABLE files.events USING GOOSE AS SELECT 42 AS id",
+        None,
+    )
+    .unwrap();
+    b.execute_sql(
+        &format!(
+            "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
+            work.join("events.goose").display()
+        ),
+        None,
+    )
+    .unwrap();
+    for name in ["files.events", "events"] {
+        assert_eq!(
+            a.execute_sql(&format!("SELECT id FROM {name}"), Some(10))
+                .unwrap()
+                .rows,
+            vec![vec![json!(7)]]
+        );
+    }
+    a.execute_sql(
+        "INSERT OVERWRITE files.events SELECT id + 1 FROM files.events",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        b.execute_sql("SELECT id FROM files.events", Some(10))
+            .unwrap()
+            .rows,
+        vec![vec![json!(8)]]
     );
 }

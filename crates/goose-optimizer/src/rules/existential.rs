@@ -690,6 +690,7 @@ impl OptimizerRule for ExistentialSelfJoin {
                 }
             }
         }
+        #[stacksafe::stacksafe]
         fn walk<'a>(
             p: &'a LogicalPlan,
             mode: bool,

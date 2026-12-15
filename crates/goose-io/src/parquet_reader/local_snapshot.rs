@@ -123,6 +123,7 @@ impl ParquetListing {
             &self.sizes,
             credentials,
             self.has_glob_or_dir,
+            true,
         )?;
         let source = Arc::new(if filename {
             source.with_filename()

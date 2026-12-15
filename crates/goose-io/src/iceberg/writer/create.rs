@@ -79,6 +79,9 @@ impl IcebergTableWriter {
         let format_version = options.effective_iceberg_format_version();
         validate_format_version(format_version)?;
         crate::iceberg::metadata::validate_iceberg_write_options(options, schema, None)?;
+        if replace {
+            crate::validate_dataset_ancestors(location, credentials)?;
+        }
         let now_ms = current_timestamp_ms();
 
         if let Some(target) = &options.iceberg_catalog {
@@ -109,6 +112,7 @@ impl IcebergTableWriter {
             )?;
             return catalog.publish(
                 &new_run_id(),
+                built.next_ver,
                 serialize_iceberg_metadata_json(&built.metadata, built.prior_log)?,
             );
         }

@@ -712,6 +712,7 @@ impl ParquetMorselCursor {
 
     fn open_column_reader(&self, col_idx: usize) -> exn::Result<ColumnReader, IoError> {
         let rg = self.rg_meta();
+        goose_parquet::decoder::fallback::charge_column(rg, col_idx)?;
         if let Some(chunk) = self.get_whole_chunk(col_idx) {
             return open_slice_column_reader(rg, col_idx, chunk);
         }

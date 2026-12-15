@@ -31,6 +31,7 @@ pub use cpu::enter_thread_flow_op;
 mod read_limits;
 mod work;
 use read_limits::ReadAdmission;
+pub use read_limits::ReadLimiter;
 pub use read_limits::ReadLimits;
 pub use work::ScanInventory;
 pub use work::ScanOccurrences;
@@ -43,10 +44,11 @@ use crate::IoError;
 /// Shared charge for decompressed bytes produced by all drivers in one query.
 #[derive(Clone, Default)]
 pub struct ScanByteBudget(
-    Option<Arc<ScanBudgetState>>,
+    Arc<[Arc<ScanBudgetState>]>,
     Option<Arc<ScanProgress>>,
-    Option<RemoteScanCharge>,
+    Arc<[RemoteScanCharge]>,
     Option<Arc<work::ShardAttempt>>,
+    Option<Arc<std::sync::OnceLock<ReadAdmission>>>,
 );
 
 /// Debits the coordinator's ledger before a distributed reader accepts bytes.
@@ -56,7 +58,7 @@ impl std::fmt::Debug for ScanByteBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScanByteBudget")
             .field("remaining", &self.remaining())
-            .field("remote", &self.2.is_some())
+            .field("remote", &!self.2.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -82,7 +84,6 @@ pub struct FragmentAttempt {
 struct ScanProgress {
     cpu: Arc<Mutex<cpu::CpuState>>,
     cancelled: Option<Arc<AtomicBool>>,
-    read_admission: std::sync::OnceLock<ReadAdmission>,
     attempts: Mutex<VecDeque<FragmentAttempt>>,
     work: Mutex<work::ScanWork>,
     completed_scan_bytes: AtomicU64,
@@ -126,6 +127,54 @@ pub struct ScanCheckpoint {
 struct ScanBudgetState {
     used: AtomicU64,
     limit: u64,
+}
+
+impl ScanBudgetState {
+    fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicU64::new(0),
+            limit,
+        })
+    }
+
+    fn remaining(&self) -> u64 {
+        self.limit - self.used.load(Ordering::Relaxed)
+    }
+
+    fn lease(&self, minimum: u64, desired: u64) -> Result<u64, IoError> {
+        let used = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                let available = self.limit - used;
+                (available >= minimum).then_some(used + available.min(desired))
+            })
+            .map_err(|_| {
+                IoError::invalid_sql(format!(
+                    "Decompressed scan exceeds max_scan_bytes {}",
+                    self.limit
+                ))
+            })?;
+        Ok((self.limit - used).min(desired))
+    }
+
+    fn refund(&self, bytes: u64) -> u64 {
+        let used = self
+            .used
+            .update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.saturating_sub(bytes)
+            });
+        bytes.min(used)
+    }
+}
+
+// Flatten inherited ledgers and callbacks once per operation. An entered caller
+// may already include the configured budget, even several scopes deep.
+fn append_unique<T: ?Sized>(items: &mut Vec<Arc<T>>, inherited: &[Arc<T>]) {
+    for item in inherited {
+        if !items.iter().any(|prior| Arc::ptr_eq(prior, item)) {
+            items.push(item.clone());
+        }
+    }
 }
 
 thread_local! {
@@ -337,21 +386,16 @@ impl ScanByteBudget {
             self.1.clone(),
             self.2.clone(),
             self.3.clone(),
+            self.4.clone(),
         )
     }
 
     pub fn new(limit: Option<u64>) -> Self {
-        Self(
-            limit.map(|limit| {
-                Arc::new(ScanBudgetState {
-                    used: AtomicU64::new(0),
-                    limit,
-                })
-            }),
-            None,
-            None,
-            None,
-        )
+        let mut budget = Self::default();
+        if let Some(limit) = limit {
+            budget.0 = Arc::from([ScanBudgetState::new(limit)]);
+        }
+        budget
     }
 
     pub fn tracked(limit: Option<u64>) -> Self {
@@ -364,6 +408,7 @@ impl ScanByteBudget {
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Self {
         let mut budget = Self::new(limit);
+        budget.4 = Some(Arc::default());
         budget.1 = Some(Arc::new(ScanProgress {
             cancelled,
             ..ScanProgress::default()
@@ -371,18 +416,57 @@ impl ScanByteBudget {
         budget
     }
 
+    /// Track a separate operation while charging the caller's ledger and remote reader.
+    pub fn tracked_child(&self, limit: Option<u64>, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self::tracked_with_cancellation(None, cancelled).with_parent_limits(limit, &[self])
+    }
+
+    /// Keep this operation's progress observer. The first ledger is private to
+    /// the operation so retries can refund exactly its own debits to each parent.
+    pub fn with_parent_limits(self, limit: Option<u64>, parents: &[&Self]) -> Self {
+        self.with_parent_limits_and_reads(limit, ReadLimits::default(), parents)
+    }
+
+    /// Intersect read ceilings independently of the progress and cancellation observer.
+    pub fn with_parent_limits_and_reads(
+        mut self,
+        limit: Option<u64>,
+        mut reads: ReadLimits,
+        parents: &[&Self],
+    ) -> Self {
+        let mut ledgers = Vec::new();
+        let mut callbacks = Vec::new();
+        for parent in std::iter::once(&self).chain(parents.iter().copied()) {
+            append_unique(&mut ledgers, &parent.0);
+            append_unique(&mut callbacks, &parent.2);
+            if let Some(limits) = parent.read_limits() {
+                reads.intersect(limits.clone());
+            }
+        }
+        if !reads.is_empty() {
+            let admissions = std::iter::once(&self)
+                .chain(parents.iter().copied())
+                .filter_map(|budget| budget.4.as_ref()?.get());
+            self.4 = Some(Arc::new(ReadAdmission::inherited(reads, admissions).into()));
+        }
+        if limit.is_some() || !ledgers.is_empty() {
+            ledgers.insert(0, ScanBudgetState::new(limit.unwrap_or(u64::MAX)));
+        }
+        self.0 = ledgers.into();
+        self.2 = callbacks.into();
+        self
+    }
+
     pub fn set_read_limits(&self, limits: ReadLimits) -> exn::Result<(), IoError> {
         if limits.is_empty() {
             return Ok(());
         }
-        let progress = self
-            .1
+        let admission = self
+            .4
             .as_ref()
             .ok_or_else(|| IoError::invalid_sql("Read limits require a tracked query"))?;
         // A repeated OpenJob must reuse active permits, including during stage recovery.
-        let current = progress
-            .read_admission
-            .get_or_init(|| ReadAdmission::new(limits.clone()));
+        let current = admission.get_or_init(|| ReadAdmission::new(limits.clone()));
         if current.limits != limits {
             exn::bail!(IoError::invalid_sql(
                 "Conflicting limits for an active query"
@@ -392,16 +476,13 @@ impl ScanByteBudget {
     }
 
     pub fn read_limits(&self) -> Option<&ReadLimits> {
-        Some(&self.1.as_ref()?.read_admission.get()?.limits)
+        Some(&self.4.as_ref()?.get()?.limits)
     }
 
-    pub fn read_limiters(
-        &self,
-        store: &str,
-    ) -> [Option<Arc<crate::io_scheduler::WeightedIoLimiter>>; 2] {
-        self.1
+    pub fn read_limiters(&self, store: &str) -> [Option<Arc<ReadLimiter>>; 2] {
+        self.4
             .as_ref()
-            .and_then(|p| p.read_admission.get())
+            .and_then(|admission| admission.get())
             .map_or_else(Default::default, |a| a.for_store(store))
     }
 
@@ -413,10 +494,19 @@ impl ScanByteBudget {
     pub fn with_ambient_limit(&self) -> Self {
         let ambient = Self::current();
         Self(
-            ambient.0.or_else(|| self.0.clone()),
+            if ambient.0.is_empty() {
+                self.0.clone()
+            } else {
+                ambient.0
+            },
             self.1.clone(),
-            ambient.2.or_else(|| self.2.clone()),
+            if ambient.2.is_empty() {
+                self.2.clone()
+            } else {
+                ambient.2
+            },
             self.3.clone(),
+            self.4.clone(),
         )
     }
 
@@ -437,8 +527,8 @@ impl ScanByteBudget {
 
     /// Restore the statement boundary after the failed attempt and its workers have stopped.
     pub fn restore_checkpoint(&self, checkpoint: &ScanCheckpoint) {
-        if let Some(state) = &self.0 {
-            state.used.store(checkpoint.charged, Ordering::Relaxed);
+        if let Some(used) = self.charged_bytes() {
+            self.refund(used.saturating_sub(checkpoint.charged));
         }
         if let Some(progress) = &self.1 {
             *progress.work.lock().expect("query scan work") = checkpoint.work.checkpoint();
@@ -533,61 +623,70 @@ impl ScanByteBudget {
     /// Reader charges accepted by the finite byte ledger, including partially completed scans.
     pub fn charged_bytes(&self) -> Option<u64> {
         self.0
-            .as_ref()
+            .first()
             .map(|state| state.used.load(Ordering::Relaxed))
     }
 
     pub fn remaining(&self) -> Option<u64> {
-        self.0
-            .as_ref()
-            .map(|state| state.limit - state.used.load(Ordering::Relaxed))
+        self.0.iter().map(|state| state.remaining()).min()
     }
 
     pub fn with_remote_charge(mut self, charge: Option<RemoteScanCharge>) -> Self {
-        self.2 = charge;
+        self.2 = charge.into_iter().collect();
         self
     }
 
     pub fn charge(&self, bytes: usize) -> Result<(), IoError> {
-        if bytes > 0
-            && let Some(remote) = &self.2
-        {
-            remote(bytes)?;
-        }
         self.lease_up_to(bytes as u64, bytes as u64).map(|_| ())
+    }
+
+    pub fn requires_scan_credit(&self) -> bool {
+        !self.0.is_empty() || !self.2.is_empty()
     }
 
     /// Reserve at least the current read and as much additional credit as fits.
     pub fn lease_up_to(&self, min_bytes: u64, desired_bytes: u64) -> Result<u64, IoError> {
-        let desired = desired_bytes.max(min_bytes);
-        let Some(state) = &self.0 else {
-            return Ok(desired);
-        };
-        let used = state
-            .used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                let avail = state.limit.saturating_sub(used);
-                (avail >= min_bytes).then_some(used + avail.min(desired))
-            })
-            .map_err(|_| {
-                IoError::invalid_sql(format!(
-                    "Decompressed scan exceeds max_scan_bytes {}",
-                    state.limit
-                ))
-            })?;
-        Ok((state.limit - used).min(desired))
+        let mut reserved = desired_bytes.max(min_bytes);
+        // A successful remote debit cannot be rolled back if a second one fails.
+        if reserved > 0 && self.2.len() > 1 {
+            return Err(IoError::invalid_sql(
+                "A scan cannot debit multiple independent remote budgets",
+            ));
+        }
+        // Remote debits are final. Never prepay speculative worker credit.
+        if !self.2.is_empty() {
+            reserved = min_bytes;
+        }
+        for (index, ledger) in self.0.iter().enumerate() {
+            let grant = ledger.lease(min_bytes, reserved);
+            let unused = reserved - grant.as_ref().copied().unwrap_or(0);
+            if unused > 0 {
+                for prior in &self.0[..index] {
+                    prior.refund(unused);
+                }
+            }
+            reserved = grant?;
+        }
+        if reserved > 0
+            && let Some(remote) = self.2.first()
+            && let Err(error) = usize::try_from(reserved)
+                .map_err(|_| IoError::overflow("Scan debit exceeds address space"))
+                .and_then(|bytes| remote(bytes))
+        {
+            self.refund(reserved);
+            return Err(error);
+        }
+        Ok(reserved)
     }
 
     pub fn refund(&self, unused_bytes: u64) {
-        if unused_bytes == 0 {
-            return;
-        }
-        if let Some(state) = &self.0 {
-            state
-                .used
-                .update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.saturating_sub(unused_bytes)
-                });
+        if unused_bytes != 0
+            && let Some((local, parents)) = self.0.split_first()
+        {
+            let refund = local.refund(unused_bytes);
+            for parent in parents {
+                parent.refund(refund);
+            }
         }
     }
 }
@@ -595,6 +694,121 @@ impl ScanByteBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_refund_cannot_raise_an_equal_child_ceiling() {
+        let parent = ScanByteBudget::tracked(Some(100));
+        parent.charge(40).unwrap();
+        let child = parent.tracked_child(Some(60), None);
+        parent.refund(40);
+        assert_eq!(child.remaining(), Some(60));
+        assert!(child.charge(61).is_err());
+        assert_eq!(parent.remaining(), Some(100));
+    }
+
+    #[test]
+    fn equal_child_retry_preserves_independent_parent_charges() {
+        let parent = ScanByteBudget::tracked(Some(60));
+        let child = parent.tracked_child(Some(60), None);
+        let checkpoint = child.checkpoint();
+        parent.charge(10).unwrap();
+        child.charge(5).unwrap();
+        child.restore_checkpoint(&checkpoint);
+        assert_eq!(parent.remaining(), Some(50));
+        assert_eq!(child.charged_bytes(), Some(0));
+    }
+
+    #[test]
+    fn overlapping_parent_chains_charge_shared_ledgers_and_callbacks_once() {
+        let recorded = Arc::new(AtomicU64::new(0));
+        let bytes = recorded.clone();
+        let root =
+            ScanByteBudget::tracked(Some(100)).with_remote_charge(Some(Arc::new(move |n| {
+                bytes.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(())
+            })));
+        let left = root.tracked_child(Some(80), None);
+        let right = root.tracked_child(Some(70), None);
+        let operation =
+            ScanByteBudget::tracked(None).with_parent_limits(Some(90), &[&left, &right]);
+        operation.charge(50).unwrap();
+        assert_eq!(recorded.load(Ordering::Relaxed), 50);
+        let checkpoint = operation.checkpoint();
+        assert_eq!(operation.lease_up_to(5, 40).unwrap(), 5);
+        assert_eq!(recorded.load(Ordering::Relaxed), 55);
+        root.charge(10).unwrap();
+        operation.restore_checkpoint(&checkpoint);
+        assert_eq!(root.remaining(), Some(40));
+        assert_eq!(left.remaining(), Some(30));
+        assert_eq!(right.remaining(), Some(20));
+        assert!(operation.charge(21).is_err());
+        assert_eq!(root.remaining(), Some(40));
+        assert_eq!(left.remaining(), Some(30));
+    }
+
+    #[test]
+    fn equal_read_limits_share_every_parent_permit_once() {
+        let a = ScanByteBudget::tracked(None);
+        let b = ScanByteBudget::tracked(None);
+        for budget in [&a, &b] {
+            budget
+                .set_read_limits(ReadLimits {
+                    max_inflight: std::num::NonZeroU32::new(1),
+                    stores: [("bucket".into(), 1u32.try_into().unwrap())].into(),
+                })
+                .unwrap();
+        }
+        let child = a.clone().with_parent_limits(None, &[&b, &a]);
+        let tenant = goose_ir::TenantTag::default();
+        for i in 0..2 {
+            let gate = |b: &ScanByteBudget| b.read_limiters("bucket")[i].clone().unwrap();
+            let shared = gate(&child);
+            for parent in [&a, &b] {
+                let parent = gate(parent);
+                let _occupied = parent.try_acquire(&tenant, 1).unwrap();
+                assert!(shared.try_acquire(&tenant, 1).is_none());
+            }
+            let _permit = shared.try_acquire(&tenant, 1).unwrap();
+            assert_eq!((gate(&a).available(), gate(&b).available()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn independent_remote_parents_are_rejected_before_any_debit() {
+        let remote_a = ScanByteBudget::new(Some(100));
+        let remote_b = ScanByteBudget::new(Some(4));
+        let parent = |remote: ScanByteBudget| {
+            ScanByteBudget::tracked(Some(100))
+                .with_remote_charge(Some(Arc::new(move |n| remote.charge(n))))
+        };
+        let a = parent(remote_a.clone());
+        let b = parent(remote_b.clone());
+        let operation = ScanByteBudget::tracked(None).with_parent_limits(Some(90), &[&a, &b]);
+        assert!(operation.charge(5).is_err());
+        assert!(operation.lease_up_to(5, 5).is_err());
+        assert!(operation.lease_up_to(0, 5).is_err());
+        for ledger in [&operation, &a, &b, &remote_a, &remote_b] {
+            assert_eq!(ledger.charged_bytes(), Some(0));
+        }
+    }
+
+    #[test]
+    fn child_leases_and_retries_preserve_other_parent_charges() {
+        let parent = ScanByteBudget::tracked(Some(100));
+        let child = parent.tracked_child(Some(60), None);
+        child.charge(10).unwrap();
+        let checkpoint = child.checkpoint();
+        parent.charge(70).unwrap();
+        assert_eq!(child.remaining(), Some(20));
+        assert!(child.lease_up_to(21, 50).is_err());
+        assert_eq!(child.charged_bytes(), Some(10));
+        assert_eq!(child.lease_up_to(5, 50).unwrap(), 20);
+        assert_eq!(parent.remaining(), Some(0));
+        child.restore_checkpoint(&checkpoint);
+        assert_eq!(parent.remaining(), Some(20));
+        child.refund(u64::MAX);
+        assert_eq!(parent.remaining(), Some(30));
+    }
 
     #[test]
     fn leases_respect_the_minimum_and_refund_only_unused_bytes() {

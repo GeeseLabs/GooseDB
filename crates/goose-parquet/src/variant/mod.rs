@@ -526,6 +526,12 @@ impl ArrowScan<'_> {
         } else {
             mask
         };
+        for index in (0..parquet_schema.num_columns()).filter(|&i| mask.leaf_included(i)) {
+            crate::decoder::fallback::charge_column(
+                builder.metadata().row_group(morsel.row_group_idx),
+                index,
+            )?;
+        }
         let nested_legacy = (0..parquet_schema.num_columns())
             .filter(|&leaf| {
                 mask.leaf_included(leaf)

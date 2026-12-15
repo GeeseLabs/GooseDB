@@ -19,6 +19,7 @@ use goose_dataframe::Database;
 use goose_dataframe::QueryStream;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
+use goose_dataframe::context::StatementPlan;
 use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlan;
 use goose_ir::LogicalPlan;
@@ -28,7 +29,7 @@ use goose_vector::RowVector;
 pub struct FixtureQuery<'a> {
     pub ctx: &'a SessionContext,
     pub sql: String,
-    plan: LogicalPlan,
+    plan: StatementPlan<LogicalPlan>,
 }
 
 pub trait SqlFixture {
@@ -61,10 +62,10 @@ impl FixtureQuery<'_> {
     pub fn schema(&self) -> Schema {
         self.plan.schema()
     }
-    pub fn optimized_plan(&self) -> exn::Result<LogicalPlan, DataFrameError> {
+    pub fn optimized_plan(&self) -> exn::Result<StatementPlan<LogicalPlan>, DataFrameError> {
         self.ctx.optimize_logical(&self.plan)
     }
-    pub fn physical_plan(&self) -> exn::Result<PhysicalPlan, DataFrameError> {
+    pub fn physical_plan(&self) -> exn::Result<StatementPlan<PhysicalPlan>, DataFrameError> {
         self.ctx.physical_query_plan(&self.plan)
     }
     pub fn explain(&self) -> exn::Result<String, DataFrameError> {

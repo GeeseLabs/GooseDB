@@ -37,17 +37,111 @@ use super::lock::commit_remote_dataset_files;
 use super::lock::commit_remote_single_file;
 use super::lock::dir_is_empty;
 use super::lock::validate_local_dir_overwrite_target;
-use super::text_sink_matches_extension;
 use crate::IoError;
 use crate::ParquetTableSource;
 use crate::TableSource;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::adaptive_encoder::ParquetEncodeReport;
-use crate::iceberg::metadata::is_iceberg_table_dir;
+use crate::iceberg::metadata::try_is_iceberg_table_dir;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::redact_uri;
+
+/// Check a destination selected for writing during a multi-table load. Publication
+/// repeats these checks against the current inventory or committed native catalog.
+pub fn validate_sample_target(
+    config: &SinkConfig,
+    schema: &Schema,
+    expected_rows: u64,
+) -> exn::Result<(), IoError> {
+    let location = config.target_location();
+    config.validate_dataset_target(&location)?;
+    super::validate_partition_columns(config, schema)?;
+    match config.format {
+        SinkFormat::Goose => {
+            crate::GooseDb::validate_write_target(&location, config.credentials.clone())?
+        }
+        SinkFormat::Iceberg => check_iceberg_directory(config, &[], |location| {
+            crate::iceberg::writer::preflight_existing_overwrite(
+                location,
+                &config.credentials,
+                schema,
+                &config.partition_by,
+                &config.iceberg_write_options(),
+                expected_rows,
+            )
+        })?,
+        SinkFormat::Parquet | SinkFormat::Csv | SinkFormat::Jsonl
+            if config.write_mode == SinkWriteMode::Overwrite && !config.is_single_file_target() =>
+        {
+            if crate::is_remote_uri(&location) {
+                let store = OpenDalObjectStore::from_uri(&location, config.credentials.clone())?;
+                existing_keys(config, &store, &crate::canonicalize_remote_uri(&location)?)?;
+            } else {
+                validate_local_dir_overwrite_target(config)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn validate_iceberg_overwrite(
+    config: &SinkConfig,
+    staged: &[StagedDataFile],
+) -> exn::Result<(), IoError> {
+    check_iceberg_directory(config, staged, |location| {
+        crate::iceberg::writer::resolve_existing_iceberg_write_format(
+            location,
+            &config.credentials,
+            config.iceberg_catalog.as_ref().map(|v| &v.0),
+        )
+        .map(|format| format.is_some())
+    })
+}
+
+fn check_iceberg_directory(
+    config: &SinkConfig,
+    staged: &[StagedDataFile],
+    existing: impl FnOnce(&str) -> exn::Result<bool, IoError>,
+) -> exn::Result<(), IoError> {
+    if config.write_mode != SinkWriteMode::Overwrite {
+        return Ok(());
+    }
+    let location = config.target_location();
+    let mut occupied = false;
+    crate::location::dataset::visit_directory(&location, &config.credentials, |name, dir| {
+        if !dir || !matches!(name, "metadata" | "data") {
+            exn::bail!(IoError::cas_conflict(
+                "Cannot overwrite Iceberg directory containing unrelated entries"
+            ));
+        }
+        occupied = true;
+        Ok(())
+    })?;
+    if !occupied || existing(&location)? {
+        return Ok(());
+    }
+    // Remote workers upload under data/ before the coordinator publishes new metadata.
+    if crate::is_remote_uri(&location) && !staged.is_empty() {
+        let uploads: BTreeSet<_> = staged
+            .iter()
+            .filter_map(|file| file.remote_uri.as_deref())
+            .collect();
+        let store = OpenDalObjectStore::from_uri(&location, config.credentials.clone())?;
+        let entries = crate::run_io(async move { store.list_entries(&location, true).await })?;
+        if entries
+            .iter()
+            .all(|entry| entry.is_dir || uploads.contains(entry.uri.as_str()))
+        {
+            return Ok(());
+        }
+    }
+    exn::bail!(IoError::data_corruption(
+        "Cannot overwrite a non-empty directory without Iceberg metadata"
+    ))
+}
 
 fn existing_keys(
     config: &SinkConfig,
@@ -56,21 +150,55 @@ fn existing_keys(
 ) -> exn::Result<Vec<String>, IoError> {
     let st = store.clone();
     let target_c = target.to_owned();
-    let entries = if config.format == SinkFormat::Parquet {
-        crate::run_io(async move { st.list_parquet_keys(&target_c).await })
-    } else {
-        crate::run_io(async move { st.list_entries(&target_c, true).await }).map(|entries| {
-            entries
-                .into_iter()
-                .filter(|e| !e.is_dir && text_sink_matches_extension(&e.uri, config.format))
-                .map(|e| e.uri)
-                .collect()
-        })
+    let entries = match crate::run_io(async move { st.list_entries(&target_c, true).await }) {
+        Ok(entries) => entries,
+        Err(e) if e.code == ErrorCode::TableNotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    match entries {
-        Err(e) if e.code == ErrorCode::TableNotFound => Ok(Vec::new()),
-        other => other,
+    let prefix = format!("{}/", target.trim_end_matches('/'));
+    let extension = config.part_file_extension();
+    let overwrite = config.write_mode == SinkWriteMode::Overwrite;
+    let mut keys = Vec::new();
+    for entry in entries {
+        let relative = entry
+            .uri
+            .strip_prefix(&prefix)
+            .ok_or_else(|| IoError::cas_conflict("Listed object is outside the sink directory"))?;
+        if overwrite && relative.split('/').any(crate::glob_hive::hidden_entry) {
+            exn::bail!(IoError::cas_conflict(
+                "Cannot overwrite a directory containing hidden entries"
+            ));
+        }
+        if overwrite {
+            let owned = if entry.is_dir {
+                relative
+                    .split('/')
+                    .all(crate::location::dataset::hive_partition)
+            } else {
+                crate::location::dataset::dataset_member(relative, extension)
+            };
+            if !owned {
+                exn::bail!(IoError::cas_conflict(
+                    "Cannot overwrite dataset directory containing unrelated entries"
+                ));
+            }
+        }
+        if entry.is_dir {
+            continue;
+        }
+        if relative
+            .strip_prefix("metadata/")
+            .is_some_and(crate::iceberg::metadata::is_metadata_marker)
+        {
+            exn::bail!(IoError::cas_conflict(
+                "Cannot publish dataset files in an Iceberg table"
+            ));
+        }
+        if crate::location::dataset::dataset_filename(relative, extension) {
+            keys.push(entry.uri);
+        }
     }
+    Ok(keys)
 }
 
 fn validate_existing(
@@ -138,7 +266,7 @@ pub(super) fn prepare_remote(
                 redact_uri(target)
             )));
         }
-    } else if parquet || config.write_mode == SinkWriteMode::ErrorIfExists {
+    } else {
         validate_existing(
             config,
             target,
@@ -269,9 +397,9 @@ pub(super) fn commit_local(
             },
         );
     }
-    if parquet && is_iceberg_table_dir(target) {
+    if try_is_iceberg_table_dir(target)? {
         exn::bail!(IoError::data_corruption(format!(
-            "Cannot publish a Parquet directory over an Iceberg table: {}",
+            "Cannot publish a dataset directory over an Iceberg table: {}",
             target.display()
         )));
     }

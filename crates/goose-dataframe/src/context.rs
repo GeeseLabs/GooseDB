@@ -42,10 +42,12 @@ use goose_ir::StatisticsProvider;
 use goose_ir::TableStatistics;
 use goose_optimizer::Optimizer;
 use goose_sql::SchemaProvider;
+use goose_sql::SinkResolution;
 use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
 use goose_vector::RowVector;
+use goose_vector::ScanByteBudget;
 use information_schema::InformationView;
 pub use information_schema::is_information_schema_table;
 pub use metadata::format_ir_data_type;
@@ -53,9 +55,12 @@ pub use optimize::MaintenanceCounts;
 pub use optimize::OptimizeLocation;
 pub use optimize::OptimizeOptions;
 pub use optimize::optimize_output;
+#[doc(hidden)]
+pub use registration::StorageRevisions;
 pub use runtime::MountedTable;
 pub use runtime::RuntimeContext;
 pub use runtime::location_within_directory;
+pub use runtime::workspace_limits;
 pub use sample_load::SampleLoadTable;
 pub use sample_load::sample_load_output;
 
@@ -64,6 +69,104 @@ pub(crate) use self::ddl::single_utf8_batch;
 use crate::error::DataFrameError;
 use crate::stream::PlannedQuery;
 use crate::stream::RecordBatchStream;
+
+// Bound column IDs belong to one plan. Scan positions, names, types and nullability
+// must match across plans, including columns that the optimizer may prune later.
+fn same_columns(left: &Schema, right: &Schema) -> bool {
+    left.len() == right.len()
+        && left.fields().iter().zip(right.fields()).all(|(a, b)| {
+            a.name == b.name && a.data_type == b.data_type && a.nullable == b.nullable
+        })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StatementState {
+    budget: Option<ScanByteBudget>,
+    digest: Option<String>,
+    sources: Vec<(String, Schema)>,
+    sink: Option<PreparedSink>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedSink {
+    spec: SinkSpec,
+    location: String,
+    input: Schema,
+    target: SinkResolution,
+    destination: Option<Schema>,
+}
+
+impl PreparedSink {
+    fn compatible_with(&self, current: &Self) -> bool {
+        self.location == current.location
+            && self.target == current.target
+            && same_columns(&self.input, &current.input)
+            && match (&self.destination, &current.destination) {
+                (None, None) => true,
+                (Some(a), Some(b)) => same_columns(a, b),
+                _ => false,
+            }
+    }
+}
+
+pub(crate) fn logical_sink(plan: &LogicalPlan) -> Option<(SinkSpec, Schema)> {
+    match plan {
+        LogicalPlan::Sink { spec, input } => Some((spec.clone(), input.schema())),
+        _ => None,
+    }
+}
+
+/// A prepared plan, its workspace bindings and its remaining scan allowance.
+/// Clones share the same statement. Separately bound statements are independent.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct StatementPlan<P> {
+    pub(crate) plan: P,
+    pub(crate) state: Option<Arc<StatementState>>,
+}
+
+impl<P> StatementPlan<P> {
+    /// Start a new statement from independently constructed IR.
+    pub fn standalone(plan: P) -> Self {
+        Self { plan, state: None }
+    }
+
+    /// Transform a prepared plan without starting a new statement.
+    pub fn map_plan<Q>(self, transform: impl FnOnce(P) -> Q) -> StatementPlan<Q> {
+        StatementPlan {
+            plan: transform(self.plan),
+            state: self.state,
+        }
+    }
+
+    /// Preserve bindings and scan charges across a fallible optimizer or planner.
+    pub fn try_map_plan<Q, E>(
+        self,
+        transform: impl FnOnce(P) -> Result<Q, E>,
+    ) -> Result<StatementPlan<Q>, E> {
+        Ok(StatementPlan {
+            plan: transform(self.plan)?,
+            state: self.state,
+        })
+    }
+}
+
+impl<P> std::ops::Deref for StatementPlan<P> {
+    type Target = P;
+
+    fn deref(&self) -> &P {
+        &self.plan
+    }
+}
+
+impl<'a, P> From<&'a StatementPlan<P>> for StatementPlan<&'a P> {
+    fn from(value: &'a StatementPlan<P>) -> Self {
+        Self {
+            plan: &value.plan,
+            state: value.state.clone(),
+        }
+    }
+}
 
 struct PhysicalResources {
     catalog: HashMap<String, Arc<dyn TableSource>>,
@@ -120,11 +223,21 @@ pub struct SessionContext {
     inherited_tables: HashMap<String, Arc<dyn TableSource>>,
     catalog_revision: u64,
     inherited_revision: Option<u64>,
+    // The baseline indexes the latest commit per location. Sessions need only
+    // a cursor and the destinations committed during the current statement.
+    storage_revisions: registration::StorageRevisions,
+    // Prepared writes run through &self. Until the next mutable catalog update,
+    // None hides a stale reader and Some supplies the new reader and sink together.
+    pending_tables: parking_lot::RwLock<HashMap<String, Option<registration::CommittedTable>>>,
+    storage_revision: u64,
+    committed_locations: Option<parking_lot::Mutex<Vec<String>>>,
     pub(crate) format_registry: Arc<goose_io::FormatRegistry>,
     adhoc_sources: parking_lot::RwLock<HashMap<String, Arc<dyn TableSource>>>,
     default_storage_credentials: goose_io::credentials::StorageCredentials,
     location_policy: goose_io::LocationPolicy,
     sink_targets: HashMap<String, SinkTableTarget>,
+    // SQL readers follow commits. Independent API snapshots have no entry.
+    sink_origins: HashMap<String, registration::SinkOrigin>,
     table_storage: HashMap<String, TableStorageOwnership>,
     stdin_buffer: Option<Arc<goose_io::StdinBuffer>>,
     read_only: bool,
@@ -143,42 +256,93 @@ impl Default for SessionContext {
 }
 
 impl SessionContext {
-    fn resolve_sink_target(
-        &self,
-        name: &str,
-    ) -> exn::Result<Option<SinkTableTarget>, goose_io::IoError> {
-        let mounted = self.runtime_mount_for_table(name);
-        if mounted
-            .as_ref()
-            .is_some_and(|(mount, _, _)| mount.read_only)
+    // The same file may belong to several mounts. A physical name is an
+    // alias only when its qualification matches the path below one of them.
+    fn directory_goose_aliases(&self, location: &str) -> Vec<String> {
+        let mut aliases = Vec::new();
+        for mount in self
+            .runtime
+            .mounts()
+            .iter()
+            .filter(|m| m.kind == goose_io::mounts::MountKind::Directory)
         {
-            return Ok(None);
+            let Some(relative) = runtime::relative_location(&mount.source, location) else {
+                continue;
+            };
+            let Some(stem) = relative.strip_suffix(".goose") else {
+                continue;
+            };
+            let mut parts = stem.split('/');
+            let Some(leaf) = parts.next_back().filter(|leaf| !leaf.is_empty()) else {
+                continue;
+            };
+            if parts.any(|s| s.is_empty() || s.contains('.')) {
+                continue;
+            }
+            aliases.push(leaf.to_owned());
+            let qualified = stem.replace('/', ".");
+            aliases.push(format!("{}.{qualified}", mount.alias));
+            if qualified != leaf {
+                aliases.push(qualified);
+            }
         }
-        if let Some(target) = self.sink_targets.get(name) {
-            return Ok(Some(target.clone()));
+        aliases
+    }
+
+    fn matches_directory_goose_table(&self, location: &str, name: &str, physical: &str) -> bool {
+        let aliases = self.directory_goose_aliases(location);
+        [name, physical]
+            .iter()
+            .all(|n| aliases.iter().any(|alias| alias == n))
+    }
+
+    /// Supply the writer with the names proven by the executing workspace.
+    /// Only the catalog being committed can select an anonymous COPY target.
+    pub fn configure_sink_runtime(
+        &self,
+        runtime: goose_io::IoStorageProvider,
+        spec: &SinkSpec,
+    ) -> goose_io::IoStorageProvider {
+        if spec.format == SinkFormat::Goose
+            && spec.table_name.is_none()
+            && spec.options.goose_table.is_none()
+        {
+            runtime.with_goose_aliases(self.directory_goose_aliases(&spec.target_path))
+        } else {
+            runtime
+        }
+    }
+
+    fn resolve_sink_target(&self, name: &str) -> exn::Result<SinkResolution, goose_io::IoError> {
+        use goose_io::mounts::MountKind;
+
+        let mounted = self.runtime_mount_for_table(name);
+        if is_information_schema_table(name) || self.view_schema(name).is_some() {
+            return Ok(SinkResolution::ExistingNonWritable);
+        }
+        if self.registered_source(name).is_some() {
+            let target = self.registered_target(name).filter(|_| {
+                !mounted
+                    .as_ref()
+                    .is_some_and(|(mount, _, _)| mount.read_only)
+            });
+            return Ok(SinkResolution::existing(target));
         }
         let Some((mount, namespace, table)) = mounted else {
-            return Ok(None);
+            return Ok(SinkResolution::Absent);
         };
         match mount.kind {
-            goose_io::mounts::MountKind::Goose => {
-                let Some(source) = self.resolve_adhoc_uri_source_checked(name)? else {
-                    return Ok(None);
+            MountKind::Goose if !mount.read_only => {
+                let Some(source) = self.mounted_table(name)? else {
+                    return Ok(SinkResolution::Absent);
                 };
-                let Some(source) = source.as_any().downcast_ref::<goose_io::GooseTableSource>()
-                else {
-                    return Ok(None);
-                };
-                let mut options = source.write_options().to_sink_options();
-                options.goose_table = Some(table.to_owned());
-                Ok(Some(SinkTableTarget {
-                    path: mount.source.clone(),
-                    format: SinkFormat::Goose,
-                    partition_by: Vec::new(),
-                    options,
-                }))
+                let target = source
+                    .as_any()
+                    .downcast_ref::<goose_io::GooseTableSource>()
+                    .map(|source| registration::goose_sink_target(mount.source.clone(), source));
+                Ok(SinkResolution::existing(target))
             }
-            goose_io::mounts::MountKind::IcebergDirectory => {
+            MountKind::IcebergDirectory if !mount.read_only => {
                 let credentials = self.mount_credentials(mount, &mount.source)?;
                 let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
                     &mount.source,
@@ -186,7 +350,7 @@ impl SessionContext {
                 )?;
                 let id = runtime::directory_table_id(namespace, table);
                 let Some((entry, head)) = catalog.lookup(&id)? else {
-                    return Ok(None);
+                    return Ok(SinkResolution::Absent);
                 };
                 let source = goose_io::IcebergTableSource::open_location(
                     name,
@@ -201,25 +365,57 @@ impl SessionContext {
                     name: id.name,
                     base: Some((head.commit_id, head.metadata_location)),
                 });
-                Ok(Some(SinkTableTarget {
-                    path: entry.location,
-                    format: SinkFormat::Iceberg,
-                    partition_by: source.partition_columns(),
-                    options,
-                }))
+                Ok(SinkResolution::ExistingWritable(Box::new(
+                    SinkTableTarget {
+                        path: entry.location,
+                        format: SinkFormat::Iceberg,
+                        partition_by: source.partition_columns(),
+                        options,
+                    },
+                )))
             }
-            goose_io::mounts::MountKind::Directory => {
+            MountKind::Directory if !mount.read_only => {
                 let Some(resolved) =
                     self.inspect_mount_table(&mount.alias, namespace, table, name)?
                 else {
-                    return Ok(None);
+                    // A hidden namespace is occupied even though it has no readable table.
+                    if let Some(path) = self.default_table_location(name)
+                        && (self.is_active_namespace_root(mount, &path)?
+                            || (!goose_io::is_remote_uri(&path)
+                                && goose_io::local_path_from_location(&path)?.is_dir()))
+                    {
+                        return Ok(SinkResolution::ExistingNonWritable);
+                    }
+                    return Ok(SinkResolution::Absent);
                 };
                 if !runtime::location_within_directory(&mount.source, &resolved.location) {
-                    return Ok(None);
+                    return Ok(SinkResolution::ExistingNonWritable);
                 }
-                registration::directory_sink_target(&resolved)
+                if let Some(parquet) = resolved
+                    .source
+                    .as_any()
+                    .downcast_ref::<goose_io::ParquetTableSource>()
+                    && goose_io::is_dedicated_dir_location(&resolved.location, parquet.keys())
+                    && !goose_io::is_parquet_dataset(&resolved.location, parquet.keys())?
+                {
+                    return Ok(SinkResolution::ExistingNonWritable);
+                }
+                let target = registration::directory_sink_target(&resolved)?;
+                if let Some(physical) = target
+                    .as_ref()
+                    .and_then(|t| t.options.goose_table.as_deref())
+                    && physical != name
+                    && !self.matches_directory_goose_table(&resolved.location, name, physical)
+                {
+                    return Ok(SinkResolution::ExistingNonWritable);
+                }
+                Ok(SinkResolution::existing(target))
             }
-            _ => Ok(None),
+            _ => Ok(if self.mounted_table(name)?.is_some() {
+                SinkResolution::ExistingNonWritable
+            } else {
+                SinkResolution::Absent
+            }),
         }
     }
 }
@@ -243,6 +439,7 @@ impl SchemaProvider for SessionContext {
         let mut names: Vec<_> = self
             .catalog
             .keys()
+            .chain(self.views().map(|(name, _)| name))
             .filter(|name| self.visible_table(name))
             .cloned()
             .collect();
@@ -326,6 +523,7 @@ impl SchemaProvider for SessionContext {
         name: &str,
         temporary: bool,
     ) -> exn::Result<(), goose_sql::SqlError> {
+        self.validate_workspace_write(name).map_err(df_to_sql)?;
         if is_information_schema_table(name) {
             exn::bail!(goose_sql::SqlError::invalid_sql(
                 "The information_schema is read-only"
@@ -353,7 +551,10 @@ impl SchemaProvider for SessionContext {
         if is_information_schema_table(name) {
             return InformationView::named(name).map(|view| view.schema());
         }
-        if let Some(ts) = self.catalog.get(name) {
+        if let Some(schema) = self.view_schema(name) {
+            return Some(schema.clone());
+        }
+        if let Some(ts) = self.registered_source(name) {
             return Some(ts.schema().clone());
         }
         self.resolve_adhoc_uri_source(name)
@@ -365,7 +566,8 @@ impl SchemaProvider for SessionContext {
         if is_information_schema_table(name) {
             return Ok(InformationView::named(name).is_some());
         }
-        Ok(self.catalog.contains_key(name)
+        Ok(self.view_schema(name).is_some()
+            || self.registered_source(name).is_some()
             || self.mounted_table(name).map_err(io_to_sql)?.is_some())
     }
 
@@ -373,7 +575,10 @@ impl SchemaProvider for SessionContext {
         if is_information_schema_table(name) {
             return Ok(InformationView::named(name).map(|view| view.schema()));
         }
-        if let Some(ts) = self.catalog.get(name) {
+        if let Some(schema) = self.view_schema(name) {
+            return Ok(Some(schema.clone()));
+        }
+        if let Some(ts) = self.registered_source(name) {
             return Ok(Some(ts.schema().clone()));
         }
         self.resolve_adhoc_uri_source_checked(name)
@@ -388,12 +593,23 @@ impl SchemaProvider for SessionContext {
         if is_information_schema_table(name) {
             return Ok(InformationView::named(name).map(|view| view.schema()));
         }
-        if let Some(source) = self.catalog.get(name) {
+        if let Some(schema) = self.view_schema(name) {
+            return Ok(Some(schema.clone()));
+        }
+        if let Some(source) = self.registered_source(name) {
             return Ok(Some(source.scan_schema().clone()));
         }
         self.resolve_adhoc_uri_source_checked(name)
             .map(|source| source.map(|source| source.scan_schema().clone()))
             .map_err(io_to_sql)
+    }
+
+    fn expand_views(
+        &self,
+        plan: &mut LogicalPlan,
+        binder: &goose_sql::SqlBinder<'_>,
+    ) -> exn::Result<(), goose_sql::SqlError> {
+        self.expand_workspace_views(plan, binder).map_err(df_to_sql)
     }
 
     fn discover_pivot_values(
@@ -411,6 +627,10 @@ impl SchemaProvider for SessionContext {
         &self,
         name: &str,
     ) -> exn::Result<Option<SinkTableTarget>, goose_sql::SqlError> {
+        Ok(self.resolve_write_target(name)?.into_target())
+    }
+
+    fn resolve_write_target(&self, name: &str) -> exn::Result<SinkResolution, goose_sql::SqlError> {
         self.resolve_sink_target(name).map_err(io_to_sql)
     }
 
@@ -425,8 +645,45 @@ impl SchemaProvider for SessionContext {
         }
         (!mount.read_only
             && mount.kind == goose_io::mounts::MountKind::Goose
-            && namespace.is_none_or(|ns| matches!(ns, "main" | "default")))
+            && runtime::native_namespace(namespace))
         .then_some(SinkFormat::Goose)
+    }
+
+    fn goose_table_for_overwrite(
+        &self,
+        name: &str,
+        location: &str,
+    ) -> exn::Result<Option<String>, goose_sql::SqlError> {
+        self.validate_write_mount(Some(name)).map_err(df_to_sql)?;
+        self.validate_write_location(location).map_err(df_to_sql)?;
+        if let Some(table) = self.goose_write_table(name, location) {
+            return Ok(Some(table));
+        }
+
+        let aliases = self.directory_goose_aliases(location);
+        if !aliases.iter().any(|alias| alias == name) {
+            return Ok(None);
+        }
+        let credentials = self
+            .credentials_for_sink(location, Some(name))
+            .map_err(io_to_sql)?;
+        let db = match goose_io::GooseDb::inspect_location(location, credentials) {
+            Ok(db) => db,
+            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => return Ok(None),
+            Err(e) => return Err(io_to_sql(e)),
+        };
+        let tables = db.tables().map_err(io_to_sql)?;
+        if let [(physical, _)] = tables.as_slice()
+            && aliases.contains(physical)
+        {
+            return Ok(Some(physical.clone()));
+        }
+        if tables.is_empty() || tables.iter().any(|(table, _)| table == name) {
+            return Ok(None);
+        }
+        exn::bail!(goose_sql::SqlError::invalid_sql(
+            "Mounted Goose file contains a different physical table"
+        ))
     }
 
     fn iceberg_catalog_for_create(
@@ -475,9 +732,7 @@ impl SchemaProvider for SessionContext {
             return None;
         }
         match mount.kind {
-            MountKind::Goose if namespace.is_none_or(|ns| matches!(ns, "main" | "default")) => {
-                Some(mount.source.clone())
-            }
+            MountKind::Goose if runtime::native_namespace(namespace) => Some(mount.source.clone()),
             MountKind::IcebergDirectory => Some(
                 goose_io::iceberg::directory_catalog::DirectoryCatalog::default_location(
                     &mount.source,
@@ -486,7 +741,7 @@ impl SchemaProvider for SessionContext {
             ),
             MountKind::Directory => {
                 let parent = match namespace {
-                    Some(namespace) => safe_child(&mount.source, namespace).ok()?,
+                    Some(namespace) => runtime::namespace_root(&mount.source, namespace).ok()?,
                     None => mount.source.clone(),
                 };
                 safe_child(&parent, table).ok()
@@ -502,9 +757,7 @@ impl SessionContext {
         if is_information_schema_table(name) {
             return None;
         }
-        self.catalog
-            .get(name)
-            .cloned()
+        self.registered_source(name)
             .or_else(|| self.adhoc_sources.read().get(name).cloned())
     }
 }
@@ -602,11 +855,16 @@ impl SessionContext {
             inherited_tables: HashMap::new(),
             catalog_revision: 0,
             inherited_revision: None,
+            storage_revisions: Default::default(),
+            pending_tables: Default::default(),
+            storage_revision: 0,
+            committed_locations: None,
             format_registry: Arc::default(),
             adhoc_sources: parking_lot::RwLock::new(HashMap::new()),
             default_storage_credentials: Default::default(),
             location_policy: Default::default(),
             sink_targets: HashMap::new(),
+            sink_origins: HashMap::new(),
             table_storage: HashMap::new(),
             stdin_buffer: None,
             read_only: false,
@@ -632,6 +890,7 @@ impl SessionContext {
         self.sink_targets
             .get(name)
             .map(|target| target.path.as_str())
+            .or_else(|| self.external_locations(name)?.first().map(String::as_str))
     }
 
     fn visible_table(&self, name: &str) -> bool {
@@ -733,7 +992,7 @@ impl SessionContext {
 
     /// Clones registered tables and settings for an isolated request or connection.
     pub fn fork(&self) -> Self {
-        Self {
+        let mut fork = Self {
             catalog_filter: self.catalog_filter.clone(),
             catalog_suggestions: self.catalog_suggestions,
             caller: self.caller.clone(),
@@ -744,14 +1003,19 @@ impl SessionContext {
             query_pool: None,
             cancel_flag: None,
             catalog: self.catalog.clone(),
-            inherited_tables: self.catalog.clone(),
+            inherited_tables: Default::default(),
             catalog_revision: self.catalog_revision,
             inherited_revision: Some(self.catalog_revision),
+            storage_revisions: Default::default(),
+            pending_tables: self.pending_tables.read().clone().into(),
+            storage_revision: self.storage_revision,
+            committed_locations: None,
             format_registry: Arc::clone(&self.format_registry),
             adhoc_sources: Default::default(),
             default_storage_credentials: self.default_storage_credentials.clone(),
             location_policy: self.location_policy.clone(),
             sink_targets: self.sink_targets.clone(),
+            sink_origins: self.sink_origins.clone(),
             table_storage: self.table_storage.clone(),
             stdin_buffer: self.stdin_buffer.clone(),
             read_only: self.read_only,
@@ -761,7 +1025,10 @@ impl SessionContext {
             spill_dir: self.spill_dir.clone(),
             optimizer: Self::optimizer_for(&self.config),
             micro_samples: Arc::clone(&self.micro_samples),
-        }
+        };
+        fork.flush_pending_tables();
+        fork.inherited_tables.clone_from(&fork.catalog);
+        fork
     }
 
     /// Forks a planning session that cannot sample rows for filter estimates.
@@ -781,7 +1048,8 @@ impl SessionContext {
         let _deadline = self.config.query_deadline.enter();
         session.config.query_deadline = goose_vector::QueryDeadline::current();
         if let Some(budget) = goose_vector::ScanByteBudget::current_entered() {
-            session.config.scan_byte_budget = budget;
+            session.config.scan_byte_budget =
+                budget.with_parent_limits(None, &[&self.config.scan_byte_budget]);
         }
         session.cancel_flag = cancel.or_else(|| self.cancel_flag.clone());
         session
@@ -836,15 +1104,27 @@ impl SessionContext {
 
     /// Copies a table and its write metadata from an operator bootstrap session.
     pub fn import_session_table(&mut self, name: &str, bootstrap: &Self) -> Option<SinkFormat> {
-        let source = Arc::clone(bootstrap.catalog.get(name)?);
-        self.register_table(name, source);
-        if let Some(ownership) = bootstrap.table_storage.get(name) {
-            self.table_storage
-                .insert(name.to_owned(), ownership.clone());
+        bootstrap.catalog.get(name)?;
+        self.copy_registration(bootstrap, name);
+        Some(bootstrap.sink_targets.get(name)?.format.clone())
+    }
+
+    /// Publish a replacement reader after a SQL write or a catalog refresh.
+    pub fn import_refreshed_table(&mut self, name: &str, staged: &Self, explicit_location: bool) {
+        let owner = staged
+            .sink_targets
+            .get(name)
+            .map(|target| self.sink_owner(name, &target.path, explicit_location));
+        if let Some(target) = staged.sink_targets.get(name) {
+            self.invalidate_mounted_readers(&target.path);
         }
-        let target = bootstrap.sink_targets.get(name)?;
-        self.sink_targets.insert(name.to_owned(), target.clone());
-        Some(target.format.clone())
+        self.import_session_table(name, staged);
+        if let Some(origin) = owner {
+            if let Some(target) = self.sink_targets.get_mut(name) {
+                target.options.explicit_location = explicit_location;
+            }
+            self.sink_origins.insert(name.into(), origin);
+        }
     }
 
     pub fn with_spill_dir(mut self, spill_dir: impl Into<PathBuf>) -> Self {
@@ -874,9 +1154,16 @@ impl SessionContext {
     }
 
     pub(super) fn default_credentials(&self) -> goose_io::credentials::StorageCredentials {
-        self.default_storage_credentials
-            .clone()
-            .with_location_policy(self.location_policy.clone())
+        let credentials = if self
+            .runtime
+            .workspace_posture()
+            .is_some_and(|p| *p != goose_io::workspace_v2::TrustPosture::TrustedHost)
+        {
+            Default::default()
+        } else {
+            self.default_storage_credentials.clone()
+        };
+        credentials.with_location_policy(self.location_policy().clone())
     }
 
     pub fn with_location_policy(mut self, policy: goose_io::LocationPolicy) -> Self {
@@ -890,7 +1177,9 @@ impl SessionContext {
     }
 
     pub fn location_policy(&self) -> &goose_io::LocationPolicy {
-        &self.location_policy
+        self.runtime
+            .workspace_policy()
+            .unwrap_or(&self.location_policy)
     }
 
     /// Attaches a Goose database and selects it as the default.
@@ -937,6 +1226,8 @@ impl SessionContext {
         &self.config
     }
 
+    /// Registrations at the last mutable catalog update. Use `effective_catalog`
+    /// for execution, including any intervening prepared writes and URI bindings.
     pub fn catalog(&self) -> &HashMap<String, Arc<dyn TableSource>> {
         &self.catalog
     }
@@ -961,8 +1252,13 @@ impl SessionContext {
 
     /// Plans a bound query for the optimizer and physical engine.
     #[doc(hidden)]
-    pub fn optimize_logical(&self, plan: &LogicalPlan) -> exn::Result<LogicalPlan, DataFrameError> {
-        self.optimize_owned_plan(plan.clone())
+    pub fn optimize_logical<'a>(
+        &self,
+        plan: impl Into<StatementPlan<&'a LogicalPlan>>,
+    ) -> exn::Result<StatementPlan<LogicalPlan>, DataFrameError> {
+        let _context = self.enter_context();
+        let plan = plan.into();
+        self.transform_statement(plan, |plan| self.optimize_owned_plan(plan.clone()))
     }
 
     pub(crate) fn optimize_owned_plan(
@@ -986,21 +1282,25 @@ impl SessionContext {
     }
 
     #[doc(hidden)]
-    pub fn physical_query_plan(
+    pub fn physical_query_plan<'a>(
         &self,
-        plan: &LogicalPlan,
-    ) -> exn::Result<goose_exec::PhysicalPlan, DataFrameError> {
+        plan: impl Into<StatementPlan<&'a LogicalPlan>>,
+    ) -> exn::Result<StatementPlan<goose_exec::PhysicalPlan>, DataFrameError> {
         let _context = self.enter_context();
-        let optimized = self.optimize_logical(plan)?;
-        Ok(self.plan_optimized(&optimized, true)?.0)
+        let plan = plan.into();
+        self.transform_statement(plan, |plan| {
+            let optimized = self.optimize_owned_plan(plan.clone())?;
+            Ok(self.plan_optimized(&optimized, true)?.0)
+        })
     }
 
     #[doc(hidden)]
     pub fn execute_logical_plan(
         &self,
-        plan: LogicalPlan,
+        statement: StatementPlan<LogicalPlan>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
-        PlannedQuery { ctx: self, plan }.collect_with_profile()
+        let StatementPlan { plan, state } = statement;
+        PlannedQuery { ctx: self, plan }.collect_with_profile(state.as_deref())
     }
 
     fn pivot_values(&self, plan: LogicalPlan) -> exn::Result<Vec<ScalarValue>, DataFrameError> {
@@ -1026,7 +1326,7 @@ impl SessionContext {
     }
 
     pub(crate) fn bound_sql(&self, query: &str) -> exn::Result<SqlStatement, DataFrameError> {
-        if self.read_only {
+        if self.is_read_only() {
             goose_sql::validate_read_only_sql(query).map_err(|reason| {
                 DataFrameError::invalid_sql(format!("Read-only SQL session: {reason}"))
             })?;
@@ -1038,14 +1338,33 @@ impl SessionContext {
         Ok(statement)
     }
 
+    fn goose_write_table(&self, name: &str, location: &str) -> Option<String> {
+        if let Some(target) = self.registered_target(name)
+            && target.format == SinkFormat::Goose
+            && goose_io::same_storage_location(&target.path, location)
+            && let Some(table) = target.options.goose_table
+        {
+            return Some(table);
+        }
+        self.mounted_goose_table_name(name, location)
+            .map(str::to_owned)
+    }
+
     /// Resolves the physical Goose table name for a sink into an attached database.
     pub fn mounted_goose_table_name<'a>(&self, name: &'a str, location: &str) -> Option<&'a str> {
         let (mount, namespace, _) = self.runtime_mount_for_table(name)?;
         (mount.kind == goose_io::mounts::MountKind::Goose
-            && namespace.is_none_or(|ns| matches!(ns, "main" | "default"))
+            && runtime::native_namespace(namespace)
             && goose_io::same_storage_location(&mount.source, location))
         .then(|| name.rsplit('.').next())
         .flatten()
+    }
+
+    fn unresolved_goose_table(&self, spec: &SinkSpec) -> Option<String> {
+        if spec.format != SinkFormat::Goose || spec.options.goose_table.is_some() {
+            return None;
+        }
+        self.goose_write_table(spec.table_name.as_deref()?, &spec.target_path)
     }
 
     pub fn runtime_statement(&self, mut statement: SqlStatement) -> SqlStatement {
@@ -1057,20 +1376,148 @@ impl SessionContext {
             } => Some(spec),
             _ => None,
         };
-        if let Some(spec) = sink.filter(|spec| spec.format == SinkFormat::Goose)
-            && let Some(table) = spec
-                .table_name
-                .as_deref()
-                .and_then(|name| self.mounted_goose_table_name(name, &spec.target_path))
+        if let Some(spec) = sink
+            && let Some(table) = self.unresolved_goose_table(spec)
         {
-            spec.options.goose_table = Some(table.to_owned());
+            spec.options.goose_table = Some(table);
         }
         statement
     }
 
     #[doc(hidden)]
-    pub fn query_logical_plan(&self, query: &str) -> exn::Result<LogicalPlan, DataFrameError> {
+    pub fn query_logical_plan(
+        &self,
+        query: &str,
+    ) -> exn::Result<StatementPlan<LogicalPlan>, DataFrameError> {
         let _context = self.enter_context();
+        self.with_execution_config(None, |config| {
+            let plan = self.bind_query_plan(query)?;
+            let state = Some(self.statement_state(&plan, config)?);
+            Ok(StatementPlan { plan, state })
+        })
+    }
+
+    fn canonical_sink_location(spec: &SinkSpec) -> exn::Result<String, DataFrameError> {
+        let path = &spec.target_path;
+        Ok(if spec.format == SinkFormat::Memory {
+            path.clone()
+        } else if goose_io::is_remote_uri(path) {
+            goose_io::canonicalize_remote_uri(path).map_err(DataFrameError::from_io)?
+        } else {
+            goose_io::local_path_from_location(path)
+                .and_then(|path| goose_io::LocalPathPolicy::resolve_path(&path))
+                .map_err(DataFrameError::from_io)?
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    fn prepared_sink(
+        &self,
+        spec: SinkSpec,
+        input: Schema,
+    ) -> exn::Result<PreparedSink, DataFrameError> {
+        let (target, destination) = match spec.table_name.as_deref() {
+            Some(name) => (
+                self.resolve_write_target(name)
+                    .map_err(DataFrameError::from_sql)?,
+                self.table_schema_checked(name)
+                    .map_err(DataFrameError::from_sql)?,
+            ),
+            None => (SinkResolution::Absent, None),
+        };
+        let location = Self::canonical_sink_location(&spec)?;
+        Ok(PreparedSink {
+            spec,
+            location,
+            input,
+            target,
+            destination,
+        })
+    }
+
+    fn statement_state(
+        &self,
+        plan: &LogicalPlan,
+        config: &ExecutionConfig,
+    ) -> exn::Result<Arc<StatementState>, DataFrameError> {
+        let digest = self.workspace_digest();
+        let mut sources = Vec::new();
+        for name in plan.referenced_tables() {
+            let schema = self
+                .table_scan_schema_checked(&name)
+                .map_err(DataFrameError::from_sql)?
+                .ok_or_else(|| {
+                    DataFrameError::table_not_found("Missing prepared statement source")
+                })?;
+            sources.push((name, schema));
+        }
+        Ok(Arc::new(StatementState {
+            budget: digest.map(|_| config.scan_byte_budget.clone()),
+            digest: digest.map(str::to_owned),
+            sources,
+            sink: logical_sink(plan)
+                .map(|(spec, input)| self.prepared_sink(spec, input))
+                .transpose()?,
+        }))
+    }
+
+    fn transform_statement<P>(
+        &self,
+        plan: StatementPlan<&LogicalPlan>,
+        transform: impl FnOnce(&LogicalPlan) -> exn::Result<P, DataFrameError>,
+    ) -> exn::Result<StatementPlan<P>, DataFrameError> {
+        self.with_statement_config(plan.state.as_deref(), logical_sink(plan.plan), |config| {
+            let state = match &plan.state {
+                Some(state) => state.clone(),
+                None => self.statement_state(plan.plan, config)?,
+            };
+            Ok(StatementPlan {
+                plan: transform(plan.plan)?,
+                state: Some(state),
+            })
+        })
+    }
+
+    pub(crate) fn with_statement_config<T>(
+        &self,
+        state: Option<&StatementState>,
+        sink: Option<(SinkSpec, Schema)>,
+        run: impl FnOnce(&ExecutionConfig) -> exn::Result<T, DataFrameError>,
+    ) -> exn::Result<T, DataFrameError> {
+        self.with_execution_config(state.and_then(|s| s.budget.as_ref()), |config| {
+            if let Some(state) = state {
+                let stale = || {
+                    DataFrameError::invalid_sql(
+                        "Stale prepared plan. The workspace, source schema or write target changed. Prepare the query again."
+                    )
+                };
+                if self.workspace_digest() != state.digest.as_deref() {
+                    exn::bail!(stale());
+                }
+                match (&state.sink, sink) {
+                    (None, None) => {}
+                    (Some(bound), Some((spec, input))) if bound.spec == spec => {
+                        if !bound.compatible_with(&self.prepared_sink(spec, input)?) {
+                            exn::bail!(stale());
+                        }
+                    }
+                    _ => exn::bail!(stale()),
+                }
+                for (name, expected) in &state.sources {
+                    let actual = self
+                        .table_scan_schema_checked(name)
+                        .map_err(DataFrameError::from_sql)?;
+                    if actual.is_none_or(|schema| !same_columns(expected, &schema)) {
+                        exn::bail!(stale());
+                    }
+                }
+            }
+            run(config)
+        })
+    }
+
+    fn bind_query_plan(&self, query: &str) -> exn::Result<LogicalPlan, DataFrameError> {
         match self.bound_sql(query)? {
             SqlStatement::DynamicPivot(_) => unreachable!("dynamic pivot resolved during binding"),
             SqlStatement::Query(plan) => Ok(plan),
@@ -1117,6 +1564,27 @@ impl SessionContext {
 
     pub fn execute_etl_sql(&mut self, query: &str) -> exn::Result<SqlOutput, DataFrameError> {
         let _context = self.enter_context();
+        self.flush_pending_tables();
+        if self.workspace_digest().is_none() {
+            return self.execute_script(query);
+        }
+        let _scope = self.enter_workspace_execution(None)?;
+        self.execute_script(query)
+    }
+
+    fn enter_workspace_execution(
+        &self,
+        previous: Option<&ScanByteBudget>,
+    ) -> exn::Result<impl Sized + use<>, DataFrameError> {
+        let limits = self.runtime.workspace_limits();
+        let host = self.config.query_deadline.enter();
+        let deadline = goose_vector::QueryDeadline::after_ms(limits.timeout_ms).enter();
+        let scan = self.workspace_budget(&limits, None, previous)?.enter();
+        // Tuple fields drop in order. Restore the enclosing deadline last.
+        Ok((scan, deadline, host))
+    }
+
+    fn execute_script(&mut self, query: &str) -> exn::Result<SqlOutput, DataFrameError> {
         let statements = goose_sql::split_sql_statement_ranges(query);
         let Some((last, prior)) = statements.split_last() else {
             return self.execute_etl_statement(query);
@@ -1167,20 +1635,11 @@ impl SessionContext {
                         profile,
                     });
                 }
-                let sink_spec: Option<SinkSpec> = match &plan {
-                    LogicalPlan::Sink { spec, .. } => Some(spec.clone()),
-                    _ => None,
-                };
-                let (batches, schema, profile) = {
-                    let df = PlannedQuery { ctx: self, plan };
-                    let schema = df.schema();
-                    let (batches, profile) = df.collect_with_profile()?;
-                    (batches, schema, profile)
-                };
-                if let Some(spec) = sink_spec {
-                    self.clear_adhoc_sources();
-                    self.refresh_committed_sink(&spec)?;
-                }
+                let df = PlannedQuery { ctx: self, plan };
+                let schema = df.schema();
+                let result = df.collect_with_profile(None);
+                self.flush_pending_tables();
+                let (batches, profile) = result?;
                 Ok(SqlOutput::Rows {
                     batches,
                     schema,
@@ -1205,49 +1664,54 @@ impl SessionContext {
                         profile.format_tree()
                     ))));
                 }
-                let sink_spec: Option<SinkSpec> = if analyze {
-                    match &plan {
-                        LogicalPlan::Sink { spec, .. } => Some(spec.clone()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let text = {
-                    let df = PlannedQuery { ctx: self, plan };
-                    explain_dataframe(&df, verbose, analyze)?
-                };
-                if let Some(spec) = sink_spec {
-                    self.clear_adhoc_sources();
-                    self.refresh_committed_sink(&spec)?;
-                }
+                let df = PlannedQuery { ctx: self, plan };
+                let result = explain_dataframe(&df, verbose, analyze);
+                self.flush_pending_tables();
+                let text = result?;
                 Ok(SqlOutput::Explain(goose_io::redact_uri_in_text(&text)))
             }
             direct => self.execute_direct_ddl_or_metadata(direct, |_| None),
         }
     }
 
+    // Enter before resolving execution sources and pass the same limits to
+    // drivers and streams that may outlive the caller's thread-local scope.
+    pub(crate) fn with_execution_config<T>(
+        &self,
+        previous: Option<&ScanByteBudget>,
+        run: impl FnOnce(&ExecutionConfig) -> exn::Result<T, DataFrameError>,
+    ) -> exn::Result<T, DataFrameError> {
+        if previous.is_none() && self.workspace_digest().is_none() {
+            return run(&self.config);
+        }
+        let _scope = self.enter_workspace_execution(previous)?;
+        run(&ExecutionConfig {
+            query_deadline: goose_vector::QueryDeadline::current(),
+            scan_byte_budget: goose_vector::ScanByteBudget::current(),
+            ..self.config.clone()
+        })
+    }
+
     pub(crate) fn execute_physical_stream(
         &self,
+        config: &ExecutionConfig,
         plan: goose_exec::PhysicalPlan,
         schema: Schema,
         catalog: HashMap<String, Arc<dyn TableSource>>,
     ) -> exn::Result<RecordBatchStream, DataFrameError> {
         let _context = self.enter_context();
+        if matches!(plan, goose_exec::PhysicalPlan::Sink { .. }) {
+            let (batches, profile) = self.execute_physical_with_catalog(config, &plan, catalog)?;
+            return Ok(RecordBatchStream::collected(schema, batches, profile));
+        }
         let PhysicalResources { catalog, runtime } = self.execution_resources(&plan, catalog)?;
-        plan.register_scan_progress(&self.config.scan_byte_budget, &catalog);
-        if !matches!(self.config.execution_mode, goose_exec::ExecutionMode::Local) {
+        plan.register_scan_progress(&config.scan_byte_budget, &catalog);
+        if !matches!(config.execution_mode, goose_exec::ExecutionMode::Local) {
             let coordinator = Coordinator::with_sink_runtime(runtime);
-            let config = self.config.clone();
+            let config = config.clone();
             let global = self.global.clone();
             let tenant = self.tenant.clone();
             let cancelled = self.cancel_flag.clone().unwrap_or_default();
-            if matches!(plan, goose_exec::PhysicalPlan::Sink { .. }) {
-                let (batches, profile) = coordinator
-                    .execute_plan_cancellable(&plan, &config, &catalog, Some(cancelled))
-                    .map_err(DataFrameError::from_distributed)?;
-                return Ok(RecordBatchStream::collected(schema, batches, profile));
-            }
             return RecordBatchStream::distributed(
                 schema,
                 cancelled.clone(),
@@ -1279,7 +1743,7 @@ impl SessionContext {
             .open_spill_runtime()
             .map_err(DataFrameError::from_io)?;
         let mut context =
-            goose_exec::ExecutionContext::local(&self.config, &catalog).with_sink_runtime(runtime);
+            goose_exec::ExecutionContext::local(config, &catalog).with_sink_runtime(runtime);
         if let Some(flag) = &self.cancel_flag {
             context = context.with_shared_cancelled(flag.clone());
         }
@@ -1291,28 +1755,56 @@ impl SessionContext {
         Ok(RecordBatchStream::pull(schema, stream))
     }
 
-    pub fn execute_physical(
+    pub fn execute_physical<'a>(
         &self,
-        plan: &goose_exec::PhysicalPlan,
+        plan: impl Into<StatementPlan<&'a goose_exec::PhysicalPlan>>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         let _context = self.enter_context();
-        let mut names = plan.base_tables();
-        names.sort_unstable();
-        names.dedup();
-        let catalog = self.catalog_for_plan_tables(&names, false)?;
-        self.execute_physical_with_catalog(plan, catalog)
+        let StatementPlan { plan, state } = plan.into();
+        let sink = match plan {
+            goose_exec::PhysicalPlan::Sink { spec, input } => Some((spec.clone(), input.schema())),
+            _ => None,
+        };
+        self.with_statement_config(state.as_deref(), sink, |config| {
+            let mut names = plan.base_tables();
+            names.sort_unstable();
+            names.dedup();
+            let catalog = self.catalog_for_plan_tables(&names, false)?;
+            self.execute_physical_with_catalog(config, plan, catalog)
+        })
     }
 
     pub(crate) fn execute_physical_with_catalog(
         &self,
+        config: &ExecutionConfig,
         plan: &goose_exec::PhysicalPlan,
         catalog: HashMap<String, Arc<dyn TableSource>>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         let _context = self.enter_context();
+        // Standalone plans can bypass runtime_statement. Give the writer and
+        // the post-commit registration the same resolved physical destination.
+        let normalized;
+        let plan = if let goose_exec::PhysicalPlan::Sink { spec, input } = plan
+            && let Some(table) = self.unresolved_goose_table(spec)
+        {
+            let mut spec = spec.clone();
+            spec.options.goose_table = Some(table);
+            normalized = goose_exec::PhysicalPlan::Sink {
+                spec,
+                input: input.clone(),
+            };
+            &normalized
+        } else {
+            plan
+        };
         let PhysicalResources { catalog, runtime } = self.execution_resources(plan, catalog)?;
-        Coordinator::with_sink_runtime(runtime)
-            .execute_plan_cancellable(plan, &self.config, &catalog, self.cancel_flag.clone())
-            .map_err(DataFrameError::from_distributed)
+        let output = Coordinator::with_sink_runtime(runtime)
+            .execute_plan_cancellable(plan, config, &catalog, self.cancel_flag.clone())
+            .map_err(DataFrameError::from_distributed)?;
+        if let goose_exec::PhysicalPlan::Sink { spec, .. } = plan {
+            self.record_sink_commit(spec)?;
+        }
+        Ok(output)
     }
 
     fn execution_resources(
@@ -1329,12 +1821,16 @@ impl SessionContext {
         } else {
             self.default_credentials()
         };
-        let runtime: Arc<dyn goose_vector::SinkRuntime> = Arc::new(
-            goose_io::IoStorageProvider::with_credentials(credentials)
-                .with_spill_dir(self.spill_dir.clone())
-                .with_format_registry(Arc::clone(&self.format_registry)),
-        );
-        Ok(PhysicalResources { catalog, runtime })
+        let mut runtime = goose_io::IoStorageProvider::with_credentials(credentials)
+            .with_spill_dir(self.spill_dir.clone())
+            .with_format_registry(Arc::clone(&self.format_registry));
+        if let goose_exec::PhysicalPlan::Sink { spec, .. } = plan {
+            runtime = self.configure_sink_runtime(runtime, spec);
+        }
+        Ok(PhysicalResources {
+            catalog,
+            runtime: Arc::new(runtime),
+        })
     }
 }
 

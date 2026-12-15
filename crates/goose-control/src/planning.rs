@@ -112,6 +112,14 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         self.session.table_scan_schema_checked(name)
     }
 
+    fn expand_views(
+        &self,
+        plan: &mut LogicalPlan,
+        binder: &goose_sql::SqlBinder<'_>,
+    ) -> exn::Result<(), goose_sql::SqlError> {
+        self.session.expand_views(plan, binder)
+    }
+
     fn discover_pivot_values(
         &self,
         plan: LogicalPlan,
@@ -134,55 +142,34 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         &self,
         name: &str,
     ) -> exn::Result<Option<SinkTableTarget>, goose_sql::SqlError> {
+        Ok(self.resolve_write_target(name)?.into_target())
+    }
+
+    fn resolve_write_target(
+        &self,
+        name: &str,
+    ) -> exn::Result<goose_sql::SinkResolution, goose_sql::SqlError> {
         self.control
             .check_table_location(self.state, name, TableAccess::Write)
             .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
         let rec = self.state.table_record(name);
         if let Some(rec) = rec {
             if rec.kind == TableKind::Temp {
-                return self.session.sink_target_checked(name);
+                return self.session.resolve_write_target(name);
             }
-            if rec.kind == TableKind::IcebergRest
+            if self.session.external_locations(name).is_some()
+                || rec.kind == TableKind::IcebergRest
                 || matches!(rec.registration, crate::catalog::Registration::Other)
                 || rec.pinned_snapshot_id().is_some()
                 || (rec.kind == TableKind::Iceberg
                     && rec.location.trim_end_matches('/').ends_with(".json"))
             {
-                return Ok(None);
+                return Ok(goose_sql::SinkResolution::ExistingNonWritable);
             }
-            let format = match rec.kind {
-                TableKind::Parquet => Some(SinkFormat::Parquet),
-                TableKind::Goose | TableKind::Iceberg | TableKind::Custom => {
-                    return self.session.sink_target_checked(&rec.name);
-                }
-                TableKind::IcebergRest
-                | TableKind::Memory
-                | TableKind::Csv
-                | TableKind::Tsv
-                | TableKind::Jsonl
-                | TableKind::Sample
-                | TableKind::Temp => None,
-            };
-            if let Some(fmt) = format {
-                let path = if goose_io::is_remote_uri(&rec.location) {
-                    rec.location.clone()
-                } else {
-                    goose_io::local_path_from_location(&rec.location)
-                        .map_err(|error| {
-                            goose_sql::SqlError::new(error.code, error.message.clone())
-                        })?
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                return Ok(Some(SinkTableTarget {
-                    path,
-                    format: fmt,
-                    partition_by: rec.partition_by.clone(),
-                    options: rec.sink_options,
-                }));
-            }
+            // Only the session registration knows whether the source owns a writable root.
+            return self.session.resolve_write_target(&rec.name);
         }
-        self.session.sink_target_checked(name)
+        self.session.resolve_write_target(name)
     }
 
     fn default_table_format(&self) -> Option<SinkFormat> {
@@ -200,6 +187,17 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
             return self.session.default_table_format_for(name);
         }
         self.default_table_format()
+    }
+
+    fn goose_table_for_overwrite(
+        &self,
+        name: &str,
+        location: &str,
+    ) -> exn::Result<Option<String>, goose_sql::SqlError> {
+        self.control
+            .check_output(self.session, Some(name), location)
+            .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
+        self.session.goose_table_for_overwrite(name, location)
     }
 
     fn iceberg_catalog_for_create(
@@ -270,7 +268,7 @@ impl QueryPreview {
         let label = match statement {
             SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } => {
                 let optimized = session
-                    .optimize_logical(plan)
+                    .optimize_logical(goose_dataframe::context::StatementPlan::standalone(plan))
                     .map_err(ControlError::from_dataframe)?;
                 let catalog = control.catalog_for_plan(session, &optimized, true)?;
                 let physical =
@@ -371,6 +369,7 @@ impl QueryPreview {
 }
 
 pub(super) struct PreparedSql {
+    pub(super) referenced_tables: Option<Vec<String>>,
     pub(super) admission_trace: Option<goose_optimizer::JoinTrace>,
     pub(super) discovery_snapshot: Option<Arc<CatalogState>>,
     pub(super) explain: Option<(bool, bool)>,
@@ -409,7 +408,9 @@ impl AdmissionPlan {
 impl ControlPlane {
     pub(super) fn query_source_names(&self, sql: &str) -> Vec<String> {
         let state = self.catalog.read_state();
-        if state.registrations.is_empty() || !self.principal.scopes.contains("query:read") {
+        if !self.principal.scopes.contains("query:read")
+            || (state.registrations.is_empty() && state.session.workspace_digest().is_none())
+        {
             return Vec::new();
         }
         match sql_to_plan(sql, &self.schema_provider(&state, PivotDiscovery::Reject)) {
@@ -441,6 +442,7 @@ impl ControlPlane {
     ) -> exn::Result<(Arc<CatalogState>, PreparedStatement), ControlError> {
         let snapshot = {
             let _gate = self.catalog_update.read();
+            self.sync_adhoc_epoch()?;
             Arc::new(self.snapshot_for_binding(cancel))
         };
         let mut prepared = self.prepare_sql(sql, &snapshot, PlanCapture::Trees)?;
@@ -494,11 +496,12 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub(super) fn inspection_snapshot(&self) -> (Self, CatalogState) {
+    pub(super) fn inspection_snapshot(&self) -> exn::Result<(Self, CatalogState), ControlError> {
         let _gate = self.catalog_update.read();
         let control = self.catalog_context();
+        control.sync_adhoc_epoch()?;
         let state = control.snapshot_for_binding(None);
-        (control, state)
+        Ok((control, state))
     }
 
     pub(super) fn check_location(
@@ -528,7 +531,7 @@ impl ControlPlane {
         )
     }
 
-    fn check_resource(
+    pub(super) fn check_resource(
         &self,
         session: &SessionContext,
         name: &str,
@@ -597,6 +600,12 @@ impl ControlPlane {
             .runtime_mount_for_table(name)
             .map(|(mount, _, _)| mount);
         let alias = mount.map(|mount| mount.alias.as_str());
+        if let Some(locations) = session.external_locations(name) {
+            for uri in locations {
+                self.check_resource(session, name, None, uri, access)?;
+            }
+            return Ok(());
+        }
         if let Some(record) = state.registrations.get(name) {
             return self.check_resource(session, name, alias, &record.location, access);
         }
@@ -613,7 +622,7 @@ impl ControlPlane {
         self.check_location(session, name, access)
     }
 
-    fn authorize_statement(
+    pub(super) fn authorize_statement(
         &self,
         state: &CatalogState,
         stmt: &SqlStatement,
@@ -716,6 +725,8 @@ impl ControlPlane {
         bound: &goose_sql::BoundSql<'_>,
         mut result: Option<&mut QueryPreview>,
     ) -> exn::Result<(), ControlError> {
+        let gate = self.catalog_update.read();
+        self.sync_adhoc_epoch()?;
         let state = self.catalog.read_state();
         let mut preview = CatalogState {
             session: state.session.fork_for_inspection(),
@@ -723,6 +734,7 @@ impl ControlPlane {
             adhoc_epoch: state.adhoc_epoch,
         };
         drop(state);
+        drop(gate);
         for (offset, sql) in bound.statements() {
             if result.is_some() && goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
             {
@@ -851,7 +863,7 @@ impl ControlPlane {
         let _tenant = self.enter_tenant();
         let _context = self.global.enter();
         let _limits = self.enter_inspection_limits(None);
-        let (control, state) = self.inspection_snapshot();
+        let (control, state) = self.inspection_snapshot()?;
         let session = &state.session;
         let provider = control.schema_provider(&state, PivotDiscovery::Reject);
         let statement =
@@ -944,7 +956,7 @@ impl ControlPlane {
             .session
             .plan_sample_load(spec, &provider)
             .map_err(ControlError::from_dataframe)?;
-        for table in &tables {
+        for table in tables.iter().filter(|table| !table.skipped) {
             if table.sink.format != SinkFormat::Memory {
                 self.check_output(
                     &state.session,
@@ -957,7 +969,7 @@ impl ControlPlane {
         if self.mode == "serve"
             && tables
                 .iter()
-                .any(|t| t.sink.format == goose_ir::SinkFormat::Memory)
+                .any(|t| !t.skipped && t.sink.format == goose_ir::SinkFormat::Memory)
         {
             exn::bail!(crate::execution::stateless_temp_error());
         }
@@ -989,6 +1001,7 @@ impl ControlPlane {
         }
         // The optimizer takes ownership of the bound plan. Capture its original text
         // only for callers that return it, before the first rewrite.
+        let referenced_tables = Some(logical.referenced_tables());
         let logical_tree = (capture != PlanCapture::None)
             .then(|| goose_io::redact_uri_in_text(&logical.display_tree()));
         let need_rbo_trace = capture == PlanCapture::Trace
@@ -1007,6 +1020,7 @@ impl ControlPlane {
             Some(session),
         );
         Ok(PreparedSql {
+            referenced_tables,
             admission_trace: need_rbo_trace.then(goose_optimizer::JoinTrace::default),
             discovery_snapshot: None,
             explain,
@@ -1022,11 +1036,14 @@ impl ControlPlane {
         cap: Option<u64>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> exn::Result<(AdmissionPlan, crate::routing::WorkerDemand), ControlError> {
+        let gate = self.catalog_update.read();
+        self.sync_adhoc_epoch()?;
         let live = self.catalog.read_state();
         if let Some(prepared) = self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)? {
             return self.route_admission(&live, prepared, cfg, cap);
         }
         drop(live);
+        drop(gate);
         let (snapshot, prepared) = self.prepare_discovered_sql(sql, cancel)?;
         self.route_admission(&snapshot, prepared, cfg, cap)
     }

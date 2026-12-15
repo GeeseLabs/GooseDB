@@ -151,32 +151,104 @@ impl JobState {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(try_from = "JobEnvelope")]
 pub struct JobRequest {
-    #[serde(skip)]
     pub tenant: goose_ir::TenantTag,
     pub sql: String,
-    #[serde(default)]
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
-    #[serde(default, deserialize_with = "job_workspace")]
     pub workspace: Option<goose_io::workspace::WorkspaceSpec>,
+    pub workspace_v2: Option<goose_io::workspace_v2::WorkspaceSpec>,
     pub wait_ms: Option<u64>,
-    #[serde(default)]
     pub limits: JobLimits,
     pub result_mode: Option<String>,
-    #[serde(default, deserialize_with = "stage_execution_mode")]
     pub stage_execution_mode: Option<goose_ir::StageExecutionMode>,
     /// Optional upstream materialized job results bound as read-only cell tables (`alias ->
     /// job_id`).
-    #[serde(default)]
     pub inputs: BTreeMap<String, String>,
 }
+
+#[derive(Deserialize)]
+pub(crate) struct JobEnvelope {
+    sql: String,
+    #[serde(default)]
+    params: BTreeMap<String, Value>,
+    idempotency_key: Option<String>,
+    workspace: Option<Box<serde_json::value::RawValue>>,
+    wait_ms: Option<u64>,
+    #[serde(default)]
+    limits: JobLimits,
+    result_mode: Option<String>,
+    #[serde(default, deserialize_with = "stage_execution_mode")]
+    stage_execution_mode: Option<goose_ir::StageExecutionMode>,
+    /// Optional upstream materialized job results bound as read-only cell tables (`alias ->
+    /// job_id`).
+    #[serde(default)]
+    inputs: BTreeMap<String, String>,
+}
+
+impl TryFrom<JobEnvelope> for JobRequest {
+    type Error = exn::Exn<ControlError>;
+    fn try_from(wire: JobEnvelope) -> Result<Self, Self::Error> {
+        Self {
+            sql: wire.sql,
+            params: wire.params,
+            idempotency_key: wire.idempotency_key,
+            wait_ms: wire.wait_ms,
+            limits: wire.limits,
+            result_mode: wire.result_mode,
+            stage_execution_mode: wire.stage_execution_mode,
+            inputs: wire.inputs,
+            ..Default::default()
+        }
+        .with_remote_workspace(wire.workspace)
+    }
+}
+
+pub(crate) enum RemoteWorkspace {
+    Legacy(goose_io::workspace::WorkspaceSpec),
+    V2(goose_io::workspace_v2::WorkspaceSpec),
+}
+
+impl RemoteWorkspace {
+    pub(crate) fn authorize(&self, control: &ControlPlane) -> exn::Result<(), ControlError> {
+        match self {
+            Self::Legacy(spec) => control.authorize_workspace(spec),
+            Self::V2(_) => control.authorize_workspace_override(),
+        }
+    }
+
+    pub(crate) fn apply(&self, control: &ControlPlane) -> exn::Result<(), ControlError> {
+        match self {
+            Self::Legacy(spec) => control
+                .apply_workspace(spec, goose_io::workspace::WorkspacePosture::RemoteUntrusted),
+            Self::V2(spec) => control.apply_remote_workspace_v2(spec),
+        }
+    }
+}
+
 pub(super) fn parse_remote_workspace(
-    value: Value,
-) -> exn::Result<goose_io::workspace::WorkspaceSpec, ControlError> {
+    raw: &serde_json::value::RawValue,
+) -> exn::Result<RemoteWorkspace, ControlError> {
     use goose_io::workspace::WorkspaceParseMode;
     use goose_io::workspace::WorkspacePosture::RemoteUntrusted;
     use goose_io::workspace::WorkspaceSpec;
+    // Route on the version but let the v2 codec see the original JSON, including duplicate keys.
+    let value: Value = serde_json::from_str(raw.get())
+        .map_err(|_| ControlError::invalid_sql("Invalid workspace JSON"))?;
+    if value.get("version").is_some() {
+        use goose_io::workspace_v2 as v2;
+        let spec =
+            v2::parse_str(raw.get(), v2::WorkspaceFormat::Json).map_err(ControlError::from_io)?;
+        if !spec.include.is_empty() || !spec.profiles.is_empty() {
+            exn::bail!(ControlError::access_denied(
+                "Remote workspaces require resolved includes and profiles"
+            ));
+        }
+        spec.validate_resources(v2::TrustPosture::RemoteUntrusted)
+            .map_err(ControlError::from_io)?;
+        return Ok(RemoteWorkspace::V2(spec));
+    }
     let spec = match value {
         Value::String(dsl) => WorkspaceSpec::parse(&dsl, WorkspaceParseMode::File, RemoteUntrusted)
             .map_err(ControlError::from_io)?,
@@ -184,7 +256,7 @@ pub(super) fn parse_remote_workspace(
     };
     spec.validate(RemoteUntrusted)
         .map_err(ControlError::from_io)?;
-    Ok(spec)
+    Ok(RemoteWorkspace::Legacy(spec))
 }
 
 fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
@@ -195,18 +267,20 @@ fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 
-pub(crate) fn job_workspace<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<goose_io::workspace::WorkspaceSpec>, D::Error> {
-    Option::<Value>::deserialize(deserializer)?
-        .map(|value| {
-            parse_remote_workspace(value).map_err(|err| {
-                serde::de::Error::custom(format!("Invalid workspace: {}", err.message))
-            })
-        })
-        .transpose()
-}
 impl JobRequest {
+    pub(crate) fn with_remote_workspace(
+        mut self,
+        value: Option<Box<serde_json::value::RawValue>>,
+    ) -> exn::Result<Self, ControlError> {
+        if let Some(value) = value {
+            match parse_remote_workspace(&value)? {
+                RemoteWorkspace::Legacy(spec) => self.workspace = Some(spec),
+                RemoteWorkspace::V2(spec) => self.workspace_v2 = Some(spec),
+            }
+        }
+        Ok(self)
+    }
+
     pub fn sql(sql: impl Into<String>) -> Self {
         Self {
             sql: sql.into(),
@@ -467,6 +541,7 @@ impl JobRecord {
         batches: Vec<goose_vector::RowVector>,
     ) -> QueryExecutionResponse {
         QueryExecutionResponse {
+            referenced_tables: None,
             committed: self.sink_summary.is_some(),
             query_id: self.job_id,
             routing_mode: self.routing_mode.unwrap_or(RoutingMode::LocalScaleUp),
@@ -1011,6 +1086,9 @@ impl JobManager {
                 .cloned()
                 .unwrap_or_default()
                 .fingerprint();
+            if let Some(spec) = &req.workspace_v2 {
+                h.update(spec.canonical_digest().as_bytes());
+            }
             serde_json::to_writer(
                 &mut h,
                 &(
@@ -1450,6 +1528,7 @@ impl JobManager {
             .workspace
             .as_ref()
             .and_then(|w| w.database.as_deref())
+            .or_else(|| req.workspace_v2.as_ref()?.defaults.database.as_deref())
             .map(str::to_ascii_lowercase);
 
         {
@@ -1683,6 +1762,17 @@ impl JobManager {
             }
             checks.push(read_only);
         }
+        if let Some(spec) = &req.workspace_v2 {
+            if req.workspace.is_some() {
+                exn::bail!(ControlError::invalid_sql(
+                    "Only one workspace may be supplied"
+                ));
+            }
+            control.authorize_workspace_override()?;
+            if spec.defaults.read_only == Some(true) && checks.contains(&false) {
+                exn::bail!(ControlError::access_denied("Workspace is read-only"));
+            }
+        }
         if let Some(spec) = &req.workspace {
             control.authorize_workspace(spec)?;
         }
@@ -1692,6 +1782,21 @@ impl JobManager {
     fn session_for_request(control: &ControlPlane, req: &mut JobRequest) -> ControlPlane {
         if control.tenant.is_some() || req.tenant.is_default() {
             req.tenant = control.tenant();
+        }
+        if let Some(spec) = &req.workspace_v2 {
+            let limits = goose_dataframe::context::workspace_limits(spec);
+            req.limits.timeout_ms = ceiling(req.limits.timeout_ms, limits.timeout_ms);
+            req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, limits.max_scan_bytes);
+            req.limits.max_inflight_reads = req
+                .limits
+                .max_inflight_reads
+                .into_iter()
+                .chain(
+                    limits
+                        .max_inflight_reads
+                        .and_then(std::num::NonZeroU32::new),
+                )
+                .min();
         }
         let quota = &control.principal.quota;
         req.limits.timeout_ms = ceiling(req.limits.timeout_ms, quota.max_timeout_ms);
@@ -1705,6 +1810,9 @@ impl JobManager {
         control: &ControlPlane,
         req: &JobRequest,
     ) -> exn::Result<(), ControlError> {
+        if let Some(spec) = &req.workspace_v2 {
+            control.apply_remote_workspace_v2(spec)?;
+        }
         if let Some(spec) = req.workspace.as_ref() {
             control
                 .apply_workspace(spec, goose_io::workspace::WorkspacePosture::RemoteUntrusted)?;
@@ -1733,12 +1841,12 @@ impl JobManager {
     ) -> exn::Result<QueryPreview, ControlError> {
         let _context = control.global.enter();
         let _tenant = control.enter_tenant();
+        let control = Self::session_for_request(control, &mut req);
         let _limits = control.enter_inspection_limits(req.limits.timeout_ms);
         let deadline = goose_vector::QueryDeadline::current();
         if deadline.remaining_ms() == Some(0) {
             exn::bail!(StopReason::Timeout.error());
         }
-        let control = Self::session_for_request(control, &mut req);
         let (bound, checks) = self.check_request(&control, &req)?;
         let budget = goose_vector::ScanByteBudget::tracked(ceiling(
             req.limits.max_scan_bytes,
@@ -1963,13 +2071,16 @@ impl JobManager {
                     .map_err(|e| ControlError::in_script(e, &bound, offset))
             };
             // Give each history entry its own cursor. The final query shares the job ID.
+            let mut sources = Vec::new();
             for statement in prelude {
-                execute(statement, Some(0), &control.history.next_id())?;
+                let response = execute(statement, Some(0), &control.history.next_id())?;
+                sources.extend(response.referenced_tables.unwrap_or_default());
             }
             if capture_final_read && let Some(active) = self.active.lock().get_mut(id) {
                 active.durable_mode = Some(req.result_mode.as_deref() == Some("spill_parquet"));
             }
             let mut q = execute(last, max_rows, id)?;
+            q.referenced_tables.get_or_insert_default().extend(sources);
             if let Some(plan) = &q.explain_text {
                 let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
                     "plan",
@@ -2047,7 +2158,11 @@ impl JobManager {
             Ok((q, _, _)) if q.committed || !flag.load(Ordering::Acquire) => {
                 let input_aliases: std::collections::BTreeSet<String> =
                     req.inputs.keys().cloned().collect();
-                crate::notebooks::collect_source_versions(control, &req.sql, &input_aliases)
+                crate::notebooks::collect_source_versions(
+                    control,
+                    q.referenced_tables.as_deref().unwrap_or_default(),
+                    &input_aliases,
+                )
             }
             _ => Vec::new(),
         };

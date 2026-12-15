@@ -204,8 +204,7 @@ struct QueryRequest {
     dry_run: bool,
     #[serde(default)]
     params: BTreeMap<String, Value>,
-    #[serde(default, deserialize_with = "crate::jobs::job_workspace")]
-    workspace: Option<goose_io::workspace::WorkspaceSpec>,
+    workspace: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     limits: JobLimits,
     wait_ms: Option<u64>,
@@ -235,10 +234,10 @@ async fn execute(
     let mut request = JobRequest {
         sql: options.sql,
         params: options.params,
-        workspace: options.workspace,
         limits: options.limits,
         ..Default::default()
-    };
+    }
+    .with_remote_workspace(options.workspace)?;
     request.limits.timeout_ms = request_timeout_ms(req, request.limits.timeout_ms);
     let ctrl = control.clone();
     if options.dry_run {

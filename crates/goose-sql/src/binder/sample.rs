@@ -72,7 +72,7 @@ impl SqlBinder<'_> {
                     exn::bail!(SqlError::invalid_sql("Sample query must be a SELECT query"));
                 }
                 let previous_dataset = self.sample_fallback_dataset.replace(call.dataset);
-                let statement = self.sql_to_statement(sql);
+                let statement = self.bind_sql(sql);
                 self.sample_fallback_dataset = previous_dataset;
                 let SqlStatement::Query(plan) = statement? else {
                     exn::bail!(SqlError::invalid_sql("Sample query must be a SELECT query"));

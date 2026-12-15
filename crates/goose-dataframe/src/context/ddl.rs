@@ -27,11 +27,16 @@ use super::SessionContext;
 use super::SqlOutput;
 use super::TableStorageOwnership;
 use super::ddl_status_output;
+use super::registration::CommittedTable;
+use super::registration::SinkOrigin;
 use super::registration::directory_sink_target;
+use super::registration::goose_sink_target;
 use super::registration::infer_storage_ownership;
 use super::rows_output;
 use super::runtime::location_within_directory;
 use crate::error::DataFrameError;
+
+const DIRECTORY_DROP_REQUIRES_PURGE: &str = "Directory-mounted tables mirror storage entries. Use DROP TABLE ... PURGE or unmount the directory in your workspace";
 
 struct EmptyTableSpec<'a> {
     name: &'a str,
@@ -52,7 +57,7 @@ impl SessionContext {
     ) -> exn::Result<SqlOutput, DataFrameError> {
         let _context = self.enter_context();
         self.validate_statement_location(&statement)?;
-        if self.read_only
+        if self.is_read_only()
             && matches!(
                 &statement,
                 SqlStatement::CreateTable { .. } | SqlStatement::DropTable { .. }
@@ -89,9 +94,10 @@ impl SessionContext {
                     let name = self.write_temp_table(&name, schema, Vec::new(), mode)?;
                     format!("Created temporary table '{name}'")
                 } else if format == SinkFormat::Goose {
-                    let table = self
-                        .mounted_goose_table_name(&name, &location)
-                        .unwrap_or(&name);
+                    if options.goose_table.is_none() {
+                        options.goose_table = self.goose_write_table(&name, &location);
+                    }
+                    let table = options.goose_table.as_deref().unwrap_or(&name);
                     let credentials = self
                         .credentials_for_sink(&location, Some(&name))
                         .map_err(DataFrameError::from_io)?;
@@ -120,12 +126,13 @@ impl SessionContext {
                         }
                         Err(e) => return Err(DataFrameError::from_io(e)),
                     };
-                    if !self.invalidate_goose_mount(&location) {
-                        self.refresh_goose_table(
-                            &name,
-                            &SinkSpec::new(&location, format, goose_ir::SinkWriteMode::Append),
-                        )?;
-                    }
+                    let mut spec =
+                        SinkSpec::new(&location, format, goose_ir::SinkWriteMode::Append);
+                    spec.table_name = Some(name);
+                    spec.options = options;
+                    let result = self.record_sink_commit(&spec);
+                    self.flush_pending_tables();
+                    result?;
                     msg
                 } else if matches!(format, SinkFormat::Custom(_)) {
                     let spec = SinkSpec {
@@ -156,8 +163,9 @@ impl SessionContext {
                         }
                         Err(err) => return Err(DataFrameError::from_io(err)),
                     };
-                    self.clear_adhoc_sources();
-                    self.refresh_sink_table(&name, &spec)?;
+                    let result = self.record_sink_commit(&spec);
+                    self.flush_pending_tables();
+                    result?;
                     msg
                 } else {
                     options.format_version = Some(format_version);
@@ -285,7 +293,7 @@ impl SessionContext {
             return Ok(());
         }
         self.validate_write_mount(spec.table_name.as_deref())?;
-        self.validate_write_location(&spec.target_path)?;
+        self.validate_sink_path(&spec.target_path, spec.table_name.is_some())?;
         if spec
             .format
             .custom_driver()
@@ -294,6 +302,15 @@ impl SessionContext {
             exn::bail!(DataFrameError::invalid_sql(
                 "Custom sink format driver is not registered"
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_sink_path(&self, location: &str, named: bool) -> exn::Result<(), DataFrameError> {
+        self.validate_write_location(location)?;
+        if named {
+            self.validate_table_boundary(location)
+                .map_err(DataFrameError::from_io)?;
         }
         Ok(())
     }
@@ -317,7 +334,7 @@ impl SessionContext {
     }
 
     pub(crate) fn ensure_writable(&self) -> exn::Result<(), DataFrameError> {
-        if self.read_only {
+        if self.is_read_only() {
             exn::bail!(DataFrameError::invalid_sql(
                 "Read-only SQL session: writes are disabled"
             ));
@@ -351,10 +368,8 @@ impl SessionContext {
             ));
         }
         if self
-            .runtime
-            .mounts()
-            .iter()
-            .any(|mount| mount.read_only && location_within_directory(&mount.source, location))
+            .read_only_mount_overlaps(location)
+            .map_err(DataFrameError::from_io)?
         {
             exn::bail!(DataFrameError::invalid_sql(
                 "Cannot write to a read-only mount"
@@ -362,13 +377,45 @@ impl SessionContext {
         }
         self.location_policy()
             .check_write_path(location)
-            .map_err(DataFrameError::from_io)
+            .map_err(DataFrameError::from_io)?;
+        if self
+            .external_storage_overlaps(location)
+            .map_err(DataFrameError::from_io)?
+        {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Workspace relation is read-only"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_workspace_write(&self, name: &str) -> exn::Result<(), DataFrameError> {
+        if self.is_workspace_relation(name) {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Workspace relation is read-only"
+            ));
+        }
+        Ok(())
     }
 
     pub fn validate_statement_location(
         &self,
         statement: &SqlStatement,
     ) -> exn::Result<(), DataFrameError> {
+        let target = match statement {
+            SqlStatement::DropTable { name, .. } | SqlStatement::CreateTable { name, .. } => {
+                Some(name.as_str())
+            }
+            SqlStatement::Query(LogicalPlan::Sink { spec, .. })
+            | SqlStatement::Explain {
+                plan: LogicalPlan::Sink { spec, .. },
+                ..
+            } => spec.table_name.as_deref(),
+            _ => None,
+        };
+        if let Some(name) = target {
+            self.validate_workspace_write(name)?;
+        }
         let table = match statement {
             SqlStatement::CreateTable {
                 name,
@@ -415,7 +462,7 @@ impl SessionContext {
             }
             _ => {}
         }
-        let check = |location: &str| self.validate_write_location(location);
+        let check = |location: &str| self.validate_sink_path(location, table.is_some());
         match statement {
             SqlStatement::CreateTable {
                 temporary: true, ..
@@ -449,6 +496,52 @@ impl SessionContext {
             } => check(location)?,
             _ => {}
         }
+        Ok(())
+    }
+
+    pub(super) fn sink_owner(
+        &self,
+        name: &str,
+        location: &str,
+        explicit_location: bool,
+    ) -> SinkOrigin {
+        if explicit_location {
+            return SinkOrigin::Explicit;
+        }
+        if self
+            .registered_target(name)
+            .is_some_and(|target| goose_io::same_storage_location(&target.path, location))
+        {
+            return self.sink_origin(name).unwrap_or(SinkOrigin::Explicit);
+        }
+        let Some((mount, _, _)) = self.runtime_mount_for_table(name) else {
+            return SinkOrigin::Explicit;
+        };
+        if mount.kind != goose_io::mounts::MountKind::Directory {
+            return SinkOrigin::Explicit;
+        }
+        SinkOrigin::Mounted(mount.alias.clone())
+    }
+
+    pub(super) fn refresh_iceberg_table(
+        &mut self,
+        name: &str,
+        location: &str,
+        credentials: goose_io::credentials::StorageCredentials,
+        explicit_location: bool,
+    ) -> exn::Result<(), DataFrameError> {
+        let explicit_location = explicit_location
+            || self.registered_target(name).is_some_and(|target| {
+                target.options.explicit_location
+                    && goose_io::same_storage_location(&target.path, location)
+            });
+        let owner = self.sink_owner(name, location, explicit_location);
+        self.register_iceberg_location(name, location, None, credentials)?;
+        if let Some(target) = self.sink_targets.get_mut(name) {
+            target.options.explicit_location = explicit_location;
+        }
+        self.invalidate_mounted_readers(location);
+        self.sink_origins.insert(name.into(), owner);
         Ok(())
     }
 
@@ -488,17 +581,67 @@ impl SessionContext {
                     }
                     return Err(DataFrameError::from_io(err));
                 }
-                self.register_iceberg_location(name, location, None, creds)?;
+                self.refresh_iceberg_table(name, location, creds, options.explicit_location)?;
                 return Ok(format!("Table '{name}' already exists; registered"));
             }
             Err(err) => return Err(DataFrameError::from_io(err)),
         }
-        if options.iceberg_catalog.is_some() {
-            self.clear_adhoc_sources();
-        } else {
-            self.register_iceberg_location(name, location, None, creds)?;
+        self.storage_committed(location);
+        if options.iceberg_catalog.is_none() {
+            self.refresh_iceberg_table(name, location, creds, options.explicit_location)?;
         }
         Ok(format!("Created table '{name}' at {location}"))
+    }
+
+    fn validate_directory_drop(
+        &self,
+        root: &str,
+        location: &str,
+        purge: bool,
+    ) -> exn::Result<(), DataFrameError> {
+        if !purge {
+            if goose_io::goose_db::is_goose_location(location) {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "Use DROP TABLE ... PURGE for a dedicated local Goose file. For shared or remote files, mount the file as a Goose database and drop the named table"
+                ));
+            }
+            exn::bail!(DataFrameError::invalid_sql(DIRECTORY_DROP_REQUIRES_PURGE));
+        }
+        if goose_io::same_storage_location(root, location)
+            || !location_within_directory(root, location)
+        {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Refusing to purge storage outside or at the mount root"
+            ));
+        }
+        self.location_policy()
+            .check_write_path(location)
+            .map_err(DataFrameError::from_io)
+    }
+
+    fn purge_directory_goose(
+        &mut self,
+        name: &str,
+        target: SinkTableTarget,
+        credentials: goose_io::credentials::StorageCredentials,
+    ) -> exn::Result<String, DataFrameError> {
+        let path = &target.path;
+        self.validate_sink_path(path, true)?;
+        let physical = target.options.goose_table.as_deref().unwrap_or(name);
+        if !self
+            .directory_goose_aliases(path)
+            .iter()
+            .any(|alias| alias == physical)
+        {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Goose file contains a different table. Mount it as a Goose database and drop the named table"
+            ));
+        }
+        goose_io::GooseDb::purge_table_file(path, physical, credentials)
+            .map_err(DataFrameError::from_io)?;
+        self.unregister_sinks_at(|location| goose_io::same_storage_location(location, path));
+        self.storage_committed(path);
+        Ok(format!("Dropped and purged table '{name}'"))
     }
 
     /// Drops a table belonging to a writable attached database.
@@ -509,6 +652,11 @@ impl SessionContext {
         purge: bool,
     ) -> exn::Result<Option<String>, DataFrameError> {
         let _context = self.enter_context();
+        // A registered name shadows mount discovery, even when its path
+        // happens to be a sibling of the mount's default destination.
+        if self.registered_source(name).is_some() {
+            return Ok(None);
+        }
         let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) else {
             return Ok(None);
         };
@@ -527,42 +675,44 @@ impl SessionContext {
             let Some(resolved) = resolved else {
                 return Ok(None);
             };
-            if !purge {
-                exn::bail!(DataFrameError::invalid_sql(
-                    "Directory-mounted tables mirror storage entries. Use DROP TABLE ... PURGE or unmount the directory in your workspace"
-                ));
-            }
-            if goose_io::same_storage_location(&mount.source, &resolved.location)
-                || !location_within_directory(&mount.source, &resolved.location)
-            {
-                exn::bail!(DataFrameError::invalid_sql(
-                    "Refusing to purge storage outside or at the mount root"
-                ));
-            }
-            self.location_policy()
-                .check_write_path(&resolved.location)
-                .map_err(DataFrameError::from_io)?;
+            self.validate_directory_drop(&mount.source, &resolved.location, purge)?;
             let target = directory_sink_target(&resolved).map_err(DataFrameError::from_io)?;
+            if let Some(
+                target @ SinkTableTarget {
+                    format: SinkFormat::Goose,
+                    ..
+                },
+            ) = target
+            {
+                return self
+                    .purge_directory_goose(name, target, resolved.credentials)
+                    .map(Some);
+            }
             let ownership = infer_storage_ownership(resolved.source.as_ref(), target.as_ref());
-            let purged = self.purge_table_storage(name, &ownership, &resolved.credentials);
+            self.purge_table_storage(
+                name,
+                &ownership,
+                resolved.source.as_ref(),
+                &resolved.credentials,
+            )?;
             self.unregister_sinks_at(|path| {
                 goose_io::same_storage_location(path, &resolved.location)
             });
             self.clear_adhoc_sources();
-            purged?;
+            self.storage_committed(&resolved.location);
             return Ok(Some(format!("Dropped and purged table '{name}'")));
         }
-        if mount.kind != goose_io::mounts::MountKind::Goose {
+        if mount.kind != goose_io::mounts::MountKind::Goose
+            || !super::runtime::native_namespace(namespace)
+        {
             return Ok(None);
         }
         if purge {
             exn::bail!(DataFrameError::invalid_sql(
-                "Cannot purge a table from a database file"
+                "Cannot purge a table from a database file. Use DROP TABLE on the named table"
             ));
         }
-        self.location_policy()
-            .check_write_path(&mount.source)
-            .map_err(DataFrameError::from_io)?;
+        self.validate_write_location(&mount.source)?;
         let credentials = self
             .mount_credentials(mount, &mount.source)
             .map_err(DataFrameError::from_io)?;
@@ -579,7 +729,7 @@ impl SessionContext {
             Err(err) => return Err(DataFrameError::from_io(err)),
         }
         let location = mount.source.clone();
-        self.invalidate_goose_mount(&location);
+        self.storage_committed(&location);
         Ok(Some(format!("Dropped table '{name}'")))
     }
 
@@ -590,6 +740,7 @@ impl SessionContext {
         purge: bool,
         temporary: bool,
     ) -> exn::Result<String, DataFrameError> {
+        self.flush_pending_tables();
         if !temporary && let Some(message) = self.drop_mounted_table(name, if_exists, purge)? {
             return Ok(message);
         }
@@ -618,6 +769,21 @@ impl SessionContext {
                 "Temporary table '{name}' not found"
             )));
         }
+        if !temporary {
+            self.validate_write_mount(Some(name))?;
+            if let Some(alias) = self.sink_mount(name)
+                && let Some(mount) = self.runtime.mounts().resolve(&alias)
+                && let Some(target) = self.sink_targets.get(name)
+            {
+                self.validate_directory_drop(&mount.source, &target.path, purge)?;
+                if target.format == SinkFormat::Goose {
+                    let credentials = self
+                        .mount_credentials(mount, &target.path)
+                        .map_err(DataFrameError::from_io)?;
+                    return self.purge_directory_goose(name, target.clone(), credentials);
+                }
+            }
+        }
         if let Some(target) = self
             .sink_targets
             .get(&canonical)
@@ -628,14 +794,16 @@ impl SessionContext {
                     "Goose tables share a database file. Use DROP TABLE, then compact the database to reclaim space"
                 ));
             }
+            self.validate_write_location(&target.path)?;
             let credentials = self
                 .credentials_for_sink(&target.path, Some(&canonical))
                 .map_err(DataFrameError::from_io)?;
             let table = target.options.goose_table.as_deref().unwrap_or(&canonical);
             goose_io::GooseDb::drop_table_at(&target.path, table, credentials)
                 .map_err(DataFrameError::from_io)?;
+            let location = target.path.clone();
+            self.storage_committed(&location);
             self.unregister_table(&canonical);
-            self.clear_adhoc_sources();
             return Ok(format!("Dropped table '{canonical}'"));
         }
         let ownership = self.table_storage.get(&canonical).cloned().unwrap_or(
@@ -658,7 +826,12 @@ impl SessionContext {
             Default::default()
         };
         if purge {
-            let purged = self.purge_table_storage(&canonical, &ownership, &credentials);
+            let purged = self.purge_table_storage(
+                &canonical,
+                &ownership,
+                self.catalog[&canonical].as_ref(),
+                &credentials,
+            );
             self.clear_adhoc_sources();
             if let Err(error) = purged {
                 if !matches!(
@@ -668,6 +841,9 @@ impl SessionContext {
                     self.unregister_table(&canonical);
                 }
                 return Err(error);
+            }
+            if let Some(target) = self.sink_targets.get(&canonical) {
+                self.storage_committed(&target.path.clone());
             }
         }
         self.unregister_table(&canonical);
@@ -683,6 +859,7 @@ impl SessionContext {
         &self,
         name: &str,
         ownership: &TableStorageOwnership,
+        source: &dyn goose_io::TableSource,
         credentials: &goose_io::credentials::StorageCredentials,
     ) -> exn::Result<(), DataFrameError> {
         match ownership {
@@ -692,21 +869,24 @@ impl SessionContext {
                 )));
             }
             TableStorageOwnership::Directory { location } => {
-                self.validate_write_location(location)?;
-                if self.runtime.mounts().iter().any(|mount| {
-                    mount.kind == goose_io::mounts::MountKind::Directory
-                        && goose_io::same_storage_location(&mount.source, location)
-                }) {
-                    exn::bail!(DataFrameError::invalid_sql(format!(
-                        "Refusing to PURGE table '{name}' whose location equals a mount root"
-                    )));
+                self.validate_sink_path(location, true)?;
+                for mount in self.runtime.mounts().iter() {
+                    if mount.kind == goose_io::mounts::MountKind::IcebergDirectory
+                        && location_within_directory(location, &mount.source)
+                    {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Refusing to PURGE table '{name}' at a mount or namespace root"
+                        )));
+                    }
                 }
-                goose_io::delete_location_directory(location, credentials)
+                goose_io::purge_dataset_directory(location, source, credentials)
                     .map_err(DataFrameError::from_io)
             }
             TableStorageOwnership::Files { paths } => {
                 for path in paths {
-                    self.validate_write_location(path)?;
+                    self.validate_sink_path(path, true)?;
+                    goose_io::validate_dataset_ancestors(path, credentials)
+                        .map_err(DataFrameError::from_io)?;
                 }
                 goose_io::delete_location_files(paths, credentials).map_err(DataFrameError::from_io)
             }
@@ -724,138 +904,123 @@ impl SessionContext {
             .collect()
     }
 
-    pub(super) fn invalidate_goose_mount(&mut self, location: &str) -> bool {
-        let mounted = self.runtime.mounts().iter().any(|mount| {
-            mount.kind == goose_io::mounts::MountKind::Goose
-                && goose_io::same_storage_location(&mount.source, location)
-        });
-        if mounted {
-            for name in self.sink_names_at(SinkFormat::Goose, location) {
-                self.unregister_table(&name);
-            }
-            self.clear_adhoc_sources();
-        }
-        mounted
+    /// Mounted databases discover their own tables. Preserve a registered
+    /// mapping even when its name also resolves through that mount.
+    pub fn sink_registration_name<'a>(&self, spec: &'a SinkSpec) -> Option<&'a str> {
+        spec.table_name.as_deref().filter(|name| {
+            spec.options.iceberg_catalog.is_none()
+                && !(spec.format == SinkFormat::Goose
+                    && self
+                        .mounted_goose_table_name(name, &spec.target_path)
+                        .is_some()
+                    && self.registered_target(name).is_none())
+        })
     }
 
-    pub(super) fn refresh_committed_sink(
-        &mut self,
-        spec: &SinkSpec,
-    ) -> exn::Result<(), DataFrameError> {
-        if spec.options.iceberg_catalog.is_some() {
-            self.clear_adhoc_sources();
-            return Ok(());
-        }
-        if spec.format == SinkFormat::Goose && self.invalidate_goose_mount(&spec.target_path) {
-            return Ok(());
-        }
-        if let Some(table_name) = &spec.table_name {
-            return self.refresh_sink_table(table_name, spec);
-        }
-        Ok(())
-    }
-
-    fn refresh_goose_table(
-        &mut self,
-        table_name: &str,
-        spec: &SinkSpec,
-    ) -> exn::Result<(), DataFrameError> {
-        let db = goose_io::GooseDb::inspect_location(
-            &spec.target_path,
-            self.credentials_for_sink(&spec.target_path, Some(table_name))
-                .map_err(DataFrameError::from_io)?,
-        )
-        .map_err(DataFrameError::from_io)?;
-        let source = db
-            .open_table(
-                table_name,
-                Some(spec.options.goose_table.as_deref().unwrap_or(table_name)),
-            )
-            .map_err(DataFrameError::from_io)?;
-        let mut options = source.write_options().to_sink_options();
-        options.goose_table.clone_from(&spec.options.goose_table);
-        self.register_table_with_sink_target(
-            table_name,
-            Arc::new(source),
-            Some(SinkTableTarget {
-                path: spec.target_path.clone(),
-                format: spec.format.clone(),
-                partition_by: Vec::new(),
-                options,
-            }),
-        );
-        Ok(())
-    }
-
-    fn refresh_sink_table(
-        &mut self,
-        table_name: &str,
-        spec: &SinkSpec,
-    ) -> exn::Result<(), DataFrameError> {
+    pub(super) fn record_sink_commit(&self, spec: &SinkSpec) -> exn::Result<(), DataFrameError> {
         let location = &spec.target_path;
+        let named = self.sink_registration_name(spec).map(|name| {
+            (
+                name,
+                self.sink_owner(name, location, spec.options.explicit_location),
+            )
+        });
+        let aliases = self.detach_committed_readers(location);
+        if let Some((name, origin)) = named {
+            self.pending_tables.write().insert(name.to_owned(), None);
+            self.reopen_sink(
+                name,
+                SinkTableTarget {
+                    path: location.clone(),
+                    format: spec.format.clone(),
+                    partition_by: spec.partition_by.clone(),
+                    options: spec.options.clone(),
+                },
+                origin,
+            )?;
+        }
+        for (alias, target) in aliases {
+            if spec.table_name.as_ref() != Some(&alias) {
+                self.reopen_sink(&alias, target, SinkOrigin::Explicit)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reopen_sink(
+        &self,
+        name: &str,
+        mut target: SinkTableTarget,
+        origin: SinkOrigin,
+    ) -> exn::Result<(), DataFrameError> {
+        let location = &target.path;
+        let explicit_location = target.options.explicit_location;
         let credentials = self
-            .credentials_for_sink(location, Some(table_name))
+            .credentials_for_sink(location, Some(name))
             .map_err(DataFrameError::from_io)?;
-        match &spec.format {
+        let source: Arc<dyn goose_io::TableSource> = match &target.format {
             SinkFormat::Memory => exn::bail!(DataFrameError::invalid_sql(
                 "Memory sink requires TEMP execution"
             )),
-            SinkFormat::Goose => self.refresh_goose_table(table_name, spec),
-            SinkFormat::Parquet => {
-                self.register_parquet_locations(table_name, vec![location.clone()], credentials)?;
-                if let Some(target) = self.sink_targets.get_mut(table_name) {
-                    target.partition_by.clone_from(&spec.partition_by);
-                    target.options.clone_from(&spec.options);
-                }
-                Ok(())
+            SinkFormat::Goose => {
+                let db = goose_io::GooseDb::inspect_location(location, credentials)
+                    .map_err(DataFrameError::from_io)?;
+                let source = db
+                    .open_table(
+                        name,
+                        Some(target.options.goose_table.as_deref().unwrap_or(name)),
+                    )
+                    .map_err(DataFrameError::from_io)?;
+                target = goose_sink_target(location.clone(), &source);
+                Arc::new(source)
             }
+            SinkFormat::Parquet => Arc::new(
+                goose_io::ParquetTableSource::open_locations(
+                    name,
+                    vec![location.clone()],
+                    credentials,
+                )
+                .map_err(DataFrameError::from_io)?,
+            ),
             SinkFormat::Iceberg => {
-                self.register_iceberg_location(table_name, location, None, credentials)
+                let source =
+                    goose_io::IcebergTableSource::open_location(name, location, None, credentials)
+                        .map_err(DataFrameError::from_io)?;
+                target.partition_by = source.partition_columns();
+                target.options = source.write_options().map_err(DataFrameError::from_io)?;
+                Arc::new(source)
             }
             SinkFormat::Jsonl | SinkFormat::Csv => {
-                let src = Arc::new(
+                target.options = Default::default();
+                Arc::new(
                     goose_io::TextTableSource::open_locations(
-                        table_name,
+                        name,
                         vec![location.clone()],
                         credentials,
                     )
                     .map_err(DataFrameError::from_io)?,
-                );
-                self.register_table_with_sink_target(
-                    table_name,
-                    src,
-                    Some(SinkTableTarget {
-                        path: location.clone(),
-                        format: spec.format.clone(),
-                        partition_by: spec.partition_by.clone(),
-                        options: Default::default(),
-                    }),
-                );
-                Ok(())
-            }
-            SinkFormat::Custom(driver) => {
-                let source = goose_io::open_with_format(
-                    table_name,
-                    location,
-                    driver,
-                    &spec.options.format_options,
-                    credentials,
-                    self.format_registry(),
                 )
-                .map_err(DataFrameError::from_io)?;
-                self.register_table_with_sink_target(
-                    table_name,
-                    source,
-                    Some(SinkTableTarget {
-                        path: location.clone(),
-                        format: spec.format.clone(),
-                        partition_by: spec.partition_by.clone(),
-                        options: spec.options.clone(),
-                    }),
-                );
-                Ok(())
             }
-        }
+            SinkFormat::Custom(driver) => goose_io::open_with_format(
+                name,
+                location,
+                driver,
+                &target.options.format_options,
+                credentials,
+                self.format_registry(),
+            )
+            .map_err(DataFrameError::from_io)?,
+        };
+        target.options.explicit_location = explicit_location;
+        self.pending_tables.write().insert(
+            name.to_owned(),
+            Some(CommittedTable {
+                source,
+                target,
+                origin,
+            }),
+        );
+        Ok(())
     }
 }
 

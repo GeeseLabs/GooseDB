@@ -64,7 +64,7 @@ impl CreditJob {
     ) -> Result<WireMessage, DistributedError> {
         let budget = goose_vector::ScanByteBudget::current();
         let read_limits = budget.read_limits().cloned().unwrap_or_default();
-        if budget.remaining().is_none() {
+        if !budget.requires_scan_credit() {
             return Ok(WireMessage::OpenJob {
                 profile_shuffle: crate::metrics::shuffle::enabled(),
                 job_id,
@@ -134,14 +134,13 @@ fn charge(msg: WireMessage, jobs: &CreditJobs) -> WireMessage {
     if bytes == 0 && desired_bytes == 0 {
         return WireMessage::ScanCreditGranted { granted_bytes: 0 };
     }
-    let avail = job.budget.remaining().unwrap_or(u64::MAX);
-    let count = workers.len().max(1) as u64;
-    let share = if count == 1 {
-        avail
+    // Unused leases are returned only at ClearJob. With multiple workers,
+    // even a small speculative grant can strand the last bytes on an idle peer.
+    let target = if workers.len() == 1 {
+        desired_bytes
     } else {
-        avail / (2 * count)
+        bytes
     };
-    let target = desired_bytes.min(share).max(bytes);
     match job.budget.lease_up_to(bytes, target) {
         Ok(granted_bytes) => {
             *leased = leased.saturating_add(granted_bytes);
@@ -348,6 +347,35 @@ mod tests {
     }
 
     #[test]
+    fn remote_authority_debits_only_consumed_credit_and_can_deny_refills() {
+        for limit in [None, Some(1024)] {
+            let remote = goose_vector::ScanByteBudget::new(Some(4));
+            let authority = remote.clone();
+            let parent = goose_vector::ScanByteBudget::tracked(limit)
+                .with_remote_charge(Some(Arc::new(move |n| authority.charge(n))));
+            let budget = parent.tracked_child(None, None);
+            let _scope = budget.enter();
+            let worker =
+                super::super::WorkerNode::start("127.0.0.1:0", Default::default()).unwrap();
+            let addr = worker.addr();
+            let id = super::super::next_distributed_job_id();
+            let job = Coordinator::default()
+                .register_credit_job(id, std::slice::from_ref(&addr))
+                .unwrap()
+                .unwrap();
+            let open = CreditJob::open_message(id, Some(&job), &addr).unwrap();
+            send_rpc(&addr, &open).unwrap();
+            let charge = worker.state.inbox.scan_charge(id).unwrap();
+            charge(3).unwrap();
+            assert!(charge(2).unwrap_err().message.contains("max_scan_bytes 4"));
+            charge(1).unwrap();
+            send_rpc(&addr, &WireMessage::ClearJob { job_id: id }).unwrap();
+            assert_eq!(remote.charged_bytes(), Some(4));
+            assert_eq!(parent.charged_bytes(), limit.map(|_| 4));
+        }
+    }
+
+    #[test]
     fn closing_job_drains_inflight_charges_before_restoring_checkpoint() {
         let budget = goose_vector::ScanByteBudget::tracked(Some(12));
         let _scope = budget.enter();
@@ -395,6 +423,41 @@ mod tests {
             }
         ));
         assert_eq!(budget.charged_bytes(), Some(0));
+    }
+
+    #[test]
+    fn concurrent_workers_can_spend_the_exact_ceiling_before_settlement() {
+        let budget = goose_vector::ScanByteBudget::new(Some(3_000_003));
+        let _scope = budget.enter();
+        let workers = ["127.0.0.1:31".to_owned(), "127.0.0.1:32".to_owned()];
+        let id = super::super::next_distributed_job_id();
+        let job = Coordinator::default()
+            .register_credit_job(id, &workers)
+            .unwrap()
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let endpoint = &job.server.endpoint;
+            let barrier = &barrier;
+            for (worker, total) in workers.iter().zip([3, 3_000_000]) {
+                scope.spawn(move || {
+                    let request = |bytes| WireMessage::ChargeScanBytes {
+                        job_id: id,
+                        worker: worker.clone(),
+                        bytes,
+                        desired_bytes: 4 << 20,
+                        refund_bytes: 0,
+                    };
+                    let grant = send_scan_charge(endpoint, &request(3));
+                    barrier.wait();
+                    let granted = grant.unwrap();
+                    if granted < total {
+                        send_scan_charge(endpoint, &request(total - granted)).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(budget.remaining(), Some(0));
     }
 
     #[test]

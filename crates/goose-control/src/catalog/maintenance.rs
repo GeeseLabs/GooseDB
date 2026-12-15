@@ -262,6 +262,7 @@ impl ControlCatalog {
             }
             TableKind::Goose
             | TableKind::Custom
+            | TableKind::View
             | TableKind::Temp
             | TableKind::Sample
             | TableKind::Memory

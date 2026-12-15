@@ -69,7 +69,7 @@ impl ControlPlane {
                 }
             }
             if !to_import.is_empty() {
-                self.catalog.install_refreshed_sources(&staged, &to_import);
+                self.catalog.install_refreshed_sources(&staged, to_import);
             }
         }
         Ok(())
@@ -242,7 +242,62 @@ fn object_versions(
     })
 }
 
+#[derive(Default)]
+pub(crate) struct StorageChanges {
+    pub records: Vec<TableRecord>,
+    pub removed: Vec<String>,
+}
+
 impl ControlCatalog {
+    // Native readers pin a catalog generation. Reopen only the registrations
+    // at the committed path, each with its own physical name and credentials.
+    pub(crate) fn refresh_goose_readers(
+        &self,
+        staged: &Self,
+        affected: impl Fn(&str) -> bool,
+        replaced: Option<&str>,
+    ) -> exn::Result<StorageChanges, ControlError> {
+        let readers = {
+            let state = self.read_state();
+            state
+                .session
+                .catalog()
+                .iter()
+                .filter_map(|(name, source)| {
+                    let native = source
+                        .as_any()
+                        .downcast_ref::<goose_io::GooseTableSource>()?;
+                    let location = state.session.registered_table_location(name)?;
+                    if replaced == Some(name) || !affected(location) {
+                        return None;
+                    }
+                    let record = state.table_record(name)?;
+                    let Registration::Goose { credentials } = record.registration else {
+                        return None;
+                    };
+                    Some((
+                        name.clone(),
+                        location.to_owned(),
+                        native.physical_table_name().to_owned(),
+                        credentials,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut changes = StorageChanges::default();
+        for (name, location, physical, credentials) in readers {
+            match staged.register_goose_table(name.clone(), &location, Some(&physical), credentials)
+            {
+                Ok(record) => changes.records.push(record),
+                Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => {
+                    changes.removed.push(name)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(changes)
+    }
+
     // Re-open a registered source when the backing files or catalog pointer move.
     pub(crate) fn refresh_source(
         &self,

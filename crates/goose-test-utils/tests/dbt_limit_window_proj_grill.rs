@@ -96,7 +96,7 @@ fn check(ctx: &SessionContext, sql: &str) -> LogicalPlan {
         .unwrap_or_else(|e| panic!("{sql} {e:?}\n{}", physical.display_tree()));
     let rows = concat_batches_to_rows(Arc::new(physical.schema()), &batches).unwrap();
     assert_eq!(rows, expected, "{sql}\n{}", physical.display_tree());
-    optimized
+    (*optimized).clone()
 }
 
 fn nodes(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
@@ -372,7 +372,7 @@ fn compare_execution(ctx: &SessionContext, sql: &str, error: Option<ErrorCode>) 
         .unwrap();
     let optimized = ctx.physical_query_plan(&bound).unwrap();
     let run = |plan: &PhysicalPlan| {
-        ctx.execute_physical(plan)
+        ctx.execute_physical(goose_dataframe::context::StatementPlan::standalone(plan))
             .map(|(batches, _)| concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap())
             .map_err(|e| e.code)
     };
@@ -388,7 +388,7 @@ fn compare_execution(ctx: &SessionContext, sql: &str, error: Option<ErrorCode>) 
         "{sql}\n{}",
         optimized.display_tree()
     );
-    ctx.optimize_logical(&bound).unwrap()
+    (*ctx.optimize_logical(&bound).unwrap()).clone()
 }
 
 #[test]
@@ -512,7 +512,9 @@ fn bounded_cte_consumers_converge_without_reinserting_limits() {
         SELECT id FROM c UNION ALL SELECT id FROM c LIMIT 10",
         )
         .unwrap();
-    let result = Optimizer::new().optimize_with_trace(bound).unwrap();
+    let result = Optimizer::new()
+        .optimize_with_trace((*bound).clone())
+        .unwrap();
     let passes = result
         .trace
         .iter()

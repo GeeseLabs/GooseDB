@@ -1020,3 +1020,64 @@ fn reload_pins_request_policy_and_updates_outbound_rpc_keys() {
         Some(RpcAuthToken::new("next-worker").with_additional(["first-worker"]))
     );
 }
+
+#[test]
+fn workspace_v2_limits_only_tighten_host_and_submission() {
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(10)),
+            JobOptions {
+                default_max_scan_bytes: Some(200),
+                default_timeout_ms: Some(20000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let host = serde_json::from_value(json!({"settings":{"max_inflight_reads":4}})).unwrap();
+    control.reload_workspace(None, Some(&host)).unwrap();
+    for (workspace, submission, expected) in [(9, 8, 4), (2, 7, 2), (6, 3, 3)] {
+        let limits = |value: u64| {
+            json!({
+                "timeout_ms": value * 5000,
+                "max_scan_bytes": value * 50,
+                "max_inflight_reads": value
+            })
+        };
+        let mut req: JobRequest = serde_json::from_value(json!({
+            "sql": "select 1",
+            "limits": limits(submission),
+            "workspace": {"version": 2, "limits": limits(workspace)}
+        }))
+        .unwrap();
+        let session = JobManager::session_for_request(&control, &mut req);
+        let (_, reservation) = control
+            .jobs
+            .reserve(&session, &req, |_| {
+                let budget = goose_vector::ScanByteBudget::current();
+                assert_eq!(budget.remaining(), Some(expected * 50));
+                assert_eq!(
+                    u64::from(budget.read_limits().unwrap().max_inflight.unwrap().get()),
+                    expected
+                );
+                let remaining = goose_vector::QueryDeadline::current()
+                    .remaining_ms()
+                    .unwrap();
+                assert!(remaining <= expected * 5000 && remaining > 0);
+                Ok(())
+            })
+            .unwrap();
+        drop(reservation);
+    }
+}
+
+#[test]
+fn workspace_v2_preserves_json_for_strict_decoding() {
+    let duplicate =
+        r#"{"sql":"select 1","workspace":{"version":2,"limits":{"timeout_ms":1,"timeout_ms":2}}}"#;
+    assert!(serde_json::from_str::<JobRequest>(duplicate).is_err());
+    let request: JobRequest = serde_json::from_value(serde_json::json!({
+        "sql": "select 1", "workspace": {"version": 2, "limits": {"timeout_ms": 1}}
+    }))
+    .unwrap();
+    assert_eq!(request.workspace_v2.unwrap().limits.timeout_ms, Some(1));
+}

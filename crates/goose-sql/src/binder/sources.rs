@@ -14,7 +14,9 @@
 
 //! Collect relation dependencies before binding. No catalog, credentials or file access.
 use super::declared_name;
+use super::guardrails::is_read_only_query;
 use super::scope::IdentRef;
+use super::scope::relation_candidates;
 use crate::SqlError;
 use crate::syntax::ast::*;
 use crate::syntax::catalog::CatalogStatement;
@@ -35,18 +37,61 @@ pub enum StatementSource {
 pub struct StatementSources {
     pub sources: Vec<StatementSource>,
     pub read_only: bool,
+    dynamic_pivot: bool,
+}
+
+struct SourceCollector<'a> {
+    sources: Vec<StatementSource>,
     ctes: Vec<String>,
+    dynamic_pivot: bool,
+    has_relation: &'a dyn Fn(&str) -> bool,
 }
 
 /// Resolve CTE scopes without looking up any schemas, including in subqueries.
 pub fn statement_sources(sql: &str) -> exn::Result<StatementSources, SqlError> {
     let statement = crate::syntax::parser::parse(sql)?;
-    let mut sources = StatementSources::default();
-    let inner = match &statement {
+    Ok(collect_sources(&statement, &|_| false))
+}
+
+impl StatementSources {
+    /// Resolve unqualified query dependencies against declared names, without a schema lookup.
+    pub fn for_view(sql: &str, has_relation: impl Fn(&str) -> bool) -> exn::Result<Self, SqlError> {
+        let statement = crate::syntax::parser::parse(sql)?;
+        let query = match &statement {
+            Statement::Query(q) => is_read_only_query(q),
+            Statement::Sample(_) => {
+                exn::bail!(SqlError::invalid_sql("Workspace views cannot use CALL"))
+            }
+            Statement::Exploratory(p) => is_read_only_query(p.0.input()),
+            _ => false,
+        };
+        if !query {
+            exn::bail!(SqlError::invalid_sql(
+                "Workspace views require a single read-only query"
+            ));
+        }
+        let result = collect_sources(&statement, &has_relation);
+        if result.dynamic_pivot {
+            exn::bail!(SqlError::invalid_sql(
+                "Workspace views require a literal PIVOT value list"
+            ));
+        }
+        Ok(result)
+    }
+}
+
+fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -> StatementSources {
+    let mut sources = SourceCollector {
+        sources: Vec::new(),
+        ctes: Vec::new(),
+        dynamic_pivot: false,
+        has_relation,
+    };
+    let inner = match statement {
         Statement::Explain { statement, .. } => statement.as_ref(),
         other => other,
     };
-    sources.read_only = true;
+    let mut read_only = true;
     match inner {
         Statement::Query(q) => sources.query(q),
         Statement::Describe(name) => sources.table(name),
@@ -68,12 +113,12 @@ pub fn statement_sources(sql: &str) -> exn::Result<StatementSources, SqlError> {
                 target: Some(ContextTarget::Name(name)),
                 ..
             } => {
-                sources.read_only = false;
+                read_only = false;
                 sources.sources.push(StatementSource::Table(
                     name.iter().map(declared_name).collect(),
                 ));
             }
-            _ => sources.read_only = false,
+            _ => read_only = false,
         },
         Statement::Exploratory(p) => {
             sources.query(p.0.input());
@@ -86,6 +131,7 @@ pub fn statement_sources(sql: &str) -> exn::Result<StatementSources, SqlError> {
                     groups,
                     ..
                 } => {
+                    sources.dynamic_pivot |= values.is_none();
                     sources.expr(on);
                     for v in values.iter().flatten() {
                         sources.expr(&v.expr);
@@ -106,7 +152,7 @@ pub fn statement_sources(sql: &str) -> exn::Result<StatementSources, SqlError> {
             }
         }
         other => {
-            sources.read_only = false;
+            read_only = false;
             match other {
                 Statement::Copy(c) => match &c.source {
                     CopySource::Query(q) => sources.query(q),
@@ -138,10 +184,14 @@ pub fn statement_sources(sql: &str) -> exn::Result<StatementSources, SqlError> {
             }
         }
     }
-    Ok(sources)
+    StatementSources {
+        sources: sources.sources,
+        dynamic_pivot: sources.dynamic_pivot,
+        read_only,
+    }
 }
 
-impl StatementSources {
+impl SourceCollector<'_> {
     fn table(&mut self, name: &ObjectName) {
         if let [id] = name.0.as_slice() {
             if id.quote_style == Some('\'') {
@@ -156,6 +206,13 @@ impl StatementSources {
             {
                 return;
             }
+            let folded = declared_name(id);
+            let resolved = relation_candidates(&id.value, &folded)
+                .find(|candidate| (self.has_relation)(candidate))
+                .unwrap_or(&folded);
+            self.sources
+                .push(StatementSource::Table(vec![resolved.to_owned()]));
+            return;
         }
         self.sources.push(StatementSource::Table(
             name.0.iter().map(declared_name).collect(),
@@ -304,6 +361,7 @@ impl StatementSources {
                     self.expr(&f.expr);
                 }
                 self.exprs(value_column);
+                self.dynamic_pivot |= !matches!(value_source, PivotValueSource::List(_));
                 match value_source {
                     PivotValueSource::List(list) => {
                         for v in list {

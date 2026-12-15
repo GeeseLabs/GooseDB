@@ -210,7 +210,7 @@ impl ControlCatalog {
         directory: Option<&str>,
         writable: bool,
     ) -> exn::Result<TableRecord, ControlError> {
-        let sink_target = writable.then(|| goose_sql::SinkTableTarget {
+        let sink_target = (writable && directory.is_some()).then(|| goose_sql::SinkTableTarget {
             path: record.location.clone(),
             format: goose_ir::SinkFormat::Parquet,
             partition_by: record.partition_by.clone(),
@@ -382,7 +382,6 @@ impl ControlCatalog {
             &mut self.state.write(),
             name,
             location,
-            table,
             source,
             credentials,
         ))
@@ -392,7 +391,6 @@ impl ControlCatalog {
         state: &mut CatalogState,
         name: String,
         location: &str,
-        table: Option<&str>,
         source: goose_io::GooseTableSource,
         credentials: goose_io::credentials::StorageCredentials,
     ) -> TableRecord {
@@ -406,7 +404,7 @@ impl ControlCatalog {
         )
         .with_source_stats(&source);
         let mut options = source.write_options().to_sink_options();
-        options.goose_table = table.map(str::to_owned);
+        options.goose_table = Some(source.physical_table_name().to_owned());
         state.session.register_table_with_sink_target(
             &name,
             Arc::new(source),

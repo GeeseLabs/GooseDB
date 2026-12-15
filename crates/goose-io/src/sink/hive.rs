@@ -22,9 +22,19 @@ use goose_ir::parse_date32;
 use super::StagedDataFile;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::error::IoError;
+use crate::glob_hive::HIVE_DEFAULT_PARTITION;
 use crate::iceberg::writer::IcebergStagedFile;
 
-pub(super) const HIVE_NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
+pub(super) fn partition_column(schema: &Schema, name: &str) -> exn::Result<usize, IoError> {
+    if name.is_empty() || name.starts_with(['.', '_']) {
+        exn::bail!(IoError::invalid_sql(format!(
+            "PARTITION BY column '{name}' would create an empty or hidden Hive partition key"
+        )));
+    }
+    schema.index_of(name).ok_or_else(|| {
+        IoError::data_corruption(format!("PARTITION BY column '{name}' not found in schema")).into()
+    })
+}
 
 pub(super) fn scalar_to_partition_string(sv: &ScalarValue) -> Option<String> {
     match sv {
@@ -138,7 +148,7 @@ pub(super) fn parse_partition_string_to_scalar(
 }
 
 pub(super) fn escape_hive_partition_value(raw: &str) -> String {
-    if raw == HIVE_NULL_PARTITION {
+    if raw == HIVE_DEFAULT_PARTITION {
         // Keep the literal null-marker string distinct from a null partition.
         return format!("%5F{}", &raw[1..]);
     }
@@ -167,7 +177,7 @@ pub(super) fn format_hive_relative_path(
     for (col_name, val_opt) in partition_by.iter().zip(key.iter()) {
         let encoded_val = match val_opt {
             Some(v) => escape_hive_partition_value(v),
-            None => HIVE_NULL_PARTITION.to_string(),
+            None => HIVE_DEFAULT_PARTITION.to_string(),
         };
         let encoded_name = escape_hive_component(col_name);
         rel_parts.push(format!("{encoded_name}={encoded_val}"));

@@ -86,13 +86,75 @@ impl Route {
     }
 
     pub(super) async fn respond(self, req: &ParsedHttpRequest, ctrl: ControlPlane) -> HttpOut {
-        let timeout = request_timeout_ms(req, None);
+        let workspace = if matches!(self, Self::Functions(..))
+            || req.body.is_empty() && !req.query.contains_key("workspace")
+        {
+            None
+        } else {
+            let raw = req
+                .query
+                .get("workspace")
+                .map_or(req.body.as_slice(), String::as_bytes);
+            #[derive(serde::Deserialize)]
+            struct Envelope<'a> {
+                #[serde(borrow)]
+                workspace: &'a serde_json::value::RawValue,
+            }
+            let Ok(value) = serde_json::from_slice::<&serde_json::value::RawValue>(raw) else {
+                return HttpOut::error(&ControlError::invalid_sql("Invalid discovery workspace"));
+            };
+            let value = serde_json::from_slice::<Envelope>(raw).map_or(value, |e| e.workspace);
+            if matches!(value.get(), "null" | "{}") {
+                None
+            } else {
+                match crate::jobs::parse_remote_workspace(value) {
+                    Ok(spec) => Some(spec),
+                    Err(err) => return HttpOut::error(&err),
+                }
+            }
+        };
+        let limits = match &workspace {
+            Some(crate::jobs::RemoteWorkspace::V2(spec)) => {
+                goose_dataframe::context::workspace_limits(spec)
+            }
+            _ => Default::default(),
+        };
+        let timeout = request_timeout_ms(req, None)
+            .into_iter()
+            .chain(limits.timeout_ms)
+            .min();
         spawn_checked("Catalog inspection failed", move || {
             let _context = ctrl.global.enter();
             let _tenant = ctrl.enter_tenant();
             let _limits = ctrl.enter_inspection_limits(timeout);
             check_time()?;
-            let ctrl = ctrl.catalog_context();
+            let ctrl = if workspace.is_some() {
+                ctrl.session_overlay()
+            } else {
+                ctrl.catalog_context()
+            };
+            let budget = ScanByteBudget::tracked(
+                ScanByteBudget::current()
+                    .remaining()
+                    .into_iter()
+                    .chain(limits.max_scan_bytes)
+                    .min(),
+            );
+            budget
+                .set_read_limits(
+                    ctrl.query_read_limits(
+                        None,
+                        limits
+                            .max_inflight_reads
+                            .and_then(std::num::NonZeroU32::new),
+                    )?,
+                )
+                .map_err(ControlError::from_io)?;
+            let _scan = budget.enter();
+            if let Some(spec) = workspace {
+                spec.authorize(&ctrl)?;
+                spec.apply(&ctrl)?;
+            }
             let response = match self {
                 Self::Tables => tables(&ctrl),
                 Self::Functions(search, offset, limit) => functions(&search, offset, limit),
@@ -167,7 +229,7 @@ fn read_rows(
         fetch: Some(limit),
     };
     session
-        .execute_logical_plan(plan)
+        .execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(plan))
         .map(|(rows, _)| rows)
         .map_err(ControlError::from_dataframe)
 }
@@ -177,12 +239,49 @@ fn sample(
     table: &ResolvedCatalogTable,
     limit: usize,
 ) -> exn::Result<HttpOut, ControlError> {
-    let source = table
-        .source
-        .as_ref()
-        .ok_or_else(|| ControlError::table_not_found("Table unavailable"))?;
-    let batches = read_rows(ctrl, source, None, limit)?;
-    let (fields, rows, _, _) = crate::batches_to_json_rows(source.schema(), &batches, limit);
+    let (schema, batches) = if let Some(source) = &table.source {
+        (
+            source.schema().clone(),
+            read_rows(ctrl, source, None, limit)?,
+        )
+    } else {
+        let state = ctrl.catalog.read_state();
+        let name = &table.record.name;
+        let mut session = state.session.fork_for_discovery(None);
+        if let Some(bytes) = ctrl.principal.quota.max_memory_bytes {
+            session.clamp_memory_limit(usize::try_from(bytes).unwrap_or(usize::MAX));
+        }
+        let schema = session
+            .view_schema(name)
+            .ok_or_else(|| ControlError::table_not_found("Table unavailable"))?
+            .clone();
+        let mut plan = LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                name,
+                schema.clone(),
+            ))),
+            skip: 0,
+            fetch: Some(limit),
+        };
+        goose_sql::SchemaProvider::expand_views(
+            &session,
+            &mut plan,
+            &goose_sql::SqlBinder::new(&session),
+        )
+        .map_err(ControlError::from_sql)?;
+        let statement = goose_sql::SqlStatement::Query(plan);
+        ctrl.authorize_statement(&state, &statement)?;
+        drop(state);
+        let goose_sql::SqlStatement::Query(plan) = statement else {
+            unreachable!()
+        };
+        let _active = ctrl.cluster.begin_query();
+        let (batches, _) = session
+            .execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(plan))
+            .map_err(ControlError::from_dataframe)?;
+        (schema, batches)
+    };
+    let (fields, rows, _, _) = crate::batches_to_json_rows(&schema, &batches, limit);
     let columns: Vec<_> = fields.iter().map(|f| &f.name).collect();
     let types: Vec<_> = fields.iter().map(|f| &f.data_type).collect();
     Ok(HttpOut::json(

@@ -286,7 +286,7 @@ impl IcebergTableWriter {
             if let Some(catalog) = &catalog {
                 attempt_artifacts.keys.clear();
                 uploaded_data_artifacts.keys.clear();
-                if let Err(err) = catalog.publish(&attempt_id, meta_bytes) {
+                if let Err(err) = catalog.publish(&attempt_id, next_ver, meta_bytes) {
                     crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
                     return Err(err);
                 }

@@ -221,7 +221,7 @@ impl SessionContext {
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         let df = PlannedQuery { ctx: self, plan };
         let schema = df.schema();
-        let (batches, mut profile) = df.collect_with_profile()?;
+        let (batches, mut profile) = df.collect_with_profile(None)?;
         let (_, info) = self.commit_temp_sink(spec, schema, batches)?;
         let summary =
             goose_exec::sink_summary_to_batch(&info).map_err(DataFrameError::from_exec)?;

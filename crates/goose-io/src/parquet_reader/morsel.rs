@@ -589,6 +589,7 @@ impl NativeColumns<'_> {
         idx: usize,
         fetched: Option<ColumnChunkSlice>,
     ) -> exn::Result<ColumnReader, IoError> {
+        goose_parquet::decoder::fallback::charge_column(self.group, idx)?;
         match &mut self.input {
             ColumnInput::Local(_, open, prefetched, _) => {
                 if let Some(chunk) = fetched.or_else(|| {
@@ -1622,6 +1623,10 @@ fn read_parquet_morsel_fallback(
     stages: &[FilterStage],
     output: &mut BatchOutput<'_>,
 ) -> exn::Result<(), IoError> {
+    let mut open_column = |idx| {
+        goose_parquet::decoder::fallback::charge_column(rg_meta, idx)?;
+        open_column(idx)
+    };
     let out_col_count = proj_indices.len();
     let mut slots: Vec<ColSlot> = Vec::with_capacity(out_col_count + stages.len());
     for &col_idx in proj_indices {

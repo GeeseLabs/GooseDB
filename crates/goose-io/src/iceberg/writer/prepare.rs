@@ -28,13 +28,16 @@ use super::schema::evolve_overwrite_partition_spec;
 use super::schema::evolve_overwrite_schema;
 use super::schema::ir_schema_to_iceberg;
 use super::schema::validate_append_schema;
+use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::object_store::ObjectStore;
 
@@ -63,6 +66,19 @@ pub(super) struct PreparedCommitState {
     pub(super) prior_manifests: Vec<ManifestListEntry>,
     pub(super) prior_meta_log_entry: Option<(i64, String)>,
     pub(super) prior_totals: SnapshotTotals,
+}
+
+impl PreparedCommitState {
+    pub(super) fn next_row_id_after(&self, rows: i64) -> exn::Result<Option<i64>, IoError> {
+        if self.effective_format_version < 3 {
+            return Ok(None);
+        }
+        let first = self.metadata.next_row_id.unwrap_or(0);
+        let next = first
+            .checked_add(rows)
+            .ok_or_else(|| IoError::overflow("Iceberg row ID overflow"))?;
+        Ok(Some(next))
+    }
 }
 
 pub(super) fn new_empty_metadata(
@@ -193,6 +209,55 @@ fn read_prior_append_state(
     Ok((mlist, totals))
 }
 
+/// Run the overwrite preparation against the same revision a commit would use.
+/// Overwrites have no prior manifests to read and preparation publishes nothing.
+pub(crate) fn preflight_existing_overwrite(
+    location: &str,
+    credentials: &StorageCredentials,
+    schema: &Schema,
+    partition_by: &[String],
+    options: &SinkOptions,
+    expected_rows: u64,
+) -> exn::Result<bool, IoError> {
+    let remote = crate::is_remote_uri(location);
+    let existing = if let Some(target) = &options.iceberg_catalog {
+        crate::iceberg::directory_catalog::CatalogCommit::open(target, location, credentials)?
+            .existing()?
+    } else if remote {
+        let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
+        find_latest_metadata_location_in_store(&store, location)?
+    } else {
+        super::load_existing_metadata_version(&crate::local_path_from_location(location)?)?
+            .map(|(version, path, meta)| path_to_file_uri(&path).map(|uri| (version, uri, meta)))
+            .transpose()?
+    };
+    let Some((_, _, meta)) = &existing else {
+        return Ok(false);
+    };
+    crate::iceberg::metadata::validate_iceberg_write_options(
+        options,
+        schema,
+        Some(meta.write_data_format()?),
+    )?;
+    let state = prepare_commit_state(
+        existing,
+        None,
+        None,
+        Path::new(location),
+        location,
+        false,
+        schema,
+        partition_by,
+        IcebergCommitMode::Overwrite,
+        options,
+        super::current_timestamp_ms(),
+    )?;
+    let rows = i64::try_from(expected_rows)
+        .map_err(|_| IoError::overflow("Iceberg added row count overflow"))?;
+    state.next_row_id_after(rows)?;
+    Ok(true)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Unified commit state preparation takes explicit store/location and schema arguments"
@@ -212,7 +277,7 @@ pub(super) fn prepare_commit_state(
 ) -> exn::Result<PreparedCommitState, IoError> {
     let requested_format_version = options.effective_iceberg_format_version();
     let next_snapshot_id = allocate_snapshot_id(existing.as_ref().map(|(_, _, m)| m), retry_id)?;
-    let Some((prev_ver, prev_meta_uri, prev_meta)) = existing else {
+    let Some((version_floor, prev_meta_uri, prev_meta)) = existing else {
         let ice_schema = ir_schema_to_iceberg(schema, 0)?;
         let part_spec = Some(build_identity_partition_spec(schema, partition_by, 0)?);
         let mut metadata = new_empty_metadata(
@@ -264,7 +329,7 @@ pub(super) fn prepare_commit_state(
         .last_sequence_number
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Iceberg sequence number overflow"))?;
-    let next_ver = prev_ver
+    let next_ver = version_floor
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
     let parent_snap = prev_meta.current_snapshot_id.filter(|&id| id >= 0);

@@ -107,6 +107,7 @@ fn catalog_sink_keeps_the_pinned_base_in_the_worker_plan() {
         SinkFormat::Iceberg,
         SinkWriteMode::Append,
     );
+    spec.options.explicit_location = true;
     spec.options.iceberg_catalog = Some(goose_ir::plan::IcebergCatalogWrite {
         warehouse: "s3://bucket/lake".into(),
         namespace: vec!["sales".into()],

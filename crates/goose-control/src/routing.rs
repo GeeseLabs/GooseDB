@@ -260,7 +260,7 @@ impl ControlPlane {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
         let _limits = self.enter_inspection_limits(None);
-        let (control, state) = self.inspection_snapshot();
+        let (control, state) = self.inspection_snapshot()?;
         let session = &state.session;
         let PreparedStatement::Plan(p) = control.prepare_sql(sql, &state, PlanCapture::None)?
         else {
@@ -320,7 +320,7 @@ impl ControlPlane {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
         let _limits = self.enter_inspection_limits(None);
-        let (control, state) = self.inspection_snapshot();
+        let (control, state) = self.inspection_snapshot()?;
         let (logical_plan, optimized_plan, rbo_trace, est_bytes, routing, phys_plan) = {
             let session = &state.session;
             let PreparedStatement::Plan(PreparedSql {

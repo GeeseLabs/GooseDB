@@ -235,7 +235,11 @@ fn execute(
     let physical = PhysicalPlanner::new(ctx.config(), &catalog)
         .plan_for_workers(plan, workers)
         .unwrap();
-    let (batches, _) = ctx.execute_physical(&physical).map_err(|e| e.code)?;
+    let (batches, _) = ctx
+        .execute_physical(goose_dataframe::context::StatementPlan::standalone(
+            &physical,
+        ))
+        .map_err(|e| e.code)?;
     let mut rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap();
     rows.sort();
     Ok(rows)
@@ -272,7 +276,7 @@ fn four_workers_preserve_aliases_and_disconnected_multisets() {
             3,
         ),
     ] {
-        let original = ctx.query_logical_plan(sql).unwrap();
+        let original = (*ctx.query_logical_plan(sql).unwrap()).clone();
         let result = ctx
             .optimizer()
             .optimize_with_trace_and_stats(original.clone(), Some(&ctx))
@@ -321,16 +325,18 @@ fn only_root_residuals_can_follow_the_rebuilt_product() {
     // otherwise fold the alias projection or relocate the lower predicate.
     let optimizer = Optimizer::new();
     for lower in [true, false] {
-        let mut ab = ctx
+        let mut ab = (*ctx
             .query_logical_plan("SELECT bk AS y, ak AS x FROM a, b")
-            .unwrap();
-        let c = ctx
+            .unwrap())
+        .clone();
+        let c = (*ctx
             .query_logical_plan(if lower {
                 "SELECT ck FROM unmatched"
             } else {
                 "SELECT ck FROM c"
             })
-            .unwrap();
+            .unwrap())
+        .clone();
         let LogicalPlan::Project { input, .. } = &mut ab else {
             panic!()
         };
@@ -438,7 +444,9 @@ fn unbound_alias_and_sibling_keep_distinct_values() {
             .collect::<Vec<_>>(),
     ];
     assert_eq!(execute(&ctx, &root, 1).unwrap(), expected);
-    let optimized = ctx.optimize_logical(&root).unwrap();
+    let optimized = ctx
+        .optimize_logical(goose_dataframe::context::StatementPlan::standalone(&root))
+        .unwrap();
     assert_eq!(optimized.schema(), root.schema());
     assert_eq!(
         execute(&ctx, &optimized, 1).unwrap(),

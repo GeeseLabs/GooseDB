@@ -73,7 +73,7 @@ fn qualify_reuses_the_projected_window_and_pushes_partition_limit() {
         .unwrap();
     let mut windows = Vec::new();
     let optimized = df.optimized_plan().unwrap();
-    let mut pending = vec![&optimized];
+    let mut pending = vec![&*optimized];
     while let Some(plan) = pending.pop() {
         if let LogicalPlan::Window {
             window_exprs,
@@ -133,7 +133,7 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
         schema: Schema::new(vec![Field::new("result", DataType::Int64, true)]),
     };
     let actual = ctx
-        .execute_logical_plan(plan)
+        .execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(plan))
         .map(|(batches, _)| batches)
         .unwrap();
     let mut vals = actual
@@ -156,7 +156,7 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
         schema: Schema::new(vec![Field::new("v", DataType::Int64, true)]),
     };
     assert!(
-        ctx.execute_logical_plan(invalid)
+        ctx.execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(invalid))
             .map(|(batches, _)| batches)
             .unwrap_err()
             .message
@@ -650,7 +650,7 @@ fn repeated_scan_ctes_reach_each_consumer_and_keep_complex_definitions_shared() 
                WHERE a.n < b.n ORDER BY a.n, b.n";
     let plan = ctx.fixture_query(sql).unwrap().optimized_plan().unwrap();
     assert!(
-        !matches!(plan, LogicalPlan::WithCtes { .. }),
+        !matches!(*plan, LogicalPlan::WithCtes { .. }),
         "{}",
         plan.display_tree()
     );
@@ -665,7 +665,7 @@ fn repeated_scan_ctes_reach_each_consumer_and_keep_complex_definitions_shared() 
         .unwrap()
         .optimized_plan()
         .unwrap();
-    assert!(matches!(shared, LogicalPlan::WithCtes { .. }));
+    assert!(matches!(*shared, LogicalPlan::WithCtes { .. }));
     assert_eq!(
         collect_formatted(&ctx, &forced),
         collect_formatted(&ctx, sql)
@@ -679,7 +679,7 @@ fn repeated_scan_ctes_reach_each_consumer_and_keep_complex_definitions_shared() 
         let sql = format!("WITH c AS ({definition}) SELECT n FROM c UNION ALL SELECT n FROM c");
         let plan = ctx.fixture_query(&sql).unwrap().optimized_plan().unwrap();
         assert!(
-            matches!(plan, LogicalPlan::WithCtes { .. }),
+            matches!(*plan, LogicalPlan::WithCtes { .. }),
             "{}",
             plan.display_tree()
         );
@@ -1293,7 +1293,7 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
         .optimized_plan()
         .unwrap();
     assert!(
-        matches!(&u3, LogicalPlan::Union { inputs, all: true, .. } if inputs.len() == 3),
+        matches!(&*u3, LogicalPlan::Union { inputs, all: true, .. } if inputs.len() == 3),
         "expected 3-way flattened Union, got:\n{}",
         u3.display_tree()
     );
@@ -1709,14 +1709,15 @@ fn every_applied_rewrite_preserves_typed_rows_and_proven_bounds() {
                 }
             }
         };
-        let optimized =
+        let optimized = plan.try_map_plan(|plan| {
             ctx.optimizer()
-                .optimize_with_observer(plan.clone(), None, |_, rule, changed, p| {
+                .optimize_with_observer(plan, None, |_, rule, changed, p| {
                     if changed {
                         rules_seen.insert(rule);
                         check(rule, p);
                     }
-                });
+                })
+        });
         match optimized {
             Ok(p) => check("final", &p),
             Err(e) => assert_eq!(expected.unwrap_err(), e.code(), "{sql}"),

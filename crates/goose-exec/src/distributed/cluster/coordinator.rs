@@ -738,14 +738,12 @@ impl Coordinator {
                 stages.shuffle_used = shuffle_used.clone();
                 stages.parent_cancelled = cancel.as_deref();
 
-                let credit_server = if goose_vector::ScanByteBudget::current()
-                    .remaining()
-                    .is_some()
-                {
-                    self.register_credit_job(job_id, worker_addrs)?
-                } else {
-                    None
-                };
+                let credit_server =
+                    if goose_vector::ScanByteBudget::current().requires_scan_credit() {
+                        self.register_credit_job(job_id, worker_addrs)?
+                    } else {
+                        None
+                    };
                 let open_job_t0 = Instant::now();
                 let start = run_workers(
                     &stages.failure,

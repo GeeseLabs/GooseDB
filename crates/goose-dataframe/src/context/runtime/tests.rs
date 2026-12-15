@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::sql_fixture::SqlFixture;
 
@@ -376,33 +379,30 @@ fn optimizes_local_iceberg_data_from_sql() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[derive(Debug, Default)]
+struct CountingDriver(AtomicUsize);
+impl goose_io::FormatDriver for CountingDriver {
+    fn name(&self) -> &str {
+        "counting"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["counting"]
+    }
+    fn open_table(
+        &self,
+        ctx: &goose_io::FormatOpenContext<'_>,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(goose_io::MemoryTableSource::new(
+            ctx.name,
+            Schema::new(vec![]),
+            vec![],
+        )))
+    }
+}
+
 #[test]
 fn remote_directory_reuses_the_qualified_source_only_within_one_lookup() {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    #[derive(Debug, Default)]
-    struct CountingDriver(AtomicUsize);
-    impl goose_io::FormatDriver for CountingDriver {
-        fn name(&self) -> &str {
-            "counting"
-        }
-        fn extensions(&self) -> &[&str] {
-            &["counting"]
-        }
-        fn open_table(
-            &self,
-            ctx: &goose_io::FormatOpenContext<'_>,
-        ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(Arc::new(goose_io::MemoryTableSource::new(
-                ctx.name,
-                Schema::new(vec![]),
-                vec![],
-            )))
-        }
-    }
-
     let mut session = SessionContext::new();
     let driver = Arc::new(CountingDriver::default());
     session.register_format_driver(driver.clone()).unwrap();
@@ -423,4 +423,164 @@ fn remote_directory_reuses_the_qualified_source_only_within_one_lookup() {
         assert_eq!(table.location, "s3://example/root/ns/event.counting");
         assert_eq!(table.source.name(), "archive.ns.event.counting");
     }
+}
+
+#[test]
+fn workspace_v2_credentials_defaults_and_mount_authority() {
+    use goose_io::workspace_v2::TrustPosture;
+    use goose_io::workspace_v2::WorkspaceFormat;
+    use goose_io::workspace_v2::parse_str;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key");
+    std::fs::write(&path, "fixture-secret\n").unwrap();
+    let host = goose_ir::GlobalContext::builder_from_host()
+        .env("WORKSPACE_KEY", "fixture-id")
+        .build();
+    let mut ctx = SessionContext::new().with_global_context(host);
+    let source = format!(
+        r#"
+version: 2
+defaults: {{use: demo, stage_execution_mode: batch, timezone: UTC, read_only: true}}
+auth:
+  store: {{type: s3, access_key_id: {{env: WORKSPACE_KEY}}, secret_access_key: {{file: '{}'}}, scope: 's3://bucket/root'}}
+  api: {{type: bearer, token: {{literal: fixture-token}}}}
+catalogs:
+  store: {{type: directory, uri: 's3://bucket/root', auth: store}}
+  lake: {{type: iceberg_rest, uri: 'https://lake.example', prefix: ref, auth: api}}
+  demo: {{type: sample, dataset: tpch, sf: 0.01, seed: 24}}
+"#,
+        path.display()
+    );
+    let spec = parse_str(&source, WorkspaceFormat::Yaml).unwrap();
+    ctx.apply_workspace_v2(&spec, TrustPosture::TrustedHost)
+        .unwrap();
+    let runtime = ctx.runtime_context();
+    assert_eq!(runtime.database(), Some("demo"));
+    assert_eq!(runtime.setting("timezone"), Some("UTC"));
+    assert_eq!(
+        ctx.config().stage_execution_mode,
+        goose_ir::StageExecutionMode::Batch
+    );
+    assert_eq!(
+        runtime.mounts().get("demo").unwrap().sample().unwrap().seed,
+        24
+    );
+    let store = runtime.mounts().get("store").unwrap();
+    let creds = ctx.mount_credentials(store, "s3://bucket/root/x").unwrap();
+    assert!(!creds.is_empty());
+    assert!(ctx.mount_credentials(store, "s3://bucket/other").is_err());
+    let lake = runtime.mounts().get("lake").unwrap();
+    assert_eq!(lake.prefix.as_deref(), Some("ref"));
+    lake.rest_client(runtime.secrets()).unwrap();
+    assert!(!format!("{runtime:?}").contains("fixture-"));
+    assert!(
+        ctx.execute_etl_sql("create temp table t as select 1")
+            .is_err()
+    );
+    let mut restricted = ctx.fork().with_restricted_runtime(true);
+    assert!(
+        restricted
+            .apply_workspace_v2(&spec, TrustPosture::TrustedHost)
+            .is_err()
+    );
+}
+
+#[test]
+fn workspace_v2_query_budgets_intersect_the_host_and_ambient_limits() {
+    use goose_io::workspace_v2::TrustPosture;
+    use goose_io::workspace_v2::WorkspaceFormat;
+    use goose_io::workspace_v2::parse_str;
+    use goose_vector::ScanByteBudget;
+    let mut ctx = SessionContext::new();
+    ctx.config.scan_byte_budget = ScanByteBudget::tracked(Some(100));
+    ctx.config
+        .scan_byte_budget
+        .set_read_limits(goose_vector::ReadLimits {
+            max_inflight: std::num::NonZeroU32::new(4),
+            ..Default::default()
+        })
+        .unwrap();
+    for (requested, expected) in [(200, 100), (50, 50)] {
+        let spec = parse_str(
+            &format!("version: 2\nlimits: {{max_scan_bytes: {requested}, max_inflight_reads: 8}}"),
+            WorkspaceFormat::Yaml,
+        )
+        .unwrap();
+        ctx.apply_workspace_v2(&spec, TrustPosture::TrustedHost)
+            .unwrap();
+        let limits = ctx.runtime_context().workspace_limits();
+        let budget = ctx.workspace_budget(&limits, None, None).unwrap();
+        assert_eq!(budget.remaining(), Some(expected));
+        assert_eq!(budget.read_limits().unwrap().max_inflight.unwrap().get(), 4);
+        let _scope = ScanByteBudget::tracked(Some(10)).enter();
+        assert_eq!(
+            ctx.workspace_budget(&limits, None, None)
+                .unwrap()
+                .remaining(),
+            Some(10)
+        );
+    }
+}
+
+#[test]
+fn workspace_scopes_charge_the_ambient_ledger_and_remote_reader() {
+    use goose_vector::ScanByteBudget;
+
+    let remote = Arc::new(AtomicUsize::new(0));
+    let bytes = remote.clone();
+    let ambient = ScanByteBudget::tracked(Some(100)).with_remote_charge(Some(Arc::new(move |n| {
+        bytes.fetch_add(n, Ordering::Relaxed);
+        Ok(())
+    })));
+    let _caller = ambient.enter();
+    let ctx = SessionContext::new();
+    let limits = goose_io::workspace_v2::WorkspaceLimits {
+        max_scan_bytes: Some(60),
+        ..Default::default()
+    };
+    for (cap, remaining) in [(60, 40), (40, 0)] {
+        let child = ctx.workspace_budget(&limits, None, None).unwrap();
+        let _scope = child.enter();
+        assert_eq!(child.remaining(), Some(cap));
+        assert_eq!(ambient.remaining(), Some(cap + remaining));
+        ScanByteBudget::current().charge(cap as usize).unwrap();
+        assert_eq!(child.remaining(), Some(0));
+        assert!(child.charge(1).is_err());
+        assert_eq!(ambient.remaining(), Some(remaining));
+        assert_eq!(remote.load(Ordering::Relaxed), (100 - remaining) as usize);
+    }
+}
+
+#[test]
+fn external_storage_protects_equivalent_remote_keys_and_directory_prefixes() {
+    use goose_io::workspace_v2::TrustPosture;
+    use goose_io::workspace_v2::WorkspaceFormat;
+    use goose_io::workspace_v2::parse_str;
+
+    let mut session = SessionContext::new();
+    session
+        .register_format_driver(Arc::new(CountingDriver::default()))
+        .unwrap();
+    let workspace = parse_str(
+        "version: 2\ntables: {saved: {uri: 's3://corp/data/region.counting'}}",
+        WorkspaceFormat::Yaml,
+    )
+    .unwrap();
+    session
+        .apply_workspace_v2(&workspace, TrustPosture::TrustedHost)
+        .unwrap();
+    for target in [
+        "s3a://corp/data/region.counting",
+        "s3://corp/d%61ta",
+        "s3://corp/data/region.counting/part.parquet",
+    ] {
+        let error = session.validate_write_location(target).unwrap_err();
+        assert!(
+            error.message.contains("Workspace relation is read-only"),
+            "{error}"
+        );
+    }
+    session
+        .validate_write_location("s3://corp/data/region.counting-more")
+        .unwrap();
 }

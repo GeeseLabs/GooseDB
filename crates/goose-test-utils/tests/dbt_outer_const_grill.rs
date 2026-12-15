@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
+use goose_dataframe::context::StatementPlan;
 use goose_exec::PhysicalPlanner;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -64,16 +65,17 @@ fn fixture() -> SessionContext {
     ctx
 }
 
-fn execute(ctx: &SessionContext, plan: &LogicalPlan) -> Vec<Vec<ScalarValue>> {
+fn execute(ctx: &SessionContext, plan: &StatementPlan<LogicalPlan>) -> Vec<Vec<ScalarValue>> {
     let catalog = ctx.effective_catalog();
-    let physical = PhysicalPlanner::new(ctx.config(), &catalog)
-        .plan(plan)
+    let physical = plan
+        .clone()
+        .try_map_plan(|logical| PhysicalPlanner::new(ctx.config(), &catalog).plan(&logical))
         .unwrap();
     let (batches, _) = ctx.execute_physical(&physical).unwrap();
     concat_batches_to_rows(Arc::new(plan.schema()), &batches).unwrap()
 }
 
-fn check(ctx: &SessionContext, sql: &str) -> (LogicalPlan, Vec<Vec<ScalarValue>>) {
+fn check(ctx: &SessionContext, sql: &str) -> (StatementPlan<LogicalPlan>, Vec<Vec<ScalarValue>>) {
     let bound = ctx.query_logical_plan(sql).unwrap();
     let optimized = ctx.optimize_logical(&bound).unwrap();
     let rows = execute(ctx, &optimized);
@@ -237,7 +239,9 @@ fn ten_left_joins_strengthen_in_one_pass() {
     sql.push_str(" WHERE t10.status='active' ORDER BY t0.id");
     let bound = ctx.query_logical_plan(&sql).unwrap();
     assert_eq!(joins(&bound), [JoinType::Left; 10]);
-    let (once, _) = JoinReductions.optimize(bound).unwrap();
+    let once = bound
+        .try_map_plan(|plan| JoinReductions.optimize(plan).map(|(plan, _)| plan))
+        .unwrap();
     assert_eq!(
         joins(&once),
         [JoinType::Inner; 10],
@@ -376,7 +380,9 @@ fn filters_strengthen_left_right_and_full_joins() {
             "SELECT w.id AS k, i.id AS j FROM web w {kind} JOIN ios i ON w.id=i.id WHERE {predicate} ORDER BY k, j"
         );
         let bound = ctx.query_logical_plan(&sql).unwrap();
-        let (once, _) = JoinReductions.optimize(bound).unwrap();
+        let once = bound
+            .try_map_plan(|plan| JoinReductions.optimize(plan).map(|(plan, _)| plan))
+            .unwrap();
         assert_eq!(joins(&once), [expected], "{}", once.display_tree());
         check(&ctx, &sql);
     }

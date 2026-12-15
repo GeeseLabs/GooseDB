@@ -25,6 +25,7 @@ use super::WorkspaceSpec;
 use crate::IoError;
 use crate::LocalPathPolicy;
 use crate::LocationPolicy;
+use crate::mounts::MountRegistry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustPosture {
@@ -223,6 +224,33 @@ fn check_uri(uri: &str, read_only: bool, posture: &TrustPosture) -> exn::Result<
 impl WorkspaceSpec {
     /// Validate the active workspace without fetching credentials or contacting endpoints.
     pub fn validate(&self, posture: TrustPosture) -> exn::Result<Vec<LintWarning>, IoError> {
+        self.validate_with_mounts(posture, None)
+    }
+
+    /// Validate against the operator mounts available to the applying session.
+    pub fn validate_with_mounts(
+        &self,
+        posture: TrustPosture,
+        baseline: Option<&MountRegistry>,
+    ) -> exn::Result<Vec<LintWarning>, IoError> {
+        let isolated = matches!(posture, TrustPosture::UntrustedProject { .. });
+        let warnings = self.validate_resources(posture)?;
+        if let Some(selected) = &self.defaults.database {
+            let (db, _) = selected.split_once('.').unwrap_or((selected, ""));
+            let empty = MountRegistry::default();
+            let mounts = baseline.filter(|_| !isolated).unwrap_or(&empty);
+            if !self.catalogs.contains_key(db) && mounts.resolve(db).is_none() {
+                exn::bail!(IoError::table_not_found("Database is not mounted"));
+            }
+        }
+        Ok(warnings)
+    }
+
+    /// Check resource declarations before a remote request has a session baseline.
+    pub fn validate_resources(
+        &self,
+        posture: TrustPosture,
+    ) -> exn::Result<Vec<LintWarning>, IoError> {
         if self.version != 2 {
             exn::bail!(IoError::invalid_sql("Expected Goosefile version 2"));
         }
@@ -242,6 +270,14 @@ impl WorkspaceSpec {
             .any(|name| name.trim().is_empty())
         {
             exn::bail!(IoError::invalid_sql("Empty workspace name"));
+        }
+        if self
+            .defaults
+            .timezone
+            .as_ref()
+            .is_some_and(|zone| zone.trim().is_empty())
+        {
+            exn::bail!(IoError::invalid_sql("Empty workspace timezone"));
         }
         if let Some(mode) = &self.defaults.stage_execution_mode {
             mode.parse::<goose_ir::StageExecutionMode>()

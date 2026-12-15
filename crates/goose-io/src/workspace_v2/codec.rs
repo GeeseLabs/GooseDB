@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use goose_ir::GlobalContext;
@@ -246,8 +247,93 @@ fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value, IoError> {
     Ok(value)
 }
 
+// On failure, replay the typed decoder over borrowed maps. Record only the
+// keys whose values failed, never input scalars or decoder snippets.
+struct TracedValue<'a> {
+    value: &'a Value,
+    key: &'a str,
+    path: &'a RefCell<Vec<&'a str>>,
+}
+
+impl<'de> de::IntoDeserializer<'de, serde_json::Error> for TracedValue<'de> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> Deserializer<'de> for TracedValue<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Object(map) => {
+                let entries = map.iter().map(|(key, value)| {
+                    (
+                        key.as_str(),
+                        TracedValue {
+                            value,
+                            key,
+                            path: self.path,
+                        },
+                    )
+                });
+                de::value::MapDeserializer::new(entries).deserialize_any(visitor)
+            }
+            other => other.deserialize_any(visitor),
+        };
+        result.inspect_err(|_| {
+            if !self.key.is_empty() {
+                self.path.borrow_mut().push(self.key);
+            }
+        })
+    }
+
+    fn deserialize_option<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if self.value.is_null() {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_enum<V: de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.value
+            .deserialize_enum(name, variants, visitor)
+            .inspect_err(|_| self.path.borrow_mut().push(self.key))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map
+        struct identifier ignored_any
+    }
+}
+
 pub(super) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> exn::Result<T, IoError> {
-    serde_json::from_value(value).map_err(|error| {
+    decode_at(value, &[])
+}
+
+pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
+    value: Value,
+    prefix: &[&str],
+) -> exn::Result<T, IoError> {
+    T::deserialize(&value).map_err(|error| {
+        let path = RefCell::new(Vec::new());
+        let _ = T::deserialize(TracedValue {
+            value: &value,
+            key: "",
+            path: &path,
+        });
+        let mut path = path.take();
+        path.extend(prefix.iter().rev().copied());
+        path.reverse();
         let message = error.to_string();
         let reason = if message.starts_with("unknown field")
             || message.starts_with("missing field")
@@ -258,7 +344,17 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> exn::Resul
         } else {
             "invalid field type or variant"
         };
-        IoError::invalid_sql(format!("Invalid Goosefile v2: {reason}")).into()
+        if message.starts_with("missing field")
+            && let Some(field) = message.split('`').nth(1)
+        {
+            path.push(field);
+        }
+        let location = if path.is_empty() {
+            String::new()
+        } else {
+            format!(" at {}", path.join("."))
+        };
+        IoError::invalid_sql(format!("Invalid Goosefile v2{location}: {reason}")).into()
     })
 }
 

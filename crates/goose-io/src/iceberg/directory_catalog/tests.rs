@@ -47,6 +47,33 @@ fn revision_file(first: &Path, label: &str) -> String {
 }
 
 #[test]
+fn only_the_winning_catalog_revision_is_discoverable_by_location() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = create(temp.path(), "orders");
+    let root = temp.path().join("orders");
+    let location = root.to_str().unwrap();
+    let credentials = StorageCredentials::default();
+    let catalog =
+        DirectoryCatalog::open(temp.path().to_str().unwrap(), credentials.clone()).unwrap();
+    let id = name("orders");
+    catalog.register(id.clone(), location).unwrap();
+    let prepare = || {
+        let target = catalog.bind_write(&id, location, true).unwrap();
+        CatalogCommit::open(&target, location, &credentials).unwrap()
+    };
+    let bytes = std::fs::read(first).unwrap();
+    let stale = prepare();
+    let winner = prepare().publish("winner", 2, bytes.clone()).unwrap();
+    let error = stale.publish("loser", 2, bytes.clone()).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+    assert_eq!(catalog.store.discover_metadata(location).unwrap().0, winner);
+    let next = prepare().publish("next", 3, bytes).unwrap();
+    let delayed = Path::new(&winner).file_name().unwrap().to_str().unwrap();
+    catalog.store.publish_hint(location, delayed, 2).unwrap();
+    assert_eq!(catalog.store.discover_metadata(location).unwrap().0, next);
+}
+
+#[test]
 fn revisions_are_pinned_per_table_and_recover_after_later_commits() {
     let temp = tempfile::tempdir().unwrap();
     let open = || {
@@ -349,6 +376,8 @@ async fn object_store_publishes_one_winner_per_generation() {
         let (_, head) = open().lookup(&created).unwrap().unwrap();
         let current = open().store.metadata(&head.metadata_location).unwrap();
         assert_eq!(current.current_snapshot_id, Some(first.snapshot_id));
+        let (physical, _) = open().store.discover_metadata(&location).unwrap();
+        assert_eq!(physical, head.metadata_location);
         let meta = |id: &str| format!("{root}/events/metadata/{id}.metadata.json");
         let cat = open();
         let id = name("events");

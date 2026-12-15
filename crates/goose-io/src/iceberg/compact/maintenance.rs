@@ -341,33 +341,7 @@ pub fn remove_orphan_files(
         ))
     })?;
 
-    let mut live_files = collect_snapshot_referenced_files(
-        table_dir,
-        &metadata.location,
-        &metadata.snapshots,
-        false,
-    )?;
-    let active_meta_canon = active_meta_path.canonicalize().map_err(|e| {
-        IoError::data_corruption(format!(
-            "Failed to canonicalize active metadata {}: {e}",
-            active_meta_path.display()
-        ))
-    })?;
-    live_files.insert(active_meta_canon);
-    let hint = table_dir.join("metadata/version-hint.text");
-    match hint.canonicalize() {
-        Ok(p) => {
-            live_files.insert(p);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(exn::Exn::new(IoError::internal(format!(
-                "Failed to canonicalize version hint {}: {e}",
-                hint.display()
-            ))));
-        }
-    }
-    protect_local_metadata_files(table_dir, &metadata, &mut live_files)?;
+    let live_files = local_live_files(table_dir, &active_meta_path, &metadata)?;
 
     let mut disk_files = Vec::new();
     for sub in ["data", "metadata"] {
@@ -470,18 +444,7 @@ pub fn remove_orphan_files_location(
         unreachable!();
     };
 
-    let referenced_keys = |head: &super::LoadedTable| -> exn::Result<_, IoError> {
-        let metadata = &head.metadata;
-        let mut keys =
-            collect_remote_snapshot_keys(obj_store, &metadata.location, &metadata.snapshots)?;
-        keys.insert(crate::canonicalize_remote_uri(&head.prev_meta_uri)?);
-        keys.insert(crate::canonicalize_remote_uri(&child_uri(
-            &metadata.location,
-            "metadata/version-hint.text",
-        ))?);
-        protect_remote_metadata_files(metadata, &mut keys)?;
-        Ok(keys)
-    };
+    let referenced_keys = |head: &super::LoadedTable| remote_live_files(obj_store, head);
     let mut live_keys = referenced_keys(&head)?;
     // Staged files are invisible to the head. Writers taking longer than the retention window
     // need a longer cutoff to protect their earliest uploads until commit.
@@ -637,6 +600,86 @@ fn retained_snapshot_ids(
     }
 
     Ok(keep_ids)
+}
+
+fn local_live_files(
+    table_dir: &Path,
+    active_meta_path: &Path,
+    metadata: &IcebergTableMetadata,
+) -> exn::Result<HashSet<PathBuf>, IoError> {
+    let mut live_files = collect_snapshot_referenced_files(
+        table_dir,
+        &metadata.location,
+        &metadata.snapshots,
+        false,
+    )?;
+    let active_meta_canon = active_meta_path.canonicalize().map_err(|e| {
+        IoError::data_corruption(format!(
+            "Failed to canonicalize active metadata {}: {e}",
+            active_meta_path.display()
+        ))
+    })?;
+    live_files.insert(active_meta_canon);
+    let hint = table_dir.join("metadata/version-hint.text");
+    match hint.canonicalize() {
+        Ok(p) => {
+            live_files.insert(p);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(exn::Exn::new(IoError::internal(format!(
+                "Failed to canonicalize version hint {}: {e}",
+                hint.display()
+            ))));
+        }
+    }
+    protect_local_metadata_files(table_dir, metadata, &mut live_files)?;
+
+    Ok(live_files)
+}
+
+fn remote_live_files(
+    obj_store: &Arc<dyn ObjectStore>,
+    head: &super::LoadedTable,
+) -> exn::Result<HashSet<String>, IoError> {
+    let metadata = &head.metadata;
+    let mut keys =
+        collect_remote_snapshot_keys(obj_store, &metadata.location, &metadata.snapshots)?;
+    keys.insert(crate::canonicalize_remote_uri(&head.prev_meta_uri)?);
+    keys.insert(crate::canonicalize_remote_uri(&child_uri(
+        &metadata.location,
+        "metadata/version-hint.text",
+    ))?);
+    protect_remote_metadata_files(metadata, &mut keys)?;
+    Ok(keys)
+}
+
+/// Only files reachable from this table's metadata can belong to a directory purge.
+pub(crate) fn purge_files(
+    location: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<HashSet<String>, IoError> {
+    let backend = CompactBackend::from_location(location, credentials)?;
+    let head = backend.load_metadata("No Iceberg table found")?;
+    if !crate::same_storage_location(location, &head.metadata.location) {
+        exn::bail!(IoError::invalid_sql(
+            "Iceberg metadata points at a different table root"
+        ));
+    }
+    match backend {
+        CompactBackend::Remote { obj_store, .. } => remote_live_files(&obj_store, &head),
+        CompactBackend::Local(root) => {
+            let active = local_path_from_location(&head.prev_meta_uri)?;
+            local_live_files(&root, &active, &head.metadata)?
+                .into_iter()
+                .map(|path| {
+                    path.to_str()
+                        .map(|s| s.replace(std::path::MAIN_SEPARATOR, "/"))
+                        .ok_or_else(|| IoError::invalid_sql("Invalid Iceberg file path").into())
+                })
+                .collect()
+        }
+    }
 }
 
 fn protect_local_metadata_files(

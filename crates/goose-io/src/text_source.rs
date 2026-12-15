@@ -1043,8 +1043,13 @@ impl TextTableSource {
             }
             match self.format {
                 TextFormat::Csv | TextFormat::Tsv => {
-                    let stripes = self.resolve_csv_stripes(entry, stripe_bytes)?;
+                    let mut stripes = self.resolve_csv_stripes(entry, stripe_bytes)?;
                     let file_len = resolve_file_len(entry, self.store.as_ref())?;
+                    // Stripe zero owns the skipped prefix even when there are no
+                    // data records. Keep that debit on the worker doing the scan.
+                    if file_len != 0 && stripes.is_empty() {
+                        stripes.push((file_len, file_len));
+                    }
                     stats.total_row_groups += stripes.len();
                     stats.bytes_scanned += file_len;
                     if file_len == 0 {
@@ -1426,12 +1431,16 @@ impl TableSource for TextTableSource {
             let input: Box<dyn Read + Send> = if let Some(bytes) = &self.stdin {
                 Box::new(Cursor::new(bytes.clone()))
             } else {
-                let file = open_text_file(&tm.file_key, self.store.as_ref(), tm.file_len)?;
-                if tm.compression == TextCompression::None && !is_remote_uri(&tm.file_key) {
-                    crate::text_stream::metered_reader(file)
-                } else {
-                    file
-                }
+                open_text_file(&tm.file_key, self.store.as_ref(), tm.file_len)?
+            };
+            // Remote reads charge ranges and compressed streams charge decoded
+            // bytes. Local files and stdin replay charge the executing scan here.
+            let input = if tm.compression == TextCompression::None
+                && (self.stdin.is_some() || !is_remote_uri(&tm.file_key))
+            {
+                crate::text_stream::metered_reader(input)
+            } else {
+                input
             };
             let csv = (tm.format != TextFormat::Jsonl).then_some((
                 delim,
@@ -1495,6 +1504,15 @@ impl TableSource for TextTableSource {
             let raw = if let Some(bytes) = &tm.buffered_text {
                 bytes.as_ref()
             } else {
+                // Deferred stripes are charged while filling buffered_text. Fixed
+                // stripes own disjoint ranges, including the header on stripe zero.
+                let start = if tm.stripe_idx == 0 { 0 } else { tm.byte_start };
+                let bytes = usize::try_from(tm.byte_end.saturating_sub(start))
+                    .map_err(|_| IoError::overflow("CSV stripe exceeds address space"))?;
+                goose_vector::ScanByteBudget::current().charge(bytes)?;
+                if tm.byte_start == tm.byte_end {
+                    return Ok(());
+                }
                 loaded = read_byte_range(
                     &tm.file_key,
                     self.store.as_ref(),

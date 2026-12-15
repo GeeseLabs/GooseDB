@@ -499,7 +499,7 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
             schema: Schema::new(vec![field]),
         };
         let actual = ctx
-            .execute_logical_plan(plan)
+            .execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(plan))
             .map(|(batches, _)| batches)
             .unwrap();
         let rows = actual
@@ -875,11 +875,10 @@ fn optimizer_reductions_keep_bags_nulls_and_scalar_errors_on_two_workers() {
         .optimized_plan()
         .unwrap();
     assert_eq!(
-        local
-            .optimizer()
-            .optimize_with_stats(cte.clone(), Some(&local))
+        *cte.clone()
+            .try_map_plan(|logical| local.optimizer().optimize_with_stats(logical, Some(&local)))
             .unwrap(),
-        cte
+        *cte
     );
     let explain = |i: usize| local.fixture_query(queries[i]).unwrap().explain().unwrap();
     assert!(explain(2).contains("Join (LeftAnti)"));
@@ -904,11 +903,11 @@ fn optimizer_reductions_keep_bags_nulls_and_scalar_errors_on_two_workers() {
         .optimized_plan()
         .unwrap();
     assert_eq!(
-        local
-            .optimizer()
-            .optimize_with_stats(plan.clone(), Some(&local))
+        *plan
+            .clone()
+            .try_map_plan(|logical| local.optimizer().optimize_with_stats(logical, Some(&local)))
             .unwrap(),
-        plan
+        *plan
     );
     assert!(plan.display_tree().contains("projection=[fk]"));
     let dims = "SELECT group_a,group_b,SUM(fv) FROM (SELECT x.dv+0.01 AS group_a,y.d_date AS group_b,f.fv FROM f JOIN d x ON f.fk=x.dk JOIN d y ON f.fk=y.dk) q GROUP BY group_a,group_b";
@@ -1489,7 +1488,7 @@ fn shared_distributed_sink_keeps_its_root_and_writes_all_shards() {
     );
     let frame = ctx.fixture_query(&copy).unwrap();
     assert!(matches!(
-        frame.optimized_plan().unwrap(),
+        *frame.optimized_plan().unwrap(),
         goose_ir::LogicalPlan::Sink { .. }
     ));
     frame.collect().unwrap();

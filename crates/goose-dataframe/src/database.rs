@@ -255,7 +255,8 @@ impl Database {
 
     /// Builds an embedded database from an engine catalog and execution configuration.
     #[doc(hidden)]
-    pub fn from_context(ctx: SessionContext) -> Arc<Self> {
+    pub fn from_context(mut ctx: SessionContext) -> Arc<Self> {
+        ctx.flush_pending_tables();
         let global = ctx.global_context().clone();
         Arc::new(Self {
             baseline: Mutex::new(ctx),
@@ -285,7 +286,6 @@ impl Database {
             );
         }
         let state = Arc::new(QueryState::default());
-        ctx.cancel_flag = Some(state.cancel.clone());
         Ok(Session {
             db: self.clone(),
             table_budget: TableBudget::new(&ctx),
@@ -471,6 +471,24 @@ impl Session {
         self.ctx.lock().set_stdin_available(available);
     }
 
+    pub fn workspace_digest(&self) -> Option<String> {
+        self.ctx.lock().workspace_digest().map(str::to_owned)
+    }
+
+    pub fn apply_workspace_v2(
+        &self,
+        spec: &goose_io::workspace_v2::WorkspaceSpec,
+        posture: goose_io::workspace_v2::TrustPosture,
+    ) -> exn::Result<(), DataFrameError> {
+        let mut ctx = self.ctx.lock();
+        let _global = self.db.global.enter();
+        let _tenant = ctx.tenant().enter();
+        let shared = self.db.baseline.lock();
+        ctx.apply_workspace_v2_with_catalog(spec, posture, Some(&shared))?;
+        self.table_budget.publish(&ctx);
+        Ok(())
+    }
+
     pub fn apply_workspace(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
         let mut ctx = self.ctx.lock();
         let _global = self.db.global.enter();
@@ -581,39 +599,42 @@ impl Session {
         }
         // Progress, cancellation and the producer belong to one query generation.
         // Releasing an older handle therefore cannot cancel its successor.
-        let state = Arc::new(QueryState::default());
+        let _scope = ctx.enter_context();
+        let limits = ctx.runtime_context().workspace_limits();
+        let _host = ctx.config.query_deadline.enter();
+        let _deadline = goose_vector::QueryDeadline::after_ms(limits.timeout_ms).enter();
+        let mut state = QueryState::default();
+        state.scans = ctx.workspace_budget(&limits, Some(state.cancel.clone()), None)?;
+        let state = Arc::new(state);
         if prior.len() > 0 {
             state.scans.register_scan_plan(|| None);
         }
-        let limits = ctx
-            .workspace()
-            .read_limits()
-            .map_err(DataFrameError::from_io)?;
-        state
-            .scans
-            .set_read_limits(limits)
-            .map_err(DataFrameError::from_io)?;
         let previous = std::mem::replace(&mut *self.state.lock(), state.clone());
         if matches!(previous.phase.load(Ordering::Acquire), 1 | 2) {
             previous.cancel.store(true, Ordering::Release);
             previous.stream.lock().take();
             previous.phase.store(5, Ordering::Release);
         }
-        ctx.cancel_flag = Some(state.cancel.clone());
-        let _scope = ctx.enter_context();
+        let old_cancel = ctx.cancel_flag.replace(state.cancel.clone());
         let tenant = ctx.tenant().clone();
         let _tenant = tenant.enter();
         state.phase.store(1, Ordering::Release);
-        let budget = state.scans.with_ambient_limit();
+        let budget = state.scans.clone();
         let _scan = budget.enter();
         budget.set_cpu_capacity(ctx.config.num_drivers);
         let old_budget = std::mem::replace(&mut ctx.config.scan_byte_budget, budget);
+        let old_deadline = std::mem::replace(
+            &mut ctx.config.query_deadline,
+            goose_vector::QueryDeadline::current(),
+        );
         let old_query_hash = ctx.config.query_hash.take();
         let mut guard = QuerySetup {
             ctx,
             state: &state,
             table_budget: (!scoped).then_some(&self.table_budget),
+            old_cancel,
             old_budget,
+            old_deadline,
             old_query_hash,
             armed: true,
         };
@@ -708,9 +729,7 @@ impl Session {
                 Ok((stream, None, false))
             }
             statement => {
-                let previous = ctx.fork();
-                let output = ctx.execute_bound_etl_statement(statement)?;
-                ctx.publish_catalog_changes(&mut shared, &previous);
+                let output = ctx.execute_shared_statement(&mut shared, statement)?;
                 if !scoped {
                     self.table_budget.publish(ctx);
                 }
@@ -741,7 +760,9 @@ struct QuerySetup<'a> {
     state: &'a QueryState,
     /// Absent when the context is a fork that carries per-query table bindings.
     table_budget: Option<&'a TableBudget>,
+    old_cancel: Option<Arc<AtomicBool>>,
     old_budget: ScanByteBudget,
+    old_deadline: goose_vector::QueryDeadline,
     old_query_hash: Option<String>,
     armed: bool,
 }
@@ -749,7 +770,9 @@ struct QuerySetup<'a> {
 impl Drop for QuerySetup<'_> {
     fn drop(&mut self) {
         self.ctx.query_pool = None;
+        self.ctx.cancel_flag = self.old_cancel.take();
         self.ctx.config.scan_byte_budget = std::mem::take(&mut self.old_budget);
+        self.ctx.config.query_deadline = self.old_deadline;
         self.ctx.config.query_hash = self.old_query_hash.take();
         if let Some(budget) = self.table_budget {
             budget.publish(self.ctx);

@@ -43,11 +43,21 @@ fn coordinator_purges_owned_datasets_and_preserves_unrelated_files() {
         )
         .unwrap();
     assert!(location.is_dir());
-    std::fs::write(location.join("_fixture_marker"), "").unwrap();
-
-    control
-        .execute_sql(&format!("DROP TABLE {table} PURGE"), None)
-        .unwrap();
+    let marker = location.join("_fixture_marker");
+    std::fs::write(&marker, "keep").unwrap();
+    let purge = format!("DROP TABLE {table} PURGE");
+    let error = control.execute_sql(&purge, None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidSql);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+    assert_eq!(
+        control
+            .execute_sql("SELECT id FROM pq", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(1)]]
+    );
+    std::fs::remove_file(marker).unwrap();
+    control.execute_sql(&purge, None).unwrap();
     assert!(!location.exists());
     assert!(control.catalog.get_table(table).is_none());
 
@@ -66,6 +76,11 @@ fn coordinator_purges_owned_datasets_and_preserves_unrelated_files() {
         .catalog
         .register_parquet("explicit_files", files.to_vec())
         .unwrap();
+    let error = control
+        .execute_sql("INSERT OVERWRITE explicit_files VALUES (7)", None)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidSql);
+    assert!(error.message.contains("writable sink target"), "{error}");
     control
         .execute_sql("DROP TABLE explicit_files PURGE", None)
         .unwrap();
