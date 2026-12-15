@@ -40,6 +40,7 @@ use crate::MutableBuffer;
 use crate::SelectivityVector;
 use crate::Vector;
 use crate::bitmap::combine_nulls;
+use crate::concrete::ConcreteFlatVector;
 
 // Exact keys improve pruning, but their total budget is bounded relative to a Bloom-only filter.
 const EXACT_FILTER_BUDGET_MULTIPLIER: usize = 4;
@@ -724,7 +725,7 @@ impl RuntimeFilter {
         let flat = match vec {
             Vector::Flat(f) => f,
             Vector::Constant(c) => {
-                let pass = self.scalar_might_match(&c.value);
+                let pass = self.scalar_might_match(c.value());
                 return if !pass {
                     SelectivityVector::empty(len)
                 } else if let Some(a) = active {
@@ -764,7 +765,7 @@ impl RuntimeFilter {
                         |i| self.scalar_might_match(&dict.values.get_scalar(indices[i] as usize)),
                     ));
                 }
-                let selected = self.eval_on_vector(&dict.values, None);
+                let selected = self.eval_on_vector(&dict.values.to_vector(), None);
                 if selected.is_empty_selection() {
                     return SelectivityVector::empty(len);
                 }
@@ -1112,11 +1113,12 @@ mod domain_tests {
             ),
         ];
         let dict = |values: Vector| {
-            Vector::Dictionary(crate::DictionaryVector {
-                indices: crate::AlignedBuffer::from_slice(&[1, 0, 2, u32::MAX, 0, 1]),
-                values: values.into(),
-                nulls: Some(Bitmap::from_bools(&[true, true, true, false, true, true])),
-            })
+            Vector::from_dictionary(
+                crate::AlignedBuffer::from_slice(&[1, 0, 2, u32::MAX, 0, 1]),
+                values,
+                Some(Bitmap::from_bools(&[true, true, true, false, true, true])),
+            )
+            .unwrap()
         };
         let sparse = SelectivityVector::from_bitmap(Bitmap::from_bools(&[
             true, true, false, false, false, false,

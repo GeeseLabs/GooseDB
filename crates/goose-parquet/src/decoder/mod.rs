@@ -168,12 +168,15 @@ fn take_dictionary(
         Vector::Flat(FlatVector::Decimal128 { .. }) => size_of::<i128>(),
         _ => 0,
     };
-    if flat_width > 0 && values.len() < indices.len() {
+    if flat_width > 0
+        && values.len() < indices.len()
+        && let Vector::Flat(flat_vals) = values.as_ref()
+    {
         let mut bytes = indices.len().saturating_mul(size_of::<u32>());
         values.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
         if bytes <= indices.len().saturating_mul(flat_width) {
             return Vector::Dictionary(goose_vector::DictionaryVector {
-                values,
+                values: Arc::new(flat_vals.clone()),
                 indices: indices.into(),
                 nulls: nulls.filter(|bits| !bits.all_set()),
             });

@@ -766,7 +766,6 @@ fn encode_dictionary_or_flat(
 
     let encode_raw_dict =
         |meta: &mut Vec<u8>, body: &mut BodyBuilder| -> exn::Result<(), VectorError> {
-            let flat_values = d.values.try_to_flat_shared()?;
             let normalized;
             let indices = if let Some(valid) = &d.nulls {
                 normalized = d
@@ -779,7 +778,7 @@ fn encode_dictionary_or_flat(
             } else {
                 d.indices.as_slice()
             };
-            write_dict_direct(meta, body, &flat_values, indices, d.nulls.as_ref())
+            write_dict_direct(meta, body, &d.values, indices, d.nulls.as_ref())
         };
 
     if !matches!(data_type, DataType::Utf8 | DataType::Binary) {
@@ -814,8 +813,8 @@ fn encode_dictionary_or_flat(
     let mut total_payload_bytes = 0usize;
     let payload_len = |idx: usize| -> usize {
         match d.values.as_ref() {
-            Vector::Flat(FlatVector::Utf8 { views, .. }) => views[idx].len as usize,
-            Vector::Flat(FlatVector::Binary { views, .. }) => views[idx].0.len as usize,
+            FlatVector::Utf8 { views, .. } => views[idx].len as usize,
+            FlatVector::Binary { views, .. } => views[idx].0.len as usize,
             _ => 0,
         }
     };
@@ -917,7 +916,7 @@ fn encode_dictionary_or_flat(
         return encode_raw_dict(meta, body);
     }
 
-    let compact_values = d.values.take_shared(&used_old).try_to_flat_shared()?;
+    let compact_values = d.values.take_shared(&used_old);
     write_dict_direct(meta, body, &compact_values, &remapped, d.nulls.as_ref())
 }
 
@@ -952,10 +951,13 @@ impl GooseFrame {
         for (column, field) in batch.columns.iter().zip(&batch.schema.fields) {
             let width = match column.as_ref() {
                 Vector::Constant(_) => flattened(column, &field.data_type, 1, None),
-                Vector::Dictionary(d) if d.values.len() <= rows => {
-                    flattened(&d.values, &field.data_type, d.values.len(), None)
-                        .saturating_add(rows.saturating_mul(5))
-                }
+                Vector::Dictionary(d) if d.values.len() <= rows => flattened(
+                    &d.values.to_vector(),
+                    &field.data_type,
+                    d.values.len(),
+                    None,
+                )
+                .saturating_add(rows.saturating_mul(5)),
                 _ => flattened(column, &field.data_type, rows, batch.selection.as_ref()),
             };
             // At most five aligned buffers and their descriptors per column.
@@ -1013,7 +1015,7 @@ impl GooseFrame {
             match col.as_ref() {
                 Vector::Constant(c) => {
                     write_u8(&mut meta, COL_ENC_CONSTANT);
-                    let one = Vector::new_constant(c.value.clone(), 1).try_to_flat()?;
+                    let one = Vector::Constant(c.with_len(1)).try_to_flat()?;
                     encode_flat_meta_and_body(&mut meta, &mut body, &one)?;
                 }
                 Vector::Dictionary(d) => {
@@ -1233,7 +1235,7 @@ impl GooseFrame {
                             }
                         }
                         Vector::Dictionary(DictionaryVector {
-                            values: Arc::new(Vector::Flat(values)),
+                            values: Arc::new(values),
                             indices,
                             nulls,
                         })
@@ -1413,7 +1415,8 @@ mod tests {
                     ScalarValue::Utf8("dict_long_entry_beta_0002".into()),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let dict_col = Arc::new(Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[0u32, 1, 0]),
@@ -1478,7 +1481,11 @@ mod tests {
         let dict_scalars: Vec<ScalarValue> = (0..200)
             .map(|i| ScalarValue::Utf8(format!("product_name_long_dictionary_entry_{i:04}")))
             .collect();
-        let parent_vals = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_scalars).unwrap());
+        let parent_vals = Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &dict_scalars)
+                .unwrap()
+                .to_flat(),
+        );
         let picked = [17u32, 42, 88, 131, 199];
         let mut indices = Vec::with_capacity(64);
         let mut valid = Vec::with_capacity(64);
@@ -1535,7 +1542,11 @@ mod tests {
         let dict_scalars: Vec<ScalarValue> = (0..100)
             .map(|i| ScalarValue::Utf8(format!("unique_long_string_value_{i:04}")))
             .collect();
-        let parent_vals = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_scalars).unwrap());
+        let parent_vals = Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &dict_scalars)
+                .unwrap()
+                .to_flat(),
+        );
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
 
         // 100% unique (64 distinct in 64 rows) -> falls back to flat.

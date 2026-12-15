@@ -347,7 +347,11 @@ fn dictionary(vector: &Vector, oob: bool) -> Vector {
     let values: Vec<_> = (0..n).rev().map(|i| vector.get_scalar(i)).collect();
     let valid = |i: usize| i % 11 != 3;
     Vector::Dictionary(DictionaryVector {
-        values: Arc::new(Vector::from_scalars(&vector.data_type(), &values).unwrap()),
+        values: Arc::new(
+            Vector::from_scalars(&vector.data_type(), &values)
+                .unwrap()
+                .to_flat(),
+        ),
         indices: goose_vector::AlignedBuffer::from_slice(
             &(0..n)
                 .map(|i| {

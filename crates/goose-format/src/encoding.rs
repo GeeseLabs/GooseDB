@@ -119,43 +119,28 @@ fn scalar_payload(value: &ScalarValue) -> usize {
     }
 }
 
-pub fn lane_payload(vector: &Vector, mut row: usize) -> usize {
-    let mut src = vector;
-    loop {
-        match src {
-            Vector::Constant(c) => return scalar_payload(&c.value),
-            Vector::Dictionary(d) => {
-                if d.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
-                    return 0;
-                }
-                row = d.indices[row] as usize;
-                src = &d.values;
+pub fn lane_payload(vector: &Vector, row: usize) -> usize {
+    match vector.decoded_row(row) {
+        None => 0,
+        Some(goose_vector::DecodedRow::Constant(v)) => scalar_payload(v),
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, .. }, i)) => {
+            if views[i].is_inline() {
+                0
+            } else {
+                views[i].len as usize
             }
-            Vector::Flat(FlatVector::Utf8 { views, nulls, .. })
-                if nulls.as_ref().is_none_or(|n| n.is_set(row)) =>
-            {
-                return if views[row].is_inline() {
-                    0
-                } else {
-                    views[row].len as usize
-                };
-            }
-            Vector::Flat(FlatVector::Binary { views, nulls, .. })
-                if nulls.as_ref().is_none_or(|n| n.is_set(row)) =>
-            {
-                let view = views[row].0;
-                return if view.is_inline() {
-                    0
-                } else {
-                    view.len as usize
-                };
-            }
-            Vector::Flat(FlatVector::Variant { slices, nulls, .. })
-                if nulls.as_ref().is_none_or(|n| n.is_set(row)) =>
-            {
-                return slices[row].len as usize;
-            }
-            Vector::Flat(_) => return 0,
         }
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Binary { views, .. }, i)) => {
+            let view = views[i].0;
+            if view.is_inline() {
+                0
+            } else {
+                view.len as usize
+            }
+        }
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, .. }, i)) => {
+            slices[i].len as usize
+        }
+        Some(goose_vector::DecodedRow::Flat(_, _)) => 0,
     }
 }

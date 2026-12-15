@@ -290,7 +290,7 @@ impl GenericAggTable {
             gids.extend(rows.iter().copied().map(&mut position));
         }
 
-        let unique = [0, 1].map(|i| values[i].take_shared(&codes[i][..used]));
+        let unique = [0, 1].map(|i| values[i].to_vector().take_shared(&codes[i][..used]));
         let resolved = unique.each_ref().map(ResolvedKeyVec::from_vector);
         let readers = resolved.each_ref().map(ResolvedKeyVec::as_reader);
         self.keys.prepare_batch_readers(&readers, 0);

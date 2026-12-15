@@ -389,7 +389,6 @@ fn nullable_keys_and_numeric_partials_survive_partition_promotion() {
         let mut states: Vec<_> = (0..4).map(|_| final_agg.new_driver_state()).collect();
         for (i, b) in batches.iter().enumerate() {
             if date {
-                use goose_vector::DictionaryVector;
                 use goose_vector::SelectivityVector;
                 let indices =
                     AlignedBuffer::from_slice(&(0..b.num_rows as u32).rev().collect::<Vec<_>>());
@@ -397,11 +396,10 @@ fn nullable_keys_and_numeric_partials_survive_partition_promotion() {
                     .columns
                     .iter()
                     .map(|v| {
-                        Arc::new(Vector::Dictionary(DictionaryVector {
-                            values: v.clone(),
-                            indices: indices.clone(),
-                            nulls: None,
-                        }))
+                        Arc::new(
+                            Vector::from_dictionary(indices.clone(), v.as_ref().clone(), None)
+                                .unwrap(),
+                        )
                     })
                     .collect();
                 let shuffled = RowVector::new(b.schema.clone(), cols).unwrap();
@@ -858,11 +856,11 @@ fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
     // Uniform count=1 and all-zero high limb both emit as Constant vectors.
     assert!(matches!(
         partial[0].as_ref(),
-        Vector::Constant(c) if c.value == ScalarValue::Int64(1) && c.len == 4
+        Vector::Constant(c) if *c.value() == ScalarValue::Int64(1) && c.len == 4
     ));
     assert!(matches!(
         partial[2].as_ref(),
-        Vector::Constant(c) if c.value == ScalarValue::Decimal128(0, 38, 0) && c.len == 4
+        Vector::Constant(c) if *c.value() == ScalarValue::Decimal128(0, 38, 0) && c.len == 4
     ));
 
     // Round-trip through GooseFrame and merge directly without flattening constants.

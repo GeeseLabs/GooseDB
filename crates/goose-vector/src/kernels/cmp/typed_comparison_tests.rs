@@ -400,7 +400,7 @@ fn dictionary_and_constant_inputs_match_flat_results() {
     );
     let dictionary = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from_slice(&[0, 1, 2, 1, 0]),
-        values: Arc::new(dictionary_values),
+        values: Arc::new(dictionary_values.to_flat()),
         nulls: Some(Bitmap::from_bools(&[true, true, true, false, true])),
     });
     let flat = column(
@@ -563,7 +563,7 @@ fn boolean_selection_and_null_tests_never_match_null_rows() {
         assert_eq!(is_not_null.get_scalar(row), ScalarValue::Boolean(row != 2));
     }
     let dense = eval_is_null(&always_false, false);
-    assert!(matches!(&dense, Vector::Constant(c) if c.value == ScalarValue::Boolean(false)));
+    assert!(matches!(&dense, Vector::Constant(c) if *c.value() == ScalarValue::Boolean(false)));
 }
 
 #[test]

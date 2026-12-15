@@ -98,7 +98,7 @@ mod tests {
                     assert_eq!(goose_vector::eval_memory::held_bytes(), 0);
                 } else {
                     let out = out.unwrap();
-                    assert!(matches!(out.as_ref(), Vector::Constant(c) if c.value.is_null()));
+                    assert!(matches!(out.as_ref(), Vector::Constant(c) if c.value().is_null()));
                 }
             }
             assert!(pool.peak_bytes() < 512 << 10);
@@ -112,10 +112,10 @@ mod tests {
         let batch = input(vec![(
             "k",
             Vector::Dictionary(DictionaryVector {
-                values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: Arc::new(FlatVector::Int64 {
                     values: AlignedBuffer::from_fn(100_000, |i| i as i64),
                     nulls: None,
-                })),
+                }),
                 indices: AlignedBuffer::from_fn(n, |i| (i % 100_000) as u32),
                 nulls: None,
             }),
@@ -158,20 +158,20 @@ mod tests {
         let mut dict_nulls = goose_vector::MutableBitmap::new_all_set(4);
         dict_nulls.unset(0);
         let dict_a = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[0, 10, 20, 30]),
                 nulls: Some(dict_nulls.freeze()),
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n, |i| (i % 4) as u32),
             nulls: None,
         });
         let mut dict_nulls_b = goose_vector::MutableBitmap::new_all_set(4);
         dict_nulls_b.unset(2);
         let dict_b = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[10, 10, 0, 30]),
                 nulls: Some(dict_nulls_b.freeze()),
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n, |i| (i % 4) as u32),
             nulls: None,
         });
@@ -212,20 +212,20 @@ mod tests {
         let mut dict_nulls_a = goose_vector::MutableBitmap::new_all_set(4);
         dict_nulls_a.unset(0);
         let dict_a = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[0, 10, 20, 30]),
                 nulls: Some(dict_nulls_a.freeze()),
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n, |i| (i % 4) as u32),
             nulls: None,
         });
         let mut dict_nulls_b = goose_vector::MutableBitmap::new_all_set(4);
         dict_nulls_b.unset(2);
         let dict_b = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[10, 10, 0, 99]),
                 nulls: Some(dict_nulls_b.freeze()),
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n, |i| (i % 4) as u32),
             nulls: None,
         });
@@ -278,10 +278,10 @@ mod tests {
         dict_nulls.unset(0);
         dict_nulls.unset(dict_len - 1);
         let dict = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_fn(dict_len, |i| i as i64),
                 nulls: Some(dict_nulls.freeze()),
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n, |i| (i % dict_len) as u32),
             nulls: None,
         });
@@ -323,10 +323,10 @@ mod tests {
         dict_nulls.unset(0);
         dict_nulls.unset(dict_len - 1);
         let dict = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_fn(dict_len, |i| i as i64),
                 nulls: Some(dict_nulls.freeze()),
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n, |i| (i % dict_len) as u32),
             nulls: None,
         });
@@ -412,18 +412,18 @@ mod tests {
         nb.unset(0);
         nb.unset(2);
         let dict_a = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[0, 0, 10, 20]),
                 nulls: Some(na.freeze()),
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n, |i| (i % 4) as u32),
             nulls: None,
         });
         let dict_b = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[0, 10, 0, 20]),
                 nulls: Some(nb.freeze()),
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n, |i| (i % 4) as u32),
             nulls: None,
         });
@@ -470,10 +470,10 @@ mod tests {
         // P2 #2: Bitwise dictionary operation admits decoded operand + output (~1.6 MiB).
         let n_bit = 100_000;
         let dict_i64 = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[3, 5, 7, 9]),
                 nulls: None,
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n_bit, |i| (i % 4) as u32),
             nulls: None,
         });
@@ -501,21 +501,23 @@ mod tests {
         }
         assert_eq!(pool_2m.reserved_bytes(), 0);
 
-        // P2 #3: Nested dictionary arithmetic accounts for composed indices (~1.2 MiB > 1 MiB).
+        // P2 #3: Composed single-layer dictionary arithmetic avoids nested-index overhead and
+        // stays within the 1 MiB budget.
         let n_nested = 60_000;
-        let inner = Arc::new(Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+        let inner = Vector::Dictionary(DictionaryVector {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[10, 20]),
                 nulls: None,
-            })),
+            }),
             indices: AlignedBuffer::from_slice(&[0, 1, 0, 1]),
             nulls: None,
-        }));
-        let nested_dict = Vector::Dictionary(DictionaryVector {
-            values: inner,
-            indices: AlignedBuffer::from_fn(n_nested, |i| (i % 4) as u32),
-            nulls: None,
         });
+        let nested_dict = Vector::from_dictionary(
+            AlignedBuffer::from_fn(n_nested, |i| (i % 4) as u32),
+            inner,
+            None,
+        )
+        .unwrap();
         let nested_batch = input(vec![("k", nested_dict)]);
         let add_prog = ExprCompiler::compile_one(
             &binary(col("k"), BinaryOp::Add, lit(1_i64)),
@@ -525,10 +527,9 @@ mod tests {
         .unwrap();
         {
             let _scope = pool_1m.enter_eval_memory_scope();
-            assert_eq!(
-                add_prog.eval_one(&nested_batch, None).unwrap_err().code,
-                ErrorCode::MemoryLimitExceeded
-            );
+            let out = add_prog.eval_one(&nested_batch, None).unwrap();
+            assert_eq!(out.get_scalar(0), ScalarValue::Int64(11));
+            assert_eq!(out.get_scalar(1), ScalarValue::Int64(21));
         }
         assert_eq!(pool_1m.reserved_bytes(), 0);
         {
@@ -637,11 +638,11 @@ mod tests {
         // two 3M-row non-null Boolean dictionaries admits 3 bitmaps (~1.125 MiB > 1 MiB).
         let make_bool_dict = |rows: usize| {
             Vector::Dictionary(DictionaryVector {
-                values: Arc::new(Vector::Flat(FlatVector::Boolean {
+                values: Arc::new(FlatVector::Boolean {
                     values: Bitmap::from_bools(&[false, true]),
                     nulls: None,
                     len: 2,
-                })),
+                }),
                 indices: AlignedBuffer::from_fn(rows, |i| (i % 2) as u32),
                 nulls: None,
             })
@@ -696,12 +697,12 @@ mod tests {
         let n_dec = 50_000;
         let make_dec_dict = |vals: &[i128]| {
             Vector::Dictionary(DictionaryVector {
-                values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                values: Arc::new(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(vals),
                     precision: 8,
                     scale: 2,
                     nulls: None,
-                })),
+                }),
                 indices: AlignedBuffer::from_fn(n_dec, |i| (i % vals.len()) as u32),
                 nulls: None,
             })
@@ -738,22 +739,22 @@ mod tests {
         let mut oob_nulls = goose_vector::MutableBitmap::new_all_set(n_dec);
         oob_nulls.unset(0);
         let oob_dict = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            values: Arc::new(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&[100i128, 200]),
                 precision: 8,
                 scale: 2,
                 nulls: None,
-            })),
+            }),
             indices: AlignedBuffer::from_slice(&oob_indices),
             nulls: Some(oob_nulls.freeze()),
         });
         let ok_dict = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            values: Arc::new(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&[50i128, 75]),
                 precision: 8,
                 scale: 2,
                 nulls: None,
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n_dec, |i| (i % 2) as u32),
             nulls: None,
         });
@@ -836,10 +837,10 @@ mod tests {
         // #3: Masked dictionary-vs-constant arithmetic preserves dictionary codes within 1 MiB.
         let n_md = 1_000_000;
         let md_dict = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: Arc::new(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[10, 20]),
                 nulls: None,
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n_md, |i| (i % 2) as u32),
             nulls: None,
         });
@@ -879,7 +880,7 @@ mod tests {
         {
             let _scope = pool_1m.enter_eval_memory_scope();
             let out = bool_const_prog.eval_one(&bool_const_batch, None).unwrap();
-            assert!(matches!(out.as_ref(), Vector::Constant(c) if c.value == ScalarValue::Boolean(false)));
+            assert!(matches!(out.as_ref(), Vector::Constant(c) if *c.value() == ScalarValue::Boolean(false)));
         }
         let dec_const_batch = input(vec![(
             "d",
@@ -898,17 +899,17 @@ mod tests {
         {
             let _scope = pool_1m.enter_eval_memory_scope();
             let out = dec_neg_prog.eval_one(&dec_const_batch, None).unwrap();
-            assert!(matches!(out.as_ref(), Vector::Constant(c) if c.value == ScalarValue::Decimal128(-1234, 8, 2)));
+            assert!(matches!(out.as_ref(), Vector::Constant(c) if *c.value() == ScalarValue::Decimal128(-1234, 8, 2)));
         }
         assert_eq!(pool_1m.reserved_bytes(), 0);
 
         // #5: Dense equal-cardinality dictionary cast admits decoded input + output (~1.2 MiB > 1 MiB).
         let n_cast = 100_000;
         let cast_dict = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(Vector::Flat(FlatVector::Int32 {
+            values: Arc::new(FlatVector::Int32 {
                 values: AlignedBuffer::from_fn(n_cast, |i| i as i32),
                 nulls: None,
-            })),
+            }),
             indices: AlignedBuffer::from_fn(n_cast, |i| i as u32),
             nulls: None,
         });
@@ -1127,11 +1128,12 @@ mod tests {
     }
 
     fn repeated(entries: Vector, rows: usize) -> Vector {
-        Vector::Dictionary(DictionaryVector {
-            indices: AlignedBuffer::from_fn(rows, |i| (i % entries.len()) as u32),
-            values: Arc::new(entries),
-            nulls: None,
-        })
+        Vector::from_dictionary(
+            AlignedBuffer::from_fn(rows, |i| (i % entries.len()) as u32),
+            entries,
+            None,
+        )
+        .unwrap()
     }
 
     fn range(expr: Expr, high: i64, negated: bool) -> Expr {
@@ -1186,20 +1188,20 @@ mod tests {
     #[test]
     fn round26_nested_null_sentinel_admits_sanitized_codes() {
         let inner = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(int64s(1, |_| 10)),
+            values: Arc::new(int64s(1, |_| 10).to_flat()),
             indices: AlignedBuffer::from_slice(&[0, u32::MAX]),
             nulls: Some(Bitmap::from_bools(&[true, false])),
         });
         let batch = input(vec![("k", repeated(inner, 50_000))]);
-        assert!(crate::operators::window::flatten_workspace_bytes(batch.column(0)) >= 800_000);
+        assert!(crate::operators::window::flatten_workspace_bytes(batch.column(0)) >= 400_000);
         let program = ExprCompiler::compile_one(
             &binary(col("k"), BinaryOp::Add, lit(1_i64)),
             &batch.schema,
             None,
         )
         .unwrap();
-        expect_projection_limit(&program, &batch, None);
-        bounded(2 << 20, || {
+        // Single-layer composition evaluates directly on the 1-entry dictionary within 1 MiB.
+        bounded(1 << 20, || {
             let out = program.eval_one(&batch, None).unwrap();
             assert_eq!(out.get_scalar(0), ScalarValue::Int64(11));
             assert!(out.is_null(1));
@@ -1212,29 +1214,32 @@ mod tests {
             values: AlignedBuffer::from_fn(100_000, |i| i as i32),
             nulls: None,
         });
-        for (source, target, expected) in [
-            (
-                repeated(repeated(ints, 100_000), 110_000),
-                DataType::Int64,
-                ScalarValue::Int64(42),
-            ),
-            (
-                repeated(int64s(50_000, |i| i as i64), 50_000),
-                DataType::Utf8,
-                ScalarValue::Utf8("42".into()),
-            ),
-        ] {
-            let batch = input(vec![("k", source)]);
-            let program =
-                ExprCompiler::compile_one(&cast(col("k"), target), &batch.schema, None).unwrap();
-            expect_projection_limit(&program, &batch, None);
-            bounded(2 << 20, || {
-                assert_eq!(
-                    program.eval_one(&batch, None).unwrap().get_scalar(42),
-                    expected
-                );
-            });
-        }
+        // Composed single-layer dictionary casts on the 100k dictionary entries directly within 1 MiB.
+        let batch_int = input(vec![("k", repeated(repeated(ints, 100_000), 110_000))]);
+        let prog_int = ExprCompiler::compile_one(
+            &cast(col("k"), DataType::Int64),
+            &batch_int.schema,
+            None,
+        )
+        .unwrap();
+        bounded(1 << 20, || {
+            assert_eq!(
+                prog_int.eval_one(&batch_int, None).unwrap().get_scalar(42),
+                ScalarValue::Int64(42)
+            );
+        });
+        // Dense dictionary cast to Utf8 still exceeds 1 MiB and succeeds under 2 MiB.
+        let batch_str = input(vec![("k", repeated(int64s(50_000, |i| i as i64), 50_000))]);
+        let prog_str =
+            ExprCompiler::compile_one(&cast(col("k"), DataType::Utf8), &batch_str.schema, None)
+                .unwrap();
+        expect_projection_limit(&prog_str, &batch_str, None);
+        bounded(2 << 20, || {
+            assert_eq!(
+                prog_str.eval_one(&batch_str, None).unwrap().get_scalar(42),
+                ScalarValue::Utf8("42".into())
+            );
+        });
     }
 
     #[test]
@@ -1629,25 +1634,24 @@ mod tests {
     fn round27_flatten_charges_one_copy_of_a_terminal_constant() {
         let text = format!("{}1", " ".repeat(2 << 20));
         let payload = text.len();
+        // Dictionary-over-constant collapses directly into a Constant vector.
         let dict = repeated(Vector::new_constant(text.into(), 1), 1);
-        assert_eq!(
-            dict.dictionary_decode_bytes(8),
-            payload + size_of::<goose_vector::StringView>()
-        );
+        assert!(matches!(dict, Vector::Constant(_)));
         assert_eq!(
             crate::operators::window::flatten_workspace_bytes(&dict),
-            dict.dictionary_decode_bytes(8)
+            payload + size_of::<goose_vector::StringView>()
         );
         let batch = input(vec![("v", dict)]);
         let program =
             ExprCompiler::compile_one(&cast(col("v"), DataType::Int64), &batch.schema, None)
                 .unwrap();
-        expect_projection_limit(&program, &batch, None);
-        bounded(3 << 20, || {
+        // Collapsed Constant casts directly to Constant(1) without materializing the 2 MiB string.
+        bounded(1 << 20, || {
             assert_eq!(
                 program.eval_one(&batch, None).unwrap().get_scalar(0),
                 ScalarValue::Int64(1)
             );
+            assert_eq!(held_bytes(), 0);
         });
         for (value, width) in [
             (ScalarValue::Binary(vec![1; 1024]), 16),
@@ -1659,9 +1663,10 @@ mod tests {
             let constant = Vector::new_constant(value, 1);
             let bytes = crate::operators::window::flatten_workspace_bytes(&constant);
             let nested = repeated(repeated(constant, 2), 64);
+            assert!(matches!(nested, Vector::Constant(_)));
             assert_eq!(
-                nested.dictionary_decode_bytes(8),
-                bytes + 63 * width + 64 * size_of::<u32>()
+                crate::operators::window::flatten_workspace_bytes(&nested),
+                bytes + 63 * width
             );
         }
     }
@@ -1692,13 +1697,13 @@ mod tests {
                 bounded(1 << 20, || {
                     let out = program.eval_one(&batch, None).unwrap();
                     assert!(
-                        matches!(out.as_ref(), Vector::Constant(c) if c.value == ScalarValue::Boolean(flag))
+                        matches!(out.as_ref(), Vector::Constant(c) if *c.value() == ScalarValue::Boolean(flag))
                     );
                     assert_eq!(held_bytes(), 0);
                 });
             } else {
-                expect_projection_limit(&program, &batch, None);
-                bounded(5 << 20, || {
+                // Single-layer composed boolean dictionary decodes cleanly within 1 MiB.
+                bounded(1 << 20, || {
                     let out = program.eval_one(&batch, None).unwrap();
                     assert_eq!(out.get_scalar(0), ScalarValue::Boolean(true));
                     assert_eq!(held_bytes(), eval::bitmap_bytes(n));
@@ -1753,7 +1758,7 @@ mod tests {
         let entries = int64s(3_000_000, |i| (i % 2) as i64);
         let dict = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_fn(3_100_000, |i| (i % (entries.len() - 1)) as u32),
-            values: Arc::new(entries),
+            values: Arc::new(entries.to_flat()),
             nulls: None,
         });
         let batch = input(vec![("k", dict)]);
@@ -1813,7 +1818,7 @@ mod tests {
         let n = 9_000_000;
         let entries = Vector::from_scalars(&DataType::Utf8, &["a".into(), "b".into()]).unwrap();
         let dict = DictionaryVector {
-            values: Arc::new(entries),
+            values: Arc::new(entries.to_flat()),
             indices: AlignedBuffer::from_fn(n, |i| (i % 2) as u32),
             nulls: Some(Bitmap::new_all_set(n)),
         };
@@ -1938,7 +1943,7 @@ mod tests {
         let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
         bounded(4096, || {
             let out = program.eval_one(&batch, Some(&mask)).unwrap();
-            assert!(matches!(out.as_ref(), Vector::Constant(c) if c.value.is_null()));
+            assert!(matches!(out.as_ref(), Vector::Constant(c) if c.value().is_null()));
             assert_eq!(held_bytes(), 0);
         });
         let batch = input(vec![("s", Vector::new_constant("x".into(), n))]);
@@ -1974,8 +1979,8 @@ mod tests {
             };
             assert_eq!(src.indices.as_ptr(), dst.indices.as_ptr());
             let (
-                Vector::Flat(FlatVector::TimestampMicros { values: before, .. }),
-                Vector::Flat(FlatVector::Int64 { values: after, .. }),
+                FlatVector::TimestampMicros { values: before, .. },
+                FlatVector::Int64 { values: after, .. },
             ) = (src.values.as_ref(), dst.values.as_ref())
             else {
                 panic!("expected reinterpreted timestamp storage");
@@ -2016,19 +2021,14 @@ mod tests {
                 assert_eq!(held_bytes(), bits);
             });
             if n == 1_000_000 {
-                assert_eq!(peak, bits + eval::bitmap_bytes(4) + eval::bitmap_bytes(2));
-                // Too few active rows for the recursive path. The dense nested
-                // decode must still be admitted before composing indices.
+                // Single-layer composition eliminates the intermediate 4-entry mask and
+                // evaluates sparse selections without composed-index allocation overhead.
+                assert_eq!(peak, bits + eval::bitmap_bytes(2));
                 let sparse = every(n, n / 2);
                 bounded(1 << 20, || {
-                    assert_eq!(
-                        program
-                            .eval_filter_with_active(&batch, Some(&sparse))
-                            .unwrap_err()
-                            .code,
-                        ErrorCode::MemoryLimitExceeded
-                    );
-                    assert_eq!(held_bytes(), 0);
+                    let out = program.eval_filter_with_active(&batch, Some(&sparse)).unwrap();
+                    assert_eq!(out.active_count(), 2);
+                    assert!(out.is_selected(0) && out.is_selected(n / 2));
                 });
             } else {
                 assert_eq!(peak, bits);
@@ -2107,7 +2107,7 @@ mod tests {
                 let _scope = pool.enter_eval_memory_scope();
                 let out = program.eval_one(&batch, None).unwrap();
                 assert!(matches!(out.as_ref(), Vector::Constant(c)
-                    if c.len == n && c.value == ScalarValue::Boolean(expected)));
+                    if c.len == n && *c.value() == ScalarValue::Boolean(expected)));
             }
         }
         assert!(pool.peak_bytes() < 4096);
@@ -2152,10 +2152,10 @@ mod tests {
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
             vec![Arc::new(Vector::Dictionary(DictionaryVector {
-                values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: Arc::new(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&[4, 8]),
                     nulls: None,
-                })),
+                }),
                 indices: codes.clone(),
                 nulls: None,
             }))],
@@ -2173,7 +2173,7 @@ mod tests {
             assert_eq!(dict.indices.as_slice().as_ptr(), codes.as_slice().as_ptr());
             assert_eq!(dict.indices.len(), 1_000_000);
             assert_eq!(
-                values(&dict.values),
+                values(&dict.values.to_vector()),
                 [ScalarValue::Int64(5), ScalarValue::Int64(9)]
             );
         }
@@ -2186,10 +2186,10 @@ mod tests {
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
             vec![Arc::new(Vector::Dictionary(DictionaryVector {
-                values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: Arc::new(FlatVector::Int64 {
                     values: AlignedBuffer::from_fn(100_000, |i| i as i64),
                     nulls: None,
-                })),
+                }),
                 indices: codes.clone(),
                 nulls: None,
             }))],
@@ -2229,10 +2229,10 @@ mod tests {
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
             vec![Arc::new(Vector::Dictionary(DictionaryVector {
-                values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: Arc::new(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&[2, 0]),
                     nulls: None,
-                })),
+                }),
                 indices: AlignedBuffer::new_filled(0, 100_000),
                 nulls: None,
             }))],
@@ -2906,7 +2906,10 @@ mod tests {
 
         let bad_dict = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[0_u32]),
-            values: Arc::new(Vector::new_constant(ScalarValue::Int64(125), 1)),
+            values: Arc::new(FlatVector::Int32 {
+                values: AlignedBuffer::from_slice(&[125]),
+                nulls: None,
+            }),
             nulls: None,
         });
         let bad_dict_batch =
@@ -3095,7 +3098,7 @@ mod tests {
         [
             flat.take(codes.as_slice()),
             Vector::Dictionary(DictionaryVector {
-                values: Arc::new(flat),
+                values: Arc::new(flat.to_flat()),
                 indices: codes,
                 nulls: Some(Bitmap::from_bools(
                     &(0..len).map(|i| i != len - 1).collect::<Vec<_>>(),
@@ -3772,7 +3775,7 @@ mod tests {
                 let v = if dict {
                     Vector::Dictionary(DictionaryVector {
                         indices: indices.clone(),
-                        values: Arc::new(flat),
+                        values: Arc::new(flat.to_flat()),
                         nulls: None,
                     })
                 } else {
@@ -4303,12 +4306,12 @@ mod tests {
         // Sparse dictionary checks only referenced non-null entries when values.len() > indices.len().
         let mut dict_vals = vec![1000i128; 100];
         dict_vals[0] = 5;
-        let dict_backing = Arc::new(Vector::Flat(FlatVector::Decimal128 {
+        let dict_backing = Arc::new(FlatVector::Decimal128 {
             values: AlignedBuffer::from_slice(&dict_vals),
             precision: 2,
             scale: 0,
             nulls: None,
-        }));
+        });
         let valid_sparse = RowVector::new(
             Arc::clone(&schema),
             vec![
@@ -4347,20 +4350,23 @@ mod tests {
         .unwrap();
         assert!(!program.matches_batch_schema(&invalid_sparse));
 
-        // Nested sparse dictionaries follow only referenced codes without scanning unreferenced entries.
-        let inner_dict = Arc::new(Vector::Dictionary(DictionaryVector {
+        // Composed sparse dictionaries follow only referenced codes without scanning unreferenced entries.
+        let inner_dict = Vector::Dictionary(DictionaryVector {
             values: dict_backing,
             indices: AlignedBuffer::from_slice(&[0u32, 1, 2, 3, 4]),
             nulls: None,
-        }));
+        });
         let valid_nested = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Dictionary(DictionaryVector {
-                    values: Arc::clone(&inner_dict),
-                    indices: AlignedBuffer::from_slice(&[0u32, 1]),
-                    nulls: Some(Bitmap::from_bools(&[true, false])),
-                })),
+                Arc::new(
+                    Vector::from_dictionary(
+                        AlignedBuffer::from_slice(&[0u32, 1]),
+                        inner_dict.clone(),
+                        Some(Bitmap::from_bools(&[true, false])),
+                    )
+                    .unwrap(),
+                ),
                 Arc::new(Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[1i128, 2]),
                     precision: 2,
@@ -4375,11 +4381,14 @@ mod tests {
         let invalid_nested = RowVector::new(
             schema,
             vec![
-                Arc::new(Vector::Dictionary(DictionaryVector {
-                    values: inner_dict,
-                    indices: AlignedBuffer::from_slice(&[0u32, 1]),
-                    nulls: None,
-                })),
+                Arc::new(
+                    Vector::from_dictionary(
+                        AlignedBuffer::from_slice(&[0u32, 1]),
+                        inner_dict,
+                        None,
+                    )
+                    .unwrap(),
+                ),
                 Arc::new(Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[1i128, 2]),
                     precision: 2,

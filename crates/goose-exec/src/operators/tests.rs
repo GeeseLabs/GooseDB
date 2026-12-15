@@ -78,7 +78,7 @@ fn sentinel_gather_combines_dictionary_source_and_outer_nulls() {
         let null = S::Null(dt.clone());
         let source = Vector::from_scalars(&dt, &[null.clone(), val.clone()]).unwrap();
         let dict = Vector::Dictionary(DictionaryVector {
-            values: Arc::new(source.clone()),
+            values: Arc::new(source.to_flat()),
             indices: AlignedBuffer::from_slice(&[0, 1, u32::MAX]),
             nulls: Some(Bitmap::from_bools(&[true, true, false])),
         });

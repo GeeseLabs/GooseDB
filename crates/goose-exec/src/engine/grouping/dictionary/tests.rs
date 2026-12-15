@@ -224,7 +224,8 @@ fn flat_dictionary_and_constant_inputs_encode_identically() {
                 ScalarValue::Utf8("bar".into()),
             ],
         )
-        .unwrap(),
+        .unwrap()
+        .to_flat(),
     );
     let logical_rows = vec![
         ScalarValue::Utf8("ought".into()),
@@ -269,7 +270,11 @@ fn flat_dictionary_and_constant_inputs_encode_identically() {
     let wide_labels: Vec<_> = (0..260)
         .map(|i| ScalarValue::Utf8(format!("wide_out_of_line_label_{i:04}")))
         .collect();
-    let wide_dict_vals = Arc::new(Vector::from_scalars(&DataType::Utf8, &wide_labels).unwrap());
+    let wide_dict_vals = Arc::new(
+        Vector::from_scalars(&DataType::Utf8, &wide_labels)
+            .unwrap()
+            .to_flat(),
+    );
     let wide_indices: Vec<u32> = (0..520).map(|i| (i % 260) as u32).collect();
     let wide_logical: Vec<_> = wide_indices
         .iter()
@@ -302,7 +307,9 @@ fn flat_dictionary_and_constant_inputs_encode_identically() {
         let dict_c = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&vec![0u32; len]),
             values: Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(text.into())]).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(text.into())])
+                    .unwrap()
+                    .to_flat(),
             ),
             nulls: None,
         });
@@ -359,7 +366,7 @@ fn incremental_label_builder_grows_above_initial_cap_and_bounds_tight_pools() {
         )])),
         vec![Arc::new(Vector::Dictionary(DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1u32]),
-            values: Arc::new(enc.labels.clone()),
+            values: Arc::new(enc.labels.to_flat()),
             nulls: None,
         }))],
     )
@@ -426,7 +433,8 @@ fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_poo
                 ScalarValue::Utf8("category_out_of_line_beta".into()),
             ],
         )
-        .unwrap(),
+        .unwrap()
+        .to_flat(),
     );
     let b1 = RowVector::new(
         Arc::clone(&schema_arc),
@@ -453,7 +461,8 @@ fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_poo
                 ScalarValue::Utf8("category_out_of_line_gamma".into()),
             ],
         )
-        .unwrap(),
+        .unwrap()
+        .to_flat(),
     );
     let b2 = RowVector::new(
         Arc::clone(&schema_arc),

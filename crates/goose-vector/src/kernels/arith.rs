@@ -86,7 +86,7 @@ impl<'a> Coefficients<'a> {
             Vector::Flat(FlatVector::UInt32 { values, .. }) => (Self::U32(values.as_slice()), 0),
             Vector::Flat(FlatVector::UInt64 { values, .. }) => (Self::U64(values.as_slice()), 0),
             Vector::Constant(c) => {
-                let (v, s) = goose_ir::decimal::coefficient(&c.value)?;
+                let (v, s) = goose_ir::decimal::coefficient(c.value())?;
                 (Self::Constant(v), s)
             }
             // Inner NULL entries are reported by the vector's null bitmap, which
@@ -94,7 +94,7 @@ impl<'a> Coefficients<'a> {
             Vector::Dictionary(d) => {
                 let indices = d.indices.as_slice();
                 match d.values.as_ref() {
-                    Vector::Flat(FlatVector::Decimal128 { values, scale, .. })
+                    FlatVector::Decimal128 { values, scale, .. }
                         if codes_in_range(indices, values.len()) =>
                     {
                         (
@@ -105,17 +105,13 @@ impl<'a> Coefficients<'a> {
                             *scale,
                         )
                     }
-                    Vector::Flat(FlatVector::Int64 { values, .. })
-                        if codes_in_range(indices, values.len()) =>
-                    {
-                        (
-                            Self::DictI64 {
-                                indices,
-                                values: values.as_slice(),
-                            },
-                            0,
-                        )
-                    }
+                    FlatVector::Int64 { values, .. } if codes_in_range(indices, values.len()) => (
+                        Self::DictI64 {
+                            indices,
+                            values: values.as_slice(),
+                        },
+                        0,
+                    ),
                     _ => return None,
                 }
             }
@@ -184,28 +180,28 @@ pub fn eval_dictionary_broadcast(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> Op
         _ => return None,
     };
     let entries = dict.values.as_ref();
-    if constant.value.is_null()
-        || !matches!(entries, Vector::Flat(_))
-        || entries.is_empty()
-        || entries.len() >= dict.indices.len()
-    {
+    if constant.value().is_null() || entries.is_empty() || entries.len() >= dict.indices.len() {
         return None;
     }
-    let broadcast = Vector::new_constant(constant.value.clone(), entries.len());
+    let entries_vec = entries.to_vector();
+    let broadcast = Vector::Constant(constant.with_len(entries.len()));
     let values = if constant_left {
-        eval_binary(&broadcast, op, entries)
+        eval_binary(&broadcast, op, &entries_vec)
     } else {
-        eval_binary(entries, op, &broadcast)
+        eval_binary(&entries_vec, op, &broadcast)
     }
     .ok()?;
     // Each entry is computed independently, so its result equals the result of any
     // row that references it. A NULL result entry remains NULL through the codes.
-    if !matches!(values, Vector::Flat(_)) || values.len() != entries.len() {
+    let Vector::Flat(flat) = values else {
+        return None;
+    };
+    if flat.len() != entries.len() {
         return None;
     }
     Some(Vector::Dictionary(DictionaryVector {
         indices: dict.indices.clone(),
-        values: Arc::new(values),
+        values: Arc::new(flat),
         nulls: dict.nulls.clone(),
     }))
 }
@@ -526,14 +522,22 @@ pub fn try_adjusted_decimal_product_selected(
                 masked(nulls).then_some((ProductOperand::Flat(values), scale))
             }
             Vector::Dictionary(d) => {
-                let (values, scale, inner) = decimal(&d.values)?;
+                let (values, scale, inner) = match d.values.as_ref() {
+                    FlatVector::Decimal128 {
+                        values,
+                        scale,
+                        nulls,
+                        ..
+                    } => (values.as_slice(), *scale, nulls.as_ref()),
+                    _ => return None,
+                };
                 let indices = d.indices.as_slice();
                 (inner.is_none()
                     && masked(d.nulls.as_ref())
                     && codes_in_range(indices, values.len()))
                 .then_some((ProductOperand::Dict { indices, values }, scale))
             }
-            Vector::Constant(c) => match &c.value {
+            Vector::Constant(c) => match c.value() {
                 ScalarValue::Decimal128(value, p @ 1..=38, scale)
                     if (0..=(*p as i8)).contains(scale) =>
                 {
@@ -829,7 +833,7 @@ fn integer_true_division(lhs: &Vector, rhs: &Vector) -> exn::Result<Vector, Vect
         return Ok(Vector::new_null(DataType::Float64, 0));
     }
     if let (Vector::Constant(a), Vector::Constant(b)) = (lhs, rhs) {
-        let value = match (a.value.as_integer(), b.value.as_integer()) {
+        let value = match (a.value().as_integer(), b.value().as_integer()) {
             (Some(x), Some(y)) => ScalarValue::Float64(quotient(x, y)?),
             _ => ScalarValue::Null(DataType::Float64),
         };
@@ -903,7 +907,8 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         }
         if let (Vector::Constant(a), Vector::Constant(b)) = (lhs, rhs) {
             return Ok(Vector::new_constant(
-                goose_ir::decimal::arithmetic(&a.value, op, &b.value).map_err(VectorError::from)?,
+                goose_ir::decimal::arithmetic(a.value(), op, b.value())
+                    .map_err(VectorError::from)?,
                 len,
             ));
         }
@@ -911,7 +916,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         if dt == DataType::Float64 {
             if let Vector::Constant(rhs_const) = rhs {
                 let ScalarValue::Float64(y) = rhs_const
-                    .value
+                    .value()
                     .cast_to(&DataType::Float64)
                     .map_err(VectorError::from)?
                 else {
@@ -1047,7 +1052,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         return Ok(Vector::new_null(target_dt, 0));
     }
     if let (Vector::Constant(lc), Vector::Constant(rc)) = (lhs, rhs) {
-        let val = eval_scalar_arith(&lc.value, op, &rc.value)?;
+        let val = eval_scalar_arith(lc.value(), op, rc.value())?;
         return Ok(Vector::new_constant(val, len));
     }
     let lhs_cast = if lhs.data_type() != target_dt {
@@ -1113,7 +1118,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             let mut out = MutableBuffer::<$ty>::with_capacity(len);
             let nulls = match (&lhs_cast, &rhs_cast) {
                 (Vector::Constant(c), _) => {
-                    let ScalarValue::$kind(left) = c.value else {
+                    let ScalarValue::$kind(left) = *c.value() else {
                         return Ok(Vector::new_null(target_dt, len));
                     };
                     let (right, nulls) = flat_prim_pair!($kind, rhs_cast);
@@ -1125,7 +1130,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     nulls
                 }
                 (_, Vector::Constant(c)) => {
-                    let ScalarValue::$kind(right) = c.value else {
+                    let ScalarValue::$kind(right) = *c.value() else {
                         return Ok(Vector::new_null(target_dt, len));
                     };
                     let (left, nulls) = flat_prim_pair!($kind, lhs_cast);
@@ -1304,10 +1309,10 @@ macro_rules! eval_signed_unary {
         let f32_fn = $f32_fn;
         let f64_fn = $f64_fn;
         if let Vector::Constant(c) = vec {
-            if c.value.is_null() || c.len == 0 {
+            if c.value().is_null() || c.len == 0 {
                 return Ok(vec.clone());
             }
-            let v = match &c.value {
+            let v = match c.value() {
                 ScalarValue::Int8(x) => x
                     .$int_fn()
                     .map(ScalarValue::Int8)
@@ -1461,7 +1466,7 @@ pub fn eval_bit_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     macroweave::splice!(
         Var in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64] {{
             if let Vector::Constant(c) = vec {
-                return match &c.value {
+                return match c.value() {
                     #(ScalarValue::Var(v) => Ok(Vector::new_constant(ScalarValue::Var(!v), c.len)),)*
                     ScalarValue::Null(dt) if dt.is_integer() => Ok(vec.clone()),
                     _ => exn::bail!(VectorError::type_mismatch("Bitwise NOT requires an integer")),

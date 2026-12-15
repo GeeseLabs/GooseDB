@@ -20,7 +20,6 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::ConcreteVector;
-use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
@@ -645,10 +644,10 @@ impl CompiledLikeMatcher {
             return Ok(Vector::new_null(DataType::Boolean, len));
         }
         if let Vector::Constant(c) = input {
-            if c.value.is_null() {
+            if c.value().is_null() {
                 return Ok(Vector::new_null(DataType::Boolean, len));
             }
-            let ScalarValue::Utf8(s) = &c.value else {
+            let ScalarValue::Utf8(s) = c.value() else {
                 exn::bail!(FunctionError::type_mismatch("Expected LIKE input text"));
             };
             let mut buffer = String::new();
@@ -667,12 +666,10 @@ impl CompiledLikeMatcher {
             && d.values.len() < len
         {
             let (nulls, used) = d.active_codes(mask);
-            let values = self.eval(&d.values, Some(&SelectivityVector::from_bitmap(used)))?;
-            return Ok(Vector::Dictionary(DictionaryVector {
-                indices: d.indices.clone(),
-                values: Arc::new(values),
-                nulls,
-            }));
+            let values_vec = d.values.to_vector();
+            let values = self.eval(&values_vec, Some(&SelectivityVector::from_bitmap(used)))?;
+            return Vector::from_dictionary(d.indices.clone(), values, nulls)
+                .map_err(FunctionError::from_vector);
         }
         let text = input
             .downcast::<Utf8Type>()

@@ -106,22 +106,34 @@ pub(super) fn compare_vector_row_to_scalar(
         (false, false) => {
             // Compare the stored value in place: a dictionary row resolves to its value, and
             // variable-width values are compared as borrowed bytes rather than copied.
-            let (vec, row) = vec.decoded_row(row).unwrap_or((vec, row));
-            let base = match (vec, other) {
-                (Vector::Constant(constant), _) => {
-                    return compare_scalars_with_sort(&constant.value, other, s);
+            let base = match (vec.decoded_row(row), other) {
+                (Some(goose_vector::DecodedRow::Constant(constant)), _) => {
+                    return compare_scalars_with_sort(constant, other, s);
                 }
-                (Vector::Flat(FlatVector::Int32 { values, .. }), ScalarValue::Int32(b))
-                | (Vector::Flat(FlatVector::Date32 { values, .. }), ScalarValue::Date32(b)) => {
-                    values[row].cmp(b)
-                }
-                (Vector::Flat(FlatVector::Int64 { values, .. }), ScalarValue::Int64(b))
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Int32 { values, .. }, row)),
+                    ScalarValue::Int32(b),
+                )
                 | (
-                    Vector::Flat(FlatVector::TimestampMicros { values, .. }),
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Date32 { values, .. }, row)),
+                    ScalarValue::Date32(b),
+                ) => values[row].cmp(b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Int64 { values, .. }, row)),
+                    ScalarValue::Int64(b),
+                )
+                | (
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::TimestampMicros { values, .. },
+                        row,
+                    )),
                     ScalarValue::TimestampMicros(b),
                 ) => values[row].cmp(b),
                 (
-                    Vector::Flat(FlatVector::Decimal128 { values, scale, .. }),
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::Decimal128 { values, scale, .. },
+                        row,
+                    )),
                     ScalarValue::Decimal128(b, _, b_scale),
                 ) => {
                     if *scale == *b_scale {
@@ -130,24 +142,37 @@ pub(super) fn compare_vector_row_to_scalar(
                         goose_ir::decimal::compare(values[row], *scale, *b, *b_scale)
                     }
                 }
-                (Vector::Flat(FlatVector::Float32 { values, .. }), ScalarValue::Float32(b)) => {
-                    sql_cmp_f32(values[row], *b)
-                }
-                (Vector::Flat(FlatVector::Float64 { values, .. }), ScalarValue::Float64(b)) => {
-                    sql_cmp_f64(values[row], *b)
-                }
-                (Vector::Flat(FlatVector::Boolean { values, .. }), ScalarValue::Boolean(b)) => {
-                    values.is_set(row).cmp(b)
-                }
-                (Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), ScalarValue::Utf8(b)) => {
-                    views[row].as_bytes(buffers).cmp(b.as_bytes())
-                }
                 (
-                    Vector::Flat(FlatVector::Binary { views, buffers, .. }),
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Float32 { values, .. }, row)),
+                    ScalarValue::Float32(b),
+                ) => sql_cmp_f32(values[row], *b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Float64 { values, .. }, row)),
+                    ScalarValue::Float64(b),
+                ) => sql_cmp_f64(values[row], *b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Boolean { values, .. }, row)),
+                    ScalarValue::Boolean(b),
+                ) => values.is_set(row).cmp(b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::Utf8 { views, buffers, .. },
+                        row,
+                    )),
+                    ScalarValue::Utf8(b),
+                ) => views[row].as_bytes(buffers).cmp(b.as_bytes()),
+                (
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::Binary { views, buffers, .. },
+                        row,
+                    )),
                     ScalarValue::Binary(b),
                 ) => views[row].0.as_bytes(buffers).cmp(b.as_slice()),
                 (
-                    Vector::Flat(FlatVector::Variant { slices, arena, .. }),
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::Variant { slices, arena, .. },
+                        row,
+                    )),
                     ScalarValue::Variant(b),
                 ) => slices[row].as_variant(arena.as_slice()).cmp(&b.as_ref()),
                 _ => {
@@ -316,33 +341,7 @@ pub(crate) fn spill_slice_with_budget(
     if len == batch.num_rows {
         return Ok(batch.clone());
     }
-    let mut zeros = None;
-    let mut columns = Vec::with_capacity(batch.columns.len());
-    for col in &batch.columns {
-        let value =
-            if matches!(col.as_ref(), Vector::Constant(_)) && col.data_type().is_variable_width() {
-                if zeros.is_none() {
-                    let needed = workspace.saturating_add(len.saturating_mul(size_of::<u32>()));
-                    charge.try_grow(needed.saturating_sub(charge.bytes()))?;
-                }
-                Vector::Dictionary(goose_vector::DictionaryVector {
-                    values: col.clone(),
-                    indices: zeros
-                        .get_or_insert_with(|| goose_vector::AlignedBuffer::new_filled(0, len))
-                        .clone(),
-                    nulls: None,
-                })
-            } else {
-                col.slice(start, len)
-            };
-        columns.push(Arc::new(value));
-    }
-    Ok(RowVector {
-        schema: batch.schema.clone(),
-        columns,
-        num_rows: len,
-        selection: batch.selection.as_ref().map(|m| m.slice(start, len)),
-    })
+    Ok(batch.slice(start, len))
 }
 
 fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
@@ -562,13 +561,19 @@ const HEAP_SLOT: usize = std::mem::size_of::<HeapItem>();
 /// without copying the value.
 fn value_heap_bytes(vector: &Vector, row: usize) -> usize {
     match vector.decoded_row(row) {
-        Some((Vector::Constant(constant), _)) => {
-            scalar_slice_bytes(std::slice::from_ref(&constant.value))
+        Some(goose_vector::DecodedRow::Constant(constant)) => {
+            scalar_slice_bytes(std::slice::from_ref(constant))
                 .saturating_sub(std::mem::size_of::<ScalarValue>())
         }
-        Some((Vector::Flat(FlatVector::Utf8 { views, .. }), i)) => views[i].len as usize,
-        Some((Vector::Flat(FlatVector::Binary { views, .. }), i)) => views[i].0.len as usize,
-        Some((Vector::Flat(FlatVector::Variant { slices, .. }), i)) => slices[i].len as usize,
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, .. }, i)) => {
+            views[i].len as usize
+        }
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Binary { views, .. }, i)) => {
+            views[i].0.len as usize
+        }
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, .. }, i)) => {
+            slices[i].len as usize
+        }
         _ => 0,
     }
 }
@@ -867,9 +872,10 @@ pub(crate) fn compact_dictionary_columns(
                         batch.num_rows,
                     )));
                 } else {
-                    let est_values = take_shared_descriptor_bytes(dict.values.as_ref(), used.len());
+                    let est_values =
+                        take_shared_descriptor_bytes(&dict.values.to_vector(), used.len());
                     scratch.try_grow(est_values.saturating_add(indices_bytes))?;
-                    let values = dict.values.take_shared(&used);
+                    let values = dict.values.to_vector().take_shared(&used).to_flat();
                     let compacted = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
                         indices: goose_vector::AlignedBuffer::from_slice(&indices),
                         values: Arc::new(values),
@@ -2234,7 +2240,11 @@ mod topn_budget_tests {
         for i in 1..2_048_u32 {
             dict_vals.push(ScalarValue::Utf8(format!("{i:04}")));
         }
-        let dict_vec = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_vals).unwrap());
+        let dict_vec = Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &dict_vals)
+                .unwrap()
+                .to_flat(),
+        );
         let mut codes = vec![0_u32; 1_024];
         codes.extend(1_u32..=1_024);
         codes.extend(1_u32..2_048);
@@ -2288,7 +2298,8 @@ mod topn_budget_tests {
                     ScalarValue::Variant(big_variant_b),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let var_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&[0_u32; 16]),
@@ -2321,8 +2332,11 @@ mod topn_budget_tests {
         for i in 1..16_385_u32 {
             wide_dict_vals.push(ScalarValue::Utf8(format!("{i:04}")));
         }
-        let wide_dict_vec =
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &wide_dict_vals).unwrap());
+        let wide_dict_vec = Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &wide_dict_vals)
+                .unwrap()
+                .to_flat(),
+        );
         let mut wide_codes = vec![0_u32; 16_384];
         wide_codes.extend(1_u32..16_385);
         let wide_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
@@ -2894,7 +2908,9 @@ mod topn_budget_tests {
         //    Vec<ScalarValue>.
         let mix_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let mix_dict = Arc::new(
-            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("abcd".to_owned())]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("abcd".to_owned())])
+                .unwrap()
+                .to_flat(),
         );
         let mix_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&vec![0_u32; 8192]),
@@ -3125,7 +3141,7 @@ mod topn_budget_tests {
     }
 
     #[test]
-    fn suffix_broadcasts_share_one_admitted_index_buffer() {
+    fn suffix_broadcasts_share_storage_with_zero_index_overhead() {
         let schema = Arc::new(Schema::new(
             (0..100)
                 .map(|i| Field::new(format!("s{i}"), DataType::Utf8, false))
@@ -3135,16 +3151,20 @@ mod topn_budget_tests {
             ScalarValue::Utf8("text".into()),
             100001,
         ));
-        let batch = RowVector::new(schema, vec![column; 100]).unwrap();
+        let batch = RowVector::new(schema, vec![column.clone(); 100]).unwrap();
         let pool = MemoryPool::new(400000);
         let (slice, lease) = spill_slice(&batch, 1, 100000, Some(&pool)).unwrap();
-        assert_eq!(lease.bytes(), 400000);
-        let index = |i| match slice.column(i).as_ref() {
-            Vector::Dictionary(d) => d.indices.as_ptr(),
-            _ => panic!("expected broadcast"),
+        assert_eq!(lease.bytes(), 0);
+        let Vector::Constant(orig) = column.as_ref() else {
+            panic!("expected constant");
         };
-        assert_eq!(index(0), index(99));
-        assert!(spill_slice(&batch, 1, 100000, Some(&pool)).is_err());
+        for i in [0, 99] {
+            let Vector::Constant(sliced) = slice.column(i).as_ref() else {
+                panic!("expected constant broadcast");
+            };
+            assert!(sliced.shares_storage(orig));
+            assert_eq!(sliced.len, 100000);
+        }
         drop((slice, lease));
         assert_eq!(pool.reserved_bytes(), 0);
     }
@@ -3646,10 +3666,8 @@ mod topn_budget_tests {
         let pool = MemoryPool::new(1 << 20);
         let _scope = pool.enter_eval_memory_scope();
         let subset = batch.gather_selected(&[1], &[1, 3]).unwrap();
-        let Vector::Dictionary(d) = subset.column(0).as_ref() else {
-            panic!("expected shared constant")
-        };
-        assert!(Arc::ptr_eq(&source, &d.values));
+        assert!(matches!(subset.column(0).as_ref(), Vector::Constant(_)));
+        assert!(subset.column(0).shares_storage(&source));
         for out in [
             crate::expr_eval::eval_expr(&expr, &batch),
             program.try_eval_one_trusted(&batch, None).unwrap(),
@@ -3682,7 +3700,7 @@ mod topn_budget_tests {
         assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
 
         let dict = Vector::Dictionary(goose_vector::DictionaryVector {
-            values: Arc::new(text()),
+            values: Arc::new(text().to_flat()),
             indices: goose_vector::AlignedBuffer::new_filled(0, 32),
             nulls: None,
         });
@@ -3704,7 +3722,7 @@ mod topn_budget_tests {
         let flat =
             |n| Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(1); n]).unwrap();
         let dict = Vector::Dictionary(goose_vector::DictionaryVector {
-            values: Arc::new(flat(1)),
+            values: Arc::new(flat(1).to_flat()),
             indices: goose_vector::AlignedBuffer::new_filled(0, 4),
             nulls: None,
         });
@@ -3880,10 +3898,12 @@ mod topn_budget_tests {
         assert!(memory.bytes() < 2 << 20);
         assert_eq!(keys[0].len(), 2);
         let (slice, _charge) = spill_slice(&batch, 1, 1, memory.pool()).unwrap();
-        let Vector::Dictionary(dict) = slice.column(0).as_ref() else {
-            panic!("expected shared broadcast")
+        let (Vector::Constant(sliced), Vector::Constant(orig)) =
+            (slice.column(0).as_ref(), source.as_ref())
+        else {
+            panic!("expected shared constant broadcast")
         };
-        assert!(Arc::ptr_eq(&dict.values, &source));
+        assert!(sliced.shares_storage(orig));
     }
 
     #[test]
@@ -3896,7 +3916,11 @@ mod topn_budget_tests {
         let expr = goose_ir::Expr::Try(Box::new(parse));
         for malformed in [0, 8191] {
             let dict = Vector::Dictionary(goose_vector::DictionaryVector {
-                values: Arc::new(Vector::from_scalars(&DataType::Utf8, &values).unwrap()),
+                values: Arc::new(
+                    Vector::from_scalars(&DataType::Utf8, &values)
+                        .unwrap()
+                        .to_flat(),
+                ),
                 indices: goose_vector::AlignedBuffer::from_fn(8192, |i| u32::from(i != malformed)),
                 nulls: None,
             });
@@ -3929,7 +3953,9 @@ mod topn_budget_tests {
         let value = Vector::new_constant(ScalarValue::Utf8("x".repeat(1 << 20)), 2)
             .with_active_rows(Some(&mask))
             .unwrap();
-        let required = (1 << 20) + descriptor_bytes(&DataType::Utf8, 2) + 1;
+        // Masked constants back a 1-entry FlatVector dictionary whose string slab is shared
+        // zero-copy on flatten, so only the descriptor views and validity byte are needed.
+        let required = descriptor_bytes(&DataType::Utf8, 2) + 1;
         assert_eq!(
             crate::operators::window::flatten_workspace_bytes(&value),
             required
@@ -4774,7 +4800,7 @@ mod topn_selection_tests {
             let flat = Arc::new(Vector::from_scalars(&data_type, &values).unwrap());
             let reversed: Vec<u32> = (0..values.len() as u32).rev().collect();
             let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
-                values: flat.clone(),
+                values: Arc::new(flat.to_flat()),
                 indices: goose_vector::AlignedBuffer::from_slice(&reversed),
                 nulls: None,
             });

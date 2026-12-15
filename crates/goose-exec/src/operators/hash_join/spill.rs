@@ -160,14 +160,14 @@ impl SpillKeyRange {
         // Including physical values under nulls or unreferenced dictionary
         // entries can widen an advisory range, and can never exclude a match.
         let limits = match vector {
-            Vector::Dictionary(d) => return self.observe(&d.values),
+            Vector::Dictionary(d) => return self.observe(&d.values.to_vector()),
             Vector::Flat(FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. }) => {
                 bounds(values)
             }
             Vector::Flat(
                 FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. },
             ) => bounds(values),
-            Vector::Constant(c) => match &c.value {
+            Vector::Constant(c) => match c.value() {
                 goose_ir::ScalarValue::Int32(v) | goose_ir::ScalarValue::Date32(v) => {
                     Some((i64::from(*v), i64::from(*v)))
                 }
@@ -2242,7 +2242,7 @@ mod arbitration_tests {
     fn grace_dictionary_hash_table_is_optional_and_scoped() {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let column = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
-            values: int_batch(&schema, 0..4).column(0).clone(),
+            values: Arc::new(int_batch(&schema, 0..4).column(0).to_flat()),
             indices: goose_vector::AlignedBuffer::from_fn(64, |i| (i % 4) as u32),
             nulls: None,
         }));
@@ -2273,20 +2273,14 @@ mod arbitration_tests {
             1,
             2,
         );
-        let dict = |values| {
-            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
-                values,
-                indices: goose_vector::AlignedBuffer::new_filled(0, 1),
-                nulls: None,
-            }))
+        let dict = |values: Vector| {
+            Vector::from_dictionary(goose_vector::AlignedBuffer::new_filled(0, 1), values, None)
+                .unwrap()
         };
-        let payload = Arc::new(Vector::new_constant(
-            ScalarValue::Utf8("a".repeat(2 << 20)),
-            1,
-        ));
+        let payload = Vector::new_constant(ScalarValue::Utf8("a".repeat(2 << 20)), 1);
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
-            vec![dict(dict(payload))],
+            vec![Arc::new(dict(dict(payload)))],
         )
         .unwrap();
         collector.ingest_batch(batch).unwrap();

@@ -109,7 +109,7 @@ fn goose_frame_zero_copy_alignment_pointer_identity_dedup_and_corruption() {
     let dict_indices: Vec<u32> = (0..n).map(|i| (i % 3) as u32).collect();
     let dict_vec = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from(dict_indices),
-        values: Arc::new(dict_values),
+        values: Arc::new(dict_values.to_flat()),
         nulls: None,
     });
 

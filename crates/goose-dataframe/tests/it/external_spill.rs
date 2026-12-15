@@ -752,7 +752,11 @@ fn dictionary_group_counts_survive_radix_spill() {
                 .map(|i| ScalarValue::Utf8(format!("value_{:06}", group * 64 + i)))
                 .collect::<Vec<_>>();
             let column = Vector::Dictionary(goose_vector::DictionaryVector {
-                values: Arc::new(Vector::from_scalars(&DataType::Utf8, &values).unwrap()),
+                values: Arc::new(
+                    Vector::from_scalars(&DataType::Utf8, &values)
+                        .unwrap()
+                        .to_flat(),
+                ),
                 indices: goose_vector::AlignedBuffer::from_slice(
                     &(0..512).map(|i| i % 64).collect::<Vec<_>>(),
                 ),

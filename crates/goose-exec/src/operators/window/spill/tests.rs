@@ -1419,7 +1419,8 @@ fn shared_dictionary_input_batches_deduplicate_label_slab_charge() {
                 })
                 .collect::<Vec<_>>(),
         )
-        .unwrap(),
+        .unwrap()
+        .to_flat(),
     );
     let input_schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Int64, false),
@@ -1535,10 +1536,13 @@ fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
                 })
                 .collect::<Vec<_>>(),
         )
-        .unwrap(),
+        .unwrap()
+        .to_flat(),
     );
     let mut slab_bytes = 0usize;
-    labels.visit_allocations(&mut |_, bytes| slab_bytes += bytes);
+    labels
+        .to_vector()
+        .visit_allocations(&mut |_, bytes| slab_bytes += bytes);
     assert!(slab_bytes > 200 * 1024);
 
     let input_schema = Arc::new(Schema::new(vec![
@@ -1894,7 +1898,8 @@ fn bounded_pool_compact_rank_never_silently_drops_input_on_oom() {
                 .map(|i| ScalarValue::Utf8(format!("p{i}_{}", "x".repeat(2_000))))
                 .collect::<Vec<_>>(),
         )
-        .unwrap(),
+        .unwrap()
+        .to_flat(),
     );
     let indices: Vec<u32> = (0..n).map(|r| (r % 4) as u32).collect();
     let ord_vals: Vec<ScalarValue> = (0..n).map(|r| ScalarValue::Int64(r as i64)).collect();

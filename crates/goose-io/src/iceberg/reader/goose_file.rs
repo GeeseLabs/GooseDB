@@ -868,10 +868,9 @@ fn table_column(
         FileColumnSource::Promoted { file_col_idx, .. } => {
             Arc::new(promote_vector(stored(*file_col_idx)?, target)?)
         }
-        FileColumnSource::Constant(value) => Arc::new(Vector::Constant(ConstantVector {
-            value: value.clone(),
-            len: rows,
-        })),
+        FileColumnSource::Constant(value) => {
+            Arc::new(Vector::Constant(ConstantVector::new(value.clone(), rows)))
+        }
         FileColumnSource::Lineage {
             file_col_idx,
             fallback,

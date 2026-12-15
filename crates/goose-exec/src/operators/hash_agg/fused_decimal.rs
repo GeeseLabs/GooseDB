@@ -104,12 +104,12 @@ impl ColKey {
             Vector::Dictionary(dict) if dict.nulls.is_none() && dict.indices.len() == rows => {
                 let indices = dict.indices.as_slice();
                 let (values, scale) = match dict.values.as_ref() {
-                    Vector::Flat(FlatVector::Decimal128 {
+                    FlatVector::Decimal128 {
                         values,
                         precision: p @ 1..=38,
                         scale,
                         nulls: None,
-                    }) if (0..=(*p as i8)).contains(scale) => (
+                    } if (0..=(*p as i8)).contains(scale) => (
                         // An entry wider than 64 bits gets a magnitude that fails every
                         // bound, so only a row that references it rejects the batch.
                         Cow::Owned(
@@ -120,10 +120,10 @@ impl ColKey {
                         ),
                         *scale,
                     ),
-                    Vector::Flat(FlatVector::Int64 {
+                    FlatVector::Int64 {
                         values,
                         nulls: None,
-                    }) => (Cow::Borrowed(values.as_slice()), narrow_scale?),
+                    } => (Cow::Borrowed(values.as_slice()), narrow_scale?),
                     _ => return None,
                 };
                 let max_code = indices.iter().fold(0u32, |max, &code| max.max(code));
@@ -140,7 +140,7 @@ impl ColKey {
                     scale,
                 ))
             }
-            Vector::Constant(c) if c.len == rows => match c.value {
+            Vector::Constant(c) if c.len == rows => match *c.value() {
                 ScalarValue::Decimal128(v, p @ 1..=38, scale)
                     if (0..=(p as i8)).contains(&scale) =>
                 {
@@ -1390,7 +1390,7 @@ mod tests {
                 let codes: Vec<u32> = codes.into_iter().map(|c| c + 1).collect();
                 Arc::new(Vector::Dictionary(DictionaryVector {
                     indices: codes.into(),
-                    values: Arc::new(inner),
+                    values: Arc::new(inner.to_flat()),
                     nulls: None,
                 }))
             }
@@ -1555,7 +1555,7 @@ mod tests {
         )
         .unwrap();
         let broadcast =
-            |value: ScalarValue| Arc::new(Vector::Constant(ConstantVector { value, len: n }));
+            |value: ScalarValue| Arc::new(Vector::Constant(ConstantVector::new(value, n)));
         let encoded = RowVector::new(
             schema.clone(),
             vec![
@@ -1621,7 +1621,7 @@ mod tests {
             ScalarValue::Decimal128(1 << 70, 38, 2),
         ] {
             let mut cols = base();
-            cols[3] = Arc::new(Vector::Constant(ConstantVector { value, len: n }));
+            cols[3] = Arc::new(Vector::Constant(ConstantVector::new(value, n)));
             assert!(!attempt(cols));
         }
 

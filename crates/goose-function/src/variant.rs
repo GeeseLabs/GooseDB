@@ -128,17 +128,22 @@ pub(crate) fn eval_make_array(
                     builder.add_json_null();
                     continue;
                 }
-                Some((Vector::Constant(c), _)) => builder.add_scalar(&c.value),
-                Some((Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), i)) => {
-                    builder.add_string(views[i].as_str(buffers))
+                Some(goose_vector::DecodedRow::Constant(v)) => builder.add_scalar(v),
+                Some(goose_vector::DecodedRow::Flat(
+                    FlatVector::Utf8 { views, buffers, .. },
+                    i,
+                )) => builder.add_string(views[i].as_str(buffers)),
+                Some(goose_vector::DecodedRow::Flat(
+                    FlatVector::Binary { views, buffers, .. },
+                    i,
+                )) => builder.add_binary(views[i].0.as_bytes(buffers)),
+                Some(goose_vector::DecodedRow::Flat(
+                    FlatVector::Variant { slices, arena, .. },
+                    i,
+                )) => builder.add_value(slices[i].as_variant(arena.as_slice())),
+                Some(goose_vector::DecodedRow::Flat(flat, i)) => {
+                    builder.add_scalar(&flat.get_scalar(i))
                 }
-                Some((Vector::Flat(FlatVector::Binary { views, buffers, .. }), i)) => {
-                    builder.add_binary(views[i].0.as_bytes(buffers))
-                }
-                Some((Vector::Flat(FlatVector::Variant { slices, arena, .. }), i)) => {
-                    builder.add_value(slices[i].as_variant(arena.as_slice()))
-                }
-                Some((v, i)) => builder.add_scalar(&v.get_scalar(i)),
             }
             .map_err(FunctionError::from_ir)?;
         }
@@ -154,13 +159,10 @@ pub(crate) fn eval_make_array(
 fn text_at(v: &Vector, row: usize) -> exn::Result<Option<&str>, FunctionError> {
     match v.decoded_row(row) {
         None => Ok(None),
-        Some((Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), i)) => {
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i)) => {
             Ok(Some(views[i].as_str(buffers)))
         }
-        Some((Vector::Constant(c), _)) => match &c.value {
-            ScalarValue::Utf8(s) => Ok(Some(s)),
-            _ => exn::bail!(FunctionError::type_mismatch("Expected UTF-8 string")),
-        },
+        Some(goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s))) => Ok(Some(s)),
         _ => exn::bail!(FunctionError::type_mismatch("Expected UTF-8 string")),
     }
 }
@@ -413,10 +415,10 @@ pub fn eval_to_json(
     let mut guard = EvalScratchGuard::default();
     let mut scratch = String::new();
     if let Vector::Constant(c) = arg {
-        if c.value.is_null() {
+        if c.value().is_null() {
             return Ok(Vector::new_null(DataType::Utf8, len));
         }
-        write_scalar_json(&c.value, &mut scratch, &mut guard)?;
+        write_scalar_json(c.value(), &mut scratch, &mut guard)?;
         guard.transfer_to_scope();
         return Ok(Vector::new_constant(ScalarValue::Utf8(scratch), len));
     }
@@ -426,34 +428,38 @@ pub fn eval_to_json(
             out.append_null();
             continue;
         }
-        let Some((source, row)) = arg.decoded_row(i) else {
+        let Some(decoded) = arg.decoded_row(i) else {
             out.append_null();
             continue;
         };
-        match source {
-            Vector::Flat(FlatVector::Variant { slices, arena, .. }) => {
+        match decoded {
+            goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, arena, .. }, row) => {
                 write_json(
                     slices[row].as_variant(arena.as_slice()),
                     &mut scratch,
                     &mut guard,
                 )?;
             }
-            Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
+            goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, row) => {
                 write_json(
                     VariantRef::String(views[row].as_str(buffers)),
                     &mut scratch,
                     &mut guard,
                 )?;
             }
-            Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {
+            goose_vector::DecodedRow::Flat(FlatVector::Binary { views, buffers, .. }, row) => {
                 write_json(
                     VariantRef::Binary(views[row].0.as_bytes(buffers)),
                     &mut scratch,
                     &mut guard,
                 )?;
             }
-            Vector::Constant(c) => write_scalar_json(&c.value, &mut scratch, &mut guard)?,
-            _ => write_scalar_json(&source.get_scalar(row), &mut scratch, &mut guard)?,
+            goose_vector::DecodedRow::Constant(v) => {
+                write_scalar_json(v, &mut scratch, &mut guard)?
+            }
+            goose_vector::DecodedRow::Flat(flat, row) => {
+                write_scalar_json(&flat.get_scalar(row), &mut scratch, &mut guard)?
+            }
         }
         out.try_append_str(&scratch)
             .map_err(FunctionError::from_vector)?;
@@ -530,7 +536,7 @@ pub(crate) fn eval_subscript(
         let n = array.len() as i128;
         let position = |arg: &Vector| {
             let index = match arg {
-                Vector::Constant(c) => c.value.as_integer(),
+                Vector::Constant(c) => c.value().as_integer(),
                 _ => arg.get_scalar(row).as_integer(),
             };
             index.map(|x| if x < 0 { n + x + 1 } else { x })

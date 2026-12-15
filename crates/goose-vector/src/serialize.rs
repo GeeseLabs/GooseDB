@@ -316,7 +316,7 @@ mod chunk_tests {
             )])),
             vec![Arc::new(Vector::Dictionary(DictionaryVector {
                 indices: vec![0, u32::MAX].into(),
-                values: Arc::new(Vector::new_constant(ScalarValue::Int32(7), 1)),
+                values: Arc::new(Vector::new_constant(ScalarValue::Int32(7), 1).to_flat()),
                 nulls: Some(valid.freeze()),
             }))],
         )
@@ -383,7 +383,11 @@ mod chunk_tests {
             ScalarValue::Utf8("long text with 🦀".into()),
             ScalarValue::Null(DataType::Utf8),
         ];
-        let values = Arc::new(Vector::from_scalars(&DataType::Utf8, &words).unwrap());
+        let values = Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &words)
+                .unwrap()
+                .to_flat(),
+        );
         let batch = RowVector::new(
             schema,
             vec![
@@ -393,7 +397,7 @@ mod chunk_tests {
                     values: values.clone(),
                     nulls: Some(Bitmap::from_bools(&[true, false, true])),
                 })),
-                values,
+                Arc::new(values.to_vector()),
             ],
         )
         .unwrap();
@@ -455,7 +459,7 @@ mod chunk_tests {
             schema,
             vec![Arc::new(Vector::Dictionary(DictionaryVector {
                 indices: vec![0, 0].into(),
-                values: Arc::new(Vector::new_constant(ScalarValue::Int32(3), 1)),
+                values: Arc::new(Vector::new_constant(ScalarValue::Int32(3), 1).to_flat()),
                 nulls: None,
             }))],
         )

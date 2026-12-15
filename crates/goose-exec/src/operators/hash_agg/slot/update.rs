@@ -149,9 +149,9 @@ impl TypedAccCol {
         let flat = match vec {
             Vector::Flat(f) => f,
             Vector::Constant(c) => {
-                if !c.value.is_null() {
+                if !c.value().is_null() {
                     for _ in 0..active_count {
-                        self.add_scalar_at(0, &c.value);
+                        self.add_scalar_at(0, c.value());
                     }
                 }
                 return;
@@ -330,9 +330,9 @@ impl TypedAccCol {
         let flat = match vec {
             Vector::Flat(f) => f,
             Vector::Constant(c) => {
-                if !c.value.is_null() {
+                if !c.value().is_null() {
                     for &g in gids {
-                        self.add_scalar_at(g as usize, &c.value);
+                        self.add_scalar_at(g as usize, c.value());
                     }
                 }
                 return;

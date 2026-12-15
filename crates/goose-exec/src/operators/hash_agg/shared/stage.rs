@@ -641,7 +641,7 @@ impl DriverRadixStage {
             None
         };
         let single_const_null = self.single_null_route
-            && matches!(key_vecs[0].as_ref(), Vector::Constant(c) if c.value.is_null());
+            && matches!(key_vecs[0].as_ref(), Vector::Constant(c) if c.value().is_null());
 
         let active_count = if active_indices.is_empty() {
             num_rows
@@ -724,14 +724,14 @@ pub(super) fn scatter_column(
     let flat;
     let flat = match vec {
         Vector::Constant(c) => {
-            let view = match (&c.value, slabs.as_deref_mut()) {
+            let view = match (c.value(), slabs.as_deref_mut()) {
                 (ScalarValue::Utf8(s), Some(sl)) => Some(sl.push_constant(s.as_bytes())),
                 (ScalarValue::Binary(b), Some(sl)) => Some(sl.push_constant(b)),
                 _ => None,
             };
             for (part, rows) in parts.iter_mut().zip(part_rows) {
                 if !rows.is_empty() {
-                    get_col(part).append_constant(&c.value, rows.len(), view)?;
+                    get_col(part).append_constant(c.value(), rows.len(), view)?;
                 }
             }
             return Ok(());

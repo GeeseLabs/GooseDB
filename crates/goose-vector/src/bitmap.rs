@@ -686,10 +686,10 @@ mod tests {
 
     #[test]
     fn nullable_dictionary_try_to_flat_fast_and_oob_null_fallback_agree() {
-        let values = Arc::new(Vector::Flat(FlatVector::Int32 {
+        let values = Arc::new(FlatVector::Int32 {
             values: AlignedBuffer::from_slice(&[10, 20, 30]),
             nulls: None,
-        }));
+        });
         let nulls = Bitmap::from_bools(&[true, false, true, false]);
         // Fast path: null slots hold in-bounds index 0
         let fast = Vector::Dictionary(DictionaryVector {

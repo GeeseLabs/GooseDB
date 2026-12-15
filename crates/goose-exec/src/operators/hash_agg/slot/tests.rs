@@ -319,7 +319,7 @@ fn signed_sum_partial_emits_constant_high_and_validates_null_consistency() {
     let partial = col.emit_slice(0, 3, &spec, HashAggMode::Partial).unwrap();
     assert!(matches!(
         partial[1].as_ref(),
-        Vector::Constant(c) if c.value == ScalarValue::Int64(0) && c.len == 3
+        Vector::Constant(c) if *c.value() == ScalarValue::Int64(0) && c.len == 3
     ));
     let mut dst = ColumnarAccs::new(Arc::new(vec![spec.clone()]));
     for _ in 0..3 {

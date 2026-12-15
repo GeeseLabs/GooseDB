@@ -562,7 +562,8 @@ fn eval_transform(
     if len == 0
         || active.is_some_and(SelectivityVector::is_empty_selection)
         || args.iter().any(|v| {
-            v.data_type() == DataType::Null || matches!(v, Vector::Constant(c) if c.value.is_null())
+            v.data_type() == DataType::Null
+                || matches!(v, Vector::Constant(c) if c.value().is_null())
         })
     {
         return Ok(Vector::new_null(DataType::Utf8, len));
@@ -1086,7 +1087,7 @@ fn write_scalar_bounded(
     Ok(())
 }
 
-fn concat_arg_len(source: &Vector, row: usize) -> usize {
+fn concat_arg_len(row: goose_vector::DecodedRow<'_>) -> usize {
     struct Counter(usize);
     impl std::fmt::Write for Counter {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
@@ -1096,21 +1097,25 @@ fn concat_arg_len(source: &Vector, row: usize) -> usize {
     }
     let binary = |n: usize| n.saturating_mul(2).saturating_add(2);
     let owned;
-    let value = match source {
-        Vector::Flat(FlatVector::Utf8 { views, .. }) => return views[row].len as usize,
-        Vector::Flat(FlatVector::Binary { views, .. }) => return binary(views[row].0.len as usize),
-        Vector::Flat(FlatVector::Variant { slices, arena, .. }) => {
+    let value = match row {
+        goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, .. }, i) => {
+            return views[i].len as usize;
+        }
+        goose_vector::DecodedRow::Flat(FlatVector::Binary { views, .. }, i) => {
+            return binary(views[i].0.len as usize);
+        }
+        goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, arena, .. }, i) => {
             let mut count = Counter(0);
             goose_ir::variant::json::write_variant_json_to(
-                slices[row].as_variant(arena.as_slice()),
+                slices[i].as_variant(arena.as_slice()),
                 &mut count,
             )
             .expect("infallible length counter");
             return count.0;
         }
-        Vector::Constant(c) => &c.value,
-        _ => {
-            owned = source.get_scalar(row);
+        goose_vector::DecodedRow::Constant(v) => v,
+        goose_vector::DecodedRow::Flat(flat, i) => {
+            owned = flat.get_scalar(i);
             &owned
         }
     };
@@ -1139,23 +1144,23 @@ fn eval_mixed_concat(
         .map_err(FunctionError::from_vector)?;
     let mut scratch = String::new();
     let mut scratch_guard = goose_vector::eval_memory::EvalScratchGuard::default();
-    let write_arg = |(source, i): (&Vector, usize),
+    let write_arg = |item: goose_vector::DecodedRow<'_>,
                      scratch: &mut String,
                      guard: &mut goose_vector::eval_memory::EvalScratchGuard|
      -> exn::Result<(), FunctionError> {
-        match source {
-            Vector::Constant(c) => match &c.value {
+        match item {
+            goose_vector::DecodedRow::Constant(sv) => match sv {
                 ScalarValue::Utf8(s) => push_bounded_guarded(scratch, s, guard)?,
                 ScalarValue::Binary(b) => push_binary_hex_bounded(b, scratch, guard)?,
                 other => write_scalar_bounded(other, scratch, guard)?,
             },
-            Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
+            goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i) => {
                 push_bounded_guarded(scratch, views[i].as_str(buffers), guard)?
             }
-            Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {
+            goose_vector::DecodedRow::Flat(FlatVector::Binary { views, buffers, .. }, i) => {
                 push_binary_hex_bounded(views[i].0.as_bytes(buffers), scratch, guard)?
             }
-            Vector::Flat(FlatVector::Variant { slices, arena, .. }) => {
+            goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, arena, .. }, i) => {
                 let mut writer = BoundedWriter {
                     out: scratch,
                     guard,
@@ -1170,7 +1175,9 @@ fn eval_mixed_concat(
                     return Err(writer.error.unwrap_or_else(|| string_overflow().into()));
                 }
             }
-            _ => write_scalar_bounded(&source.get_scalar(i), scratch, guard)?,
+            goose_vector::DecodedRow::Flat(flat, i) => {
+                write_scalar_bounded(&flat.get_scalar(i), scratch, guard)?
+            }
         }
         Ok(())
     };
@@ -1195,13 +1202,13 @@ fn eval_mixed_concat(
         let items = || values.iter().filter_map(|v| v.decoded_row(row));
         // Check the complete row before admitting scratch. TRY must see a
         // recoverable overflow even if the first item alone exceeds the pool.
-        let sep_len = separator.map_or(0, |(v, i)| concat_arg_len(v, i));
+        let sep_len = separator.map_or(0, concat_arg_len);
         let mut needed = 0usize;
-        for (index, (v, i)) in items().enumerate() {
+        for (index, item) in items().enumerate() {
             if index != 0 {
                 needed = needed.saturating_add(sep_len);
             }
-            needed = needed.saturating_add(concat_arg_len(v, i));
+            needed = needed.saturating_add(concat_arg_len(item));
             if needed > MAX_STRING_BYTES {
                 exn::bail!(string_overflow());
             }
@@ -1482,7 +1489,7 @@ mod typed_text_tests {
         )
         .unwrap();
         let text = Vector::Dictionary(DictionaryVector {
-            values: std::sync::Arc::new(text),
+            values: std::sync::Arc::new(text.to_flat()),
             indices: AlignedBuffer::from_slice(&[0u32, 1, 0, 0, 0]),
             nulls: Some(Bitmap::from_bools(&[true, true, false, true, true])),
         });

@@ -129,16 +129,17 @@ pub(super) fn borrows_bitmap(frame: Frame<'_>, slots: &[usize], ptr: usize) -> b
         bitmap.visit_allocation(&mut |id, _| found |= id == ptr);
         found
     };
-    slots.iter().any(|&slot| {
-        let mut input = frame.column(slot).as_ref();
-        while let Vector::Dictionary(d) = input {
-            if d.nulls.as_ref().is_some_and(same) {
-                return true;
-            }
-            input = &d.values;
+    slots.iter().any(|&slot| match frame.column(slot).as_ref() {
+        Vector::Dictionary(d) => {
+            d.nulls.as_ref().is_some_and(same)
+                || d.values.nulls().is_some_and(same)
+                || matches!(d.values.as_ref(), FlatVector::Boolean { values, .. } if same(values))
         }
-        matches!(input, Vector::Flat(f) if f.nulls().is_some_and(same)
-            || matches!(f, FlatVector::Boolean { values, .. } if same(values)))
+        Vector::Flat(f) => {
+            f.nulls().is_some_and(same)
+                || matches!(f, FlatVector::Boolean { values, .. } if same(values))
+        }
+        Vector::Constant(_) => false,
     })
 }
 
@@ -217,7 +218,7 @@ fn compare(
             goose_vector::eval_comparison(lhs, op, rhs).map_err(ExecError::from_vector)?
         };
         return scalar_selection(
-            matches!(scalar, Vector::Constant(c) if c.value == ScalarValue::Boolean(true)),
+            matches!(scalar, Vector::Constant(c) if *c.value() == ScalarValue::Boolean(true)),
             n,
             active,
         );
@@ -284,7 +285,7 @@ fn boolean_selection(
     let bits = bitmap_bytes(input.len());
     let masked = active.is_some_and(|s| !s.is_all_selected());
     let bytes = match input {
-        Vector::Constant(c) if c.value == ScalarValue::Boolean(true) => 0,
+        Vector::Constant(c) if *c.value() == ScalarValue::Boolean(true) => 0,
         Vector::Flat(f) => bits * (usize::from(masked) + usize::from(f.nulls().is_some())),
         Vector::Dictionary(d)
             if d.values.len() <= active.map_or(input.len(), SelectivityVector::active_count) =>

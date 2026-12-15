@@ -431,10 +431,10 @@ pub fn decode_v2_page(
 
     let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
     if all_null {
-        return Ok(Vector::Constant(ConstantVector {
-            value: ScalarValue::Null(field.data_type.clone()),
-            len: num_rows,
-        }));
+        return Ok(Vector::Constant(ConstantVector::new(
+            ScalarValue::Null(field.data_type.clone()),
+            num_rows,
+        )));
     }
     let body = &raw[body_start..];
     let int_kind = int_like_kind(field, narrow_decimal_i64);
@@ -447,10 +447,10 @@ pub fn decode_v2_page(
                 }
                 let v = i64::from_le_bytes(body[0..8].try_into().unwrap());
                 if nulls.is_none() {
-                    return Ok(Vector::Constant(ConstantVector {
-                        value: kind.to_scalar(v),
-                        len: num_rows,
-                    }));
+                    return Ok(Vector::Constant(ConstantVector::new(
+                        kind.to_scalar(v),
+                        num_rows,
+                    )));
                 }
                 scratch.tmp_i64.clear();
                 scratch.tmp_i64.resize(num_rows, v);
@@ -463,10 +463,10 @@ pub fn decode_v2_page(
                     }
                     let v = i128::from_le_bytes(body[0..16].try_into().unwrap());
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Decimal128(v, *p, *s),
-                            len: num_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Decimal128(v, *p, *s),
+                            num_rows,
+                        )))
                     } else {
                         let mut b = MutableBuffer::<i128>::with_capacity(num_rows);
                         b.resize(num_rows, v);
@@ -484,10 +484,10 @@ pub fn decode_v2_page(
                     }
                     let v = u64::from_le_bytes(body[0..8].try_into().unwrap());
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::UInt64(v),
-                            len: num_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::UInt64(v),
+                            num_rows,
+                        )))
                     } else {
                         let mut b = MutableBuffer::<u64>::with_capacity(num_rows);
                         b.resize(num_rows, v);
@@ -504,10 +504,10 @@ pub fn decode_v2_page(
                     let v =
                         f64::from_bits(u64::from_le_bytes(body[0..8].try_into().unwrap())) as f32;
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Float32(v),
-                            len: num_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Float32(v),
+                            num_rows,
+                        )))
                     } else {
                         let mut b = MutableBuffer::<f32>::with_capacity(num_rows);
                         b.resize(num_rows, v);
@@ -523,10 +523,10 @@ pub fn decode_v2_page(
                     }
                     let v = f64::from_bits(u64::from_le_bytes(body[0..8].try_into().unwrap()));
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Float64(v),
-                            len: num_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Float64(v),
+                            num_rows,
+                        )))
                     } else {
                         let mut b = MutableBuffer::<f64>::with_capacity(num_rows);
                         b.resize(num_rows, v);
@@ -542,10 +542,10 @@ pub fn decode_v2_page(
                     }
                     let v = body[0] != 0;
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Boolean(v),
-                            len: num_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Boolean(v),
+                            num_rows,
+                        )))
                     } else {
                         let bm = if v {
                             Bitmap::new_all_set(num_rows)
@@ -580,10 +580,10 @@ pub fn decode_v2_page(
                         }
                         Ok(Vector::Flat(b.finish()))
                     } else {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Utf8(s.to_owned()),
-                            len: num_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Utf8(s.to_owned()),
+                            num_rows,
+                        )))
                     }
                 }
                 DataType::Binary => {
@@ -608,10 +608,10 @@ pub fn decode_v2_page(
                         }
                         Ok(Vector::Flat(b.finish()))
                     } else {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Binary(bytes.to_vec()),
-                            len: num_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Binary(bytes.to_vec()),
+                            num_rows,
+                        )))
                     }
                 }
                 _ => exn::bail!(IoError::data_corruption("Unsupported Constant page type")),
@@ -843,10 +843,10 @@ pub fn decode_v2_page_selected(
 
     let (nulls, body_start, all_null) = decode_null_header_selected(raw, num_rows, active_rows)?;
     if all_null {
-        return Ok(Vector::Constant(ConstantVector {
-            value: ScalarValue::Null(field.data_type.clone()),
-            len: out_rows,
-        }));
+        return Ok(Vector::Constant(ConstantVector::new(
+            ScalarValue::Null(field.data_type.clone()),
+            out_rows,
+        )));
     }
     let body = &raw[body_start..];
     let int_kind = int_like_kind(field, narrow_decimal_i64);
@@ -859,10 +859,10 @@ pub fn decode_v2_page_selected(
                 }
                 let v = i64::from_le_bytes(body[0..8].try_into().unwrap());
                 if nulls.is_none() {
-                    return Ok(Vector::Constant(ConstantVector {
-                        value: kind.to_scalar(v),
-                        len: out_rows,
-                    }));
+                    return Ok(Vector::Constant(ConstantVector::new(
+                        kind.to_scalar(v),
+                        out_rows,
+                    )));
                 }
                 scratch.tmp_i64.clear();
                 scratch.tmp_i64.resize(out_rows, v);
@@ -875,10 +875,10 @@ pub fn decode_v2_page_selected(
                     }
                     let v = i128::from_le_bytes(body[0..16].try_into().unwrap());
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Decimal128(v, *p, *s),
-                            len: out_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Decimal128(v, *p, *s),
+                            out_rows,
+                        )))
                     } else {
                         let mut b = MutableBuffer::<i128>::with_capacity(out_rows);
                         b.resize(out_rows, v);
@@ -896,10 +896,10 @@ pub fn decode_v2_page_selected(
                     }
                     let v = u64::from_le_bytes(body[0..8].try_into().unwrap());
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::UInt64(v),
-                            len: out_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::UInt64(v),
+                            out_rows,
+                        )))
                     } else {
                         let mut b = MutableBuffer::<u64>::with_capacity(out_rows);
                         b.resize(out_rows, v);
@@ -916,10 +916,10 @@ pub fn decode_v2_page_selected(
                     let v =
                         f64::from_bits(u64::from_le_bytes(body[0..8].try_into().unwrap())) as f32;
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Float32(v),
-                            len: out_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Float32(v),
+                            out_rows,
+                        )))
                     } else {
                         let mut b = MutableBuffer::<f32>::with_capacity(out_rows);
                         b.resize(out_rows, v);
@@ -935,10 +935,10 @@ pub fn decode_v2_page_selected(
                     }
                     let v = f64::from_bits(u64::from_le_bytes(body[0..8].try_into().unwrap()));
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Float64(v),
-                            len: out_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Float64(v),
+                            out_rows,
+                        )))
                     } else {
                         let mut b = MutableBuffer::<f64>::with_capacity(out_rows);
                         b.resize(out_rows, v);
@@ -954,10 +954,10 @@ pub fn decode_v2_page_selected(
                     }
                     let v = body[0] != 0;
                     if nulls.is_none() {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Boolean(v),
-                            len: out_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Boolean(v),
+                            out_rows,
+                        )))
                     } else {
                         let bm = if v {
                             Bitmap::new_all_set(out_rows)
@@ -992,10 +992,10 @@ pub fn decode_v2_page_selected(
                         }
                         Ok(Vector::Flat(b.finish()))
                     } else {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Utf8(s.to_owned()),
-                            len: out_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Utf8(s.to_owned()),
+                            out_rows,
+                        )))
                     }
                 }
                 DataType::Binary => {
@@ -1020,10 +1020,10 @@ pub fn decode_v2_page_selected(
                         }
                         Ok(Vector::Flat(b.finish()))
                     } else {
-                        Ok(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Binary(bytes.to_vec()),
-                            len: out_rows,
-                        }))
+                        Ok(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Binary(bytes.to_vec()),
+                            out_rows,
+                        )))
                     }
                 }
                 _ => exn::bail!(IoError::data_corruption("Unsupported Constant page type")),

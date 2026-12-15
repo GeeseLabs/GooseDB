@@ -234,37 +234,22 @@ enum Cell<'a> {
     Null,
 }
 
-fn cell(mut vector: &Vector, mut row: usize) -> Cell<'_> {
-    loop {
-        match vector {
-            Vector::Dictionary(dictionary) => {
-                if dictionary
-                    .nulls
-                    .as_ref()
-                    .is_some_and(|mask| !mask.is_set(row))
-                {
-                    return Cell::Null;
-                }
-                row = dictionary.indices[row] as usize;
-                vector = &dictionary.values;
-            }
-            Vector::Constant(constant) => {
-                return match &constant.value {
-                    ScalarValue::Utf8(text) => Cell::Text(text),
-                    ScalarValue::Variant(value) => Cell::Variant(value.as_ref()),
-                    ScalarValue::Null(_) => Cell::Null,
-                    value => Cell::Value(value.clone()),
-                };
-            }
-            Vector::Flat(flat) if flat.is_null(row) => return Cell::Null,
-            Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
-                return Cell::Text(views[row].as_str(buffers));
-            }
-            Vector::Flat(FlatVector::Variant { slices, arena, .. }) => {
-                return Cell::Variant(slices[row].as_variant(arena.as_slice()));
-            }
-            Vector::Flat(flat) => return Cell::Value(flat.get_scalar(row)),
+fn cell(vector: &Vector, row: usize) -> Cell<'_> {
+    match vector.decoded_row(row) {
+        None => Cell::Null,
+        Some(goose_vector::DecodedRow::Constant(value)) => match value {
+            ScalarValue::Utf8(text) => Cell::Text(text),
+            ScalarValue::Variant(value) => Cell::Variant(value.as_ref()),
+            ScalarValue::Null(_) => Cell::Null,
+            value => Cell::Value(value.clone()),
+        },
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, r)) => {
+            Cell::Text(views[r].as_str(buffers))
         }
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, arena, .. }, r)) => {
+            Cell::Variant(slices[r].as_variant(arena.as_slice()))
+        }
+        Some(goose_vector::DecodedRow::Flat(flat, r)) => Cell::Value(flat.get_scalar(r)),
     }
 }
 

@@ -179,7 +179,7 @@ impl NullableGather {
                     }
                 })
                 .collect::<Vec<_>>();
-            return Self::new(&indices).take_impl(&dict.values, dt, repack);
+            return Self::new(&indices).take_impl(&dict.values.to_vector(), dt, repack);
         }
         let flat = take_vector(v, &self.indices, !repack).to_flat();
         let valid = flat

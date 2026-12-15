@@ -834,7 +834,7 @@ fn negated_like_excludes_null_codes_and_inactive_rows_in_native_dictionaries() {
     )
     .unwrap();
     let column = Vector::Dictionary(DictionaryVector {
-        values: Arc::new(values),
+        values: Arc::new(values.to_flat()),
         indices: AlignedBuffer::from_slice(&[0, 1, 2, u32::MAX, 1]),
         nulls: Some(Bitmap::from_bools(&[true, true, true, false, true])),
     });

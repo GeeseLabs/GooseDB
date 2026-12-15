@@ -79,7 +79,7 @@ pub fn eval_distinct_selection(
     }
     let negated = op == BinaryOp::IsDistinctFrom;
     if let (Vector::Constant(left), Vector::Constant(right)) = (lhs, rhs) {
-        let equal = constant_not_distinct(&left.value, &right.value)?;
+        let equal = constant_not_distinct(left.value(), right.value())?;
         return Ok(if equal != negated {
             active
                 .cloned()
@@ -88,7 +88,7 @@ pub fn eval_distinct_selection(
             SelectivityVector::empty(len)
         });
     }
-    let null_constant = |v: &Vector| matches!(v, Vector::Constant(c) if c.value.is_null());
+    let null_constant = |v: &Vector| matches!(v, Vector::Constant(c) if c.value().is_null());
     let single_null = if null_constant(lhs) {
         Some(rhs)
     } else if null_constant(rhs) {
@@ -98,7 +98,7 @@ pub fn eval_distinct_selection(
     };
     if let Some(other) = single_null {
         let selection = match goose_vector::eval_is_null(other, negated) {
-            Vector::Constant(c) if matches!(c.value, goose_ir::ScalarValue::Boolean(true)) => {
+            Vector::Constant(c) if matches!(c.value(), goose_ir::ScalarValue::Boolean(true)) => {
                 SelectivityVector::all(len)
             }
             Vector::Constant(_) => SelectivityVector::empty(len),
@@ -135,7 +135,7 @@ pub fn eval_distinct_selection(
         match vec {
             Vector::Flat(f) => f.nulls().map_or(u64::MAX, |bm| bm.get_word(word_idx)),
             Vector::Constant(c) => {
-                if c.value.is_null() {
+                if c.value().is_null() {
                     0
                 } else {
                     u64::MAX
@@ -213,7 +213,7 @@ pub fn eval_distinct(
         && lhs.len() == rhs.len()
         && active.is_none_or(SelectivityVector::is_all_selected)
     {
-        let equal = constant_not_distinct(&left.value, &right.value)?;
+        let equal = constant_not_distinct(left.value(), right.value())?;
         return Ok(Vector::new_constant(
             goose_ir::ScalarValue::Boolean(equal == (op == BinaryOp::IsNotDistinctFrom)),
             lhs.len(),

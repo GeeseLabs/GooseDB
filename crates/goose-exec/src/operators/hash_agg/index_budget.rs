@@ -215,8 +215,11 @@ fn admit_selected<K: GroupKeyStore>(
 fn same_input(column: &Vector, a: usize, b: usize) -> bool {
     // Non-null indices from the same column resolve to the same leaf vector.
     match (column.decoded_row(a), column.decoded_row(b)) {
-        (None, None) | (Some((Vector::Constant(_), _)), Some(_)) => true,
-        (Some((Vector::Flat(flat), a)), Some((_, b))) => match KeyColReader::from_flat(flat) {
+        (None, None) | (Some(goose_vector::DecodedRow::Constant(_)), Some(_)) => true,
+        (
+            Some(goose_vector::DecodedRow::Flat(flat, a)),
+            Some(goose_vector::DecodedRow::Flat(_, b)),
+        ) => match KeyColReader::from_flat(flat) {
             KeyColReader::Utf8 { views, buffers, .. } => {
                 views[a].as_bytes(buffers) == views[b].as_bytes(buffers)
             }

@@ -33,7 +33,6 @@ use crate::buffer::MutableBuffer;
 use crate::vector::BinaryView;
 use crate::vector::BinaryViewBuilder;
 use crate::vector::ConstantVector;
-use crate::vector::DictionaryVector;
 use crate::vector::FlatVector;
 use crate::vector::StringView;
 use crate::vector::StringViewBuilder;
@@ -421,15 +420,15 @@ impl<T: ConcreteType> ConcreteVector<T> {
         match v {
             Vector::Flat(f) => T::FlatVector::downcast(f).map(Self::Flat),
             Vector::Dictionary(d) => {
-                let values = Self::downcast(&d.values)?;
+                let values = T::FlatVector::downcast(&d.values)?;
                 Some(Self::Dictionary {
-                    values: Box::new(values),
+                    values: Box::new(Self::Flat(values)),
                     indices: d.indices.clone(),
                     nulls: d.nulls.clone(),
                 })
             }
             Vector::Constant(c) => {
-                let dt = c.value.data_type();
+                let dt = c.value().data_type();
                 if dt == DataType::Null {
                     return Some(Self::Const {
                         value: None,
@@ -438,10 +437,10 @@ impl<T: ConcreteType> ConcreteVector<T> {
                     });
                 }
                 let meta = T::meta_from_data_type(&dt)?;
-                let value = if c.value.is_null() {
+                let value = if c.value().is_null() {
                     None
                 } else {
-                    Some(T::Datum::downcast(c.value.clone())?)
+                    Some(T::Datum::downcast(c.value().clone())?)
                 };
                 Some(Self::Const {
                     value,
@@ -459,17 +458,14 @@ impl<T: ConcreteType> ConcreteVector<T> {
                 values,
                 indices,
                 nulls,
-            } => Vector::Dictionary(DictionaryVector {
-                indices,
-                values: Arc::new(values.upcast()),
-                nulls,
-            }),
+            } => Vector::from_dictionary(indices, values.upcast(), nulls)
+                .expect("valid concrete dictionary"),
             Self::Const { value, meta, len } => {
                 let sv = match value {
                     Some(d) => d.upcast(meta),
                     None => ScalarValue::Null(T::data_type_with_meta(meta)),
                 };
-                Vector::Constant(ConstantVector { value: sv, len })
+                Vector::Constant(ConstantVector::new(sv, len))
             }
         }
     }
@@ -1781,7 +1777,7 @@ mod tests {
         let Vector::Constant(c) = constant.upcast() else {
             panic!("a constant stays constant");
         };
-        assert!(matches!(c.value, ScalarValue::Decimal128(-5, 3, 2)));
+        assert!(matches!(c.value(), ScalarValue::Decimal128(-5, 3, 2)));
         assert_eq!(c.len, 2);
 
         // A typed NULL keeps its declared metadata; an untyped NULL takes the valid default.
@@ -1802,8 +1798,8 @@ mod tests {
         let Vector::Constant(c) = untyped.upcast() else {
             panic!("a constant stays constant");
         };
-        assert_eq!(c.value.data_type(), DataType::Decimal(38, 0));
-        assert!(c.value.is_null());
+        assert_eq!(c.value().data_type(), DataType::Decimal(38, 0));
+        assert!(c.value().is_null());
     }
 
     #[test]
@@ -1835,8 +1831,9 @@ mod tests {
             &DataType::Utf8,
             &["x".into(), ScalarValue::Null(DataType::Utf8)],
         )
-        .unwrap();
-        let dictionary = Vector::Dictionary(DictionaryVector {
+        .unwrap()
+        .to_flat();
+        let dictionary = Vector::Dictionary(crate::vector::DictionaryVector {
             indices: AlignedBuffer::from_slice(&[0, 1, 0, 0]),
             values: Arc::new(values),
             nulls: Some(Bitmap::from_bools(&[true, true, false, true])),

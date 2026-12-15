@@ -727,10 +727,10 @@ pub fn decode_v2_plain_bytes_owned(
     };
     let (nulls, body_start, all_null) = decode_null_header(&raw, num_rows)?;
     if all_null {
-        return Ok(Vector::Constant(ConstantVector {
-            value: ScalarValue::Null(data_type.clone()),
-            len: num_rows,
-        }));
+        return Ok(Vector::Constant(ConstantVector::new(
+            ScalarValue::Null(data_type.clone()),
+            num_rows,
+        )));
     }
     let body = &raw[body_start..];
     let (_, _, data_start) = parse_plain_bytes_header(body, num_rows)?;
@@ -850,13 +850,16 @@ pub fn materialize_dict_vector(
         Vector::Flat(FlatVector::Utf8 { .. }) => std::mem::size_of::<goose_vector::StringView>(),
         _ => 0,
     };
-    if flat_width > 0 && dict_vec.len() < indices.len() {
+    if flat_width > 0
+        && dict_vec.len() < indices.len()
+        && let Vector::Flat(flat_vals) = dict_vec.as_ref()
+    {
         let mut bytes = indices.len().saturating_mul(std::mem::size_of::<u32>());
         dict_vec.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
         if bytes <= indices.len().saturating_mul(flat_width) {
             return Vector::Dictionary(DictionaryVector {
                 indices,
-                values: Arc::clone(dict_vec),
+                values: Arc::new(flat_vals.clone()),
                 nulls,
             });
         }
@@ -919,12 +922,9 @@ pub fn materialize_dict_vector(
             })
         }
         _ => Vector::Flat(
-            Vector::Dictionary(DictionaryVector {
-                indices,
-                values: Arc::clone(dict_vec),
-                nulls,
-            })
-            .to_flat(),
+            Vector::from_dictionary(indices, dict_vec.as_ref().clone(), nulls)
+                .expect("valid paged dictionary")
+                .to_flat(),
         ),
     }
 }

@@ -642,11 +642,7 @@ unsafe fn import_arrow_column(
             if count == 0 {
                 return Ok(Vector::new_null(values.data_type(), len));
             }
-            return Ok(Vector::Dictionary(goose_vector::vector::DictionaryVector {
-                indices: codes,
-                values: Arc::new(values),
-                nulls,
-            }));
+            return Vector::from_dictionary(codes, values, nulls).map_err(IoError::from_vector);
         }
         ImportedColKind::Boolean => {
             let mut mb = MutableBitmap::with_capacity(len);

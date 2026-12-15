@@ -147,13 +147,13 @@ pub(super) fn materialize_rows(
                     DataType::Utf8 => {
                         let str_at = |row: usize| -> Option<&str> {
                             match column.decoded_row(row)? {
-                                (Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), i) => {
-                                    Some(views[i].as_str(buffers))
+                                goose_vector::DecodedRow::Flat(
+                                    FlatVector::Utf8 { views, buffers, .. },
+                                    i,
+                                ) => Some(views[i].as_str(buffers)),
+                                goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s)) => {
+                                    Some(s.as_str())
                                 }
-                                (Vector::Constant(c), _) => match &c.value {
-                                    ScalarValue::Utf8(s) => Some(s.as_str()),
-                                    _ => None,
-                                },
                                 _ => None,
                             }
                         };
@@ -184,13 +184,13 @@ pub(super) fn materialize_rows(
                     DataType::Binary => {
                         let bytes_at = |row: usize| -> Option<&[u8]> {
                             match column.decoded_row(row)? {
-                                (Vector::Flat(FlatVector::Binary { views, buffers, .. }), i) => {
-                                    Some(views[i].0.as_bytes(buffers))
+                                goose_vector::DecodedRow::Flat(
+                                    FlatVector::Binary { views, buffers, .. },
+                                    i,
+                                ) => Some(views[i].0.as_bytes(buffers)),
+                                goose_vector::DecodedRow::Constant(ScalarValue::Binary(b)) => {
+                                    Some(b.as_slice())
                                 }
-                                (Vector::Constant(c), _) => match &c.value {
-                                    ScalarValue::Binary(b) => Some(b.as_slice()),
-                                    _ => None,
-                                },
                                 _ => None,
                             }
                         };

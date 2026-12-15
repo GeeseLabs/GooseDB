@@ -33,7 +33,6 @@ use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
 use goose_vector::AlignedBuffer;
 use goose_vector::ConstantVector;
-use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -656,12 +655,7 @@ fn retained_total_expressions_agree_across_vector_encodings() {
         let constants = flat
             .columns
             .iter()
-            .map(|v| {
-                Arc::new(Vector::Constant(ConstantVector {
-                    value: v.get_scalar(i),
-                    len: 2,
-                }))
-            })
+            .map(|v| Arc::new(Vector::Constant(ConstantVector::new(v.get_scalar(i), 2))))
             .collect();
         assert_eq!(
             run(RowVector::new(flat.schema.clone(), constants).unwrap()),
@@ -673,11 +667,14 @@ fn retained_total_expressions_agree_across_vector_encodings() {
         .columns
         .iter()
         .map(|v| {
-            Arc::new(Vector::Dictionary(DictionaryVector {
-                indices: AlignedBuffer::from_slice(&codes),
-                values: v.clone(),
-                nulls: None,
-            }))
+            Arc::new(
+                Vector::from_dictionary(
+                    AlignedBuffer::from_slice(&codes),
+                    v.as_ref().clone(),
+                    None,
+                )
+                .unwrap(),
+            )
         })
         .collect();
     assert_eq!(

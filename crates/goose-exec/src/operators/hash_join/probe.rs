@@ -856,7 +856,13 @@ impl HashJoinTable {
             _ => None,
         };
 
-        let inputs = dictionary.map_or(probe_keys.as_slice(), |d| std::slice::from_ref(&d.values));
+        let dict_val_vec;
+        let inputs = if let Some(d) = dictionary {
+            dict_val_vec = Arc::new(d.values.to_vector());
+            std::slice::from_ref(&dict_val_vec)
+        } else {
+            probe_keys.as_slice()
+        };
         let flat = Self::flatten_probe_keys(inputs, &mut keys_charge)?;
 
         // Tight vectorized batch fast path for unique direct-mapped integer build tables

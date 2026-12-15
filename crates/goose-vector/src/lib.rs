@@ -194,6 +194,7 @@ pub use source::wire_chunk_compression;
 pub use vector::BinaryView;
 pub use vector::BinaryViewBuilder;
 pub use vector::ConstantVector;
+pub use vector::DecodedRow;
 pub use vector::DictionaryVector;
 pub use vector::FlatVector;
 pub use vector::StringBuffer;

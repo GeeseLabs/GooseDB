@@ -312,7 +312,7 @@ fn constant_payload_bytes(vec: &Vector) -> usize {
     let Vector::Constant(c) = vec else {
         return 0;
     };
-    match &c.value {
+    match c.value() {
         ScalarValue::Utf8(s) if s.len() > 12 => s.len(),
         ScalarValue::Binary(b) if b.len() > 12 => b.len(),
         ScalarValue::Variant(v) => v.as_bytes().len(),
@@ -320,10 +320,7 @@ fn constant_payload_bytes(vec: &Vector) -> usize {
     }
 }
 
-pub(crate) fn peeled_constant_payload_bytes(mut vec: &Vector) -> usize {
-    while let Vector::Dictionary(dict) = vec {
-        vec = &dict.values;
-    }
+pub(crate) fn peeled_constant_payload_bytes(vec: &Vector) -> usize {
     constant_payload_bytes(vec)
 }
 
@@ -331,8 +328,8 @@ pub(crate) fn flatten_workspace_bytes(vec: &Vector) -> usize {
     match vec {
         Vector::Flat(_) => 0,
         Vector::Constant(c) => {
-            let desc = super::sort::descriptor_bytes(&c.value.data_type(), c.len);
-            let nulls = if c.value.is_null() {
+            let desc = super::sort::descriptor_bytes(&c.value().data_type(), c.len);
+            let nulls = if c.value().is_null() {
                 c.len.div_ceil(8)
             } else {
                 0
@@ -355,12 +352,7 @@ pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
             .iter()
             .all(|p| matches!(p.as_ref(), Vector::Constant(c) if first.same_value(c)))
     {
-        // Cloning a scalar copies even a string that would fit in a flat view.
-        return match &first.value {
-            ScalarValue::Utf8(s) => s.len(),
-            ScalarValue::Binary(b) => b.len(),
-            _ => constant_payload_bytes(&parts[0]),
-        };
+        return 0;
     }
     if let Vector::Dictionary(first) = parts[0].as_ref()
         && parts.iter().all(|p| matches!(p.as_ref(), Vector::Dictionary(d) if Arc::ptr_eq(&first.values, &d.values)))
@@ -403,15 +395,18 @@ pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
             + 4 * size_of::<goose_vector::StringBuffer>()
             + 4 * (size_of::<((usize, usize), u32)>() + 1);
         for part in parts {
-            let mut inner = part.as_ref();
-            while let Vector::Dictionary(dict) = inner {
-                inner = &dict.values;
-            }
-            let count = match inner {
+            let count = match part.as_ref() {
                 Vector::Flat(
                     FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. },
                 ) => buffers.len(),
-                _ => usize::from(constant_payload_bytes(inner) != 0),
+                Vector::Dictionary(dict) => match dict.values.as_ref() {
+                    FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. } => {
+                        buffers.len()
+                    }
+                    _ => 0,
+                },
+                Vector::Constant(_) => usize::from(constant_payload_bytes(part.as_ref()) != 0),
+                _ => 0,
             };
             remap = remap.saturating_add(count.saturating_mul(per_buffer));
         }
@@ -2165,22 +2160,38 @@ mod prefilter_tests {
                 )
             })
             .collect();
-        assert!(concat_workspace_bytes(&parts) >= 8 << 20);
+        // Distinct unmasked broadcasts still copy their payloads during concat;
+        // masked broadcasts are single-layer FlatVector dictionaries whose backing buffers are
+        // shared.
+        let unmasked: Vec<_> = (0..8)
+            .map(|i| {
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Utf8(format!("{i}{}", "x".repeat(1 << 20))),
+                    2,
+                ))
+            })
+            .collect();
+        assert!(concat_workspace_bytes(&unmasked) >= 8 << 20);
+        assert!(concat_workspace_bytes(&parts) < 1 << 20);
         assert!(flatten_workspace_bytes(&Vector::new_null(DataType::Null, 262_144)) >= 4 << 20);
     }
 
     #[test]
-    fn flatten_admits_composed_indices_and_validity() {
-        let wrap = |values| {
-            Vector::Dictionary(goose_vector::DictionaryVector {
-                values: Arc::new(values),
-                indices: goose_vector::AlignedBuffer::new_filled(0, 1024),
-                nulls: Some(goose_vector::Bitmap::new_all_set(1024)),
-            })
-        };
-        let inner = wrap(Vector::new_constant(ScalarValue::Int64(1), 1));
-        let bytes = flatten_workspace_bytes(&inner);
-        assert!(flatten_workspace_bytes(&wrap(inner)) >= bytes + 4096 + 128);
+    fn flatten_admits_sanitized_codes_and_validity() {
+        let base = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)])
+            .unwrap()
+            .to_flat();
+        let clean = Vector::Dictionary(goose_vector::DictionaryVector {
+            values: Arc::new(base.clone()),
+            indices: goose_vector::AlignedBuffer::new_filled(0, 1024),
+            nulls: Some(goose_vector::Bitmap::new_all_set(1024)),
+        });
+        let oob = Vector::Dictionary(goose_vector::DictionaryVector {
+            values: Arc::new(base),
+            indices: goose_vector::AlignedBuffer::new_filled(u32::MAX, 1024),
+            nulls: Some(goose_vector::Bitmap::new_all_unset(1024)),
+        });
+        assert!(flatten_workspace_bytes(&oob) >= flatten_workspace_bytes(&clean) + 4096);
     }
 
     #[test]
@@ -3141,7 +3152,11 @@ mod prefilter_tests {
         let dict_vals: Vec<_> = (0..128_u32)
             .map(|i| ScalarValue::Utf8(format!("{i:04}{}", "x".repeat(124))))
             .collect();
-        let dict_vec = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_vals).unwrap());
+        let dict_vec = Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &dict_vals)
+                .unwrap()
+                .to_flat(),
+        );
         let codes: Vec<u32> = (0..n).map(|i| (i % 128) as u32).collect();
         let s_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&codes),
@@ -3226,8 +3241,11 @@ mod prefilter_tests {
         for i in 1..16_385_u32 {
             wide_dict_vals.push(ScalarValue::Utf8(format!("{i:04}")));
         }
-        let wide_dict_vec =
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &wide_dict_vals).unwrap());
+        let wide_dict_vec = Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &wide_dict_vals)
+                .unwrap()
+                .to_flat(),
+        );
         let mut wide_codes = vec![0_u32; 16_384];
         wide_codes.extend(1_u32..16_385);
         let wide_batch = RowVector::new(

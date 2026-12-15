@@ -467,7 +467,7 @@ pub(crate) fn eval_bucket(
     if null_input(args, active, len)
         || args
             .iter()
-            .any(|v| matches!(v, Vector::Constant(c) if c.value.is_null()))
+            .any(|v| matches!(v, Vector::Constant(c) if c.value().is_null()))
     {
         return Ok(Vector::new_null(out.clone(), len));
     }

@@ -39,7 +39,7 @@ pub(super) fn cases() -> Vec<Case> {
         let encode = |v: &Vector| {
             Vector::Dictionary(DictionaryVector {
                 indices: codes.clone(),
-                values: v.slice(0, size).into(),
+                values: v.slice(0, size).to_flat().into(),
                 nulls: None,
             })
         };

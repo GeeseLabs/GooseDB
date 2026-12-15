@@ -1513,7 +1513,8 @@ mod tests {
             indices: goose_vector::AlignedBuffer::from_slice(&[0, 1]),
             values: Arc::new(
                 Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3), ScalarValue::Null(UInt8)])
-                    .unwrap(),
+                    .unwrap()
+                    .to_flat(),
             ),
             nulls: None,
         }));
@@ -1564,11 +1565,14 @@ mod tests {
         let key_types = vec![UInt8, Int16];
         let mut table = GenericAggTable::new(key_types.clone(), Arc::new(vec![]), 16);
         let left_vals = Arc::new(
-            Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(1), ScalarValue::UInt8(2)]).unwrap(),
+            Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(1), ScalarValue::UInt8(2)])
+                .unwrap()
+                .to_flat(),
         );
         let right_vals = Arc::new(
             Vector::from_scalars(&Int16, &[ScalarValue::Int16(10), ScalarValue::Int16(-20)])
-                .unwrap(),
+                .unwrap()
+                .to_flat(),
         );
         let n = 64usize;
         let left_indices: Vec<u32> = (0..n).map(|i| (i % 2) as u32).collect();

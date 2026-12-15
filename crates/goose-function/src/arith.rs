@@ -499,7 +499,7 @@ pub fn eval_round(
                 .map_err(FunctionError::from_vector)?
         };
         match digits {
-            Vector::Constant(c) => match c.value {
+            Vector::Constant(c) => match *c.value() {
                 ScalarValue::Int64(value) => RoundDigits::Fixed(value),
                 ScalarValue::Null(_) => return Ok(Vector::new_null(dt, len)),
                 _ => unreachable!("Int64 digits"),
@@ -661,7 +661,7 @@ pub(crate) fn eval_numeric_func(
         return eval_extrema(args, active, out_type, len, func == Greatest);
     }
     if args.iter().any(|v| {
-        v.data_type() == DataType::Null || matches!(v, Vector::Constant(c) if c.value.is_null())
+        v.data_type() == DataType::Null || matches!(v, Vector::Constant(c) if c.value().is_null())
     }) {
         return Ok(Vector::new_null(out_type.clone(), len));
     }
@@ -849,7 +849,7 @@ mod tests {
             assert_eq!(custom.get_scalar(0), ScalarValue::Decimal128(2, 5, 2));
         }
         let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
-            values: std::sync::Arc::new(Vector::from_scalars(&dt, &rows).unwrap()),
+            values: std::sync::Arc::new(Vector::from_scalars(&dt, &rows).unwrap().to_flat()),
             indices: goose_vector::AlignedBuffer::from_slice(&[2, 1, 0]),
             nulls: Some(goose_vector::Bitmap::from_bools(&[true, true, false])),
         });

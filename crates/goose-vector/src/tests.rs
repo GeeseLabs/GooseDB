@@ -53,7 +53,7 @@ fn dictionary_key_hashes_match_flat_keys_with_both_null_masks() {
     .unwrap();
     let dict = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from_slice(&[2, 0, 1, u32::MAX, 0, 2]),
-        values: Arc::new(values),
+        values: Arc::new(values.to_flat()),
         nulls: Some(Bitmap::from_bools(&[true, true, true, false, true, true])),
     });
     for combine in [false, true] {
@@ -83,21 +83,19 @@ fn selected_key_hashes_match_batch_hashes_through_nested_dictionaries() {
     )
     .unwrap();
     let dictionary = |values: Vector, indices: &[u32], valid: &[bool]| {
-        Vector::Dictionary(DictionaryVector {
-            values: Arc::new(values),
-            indices: AlignedBuffer::from_slice(indices),
-            nulls: Some(Bitmap::from_bools(valid)),
-        })
+        Vector::from_dictionary(
+            AlignedBuffer::from_slice(indices),
+            values,
+            Some(Bitmap::from_bools(valid)),
+        )
+        .unwrap()
     };
     let labels = Arc::new(dictionary(
         dictionary(values, &[0, 2, 1, 0], &[true, true, true, false]),
         &[0, 1, 2, 3, 1],
         &[true, true, true, true, false],
     ));
-    let constant = Arc::new(Vector::Constant(ConstantVector {
-        value: ScalarValue::Int64(-42),
-        len: 5,
-    }));
+    let constant = Arc::new(Vector::new_constant(ScalarValue::Int64(-42), 5));
     for columns in [
         vec![labels.clone()],
         vec![constant.clone(), labels.clone()],
@@ -145,17 +143,14 @@ fn equal_decimal_scales_and_integer_widths_route_to_the_same_bucket() {
 
 #[test]
 fn paired_integer_keys_hash_the_concatenated_words_across_encodings() {
-    let first = Vector::Constant(ConstantVector {
-        value: ScalarValue::Int32(-3),
-        len: 3,
-    });
+    let first = Vector::new_constant(ScalarValue::Int32(-3), 3);
     let ints = Vector::from_scalars(
         &DataType::Int64,
         &[ScalarValue::Int64(7), ScalarValue::Int64(-8)],
     )
     .unwrap();
     let second = Vector::Dictionary(DictionaryVector {
-        values: Arc::new(ints),
+        values: Arc::new(ints.to_flat()),
         indices: AlignedBuffer::from_slice(&[1, 0, 1]),
         nulls: None,
     });
@@ -186,11 +181,12 @@ fn masking_composes_validity_without_decoding_dictionary_payloads() {
     let null = ScalarValue::Null(ty.clone());
     let flat = Vector::from_scalars(&ty, &[value.clone(), null.clone()]).unwrap();
     let dict = |values, indices: &[u32], valid: &[bool]| {
-        Vector::Dictionary(DictionaryVector {
-            values: Arc::new(values),
-            indices: AlignedBuffer::from_slice(indices),
-            nulls: Some(Bitmap::from_bools(valid)),
-        })
+        Vector::from_dictionary(
+            AlignedBuffer::from_slice(indices),
+            values,
+            Some(Bitmap::from_bools(valid)),
+        )
+        .unwrap()
     };
     let inner = dict(flat, &[0, 0, 1], &[true, false, true]);
     let input = dict(inner, &[0, 1, 2, 0, 0], &[true, true, true, false, true]);
@@ -241,7 +237,7 @@ fn payload_limit_observes_only_referenced_active_non_null_values() {
     )
     .unwrap();
     let col = Vector::Dictionary(DictionaryVector {
-        values: Arc::new(source),
+        values: Arc::new(source.to_flat()),
         indices: AlignedBuffer::from_slice(&[0, 1, 0]),
         nulls: Some(Bitmap::from_bools(&[false, true, true])),
     });
@@ -274,7 +270,7 @@ fn decoded_byte_counts_follow_selected_values_across_encodings() {
             )
             .unwrap();
             let dict = Vector::Dictionary(DictionaryVector {
-                values: Arc::new(flat.clone()),
+                values: Arc::new(flat.to_flat()),
                 indices: AlignedBuffer::from_slice(&[3, 1, 2, 0]),
                 nulls: Some(Bitmap::from_bools(&[true, true, true, true])),
             });
@@ -306,15 +302,16 @@ fn predicate_selection_keeps_truth_separate_from_validity() {
     )
     .unwrap();
     let inner = Vector::Dictionary(DictionaryVector {
-        values: Arc::new(source),
+        values: Arc::new(source.to_flat()),
         indices: AlignedBuffer::from_slice(&[0, 1, 2, 0]),
         nulls: Some(Bitmap::from_bools(&[true, true, true, false])),
     });
-    let dict = Vector::Dictionary(DictionaryVector {
-        values: Arc::new(inner),
-        indices: AlignedBuffer::from_slice(&[0, 2, 1, 3, 0, 2]),
-        nulls: Some(Bitmap::from_bools(&[true, true, true, true, false, true])),
-    });
+    let dict = Vector::from_dictionary(
+        AlignedBuffer::from_slice(&[0, 2, 1, 3, 0, 2]),
+        inner,
+        Some(Bitmap::from_bools(&[true, true, true, true, false, true])),
+    )
+    .unwrap();
     let rows =
         SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, true, true, true, false]));
     for col in [dict.clone(), Vector::Flat(dict.to_flat())] {
@@ -433,7 +430,8 @@ fn test_vector_dictionary_and_kernels() {
                 ScalarValue::Utf8("RAIL".into()),
             ],
         )
-        .unwrap(),
+        .unwrap()
+        .to_flat(),
     );
     let indices = AlignedBuffer::from_slice(&[0u32, 1, 0, 1]);
     let dict = Vector::Dictionary(DictionaryVector {
@@ -619,7 +617,7 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
     // Dictionary & Constant encodings downcast without eager `.to_flat()`.
     let dict = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from_slice(&[2u32, 0, 1]),
-        values: Arc::new(dec_vec.clone()),
+        values: Arc::new(dec_vec.to_flat()),
         nulls: Some(Bitmap::from_bools(&[true, false, true])),
     });
     let concrete_dict = dict.downcast::<Decimal128Type>().unwrap();
@@ -760,7 +758,8 @@ fn test_vector_take_preserves_dictionary_encoding() {
                 ScalarValue::Utf8("gamma_long_string_value".into()),
             ],
         )
-        .unwrap(),
+        .unwrap()
+        .to_flat(),
     );
     let dict = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from_slice(&[0u32, 2, 1, 2, 0]),
@@ -874,7 +873,7 @@ fn test_utf8_null_repack_dict_and_decimal_meta() {
     assert!(std::panic::catch_unwind(|| c.take(&[2])).is_err());
 
     // 3. All-null Dictionary with empty values must convert via to_flat() without OOB panic.
-    let empty_vals = Arc::new(Vector::new_null(DataType::Utf8, 0));
+    let empty_vals = Arc::new(Vector::new_null(DataType::Utf8, 0).to_flat());
     let all_null_dict = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from_slice(&[0u32, 0, 0]),
         values: empty_vals,
@@ -894,7 +893,7 @@ fn test_utf8_null_repack_dict_and_decimal_meta() {
     let sparse_dict_vals = dict_builder.finish().take(&[10, 1_500]);
     let dict_vec = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from_slice(&[0u32, 1, 0]),
-        values: Arc::new(Vector::Flat(sparse_dict_vals)),
+        values: Arc::new(sparse_dict_vals),
         nulls: None,
     });
     let dict_schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Utf8, false)]));

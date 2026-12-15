@@ -83,7 +83,7 @@ fn input(cycles: usize, dictionary: bool) -> RowVector {
             Arc::new(if dictionary {
                 Vector::Dictionary(DictionaryVector {
                     indices: indices.clone(),
-                    values: Arc::new(values),
+                    values: Arc::new(values.to_flat()),
                     nulls: None,
                 })
             } else {

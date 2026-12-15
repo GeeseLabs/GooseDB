@@ -243,10 +243,10 @@ fn grace_fallback_keeps_dictionary_pinned_after_key_flattening() {
     let rows = 16384;
     let dict = Vector::Dictionary(goose_vector::DictionaryVector {
         indices: goose_vector::AlignedBuffer::new_filled(0, rows),
-        values: Arc::new(Vector::Flat(FlatVector::Int64 {
+        values: Arc::new(FlatVector::Int64 {
             values: goose_vector::AlignedBuffer::new_filled(7, 131072),
             nulls: None,
-        })),
+        }),
         nulls: None,
     });
     let batch = RowVector::new(schema.clone(), vec![Arc::new(dict)]).unwrap();
@@ -1174,10 +1174,10 @@ fn cross_join_probe_excludes_downstream_emit_time_from_wall_ns() {
 fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_small_pool() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
     let phys_rows = 32_768usize;
-    let dict_vals = Arc::new(Vector::Flat(FlatVector::Int64 {
+    let dict_vals = Arc::new(FlatVector::Int64 {
         values: goose_vector::AlignedBuffer::from_slice(&[10, 20, 30, 40]),
         nulls: None,
-    }));
+    });
     let raw_indices: Vec<u32> = (0..phys_rows).map(|i| (i % 4) as u32).collect();
     let indices = goose_vector::AlignedBuffer::from_slice(&raw_indices);
     let dict_vec = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
@@ -1242,14 +1242,17 @@ fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_smal
 
     // Short outer dictionary pointing into a 1M-row constant inner vector must not materialize
     // the inner vector on either pass, and must honor outer nulls and sparse selection.
-    let huge_inner = Arc::new(Vector::new_constant(ScalarValue::Int64(77), 1_000_000));
+    let huge_inner = Vector::new_constant(ScalarValue::Int64(77), 1_000_000);
     let mut outer_nulls = goose_vector::MutableBitmap::new_all_set(2);
     outer_nulls.unset(1);
-    let nested_dict = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
-        indices: goose_vector::AlignedBuffer::from_slice(&[999_999, 0]),
-        values: huge_inner,
-        nulls: Some(outer_nulls.freeze()),
-    }));
+    let nested_dict = Arc::new(
+        Vector::from_dictionary(
+            goose_vector::AlignedBuffer::from_slice(&[999_999, 0]),
+            huge_inner,
+            Some(outer_nulls.freeze()),
+        )
+        .unwrap(),
+    );
     let nested_batch = RowVector::new(Arc::clone(&schema), vec![nested_dict]).unwrap();
     let mut nested_charge = MemoryReservation::new(Some(pool), "rf");
     let nested_rf = reserved_rf(&[nested_batch], JoinType::Inner, &mut nested_charge).expect(
@@ -2320,7 +2323,11 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
     dict_vals.push(ScalarValue::Null(DataType::Int64));
     let dict_vec = Arc::new(Vector::Dictionary(DictionaryVector {
         indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1, 2, 1, 0, 1]),
-        values: Arc::new(Vector::from_scalars(&DataType::Int64, &dict_vals).unwrap()),
+        values: Arc::new(
+            Vector::from_scalars(&DataType::Int64, &dict_vals)
+                .unwrap()
+                .to_flat(),
+        ),
         nulls: None,
     }));
     let dict_probe = RowVector::new(i64_schema.clone(), vec![dict_vec]).unwrap();

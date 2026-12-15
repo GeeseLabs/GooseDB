@@ -277,7 +277,7 @@ mod codec {
             vec![
                 Arc::new(Vector::Dictionary(DictionaryVector {
                     indices: vec![1, 0, 1, 0].into(),
-                    values,
+                    values: Arc::new(values.to_flat()),
                     nulls: Some(Bitmap::from_bools(&[true, false, true, true])),
                 })),
                 Arc::new(Vector::new_constant(ScalarValue::Float64(f64::NAN), 4)),

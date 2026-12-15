@@ -31,7 +31,7 @@ impl<'a> ResolvedKeyVec<'a> {
         match v {
             Vector::Flat(f) => Self::Borrowed(f),
             Vector::Dictionary(_) => Self::Owned(v.to_flat()),
-            Vector::Constant(c) => Self::Const(&c.value),
+            Vector::Constant(c) => Self::Const(c.value()),
         }
     }
 
@@ -126,10 +126,9 @@ impl<'a> KeyColReader<'a> {
     /// Return the borrowed cell's reader and physical index, including outer dictionary NULLs.
     pub(in super::super) fn cell(column: &'a Vector, row: usize) -> (Self, usize) {
         match column.decoded_row(row) {
-            Some((Vector::Flat(f), i)) => (Self::from_flat(f), i),
-            Some((Vector::Constant(c), i)) => (Self::Const(&c.value), i),
+            Some(goose_vector::DecodedRow::Flat(f, i)) => (Self::from_flat(f), i),
+            Some(goose_vector::DecodedRow::Constant(v)) => (Self::Const(v), 0),
             None => (Self::Const(&ScalarValue::Null(DataType::Null)), 0),
-            Some((Vector::Dictionary(_), _)) => unreachable!("decoded row"),
         }
     }
 
