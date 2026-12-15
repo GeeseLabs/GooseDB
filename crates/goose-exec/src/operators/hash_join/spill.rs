@@ -1552,76 +1552,102 @@ fn chunked_join(
     )]));
     let mut flags: Option<Box<dyn SpillFileReader>> = None;
     let mut built = false;
-    // Build rows already read but not yet joined, in file order.
-    let mut pending = std::collections::VecDeque::new();
-    let mut next_frame = 0;
+    // Reserve room for the largest probe frame and its row tags/flags before any
+    // output is emitted, so tight pools halve the build chunk instead of failing
+    // mid-probe.
+    let probe_view_cols = params
+        .probe_schema
+        .fields
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.data_type,
+                DataType::Utf8 | DataType::Binary | DataType::Variant
+            )
+        })
+        .count();
+    let probe_align_slack = params.probe_schema.len().saturating_mul(64);
+    let probe_reserve = (0..probe.num_batches())
+        .filter_map(|pi| {
+            let frame = probe.decoded_batch_bytes(pi)?;
+            let rows = probe.batch_rows(pi).unwrap_or(0);
+            let views = rows
+                .saturating_mul(probe_view_cols)
+                .saturating_mul(size_of::<[u64; 2]>());
+            let row_meta = rows.saturating_mul(size_of::<i64>() + size_of::<bool>());
+            Some(
+                frame
+                    .saturating_add(probe_align_slack)
+                    .saturating_add(views)
+                    .saturating_add(row_meta),
+            )
+        })
+        .max()
+        .unwrap_or(0);
+    // The next build row to join, as a frame index and a row offset within it.
+    let mut cursor = (0, 0);
     let mut row_limit = super::EMPTY_BUCKET as usize;
     loop {
         check_cancelled(params.cancelled, params.parent_cancelled)?;
         // Pack consecutive frames into one table so each probe pass covers as
-        // many build rows as the pool admits, leaving room for the hash index.
+        // many build rows as the pool admits, leaving room for the hash index
+        // and the probe pass.
         let budget = params
             .memory_pool
             .as_deref()
             .filter(|pool| pool.is_bounded())
-            .map_or_else(unpooled_chunk_bytes, |pool| pool.available_bytes() / 3);
-        let mut pieces = Vec::new();
-        let (mut rows, mut bytes) = (0usize, 0usize);
-        while rows < row_limit {
-            let batch = match pending.pop_front() {
-                Some(batch) => batch,
-                None if next_frame < build.num_batches() => {
-                    next_frame += 1;
-                    build
-                        .read_batch(next_frame - 1)
-                        .map_err(ExecError::from_io)?
-                }
-                None => break,
-            };
-            if batch.num_rows == 0 {
-                continue;
+            .map_or_else(unpooled_chunk_bytes, |pool| {
+                pool.available_bytes().saturating_sub(probe_reserve) / 3
+            });
+        let start = cursor;
+        let mut charge = MemoryReservation::new(params.memory_pool.clone(), "GraceChunkBuild");
+        let mut probe_charge =
+            MemoryReservation::new(params.memory_pool.clone(), "GraceChunkProbe");
+        let mut rows = 0;
+        let table = pack_build_chunk(
+            build,
+            params,
+            &mut cursor,
+            row_limit,
+            budget,
+            &mut charge,
+            &mut rows,
+        )
+        .and_then(|pieces| {
+            if pieces.is_empty() {
+                return Ok(None);
             }
-            let size = batch.approx_memory_bytes();
-            if !pieces.is_empty() && bytes.saturating_add(size) > budget {
-                pending.push_front(batch);
-                break;
-            }
-            let take = batch.num_rows.min(row_limit - rows);
-            if take < batch.num_rows {
-                pending.push_front(batch.slice(take, batch.num_rows - take));
-                pieces.push(batch.slice(0, take));
-            } else {
-                pieces.push(batch);
-            }
-            rows += take;
-            bytes = bytes.saturating_add(size);
-        }
-        if pieces.is_empty() {
-            break;
-        }
-        let table = match HashJoinTable::build_with_drivers_and_pool(
-            pieces.clone(),
-            params.build_schema.clone(),
-            &params.build_keys,
-            kind,
-            None,
-            params.metrics.clone(),
-            1,
-            params.memory_pool.clone(),
-            &params.null_equals_null,
-        ) {
-            Ok(table) => table,
+            let table = HashJoinTable::build_with_input_charge(
+                pieces,
+                params.build_schema.clone(),
+                &params.build_keys,
+                kind,
+                None,
+                params.metrics.clone(),
+                1,
+                params.memory_pool.clone(),
+                Some(super::InputCharge {
+                    reservation: &mut charge,
+                    retained: false,
+                }),
+                &params.null_equals_null,
+            )?;
+            charge.shrink(charge.bytes());
+            probe_charge.try_grow(probe_reserve)?;
+            Ok(Some(table))
+        });
+        let table = match table {
+            Ok(Some(table)) => table,
+            Ok(None) => break,
             Err(e) if e.code == ErrorCode::MemoryLimitExceeded && rows > 1 => {
                 row_limit = rows.div_ceil(2);
-                for piece in pieces.into_iter().rev() {
-                    pending.push_front(piece);
-                }
+                cursor = start;
                 continue;
             }
             Err(e) => return Err(e),
         };
-        drop(pieces);
-        let last = pending.is_empty() && next_frame == build.num_batches();
+        drop(charge);
+        let last = cursor.0 == build.num_batches();
         let mut next = if track && !last {
             params.metrics.add_spill_files(1);
             Some(
@@ -1638,6 +1664,15 @@ fn chunked_join(
             check_cancelled(params.cancelled, params.parent_cancelled)?;
             let p = probe.read_batch(pi).map_err(ExecError::from_io)?;
             let n = p.num_rows;
+            // The decoded frame, its row tags and match flags live for this pass only.
+            let needed = p
+                .approx_memory_bytes()
+                .saturating_add(n.saturating_mul(size_of::<i64>() + size_of::<bool>()));
+            let mut extra_probe_charge =
+                MemoryReservation::new(params.memory_pool.clone(), "GraceChunkProbe");
+            if needed > probe_charge.bytes() {
+                extra_probe_charge.try_grow(needed - probe_charge.bytes())?;
+            }
             let mut matches = if let Some(previous) = &flags {
                 let stored = previous.read_batch(pi).map_err(ExecError::from_io)?;
                 let FlatVector::Boolean { values, .. } = stored.column(0).to_flat() else {
@@ -1727,6 +1762,71 @@ fn chunked_join(
         }
     }
     Ok(())
+}
+
+/// Copies build rows from `cursor` into compact batches charged to `charge`, up to
+/// `row_limit` rows and `budget` bytes after the first batch. A frame is decoded
+/// under its own transient charge, so rows left for a later chunk never pin its
+/// buffers. `rows` also counts a batch whose charge failed.
+fn pack_build_chunk(
+    build: &dyn SpillFileReader,
+    params: &GraceJoinParams<'_>,
+    cursor: &mut (usize, usize),
+    row_limit: usize,
+    budget: usize,
+    charge: &mut MemoryReservation,
+    rows: &mut usize,
+) -> exn::Result<Vec<RowVector>, ExecError> {
+    let mut pieces = Vec::new();
+    let mut bytes = 0usize;
+    while *rows < row_limit && cursor.0 < build.num_batches() {
+        check_cancelled(params.cancelled, params.parent_cancelled)?;
+        let (frame, offset) = *cursor;
+        let batch = build.read_batch(frame).map_err(ExecError::from_io)?;
+        let len = batch.num_rows;
+        if len == 0 {
+            *cursor = (frame + 1, 0);
+            continue;
+        }
+        let mut decode = MemoryReservation::new(params.memory_pool.clone(), "GraceChunkDecode");
+        if let Err(err) = decode.try_grow(batch.approx_memory_bytes()) {
+            if err.code == ErrorCode::MemoryLimitExceeded && !pieces.is_empty() {
+                break;
+            }
+            return Err(err);
+        }
+        let take = (len - offset).min(row_limit - *rows);
+        let piece = if take == len {
+            batch
+        } else {
+            batch.take(&(offset as u32..(offset + take) as u32).collect::<Vec<_>>())
+        };
+        let size = piece.approx_memory_bytes();
+        if !pieces.is_empty() && bytes.saturating_add(size) > budget {
+            break;
+        }
+        let charge_res = if take == len {
+            charge.take_charge(&mut decode, size)
+        } else {
+            charge.try_grow(size)
+        };
+        if let Err(err) = charge_res {
+            if err.code == ErrorCode::MemoryLimitExceeded && !pieces.is_empty() {
+                break;
+            }
+            *rows += take;
+            return Err(err);
+        }
+        *rows += take;
+        bytes = bytes.saturating_add(size);
+        *cursor = if offset + take == len {
+            (frame + 1, 0)
+        } else {
+            (frame, offset + take)
+        };
+        pieces.push(piece);
+    }
+    Ok(pieces)
 }
 
 /// Emits the probe rows whose final match state selects them: matched rows for a
@@ -2824,5 +2924,207 @@ mod arbitration_tests {
                 assert_eq!(pool.reserved_bytes(), 0);
             }
         }
+    }
+
+    #[test]
+    fn chunked_join_copies_rows_of_a_build_frame_larger_than_the_pool_headroom() {
+        // One hot key with wide payloads: the spilled frame decodes into one shared slab.
+        const ROWS: usize = 2048;
+        let probe_schema = Arc::new(Schema::new(vec![Field::new("pk", DataType::Int64, false)]));
+        let build_schema = Arc::new(Schema::new(
+            (0..16)
+                .map(|i| Field::new(format!("b{i}"), DataType::Int64, false))
+                .collect(),
+        ));
+        let runtime: Arc<dyn SpillRuntime> =
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let spill = |batch: RowVector| {
+            let mut writer = runtime.create_spill_file("chunked_join_test").unwrap();
+            writer.write_batch(&batch).unwrap();
+            writer.finish().unwrap()
+        };
+        let columns = (0..16)
+            .map(|c| {
+                int_batch(
+                    &probe_schema,
+                    (0..ROWS as i64).map(|r| if c == 0 { 1 } else { r }),
+                )
+            })
+            .map(|batch| batch.column(0).clone())
+            .collect();
+        let build = spill(RowVector::new(build_schema.clone(), columns).unwrap());
+        let probe = spill(int_batch(&probe_schema, [1, 2, 1].into_iter()));
+        // A one-row slice of the decoded frame still charges its whole slab, so only
+        // compact copies of the frame's rows fit beside the decoded frame.
+        let frame = build.read_batch(0).unwrap();
+        let limit = frame.approx_memory_bytes() * 7 / 4;
+        let pool = MemoryPool::new(1 << 30);
+        HashJoinTable::build_with_drivers_and_pool(
+            vec![frame.slice(0, 1)],
+            build_schema.clone(),
+            &[goose_ir::col("b0")],
+            JoinType::Inner,
+            None,
+            OperatorMetrics::new_arc(),
+            1,
+            Some(pool.clone()),
+            &[false],
+        )
+        .unwrap();
+        assert!(pool.peak_bytes() > limit);
+        drop(frame);
+
+        let pool = MemoryPool::new(limit);
+        let metrics = OperatorMetrics::new_arc();
+        let source = GraceSource {
+            partitions: Vec::new(),
+            join_type: JoinType::Left,
+            probe_schema: probe_schema.clone(),
+            build_schema: build_schema.clone(),
+            output_schema: Arc::new(probe_schema.merge(&build_schema)),
+            probe_keys: vec![goose_ir::col("pk")].into(),
+            build_keys: vec![goose_ir::col("b0")].into(),
+            null_equals_null: vec![false],
+            residual_filter: None,
+            output_projection: None,
+            metrics: metrics.clone(),
+            spill_runtime: runtime.clone(),
+        };
+        let params = GraceJoinParams {
+            plan: &source,
+            batch_size: 1024,
+            drivers: 1,
+            memory_pool: Some(pool.clone()),
+            cancelled: None,
+            parent_cancelled: None,
+        };
+        // Each probe row with key 1 meets every build row once; key 2 is unmatched.
+        let mut seen = vec![0; ROWS];
+        let mut unmatched = 0;
+        chunked_join(&*build, &*probe, &params, &mut |batch| {
+            for row in batch.active_indices() {
+                match batch.column(2).get_scalar(row) {
+                    ScalarValue::Int64(r) => seen[r as usize] += 1,
+                    _ => unmatched += 1,
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(seen.iter().all(|&n| n == 2));
+        assert_eq!(unmatched, 1);
+        // Halving stops at chunks that fit instead of one probe pass per build row.
+        assert!(metrics.spill_files.load(Ordering::Relaxed) < 4);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn chunked_join_halves_build_chunk_to_leave_room_for_large_probe_frames() {
+        const ROWS: usize = 2048;
+        let key_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let wide_schema = |prefix: &str| {
+            Arc::new(Schema::new(
+                (0..16)
+                    .map(|i| Field::new(format!("{prefix}{i}"), DataType::Int64, false))
+                    .collect(),
+            ))
+        };
+        let probe_schema = wide_schema("p");
+        let build_schema = wide_schema("b");
+        let runtime: Arc<dyn SpillRuntime> =
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let make_wide = |schema: &Arc<Schema>, keys: Vec<i64>| {
+            let mut writer = runtime
+                .create_spill_file("chunked_join_probe_room")
+                .unwrap();
+            let cols = (0..16)
+                .map(|c| {
+                    int_batch(
+                        &key_schema,
+                        (0..keys.len()).map(|r| if c == 0 { keys[r] } else { r as i64 }),
+                    )
+                    .column(0)
+                    .clone()
+                })
+                .collect();
+            writer
+                .write_batch(&RowVector::new(schema.clone(), cols).unwrap())
+                .unwrap();
+            writer.finish().unwrap()
+        };
+        let build = make_wide(&build_schema, vec![1; ROWS]);
+        // Only row 0 matches; the other 2047 probe rows are unmatched and wide.
+        let mut probe_keys = vec![2; ROWS];
+        probe_keys[0] = 1;
+        let probe = make_wide(&probe_schema, probe_keys);
+
+        // Measure the full build table and probe frame so the pool fits the full
+        // build table alone, but NOT the full build table plus the wide probe frame.
+        let probe_frame = probe.read_batch(0).unwrap();
+        let probe_bytes =
+            probe_frame.approx_memory_bytes() + ROWS * (size_of::<i64>() + size_of::<bool>());
+        drop(probe_frame);
+        let full_build_pool = MemoryPool::new(1 << 30);
+        let full_table = HashJoinTable::build_with_drivers_and_pool(
+            vec![build.read_batch(0).unwrap()],
+            build_schema.clone(),
+            &[goose_ir::col("b0")],
+            JoinType::Inner,
+            None,
+            OperatorMetrics::new_arc(),
+            1,
+            Some(full_build_pool.clone()),
+            &[false],
+        )
+        .unwrap();
+        let full_peak = full_build_pool.peak_bytes();
+        let full_live = full_build_pool.reserved_bytes();
+        drop(full_table);
+        // Pool fits the full build peak alone, yet full_live + probe_bytes overflows it.
+        let limit = (full_peak + probe_bytes / 2).min(full_live + probe_bytes - 16 * 1024);
+        assert!(limit > full_peak);
+        assert!(limit < full_live + probe_bytes);
+
+        let pool = MemoryPool::new(limit);
+        let metrics = OperatorMetrics::new_arc();
+        let source = GraceSource {
+            partitions: Vec::new(),
+            join_type: JoinType::Left,
+            probe_schema: probe_schema.clone(),
+            build_schema: build_schema.clone(),
+            output_schema: Arc::new(probe_schema.merge(&build_schema)),
+            probe_keys: vec![goose_ir::col("p0")].into(),
+            build_keys: vec![goose_ir::col("b0")].into(),
+            null_equals_null: vec![false],
+            residual_filter: None,
+            output_projection: None,
+            metrics: metrics.clone(),
+            spill_runtime: runtime.clone(),
+        };
+        let params = GraceJoinParams {
+            plan: &source,
+            batch_size: 1024,
+            drivers: 1,
+            memory_pool: Some(pool.clone()),
+            cancelled: None,
+            parent_cancelled: None,
+        };
+        let mut matched = 0usize;
+        let mut unmatched = 0usize;
+        chunked_join(&*build, &*probe, &params, &mut |batch| {
+            for row in batch.active_indices() {
+                if batch.column(16).is_null(row) {
+                    unmatched += 1;
+                } else {
+                    matched += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(matched, ROWS);
+        assert_eq!(unmatched, ROWS - 1);
+        assert!(metrics.spill_files.load(Ordering::Relaxed) >= 1);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

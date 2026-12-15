@@ -446,12 +446,27 @@ impl FrameBounds {
 }
 
 /// Compare a - b with n / 10^scale in integer units of 2^-1074 / 10^scale.
-/// Two finite doubles scaled by at most 10^38 need at most 1024 + 1 + 1074 + 127
-/// bits. Signed accumulators leave room to add three terms before carrying.
 fn compare_float_difference(a: f64, b: f64, n: u128, scale: i8) -> Ordering {
     if !a.is_finite() || !b.is_finite() {
         return OrderedF64(a).cmp(&OrderedF64(b));
     }
+    compare_float_sum([a, -b, 0.0], n, scale)
+}
+
+/// Compare a - b with a finite offset without rounding a +/- offset. Infinite
+/// and NaN keys only match their own peers.
+fn compare_float_offset(a: f64, b: f64, offset: f64) -> Ordering {
+    if !a.is_finite() || !b.is_finite() {
+        return OrderedF64(a).cmp(&OrderedF64(b));
+    }
+    compare_float_sum([a, -b, -offset], 0, 0)
+}
+
+/// Compare the exact sum of finite doubles with n / 10^scale in integer units of
+/// 2^-1074 / 10^scale. Three doubles scaled by at most 10^38 need at most
+/// 1024 + 2 + 1074 + 127 bits. Signed accumulators leave room to add four terms
+/// before carrying.
+fn compare_float_sum(terms: [f64; 3], n: u128, scale: i8) -> Ordering {
     let mut limbs = [0i128; 35];
     let mut add = |mantissa: u128, shift: usize, factor: u128, sign: i128| {
         // The shifted 53-bit mantissa fits in u128. Keep both halves of the product.
@@ -462,7 +477,7 @@ fn compare_float_difference(a: f64, b: f64, n: u128, scale: i8) -> Ordering {
         }
     };
     let factor = 10u128.pow(scale as u32);
-    for (value, sign) in [(a, 1), (b, -1)] {
+    for value in terms {
         let bits = value.abs().to_bits();
         let exponent = (bits >> 52) as usize;
         let fraction = bits & ((1 << 52) - 1);
@@ -472,11 +487,7 @@ fn compare_float_difference(a: f64, b: f64, n: u128, scale: i8) -> Ordering {
         } else {
             fraction | (1 << 52)
         };
-        let sign = if value.is_sign_negative() {
-            -sign
-        } else {
-            sign
-        };
+        let sign = if value.is_sign_negative() { -1 } else { 1 };
         add(mantissa.into(), exponent.saturating_sub(1), factor, sign);
     }
     add(1, 1074, n, -1);
@@ -511,10 +522,8 @@ fn compare_offset(
                 compare_float_difference(x, y, n as u128, s).reverse()
             }
             RangeOffset::Exact(n, s) => compare_float_difference(y, x, n as u128, s),
-            RangeOffset::Float(f) => {
-                let target = x + if subtract { -f.0 } else { f.0 };
-                OrderedF64(y).cmp(&OrderedF64(target))
-            }
+            RangeOffset::Float(f) if subtract => compare_float_offset(x, y, f.0).reverse(),
+            RangeOffset::Float(f) => compare_float_offset(y, x, f.0),
         };
     };
     let (y, _) = decimal::coefficient(candidate).expect("same ORDER BY type");
@@ -813,6 +822,62 @@ mod tests {
         assert!(compare_float_difference(f64::MAX, -f64::MAX, u128::MAX, 38).is_gt());
         assert!(compare_float_difference(f64::MAX, f64::MAX, 1, 38).is_lt());
         assert!(compare_float_difference(f64::INFINITY, 0.0, u128::MAX, 0).is_gt());
+    }
+
+    #[test]
+    fn float_range_offsets_compare_exact_distances() {
+        use ScalarValue::*;
+        let off = |f| RangeOffset::Float(OrderedF64(f));
+        let below_one = 1.0 - f64::EPSILON / 2.0;
+        // (2^53 + 2) + 1 rounds to 2^53 + 4, and 1 + (1 - 2^-53) rounds to 2.
+        for (lo, hi, f, expected) in [
+            (
+                Float64(9007199254740994.0),
+                Float64(9007199254740996.0),
+                1.0,
+                Ordering::Greater,
+            ),
+            (
+                Float64(9007199254740994.0),
+                Float64(9007199254740996.0),
+                2.0,
+                Ordering::Equal,
+            ),
+            (Float64(1.0), Float64(2.0), below_one, Ordering::Greater),
+            (Float32(1.0), Float32(2.0), below_one, Ordering::Greater),
+            (Float32(1.0), Float32(2.0), 1.0, Ordering::Equal),
+            (
+                Float64(1e308),
+                Float64(f64::INFINITY),
+                1e308,
+                Ordering::Greater,
+            ),
+            (Float64(-1e308), Float64(1e308), 1e308, Ordering::Greater),
+            (
+                Float64(f64::NEG_INFINITY),
+                Float64(-1e308),
+                1e308,
+                Ordering::Greater,
+            ),
+            (
+                Float64(f64::MAX),
+                Float64(f64::NAN),
+                f64::MAX,
+                Ordering::Greater,
+            ),
+        ] {
+            assert_eq!(
+                compare_offset(&hi, &lo, off(f), false),
+                expected,
+                "{lo:?} {hi:?}"
+            );
+            assert_eq!(compare_offset(&lo, &hi, off(f), true), expected.reverse());
+        }
+        for f in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            for subtract in [false, true] {
+                assert!(compare_offset(&Float64(f), &Float64(f), off(1e308), subtract).is_eq());
+            }
+        }
     }
 
     #[test]

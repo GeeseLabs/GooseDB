@@ -1111,6 +1111,36 @@ fn spilled_numeric_range_handles_empty_frames_and_extreme_peers() {
 }
 
 #[test]
+fn spilled_float_range_offsets_compare_exact_distances() {
+    use ScalarValue::*;
+    let offset = |f| goose_ir::RangeOffset::new(&Float64(f)).unwrap();
+    let lone = |n| Some([n, 1, n, n]);
+    check_spilled_range(
+        &[
+            Float64(f64::NEG_INFINITY),
+            Float64(-1e308),
+            Float64(1e308),
+            Float64(f64::INFINITY),
+            Float64(f64::NAN),
+        ],
+        false,
+        Bound::RangePreceding(offset(1e308)),
+        Bound::RangeFollowing(offset(1e308)),
+        &[lone(1), lone(2), lone(3), lone(4), lone(5)],
+    );
+    let keys = [Float64(9007199254740994.0), Float64(9007199254740996.0)];
+    for (f, expected) in [(1.0, [lone(1), lone(2)]), (2.0, [Some([3, 2, 1, 2]); 2])] {
+        check_spilled_range(
+            &keys,
+            false,
+            Bound::RangePreceding(offset(f)),
+            Bound::RangeFollowing(offset(f)),
+            &expected,
+        );
+    }
+}
+
+#[test]
 fn spilled_skewed_window_matches_in_memory_frames_and_dynamic_offset() {
     let (input, source) = batches();
     let exprs = [
