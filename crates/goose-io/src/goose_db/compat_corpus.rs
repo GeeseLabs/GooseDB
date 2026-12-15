@@ -26,11 +26,11 @@
 
 use std::collections::BTreeSet;
 
+use goose_common::GlobalContext;
 use goose_format::schema::PhysicalType;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::GlobalContext;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_value::ScalarValue;
 use goose_vector::Vector;
 
 use super::paged::MAX_PAGE_SUB_BLOCK_BYTES;
@@ -367,7 +367,7 @@ fn all_types_batch() -> RowVector {
         column(DataType::Variant, &|r| {
             (r % 11 != 0).then(|| {
                 let json = format!(r#"{{"r":{r},"tag":"t{}","xs":[1,null,{r}]}}"#, r % 3);
-                ScalarValue::Variant(goose_ir::variant::parse_json(&json).unwrap())
+                ScalarValue::Variant(goose_variant::parse_json(&json).unwrap())
             })
         }),
         // The first page holds only NULLs.

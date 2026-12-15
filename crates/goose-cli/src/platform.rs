@@ -44,7 +44,7 @@ pub(crate) async fn wait_for_shutdown_signal() {
 }
 
 pub(crate) fn default_threads() -> usize {
-    goose_ir::GlobalContext::current().available_parallelism()
+    goose_common::GlobalContext::current().available_parallelism()
 }
 
 pub(crate) fn resolve_threads(
@@ -62,7 +62,7 @@ pub(crate) fn resolve_optional_threads(
 }
 
 pub(crate) fn detect_cgroup_memory_limit_bytes() -> Option<usize> {
-    goose_ir::GlobalContext::current().cgroup_memory_limit_bytes()
+    goose_common::GlobalContext::current().cgroup_memory_limit_bytes()
 }
 
 pub(crate) fn derive_memory_envelope(bytes: usize) -> (usize, usize) {

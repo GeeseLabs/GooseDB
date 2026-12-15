@@ -16,11 +16,11 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanMorsels;
@@ -220,12 +220,12 @@ fn mixed_committed_and_worker_local_filters_keep_every_shared_row_once() {
 fn incoming_advisory_rf_forwards_to_inner_build_and_skips_null_safe_or_outer() {
     use std::collections::HashMap;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::JoinType;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::Vector;

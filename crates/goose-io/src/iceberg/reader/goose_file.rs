@@ -36,9 +36,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::Weak;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::ConstantVector;
 use goose_vector::CustomMorsel;
 use goose_vector::RowVector;
@@ -890,12 +890,12 @@ fn table_column(
                         } else {
                             0
                         };
-                        goose_ir::ScalarValue::Int64(
+                        goose_value::ScalarValue::Int64(
                             base.checked_add(offset)
                                 .ok_or_else(|| IoError::overflow("Iceberg row ID overflow"))?,
                         )
                     }
-                    (None, None) => goose_ir::ScalarValue::Null(DataType::Int64),
+                    (None, None) => goose_value::ScalarValue::Null(DataType::Int64),
                 });
             }
             Arc::new(Vector::from_scalars(&DataType::Int64, &values).map_err(IoError::from_vector)?)

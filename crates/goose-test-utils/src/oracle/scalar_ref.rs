@@ -27,9 +27,9 @@
 
 use std::cmp::Ordering;
 
-use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use crate::TestUtilError;
 

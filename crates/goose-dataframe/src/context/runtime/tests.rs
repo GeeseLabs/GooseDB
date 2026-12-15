@@ -27,9 +27,9 @@ fn scalar(output: SqlOutput) -> ScalarValue {
 
 #[test]
 fn stage_execution_mode_inherits_and_resets_at_workspace_boundaries() {
-    use goose_ir::StageExecutionMode::Auto;
-    use goose_ir::StageExecutionMode::Batch;
-    use goose_ir::StageExecutionMode::Interactive;
+    use goose_common::StageExecutionMode::Auto;
+    use goose_common::StageExecutionMode::Batch;
+    use goose_common::StageExecutionMode::Interactive;
 
     let mut session = SessionContext::new();
     assert_eq!(session.config().stage_execution_mode, Auto);
@@ -433,7 +433,7 @@ fn workspace_v2_credentials_defaults_and_mount_authority() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key");
     std::fs::write(&path, "fixture-secret\n").unwrap();
-    let host = goose_ir::GlobalContext::builder_from_host()
+    let host = goose_common::GlobalContext::builder_from_host()
         .env("WORKSPACE_KEY", "fixture-id")
         .build();
     let mut ctx = SessionContext::new().with_global_context(host);
@@ -459,7 +459,7 @@ catalogs:
     assert_eq!(runtime.setting("timezone"), Some("UTC"));
     assert_eq!(
         ctx.config().stage_execution_mode,
-        goose_ir::StageExecutionMode::Batch
+        goose_common::StageExecutionMode::Batch
     );
     assert_eq!(
         runtime.mounts().get("demo").unwrap().sample().unwrap().seed,

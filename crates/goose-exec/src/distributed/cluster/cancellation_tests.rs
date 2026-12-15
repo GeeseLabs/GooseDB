@@ -21,12 +21,12 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::IoMorsel;
 use goose_vector::MemoryTableSource;
 use goose_vector::RowVector;
@@ -46,7 +46,7 @@ use crate::distributed::transport::start_listener;
 use crate::planner::PhysicalPlan;
 
 pub(super) struct PacedScan {
-    pub(super) expected_tenant: goose_ir::TenantTag,
+    pub(super) expected_tenant: goose_common::TenantTag,
     expected_cap: Option<u32>,
     pub(super) source: MemoryTableSource,
     pub(super) reads: AtomicUsize,
@@ -84,7 +84,7 @@ impl TableSource for PacedScan {
         m: &IoMorsel,
         b: usize,
     ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
-        assert_eq!(goose_ir::TenantTag::current(), self.expected_tenant);
+        assert_eq!(goose_common::TenantTag::current(), self.expected_tenant);
         if let Some(cap) = self.expected_cap {
             let limits = goose_vector::ScanByteBudget::current();
             assert_eq!(
@@ -176,7 +176,7 @@ fn cancels_active_morsels_locally_and_clears_each_tcp_worker() {
             )],
         )
         .unwrap();
-        let tenant = goose_ir::TenantTag::new("stage-test", 375).unwrap();
+        let tenant = goose_common::TenantTag::new("stage-test", 375).unwrap();
         let _tag = tenant.enter();
         let (started, rx) = mpsc::channel();
         let source = Arc::new(PacedScan {

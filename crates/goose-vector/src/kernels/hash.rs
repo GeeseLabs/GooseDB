@@ -14,13 +14,13 @@
 
 use std::sync::Arc;
 
-use goose_ir::ScalarValue;
-use goose_ir::hash::hash_bytes;
-use goose_ir::hash::hash_bytes_with_seed;
-use goose_ir::hash::hash_u64;
-use goose_ir::hash::hash_value;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
+use goose_common::hash::hash_bytes;
+use goose_common::hash::hash_bytes_with_seed;
+use goose_common::hash::hash_u64;
+use goose_common::hash::hash_value;
+use goose_types::types::canonical_f32_bits;
+use goose_types::types::canonical_f64_bits;
+use goose_value::ScalarValue;
 
 use crate::vector::FlatVector;
 use crate::vector::StringView;
@@ -330,7 +330,7 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
 }
 
 fn decimal_hash_bits(v: i128, s: i8) -> u64 {
-    let (v, s) = goose_ir::decimal::normalize(v, s);
+    let (v, s) = goose_types::decimal::normalize(v, s);
     if s == 0 && i64::try_from(v).is_ok() {
         return v as u64;
     }
@@ -540,8 +540,8 @@ fn fill_dict_flat_hashes<const PAIR: bool>(
 mod tests {
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_value::ScalarValue;
 
     use super::*;
     use crate::bitmap::Bitmap;

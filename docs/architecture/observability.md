@@ -34,7 +34,7 @@ A cost stays unmeasured when the operator has no identity, when it ran remotely,
 
 `goose profile` runs one SQL statement in a separate process and samples its CPU stacks from outside.
 
-The engine reports operator boundaries and scheduler transitions to an optional observer in `goose-ir::timeline`. Boundaries are synchronous, so they mark exactly when an operator starts and stops.
+The engine reports operator boundaries and scheduler transitions to an optional observer in `goose_common::timeline`. Boundaries are synchronous, so they mark exactly when an operator starts and stops.
 
 The recorder attributes nested spans exclusively: time in a child is not also counted in its parent. It keeps time waiting in a runnable driver queue apart from time waiting for a physical thread. It matches CPU samples to spans by OS thread ID and by clock anchors taken at query start.
 
@@ -167,7 +167,7 @@ Coordinators and workers expose Prometheus metrics at `/metrics`. Tenant metrics
 
 ## Code entry points
 
-- `crates/goose-ir/src/timeline.rs`: timeline observer.
+- `crates/goose-common/src/timeline.rs`: timeline observer.
 - `crates/goose-cli/src/profile/`: `goose profile`.
 - `crates/goose-exec/src/metrics.rs`, `metrics/`: operator metrics.
 - `crates/goose-exec/src/flow.rs`: `goose-flow-v0` execution flow sampler.

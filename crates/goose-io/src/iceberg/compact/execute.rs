@@ -234,7 +234,7 @@ enum PartOutputSink<'a> {
         task: &'a CompactionGroupTask,
         opendal: Arc<OpenDalObjectStore>,
         table_location: &'a str,
-        schema: &'a goose_ir::Schema,
+        schema: &'a goose_types::Schema,
         active_schema: &'a IcebergSchema,
         uploaded_guard: RemoteCommitArtifacts,
     },
@@ -297,7 +297,7 @@ impl PartOutputSink<'_> {
 
     fn open_writer(
         &self,
-        schema: &goose_ir::Schema,
+        schema: &goose_types::Schema,
         field_ids: &[i32],
         format: IcebergDataFormat,
         seq: usize,
@@ -453,7 +453,7 @@ impl PartOutputSink<'_> {
 }
 
 struct RollingPartWriter<'a, 's> {
-    schema: &'a goose_ir::Schema,
+    schema: &'a goose_types::Schema,
     field_ids: &'a [i32],
     format: IcebergDataFormat,
     target_file_size_bytes: u64,
@@ -467,7 +467,7 @@ struct RollingPartWriter<'a, 's> {
 
 impl<'a, 's> RollingPartWriter<'a, 's> {
     fn new(
-        schema: &'a goose_ir::Schema,
+        schema: &'a goose_types::Schema,
         field_ids: &'a [i32],
         format: IcebergDataFormat,
         target_file_size_bytes: u64,
@@ -663,14 +663,14 @@ fn compare_flat_at(col: &goose_vector::FlatVector, a: usize, b: usize) -> std::c
         }
         goose_vector::FlatVector::Float32 { values, .. } => {
             let s = values.as_slice();
-            let fa = f32::from_bits(goose_ir::types::canonical_f32_bits(s[a]));
-            let fb = f32::from_bits(goose_ir::types::canonical_f32_bits(s[b]));
+            let fa = f32::from_bits(goose_types::types::canonical_f32_bits(s[a]));
+            let fb = f32::from_bits(goose_types::types::canonical_f32_bits(s[b]));
             fa.total_cmp(&fb)
         }
         goose_vector::FlatVector::Float64 { values, .. } => {
             let s = values.as_slice();
-            let fa = f64::from_bits(goose_ir::types::canonical_f64_bits(s[a]));
-            let fb = f64::from_bits(goose_ir::types::canonical_f64_bits(s[b]));
+            let fa = f64::from_bits(goose_types::types::canonical_f64_bits(s[a]));
+            let fb = f64::from_bits(goose_types::types::canonical_f64_bits(s[b]));
             fa.total_cmp(&fb)
         }
         goose_vector::FlatVector::Utf8 { views, buffers, .. } => {

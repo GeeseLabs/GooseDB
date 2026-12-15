@@ -20,11 +20,11 @@ use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
 use goose_test_utils::Comparison;
 use goose_test_utils::comparison::FloatIdentity;
 use goose_test_utils::comparison::compare_values;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use serde_json::Value;
 use serde_json::json;
 

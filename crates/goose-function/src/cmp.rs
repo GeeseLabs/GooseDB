@@ -15,7 +15,7 @@
 //! Comparison and boolean logical kernels backed by `goose-vector`'s fast paths.
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
+use goose_types::DataType;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::eval_binary as vec_eval_binary;
@@ -98,7 +98,7 @@ pub fn eval_distinct_selection(
     };
     if let Some(other) = single_null {
         let selection = match goose_vector::eval_is_null(other, negated) {
-            Vector::Constant(c) if matches!(c.value, goose_ir::ScalarValue::Boolean(true)) => {
+            Vector::Constant(c) if matches!(c.value, goose_value::ScalarValue::Boolean(true)) => {
                 SelectivityVector::all(len)
             }
             Vector::Constant(_) => SelectivityVector::empty(len),
@@ -191,8 +191,8 @@ pub fn eval_distinct_selection(
 }
 
 fn constant_not_distinct(
-    left: &goose_ir::ScalarValue,
-    right: &goose_ir::ScalarValue,
+    left: &goose_value::ScalarValue,
+    right: &goose_value::ScalarValue,
 ) -> exn::Result<bool, FunctionError> {
     if left.is_null() || right.is_null() {
         return Ok(left.is_null() && right.is_null());
@@ -215,7 +215,7 @@ pub fn eval_distinct(
     {
         let equal = constant_not_distinct(&left.value, &right.value)?;
         return Ok(Vector::new_constant(
-            goose_ir::ScalarValue::Boolean(equal == (op == BinaryOp::IsNotDistinctFrom)),
+            goose_value::ScalarValue::Boolean(equal == (op == BinaryOp::IsNotDistinctFrom)),
             lhs.len(),
         ));
     }
@@ -236,7 +236,7 @@ pub fn eval_distinct(
             }));
         }
         return Ok(Vector::new_constant(
-            goose_ir::ScalarValue::Boolean(uniform),
+            goose_value::ScalarValue::Boolean(uniform),
             len,
         ));
     }
@@ -249,7 +249,7 @@ pub fn eval_distinct(
 
 #[cfg(test)]
 mod distinct_tests {
-    use goose_ir::ScalarValue;
+    use goose_value::ScalarValue;
     use goose_vector::Bitmap;
     use goose_vector::MutableBitmap;
 

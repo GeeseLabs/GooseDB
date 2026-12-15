@@ -135,7 +135,8 @@ pub(crate) fn wait_for_credit(ticket: Option<DriverTicket>) -> CreditWait {
     CURRENT.with_borrow(|slot| match slot {
         None => CreditWait::Blocking,
         Some(c) => {
-            let _wait = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::Credit);
+            let _wait =
+                goose_common::task_path::wait_if_running(goose_common::task_path::Wait::Credit);
             if c.suspend(Event::Blocked(DriverBlock::OutputCredit(ticket))) {
                 CreditWait::Resumed
             } else {
@@ -193,7 +194,8 @@ pub(crate) fn checkpoint(blocked: Option<DriverBlock>) -> exn::Result<(), ExecEr
                     .saturating_sub(NESTED_NS.get().saturating_sub(c.nested_start.get()))
                     >= DEFAULT_CPU_QUANTUM_NS
             {
-                let _queue = goose_ir::task_path::wait(goose_ir::task_path::Wait::PoolQueue);
+                let _queue =
+                    goose_common::task_path::wait(goose_common::task_path::Wait::PoolQueue);
                 c.suspend(Event::Ready)
             } else {
                 true
@@ -260,13 +262,13 @@ pub(crate) fn run<T: Send>(
     count: usize,
     work: impl Fn(usize) -> exn::Result<T, ExecError> + Sync,
 ) -> exn::Result<Vec<T>, ExecError> {
-    let pipeline = goose_ir::timeline::pipeline_id();
-    let path = goose_ir::task_path::Fork::detach(count);
+    let pipeline = goose_common::timeline::pipeline_id();
+    let path = goose_common::task_path::Fork::detach(count);
     let branch = path.branch();
     let detach_ns = branch.now_ns();
     let pool = MorselThreadPool::global();
-    let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
+    let host = goose_common::GlobalContext::current();
+    let tenant = goose_common::TenantTag::current();
     let deadline = goose_vector::QueryDeadline::current();
     let scan = goose_vector::ScanByteBudget::current();
     let aborted = AtomicBool::new(false);
@@ -329,7 +331,7 @@ pub(crate) fn run<T: Send>(
                             && let (Some(start), Some(now)) = (detach_ns, branch.now_ns())
                         {
                             branch.add_wait(
-                                goose_ir::task_path::Wait::PoolQueue,
+                                goose_common::task_path::Wait::PoolQueue,
                                 now.saturating_sub(start),
                             );
                         }

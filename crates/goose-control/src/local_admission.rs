@@ -101,7 +101,7 @@ pub(super) fn acquire(
     let state = input.min(config.memory_limit_bytes.unwrap_or(capacity));
     let weight = input.saturating_mul(2).saturating_add(state).min(capacity);
     let admission =
-        goose_ir::GlobalContext::current().extension_or_init(|_| LocalAdmission::default());
+        goose_common::GlobalContext::current().extension_or_init(|_| LocalAdmission::default());
     admission
         .wait(capacity, weight, config.query_deadline, cancel)
         .map(Some)
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn global_aggregate_admission_tracks_growing_state() {
         let input = LogicalPlan::EmptyRelation {
-            schema: goose_ir::Schema::empty(),
+            schema: goose_types::Schema::empty(),
             produce_one_row: false,
         };
         let aggregate = |func, distinct| LogicalPlan::Aggregate {
@@ -167,9 +167,9 @@ mod tests {
                 args: vec![],
                 order_by: vec![],
                 filter: None,
-                data_type: goose_ir::DataType::Int64,
+                data_type: goose_types::DataType::Int64,
             }],
-            schema: goose_ir::Schema::empty(),
+            schema: goose_types::Schema::empty(),
         };
         assert!(!materializes(&aggregate(AggFunc::Sum, false)));
         assert!(materializes(&aggregate(AggFunc::Count, true)));
@@ -187,7 +187,7 @@ mod tests {
             inputs: vec![input],
             op: goose_ir::SetOp::Intersect,
             all: true,
-            schema: goose_ir::Schema::empty(),
+            schema: goose_types::Schema::empty(),
         };
         assert!(materializes(&set));
     }

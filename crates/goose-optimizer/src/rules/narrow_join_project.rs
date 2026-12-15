@@ -15,20 +15,20 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::DataType;
+use goose_common::IrError;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::stats::disjunction_arms;
 use goose_ir::transform_plan_up;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
 use stacksafe::stacksafe;
 
 use crate::OptimizerRule;
@@ -198,7 +198,7 @@ fn unwrap_passthrough_project(
 fn has_unique_column_resolution(schema: &Schema) -> bool {
     schema.fields.iter().enumerate().all(|(idx, f)| {
         schema.resolve_column(
-            f.id.unwrap_or(goose_ir::ColumnId::UNBOUND),
+            f.id.unwrap_or(goose_types::ColumnId::UNBOUND),
             f.qualifier.as_deref(),
             &f.name,
         ) == Some(idx)
@@ -719,8 +719,8 @@ fn try_narrow_side(
 #[cfg(test)]
 mod tests {
     use goose_ir::BinaryOp;
-    use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
+    use goose_value::ScalarValue;
 
     use super::*;
 
@@ -1126,7 +1126,7 @@ mod tests {
     fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
         use goose_ir::BinaryOp;
         use goose_ir::ScalarFunc;
-        use goose_ir::ScalarValue;
+        use goose_value::ScalarValue;
 
         let scan_fields = |name: &str, fields: Vec<Field>| {
             LogicalPlan::TableScan(goose_ir::TableScanSpec {

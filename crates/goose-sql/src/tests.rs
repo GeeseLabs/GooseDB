@@ -15,13 +15,13 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
+use goose_common::ErrorCode;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkWriteMode;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 use super::*;
 
@@ -743,7 +743,7 @@ fn syntax_validation_shares_custom_forms_without_catalog_resolution() {
     for sql in ["SELECT FROM", "COPY unknown_table TO", "SELECT 1; SELECT 2"] {
         assert_eq!(
             validate_sql_syntax(sql).unwrap_err().code,
-            goose_ir::ErrorCode::InvalidSql
+            goose_common::ErrorCode::InvalidSql
         );
     }
     assert!(mutates_temp_tables(
@@ -876,7 +876,7 @@ fn copy_resolves_quoted_table_parts_exactly() {
         catalog.tables.insert(name.to_owned(), schema.clone());
     }
     let missing = sql_to_plan(r#"COPY "T" TO 'out.parquet'"#, &catalog).unwrap_err();
-    assert_eq!(missing.code, goose_ir::ErrorCode::TableNotFound);
+    assert_eq!(missing.code, goose_common::ErrorCode::TableNotFound);
     for (name, expected) in [("T", "t"), (r#"NS."T""#, "ns.T")] {
         let sql = format!("COPY {name} TO 'out.parquet'");
         let stmt = sql_to_plan(&sql, &catalog).unwrap();

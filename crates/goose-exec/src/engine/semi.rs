@@ -102,7 +102,7 @@ pub(super) fn build(
                 Ok(())
             });
             if let Err(error) = evaluated {
-                if error.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                if error.code == goose_common::ErrorCode::MemoryLimitExceeded {
                     continue;
                 }
                 return Err(error);
@@ -322,7 +322,7 @@ fn integer_filter(
         let mut words = vec![0u64; word_count];
         fill_exact(&mut words)?;
         return Ok(Some(RuntimeFilter::from_exchange_keys(
-            &goose_ir::Field::new(name, dt.clone(), true),
+            &goose_types::Field::new(name, dt.clone(), true),
             &goose_ir::ScanKeySet {
                 slot,
                 base: min,
@@ -345,7 +345,7 @@ fn integer_filter(
                 |bi| -> exn::Result<(), ExecError> {
                     ctx.check_cancelled()?;
                     visit_batch_integers(&batches[bi], slot, |v| {
-                        let h = goose_ir::hash::hash_u64(v as u64);
+                        let h = goose_common::hash::hash_u64(v as u64);
                         let (idx, mask) = if let Some(rb) = rb {
                             let Some(idx) = rb.block_index(v) else {
                                 return;
@@ -374,13 +374,13 @@ fn integer_filter(
                 visit_batch_integers(&batch, slot, |v| {
                     if let Some(rb) = rb {
                         if let Some(idx) = rb.block_index(v) {
-                            let h = goose_ir::hash::hash_u64(v as u64);
+                            let h = goose_common::hash::hash_u64(v as u64);
                             words[idx] |= goose_vector::runtime_filter::probe_mask_for_hash(h);
                         }
                     } else {
                         goose_vector::BloomFilter::insert_block_hash(
                             words,
-                            goose_ir::hash::hash_u64(v as u64),
+                            goose_common::hash::hash_u64(v as u64),
                         );
                     }
                 });
@@ -407,7 +407,7 @@ fn integer_filter(
     }
     fill_bloom(&mut words, None)?;
     Ok(Some(RuntimeFilter::from_exchange_keys(
-        &goose_ir::Field::new(name, dt.clone(), true),
+        &goose_types::Field::new(name, dt.clone(), true),
         &goose_ir::ScanKeySet {
             slot,
             base: min,
@@ -441,7 +441,7 @@ mod tests {
                 false,
             ),
         ] {
-            let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+            let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
                 "k",
                 dt.clone(),
                 false,
@@ -476,7 +476,7 @@ mod tests {
         let ctx_parallel = ExecutionContext::local(&cfg_parallel, &catalog);
 
         for dt in [DataType::Int64, DataType::Int32] {
-            let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+            let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
                 "k",
                 dt.clone(),
                 true,
@@ -568,7 +568,7 @@ mod tests {
         let catalog = HashMap::new();
         let ctx_serial = ExecutionContext::local(&cfg_serial, &catalog);
         let ctx_parallel = ExecutionContext::local(&cfg_parallel, &catalog);
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "k",
             DataType::Int64,
             false,

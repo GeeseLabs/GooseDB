@@ -15,8 +15,8 @@
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
+use goose_types::Field;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -313,7 +313,7 @@ fn byte_stream_split_pages_round_trip_every_lane_width() {
     );
     assert_eq!(
         truncated.err().unwrap().code,
-        goose_ir::ErrorCode::DataCorruption
+        goose_common::ErrorCode::DataCorruption
     );
 }
 
@@ -473,7 +473,7 @@ fn dict_mask_selection_matches_rows_for_every_code_width() {
                         )
                         .err()
                         .unwrap();
-                        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+                        assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
                     }
                 }
             }
@@ -521,7 +521,7 @@ fn snappy_pages_require_the_exact_decoded_length() {
             .decompress(&compressed, wrong, PageCodec::Snappy, &mut ctx)
             .err()
             .unwrap();
-        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
     }
 }
 
@@ -605,7 +605,7 @@ fn zstd_dict_sub_blocks_decode_with_the_column_dictionary() {
     )
     .err()
     .unwrap();
-    assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
     let truncated = decode_v2_sub_blocks(
         &payload[..payload.len() - 1],
         &entry,
@@ -616,7 +616,7 @@ fn zstd_dict_sub_blocks_decode_with_the_column_dictionary() {
     )
     .err()
     .unwrap();
-    assert_eq!(truncated.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(truncated.code, goose_common::ErrorCode::DataCorruption);
 }
 
 // =============================================================================

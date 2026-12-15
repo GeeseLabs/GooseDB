@@ -15,10 +15,10 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::hash::TableMap;
+use goose_common::ErrorCode;
+use goose_common::hash::TableMap;
 use goose_ir::properties::direct_slot;
+use goose_types::DataType;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;
 use goose_vector::MutableBitmap;
@@ -894,7 +894,7 @@ fn sequential_decimal_window(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
+    use goose_types::Field;
     use goose_vector::AlignedBuffer;
 
     use super::*;

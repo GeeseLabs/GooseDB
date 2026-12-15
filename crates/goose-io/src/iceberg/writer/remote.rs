@@ -20,8 +20,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_types::Schema;
 
 use super::IcebergCommitMode;
 use super::IcebergCommitResult;

@@ -15,10 +15,10 @@
 use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::IoError;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -369,12 +369,12 @@ mod tests {
 
     #[test]
     fn typed_filter_adds_only_the_required_sibling() {
-        use goose_ir::Field;
         use goose_ir::ScalarFunc;
         use goose_ir::cast;
         use goose_ir::col;
         use goose_ir::lit;
         use goose_ir::scalar_fn;
+        use goose_types::Field;
 
         let meta = metadata(parse_message_type("message root { OPTIONAL GROUP payload { OPTIONAL INT32 n; OPTIONAL BOOLEAN flag; OPTIONAL DOUBLE ratio; } }").unwrap());
         let schema = Schema::new(vec![Field::new("payload", DataType::Variant, true)]);
@@ -442,8 +442,8 @@ mod tests {
             .unwrap(),
         );
         let schema = Schema::new(vec![
-            goose_ir::Field::new("row", goose_ir::DataType::Variant, false),
-            goose_ir::Field::new("other", goose_ir::DataType::Variant, false),
+            goose_types::Field::new("row", goose_types::DataType::Variant, false),
+            goose_types::Field::new("other", goose_types::DataType::Variant, false),
         ]);
         let opaque = goose_ir::col("row").eq(goose_ir::col("other"));
         let filters = static_filters(&metadata, &schema, &[opaque]);

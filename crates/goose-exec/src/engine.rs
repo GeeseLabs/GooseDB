@@ -34,15 +34,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SetOp;
 use goose_ir::SinkSpec;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::SinkCommitInfo;
@@ -394,7 +394,7 @@ pub fn sink_summary_to_batch(summary: &SinkCommitInfo) -> exn::Result<RowVector,
 }
 
 fn spill_guidance(err: exn::Exn<ExecError>, ctx: &ExecutionContext<'_>) -> exn::Exn<ExecError> {
-    if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+    if err.code == goose_common::ErrorCode::MemoryLimitExceeded
         && ctx.spill_runtime.is_none()
         && !err.message.contains("--scratch-dir")
     {
@@ -439,8 +439,8 @@ impl ProfileStart {
 }
 
 fn virtual_now_ns() -> Option<u64> {
-    goose_ir::runtime::simulation_installed()
-        .then(goose_ir::GlobalContext::current)
+    goose_common::runtime::simulation_installed()
+        .then(goose_common::GlobalContext::current)
         .and_then(|context| context.simulation().map(|runtime| runtime.now_ns()))
 }
 

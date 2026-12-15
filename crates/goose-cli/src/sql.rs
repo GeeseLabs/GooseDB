@@ -332,7 +332,7 @@ pub(crate) async fn run_remote_sql(
         }
         return Ok(());
     }
-    let global = goose_ir::GlobalContext::current();
+    let global = goose_common::GlobalContext::current();
     tokio::task::spawn_blocking(move || {
         let _context = global.enter();
         run_interactive_repl(Connection::remote(remote), &connection_label, mode)
@@ -369,7 +369,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         exn::bail!(CliError::invalid_arg("cache_dir must be a directory"));
     }
     cache.cache_dir = cache.cache_dir.map(|path| path.join("sql"));
-    let global = goose_ir::GlobalContext::current();
+    let global = goose_common::GlobalContext::current();
     tokio::task::spawn_blocking(move || {
         let _context = global.enter();
         let db = Database::open(
@@ -535,7 +535,7 @@ impl LocalSql {
         explain: bool,
         interrupted: &AtomicBool,
     ) -> exn::Result<QueryOutput, CliError> {
-        let _query = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Query);
+        let _query = goose_common::timeline::enter(|| goose_common::timeline::Activity::Query);
         let check_interrupt = || -> exn::Result<(), CliError> {
             if interrupted.load(Ordering::Acquire) {
                 exn::bail!(CliError::interrupted());
@@ -550,7 +550,7 @@ impl LocalSql {
                     .explain_text()
                     .unwrap_or("Direct SQL statement")
                     .to_owned(),
-                Err(error) if error.code == goose_ir::ErrorCode::Cancelled => {
+                Err(error) if error.code == goose_common::ErrorCode::Cancelled => {
                     exn::bail!(CliError::interrupted());
                 }
                 Err(_) => "Direct SQL statement".to_owned(),
@@ -609,7 +609,7 @@ impl LocalSql {
         let sql = sql.to_owned();
         let interrupted = Arc::new(AtomicBool::new(false));
         let signal = interrupted.clone();
-        let global = goose_ir::GlobalContext::current();
+        let global = goose_common::GlobalContext::current();
         let explain = mode.explain;
         let mut query = tokio::task::spawn_blocking(move || {
             let _scope = global.enter();

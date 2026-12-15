@@ -473,7 +473,7 @@ impl CatalogCache {
         // An equal-length slot rewrite can share both filesystem timestamps with the prior write.
         let mut slots = [0; ROOT_SLOTS * ROOT_BYTES];
         file.read_exact_at(0, &mut slots)?;
-        let cache = goose_ir::GlobalContext::current().extension_or_init(|_| Self::default());
+        let cache = goose_common::GlobalContext::current().extension_or_init(|_| Self::default());
         if let Some(entry) =
             cache.0.lock().as_ref().filter(|entry| {
                 entry.path == location && entry.version == key && entry.slots == slots

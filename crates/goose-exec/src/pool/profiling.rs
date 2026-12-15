@@ -19,8 +19,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goose_ir::timeline::DriverInterval;
-use goose_ir::timeline::{self};
+use goose_common::timeline::DriverInterval;
+use goose_common::timeline::{self};
 
 use super::DriverBlock;
 use super::ScopeTask;

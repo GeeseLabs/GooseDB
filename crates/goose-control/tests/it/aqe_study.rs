@@ -116,7 +116,7 @@ struct Sample {
 }
 
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .env_var(name)
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)

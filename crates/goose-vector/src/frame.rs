@@ -28,11 +28,11 @@
 
 use std::sync::Arc;
 
-use goose_ir::ColumnId;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
-use goose_ir::hash::TableMap;
+use goose_common::hash::TableMap;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 use crate::batch::RowVector;
 use crate::bitmap::Bitmap;
@@ -234,10 +234,11 @@ fn decode_datatype(data: &[u8], pos: &mut usize) -> exn::Result<DataType, Vector
         6 => Ok(DataType::Date32),
         7 => Ok(DataType::TimestampMicros),
         8 => Ok(DataType::Null),
-        9 => {
-            goose_ir::decimal::decimal_type(read_u8(data, pos)?.into(), read_u8(data, pos)?.into())
-                .map_err(|e| VectorError::data_corruption(e.to_string()).into())
-        }
+        9 => goose_types::decimal::decimal_type(
+            read_u8(data, pos)?.into(),
+            read_u8(data, pos)?.into(),
+        )
+        .map_err(|e| VectorError::data_corruption(e.to_string()).into()),
         10 => Ok(DataType::Variant),
         11 => Ok(DataType::Int8),
         12 => Ok(DataType::Int16),
@@ -583,7 +584,7 @@ impl<'a> BodyMount<'a> {
                 if self.validate_untrusted {
                     for (row, v) in values.as_slice().iter().enumerate() {
                         if nulls.as_ref().is_none_or(|n| n.is_set(row)) {
-                            goose_ir::decimal::checked(*v, *p, *s)
+                            goose_value::decimal::checked(*v, *p, *s)
                                 .map_err(|e| VectorError::data_corruption(e.to_string()))?;
                         }
                     }
@@ -703,7 +704,7 @@ impl<'a> BodyMount<'a> {
                                     "GooseFrame exceeds Variant validation budget",
                                 )
                             })?;
-                        let vref = goose_ir::VariantRef::from_bytes(&arena_bytes[start..end])
+                        let vref = goose_variant::VariantRef::from_bytes(&arena_bytes[start..end])
                             .map_err(|e| {
                                 VectorError::data_corruption(format!(
                                     "Invalid Variant payload in GooseFrame: {e}"
@@ -1258,7 +1259,7 @@ impl GooseFrame {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ScalarValue;
+    use goose_value::ScalarValue;
 
     use super::*;
 
@@ -1309,7 +1310,7 @@ mod tests {
         // Distinct coefficient bytes locate the scale byte that precedes them in the payload.
         const COEFFICIENT: i128 = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff;
         for nested in [false, true] {
-            let mut builder = goose_ir::VariantBuilder::new();
+            let mut builder = goose_variant::VariantBuilder::new();
             if nested {
                 builder.begin_array();
             }
@@ -1380,8 +1381,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let v0 = goose_ir::variant::parse_json(r#"{"k":[1,2,3],"s":"hello_variant"}"#).unwrap();
-        let v2 = goose_ir::variant::parse_json(r#"{"nested":{"ok":true}}"#).unwrap();
+        let v0 = goose_variant::parse_json(r#"{"k":[1,2,3],"s":"hello_variant"}"#).unwrap();
+        let v2 = goose_variant::parse_json(r#"{"nested":{"ok":true}}"#).unwrap();
         let v_col = Arc::new(
             Vector::from_scalars(
                 &DataType::Variant,

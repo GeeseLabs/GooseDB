@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 
 use super::CompactBackend;
 use super::CompactionGroupPlan;

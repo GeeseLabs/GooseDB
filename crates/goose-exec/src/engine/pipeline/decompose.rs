@@ -105,8 +105,9 @@ pub(super) fn decompose_for_sink<'plan>(
                 }
             };
             if !admitted {
-                let _event =
-                    goose_ir::timeline::phase("candidate build fallback: insufficient headroom");
+                let _event = goose_common::timeline::phase(
+                    "candidate build fallback: insufficient headroom",
+                );
             }
             // An enclosing join that may itself publish selective filters while
             // its build runs below stays on the ordinary grouped pipeline. Plain

@@ -110,7 +110,7 @@ pub fn delete_location_files(
                 let loc_owned = loc.clone();
                 match crate::run_io(async move { st.delete_object(&loc_owned).await }) {
                     Ok(()) => {}
-                    Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {}
+                    Err(e) if e.code == goose_common::ErrorCode::TableNotFound => {}
                     Err(e) => return Err(e),
                 }
             }

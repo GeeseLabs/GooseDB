@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_common::ErrorCode;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_ir::ErrorCode;
 use serde_json::json;
 
 use crate::common;

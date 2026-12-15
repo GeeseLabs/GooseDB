@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::IoError;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use parking_lot::Mutex;

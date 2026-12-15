@@ -14,11 +14,11 @@
 
 use std::time::UNIX_EPOCH;
 
-use goose_ir::DataType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
 use goose_ir::UntypedExpr;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use super::SelectAliases;
 use crate::binder::SqlBinder;
@@ -143,7 +143,7 @@ impl SqlBinder<'_> {
         if let Some(value) = self.statement_time.get() {
             return Ok(value);
         }
-        let micros = match goose_ir::GlobalContext::current()
+        let micros = match goose_common::GlobalContext::current()
             .now_system_time()
             .duration_since(UNIX_EPOCH)
         {

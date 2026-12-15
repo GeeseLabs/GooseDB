@@ -17,8 +17,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
 use goose_ir::WindowExpr;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
@@ -138,7 +138,9 @@ pub(super) fn filter_compiled(
     let keys = {
         let _scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
         match programs.eval(expr, &batch) {
-            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => return Ok(batch),
+            Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => {
+                return Ok(batch);
+            }
             result => result?,
         }
     };
@@ -268,13 +270,13 @@ pub(super) fn filter_compiled(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::SortExpr;
     use goose_ir::WindowFunc;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::Bitmap;
     use goose_vector::SelectivityVector;
 

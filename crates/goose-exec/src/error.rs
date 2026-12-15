@@ -15,11 +15,11 @@
 use std::fmt;
 
 use exn::Exn;
+use goose_common::ErrorCode;
+use goose_common::ErrorContext;
+use goose_common::ErrorReport;
+use goose_common::IrError;
 use goose_function::FunctionError;
-use goose_ir::ErrorCode;
-use goose_ir::ErrorContext;
-use goose_ir::ErrorReport;
-use goose_ir::IrError;
 use goose_vector::IoError;
 use goose_vector::VectorError;
 use goose_vector::report_from_exn_frame;

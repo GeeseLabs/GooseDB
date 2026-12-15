@@ -35,10 +35,10 @@ use goose_control::WorkerProvisioner;
 use goose_exec::ShuffleMode;
 use goose_io::StreamingParquetWriter;
 use goose_io::credentials::StorageCredentials;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use serde_json::Value;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
@@ -655,7 +655,7 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
     let spoof_err = control
         .register_worker("spoof".into(), "tunnel://spoof#1".into(), None, 2)
         .unwrap_err();
-    assert_eq!(spoof_err.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(spoof_err.code, goose_common::ErrorCode::InvalidSql);
 
     // 2. Start two tunnel-only workers with NO inbound TCP sockets bound (`direct_addr() == None`).
     let storage = goose_io::io_storage_provider_with_spill_dir(None);
@@ -875,7 +875,7 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(local_err.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(local_err.code, goose_common::ErrorCode::InvalidSql);
     assert!(local_err.message.contains("remote object-store URI"));
 
     ch1.close().await;

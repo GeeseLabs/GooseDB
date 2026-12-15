@@ -15,13 +15,14 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use goose_common::hash::TableMap;
 use goose_ir::AggFunc;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
 use goose_ir::SortExpr;
-use goose_ir::VariantBuilder;
-use goose_ir::hash::TableMap;
-use goose_ir::types::canonical_f64_bits;
+use goose_types::DataType;
+use goose_types::types::canonical_f64_bits;
+use goose_value::ScalarValue;
+use goose_value::VariantBuilderExt;
+use goose_variant::VariantBuilder;
 
 use super::extended::value_bytes;
 use crate::distributed::protocol::BufReader;

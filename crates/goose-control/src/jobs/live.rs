@@ -24,7 +24,7 @@ use asyncband::event::ManualResetEvent;
 use asyncband::mpsc::BoundedReceiver;
 use asyncband::mpsc::BoundedSender;
 use asyncband::mpsc::TrySendError;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
@@ -319,9 +319,9 @@ mod tests {
         let ready = encoded.clone();
         let run = std::thread::spawn(move || {
             encoder
-                .start_empty(&Schema::new(vec![goose_ir::Field::new(
+                .start_empty(&Schema::new(vec![goose_types::Field::new(
                     "n",
-                    goose_ir::DataType::Int64,
+                    goose_types::DataType::Int64,
                     false,
                 )]))
                 .unwrap();

@@ -285,8 +285,8 @@ impl AdaptiveParquetWriter {
 #[cfg(test)]
 mod tests {
     use arrow_array::Int64Array;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 

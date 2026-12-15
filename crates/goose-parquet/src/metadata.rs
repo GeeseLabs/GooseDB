@@ -16,9 +16,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::IoError;
 use parquet::basic::ColumnOrder;
 use parquet::basic::LogicalType;
@@ -358,11 +358,11 @@ pub(crate) fn decode_statistic_bound(
                 PhysicalType::INT32 => i128::from(i32::from_le_bytes(bytes.try_into().ok()?)),
                 PhysicalType::INT64 => i128::from(i64::from_le_bytes(bytes.try_into().ok()?)),
                 PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-                    goose_ir::decimal::from_be_bytes(bytes).ok()?
+                    goose_types::decimal::from_be_bytes(bytes).ok()?
                 }
                 _ => return None,
             };
-            goose_ir::decimal::checked(val, *p, *s).ok()
+            goose_value::decimal::checked(val, *p, *s).ok()
         }
         DataType::Boolean if !bytes.is_empty() => Some(ScalarValue::Boolean(bytes[0] != 0)),
         DataType::Binary
@@ -479,10 +479,10 @@ mod tests {
             let desc = with_storage(&schema.column(index), physical_type, type_length);
             assert_eq!(
                 map_parquet_type(&desc).unwrap_err().code,
-                goose_ir::ErrorCode::DataCorruption
+                goose_common::ErrorCode::DataCorruption
             );
             assert!(
-                matches!(scalar_encoding(&desc), Err(err) if err.code == goose_ir::ErrorCode::DataCorruption)
+                matches!(scalar_encoding(&desc), Err(err) if err.code == goose_common::ErrorCode::DataCorruption)
             );
         }
     }
@@ -528,7 +528,7 @@ mod tests {
             let invalid = with_storage(&schema.column(index), physical, length);
             assert_eq!(
                 map_parquet_type(&invalid).unwrap_err().code,
-                goose_ir::ErrorCode::DataCorruption
+                goose_common::ErrorCode::DataCorruption
             );
         }
 
@@ -541,7 +541,7 @@ mod tests {
         let annotated_int96 = with_storage(&schema.column(3), INT96, -1);
         assert!(matches!(
             scalar_encoding(&annotated_int96),
-            Err(err) if err.code == goose_ir::ErrorCode::DataCorruption
+            Err(err) if err.code == goose_common::ErrorCode::DataCorruption
         ));
     }
 
@@ -743,6 +743,6 @@ mod tests {
             2_440_588,
         ])
         .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
     }
 }

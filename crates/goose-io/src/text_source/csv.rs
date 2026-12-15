@@ -17,7 +17,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_ir::Schema;
+use goose_types::Schema;
 
 use super::TextScanOptions;
 use crate::error::IoError;
@@ -120,7 +120,7 @@ impl CsvStripeScanner {
     fn record_error(&self) -> IoError {
         if let Some(limit) = self.record_window {
             IoError::new(
-                goose_ir::ErrorCode::MemoryLimitExceeded,
+                goose_common::ErrorCode::MemoryLimitExceeded,
                 format!("CSV record exceeds the {limit}-byte scan window"),
             )
         } else {

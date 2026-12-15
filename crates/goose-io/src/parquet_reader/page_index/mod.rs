@@ -15,8 +15,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use goose_ir::Schema;
 use goose_parquet::pruning::page_index;
+use goose_types::Schema;
 #[cfg(test)]
 pub(super) use page_index::ADAPTIVE_BAILOUT_PROBES;
 pub(crate) use page_index::PageIndexProbeState;

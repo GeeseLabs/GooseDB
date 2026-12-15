@@ -16,8 +16,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::Field;
+use goose_types::DataType;
+use goose_types::Field;
 use goose_vector::Vector;
 
 use super::super::PageDecodeScratch;
@@ -267,7 +267,7 @@ fn large_dictionary_sidecars_are_compressed_and_validated() {
         let err = decode_dict_vector(&bad, &DataType::Utf8, false)
             .err()
             .unwrap();
-        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
     }
 
     // A written clerk column stores the compressed sidecar and reads back every row.
@@ -555,7 +555,7 @@ fn small_structured_pages_train_a_zstd_dictionary() {
         )
         .err()
         .unwrap();
-    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
 }
 
 #[test]

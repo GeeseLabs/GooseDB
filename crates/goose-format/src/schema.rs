@@ -21,10 +21,10 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use exn::Result;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use crate::IoError;
 
@@ -387,12 +387,13 @@ impl GooseField {
                 DataType::TimestampMicros
             }
             GooseLogicalType::Decimal { precision, scale } => {
-                let dt = goose_ir::decimal::decimal_type(i32::from(*precision), i32::from(*scale))
-                    .map_err(|e| {
-                        exn::Exn::new(IoError::data_corruption(format!(
-                            "Invalid Goose Decimal({precision}, {scale}): {e}"
-                        )))
-                    })?;
+                let dt =
+                    goose_types::decimal::decimal_type(i32::from(*precision), i32::from(*scale))
+                        .map_err(|e| {
+                            exn::Exn::new(IoError::data_corruption(format!(
+                                "Invalid Goose Decimal({precision}, {scale}): {e}"
+                            )))
+                        })?;
                 // A field declares the canonical type for its precision, or `Int128`; only
                 // its chunks narrow wider decimals to `Int64`.
                 if self.physical_type != physical_type_for_ir(&dt)
@@ -704,11 +705,12 @@ pub fn decode_scalar_bound(bytes: &[u8], is_upper: bool) -> Result<Option<Scalar
             let v = i128::from_le_bytes(b[0..16].try_into().unwrap());
             let p = b[16];
             let s = b[17] as i8;
-            let _ = goose_ir::decimal::decimal_type(i32::from(p), i32::from(s)).map_err(|e| {
-                exn::Exn::new(IoError::data_corruption(format!(
-                    "Invalid Goose decimal scalar stat: {e}"
-                )))
-            })?;
+            let _ =
+                goose_types::decimal::decimal_type(i32::from(p), i32::from(s)).map_err(|e| {
+                    exn::Exn::new(IoError::data_corruption(format!(
+                        "Invalid Goose decimal scalar stat: {e}"
+                    )))
+                })?;
             Some(ScalarValue::Decimal128(v, p, s))
         }
         _ => None,

@@ -92,7 +92,7 @@ impl CachingObjectStore {
                     length,
                     version: Some(version),
                 }),
-                Err(error) if error.code == goose_ir::ErrorCode::Transport => None,
+                Err(error) if error.code == goose_common::ErrorCode::Transport => None,
                 Err(error) => return Err(error),
             },
         };

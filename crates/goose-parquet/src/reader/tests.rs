@@ -21,11 +21,11 @@ use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_array::StructArray;
 use arrow_schema::Field;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
-use goose_ir::variant::VariantRef;
+use goose_types::DataType;
+use goose_value::ScalarValue;
+use goose_variant::VariantRef;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
@@ -322,7 +322,7 @@ fn shredded_variant_reads_typed_and_binary_values() {
     for (i, json) in ["42", "true"].iter().enumerate() {
         assert_eq!(
             output[0].get_row(i)[0],
-            ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap())
+            ScalarValue::Variant(goose_variant::parse_json(json).unwrap())
         );
     }
 }

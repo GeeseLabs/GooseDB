@@ -233,7 +233,11 @@ mod tests {
             "COPY (SELECT 1 AS id) TO 's3://corp/out.parquet'",
         ] {
             let err = control.describe_sql_schema(sql).unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied, "{sql}: {err}");
+            assert_eq!(
+                err.code,
+                goose_common::ErrorCode::AccessDenied,
+                "{sql}: {err}"
+            );
         }
     }
 

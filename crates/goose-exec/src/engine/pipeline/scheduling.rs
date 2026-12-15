@@ -227,8 +227,8 @@ fn run_scoped_sink_drivers<T: Send>(
     }
     let first_error = Mutex::new(None);
     let outcomes: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
-    let global = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
+    let global = goose_common::GlobalContext::current();
+    let tenant = goose_common::TenantTag::current();
     let deadline = goose_vector::QueryDeadline::current();
     let scan_budget = goose_vector::ScanByteBudget::current();
     let record_error = |error: exn::Exn<ExecError>| {
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn a_native_single_driver_pull_never_creates_the_worker_pool() {
-        let host = goose_ir::GlobalContext::isolated().build();
+        let host = goose_common::GlobalContext::isolated().build();
         let _entered = host.enter();
         let exec = crate::ExecGlobalContext::current();
         let output: RootOutput = Arc::new(|_| Ok(()));

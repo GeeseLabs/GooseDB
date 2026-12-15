@@ -14,10 +14,10 @@
 
 use std::net::TcpListener;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::Vector;
 use goose_vector::decode_row_vector_chunk;
 
@@ -194,7 +194,7 @@ fn a_scan_pushes_before_reading_its_next_morsel() {
             let _ = tx.send(());
             WireMessage::PushShuffleAck
         } else {
-            WireMessage::error(goose_ir::ErrorCode::Internal, "unexpected frame")
+            WireMessage::error(goose_common::ErrorCode::Internal, "unexpected frame")
         }
     })
     .unwrap();
@@ -496,7 +496,7 @@ fn local_inbox_failure_stops_other_writers_and_preserves_cause() {
         },
     )
     .unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(error.message, "inbox full");
     assert_eq!(deposits.load(Ordering::Relaxed), 1);
 }
@@ -868,7 +868,7 @@ fn broadcast_preserves_local_arcs_and_sends_one_shared_chunk_per_remote() {
                 out.lock().push(chunk_bytes);
                 WireMessage::PushShuffleAck
             }
-            _ => WireMessage::error(goose_ir::ErrorCode::Internal, "expected a chunk"),
+            _ => WireMessage::error(goose_common::ErrorCode::Internal, "expected a chunk"),
         })
         .unwrap();
         servers.push((stop, handle));
@@ -1275,7 +1275,7 @@ fn large_filter_keys_share_one_bloom_across_concurrent_drivers() {
         for i in 0..PER_DRIVER {
             let key = wide(d, i);
             mask |= 1 << (key as u64 & 63);
-            assert!(bloom.might_contain_hash(goose_ir::hash::hash_u64(key as u64)));
+            assert!(bloom.might_contain_hash(goose_common::hash::hash_u64(key as u64)));
         }
     }
     assert_eq!(large.mask, mask);
@@ -1300,12 +1300,12 @@ fn large_filter_keys_share_one_bloom_across_concurrent_drivers() {
 /// Takes at most one batch from `stream` every simulated millisecond until it ends,
 /// with `poll_batch`, which never waits on the host.
 fn consume_every_ms(
-    runtime: &goose_ir::runtime::SimRuntime,
+    runtime: &goose_common::runtime::SimRuntime,
     stream: Arc<dyn crate::ExchangeBatchStream>,
     rows: Arc<Mutex<Vec<Vec<ScalarValue>>>>,
 ) {
-    use goose_ir::runtime::EventKind;
-    use goose_ir::runtime::SimEvent;
+    use goose_common::runtime::EventKind;
+    use goose_common::runtime::SimEvent;
     match stream.poll_batch() {
         Ok(std::task::Poll::Ready(None)) | Err(_) => return,
         Ok(std::task::Poll::Ready(Some(batch))) => {
@@ -1325,7 +1325,7 @@ fn consume_every_ms(
 /// A simulated stage writing into a real worker inbox through a one-byte credit
 /// window, consumed by `consume_every_ms`.
 struct InboxStage {
-    runtime: Arc<goose_ir::runtime::SimRuntime>,
+    runtime: Arc<goose_common::runtime::SimRuntime>,
     inbox: Arc<super::super::inbox::WorkerInbox>,
     rows: Arc<Mutex<Vec<Vec<ScalarValue>>>>,
     /// Drivers inside inbox admission. While a simulated driver runs, every other one
@@ -1338,7 +1338,7 @@ const INBOX_EXCHANGE: u64 = 7;
 
 impl InboxStage {
     /// Opens the exchange and schedules the consumer's first poll one millisecond in.
-    fn open(runtime: &Arc<goose_ir::runtime::SimRuntime>) -> Self {
+    fn open(runtime: &Arc<goose_common::runtime::SimRuntime>) -> Self {
         let inbox = Arc::new(super::super::inbox::WorkerInbox::default());
         inbox.open(INBOX_JOB);
         // A one-byte window admits a single chunk until the consumer takes it.
@@ -1358,7 +1358,11 @@ impl InboxStage {
         let consumer = rows.clone();
         runtime.schedule_after(
             1_000_000,
-            goose_ir::runtime::SimEvent::new(goose_ir::runtime::EventKind::Workload, "consumer", 0),
+            goose_common::runtime::SimEvent::new(
+                goose_common::runtime::EventKind::Workload,
+                "consumer",
+                0,
+            ),
             move |runtime| consume_every_ms(runtime, stream, consumer),
         );
         Self {
@@ -1422,21 +1426,21 @@ impl InboxStage {
 /// the watchdog reports it as a failure instead of hanging the suite.
 fn simulated_with_watchdog<T: Send + 'static>(
     seed: u64,
-    test: impl FnOnce(&Arc<goose_ir::runtime::SimRuntime>) -> T + Send + 'static,
+    test: impl FnOnce(&Arc<goose_common::runtime::SimRuntime>) -> T + Send + 'static,
 ) -> T {
-    simulated_with_config(goose_ir::runtime::SimConfig::new(seed), test)
+    simulated_with_config(goose_common::runtime::SimConfig::new(seed), test)
 }
 
 /// [`simulated_with_watchdog`] with a runtime built from `config`, such as one that
 /// injects faults or limits its event budget.
 fn simulated_with_config<T: Send + 'static>(
-    config: goose_ir::runtime::SimConfig,
-    test: impl FnOnce(&Arc<goose_ir::runtime::SimRuntime>) -> T + Send + 'static,
+    config: goose_common::runtime::SimConfig,
+    test: impl FnOnce(&Arc<goose_common::runtime::SimRuntime>) -> T + Send + 'static,
 ) -> T {
     let (done, outcome) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let runtime = goose_ir::runtime::SimRuntime::new(config);
-        let context = goose_ir::GlobalContext::isolated()
+        let runtime = goose_common::runtime::SimRuntime::new(config);
+        let context = goose_common::GlobalContext::isolated()
             .simulation(runtime.clone())
             .parallelism(2)
             .build();
@@ -1781,7 +1785,7 @@ fn a_storage_error_survives_the_retirement_of_a_sibling_waiting_for_credit() {
         assert!(failure.is_none(), "seed {seed}: {failure:?}");
         assert_eq!(
             error.code,
-            goose_ir::ErrorCode::DataCorruption,
+            goose_common::ErrorCode::DataCorruption,
             "seed {seed}: {}",
             error.message
         );
@@ -1806,10 +1810,10 @@ fn an_event_budget_exhausted_inside_inbox_admission_leaves_no_ledger_charge() {
     use std::panic::AssertUnwindSafe;
     use std::panic::catch_unwind;
 
-    use goose_ir::runtime::FailureKind;
-    use goose_ir::runtime::FaultPoint;
-    use goose_ir::runtime::SimConfig;
-    use goose_ir::runtime::SimFailure;
+    use goose_common::runtime::FailureKind;
+    use goose_common::runtime::FaultPoint;
+    use goose_common::runtime::SimConfig;
+    use goose_common::runtime::SimFailure;
 
     let pool = MemoryPool::new(1 << 20);
     let inbox = Arc::new(super::super::inbox::WorkerInbox::with_pool(pool.clone()));
@@ -1897,7 +1901,7 @@ fn a_simulated_credit_wait_outside_a_continuation_fails_instead_of_waiting_on_th
     });
     assert_eq!(
         error.code,
-        goose_ir::ErrorCode::Internal,
+        goose_common::ErrorCode::Internal,
         "{}",
         error.message
     );
@@ -1944,7 +1948,11 @@ fn a_simulated_capacity_wait_times_out_on_the_virtual_clock() {
     });
     assert!(failure.is_none(), "{failure:?}");
     let (code, message) = error;
-    assert_eq!(code, goose_ir::ErrorCode::MemoryLimitExceeded, "{message}");
+    assert_eq!(
+        code,
+        goose_common::ErrorCode::MemoryLimitExceeded,
+        "{message}"
+    );
     assert!(message.contains("No additional capacity"), "{message}");
     // The scheduler wakes the blocked driver at the frame timeout, well before the
     // query deadline.

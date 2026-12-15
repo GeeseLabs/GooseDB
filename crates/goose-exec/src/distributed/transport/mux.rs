@@ -271,7 +271,7 @@ impl MuxServer {
                     replies.inner.lock().grants.remove(id);
                     replies.control(WireMessage::MuxStreamReset {
                         stream: *id,
-                        code: goose_ir::ErrorCode::Cancelled,
+                        code: goose_common::ErrorCode::Cancelled,
                     });
                     false
                 });

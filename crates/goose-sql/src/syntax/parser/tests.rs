@@ -519,7 +519,7 @@ fn all_keys_cannot_be_mixed_with_other_keys() {
         let (prefix, suffix) = marked.split_once('§').unwrap();
         let sql = format!("{prefix}{suffix}");
         let err = parse(&sql).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql, "{sql}");
+        assert_eq!(err.code, goose_common::ErrorCode::InvalidSql, "{sql}");
         assert!(
             err.message
                 .contains(&format!("{message} cannot be combined with other")),

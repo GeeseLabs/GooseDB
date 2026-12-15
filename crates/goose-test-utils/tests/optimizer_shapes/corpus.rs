@@ -14,8 +14,8 @@
 
 use std::collections::BTreeSet;
 
+use goose_common::GlobalContext;
 use goose_dataframe::SessionContext;
-use goose_ir::GlobalContext;
 use goose_ir::LogicalPlan;
 use goose_optimizer::Optimizer;
 use goose_test_utils::fixtures::SplitMixRng;

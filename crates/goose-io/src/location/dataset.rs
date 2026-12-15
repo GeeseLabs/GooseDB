@@ -148,7 +148,7 @@ pub(crate) fn visit_directory(
         let uri = location.to_owned();
         let entries = match crate::run_io(async move { store.list_entries(&uri, false).await }) {
             Ok(entries) => entries,
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => return Ok(()),
+            Err(e) if e.code == goose_common::ErrorCode::TableNotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         for entry in entries {

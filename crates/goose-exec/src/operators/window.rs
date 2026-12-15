@@ -23,12 +23,12 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrameBound as Bound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -376,7 +376,10 @@ pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
             let flat = flatten_workspace_bytes(p);
             // Byte-view concat retains these copies in the output slabs
             // accounted for below. Only descriptors are temporary.
-            if matches!(ty, goose_ir::DataType::Utf8 | goose_ir::DataType::Binary) {
+            if matches!(
+                ty,
+                goose_types::DataType::Utf8 | goose_types::DataType::Binary
+            ) {
                 flat.saturating_sub(peeled_constant_payload_bytes(p))
             } else {
                 flat
@@ -384,7 +387,7 @@ pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
         })
         .max()
         .unwrap_or(0);
-    if ty == goose_ir::DataType::Variant {
+    if ty == goose_types::DataType::Variant {
         // `VariantVectorBuilder::finish` copies its arena once during finalization.
         let variant_payload = parts
             .iter()
@@ -398,7 +401,10 @@ pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
     // one view in the branch is selected. Include mapping, backing Vec
     // growth and the identity table with spare buckets during a rehash.
     let mut remap = 0usize;
-    if matches!(ty, goose_ir::DataType::Utf8 | goose_ir::DataType::Binary) {
+    if matches!(
+        ty,
+        goose_types::DataType::Utf8 | goose_types::DataType::Binary
+    ) {
         let per_buffer = size_of::<u32>()
             + 4 * size_of::<goose_vector::StringBuffer>()
             + 4 * (size_of::<((usize, usize), u32)>() + 1);
@@ -512,7 +518,7 @@ fn prefilter_with_keys(
                     fallback.store(true, Relaxed);
                     return Ok(None);
                 }
-                let mut allocations = goose_ir::hash::TableSet::default();
+                let mut allocations = goose_common::hash::TableSet::default();
                 batch.visit_allocations(|id, _| {
                     allocations.insert(id);
                 });
@@ -538,7 +544,9 @@ fn prefilter_with_keys(
                             None,
                         ) {
                             Ok(c) => c,
-                            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                            Err(err)
+                                if err.code == goose_common::ErrorCode::MemoryLimitExceeded =>
+                            {
                                 oom = true;
                                 break;
                             }
@@ -552,7 +560,9 @@ fn prefilter_with_keys(
                             compacted.selection.as_ref(),
                         ) {
                             Ok(v) => v,
-                            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                            Err(err)
+                                if err.code == goose_common::ErrorCode::MemoryLimitExceeded =>
+                            {
                                 oom = true;
                                 break;
                             }
@@ -565,14 +575,14 @@ fn prefilter_with_keys(
                             }
                         });
                         if let Err(err) = scratch.absorb_eval_scope(eval_scope, extra) {
-                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                            if err.code == goose_common::ErrorCode::MemoryLimitExceeded {
                                 oom = true;
                                 break;
                             }
                             return Err(err);
                         }
                         if let Err(err) = scratch.try_grow(flatten_workspace_bytes(&val)) {
-                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                            if err.code == goose_common::ErrorCode::MemoryLimitExceeded {
                                 oom = true;
                                 break;
                             }
@@ -586,7 +596,7 @@ fn prefilter_with_keys(
                             }
                         });
                         if let Err(err) = scratch.try_resize(base.saturating_add(retained)) {
-                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                            if err.code == goose_common::ErrorCode::MemoryLimitExceeded {
                                 oom = true;
                                 break;
                             }
@@ -616,7 +626,7 @@ fn prefilter_with_keys(
                         },
                     ) {
                         Ok(pair) => pair,
-                        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                        Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => {
                             fallback.store(true, Relaxed);
                             return Ok(None);
                         }
@@ -755,8 +765,8 @@ pub(super) struct WindowOutput {
     pub(super) pre_filter_batches: u64,
 }
 
-fn uses_values_output(dt: &goose_ir::DataType, expr: &WindowExpr) -> bool {
-    use goose_ir::DataType;
+fn uses_values_output(dt: &goose_types::DataType, expr: &WindowExpr) -> bool {
+    use goose_types::DataType;
     !matches!(dt, DataType::Null)
         && ((expr.func.is_offset() && expr.args.len() == 3)
             || (!expr.func.is_value()
@@ -937,16 +947,16 @@ fn execute_charged(
         && first.partition_by[0].data_type(input).is_ok_and(|dt| {
             matches!(
                 dt,
-                goose_ir::DataType::Int8
-                    | goose_ir::DataType::Int16
-                    | goose_ir::DataType::Int32
-                    | goose_ir::DataType::Date32
-                    | goose_ir::DataType::Int64
-                    | goose_ir::DataType::TimestampMicros
-                    | goose_ir::DataType::UInt8
-                    | goose_ir::DataType::UInt16
-                    | goose_ir::DataType::UInt32
-                    | goose_ir::DataType::UInt64
+                goose_types::DataType::Int8
+                    | goose_types::DataType::Int16
+                    | goose_types::DataType::Int32
+                    | goose_types::DataType::Date32
+                    | goose_types::DataType::Int64
+                    | goose_types::DataType::TimestampMicros
+                    | goose_types::DataType::UInt8
+                    | goose_types::DataType::UInt16
+                    | goose_types::DataType::UInt32
+                    | goose_types::DataType::UInt64
             )
         });
     let row_scratch = size_of::<u32>() + size_of::<u32>() + 2 * size_of::<std::ops::Range<usize>>();
@@ -1033,7 +1043,7 @@ fn execute_charged(
     u32::try_from(n).map_err(|_| ExecError::internal("Window input exceeds vector row limit"))?;
     let eval_workers = MorselThreadPool::effective_workers(n, 16, workers);
     let bounded = reservation.pool().is_some_and(|p| p.is_bounded());
-    let mut allocations = goose_ir::hash::TableSet::default();
+    let mut allocations = goose_common::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         allocations.insert(id);
     });
@@ -1064,7 +1074,7 @@ fn execute_charged(
                                 program: &PreparedValue,
                                 active: Option<&goose_vector::SelectivityVector>,
                                 reservation: &mut MemoryReservation,
-                                allocations: &mut goose_ir::hash::TableSet<usize>|
+                                allocations: &mut goose_common::hash::TableSet<usize>|
      -> exn::Result<FlatVector, ExecError> {
         let base = reservation.bytes();
         let referenced = super::sort::exprs_referenced_columns(std::iter::once(e), &batch.schema);
@@ -1121,7 +1131,7 @@ fn execute_charged(
                     Ok(c) => c,
                     Err(err)
                         if can_slice
-                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                            && err.code == goose_common::ErrorCode::MemoryLimitExceeded
                             && len > 1 =>
                     {
                         for id in compacted_added.drain(..) {
@@ -1140,7 +1150,7 @@ fn execute_charged(
                     Ok(v) => v,
                     Err(err)
                         if can_slice
-                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                            && err.code == goose_common::ErrorCode::MemoryLimitExceeded
                             && len > 1 =>
                     {
                         drop(eval_scope);
@@ -1169,7 +1179,9 @@ fn execute_charged(
                 if let Err(err) = reservation
                     .absorb_eval_scope_resize(eval_scope, slice_base.saturating_add(part_retained))
                 {
-                    if can_slice && err.code == goose_ir::ErrorCode::MemoryLimitExceeded && len > 1
+                    if can_slice
+                        && err.code == goose_common::ErrorCode::MemoryLimitExceeded
+                        && len > 1
                     {
                         drop(part);
                         reservation.shrink(reservation.bytes().saturating_sub(slice_base));
@@ -1247,7 +1259,7 @@ fn execute_charged(
         |pred: &Expr,
          program: &PreparedFilter,
          reservation: &mut MemoryReservation,
-         allocations: &goose_ir::hash::TableSet<usize>|
+         allocations: &goose_common::hash::TableSet<usize>|
          -> exn::Result<goose_vector::SelectivityVector, ExecError> {
             let base = reservation.bytes();
             let can_slice = super::sort::count_fallible_ops(pred, &batch.schema) <= 1;
@@ -1300,7 +1312,7 @@ fn execute_charged(
                     Ok(c) => c,
                     Err(err)
                         if can_slice
-                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                            && err.code == goose_common::ErrorCode::MemoryLimitExceeded
                             && len > 1 =>
                     {
                         for id in compacted_added.drain(..) {
@@ -1319,7 +1331,7 @@ fn execute_charged(
                     Ok(s) => s,
                     Err(err)
                         if can_slice
-                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                            && err.code == goose_common::ErrorCode::MemoryLimitExceeded
                             && len > 1 =>
                     {
                         drop(eval_scope);
@@ -1749,7 +1761,7 @@ impl<'a> PackedCol<'a> {
             Self::UInt32(s, asc) => (s[row] as u64, asc),
             Self::UInt64(s, asc) => (s[row], asc),
             Self::Float32(s, asc) => {
-                let bits = goose_ir::types::canonical_f32_bits(s[row]);
+                let bits = goose_types::types::canonical_f32_bits(s[row]);
                 let ord = if (bits >> 31) != 0 {
                     !bits
                 } else {
@@ -1758,7 +1770,7 @@ impl<'a> PackedCol<'a> {
                 (ord as u64, asc)
             }
             Self::Float64(s, asc) => {
-                let bits = goose_ir::types::canonical_f64_bits(s[row]);
+                let bits = goose_types::types::canonical_f64_bits(s[row]);
                 let ord = if (bits >> 63) != 0 {
                     !bits
                 } else {
@@ -1964,10 +1976,10 @@ fn endpoint(bound: Bound, row: usize, peer: usize, len: usize, end: bool, range:
 mod prefilter_tests {
     use std::collections::BTreeMap;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::SortExpr;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
 
@@ -2037,7 +2049,7 @@ mod prefilter_tests {
             )
             .unwrap_err();
         assert_eq!(calls.into_inner(), 4);
-        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+        assert_eq!(err.code, goose_common::ErrorCode::DivisionByZero);
     }
 
     #[test]
@@ -2128,7 +2140,7 @@ mod prefilter_tests {
                 },
             )
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
         assert!(oom_programs.get(&oom_expr)[2].compiled().is_none());
         drop(tight_charge);
         assert_eq!(tight.reserved_bytes(), 0);
@@ -2222,7 +2234,7 @@ mod prefilter_tests {
             ..Default::default()
         };
         let error = execute_batches(&batches, &input, &exprs, None, &schema, &config).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::TypeMismatch);
+        assert_eq!(error.code, goose_common::ErrorCode::TypeMismatch);
         let bounded_error = execute_batches_with_pool(
             &batches,
             &input,
@@ -2233,7 +2245,7 @@ mod prefilter_tests {
             Some(MemoryPool::new(64 << 20)),
         )
         .unwrap_err();
-        assert_eq!(bounded_error.code, goose_ir::ErrorCode::TypeMismatch);
+        assert_eq!(bounded_error.code, goose_common::ErrorCode::TypeMismatch);
         // Single-driver bounded evaluation must preserve whole-batch error precedence
         // (`TypeMismatch`) matching unbounded single-driver evaluation for compound
         // fallible expressions.
@@ -2243,7 +2255,7 @@ mod prefilter_tests {
         };
         let single_unbounded =
             execute_batches(&batches, &input, &exprs, None, &schema, &single_config).unwrap_err();
-        assert_eq!(single_unbounded.code, goose_ir::ErrorCode::TypeMismatch);
+        assert_eq!(single_unbounded.code, goose_common::ErrorCode::TypeMismatch);
         let single_bounded = execute_batches_with_pool(
             &batches,
             &input,
@@ -2254,7 +2266,7 @@ mod prefilter_tests {
             Some(MemoryPool::new(64 << 20)),
         )
         .unwrap_err();
-        assert_eq!(single_bounded.code, goose_ir::ErrorCode::TypeMismatch);
+        assert_eq!(single_bounded.code, goose_common::ErrorCode::TypeMismatch);
 
         let count = [WindowExpr {
             func: WindowFunc::Count,
@@ -2279,7 +2291,7 @@ mod prefilter_tests {
                     pool,
                 )
                 .unwrap_err();
-                assert_eq!(err.code, goose_ir::ErrorCode::TypeMismatch);
+                assert_eq!(err.code, goose_common::ErrorCode::TypeMismatch);
             }
         }
 
@@ -2328,7 +2340,7 @@ mod prefilter_tests {
             &config,
         )
         .unwrap_err();
-        assert_eq!(filt_unbounded.code, goose_ir::ErrorCode::TypeMismatch);
+        assert_eq!(filt_unbounded.code, goose_common::ErrorCode::TypeMismatch);
         let filt_bounded = execute_batches_with_pool(
             &filt_batches,
             &filt_input,
@@ -2339,7 +2351,7 @@ mod prefilter_tests {
             Some(MemoryPool::new(64 << 20)),
         )
         .unwrap_err();
-        assert_eq!(filt_bounded.code, goose_ir::ErrorCode::TypeMismatch);
+        assert_eq!(filt_bounded.code, goose_common::ErrorCode::TypeMismatch);
     }
 
     #[test]
@@ -2400,7 +2412,7 @@ mod prefilter_tests {
                     .sum::<i64>();
                 (values[i].clone(), ScalarValue::Int64(sum))
             })
-            .collect::<goose_ir::hash::TableMap<_, _>>();
+            .collect::<goose_common::hash::TableMap<_, _>>();
         let out = execute_batches(
             &[batch],
             &schema,
@@ -2488,7 +2500,7 @@ mod prefilter_tests {
             Some(pool.clone()),
         )
         .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
         assert!(error.to_string().contains("WindowExec"));
         assert_eq!(pool.reserved_bytes(), 0);
     }
@@ -2912,8 +2924,8 @@ mod prefilter_tests {
 
     #[test]
     fn skewed_giant_partition_window_matches_single_threaded_reference() {
-        use goose_ir::Field;
         use goose_ir::SortExpr;
+        use goose_types::Field;
 
         // 20,000 rows where partition 0 carries 12,000 rows (> 50%, triggering heavy-shard
         // intra-shard parallelism and packed 2-key sorting).
@@ -3126,7 +3138,7 @@ mod prefilter_tests {
                 },
             )
             .unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+            assert_eq!(err.code, goose_common::ErrorCode::Cancelled);
             assert_eq!(pool.reserved_bytes(), 0);
         }
     }
@@ -3179,7 +3191,7 @@ mod prefilter_tests {
             Some(pool.clone()),
         )
         .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
         assert!(pool.peak_bytes() <= 32 << 20);
         assert_eq!(pool.reserved_bytes(), 0);
 

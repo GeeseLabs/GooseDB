@@ -17,20 +17,20 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use goose_common::IrError;
 use goose_ir::BinaryOp;
 use goose_ir::CteDef;
 use goose_ir::Expr;
-use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
+use goose_types::Schema;
+use goose_types::next_column_id;
 
 use super::Pulled;
 use super::Rewrite;

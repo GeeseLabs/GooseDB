@@ -15,10 +15,10 @@
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::*;
 
@@ -163,7 +163,7 @@ fn paired_integer_keys_hash_the_concatenated_words_across_encodings() {
         let mut bytes = [0_u8; 16];
         bytes[..8].copy_from_slice(&(-3_i64).to_le_bytes());
         bytes[8..].copy_from_slice(&n.to_le_bytes());
-        goose_ir::hash::hash_bytes(&bytes)
+        goose_common::hash::hash_bytes(&bytes)
     });
     for (left, right) in [
         (first.clone(), second.clone()),
@@ -652,7 +652,7 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
     assert_eq!(all_count, 17);
 
     let v_scalar =
-        ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"a":1,"b":[true,"hi"]}"#).unwrap());
+        ScalarValue::Variant(goose_variant::parse_json(r#"{"a":1,"b":[true,"hi"]}"#).unwrap());
     let v_vec = Vector::from_scalars(
         &DataType::Variant,
         &[v_scalar.clone(), ScalarValue::Null(DataType::Variant)],
@@ -673,8 +673,8 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
     assert_eq!(decoded[0], v_batch);
 
     // Canonical hashing: {"b":1,"a":2.0} hashes identically to {"a":2,"b":1}
-    let va = goose_ir::variant::parse_json(r#"{"b":1,"a":2.0}"#).unwrap();
-    let vb = goose_ir::variant::parse_json(r#"{"a":2,"b":1}"#).unwrap();
+    let va = goose_variant::parse_json(r#"{"b":1,"a":2.0}"#).unwrap();
+    let vb = goose_variant::parse_json(r#"{"a":2,"b":1}"#).unwrap();
     let h_vec = Vector::from_scalars(
         &DataType::Variant,
         &[ScalarValue::Variant(va), ScalarValue::Variant(vb)],
@@ -686,7 +686,7 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
 
     // Sparse arena repacking (< 50% above 64 KiB).
     let big_json = format!(r#"{{"pad":"{}"}}"#, "x".repeat(2000));
-    let big_v = goose_ir::variant::parse_json(&big_json).unwrap();
+    let big_v = goose_variant::parse_json(&big_json).unwrap();
     let mut big_b = VariantVectorBuilder::with_capacity(64);
     for _ in 0..64 {
         big_b.append_value(&big_v);

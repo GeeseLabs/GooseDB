@@ -17,14 +17,14 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::Schema;
 pub(crate) use goose_parquet::decoder::fallback::DecodeScratch;
 pub(crate) use goose_parquet::decoder::fallback::decode_column_chunk;
 pub(crate) use goose_parquet::decoder::fallback::decode_fallback_payload_column;
 pub(crate) use goose_parquet::decoder::fallback::decode_rg_column_slice;
 pub(crate) use goose_parquet::decoder::fallback::open_slice_column_reader;
 pub(crate) use goose_parquet::decoder::fallback::skip_column_records;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;

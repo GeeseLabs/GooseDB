@@ -21,11 +21,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use goose_ir::ColumnKey;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
@@ -50,6 +48,8 @@ use goose_ir::stats::cardinality::source_column;
 use goose_ir::stats::cardinality::uncertain_join;
 use goose_ir::stats::estimate_join_cardinality_with_ndvs;
 use goose_ir::stats::estimate_predicate_selectivity;
+use goose_types::ColumnKey;
+use goose_types::Schema;
 
 use super::bindings::column_key;
 use super::bindings::substitute_by_key;
@@ -226,7 +226,12 @@ impl StatisticsProvider for PricingStats<'_> {
         self.source.integer_bounds(table, col)
     }
 
-    fn equality_rows(&self, table: &str, col: &str, value: &goose_ir::ScalarValue) -> Option<f64> {
+    fn equality_rows(
+        &self,
+        table: &str,
+        col: &str,
+        value: &goose_value::ScalarValue,
+    ) -> Option<f64> {
         self.source.equality_rows(table, col, value)
     }
 
@@ -247,7 +252,7 @@ impl JoinReorder {
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
         trace: Option<&std::cell::RefCell<JoinTrace>>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    ) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         let cached = stats.map(|source| PricingStats::new(source, &plan));
         let result = reorder(
             plan,
@@ -488,7 +493,7 @@ fn reorder(
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
     desired: &[ColumnKey],
-) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
     let stats = cx.stats;
     match &mut plan {
         LogicalPlan::WithCtes { ctes, body } => {
@@ -1177,8 +1182,8 @@ struct Candidate {
 fn select_bridges(
     best: Candidate,
     flat: f64,
-    mut search: impl FnMut(&PlanNodes) -> Result<Option<(Candidate, f64)>, goose_ir::IrError>,
-) -> Result<Option<(Candidate, f64)>, goose_ir::IrError> {
+    mut search: impl FnMut(&PlanNodes) -> Result<Option<(Candidate, f64)>, goose_common::IrError>,
+) -> Result<Option<(Candidate, f64)>, goose_common::IrError> {
     if best.delayed.is_empty() {
         return Ok(best.unknown.is_empty().then_some((best, flat)));
     }
@@ -1234,7 +1239,7 @@ type VisitedLeaves = HashMap<*const LogicalPlan, Option<LogicalPlan>>;
 fn graft_optimized_leaves(
     plan: &LogicalPlan,
     optimized: &VisitedLeaves,
-) -> Result<LogicalPlan, goose_ir::IrError> {
+) -> Result<LogicalPlan, goose_common::IrError> {
     if let Some(replacement) = optimized.get(&std::ptr::from_ref(plan)) {
         return Ok(replacement.as_ref().unwrap_or(plan).clone());
     }
@@ -1263,7 +1268,7 @@ fn abandon(
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
     visited: &mut VisitedLeaves,
-) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
     if cx.admission {
         return Ok(Transformed::no(plan));
     }
@@ -1288,7 +1293,7 @@ fn abandon(
             transformed |= result.transformed;
             *child = result.data;
         }
-        Ok::<_, goose_ir::IrError>(())
+        Ok::<_, goose_common::IrError>(())
     })?;
     Ok(Transformed {
         data: plan,
@@ -1303,7 +1308,7 @@ fn reorder_component(
     cte_ests: &HashMap<u64, RowEstimate>,
     desired: &[ColumnKey],
     visited: &mut VisitedLeaves,
-) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
     use std::fmt::Write;
     let mut search = |opaque: &PlanNodes| {
         region_candidate(
@@ -1372,7 +1377,7 @@ fn region_candidate(
     desired: &[ColumnKey],
     opaque: &PlanNodes,
     optimized: &mut VisitedLeaves,
-) -> Result<Option<Candidate>, goose_ir::IrError> {
+) -> Result<Option<Candidate>, goose_common::IrError> {
     use std::fmt::Write;
     let stats = cx.stats;
     let reject = |reason: &str| {
@@ -1611,7 +1616,7 @@ fn region_candidate(
                 }
                 let child = reorder(leaf.clone(), cx, cte_plans, cte_ests, &[])?;
                 optimized.insert(node, child.transformed.then(|| child.data.clone()));
-                Ok::<_, goose_ir::IrError>(child.data)
+                Ok::<_, goose_common::IrError>(child.data)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (tree, edges) = if leaves.len() == 1 {

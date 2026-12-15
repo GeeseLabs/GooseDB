@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use goose_ir::StageExecutionMode;
+pub use goose_common::StageExecutionMode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionMode {
@@ -72,7 +72,7 @@ pub enum DispatchEvent<'a> {
     },
     Restart {
         reason: &'static str,
-        error: goose_ir::ErrorCode,
+        error: goose_common::ErrorCode,
         remaining_workers: usize,
     },
     Fragment {
@@ -167,7 +167,7 @@ const MAX_DEFAULT_EXCHANGE_CREDIT_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 /// bounded by [`MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES`]), falling back to
 /// [`DEFAULT_WORKER_INBOX_LIMIT_BYTES`] when memory capacity is unknown.
 pub(crate) fn default_worker_inbox_limit_bytes() -> usize {
-    match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+    match goose_common::GlobalContext::current().memory_capacity_bytes() {
         Some(bytes) => {
             let pct = bytes / 100 * 15 + bytes % 100 * 15 / 100;
             pct.clamp(1, MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES)
@@ -188,12 +188,15 @@ pub const DEFAULT_AQE_SWAP_BUILD_RATIO: u64 = 3;
 /// Experiment switches read once per default configuration: `GOOSE_AQE_DISABLE=1` turns off
 /// adaptive stage planning and `GOOSE_AQE_SWAP_BUILD=1` enables the committed-input build swap.
 fn env_flag(name: &str) -> bool {
-    goose_ir::GlobalContext::current().env_var(name).as_deref() == Some("1")
+    goose_common::GlobalContext::current()
+        .env_var(name)
+        .as_deref()
+        == Some("1")
 }
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
-        let cpus = goose_ir::GlobalContext::current().available_parallelism();
+        let cpus = goose_common::GlobalContext::current().available_parallelism();
         let worker_inbox_limit_bytes = default_worker_inbox_limit_bytes();
         let exchange_credit_window_bytes =
             default_exchange_credit_window_bytes(worker_inbox_limit_bytes);
@@ -273,7 +276,7 @@ impl ExecutionConfig {
                     .max(1)
                     .saturating_mul(PER_DRIVER_BUDGET_DIVISOR))
             .clamp(MIN_TARGET_MORSEL_BYTES, DEFAULT_TARGET_MORSEL_BYTES),
-            None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+            None => match goose_common::GlobalContext::current().memory_capacity_bytes() {
                 Some(capacity) => (capacity
                     / self
                         .num_drivers
@@ -305,7 +308,7 @@ impl ExecutionConfig {
     /// on normal analytical widths and late-materialized filtered scans.
     pub(crate) fn effective_morsel_size(
         &self,
-        schema: &goose_ir::Schema,
+        schema: &goose_types::Schema,
         projection: Option<&[usize]>,
         has_filters: bool,
     ) -> usize {
@@ -314,7 +317,7 @@ impl ExecutionConfig {
 
     pub fn morsel_size_for_policy(
         policy: &StageSplitPolicy,
-        schema: &goose_ir::Schema,
+        schema: &goose_types::Schema,
         projection: Option<&[usize]>,
         has_filters: bool,
     ) -> usize {
@@ -389,9 +392,9 @@ impl ExecutionConfig {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
 
@@ -442,7 +445,9 @@ mod tests {
         const MIB: usize = 1 << 20;
         const GIB: usize = 1 << 30;
 
-        let unknown = goose_ir::GlobalContext::isolated().parallelism(4).build();
+        let unknown = goose_common::GlobalContext::isolated()
+            .parallelism(4)
+            .build();
         {
             let _guard = unknown.enter();
             let cfg = ExecutionConfig::default();
@@ -454,7 +459,7 @@ mod tests {
             assert_eq!(cfg.target_morsel_bytes(), 32 * MIB);
         }
 
-        let small_host = goose_ir::GlobalContext::isolated()
+        let small_host = goose_common::GlobalContext::isolated()
             .parallelism(4)
             .cgroup_memory_limit_bytes(Some(512 * MIB))
             .build();
@@ -469,7 +474,7 @@ mod tests {
             assert_eq!(cfg.target_morsel_bytes(), 8 * MIB);
         }
 
-        let large_host = goose_ir::GlobalContext::isolated()
+        let large_host = goose_common::GlobalContext::isolated()
             .parallelism(32)
             .cgroup_memory_limit_bytes(Some(256 * GIB))
             .build();

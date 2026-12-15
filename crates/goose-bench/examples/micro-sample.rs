@@ -26,15 +26,15 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use goose_common::GlobalContext;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 use goose_dataframe::context::micro_sample::MICRO_SAMPLE_ENV;
 use goose_exec::ExecutionConfig;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
-use goose_ir::GlobalContext;
-use goose_ir::ScalarValue;
 use goose_test_utils::comparison::canonical_text;
+use goose_value::ScalarValue;
 use serde_json::json;
 
 type Res<T> = Result<T, Box<dyn Error>>;

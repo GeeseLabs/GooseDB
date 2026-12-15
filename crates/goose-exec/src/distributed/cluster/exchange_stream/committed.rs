@@ -44,7 +44,7 @@ const LOCAL_COALESCE_CHUNKS: usize = 4;
 const REMOTE_COALESCE_CHUNKS: usize = 16;
 
 fn prefetch_workers() -> usize {
-    (goose_ir::GlobalContext::current().available_parallelism() / 4).clamp(2, 8)
+    (goose_common::GlobalContext::current().available_parallelism() / 4).clamp(2, 8)
 }
 
 fn store_prefetch_workers() -> usize {
@@ -56,12 +56,12 @@ pub(super) fn segment_open_concurrency() -> usize {
 }
 
 fn store_prefetch_max_bytes(pool: &MemoryPool) -> usize {
-    let cores = goose_ir::GlobalContext::current().available_parallelism();
+    let cores = goose_common::GlobalContext::current().available_parallelism();
     let core_bytes = cores.saturating_mul(8 << 20).clamp(16 << 20, 256 << 20);
     if pool.is_bounded() {
         core_bytes.min((pool.limit_bytes() / 8).max(1))
     } else {
-        goose_ir::GlobalContext::current()
+        goose_common::GlobalContext::current()
             .memory_capacity_bytes()
             .map_or(core_bytes, |mem| core_bytes.min((mem / 8).max(1)))
     }
@@ -263,7 +263,8 @@ impl ChunkSource {
                 let clock = peer.and_then(|_| shuffle::cpu_now());
                 let since = fastant::Instant::now();
                 let (response, timing) = {
-                    let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                    let _upstream =
+                        goose_common::task_path::wait(goose_common::task_path::Wait::Input);
                     transport::send_rpc_typed_timed(addr, &msg)
                         .map_err(ExecError::from_distributed)?
                 };
@@ -342,7 +343,7 @@ impl ChunkSource {
             let clock = peer.and_then(|_| shuffle::cpu_now());
             let since = fastant::Instant::now();
             let (response, timing) = {
-                let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                let _upstream = goose_common::task_path::wait(goose_common::task_path::Wait::Input);
                 transport::send_rpc_typed_timed(addr, &msg).map_err(ExecError::from_distributed)?
             };
             let elapsed_ns = since.elapsed().as_nanos() as u64;
@@ -709,7 +710,7 @@ pub(super) fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                             return;
                         }
                         Ok(Some(_)) => unreachable!(),
-                        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                        Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => {
                             // Speculative prefetch must never fail a query when downstream
                             // operators temporarily hold the memory pool; exit quietly and let
                             // the consumer drive on-demand reads once memory frees up.
@@ -806,7 +807,7 @@ pub(super) fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                                 let _ = idx;
                                 cur.prefetch_error.get_or_insert_with(|| {
                                     ExecError::new(
-                                        goose_ir::ErrorCode::Transport,
+                                        goose_common::ErrorCode::Transport,
                                         "Committed local producer output is unavailable",
                                     )
                                 });
@@ -1070,7 +1071,7 @@ impl CommittedStream {
                 }
                 Ok(None) => break,
                 Ok(Some(_)) => unreachable!(),
-                Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => break,
+                Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => break,
                 Err(err) => {
                     cur.prefetch_error.get_or_insert_with(|| (*err).clone());
                     break;
@@ -1134,7 +1135,7 @@ impl CommittedStream {
         } else {
             prefetch_workers()
         };
-        let host = goose_ir::GlobalContext::current();
+        let host = goose_common::GlobalContext::current();
         let deadline = goose_vector::QueryDeadline::current();
         let mut handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
@@ -1213,7 +1214,8 @@ impl ExchangeBatchStream for CommittedStream {
                         }
                     }
                     if cur.in_flight > 0 || cur.prefetch_in_flight > 0 {
-                        let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                        let _upstream =
+                            goose_common::task_path::wait(goose_common::task_path::Wait::Input);
                         inner
                             .cv
                             .wait_for(&mut cur, std::time::Duration::from_millis(5));
@@ -1270,7 +1272,7 @@ fn execute_claimed_request(
                 .into_iter();
             let first = items.next().flatten().ok_or_else(|| {
                 ExecError::new(
-                    goose_ir::ErrorCode::Transport,
+                    goose_common::ErrorCode::Transport,
                     "Committed local producer output is unavailable",
                 )
             })?;
@@ -1278,7 +1280,7 @@ fn execute_claimed_request(
             for item in items {
                 let chunk = item.ok_or_else(|| {
                     ExecError::new(
-                        goose_ir::ErrorCode::Transport,
+                        goose_common::ErrorCode::Transport,
                         "Committed local producer output is unavailable",
                     )
                 })?;
@@ -1299,7 +1301,7 @@ fn execute_claimed_request(
                 .into_iter();
             let first = items.next().ok_or_else(|| {
                 ExecError::new(
-                    goose_ir::ErrorCode::Transport,
+                    goose_common::ErrorCode::Transport,
                     "Committed remote producer output is unavailable",
                 )
             })?;
@@ -1331,7 +1333,7 @@ fn execute_claimed_request(
             };
             let start = peer.map(|_| fastant::Instant::now());
             let chunks = {
-                let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                let _upstream = goose_common::task_path::wait(goose_common::task_path::Wait::Input);
                 segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge)
             };
             if let (Some(peer), Some(start)) = (peer, start) {

@@ -23,7 +23,7 @@ use std::time::SystemTime;
 
 use asyncband::semaphore::Semaphore;
 use futures_core::Stream;
-use goose_ir::TenantTag;
+use goose_common::TenantTag;
 use http::Request;
 use http::Response;
 use opendal::Buffer;
@@ -51,7 +51,7 @@ pub(super) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     let date = chrono::DateTime::parse_from_rfc2822(text).ok()?;
     Some(
         SystemTime::from(date)
-            .duration_since(goose_ir::GlobalContext::current().now_system_time())
+            .duration_since(goose_common::GlobalContext::current().now_system_time())
             .unwrap_or_default(),
     )
 }
@@ -115,7 +115,10 @@ impl ScheduledTransport {
 }
 fn deadline_expired() -> opendal::Error {
     opendal::Error::new(opendal::ErrorKind::Unexpected, "Storage deadline expired").set_source(
-        crate::IoError::new(goose_ir::ErrorCode::Cancelled, "Storage deadline expired"),
+        crate::IoError::new(
+            goose_common::ErrorCode::Cancelled,
+            "Storage deadline expired",
+        ),
     )
 }
 
@@ -183,7 +186,7 @@ fn interruption(
                 "Object shuffle job cancelled",
             )
             .set_source(crate::IoError::new(
-                goose_ir::ErrorCode::Cancelled,
+                goose_common::ErrorCode::Cancelled,
                 "Object shuffle job cancelled",
             ))
         };
@@ -228,9 +231,9 @@ async fn write_failure(
                         .to_ascii_lowercase()
                         .contains("cancel");
                     let terminal = if is_cancelled {
-                        goose_ir::ErrorCode::Cancelled
+                        goose_common::ErrorCode::Cancelled
                     } else {
-                        goose_ir::ErrorCode::QuotaExceeded
+                        goose_common::ErrorCode::QuotaExceeded
                     };
                     return opendal::Error::new(
                         opendal::ErrorKind::Unexpected,
@@ -241,9 +244,9 @@ async fn write_failure(
                 () = tokio::time::sleep(delay) => {}
             }
         }
-        goose_ir::ErrorCode::Transport
+        goose_common::ErrorCode::Transport
     } else {
-        goose_ir::ErrorCode::QuotaExceeded
+        goose_common::ErrorCode::QuotaExceeded
     };
     opendal::Error::new(opendal::ErrorKind::Unexpected, format!("HTTP {status}"))
         .set_source(crate::IoError::new(code, detail))
@@ -589,7 +592,7 @@ impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
 
     use super::*;
 

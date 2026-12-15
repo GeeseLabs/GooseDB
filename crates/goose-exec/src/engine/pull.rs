@@ -20,9 +20,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
-use goose_ir::GlobalContext;
-use goose_ir::Schema;
-use goose_ir::TenantTag;
+use goose_common::GlobalContext;
+use goose_common::TenantTag;
+use goose_types::Schema;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
@@ -492,8 +492,9 @@ impl PhysicalPullSink {
         }
         let mut state = self.slot.state.lock();
         while !state.available && state.closed.is_none() {
-            let _wait =
-                goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait("downstream"));
+            let _wait = goose_common::timeline::enter(|| {
+                goose_common::timeline::Activity::Wait("downstream")
+            });
             #[cfg(test)]
             if let Some(ready) = state.before_wait.take() {
                 ready.send(()).unwrap();
@@ -552,7 +553,7 @@ impl PhysicalPullSink {
                 permit.send((batch, charge))?;
                 Ok(None)
             }
-            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(Some(batch)),
+            Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => Ok(Some(batch)),
             Err(err) => Err(err),
         }
     }
@@ -1120,17 +1121,17 @@ mod tests {
         assert!(handle.is_cancelled());
         assert_eq!(
             done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            Err(goose_ir::ErrorCode::Cancelled)
+            Err(goose_common::ErrorCode::Cancelled)
         );
         producer.join().unwrap();
     }
 
     mod simulated {
-        use goose_ir::DataType;
-        use goose_ir::Field;
-        use goose_ir::ScalarValue;
+        use goose_common::runtime::SimRuntime;
         use goose_ir::TableScanSpec;
-        use goose_ir::runtime::SimRuntime;
+        use goose_types::DataType;
+        use goose_types::Field;
+        use goose_value::ScalarValue;
         use goose_vector::CustomMorsel;
         use goose_vector::IoError;
         use goose_vector::IoMorsel;
@@ -1322,7 +1323,7 @@ mod tests {
             parent: Option<Arc<AtomicBool>>,
             deadline_ms: Option<u64>,
             interrupt: impl FnOnce(&SimRuntime),
-        ) -> (goose_ir::ErrorCode, String) {
+        ) -> (goose_common::ErrorCode, String) {
             let (runtime, context) = simulation(23);
             let _entered = simulated.then(|| context.enter());
             let (plan, catalog) = large_table();
@@ -1356,7 +1357,7 @@ mod tests {
                     interrupted_after_one_batch(simulated, Some(parent), None, move |_| {
                         flag.store(true, Ordering::Release)
                     });
-                assert_eq!(code, goose_ir::ErrorCode::Cancelled, "{message}");
+                assert_eq!(code, goose_common::ErrorCode::Cancelled, "{message}");
                 assert!(message.contains("Job cancelled"), "{message}");
             }
         }
@@ -1456,7 +1457,7 @@ mod tests {
                 };
                 let ctx = ExecutionContext::local(&config, &catalog);
                 let error = crate::engine::execute_physical_plan(&plan, &ctx).unwrap_err();
-                assert_eq!(error.code, goose_ir::ErrorCode::Cancelled, "{error:?}");
+                assert_eq!(error.code, goose_common::ErrorCode::Cancelled, "{error:?}");
                 assert!(error.message.contains("deadline"), "{error:?}");
                 assert!(runtime.failure().is_none());
                 let now = runtime.now_ns();
@@ -1482,7 +1483,7 @@ mod tests {
             assert!(stream.next().unwrap().is_ok());
             runtime.advance_by(5_000_000);
             let error = stream.next().unwrap().unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+            assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
             assert!(error.message.contains("deadline"), "{error:?}");
             drop(stream);
             assert_eq!(pool.reserved_bytes(), 0);
@@ -1493,7 +1494,7 @@ mod tests {
             let (code, message) = interrupted_after_one_batch(true, None, Some(5), |runtime| {
                 runtime.advance_by(5_000_000);
             });
-            assert_eq!(code, goose_ir::ErrorCode::Cancelled);
+            assert_eq!(code, goose_common::ErrorCode::Cancelled);
             assert!(message.contains("deadline"), "{message}");
         }
 
@@ -1522,7 +1523,7 @@ mod tests {
                     ..ExecutionContext::local(&config, &catalog)
                 };
                 let error = execute_to_output(&plan, &ctx, &output).unwrap_err();
-                assert_eq!(error.code, goose_ir::ErrorCode::Cancelled, "{error:?}");
+                assert_eq!(error.code, goose_common::ErrorCode::Cancelled, "{error:?}");
                 let delivered = delivered.load(Ordering::Relaxed);
                 assert!((1..1024).contains(&delivered), "{simulated}: {delivered}");
             }
@@ -1564,7 +1565,7 @@ mod tests {
                 let error =
                     deliver_root_chunks(large.clone(), &output, || sink.check_interrupted())
                         .unwrap_err();
-                assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+                assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
                 let expected = if expire { "deadline" } else { "cancelled" };
                 assert!(error.message.contains(expected), "{error:?}");
                 assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -1634,7 +1635,7 @@ mod tests {
                     .open(plan, catalog)
                     .unwrap();
                 let error = stream.next().unwrap().unwrap_err();
-                assert_eq!(error.code, goose_ir::ErrorCode::Internal, "{error:?}");
+                assert_eq!(error.code, goose_common::ErrorCode::Internal, "{error:?}");
                 assert!(error.message.contains("panicked"), "{error:?}");
                 assert!(stream.next().is_none());
             }
@@ -1665,7 +1666,7 @@ mod tests {
                 global: context,
             };
             let error = stream.next().unwrap().unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::Internal, "{error:?}");
+            assert_eq!(error.code, goose_common::ErrorCode::Internal, "{error:?}");
             assert!(error.message.contains("stopped"), "{error:?}");
             assert!(stream.next().is_none());
         }
@@ -1694,7 +1695,7 @@ mod tests {
             assert!(table.upgrade().is_none());
             assert_eq!(pool.reserved_bytes(), 0);
             let error = stream.next().unwrap().unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+            assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
             assert!(stream.next().is_none());
         }
     }

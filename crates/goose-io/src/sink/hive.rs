@@ -14,10 +14,10 @@
 
 use std::collections::HashMap;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::parse_date32;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_types::temporal::parse_date32;
+use goose_value::ScalarValue;
 
 use super::StagedDataFile;
 use crate::adaptive_encoder::ParquetEncodeReport;
@@ -54,7 +54,7 @@ pub(super) fn scalar_to_partition_string(sv: &ScalarValue) -> Option<String> {
         ScalarValue::Float64(v) => Some(v.to_string()),
         ScalarValue::Utf8(s) => Some(s.clone()),
         ScalarValue::Date32(days) => {
-            let (y, m, d) = goose_ir::civil_from_days(*days);
+            let (y, m, d) = goose_types::temporal::civil_from_days(*days);
             Some(format!("{y:04}-{m:02}-{d:02}"))
         }
         ScalarValue::TimestampMicros(us) => Some(us.to_string()),
@@ -88,7 +88,7 @@ pub(super) fn parse_partition_string_to_scalar(
             )))
         }),
         DataType::Decimal(p, s) => {
-            goose_ir::decimal::parse(raw, *p, *s).map_err(|e| exn::Exn::new(IoError::from(e)))
+            goose_value::decimal::parse(raw, *p, *s).map_err(|e| exn::Exn::new(IoError::from(e)))
         }
         DataType::Float64 => raw.parse::<f64>().map(ScalarValue::Float64).map_err(|_| {
             exn::Exn::new(IoError::invalid_sql(format!(
@@ -99,7 +99,7 @@ pub(super) fn parse_partition_string_to_scalar(
         DataType::Binary => raw
             .strip_prefix(r"\x")
             .ok_or_else(|| IoError::invalid_sql("Expected a hexadecimal binary partition value"))
-            .and_then(|hex| goose_ir::types::decode_hex(hex).map_err(IoError::from))
+            .and_then(|hex| goose_value::decode_hex(hex).map_err(IoError::from))
             .map(ScalarValue::Binary)
             .map_err(Into::into),
         DataType::Int8 => raw.parse::<i8>().map(ScalarValue::Int8).map_err(|_| {
@@ -136,7 +136,7 @@ pub(super) fn parse_partition_string_to_scalar(
                     "Invalid TimestampMicros partition value '{raw}'"
                 )))
             }),
-        DataType::Variant => goose_ir::variant::parse_json(raw)
+        DataType::Variant => goose_variant::parse_json(raw)
             .map(ScalarValue::Variant)
             .map_err(|e| {
                 exn::Exn::new(IoError::invalid_sql(format!(

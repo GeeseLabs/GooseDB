@@ -14,8 +14,8 @@
 
 //! Runtime-typed column appenders for decoded fields and execution buffers.
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use crate::BinaryViewBuilder;
 use crate::FlatVector;
@@ -520,7 +520,7 @@ mod tests {
                 DataType::Utf8 => ScalarValue::Utf8("x".repeat(2500)),
                 DataType::Binary => ScalarValue::Binary(vec![17; 2500]),
                 DataType::Variant => {
-                    ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"k":"v"}"#).unwrap())
+                    ScalarValue::Variant(goose_variant::parse_json(r#"{"k":"v"}"#).unwrap())
                 }
                 _ => unreachable!(),
             };

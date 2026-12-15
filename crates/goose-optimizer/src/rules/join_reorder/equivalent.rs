@@ -33,7 +33,7 @@ fn classes(schemas: &[Schema], edges: &[EquiEdge]) -> Vec<(Vec<Slot>, BTreeSet<u
         };
         let dt = &left.field(a).data_type;
         if dt != &right.field(b).data_type
-            || *dt == goose_ir::DataType::Null
+            || *dt == goose_types::DataType::Null
             || !super::super::equivalence::is_substitutable_eq_type(dt)
         {
             continue;
@@ -225,9 +225,9 @@ pub(super) fn common_rows(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::TableScanSpec;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
 

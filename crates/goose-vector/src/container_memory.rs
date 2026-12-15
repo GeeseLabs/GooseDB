@@ -17,8 +17,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::ErrorCode;
-use goose_ir::GlobalContext;
+use goose_common::ErrorCode;
+use goose_common::GlobalContext;
 
 use crate::VectorError;
 

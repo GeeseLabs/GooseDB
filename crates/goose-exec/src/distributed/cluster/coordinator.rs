@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering;
 
 use exn::Exn;
 use fastant::Instant;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use goose_ir::Partitioning;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
@@ -1333,7 +1333,7 @@ impl Coordinator {
                             job_id: env.job_id,
                             stage_id: stage_id | super::PREPARED_STAGE,
                             reserve,
-                            tenant: goose_ir::TenantTag::current(),
+                            tenant: goose_common::TenantTag::current(),
                             deadline: env.config.query_deadline,
                         };
                         match send_rpc_typed(addr, &request).map_err(|e| (*e).clone())? {
@@ -1506,7 +1506,7 @@ impl Coordinator {
         if stopped
             && prod_res
                 .as_ref()
-                .is_err_and(|e| e.code == goose_ir::ErrorCode::Cancelled)
+                .is_err_and(|e| e.code == goose_common::ErrorCode::Cancelled)
             && !env
                 .stages
                 .parent_cancelled
@@ -1776,7 +1776,7 @@ impl Coordinator {
                 incoming_exchanges,
                 split_policy: Some(split_policy.clone()),
                 deadline: env.config.query_deadline,
-                tenant: goose_ir::TenantTag::current(),
+                tenant: goose_common::TenantTag::current(),
                 // Keep readers metered even when earlier stages leased the entire balance.
                 max_scan_bytes: env.credit_job.and_then(|job| job.stage_limit),
                 memory_limit_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),

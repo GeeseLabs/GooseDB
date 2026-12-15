@@ -730,7 +730,7 @@ impl RetainedFrames {
                     let capacity = bytes.capacity();
                     let resized = wire_charge.lock().try_resize(capacity);
                     if let Err(err) = resized {
-                        if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                        if err.code == goose_common::ErrorCode::MemoryLimitExceeded {
                             MutexGuard::unlocked(&mut cached, || {
                                 self.retry_job_reservation(job, key, &frame, || {
                                     wire_charge.lock().try_resize(capacity)
@@ -925,7 +925,7 @@ impl RetainedFrames {
             }
             let mut lease = match self.reserve_replay(job, keys[i], first_frame, peak) {
                 Ok(lease) => lease,
-                Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => {
                     for &k in &keys[i..end] {
                         out.push(self.read_profiled(job, k, peer)?);
                     }
@@ -976,10 +976,10 @@ impl RetainedFrames {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;
@@ -1063,7 +1063,7 @@ mod tests {
                     && path.extension().is_some_and(|ext| ext == "gsf")
             })
             .count();
-        let fd_cap = goose_ir::GlobalContext::current()
+        let fd_cap = goose_common::GlobalContext::current()
             .open_file_limit()
             .map_or(16, |limit| (limit / 64).clamp(16, 128));
         assert!(
@@ -1171,7 +1171,7 @@ mod tests {
             .write(2, (1, 0, 0), Arc::new(vec![7; 65]), None, &cancelled)
             .unwrap();
         let error = inbox.push_wire(1, 1, 0, vec![1; 32], 100).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
         assert!(error.message.contains("backing reservation refused"));
         assert!(error.message.contains("currently reserved 65 bytes"));
         assert_eq!(pool.reserved_bytes(), 65);
@@ -1323,7 +1323,7 @@ mod tests {
             resume.send(()).unwrap();
             assert_eq!(
                 late.join().unwrap().unwrap_err().code,
-                goose_ir::ErrorCode::Cancelled
+                goose_common::ErrorCode::Cancelled
             );
         });
         assert_eq!(
@@ -1558,8 +1558,8 @@ mod tests {
 
     #[test]
     fn retained_replay_spills_registered_job_operator_instead_of_failing() {
-        use goose_ir::Field;
-        use goose_ir::ScalarValue;
+        use goose_types::Field;
+        use goose_value::ScalarValue;
         use goose_vector::Vector;
 
         use crate::metrics::OperatorMetrics;

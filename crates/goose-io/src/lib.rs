@@ -520,7 +520,7 @@ fn builtin_directory_files(
         Some(listed_sizes),
     ) {
         Ok(files) => files,
-        Err(error) if allow_missing && error.code == goose_ir::ErrorCode::TableNotFound => {
+        Err(error) if allow_missing && error.code == goose_common::ErrorCode::TableNotFound => {
             Vec::new()
         }
         Err(error) => return Err(error),

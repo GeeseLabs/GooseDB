@@ -208,7 +208,7 @@ pub(super) fn unescape_path(value: &str, quote: Option<char>) -> std::borrow::Co
 }
 
 pub(super) fn resolve_path(value: &str) -> PathBuf {
-    if let Some(home) = goose_ir::GlobalContext::current().home_dir() {
+    if let Some(home) = goose_common::GlobalContext::current().home_dir() {
         if value == "~" {
             return home;
         }

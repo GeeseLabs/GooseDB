@@ -45,7 +45,7 @@ pub(crate) enum LocalIoMode {
 
 impl LocalIoMode {
     pub(crate) fn from_env() -> Self {
-        match goose_ir::GlobalContext::current().env_var("GOOSE_LOCAL_IO") {
+        match goose_common::GlobalContext::current().env_var("GOOSE_LOCAL_IO") {
             Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "" | "auto" => Self::Auto,
                 "uring_direct" | "direct" => Self::UringDirect,
@@ -223,7 +223,7 @@ mod imp {
     }
 
     fn max_pooled_rings() -> usize {
-        goose_ir::GlobalContext::current()
+        goose_common::GlobalContext::current()
             .available_parallelism()
             .clamp(4, 256)
     }
@@ -847,7 +847,7 @@ mod imp {
             if let Some(rem_ms) = deadline.remaining_ms() {
                 if rem_ms == 0 {
                     exn::bail!(IoError::new(
-                        goose_ir::ErrorCode::Cancelled,
+                        goose_common::ErrorCode::Cancelled,
                         "I/O deadline expired while waiting on io_uring",
                     ));
                 }
@@ -863,7 +863,7 @@ mod imp {
                         {
                             if deadline.remaining_ms() == Some(0) {
                                 exn::bail!(IoError::new(
-                                    goose_ir::ErrorCode::Cancelled,
+                                    goose_common::ErrorCode::Cancelled,
                                     "I/O deadline expired while waiting on io_uring",
                                 ));
                             }
@@ -1140,7 +1140,8 @@ mod imp {
                     }
                 }
             } else {
-                let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
+                let _io =
+                    goose_common::task_path::wait_if_running(goose_common::task_path::Wait::ScanIo);
                 if let Some(p) = file.device().try_acquire_owned(total_aligned_bytes) {
                     Arc::new(p)
                 } else {
@@ -1270,7 +1271,8 @@ mod imp {
             handle: UringBatchHandle,
             include_deferred: bool,
         ) -> exn::Result<HashMap<usize, ColumnChunkSlice>, IoError> {
-            let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
+            let _io =
+                goose_common::task_path::wait_if_running(goose_common::task_path::Wait::ScanIo);
             let deadline = crate::object_store::io_deadline();
             let UringBatchHandle {
                 batch_id,

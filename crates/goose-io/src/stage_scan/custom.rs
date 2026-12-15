@@ -209,7 +209,7 @@ impl<'a> CustomWireInput<'a> {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
 
     use super::*;
 

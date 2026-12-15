@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use fastant::Instant;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -318,7 +318,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         probe: &mut Vec<u32>,
         build: &mut Vec<u32>,
     ) -> exn::Result<bool, ExecError> {
-        let _phase = goose_ir::timeline::phase("packed u64 block");
+        let _phase = goose_common::timeline::phase("packed u64 block");
         macro_rules! emit_as {
             ($kind:ident) => {
                 self.emit_packed_u64::<
@@ -1449,12 +1449,12 @@ fn mark_packed_u64_block<const BLOCK: usize>(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::JoinType;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::AlignedBuffer;
     use goose_vector::FlatVector;
     use goose_vector::MutableBitmap;

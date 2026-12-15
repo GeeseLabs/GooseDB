@@ -18,9 +18,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::DataRange;
 use rkyv::rancor::Error;
 use rkyv::util::AlignedVec;
@@ -1428,7 +1428,7 @@ impl<'a> ColumnChunkView<'a> {
         meta.validate(self.committed_end)?;
         Ok(meta)
     }
-    pub fn validate_for_field(&self, field: &goose_ir::Field) -> Result<(), IoError> {
+    pub fn validate_for_field(&self, field: &goose_types::Field) -> Result<(), IoError> {
         let null_count = self.null_count();
         if self.stripe_rows == 0
             || self.stripe_rows > MAX_STRIPE_ROWS as u64

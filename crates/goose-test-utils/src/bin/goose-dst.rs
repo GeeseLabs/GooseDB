@@ -24,7 +24,7 @@ use std::fmt;
 use std::ops::RangeInclusive;
 use std::process::ExitCode;
 
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use goose_test_utils::dst;
 use goose_test_utils::dst::FailureReport;
 use goose_test_utils::dst::Scenario;
@@ -146,11 +146,11 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_ir::ErrorCode;
-    use goose_ir::runtime::EventKind;
-    use goose_ir::runtime::FailureKind;
-    use goose_ir::runtime::SimConfig;
-    use goose_ir::runtime::SimEvent;
+    use goose_common::ErrorCode;
+    use goose_common::runtime::EventKind;
+    use goose_common::runtime::FailureKind;
+    use goose_common::runtime::SimConfig;
+    use goose_common::runtime::SimEvent;
     use goose_test_utils::dst::ScenarioError;
     use goose_vector::QueryDeadline;
 
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_finished_run_leaves_no_pending_timers_or_captured_state() {
-        type Body = fn(&Arc<goose_ir::runtime::SimRuntime>) -> Result<u64, ScenarioError>;
+        type Body = fn(&Arc<goose_common::runtime::SimRuntime>) -> Result<u64, ScenarioError>;
         let failing: Body = |_| Err(ScenarioError::Invariant("stopped early".to_owned()));
         let panicking: Body = |_| panic!("boom");
         let passing: Body = |_| Ok(0);
@@ -420,7 +420,7 @@ mod tests {
     }
 
     /// Fails the run when dropped, as a captured invariant check might.
-    struct FailOnDrop(std::sync::Weak<goose_ir::runtime::SimRuntime>);
+    struct FailOnDrop(std::sync::Weak<goose_common::runtime::SimRuntime>);
 
     impl Drop for FailOnDrop {
         fn drop(&mut self) {

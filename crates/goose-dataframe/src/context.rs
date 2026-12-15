@@ -34,8 +34,6 @@ use goose_exec::ExecutionProfile;
 use goose_io::SinkCommitSummary;
 use goose_io::TableSource;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::StatisticsProvider;
@@ -46,6 +44,8 @@ use goose_sql::SinkResolution;
 use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use information_schema::InformationView;
@@ -213,10 +213,10 @@ pub struct SessionContext {
     catalog_filter: Option<Arc<CatalogFilter>>,
     catalog_suggestions: bool,
     caller: Option<goose_io::auth::CallerIdentity>,
-    tenant: goose_ir::TenantTag,
-    global: Arc<goose_ir::GlobalContext>,
+    tenant: goose_common::TenantTag,
+    global: Arc<goose_common::GlobalContext>,
     pub(crate) config: ExecutionConfig,
-    base_stage_mode: goose_ir::StageExecutionMode,
+    base_stage_mode: goose_common::StageExecutionMode,
     pub(crate) query_pool: Option<Arc<goose_exec::MemoryPool>>,
     pub(crate) cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     catalog: HashMap<String, Arc<dyn TableSource>>,
@@ -669,7 +669,7 @@ impl SchemaProvider for SessionContext {
             .map_err(io_to_sql)?;
         let db = match goose_io::GooseDb::inspect_location(location, credentials) {
             Ok(db) => db,
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => return Ok(None),
+            Err(e) if e.code == goose_common::ErrorCode::TableNotFound => return Ok(None),
             Err(e) => return Err(io_to_sql(e)),
         };
         let tables = db.tables().map_err(io_to_sql)?;
@@ -792,7 +792,7 @@ impl StatisticsProvider for SessionContext {
         &self,
         table: &str,
         column: &str,
-        value: &goose_ir::ScalarValue,
+        value: &goose_value::ScalarValue,
     ) -> Option<f64> {
         self.resident_source(table)?
             .estimated_equality_rows(column, value)
@@ -839,7 +839,7 @@ impl SessionContext {
 
     pub fn with_config(config: ExecutionConfig) -> Self {
         let optimizer = Self::optimizer_for(&config);
-        let global = goose_ir::GlobalContext::current();
+        let global = goose_common::GlobalContext::current();
         Self {
             catalog_filter: None,
             catalog_suggestions: true,
@@ -918,22 +918,22 @@ impl SessionContext {
         self.clear_adhoc_sources();
     }
 
-    pub fn with_tenant(mut self, tenant: goose_ir::TenantTag) -> Self {
+    pub fn with_tenant(mut self, tenant: goose_common::TenantTag) -> Self {
         self.set_tenant(tenant);
         self
     }
-    pub fn set_tenant(&mut self, tenant: goose_ir::TenantTag) {
+    pub fn set_tenant(&mut self, tenant: goose_common::TenantTag) {
         self.tenant = tenant;
     }
-    pub fn tenant(&self) -> &goose_ir::TenantTag {
+    pub fn tenant(&self) -> &goose_common::TenantTag {
         &self.tenant
     }
 
     pub(crate) fn enter_context(
         &self,
     ) -> (
-        goose_ir::GlobalContextGuard,
-        Option<goose_ir::tenant::TenantScope>,
+        goose_common::GlobalContextGuard,
+        Option<goose_common::tenant::TenantScope>,
     ) {
         (
             self.global.enter(),
@@ -942,14 +942,14 @@ impl SessionContext {
     }
 
     /// Uses explicit host inputs for subsequent operations on this session.
-    pub fn with_global_context(mut self, global: Arc<goose_ir::GlobalContext>) -> Self {
+    pub fn with_global_context(mut self, global: Arc<goose_common::GlobalContext>) -> Self {
         self.micro_samples = Arc::new(micro_sample::MicroSampleCache::for_host(&global));
         self.global = global;
         self.clear_adhoc_sources();
         self
     }
 
-    pub fn global_context(&self) -> &Arc<goose_ir::GlobalContext> {
+    pub fn global_context(&self) -> &Arc<goose_common::GlobalContext> {
         &self.global
     }
 
@@ -1218,7 +1218,7 @@ impl SessionContext {
     }
 
     /// Overrides the workspace preference on a request-local session.
-    pub fn set_stage_execution_mode(&mut self, mode: goose_ir::StageExecutionMode) {
+    pub fn set_stage_execution_mode(&mut self, mode: goose_common::StageExecutionMode) {
         self.config.stage_execution_mode = mode;
     }
 

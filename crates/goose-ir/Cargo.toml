@@ -13,7 +13,7 @@
 # limitations under the License.
 
 [package]
-description = "Logical query plans, expressions, and data types for Goose"
+description = "Logical query plans, expressions, and plan analysis for Goose"
 edition.workspace = true
 homepage.workspace = true
 license.workspace = true
@@ -28,5 +28,8 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-hashcrew = { workspace = true }
+goose-common = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 stacksafe = { workspace = true }

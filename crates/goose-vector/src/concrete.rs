@@ -19,12 +19,12 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::VariantRef;
-use goose_ir::VariantValue;
-pub use goose_ir::types::OrderedF32;
-pub use goose_ir::types::OrderedF64;
+use goose_types::DataType;
+pub use goose_types::types::OrderedF32;
+pub use goose_types::types::OrderedF64;
+use goose_value::ScalarValue;
+use goose_variant::VariantRef;
+use goose_variant::VariantValue;
 
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;

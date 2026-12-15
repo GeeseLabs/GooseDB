@@ -22,6 +22,7 @@ use bcol::BcolDriver;
 use bcol::BcolSource;
 use bcol::dataset;
 use bcol::encode_file;
+use goose_common::ErrorCode;
 use goose_io::FormatRegistry;
 use goose_io::HttpUrlPolicy;
 use goose_io::LocationPolicy;
@@ -29,7 +30,6 @@ use goose_io::credentials::StorageCredentials;
 use goose_io::open_any_location_with_registry;
 use goose_io::open_with_format;
 use goose_io::run_io;
-use goose_ir::ErrorCode;
 
 use crate::common::TestDir;
 
@@ -221,10 +221,10 @@ fn cached_bcol_scan_reads_only_surviving_projected_chunks() {
     use goose_io::SimulatedObjectStoreConfig;
     use goose_io::TableSource;
     use goose_ir::BinaryOp;
-    use goose_ir::ColumnId;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::ScalarValue;
+    use goose_types::ColumnId;
+    use goose_types::DataType;
+    use goose_value::ScalarValue;
 
     let dir = TestDir::new("bcol-cache");
     let path = dir.join("table.bcol");
@@ -440,7 +440,7 @@ fn worker_provider_registry_precedes_global_registry_and_can_fall_back() {
     use goose_io::IoStorageProvider;
     use goose_io::WorkerStorageProvider;
 
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let _scope = host.enter();
     let global = Arc::new(BcolDriver::default());
     IoGlobalContext::current()
@@ -561,7 +561,7 @@ fn local_parquet_snapshots_follow_files_and_authority() {
         open_any_location_with_registry("t", path.to_str().unwrap(), credentials, &registry)
     };
     let load = |path: &std::path::Path| open(path, credentials.clone()).unwrap();
-    let host = goose_ir::GlobalContext::builder_from_host()
+    let host = goose_common::GlobalContext::builder_from_host()
         .cgroup_memory_limit_bytes(None)
         .build();
     let _host = host.enter();
@@ -629,7 +629,7 @@ fn deleting_through_an_alias_releases_cached_readers() {
     let file = data.join("a.parquet");
     let (schema, batches) = dataset(1, 2);
     let registry = FormatRegistry::default();
-    let host = goose_ir::GlobalContext::builder_from_host()
+    let host = goose_common::GlobalContext::builder_from_host()
         .cgroup_memory_limit_bytes(None)
         .build();
     let _host = host.enter();

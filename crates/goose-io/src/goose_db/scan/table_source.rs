@@ -22,7 +22,7 @@ use std::sync::atomic::Ordering;
 use exn::Result;
 use goose_format::predicate::EarlyPredicate;
 use goose_ir::Expr;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::IoMorsel;
 use goose_vector::IoSignalWaker;
 use goose_vector::IoWakeSignal;
@@ -148,7 +148,7 @@ impl TableSource for GooseTableSource {
         let field = gm.schema.fields.get(local_idx)?;
         if !matches!(
             field.data_type,
-            goose_ir::DataType::Int32 | goose_ir::DataType::Int64
+            goose_types::DataType::Int32 | goose_types::DataType::Int64
         ) {
             return None;
         }
@@ -205,7 +205,7 @@ impl TableSource for GooseTableSource {
         Some(self.cached_ndv(index)?.non_null)
     }
 
-    fn estimated_equality_rows(&self, name: &str, value: &goose_ir::ScalarValue) -> Option<f64> {
+    fn estimated_equality_rows(&self, name: &str, value: &goose_value::ScalarValue) -> Option<f64> {
         let index = self.schema.index_of(name)?;
         if value.is_null()
             || value.data_type().is_float()
@@ -567,7 +567,7 @@ const MAX_BLOOM_READ_BATCH_BYTES: usize = 8 << 20;
 /// Batches of Bloom filter reads requested concurrently, which bounds the filter bytes held at
 /// once while a scan with many stripes is planned.
 fn bloom_read_batches_in_flight() -> usize {
-    (goose_ir::GlobalContext::current().available_parallelism() / 2).clamp(2, 16)
+    (goose_common::GlobalContext::current().available_parallelism() / 2).clamp(2, 16)
 }
 
 /// First row of `page` in `gm`'s stripe when every page holds `page_rows` rows except the last.
@@ -599,7 +599,7 @@ fn wait_for_io(signal: &Arc<dyn IoWakeSignal>, observed: u64) -> Result<(), IoEr
     while !*woken {
         match deadline.remaining_ms() {
             Some(0) => exn::bail!(IoError::new(
-                goose_ir::ErrorCode::Cancelled,
+                goose_common::ErrorCode::Cancelled,
                 "Goose read deadline expired"
             )),
             Some(ms) => {
@@ -1440,9 +1440,9 @@ impl GooseTableSource {
 
 #[cfg(test)]
 mod worker_stripe_tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;

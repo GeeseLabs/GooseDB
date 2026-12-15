@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
+use goose_types::DataType;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use parking_lot::Mutex;
@@ -111,7 +111,7 @@ pub(super) fn fill_chunks<T: Copy + Default + Send>(
     workers: usize,
     fill: impl Fn(usize, &mut [T]) + Sync,
 ) -> Vec<T> {
-    let _phase = goose_ir::timeline::phase("fill lookup arrays");
+    let _phase = goose_common::timeline::phase("fill lookup arrays");
     if workers <= 1 || rows < PARALLEL_INIT_MIN_ELEMS {
         let mut out = vec![T::default(); rows];
         fill(0, &mut out);
@@ -152,7 +152,7 @@ fn build_direct<T: Copy + Sync + Into<i64>>(
     // Scatter an injective domain in parallel. Uniqueness is established from
     // actual inserts. Rebuild collision chains in row order if a key repeats.
     let mut heads = if workers > 1 && slots >= valid_rows && values.len() >= 65536 {
-        let _phase = goose_ir::timeline::phase("scatter direct keys");
+        let _phase = goose_common::timeline::phase("scatter direct keys");
         let mut buckets = alloc_empty_buckets(slots, workers);
         let inserted = {
             let heads = AtomicU32::from_mut_slice(&mut buckets);
@@ -238,7 +238,7 @@ fn build_sharded(
     let width = slots / shards;
     let shard_shift = width.trailing_zeros();
     let local_mask = width - 1;
-    let partition_phase = goose_ir::timeline::phase("partition by bucket");
+    let partition_phase = goose_common::timeline::phase("partition by bucket");
     let partitioned = pool.map(rows.div_ceil(chunk), workers, |task| {
         let start = task * chunk;
         let end = (start + chunk).min(rows);
@@ -275,7 +275,7 @@ fn build_sharded(
         (offsets, entries)
     });
     drop(partition_phase);
-    let _phase = goose_ir::timeline::phase("link bucket chains");
+    let _phase = goose_common::timeline::phase("link bucket chains");
     let mut buckets = Vec::<u32>::with_capacity(slots);
     let mut next = alloc_empty_buckets(rows, workers);
     {
@@ -415,7 +415,7 @@ impl Lookup {
             && keys.iter().all(|v| width(&v.data_type()).is_some());
         let valid = validity(&keys, null_equals_null);
         let matchable_rows = valid.as_ref().map_or(rows, |bits| bits.count_ones());
-        let mut allocations = goose_ir::hash::TableSet::default();
+        let mut allocations = goose_common::hash::TableSet::default();
         let mut key_bytes = null_equals_null.len();
         let mut visit = |id, bytes| {
             if allocations.insert(id) {
@@ -524,7 +524,7 @@ impl Lookup {
                             unique_single_int: OnceLock::new(),
                         });
                     }
-                    Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {}
+                    Err(e) if e.code == goose_common::ErrorCode::MemoryLimitExceeded => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -655,7 +655,7 @@ impl Lookup {
                 );
             match reserve(retained.saturating_add(workspace)) {
                 Ok(()) => true,
-                Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => false,
+                Err(e) if e.code == goose_common::ErrorCode::MemoryLimitExceeded => false,
                 Err(e) => return Err(e),
             }
         } else {
@@ -964,7 +964,7 @@ impl Lookup {
     }
 
     pub(crate) fn approx_memory_bytes(&self) -> usize {
-        let mut seen = goose_ir::hash::TableSet::default();
+        let mut seen = goose_common::hash::TableSet::default();
         let mut keys_bytes = self.null_equals_null.capacity();
         let mut visit = |id: usize, bytes: usize| {
             if seen.insert(id) {
@@ -1250,14 +1250,14 @@ fn equal_value_with_nulls(
             if s == t {
                 a[i] == b[j]
             } else {
-                goose_ir::decimal::compare(a[i], *s, b[j], *t).is_eq()
+                goose_types::decimal::compare(a[i], *s, b[j], *t).is_eq()
             }
         }
         (Float64 { values: a, .. }, Float64 { values: b, .. }) => {
-            goose_ir::types::OrderedF64(a[i]) == goose_ir::types::OrderedF64(b[j])
+            goose_types::types::OrderedF64(a[i]) == goose_types::types::OrderedF64(b[j])
         }
         (Float32 { values: a, .. }, Float32 { values: b, .. }) => {
-            goose_ir::types::OrderedF32(a[i]) == goose_ir::types::OrderedF32(b[j])
+            goose_types::types::OrderedF32(a[i]) == goose_types::types::OrderedF32(b[j])
         }
         (Boolean { values: a, .. }, Boolean { values: b, .. }) => a.is_set(i) == b.is_set(j),
         (

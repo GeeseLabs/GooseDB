@@ -378,9 +378,9 @@ fn local_query_manifest_runs_goose_format_and_verifies_file_size() {
     use goose_io::GooseFileWriter;
     use goose_io::GooseSortKey;
     use goose_io::GooseWriteOptions;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::AlignedBuffer;
     use goose_vector::FlatVector;
     use goose_vector::RowVector;

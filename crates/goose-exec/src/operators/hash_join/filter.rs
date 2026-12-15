@@ -17,7 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 use goose_vector::BloomFilter;
 use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
@@ -446,7 +446,7 @@ pub(super) fn fill_int_bloom_chunks(
     if let Some(rb) = RangeBlock::try_new(lo, hi, num_blocks) {
         let words = fill_bloom_words(chunks, narrow, parallel, num_blocks, |v| {
             let idx = rb.block_index(v)?;
-            let mask = probe_mask_for_hash(goose_ir::hash::hash_u64(v as u64));
+            let mask = probe_mask_for_hash(goose_common::hash::hash_u64(v as u64));
             Some((idx, mask))
         })?;
         if BloomFilter::range_blocks_healthy(&words) {
@@ -455,7 +455,7 @@ pub(super) fn fill_int_bloom_chunks(
     }
     let mask_idx = num_blocks - 1;
     let words = fill_bloom_words(chunks, narrow, parallel, num_blocks, |v| {
-        let h = goose_ir::hash::hash_u64(v as u64);
+        let h = goose_common::hash::hash_u64(v as u64);
         Some(((h as usize) & mask_idx, probe_mask_for_hash(h)))
     })?;
     Some(BloomFilter::from_built_blocks(words, None))
@@ -543,7 +543,7 @@ fn sketch_int_domain(key: &FlatVector, narrow: bool, drivers: usize) -> Option<(
         visit_int_chunk(&full, narrow, |v| {
             lo = lo.min(v);
             hi = hi.max(v);
-            sketch.add(goose_ir::hash::hash_u64(v as u64));
+            sketch.add(goose_common::hash::hash_u64(v as u64));
             true
         })?;
         return Some((lo, hi, sketch.count()));
@@ -559,7 +559,7 @@ fn sketch_int_domain(key: &FlatVector, narrow: bool, drivers: usize) -> Option<(
             visit_int_chunk(&slice, narrow, |v| {
                 lo = lo.min(v);
                 hi = hi.max(v);
-                sketch.add(goose_ir::hash::hash_u64(v as u64));
+                sketch.add(goose_common::hash::hash_u64(v as u64));
                 true
             })?;
         }
@@ -591,7 +591,7 @@ fn sketch_utf8_domain<'a>(
         for (i, view) in views.iter().enumerate() {
             if nulls.is_none_or(|b| b.is_set(i)) {
                 let v = view.as_str(buffers);
-                sketch.add(goose_ir::hash::hash_bytes(v.as_bytes()));
+                sketch.add(goose_common::hash::hash_bytes(v.as_bytes()));
                 min = Some(min.map_or(v, |m| m.min(v)));
                 max = Some(max.map_or(v, |m| m.max(v)));
             }
@@ -608,7 +608,7 @@ fn sketch_utf8_domain<'a>(
         for (offset, view) in views[start..end].iter().enumerate() {
             if nulls.is_none_or(|b| b.is_set(start + offset)) {
                 let v = view.as_str(buffers);
-                sketch.add(goose_ir::hash::hash_bytes(v.as_bytes()));
+                sketch.add(goose_common::hash::hash_bytes(v.as_bytes()));
                 min = Some(min.map_or(v, |m| m.min(v)));
                 max = Some(max.map_or(v, |m| m.max(v)));
             }
@@ -980,7 +980,7 @@ mod sketch_tests {
     fn parallel_distinct_sketch_matches_sequential_exact_mixed_and_hll() {
         for total_unique in [0usize, 1, 16, 32, 33, 64, 5_000] {
             let hashes: Vec<u64> = (0..total_unique * 3)
-                .map(|i| goose_ir::hash::hash_u64((i % total_unique.max(1)) as u64))
+                .map(|i| goose_common::hash::hash_u64((i % total_unique.max(1)) as u64))
                 .collect();
             let mut seq = DistinctSketch::new();
             for &h in &hashes {

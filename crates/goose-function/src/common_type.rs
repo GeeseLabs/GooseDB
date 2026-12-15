@@ -14,11 +14,11 @@
 
 //! Binding-time type resolution over the original inputs of a variadic expression.
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
 use goose_ir::SourceSpan;
 use goose_ir::TypeDiagnostic;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use crate::FunctionError;
 
@@ -131,7 +131,7 @@ pub fn coerce_literal(value: &ScalarValue, target: &DataType) -> Option<ScalarVa
         let narrowed = *v as f32;
         return (f64::from(narrowed) == *v).then_some(ScalarValue::Float32(narrowed));
     }
-    let (coefficient, scale) = goose_ir::decimal::coefficient(value)?;
+    let (coefficient, scale) = goose_value::decimal::coefficient(value)?;
     if matches!(target, DataType::Decimal(..)) || target.is_integer() {
         let converted = value.cast_to(target).ok()?;
         return value
@@ -175,7 +175,7 @@ fn resolve<'a>(
     let mut scale = 0_i32;
     for (ty, span) in inputs.filter(|(ty, _)| **ty != DataType::Null) {
         let mut witness = previous;
-        if let Some((p, s)) = goose_ir::decimal::parts(ty) {
+        if let Some((p, s)) = goose_types::decimal::parts(ty) {
             let integer_digits = i32::from(p) - i32::from(s);
             if integer_digits > whole_digits {
                 whole_digits = integer_digits;
@@ -204,10 +204,10 @@ fn resolve<'a>(
                 DataType::super_type(a, b).expect("integer types always have a common type")
             }
             (a, b)
-                if goose_ir::decimal::parts(a).is_some()
-                    && goose_ir::decimal::parts(b).is_some() =>
+                if goose_types::decimal::parts(a).is_some()
+                    && goose_types::decimal::parts(b).is_some() =>
             {
-                goose_ir::decimal::decimal_type(whole_digits + scale, scale).map_err(|_| {
+                goose_types::decimal::decimal_type(whole_digits + scale, scale).map_err(|_| {
                     error(
                         format!(
                             "{context} requires {} decimal digits, maximum is 38",

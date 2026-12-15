@@ -14,7 +14,7 @@
 
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
+use goose_types::DataType;
 
 use super::*;
 
@@ -73,7 +73,7 @@ fn direct_native_sink_applies_encoder_column_overrides() {
 #[test]
 fn empty_columnar_sinks_reject_invalid_options_before_publication() {
     let target = std::env::temp_dir().join(new_run_id());
-    let schema = Schema::new(vec![goose_ir::Field::new("label", DataType::Utf8, true)]);
+    let schema = Schema::new(vec![goose_types::Field::new("label", DataType::Utf8, true)]);
     for format in [SinkFormat::Parquet, SinkFormat::Iceberg] {
         let mut config = SinkConfig::new(&target);
         config.format = format;
@@ -83,17 +83,17 @@ fn empty_columnar_sinks_reject_invalid_options_before_publication() {
             .insert("label".into(), "delta".into());
         assert_eq!(
             prepare_remote_sink(&config, &schema).unwrap_err().code,
-            goose_ir::ErrorCode::InvalidSql
+            goose_common::ErrorCode::InvalidSql
         );
         let error = DriverSinkWriter::new(config.clone(), schema.clone(), &target, 0, 0)
             .err()
             .expect("writer must validate before receiving any rows");
-        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+        assert_eq!(error.code, goose_common::ErrorCode::InvalidSql);
         for mode in [SinkWriteMode::Overwrite, SinkWriteMode::ErrorIfExists] {
             config.write_mode = mode;
             assert_eq!(
                 commit_sink(&config, &schema, Vec::new()).unwrap_err().code,
-                goose_ir::ErrorCode::InvalidSql
+                goose_common::ErrorCode::InvalidSql
             );
         }
     }
@@ -109,7 +109,7 @@ fn empty_columnar_sinks_reject_invalid_options_before_publication() {
             &StorageCredentials::default(),
         )
         .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+        assert_eq!(error.code, goose_common::ErrorCode::InvalidSql);
     }
     assert!(!target.exists());
 }
@@ -163,7 +163,7 @@ fn custom_sink_config_and_receipts_retain_driver_and_options() {
 fn overwrite_accepts_only_matching_files_and_hive_directories() {
     let root = std::env::temp_dir().join(new_run_id());
     std::fs::create_dir(&root).unwrap();
-    let schema = Schema::new(vec![goose_ir::Field::new("id", DataType::Int64, false)]);
+    let schema = Schema::new(vec![goose_types::Field::new("id", DataType::Int64, false)]);
     for (format, extension) in [
         (SinkFormat::Parquet, "parquet"),
         (SinkFormat::Csv, "csv"),
@@ -247,7 +247,7 @@ fn commit_rechecks_enclosing_table_after_sink_preparation() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("data/snapshot");
     let config = SinkConfig::new(&target);
-    let schema = Schema::new(vec![goose_ir::Field::new("id", DataType::Int64, false)]);
+    let schema = Schema::new(vec![goose_types::Field::new("id", DataType::Int64, false)]);
     prepare_remote_sink(&config, &schema).unwrap();
     std::fs::create_dir_all(&target).unwrap();
     let part = target.join("part.parquet");
@@ -256,6 +256,6 @@ fn commit_rechecks_enclosing_table_after_sink_preparation() {
     std::fs::create_dir(&metadata).unwrap();
     std::fs::write(metadata.join("v1.metadata.json"), b"{}").unwrap();
     let error = commit_sink(&config, &schema, Vec::new()).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(error.code, goose_common::ErrorCode::InvalidSql);
     assert_eq!(std::fs::read(part).unwrap(), b"preserve");
 }

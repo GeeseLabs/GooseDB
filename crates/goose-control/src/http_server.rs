@@ -49,7 +49,7 @@ const DEFAULT_MAX_EXTERNAL_CONNECTIONS: usize = 256;
 const DEFAULT_MAX_INTERNAL_CONNECTIONS: usize = 256;
 
 fn default_http_connection_limits() -> (usize, usize) {
-    match goose_ir::GlobalContext::current().open_file_limit() {
+    match goose_common::GlobalContext::current().open_file_limit() {
         Some(limit) => {
             let per_lane = (limit / 8).clamp(8, 512);
             (per_lane, per_lane)
@@ -355,7 +355,7 @@ struct RegisterWorkerRequest {
 }
 
 fn default_cores() -> usize {
-    goose_ir::GlobalContext::current().available_parallelism()
+    goose_common::GlobalContext::current().available_parallelism()
 }
 
 #[derive(Deserialize)]
@@ -839,7 +839,7 @@ fn request_timeout_ms(req: &ParsedHttpRequest, body: Option<u64>) -> Option<u64>
 async fn worker_slots(id: &str, req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
     let Some(worker) = control.cluster.registration_snapshot(id) else {
         return HttpOut::error(&ControlError::new(
-            goose_ir::ErrorCode::TableNotFound,
+            goose_common::ErrorCode::TableNotFound,
             "Unknown worker",
         ));
     };

@@ -23,19 +23,19 @@
 
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::normalize_for_plan;
 use goose_test_utils::fixtures::normalize_rows;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 /// Microseconds in one day.
 const DAY_MICROS: i64 = 86_400_000_000;

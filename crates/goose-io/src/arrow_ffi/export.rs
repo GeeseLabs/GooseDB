@@ -20,8 +20,8 @@ use std::os::raw::c_int;
 use std::os::raw::c_void;
 use std::ptr;
 
-use goose_ir::DataType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
@@ -503,7 +503,7 @@ fn arrow_utf8_cell_bytes(flat: &FlatVector, i: usize) -> exn::Result<usize, IoEr
             nulls,
         } if nulls.as_ref().is_none_or(|b| b.is_set(i)) => {
             let mut count = JsonByteCount(0);
-            goose_ir::variant::json::write_variant_json_to(
+            goose_variant::json::write_variant_json_to(
                 slices[i].as_variant(arena.as_slice()),
                 &mut count,
             )
@@ -728,7 +728,7 @@ fn export_flat_column(
                 len,
                 force_large_utf8,
                 |i, out| {
-                    goose_ir::variant::json::write_variant_json_to(
+                    goose_variant::json::write_variant_json_to(
                         slices[i].as_variant(arena.as_slice()),
                         &mut JsonByteBuffer(out),
                     )

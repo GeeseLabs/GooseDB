@@ -39,10 +39,10 @@ use evolution::FileColumnSource;
 use goose_file::GooseDataFile;
 use goose_file::GooseFileCache;
 use goose_file::IcebergGooseMorsel;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::source::PlannedFilePruning;
 pub use morsel::IcebergAdaptedMorsel;
@@ -457,7 +457,7 @@ impl IcebergTableSource {
         snapshot_id: Option<i64>,
     ) -> exn::Result<Self, IoError> {
         let p = table_dir.as_ref();
-        let p = goose_ir::GlobalContext::current()
+        let p = goose_common::GlobalContext::current()
             .absolute_path(p)
             .map_err(|e| crate::local_access_error(p, e))?;
         if p.is_file()
@@ -482,7 +482,7 @@ impl IcebergTableSource {
         snapshot_id: Option<i64>,
     ) -> exn::Result<Self, IoError> {
         let meta_path = meta_path.as_ref();
-        let meta_path = goose_ir::GlobalContext::current()
+        let meta_path = goose_common::GlobalContext::current()
             .absolute_path(meta_path)
             .map_err(|e| crate::local_access_error(meta_path, e))?;
         let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
@@ -686,7 +686,7 @@ impl IcebergTableSource {
         let table_dir = if table_dir.as_os_str().is_empty() {
             table_dir
         } else {
-            goose_ir::GlobalContext::current()
+            goose_common::GlobalContext::current()
                 .absolute_path(&table_dir)
                 .map_err(|e| crate::local_access_error(&table_dir, e))?
         };
@@ -721,7 +721,7 @@ impl IcebergTableSource {
                 }
                 schema
                     .fields
-                    .push(goose_ir::Field::new(name, DataType::Int64, true));
+                    .push(goose_types::Field::new(name, DataType::Int64, true));
                 ice_fields.push(IcebergField {
                     id,
                     name: name.into(),

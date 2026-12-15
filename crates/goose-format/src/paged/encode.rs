@@ -19,11 +19,11 @@ use std::io::Write;
 use std::sync::Arc;
 
 use exn::Result;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::hash::hash_bytes;
+use goose_common::hash::hash_bytes;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;

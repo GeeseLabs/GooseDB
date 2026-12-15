@@ -17,13 +17,13 @@ mod interval;
 mod resolve;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
 use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
-use goose_ir::parse_date32;
+use goose_types::DataType;
+use goose_types::temporal::parse_date32;
+use goose_value::ScalarValue;
 use stacksafe::stacksafe;
 
 use super::SqlBinder;
@@ -798,7 +798,7 @@ fn bind_value_untyped(val: &Value) -> exn::Result<UntypedExpr, SqlError> {
                 let scale = i8::try_from(b.len())
                     .map_err(|_| SqlError::invalid_sql("Decimal scale exceeds 38"))?;
                 Ok(UntypedExpr::Literal(
-                    goose_ir::decimal::parse(s, p, scale).map_err(SqlError::from)?,
+                    goose_value::decimal::parse(s, p, scale).map_err(SqlError::from)?,
                 ))
             } else if s.contains(['e', 'E']) {
                 let v = s.parse::<f64>().map_err(|e| {
@@ -822,7 +822,7 @@ fn bind_value_untyped(val: &Value) -> exn::Result<UntypedExpr, SqlError> {
         | Value::EscapedStringLiteral(s)
         | Value::DollarQuotedString(s) => Ok(UntypedExpr::Literal(ScalarValue::Utf8(s.clone()))),
         Value::HexStringLiteral(s) => Ok(UntypedExpr::Literal(ScalarValue::Binary(
-            goose_ir::types::decode_hex(s).map_err(|e| SqlError::invalid_sql(e.to_string()))?,
+            goose_value::decode_hex(s).map_err(|e| SqlError::invalid_sql(e.to_string()))?,
         ))),
         Value::Boolean(b) => Ok(UntypedExpr::Literal(ScalarValue::Boolean(*b))),
         Value::Null => Ok(UntypedExpr::Literal(ScalarValue::Null(DataType::Null))),
@@ -896,7 +896,7 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
                 dt.scale.unwrap_or(0).try_into().map_err(|_| {
                     SqlError::invalid_sql("Invalid decimal scale").with_span(dt.span)
                 })?;
-            goose_ir::decimal::decimal_type(p, s)
+            goose_types::decimal::decimal_type(p, s)
                 .map_err(|err| SqlError::from(err).with_span(dt.span))?
         }
         "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => D::Utf8,

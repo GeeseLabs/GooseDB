@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use goose_vector::ShuffleRangePrefetcher;
 use goose_vector::ShuffleRangeRequest;
 use goose_vector::ShuffleRangeResult;
@@ -157,7 +157,7 @@ enum UploadCmd {
         data: Option<Vec<u8>>,
         deadline: goose_vector::QueryDeadline,
         scan_budget: goose_vector::ScanByteBudget,
-        tenant: goose_ir::TenantTag,
+        tenant: goose_common::TenantTag,
         reply: IoOneshotSender<exn::Result<(), IoError>>,
     },
     Abort {
@@ -306,7 +306,7 @@ impl SegmentUpload {
             data,
             deadline: crate::object_store::io_deadline(),
             scan_budget: crate::object_store::query_scan(),
-            tenant: goose_ir::TenantTag::current(),
+            tenant: goose_common::TenantTag::current(),
             reply: reply_tx,
         })
         .map_err(|_| IoError::internal("Shuffle upload actor terminated unexpectedly"))?;
@@ -542,7 +542,7 @@ impl OpenDalShuffleStore {
                 id.fragment
             );
         }
-        let hash = goose_ir::hash::hash_u64(id.attempt ^ u64::from(id.fragment));
+        let hash = goose_common::hash::hash_u64(id.attempt ^ u64::from(id.fragment));
         format!(
             "{}/{:02x}/{:016x}-{:08x}.{ext}",
             self.job_prefix(id.job),
@@ -939,8 +939,8 @@ impl ShuffleStore for OpenDalShuffleStore {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::GlobalContext;
-    use goose_ir::TenantTag;
+    use goose_common::GlobalContext;
+    use goose_common::TenantTag;
     use goose_vector::QueryDeadline;
     use goose_vector::SinkRuntime;
 

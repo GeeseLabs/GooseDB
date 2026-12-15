@@ -67,20 +67,20 @@ pub fn scalar_is_total(func: goose_ir::ScalarFunc) -> bool {
 }
 
 /// Whether a bound expression can be evaluated outside its current selection.
-pub fn expr_is_infallible(expr: &goose_ir::Expr, schema: Option<&goose_ir::Schema>) -> bool {
+pub fn expr_is_infallible(expr: &goose_ir::Expr, schema: Option<&goose_types::Schema>) -> bool {
     expr.is_infallible_with(schema, false, &scalar_is_total, None)
 }
 
 #[cfg(test)]
 mod tests {
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
     use goose_ir::ScalarFunc;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::UntypedExpr;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::Bitmap;
     use goose_vector::DataRange;
     use goose_vector::NullRange;
@@ -266,7 +266,7 @@ mod tests {
         ]);
 
         let ucol = |name: &str| UntypedExpr::Column {
-            id: goose_ir::ColumnId::UNBOUND,
+            id: goose_types::ColumnId::UNBOUND,
             qualifier: None,
             name: name.into(),
         };
@@ -331,8 +331,8 @@ mod tests {
         let col_ranges = vec![
             Some(DataRange::Int64(NullRange::non_null((10, 50)))),
             Some(DataRange::Date32(NullRange::non_null((
-                goose_ir::days_from_civil(2022, 1, 1),
-                goose_ir::days_from_civil(2023, 12, 31),
+                goose_types::temporal::days_from_civil(2022, 1, 1),
+                goose_types::temporal::days_from_civil(2023, 12, 31),
             )))),
         ];
 
@@ -341,7 +341,7 @@ mod tests {
             UntypedExpr::BinaryExpr {
                 left: Box::new(UntypedExpr::BinaryExpr {
                     left: Box::new(UntypedExpr::Column {
-                        id: goose_ir::ColumnId::UNBOUND,
+                        id: goose_types::ColumnId::UNBOUND,
                         qualifier: None,
                         name: "price".into(),
                     }),
@@ -363,7 +363,7 @@ mod tests {
                 left: Box::new(UntypedExpr::ScalarFunction {
                     func: ScalarFunc::ExtractYear,
                     args: vec![UntypedExpr::Column {
-                        id: goose_ir::ColumnId::UNBOUND,
+                        id: goose_types::ColumnId::UNBOUND,
                         qualifier: None,
                         name: "shipdate".into(),
                     }],
@@ -383,7 +383,7 @@ mod tests {
         let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
         let mut expr = UntypedExpr::BinaryExpr {
             left: Box::new(UntypedExpr::Column {
-                id: goose_ir::ColumnId::UNBOUND,
+                id: goose_types::ColumnId::UNBOUND,
                 qualifier: None,
                 name: "x".into(),
             }),
@@ -393,7 +393,7 @@ mod tests {
         for i in 1..2000i64 {
             let term = UntypedExpr::BinaryExpr {
                 left: Box::new(UntypedExpr::Column {
-                    id: goose_ir::ColumnId::UNBOUND,
+                    id: goose_types::ColumnId::UNBOUND,
                     qualifier: None,
                     name: "x".into(),
                 }),

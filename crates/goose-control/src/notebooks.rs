@@ -786,7 +786,7 @@ fn check_if_match(
                 return Ok(());
             }
         }
-        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {}
+        Err(e) if e.code == goose_common::ErrorCode::TableNotFound => {}
         Err(e) => return Err(e),
     }
     exn::bail!(ControlError::cas_conflict(
@@ -822,7 +822,7 @@ pub(crate) async fn route(
         };
         let Some(slot) = VersionCheckSlot::acquire() else {
             return HttpOut::error(&ControlError::new(
-                goose_ir::ErrorCode::QuotaExceeded,
+                goose_common::ErrorCode::QuotaExceeded,
                 "Too many concurrent source version checks; retry later",
             ));
         };
@@ -963,7 +963,9 @@ pub(crate) async fn route(
         )
         .with_header("ETag", etag),
         Ok(None) => HttpOut::json(200, &json!({ "deleted": true, "name": raw_name })),
-        Err(e) if e.code == goose_ir::ErrorCode::CasConflict => HttpOut::error_with_status(412, &e),
+        Err(e) if e.code == goose_common::ErrorCode::CasConflict => {
+            HttpOut::error_with_status(412, &e)
+        }
         Err(e) => HttpOut::error(&e),
     }
 }

@@ -17,8 +17,8 @@ mod iceberg_evolution;
 
 use std::sync::Arc;
 
-use goose_ir::Schema;
 use goose_parquet::variant;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use parquet::file::metadata::ParquetMetaData;
 pub use variant::arrow_array_to_variant_vector;
@@ -220,7 +220,7 @@ mod tests {
     use arrow_array::RecordBatch;
     use arrow_array::StructArray;
     use arrow_schema::DataType as ArrowDataType;
-    use goose_ir::DataType;
+    use goose_types::DataType;
     use parquet::file::reader::FileReader;
     use parquet::file::reader::SerializedFileReader;
 
@@ -364,7 +364,7 @@ mod tests {
             matches!(&children[0],(key,iceberg_evolution::Child::Present(0,_)) if key=="label")
         );
         assert!(
-            matches!(&children[1],(key,iceberg_evolution::Child::Missing(v)) if key=="new_flag" && v.as_ref() == goose_ir::variant::VariantRef::Boolean(true))
+            matches!(&children[1],(key,iceberg_evolution::Child::Missing(v)) if key=="new_flag" && v.as_ref() == goose_variant::VariantRef::Boolean(true))
         );
         std::fs::remove_file(path).unwrap();
     }
@@ -378,14 +378,14 @@ mod tests {
         assert!(
             source.schema().fields()[1..]
                 .iter()
-                .all(|field| field.data_type == goose_ir::DataType::Variant)
+                .all(|field| field.data_type == goose_types::DataType::Variant)
         );
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn nested_parquet_distinguishes_fixed_binary_from_uuid_annotations() {
-        use goose_ir::variant::VariantRef;
+        use goose_variant::VariantRef;
         use parquet::data_type::FixedLenByteArray;
         use parquet::data_type::FixedLenByteArrayType;
         use parquet::file::properties::WriterProperties;
@@ -449,7 +449,7 @@ mod tests {
         let source = crate::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
         let (morsels, _) = source.plan_morsels(None, &[], 1).unwrap();
         let first = source.read_morsel(&morsels[0], 1).unwrap()[0].get_row(0);
-        let goose_ir::ScalarValue::Variant(nested) = &first[0] else {
+        let goose_value::ScalarValue::Variant(nested) = &first[0] else {
             panic!("missing struct")
         };
         let nested = nested.as_ref();
@@ -500,13 +500,13 @@ mod tests {
                 }
             }
             assert_eq!(rows.len(), 1);
-            let goose_ir::ScalarValue::Variant(profile) = &rows[0][profile_output] else {
+            let goose_value::ScalarValue::Variant(profile) = &rows[0][profile_output] else {
                 panic!("expected the projected profile");
             };
             let profile = profile.as_ref();
             assert!(matches!(
                 profile.get_field("id"),
-                Some(goose_ir::variant::VariantRef::Int(102))
+                Some(goose_variant::VariantRef::Int(102))
             ));
             assert!(profile.get_field("name").is_some());
             assert_eq!(profile.get_field("active").is_some(), whole_root);
@@ -535,19 +535,19 @@ mod tests {
                 .map(|batch| batch.compact().get_row(0))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(read(&[0]), [vec![goose_ir::ScalarValue::Int64(2)]]);
+        assert_eq!(read(&[0]), [vec![goose_value::ScalarValue::Int64(2)]]);
         let projected = read(&[1]);
         assert_eq!(projected.len(), 1);
-        let goose_ir::ScalarValue::Variant(profile) = &projected[0][0] else {
+        let goose_value::ScalarValue::Variant(profile) = &projected[0][0] else {
             panic!("missing profile")
         };
         assert!(matches!(
             profile.as_ref().get_field("id"),
-            Some(goose_ir::variant::VariantRef::Int(102))
+            Some(goose_variant::VariantRef::Int(102))
         ));
         assert!(matches!(
             profile.as_ref().get_field("active"),
-            Some(goose_ir::variant::VariantRef::Boolean(false))
+            Some(goose_variant::VariantRef::Boolean(false))
         ));
         std::fs::remove_file(path).unwrap();
     }
@@ -589,15 +589,15 @@ mod tests {
         let (morsels, _) = source.plan_morsels(None, &[], 1).unwrap();
         let (ok, bad) = (&morsels[0], &morsels[1]);
         let first = source.read_morsel(ok, 1).unwrap()[0].get_row(0);
-        let goose_ir::ScalarValue::Variant(value) = &first[0] else {
+        let goose_value::ScalarValue::Variant(value) = &first[0] else {
             panic!("missing struct")
         };
         assert!(matches!(
             value.as_ref().get_field("legacy"),
-            Some(goose_ir::variant::VariantRef::TimestampMicros(10))
+            Some(goose_variant::VariantRef::TimestampMicros(10))
         ));
         let error = source.read_morsel(bad, 1).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::Overflow);
+        assert_eq!(error.code, goose_common::ErrorCode::Overflow);
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use opendal::ErrorKind;
 
 use super::OpenDalObjectStore;
@@ -262,7 +262,7 @@ async fn conditional_failures_evict_the_cached_version() {
     use std::io::BufReader;
     use std::io::Write as _;
 
-    let context = goose_ir::GlobalContext::isolated().build();
+    let context = goose_common::GlobalContext::isolated().build();
     let _global = context.enter();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -432,7 +432,7 @@ fn scoped_grants_preserve_endpoint_policy_across_session_and_wire_boundaries() {
 #[test]
 fn object_store_ignores_ambient_provider_configuration() {
     const CHILD: &str = "GOOSE_TEST_OBJECT_STORE_ENV";
-    if goose_ir::GlobalContext::current()
+    if goose_common::GlobalContext::current()
         .env_var_os(CHILD)
         .is_none()
     {
@@ -1079,7 +1079,7 @@ async fn tail_cut_layer_cancels_and_retries_stalled_remote_reads_without_cutting
         }
     });
 
-    let isolated = goose_ir::GlobalContext::builder_from_host().build();
+    let isolated = goose_common::GlobalContext::builder_from_host().build();
     isolated
         .scope(async {
             let store = fixture_s3(endpoint);

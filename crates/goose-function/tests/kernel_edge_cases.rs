@@ -19,16 +19,16 @@
 //! layout of its inputs (flat, sliced at a non-zero offset, dictionary, constant), and
 //! a lane outside the selection must never raise an error or produce a value.
 
+use goose_common::ErrorCode;
 use goose_function::FuncRegistry;
 use goose_function::FunctionError;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::PathSegment;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::VariantPath;
-use goose_ir::days_from_civil;
+use goose_types::DataType;
+use goose_types::temporal::days_from_civil;
+use goose_value::ScalarValue;
+use goose_variant::PathSegment;
+use goose_variant::VariantPath;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;

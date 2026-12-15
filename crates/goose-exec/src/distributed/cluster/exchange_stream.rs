@@ -452,7 +452,7 @@ impl<'a> StageExchanges<'a> {
             next_stage: 1.into(),
             task_origin: fastant::Instant::now(),
             task_tails: shuffle::enabled().then(Mutex::default),
-            task_details: goose_ir::GlobalContext::current()
+            task_details: goose_common::GlobalContext::current()
                 .env_var("GOOSE_PROFILE_TASK_DETAILS")
                 .as_deref()
                 == Some("1"),

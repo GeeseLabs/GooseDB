@@ -100,7 +100,7 @@ async fn profile_inputs(ctx: &Context, mode: ProfileLookup) -> reqsign_core::Res
 
 /// Resolve the legacy env/profile expression without enabling metadata or network access.
 pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredentials, IoError> {
-    let host = goose_ir::GlobalContext::current();
+    let host = goose_common::GlobalContext::current();
     let env = environment_identity(&host)?;
     if env
         .as_ref()
@@ -133,13 +133,13 @@ pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredenti
 }
 
 pub fn resolve_aws_region() -> Option<String> {
-    let host = goose_ir::GlobalContext::current();
+    let host = goose_common::GlobalContext::current();
     host.non_empty_env("AWS_REGION")
         .or_else(|| host.non_empty_env("AWS_DEFAULT_REGION"))
 }
 
 fn environment_identity(
-    host: &goose_ir::GlobalContext,
+    host: &goose_common::GlobalContext,
 ) -> exn::Result<Option<AwsCredentials>, IoError> {
     let token = host.non_empty_env("AWS_SESSION_TOKEN");
     match (
@@ -160,7 +160,7 @@ fn environment_identity(
 }
 
 pub fn resolve_aws_environment() -> exn::Result<AwsCredentials, IoError> {
-    environment_identity(&goose_ir::GlobalContext::current())?
+    environment_identity(&goose_common::GlobalContext::current())?
         .ok_or_else(|| IoError::auth_required("Missing AWS environment credentials").into())
 }
 
@@ -189,7 +189,8 @@ pub fn aws_credentials_from_file(
     let loader = SharedConfig::new()
         .with_profile(profile.unwrap_or("default"))
         .with_credentials_file(path);
-    let ctx = Context::new().with_file_read(host::HostFiles(goose_ir::GlobalContext::current()));
+    let ctx =
+        Context::new().with_file_read(host::HostFiles(goose_common::GlobalContext::current()));
     let selected = crate::object_store::run_io(async move { loader.load(&ctx).await })
         .map_err(|_| IoError::auth_required("Cannot read AWS profile"))?;
     profile_identity(&selected)

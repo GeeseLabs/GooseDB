@@ -17,15 +17,15 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
+use goose_common::ErrorCode;
+use goose_common::hash::TableSet;
 use goose_ir::AggFunc;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::Partitioning;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::hash::TableSet;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -239,7 +239,7 @@ const PREAGG_RECHECK_INTERVAL_ROWS: usize = 65_536;
 const MAX_RADIX_DECISION_ROWS: usize = 1_048_576;
 
 fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
-    let ctx = goose_ir::GlobalContext::current();
+    let ctx = goose_common::GlobalContext::current();
     let min_rows = ctx
         .env_var("GOOSE_HASH_AGG_RADIX_MIN_ROWS")
         .and_then(|v| v.parse::<usize>().ok())
@@ -261,7 +261,7 @@ fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
 }
 
 fn resolve_preagg_thresholds() -> (usize, f64, f64, usize, usize) {
-    let ctx = goose_ir::GlobalContext::current();
+    let ctx = goose_common::GlobalContext::current();
     let trigger_groups = ctx
         .env_var("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS")
         .and_then(|v| v.parse::<usize>().ok())

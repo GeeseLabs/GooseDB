@@ -22,10 +22,10 @@ use std::sync::Arc;
 pub(crate) use cutoff::SplitRank;
 pub(crate) use cutoff::TopNCutoff;
 use fastant::Instant;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_common::ErrorCode;
 use goose_ir::SortExpr;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
@@ -127,7 +127,7 @@ pub(super) fn compare_vector_row_to_scalar(
                     if *scale == *b_scale {
                         values[row].cmp(b)
                     } else {
-                        goose_ir::decimal::compare(values[row], *scale, *b, *b_scale)
+                        goose_types::decimal::compare(values[row], *scale, *b, *b_scale)
                     }
                 }
                 (Vector::Flat(FlatVector::Float32 { values, .. }), ScalarValue::Float32(b)) => {
@@ -196,7 +196,7 @@ impl SortPrograms {
         drivers: usize,
         reservation: &mut MemoryReservation,
         live: usize,
-        seen: goose_ir::hash::TableSet<usize>,
+        seen: goose_common::hash::TableSet<usize>,
     ) -> exn::Result<Vec<FlatVector>, ExecError> {
         let mut evaluated_keys = 0;
         self.flat_tracking(batch, drivers, reservation, live, seen, &mut evaluated_keys)
@@ -208,7 +208,7 @@ impl SortPrograms {
         drivers: usize,
         reservation: &mut MemoryReservation,
         mut live: usize,
-        mut seen: goose_ir::hash::TableSet<usize>,
+        mut seen: goose_common::hash::TableSet<usize>,
         evaluated_keys: &mut usize,
     ) -> exn::Result<Vec<FlatVector>, ExecError> {
         let bounded = reservation.pool().is_some_and(|pool| pool.is_bounded());
@@ -239,7 +239,7 @@ impl SortPrograms {
                     .and_then(MemoryPool::enter_eval_memory_scope);
                 let val = self.eval_one(i, eval_batch, true)?;
                 *evaluated_keys += 1;
-                let mut temporary = goose_ir::hash::TableSet::default();
+                let mut temporary = goose_common::hash::TableSet::default();
                 let mut peak = live;
                 val.visit_allocations(&mut |id, bytes| {
                     if !seen.contains(&id) && temporary.insert(id) {
@@ -345,8 +345,8 @@ pub(crate) fn spill_slice_with_budget(
     })
 }
 
-fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
-    let mut seen = goose_ir::hash::TableSet::default();
+fn input_allocations(batch: &RowVector) -> goose_common::hash::TableSet<usize> {
+    let mut seen = goose_common::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         seen.insert(id);
     });
@@ -742,8 +742,8 @@ pub(crate) fn exprs_referenced_columns<'a>(
     referenced
 }
 
-pub(crate) fn descriptor_bytes(ty: &goose_ir::DataType, len: usize) -> usize {
-    use goose_ir::DataType;
+pub(crate) fn descriptor_bytes(ty: &goose_types::DataType, len: usize) -> usize {
+    use goose_types::DataType;
     match ty {
         DataType::Boolean => len.div_ceil(8),
         DataType::Int8 | DataType::UInt8 => len,
@@ -779,7 +779,7 @@ pub(crate) fn compact_dictionary_columns(
     active: Option<&goose_vector::SelectivityVector>,
     referenced: &[bool],
     scratch: &mut MemoryReservation,
-    seen: &mut goose_ir::hash::TableSet<usize>,
+    seen: &mut goose_common::hash::TableSet<usize>,
     mut added_ids: Option<&mut Vec<usize>>,
 ) -> exn::Result<RowVector, ExecError> {
     let mut changed = false;
@@ -971,7 +971,10 @@ pub(crate) fn count_fallible_ops(expr: &goose_ir::Expr, schema: &Schema) -> usiz
                     goose_ir::ScalarFunc::Length | goose_ir::ScalarFunc::OctetLength
                 ) && args.len() == 1
                     && args[0].data_type(schema).is_ok_and(|dt| {
-                        matches!(dt, goose_ir::DataType::Utf8 | goose_ir::DataType::Binary)
+                        matches!(
+                            dt,
+                            goose_types::DataType::Utf8 | goose_types::DataType::Binary
+                        )
                     }));
             sum.saturating_add(usize::from(!total_on_args))
         }
@@ -1008,7 +1011,7 @@ pub(super) fn merged_validation_input(
             .saturating_mul(size_of::<Arc<Vector>>() + size_of::<Vector>()),
     )?;
     let mut columns = Vec::with_capacity(schema.len());
-    let mut seen = goose_ir::hash::TableSet::default();
+    let mut seen = goose_common::hash::TableSet::default();
     for (index, used) in referenced.into_iter().enumerate() {
         if !used {
             columns.push(Arc::new(Vector::new_null(
@@ -1310,7 +1313,7 @@ impl LocalTopNState {
                 key_oom,
             )?;
             *evaluated_keys = index + 1;
-            let mut temporary = goose_ir::hash::TableSet::default();
+            let mut temporary = goose_common::hash::TableSet::default();
             let mut peak = live;
             value.visit_allocations(&mut |id, bytes| {
                 if !seen.contains(&id) && temporary.insert(id) {
@@ -2043,8 +2046,8 @@ pub fn split_row_vector(batch: RowVector, batch_size: usize) -> Vec<RowVector> {
 #[cfg(test)]
 mod topn_budget_tests {
     use goose_io::DiskSpillRuntime;
-    use goose_ir::DataType;
-    use goose_ir::Field;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
     use crate::metrics::OperatorMetrics;
@@ -2278,8 +2281,8 @@ mod topn_budget_tests {
         drop(scratch);
         assert_eq!(pool.reserved_bytes(), 0);
 
-        let big_variant_a = goose_ir::VariantValue::string(&"v".repeat(1 << 20)).unwrap();
-        let big_variant_b = goose_ir::VariantValue::string(&"w".repeat(1 << 20)).unwrap();
+        let big_variant_a = goose_variant::VariantValue::string(&"v".repeat(1 << 20)).unwrap();
+        let big_variant_b = goose_variant::VariantValue::string(&"w".repeat(1 << 20)).unwrap();
         let var_dict = Arc::new(
             Vector::from_scalars(
                 &DataType::Variant,
@@ -2738,7 +2741,7 @@ mod topn_budget_tests {
 
     #[test]
     fn live_eval_memory_round9_regressions() {
-        use goose_ir::ErrorCode;
+        use goose_common::ErrorCode;
         use goose_ir::ScalarFunc;
         use goose_ir::col;
         use goose_ir::lit;
@@ -3268,8 +3271,7 @@ mod topn_budget_tests {
         let array = |c: &str| {
             Vector::new_constant(
                 ScalarValue::Variant(
-                    goose_ir::variant::parse_json(&format!(r#"["{}"]"#, c.repeat(128 << 10)))
-                        .unwrap(),
+                    goose_variant::parse_json(&format!(r#"["{}"]"#, c.repeat(128 << 10))).unwrap(),
                 ),
                 8192,
             )
@@ -3284,7 +3286,7 @@ mod topn_budget_tests {
         for fallback in [
             col("b"),
             Expr::Literal(ScalarValue::Variant(
-                goose_ir::variant::parse_json("[]").unwrap(),
+                goose_variant::parse_json("[]").unwrap(),
             )),
         ] {
             let case = Expr::Case {
@@ -3369,7 +3371,7 @@ mod topn_budget_tests {
         use goose_ir::scalar_fn;
 
         let array = format!("[{}]", vec!["1e-300"; 1024].join(","));
-        let value = ScalarValue::Variant(goose_ir::variant::parse_json(&array).unwrap());
+        let value = ScalarValue::Variant(goose_variant::parse_json(&array).unwrap());
         let json = scalar_fn(ScalarFunc::ToJson, vec![col("v")]);
         let length = scalar_fn(ScalarFunc::Length, vec![json]);
         for input in [
@@ -3430,10 +3432,10 @@ mod topn_budget_tests {
     #[test]
     fn json_paths_binary_formatting_and_result_copies_are_admitted() {
         use goose_ir::ScalarFunc;
-        use goose_ir::VariantValue;
         use goose_ir::col;
         use goose_ir::lit;
         use goose_ir::scalar_fn;
+        use goose_variant::VariantValue;
         let path = Vector::from_scalars(
             &DataType::Utf8,
             &[ScalarValue::Utf8("$".to_owned() + &".a".repeat(500000))],
@@ -3475,7 +3477,7 @@ mod topn_budget_tests {
         use goose_ir::lit;
         use goose_ir::scalar_fn;
         let array = format!("[{}]", vec!["1e-300"; 1024].join(","));
-        let value = ScalarValue::Variant(goose_ir::variant::parse_json(&array).unwrap());
+        let value = ScalarValue::Variant(goose_variant::parse_json(&array).unwrap());
         let display = scalar_fn(ScalarFunc::JsonExtractString, vec![col("v"), lit("$")]);
         for input in [
             Vector::new_constant(value.clone(), 1),
@@ -3490,7 +3492,7 @@ mod topn_budget_tests {
         }
 
         let dots = ".".repeat(65536);
-        let obj = goose_ir::variant::parse_json(&format!(r#"{{"{dots}":7}}"#)).unwrap();
+        let obj = goose_variant::parse_json(&format!(r#"{{"{dots}":7}}"#)).unwrap();
         let extract = scalar_fn(ScalarFunc::JsonExtractScalar, vec![col("v"), col("p")]);
         for quote in ['\'', '"'] {
             let path = ScalarValue::Utf8(format!("$[{quote}{dots}{quote}]"));
@@ -3585,7 +3587,7 @@ mod topn_budget_tests {
                 scalar_fn(ArraySlice, vec![col("v"), lit(2_i64), lit(1_i64)]),
             ),
         ] {
-            let v = ScalarValue::Variant(goose_ir::variant::parse_json(&text).unwrap());
+            let v = ScalarValue::Variant(goose_variant::parse_json(&text).unwrap());
             let flat = Vector::from_scalars(&DataType::Variant, std::slice::from_ref(&v)).unwrap();
             for input in [flat, Vector::new_constant(v, 1)] {
                 let output = eval_in_pool(&expr, vec![("v", input)], 1 << 20).unwrap();
@@ -3905,7 +3907,7 @@ mod topn_budget_tests {
         }
 
         // Rebuilding the final arena needs admission while the recovered rows are live.
-        let value = goose_ir::variant::parse_json("42").unwrap();
+        let value = goose_variant::parse_json("42").unwrap();
         let bytes = 2 * size_of::<goose_vector::VariantSlice>() + value.as_bytes().len() + 1;
         let rows = [
             ScalarValue::Variant(value),
@@ -3980,8 +3982,8 @@ mod topn_budget_tests {
 
     #[test]
     fn live_eval_memory_round10_regressions() {
+        use goose_common::ErrorCode;
         use goose_ir::BinaryOp;
-        use goose_ir::ErrorCode;
         use goose_ir::ScalarFunc;
         use goose_ir::binary;
         use goose_ir::col;
@@ -4259,8 +4261,8 @@ mod topn_budget_tests {
 }
 #[cfg(test)]
 mod topn_selection_tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
+    use goose_types::DataType;
+    use goose_types::Field;
     use goose_vector::Bitmap;
     use goose_vector::SelectivityVector;
 
@@ -4750,7 +4752,7 @@ mod topn_selection_tests {
     /// constant vectors, exactly as their copied scalars would.
     #[test]
     fn topn_row_comparisons_borrow_variable_width_values() {
-        use goose_ir::variant::VariantValue;
+        use goose_variant::VariantValue;
         let binary: Vec<_> = [&b"b"[..], b"", b"ab", b"\xff", b"a"]
             .iter()
             .map(|b| ScalarValue::Binary(b.to_vec()))

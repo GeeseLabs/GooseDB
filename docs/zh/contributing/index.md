@@ -34,7 +34,7 @@ cargo x bench --quick
 cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
 ```
 
-- **依赖与纯净度门禁（`cargo x policy`）**：校验全部 13 个工作区 Crate 的直接依赖白名单（确保核心层零 I/O，并将 OpenDAL、缓存与编解码依赖严格隔离在 `goose-io` 内）、单一宿主系统访问边界（`goose_ir::GlobalContext`）、库代码零 `println!`/`eprintln!` 与零 `Result<_, String>`，以及 Clean-Sheet 源码与文档措辞规范。跨 Crate 引入依赖前请先阅读 [系统架构总览](../architecture/index.md) 与 [Crate 依赖边界 (EN)](../../architecture/crates.md)。
+- **依赖与纯净度门禁（`cargo x policy`）**：校验全部 13 个工作区 Crate 的直接依赖白名单（确保核心层零 I/O，并将 OpenDAL、缓存与编解码依赖严格隔离在 `goose-io` 内）、单一宿主系统访问边界（`goose_common::GlobalContext`）、库代码零 `println!`/`eprintln!` 与零 `Result<_, String>`，以及 Clean-Sheet 源码与文档措辞规范。跨 Crate 引入依赖前请先阅读 [系统架构总览](../architecture/index.md) 与 [Crate 依赖边界 (EN)](../../architecture/crates.md)。
 - **自动修复格式与许可证头**：运行 `cargo x lint --fix` 可自动应用安全的 Clippy 修复、格式化 Rust 与 TOML 文件并补齐 13 行 Apache-2.0 文件头，随后再次运行 `cargo x lint` 确认清零。
 
 ## 3. 多模式差分 SQL 测试

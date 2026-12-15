@@ -15,7 +15,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::ColumnId;
+use goose_types::ColumnId;
+
 use crate::Expr;
 use crate::JoinType;
 use crate::LogicalPlan;
@@ -86,7 +87,7 @@ pub fn key_range(
     key: &Expr,
     ctes: &HashMap<u64, &LogicalPlan>,
     stats: &dyn StatisticsProvider,
-) -> Option<(crate::ScalarValue, crate::ScalarValue)> {
+) -> Option<(goose_value::ScalarValue, goose_value::ScalarValue)> {
     let origin = expression_origin(plan, key, ctes)?;
     if origin.filtered || origin.null_padded || origin.domain.is_some() {
         return None;

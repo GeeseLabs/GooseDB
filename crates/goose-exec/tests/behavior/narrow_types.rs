@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_exec::ExecError;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
@@ -27,14 +28,9 @@ use goose_exec::PhysicalPlanner;
 use goose_exec::execute_physical_plan;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::UnaryOp;
@@ -49,6 +45,10 @@ use goose_ir::max;
 use goose_ir::min;
 use goose_ir::sum;
 use goose_ir::try_cast;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 
 use crate::rows::make_batch;

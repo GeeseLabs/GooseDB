@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::PhysicalPlanner;
@@ -23,16 +24,10 @@ use goose_exec::execute_physical_plan;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
@@ -45,7 +40,6 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::qualified_col;
 use goose_ir::scalar_fn;
 use goose_ir::try_cast;
-use goose_ir::variant::VariantValue;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::SubqueryDecorrelation;
@@ -53,6 +47,12 @@ use goose_optimizer::rules::common_subplans::CommonSubplans;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+use goose_variant::VariantValue;
 use goose_vector::MemoryTableSource;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
@@ -1630,7 +1630,7 @@ fn unnest_fallback_preserves_non_array_errors() {
             .map(|(k, v)| {
                 vec![
                     ScalarValue::Int64(k),
-                    ScalarValue::Variant(goose_ir::variant::parse_json(v).unwrap()),
+                    ScalarValue::Variant(goose_variant::parse_json(v).unwrap()),
                 ]
             })
             .to_vec(),

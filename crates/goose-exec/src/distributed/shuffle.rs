@@ -486,8 +486,8 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             });
         }
         let r = produce(&shuffle);
-        _finish_wait = Some(goose_ir::task_path::wait(
-            goose_ir::task_path::Wait::ExchangeFinish,
+        _finish_wait = Some(goose_common::task_path::wait(
+            goose_common::task_path::Wait::ExchangeFinish,
         ));
         if let Err(e) = &r {
             record_shuffle_error(error, failed, &outbox, DistributedError::from_exec_value(e));

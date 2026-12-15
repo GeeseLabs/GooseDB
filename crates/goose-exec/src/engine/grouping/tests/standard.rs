@@ -17,11 +17,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::col;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -346,9 +346,9 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
     use goose_ir::AggFunc;
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
-    use goose_ir::Field;
     use goose_ir::binary;
     use goose_ir::lit;
+    use goose_types::Field;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("g", DataType::Int32, true),

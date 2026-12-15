@@ -19,11 +19,11 @@ use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::AggFunc;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 
 use super::bare_column_index;
@@ -164,12 +164,12 @@ pub(super) fn prepare_streaming_distinct_grouping(
                 .field(i)
                 .clone()
                 .with_name(format!("__dedup_key_{i}"))
-                .with_id(goose_ir::next_column_id()),
+                .with_id(goose_types::next_column_id()),
         );
     }
     dedup_fields.push(
-        goose_ir::Field::new("__distinct_arg", distinct_type.clone(), true)
-            .with_id(goose_ir::next_column_id()),
+        goose_types::Field::new("__distinct_arg", distinct_type.clone(), true)
+            .with_id(goose_types::next_column_id()),
     );
     let dedup_schema = Arc::new(Schema::new(dedup_fields));
     let distinct_col_ref = goose_ir::col_ref(&dedup_schema.fields[num_groups]);
@@ -365,7 +365,7 @@ pub(super) fn execute_raw_spill_grouping(
     let mut exprs = Vec::new();
     let mut fields = Vec::new();
     let mut bind = |expr: &mut Expr, dt: &DataType| {
-        let field = goose_ir::Field::new(format!("value_{}", fields.len()), dt.clone(), true);
+        let field = goose_types::Field::new(format!("value_{}", fields.len()), dt.clone(), true);
         exprs.push(std::mem::replace(expr, goose_ir::col_ref(&field)));
         fields.push(field);
     };

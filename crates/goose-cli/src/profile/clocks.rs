@@ -25,7 +25,7 @@ impl Clock {
     pub(super) fn now() -> Self {
         Self {
             monotonic_ns: monotonic_ns(),
-            unix_ns: goose_ir::GlobalContext::current()
+            unix_ns: goose_common::GlobalContext::current()
                 .now_unix_nanos()
                 .try_into()
                 .unwrap_or_default(),

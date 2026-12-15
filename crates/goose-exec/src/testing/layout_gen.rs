@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::Partitioning;
-use goose_ir::Schema;
 use goose_ir::SetOp;
 use goose_ir::col;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::RngSeed;

@@ -14,12 +14,12 @@
 
 use std::collections::BTreeMap;
 
-use goose_ir::Field;
 use goose_ir::ParquetEncoderProfile;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
+use goose_types::Field;
+use goose_types::Schema;
 
 use super::scope::IdentRef;
 use crate::SourceSpan;
@@ -505,8 +505,8 @@ impl EtlOptionBuilder {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
+    use goose_types::DataType;
 
     use super::*;
 

@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 
 use super::IcebergCommitMode;
 use super::IcebergCommitResult;

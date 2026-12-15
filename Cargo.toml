@@ -15,6 +15,10 @@
 [workspace]
 members = [
   "xtask",
+  "crates/goose-common",
+  "crates/goose-types",
+  "crates/goose-variant",
+  "crates/goose-value",
   "crates/goose-ir",
   "crates/goose-vector",
   "crates/goose-function",
@@ -56,6 +60,7 @@ disallowed_methods = "deny"
 disallowed_types = "deny"
 
 [workspace.dependencies]
+goose-common = { path = "crates/goose-common", version = "0.1.0" }
 goose-control = { path = "crates/goose-control", version = "0.1.0" }
 goose-dataframe = { path = "crates/goose-dataframe", version = "0.1.0" }
 goose-exec = { path = "crates/goose-exec", version = "0.1.0" }
@@ -67,6 +72,9 @@ goose-optimizer = { path = "crates/goose-optimizer", version = "0.1.0" }
 goose-parquet = { path = "crates/goose-parquet", version = "0.1.0" }
 goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
+goose-types = { path = "crates/goose-types", version = "0.1.0" }
+goose-value = { path = "crates/goose-value", version = "0.1.0" }
+goose-variant = { path = "crates/goose-variant", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
 annotate-snippets = "0.12"

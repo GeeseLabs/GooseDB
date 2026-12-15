@@ -112,7 +112,7 @@ pub(super) struct Sampler {
 
 impl Sampler {
     pub(super) fn start(origin: Instant) -> io::Result<Option<Self>> {
-        let global = goose_ir::GlobalContext::current();
+        let global = goose_common::GlobalContext::current();
         if global.env_var(ENABLE_ENV).as_deref() != Some("1") {
             return Ok(None);
         }
@@ -574,7 +574,7 @@ mod tests {
     fn jemalloc_stats_track_global_allocator_instance() {
         // Isolate from concurrent tests so `stats.allocated` deltas reflect only this allocation.
         const CHILD: &str = "GOOSE_TEST_JEMALLOC_STATS_ISOLATED";
-        if goose_ir::GlobalContext::current()
+        if goose_common::GlobalContext::current()
             .env_var_os(CHILD)
             .is_none()
         {

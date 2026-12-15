@@ -96,7 +96,7 @@ enum ProfileCommand {
 }
 
 pub(super) fn capture_path() -> Option<PathBuf> {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .env_var_os(CAPTURE_DIR)
         .map(PathBuf::from)
 }

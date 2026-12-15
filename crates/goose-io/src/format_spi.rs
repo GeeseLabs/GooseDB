@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use parking_lot::RwLock;
 

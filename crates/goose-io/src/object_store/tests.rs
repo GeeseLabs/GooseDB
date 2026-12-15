@@ -311,11 +311,11 @@ fn delegated_ranges_reuse_one_host_slot_without_double_charging() {
             self.0.get_range(key, start, len)
         }
     }
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let io = Arc::new(crate::IoGlobalContext::default().with_io_concurrency(1));
     host.set_extension(io.clone());
     let _host = host.enter();
-    let tenant = goose_ir::TenantTag::new("decorator", 1).unwrap();
+    let tenant = goose_common::TenantTag::new("decorator", 1).unwrap();
     let _tenant = tenant.enter();
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(2000)).enter();
     let path = std::env::temp_dir().join(crate::new_run_id());
@@ -511,7 +511,7 @@ fn a_recorded_length_that_disagrees_with_the_object_is_reported() {
             .unwrap_err();
     assert_eq!(
         error.code,
-        goose_ir::ErrorCode::DataCorruption,
+        goose_common::ErrorCode::DataCorruption,
         "{}",
         error.message
     );
@@ -529,7 +529,7 @@ fn a_recorded_length_that_disagrees_with_the_object_is_reported() {
             .unwrap_err();
     assert_eq!(
         error.code,
-        goose_ir::ErrorCode::Transport,
+        goose_common::ErrorCode::Transport,
         "{}",
         error.message
     );
@@ -570,13 +570,13 @@ impl ObjectStore for FailingStore {
 #[test]
 fn a_cancelled_read_keeps_its_code_when_a_length_was_recorded() {
     let store: Arc<dyn ObjectStore> = Arc::new(FailingStore {
-        error: IoError::new(goose_ir::ErrorCode::Cancelled, "query cancelled"),
+        error: IoError::new(goose_common::ErrorCode::Cancelled, "query cancelled"),
     });
     let error = load_parquet_metadata_from_store_with_len(&store, "cancelled.parquet", Some(4096))
         .unwrap_err();
     assert_eq!(
         error.code,
-        goose_ir::ErrorCode::Cancelled,
+        goose_common::ErrorCode::Cancelled,
         "a cancelled read must stay cancellable: {}",
         error.message
     );
@@ -585,13 +585,13 @@ fn a_cancelled_read_keeps_its_code_when_a_length_was_recorded() {
     // A deadline that expired surfaces as Timeout from the read path; a recorded
     // length must not rewrite it either.
     let store: Arc<dyn ObjectStore> = Arc::new(FailingStore {
-        error: IoError::new(goose_ir::ErrorCode::Expired, "deadline expired"),
+        error: IoError::new(goose_common::ErrorCode::Expired, "deadline expired"),
     });
     let error = load_parquet_metadata_from_store_with_len(&store, "deadline.parquet", Some(4096))
         .unwrap_err();
     assert_eq!(
         error.code,
-        goose_ir::ErrorCode::Expired,
+        goose_common::ErrorCode::Expired,
         "{}",
         error.message
     );
@@ -747,14 +747,14 @@ fn malformed_footers_and_lengths_fail_with_typed_errors() {
         data[len - 4..].copy_from_slice(magic);
         Bytes::from(data)
     };
-    let corrupt = goose_ir::ErrorCode::DataCorruption;
+    let corrupt = goose_common::ErrorCode::DataCorruption;
     // Name, object, recorded length, suffix reads, expected code and message fragment.
     type Case = (
         &'static str,
         Bytes,
         Option<u64>,
         bool,
-        goose_ir::ErrorCode,
+        goose_common::ErrorCode,
         &'static str,
     );
     let cases: Vec<Case> = vec![
@@ -843,7 +843,7 @@ fn malformed_footers_and_lengths_fail_with_typed_errors() {
             valid.clone(),
             Some(len as u64 + 7),
             false,
-            goose_ir::ErrorCode::Transport,
+            goose_common::ErrorCode::Transport,
             "recorded length",
         ),
         (

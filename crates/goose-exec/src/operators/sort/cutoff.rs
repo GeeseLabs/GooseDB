@@ -23,8 +23,8 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use goose_ir::ScalarValue;
 use goose_ir::SortExpr;
+use goose_value::ScalarValue;
 use goose_vector::SplitSortBounds;
 use parking_lot::Mutex;
 
@@ -267,8 +267,8 @@ impl SplitRank {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
 

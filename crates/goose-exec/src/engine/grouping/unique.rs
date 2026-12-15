@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Bypass grouped hashing only after checking a whole local join result.
-use goose_ir::DataType;
 use goose_ir::JoinType;
+use goose_types::DataType;
 use goose_vector::Vector;
 
 use super::*;
@@ -409,7 +409,7 @@ fn verify_flat_unique(
         } => verify_view_slice_unique(
             num_rows,
             nulls.as_ref(),
-            |r| goose_ir::hash::hash_bytes(views[r].as_bytes(buffers)),
+            |r| goose_common::hash::hash_bytes(views[r].as_bytes(buffers)),
             |a, b| views[a].eq_view(&views[b], buffers, buffers),
             ctx,
         ),
@@ -420,7 +420,7 @@ fn verify_flat_unique(
         } => verify_view_slice_unique(
             num_rows,
             nulls.as_ref(),
-            |r| goose_ir::hash::hash_bytes(views[r].0.as_bytes(buffers)),
+            |r| goose_common::hash::hash_bytes(views[r].0.as_bytes(buffers)),
             |a, b| views[a].0.eq_view(&views[b].0, buffers, buffers),
             ctx,
         ),
@@ -797,7 +797,7 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use goose_ir::Field;
+    use goose_types::Field;
     use goose_vector::Bitmap;
     use goose_vector::RowVector;
     use goose_vector::SelectivityVector;
@@ -1038,7 +1038,7 @@ mod tests {
     #[test]
     fn final_agg_build_col_unique_bypass_proves_and_falls_back_soundly() {
         use goose_ir::col_ref;
-        use goose_ir::next_column_id;
+        use goose_types::next_column_id;
 
         let make_field =
             |name: &str, dt: DataType| Field::new(name, dt, true).with_id(next_column_id());
@@ -1316,7 +1316,7 @@ mod tests {
 
         use goose_ir::TableScanSpec;
         use goose_ir::col_ref;
-        use goose_ir::next_column_id;
+        use goose_types::next_column_id;
         use goose_vector::IoMorsel;
         use goose_vector::MemoryTableSource;
         use goose_vector::ScanPlanStats;

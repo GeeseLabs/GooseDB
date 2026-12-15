@@ -18,6 +18,8 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
+use goose_common::GlobalContext;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
@@ -28,18 +30,16 @@ use goose_io::IcebergTableWriter;
 use goose_io::iceberg::writer::IcebergCommitMode;
 use goose_io::iceberg::writer::IcebergStagedFile;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::GlobalContext;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_optimizer::Optimizer;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 fn session(workers: usize) -> SessionContext {
     SessionContext::with_config(ExecutionConfig {
@@ -108,7 +108,7 @@ fn analytics(ctx: &mut SessionContext) {
     ];
     fields.extend((0..32).map(|i| Field::new(format!("attr{i}"), DataType::Int64, false)));
     let schema = Schema::new(fields);
-    let day = goose_ir::parse_date32("2026-01-15").unwrap();
+    let day = goose_types::temporal::parse_date32("2026-01-15").unwrap();
     for (base, name) in [(0, "web"), (192, "mobile"), (384, "api")] {
         let columns = (0..schema.len())
             .map(|col| {

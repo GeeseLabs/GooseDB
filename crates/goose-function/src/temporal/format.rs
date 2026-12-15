@@ -15,8 +15,8 @@
 use std::fmt::Write;
 use std::str::Chars;
 
-use goose_ir::civil_from_days;
-use goose_ir::types::days_from_civil_wide;
+use goose_types::temporal::civil_from_days;
+use goose_types::temporal::days_from_civil_wide;
 use goose_vector::TimestampMicros;
 
 use super::DAY;

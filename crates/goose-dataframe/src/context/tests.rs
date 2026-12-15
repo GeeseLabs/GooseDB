@@ -14,10 +14,10 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -280,7 +280,7 @@ fn arrow_import_counts_existing_memory_tables_before_registering() {
     let mut stream = goose_io::export_arrow_stream((*schema).clone(), vec![batch()]);
     // SAFETY: The stream is initialized by the exporter and ownership is transferred here.
     let error = unsafe { session.register_arrow_c_stream("over_limit", &mut stream) }.unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert!(stream.is_released());
     assert!(session.fixture_query("SELECT n FROM existing").is_ok());
     assert!(session.fixture_query("SELECT n FROM over_limit").is_err());
@@ -359,7 +359,7 @@ fn corrupt_text_directory_preserves_open_error() {
             .unwrap(),
     ];
     for error in errors {
-        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
         assert!(error.message.contains("CSV"));
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -424,7 +424,7 @@ fn session_context_drop_table_purge_deletes_owned_files_preserves_siblings_and_r
     }
     ctx.register_table("opaque", Arc::new(DummySource(Schema::empty())));
     let err = ctx.execute_etl_sql("DROP TABLE opaque PURGE").unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(err.code, goose_common::ErrorCode::InvalidSql);
     assert!(ctx.fixture_table("opaque").is_ok());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -432,7 +432,7 @@ fn session_context_drop_table_purge_deletes_owned_files_preserves_siblings_and_r
 
 #[test]
 fn session_and_fork_use_their_configured_sql_clock() {
-    let fixed = goose_ir::GlobalContext::isolated()
+    let fixed = goose_common::GlobalContext::isolated()
         .unix_micros(3_600_123_456)
         .build();
     let ctx = SessionContext::new().with_global_context(fixed);
@@ -446,7 +446,7 @@ fn session_and_fork_use_their_configured_sql_clock() {
         for column in &rows[0].columns {
             assert_eq!(
                 column.get_scalar(0),
-                goose_ir::ScalarValue::TimestampMicros(3_600_123_456)
+                goose_value::ScalarValue::TimestampMicros(3_600_123_456)
             );
         }
     }

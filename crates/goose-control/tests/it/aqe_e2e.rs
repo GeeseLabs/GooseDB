@@ -36,12 +36,12 @@ use goose_exec::metrics::AqeCounters;
 use goose_exec::metrics::ExecutionProfile;
 use goose_io::ensure_wire_chunk_compression;
 use goose_io::io_storage_provider_with_spill_dir;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 

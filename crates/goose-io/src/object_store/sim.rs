@@ -25,7 +25,7 @@ use asyncband::event::ManualResetEvent;
 use asyncband::semaphore::Semaphore;
 use bytes::Bytes;
 use fastant::Instant;
-use goose_ir::sample_bits;
+use goose_common::sample_bits;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use parquet::file::reader::ChunkReader;

@@ -22,6 +22,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_io::GooseColumnWriteOptions;
 use goose_io::GooseDb;
 use goose_io::GooseFileWriter;
@@ -31,17 +32,16 @@ use goose_io::IoError;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::binary;
 use goose_ir::col;
 use goose_ir::is_not_null;
 use goose_ir::is_null;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -181,7 +181,7 @@ fn with_columns(
 /// Extreme and awkward values for every native type, with a NULL row in between.
 fn extremes() -> (Schema, Vec<Vec<ScalarValue>>) {
     let max38 = 10_i128.pow(38) - 1;
-    let variant = |json: &str| ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap());
+    let variant = |json: &str| ScalarValue::Variant(goose_variant::parse_json(json).unwrap());
     let columns: Vec<(&str, DataType, Vec<ScalarValue>)> = vec![
         (
             "b",

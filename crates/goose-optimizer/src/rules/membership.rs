@@ -18,9 +18,9 @@ use std::collections::HashSet;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::col_ref;
+use goose_types::Schema;
 
 use super::bindings::column_key;
 use super::bindings::unalias;
@@ -323,11 +323,11 @@ fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<Lo
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
     #[test]

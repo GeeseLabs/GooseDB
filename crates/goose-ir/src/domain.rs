@@ -16,17 +16,17 @@
 
 use std::cmp::Ordering;
 
+use goose_common::IrError;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_types::decimal;
+use goose_value::ScalarValue;
 use stacksafe::stacksafe;
 
 use crate::BinaryOp;
 use crate::ColumnStatistics;
-use crate::DataType;
 use crate::Expr;
-use crate::IrError;
-use crate::ScalarValue;
-use crate::Schema;
 use crate::UnaryOp;
-use crate::decimal;
 use crate::properties::SchemaSlotIndex;
 
 /// Proven value bound for a numeric expression and every intermediate inside it.
@@ -890,7 +890,7 @@ impl ProvenDomain {
 /// Statistics for estimation and pruning. Only logical proofs can authorize rewrites.
 ///
 /// ```compile_fail
-/// use goose_ir::DataType;
+/// use goose_types::DataType;
 /// use goose_ir::domain::ObservedDomain;
 /// use goose_ir::domain::ProvenDomain;
 /// let obs = ObservedDomain::all(DataType::Int64);
@@ -898,7 +898,7 @@ impl ProvenDomain {
 /// ```
 ///
 /// ```compile_fail
-/// use goose_ir::DataType;
+/// use goose_types::DataType;
 /// use goose_ir::domain::ObservedDomain;
 /// ObservedDomain::all(DataType::Int64).to_numeric_bound();
 /// ```
@@ -947,12 +947,13 @@ impl ObservedDomain {
 
 #[cfg(test)]
 mod tests {
+    use goose_value::ScalarValue::Boolean;
+    use goose_value::ScalarValue::Decimal128;
+    use goose_value::ScalarValue::Int64;
+    use goose_variant::VariantValue;
+
     use super::DomainCut::*;
     use super::*;
-    use crate::ScalarValue::Boolean;
-    use crate::ScalarValue::Decimal128;
-    use crate::ScalarValue::Int64;
-    use crate::variant::VariantValue;
 
     fn closed(lo: i64, hi: i64) -> ValueRange {
         ValueRange::closed(Int64(lo), Int64(hi)).unwrap()

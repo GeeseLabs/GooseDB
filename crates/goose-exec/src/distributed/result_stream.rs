@@ -206,10 +206,10 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc::sync_channel;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
@@ -268,7 +268,7 @@ mod tests {
             )
             .unwrap();
             let error = sink(batch).unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+            assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
             assert!(
                 write_frame(
                     &mut terminal,
@@ -324,7 +324,7 @@ mod tests {
         completed.recv_timeout(Duration::from_secs(3)).unwrap();
         next(&mut consumer);
         write_frame(&mut consumer, &WireMessage::StopResultStream).unwrap();
-        assert_eq!(producer.join().unwrap(), goose_ir::ErrorCode::Cancelled);
+        assert_eq!(producer.join().unwrap(), goose_common::ErrorCode::Cancelled);
         assert!(cancelled.load(Ordering::Acquire));
     }
 }

@@ -14,15 +14,15 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::Field;
 use goose_ir::JoinType;
-use goose_ir::ScalarValue as S;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::col;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue as S;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;
@@ -443,7 +443,7 @@ fn right_join_parallel_gather_keeps_sparse_unmatched_rows_and_projection() {
             |_| Err(crate::error::ExecError::cancelled("downstream closed").into()),
         )
         .unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(err.code, goose_common::ErrorCode::Cancelled);
     let gathered = table.metrics.snapshot().rows_out - before;
     assert!((257..n as u64).contains(&gathered));
 }

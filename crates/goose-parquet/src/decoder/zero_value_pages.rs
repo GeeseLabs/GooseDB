@@ -16,9 +16,9 @@ use std::io::Write;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_value::ScalarValue;
 use parquet::basic::Encoding;
 use parquet::column::page::CompressedPage;
 use parquet::column::page::Page;

@@ -16,13 +16,12 @@
 
 use std::collections::HashMap;
 
+use goose_common::ErrorCode;
 use goose_io::TableSource;
 use goose_io::sample::DEFAULT_SAMPLE_SEED;
 use goose_io::sample::SampleDataset;
 use goose_io::sample::SampleTableSource;
-use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
@@ -30,6 +29,7 @@ use goose_ir::TableScanSpec;
 use goose_sql::SampleLoadSpec;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
+use goose_value::ScalarValue;
 
 use super::SessionContext;
 use super::SqlOutput;
@@ -751,9 +751,15 @@ mod tests {
             ))
             .unwrap();
             let read = ctx.inspect_mount_table("remote", None, "events", "remote.events");
-            assert_eq!(read.err().unwrap().code, goose_ir::ErrorCode::AuthRequired);
+            assert_eq!(
+                read.err().unwrap().code,
+                goose_common::ErrorCode::AuthRequired
+            );
             let drop = ctx.drop_mounted_table("remote.events", true, false);
-            assert_eq!(drop.unwrap_err().code, goose_ir::ErrorCode::AuthRequired);
+            assert_eq!(
+                drop.unwrap_err().code,
+                goose_common::ErrorCode::AuthRequired
+            );
         }
     }
 

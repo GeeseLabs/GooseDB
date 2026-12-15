@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanMorsels;
 use goose_vector::TableSource;

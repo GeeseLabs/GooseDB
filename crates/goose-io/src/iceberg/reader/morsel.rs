@@ -17,10 +17,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::ConstantVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;

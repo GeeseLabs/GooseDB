@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
+use goose_types::DataType;
 
 use super::*;
 
@@ -83,8 +83,8 @@ fn page_index_compares_decimal_runtime_bounds_at_column_scale() {
 #[test]
 fn page_pruned_parquet_morsel_bytes_are_invariant_to_driver_count() {
     use goose_ir::Expr;
-    use goose_ir::ScalarValue;
     use goose_ir::col;
+    use goose_value::ScalarValue;
     use goose_vector::TableSource;
     use parquet::data_type::Int64Type;
     use parquet::file::properties::EnabledStatistics;

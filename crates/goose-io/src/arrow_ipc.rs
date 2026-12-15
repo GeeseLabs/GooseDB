@@ -23,9 +23,9 @@ use arrow_ipc::reader::StreamDecoder;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::DataType as A;
 use arrow_schema::Schema as ArrowSchema;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 use crate::IoError;
@@ -349,7 +349,7 @@ pub fn decode_batches_from_arrow_ipc<R: Read>(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ScalarValue;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;
@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(
             rows[0].get_row(0),
             [ScalarValue::Variant(
-                goose_ir::variant::parse_json(r#"{"n":12}"#).unwrap()
+                goose_variant::parse_json(r#"{"n":12}"#).unwrap()
             )]
         );
         assert_eq!(rows[0].get_row(1), [ScalarValue::Null(DataType::Variant)]);
@@ -390,7 +390,7 @@ mod tests {
             ScalarValue::Decimal128(12345, 20, 3),
             ScalarValue::Date32(-14),
             ScalarValue::TimestampMicros(12345),
-            ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"n":1}"#).unwrap()),
+            ScalarValue::Variant(goose_variant::parse_json(r#"{"n":1}"#).unwrap()),
             ScalarValue::Utf8("héllo".into()),
         ];
         let schema = Schema::new(

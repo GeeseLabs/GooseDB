@@ -428,7 +428,7 @@ tables: {t: {uri: ['https://data.example/x', s3://store/obj], auth: role}}
         load_from_path(&file, None, RemoteUntrusted)
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::AccessDenied
+        goose_common::ErrorCode::AccessDenied
     );
 }
 

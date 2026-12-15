@@ -28,13 +28,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use exn::Exn;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
+use goose_common::IrError;
 use goose_ir::Expr;
-use goose_ir::IrError;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
+use goose_types::Schema;
 
 use crate::batch::RowVector;
 use crate::error::VectorError;
@@ -48,8 +48,8 @@ pub enum ColumnEndpoints {
     /// The smallest and the largest non-NULL value. Both occur in the column; neither is
     /// merely a bound.
     Range {
-        min: goose_ir::ScalarValue,
-        max: goose_ir::ScalarValue,
+        min: goose_value::ScalarValue,
+        max: goose_value::ScalarValue,
     },
 }
 
@@ -211,7 +211,7 @@ impl VariantLeaf {
                 }
                 schema
                     .fields
-                    .push(goose_ir::Field::new(name, leaf.data_type(), true));
+                    .push(goose_types::Field::new(name, leaf.data_type(), true));
                 slot
             } else {
                 let field = &mut schema.fields[leaf.output];
@@ -224,11 +224,11 @@ impl VariantLeaf {
         Some((schema, slots))
     }
 
-    pub fn data_type(&self) -> goose_ir::DataType {
+    pub fn data_type(&self) -> goose_types::DataType {
         if self.text {
-            goose_ir::DataType::Utf8
+            goose_types::DataType::Utf8
         } else {
-            goose_ir::DataType::Variant
+            goose_types::DataType::Variant
         }
     }
 }
@@ -438,7 +438,7 @@ pub enum ScanAggStateKind {
     /// matching `WideDecimal::parts` (`RADIX = 10^19`).
     WideDecimalSum3 { scale: i8 },
     /// Single nullable scalar extremum column of `output_type`.
-    MinMaxScalar { output_type: goose_ir::DataType },
+    MinMaxScalar { output_type: goose_types::DataType },
 }
 
 /// One aggregate expression pushed into a storage scan morsel.
@@ -588,7 +588,7 @@ pub type SplitSkipCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct SplitSortBounds {
     /// Inclusive enclosing range of the non-NULL values in SQL order. `None` when the split
     /// holds no non-NULL value.
-    pub values: Option<(goose_ir::ScalarValue, goose_ir::ScalarValue)>,
+    pub values: Option<(goose_value::ScalarValue, goose_value::ScalarValue)>,
     /// The split may hold NULLs.
     pub may_contain_nulls: bool,
 }
@@ -753,7 +753,7 @@ pub trait TableSource: Send + Sync {
     fn estimated_equality_rows(
         &self,
         _column: &str,
-        _value: &goose_ir::ScalarValue,
+        _value: &goose_value::ScalarValue,
     ) -> Option<f64> {
         None
     }
@@ -1382,17 +1382,17 @@ struct WireCodec(Arc<dyn WireChunkCompression>);
 
 /// Installs the codec in the current context and supplies a process default.
 pub fn install_wire_chunk_compression(codec: Arc<dyn WireChunkCompression>) {
-    let current = goose_ir::GlobalContext::current();
+    let current = goose_common::GlobalContext::current();
     current.extension_or_init(|_| WireCodec(codec.clone()));
-    goose_ir::GlobalContext::global().extension_or_init(|_| WireCodec(codec));
+    goose_common::GlobalContext::global().extension_or_init(|_| WireCodec(codec));
 }
 
 /// Returns the active context's codec or the process default.
 pub fn wire_chunk_compression() -> Option<Arc<dyn WireChunkCompression>> {
-    let current = goose_ir::GlobalContext::current();
+    let current = goose_common::GlobalContext::current();
     current
         .extension::<WireCodec>()
-        .or_else(|| goose_ir::GlobalContext::global().extension::<WireCodec>())
+        .or_else(|| goose_common::GlobalContext::global().extension::<WireCodec>())
         .map(|codec| codec.0.clone())
 }
 
@@ -1672,12 +1672,13 @@ pub trait SpillFileWriter: Send {
     /// Stores an opaque shuffle chunk as one indexed record. Row-only spill
     /// implementations can carry it as a binary value without mounting it.
     fn write_wire_chunk(&mut self, bytes: &[u8]) -> exn::Result<u64, IoError> {
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "frame",
-            goose_ir::DataType::Binary,
+            goose_types::DataType::Binary,
             false,
         )]));
-        let column = crate::Vector::new_constant(goose_ir::ScalarValue::Binary(bytes.to_vec()), 1);
+        let column =
+            crate::Vector::new_constant(goose_value::ScalarValue::Binary(bytes.to_vec()), 1);
         let batch = RowVector::new(schema, vec![Arc::new(column)]).map_err(IoError::from_vector)?;
         self.write_batch(&batch)
     }
@@ -1715,7 +1716,7 @@ pub trait SpillFileReader: Send + Sync {
         let batch = self.read_batch(idx)?;
         if batch.num_rows == 1
             && batch.columns.len() == 1
-            && let goose_ir::ScalarValue::Binary(bytes) = batch.column(0).get_scalar(0)
+            && let goose_value::ScalarValue::Binary(bytes) = batch.column(0).get_scalar(0)
         {
             return Ok(bytes);
         }
@@ -1786,9 +1787,9 @@ pub trait WorkerStorageProvider: SinkRuntime {
 
 #[test]
 fn memory_bounds_ignore_nulls_and_cover_all_batches() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
 
     use crate::Vector;
 

@@ -221,7 +221,7 @@ impl CatalogStorage {
                 bytes: bytes.to_vec(),
                 etag: None,
             })),
-            Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => Ok(None),
+            Err(error) if error.code == goose_common::ErrorCode::TableNotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -282,7 +282,7 @@ impl CatalogStorage {
                 return Ok(());
             }
             match self.replace_object(key.clone(), current.as_ref(), filename.as_bytes().to_vec()) {
-                Err(error) if error.code == goose_ir::ErrorCode::CasConflict => {
+                Err(error) if error.code == goose_common::ErrorCode::CasConflict => {
                     let observed = self.read_for_update(key.clone())?;
                     if observed.as_ref().map(|o| &o.bytes) == current.as_ref().map(|o| &o.bytes) {
                         return Err(error);

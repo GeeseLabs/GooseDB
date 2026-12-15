@@ -95,7 +95,7 @@ impl RpcAuthToken {
 
     pub fn new(value: impl Into<Arc<str>>) -> Self {
         let value = value.into();
-        let fingerprint = goose_ir::hash::TableHashBuilder.hash_one(&value);
+        let fingerprint = goose_common::hash::TableHashBuilder.hash_one(&value);
         Self {
             value,
             additional: Arc::default(),
@@ -155,7 +155,7 @@ fn authenticate_stream(
     match timeouts.read_frame_bounded(stream, 4096, CONNECT_TIMEOUT)? {
         WireMessage::Ack => Ok(()),
         _ => exn::bail!(DistributedError::new(
-            goose_ir::ErrorCode::AuthRequired,
+            goose_common::ErrorCode::AuthRequired,
             "Worker RPC authentication rejected"
         )),
     }
@@ -212,7 +212,7 @@ pub(super) const MAX_IDLE_PER_PEER: usize = 8;
 pub(super) const MAX_IDLE_CONNECTIONS: usize = 256;
 
 fn max_idle_connections() -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .open_file_limit()
         .map_or(MAX_IDLE_CONNECTIONS, |limit| (limit / 4).clamp(16, 1024))
 }
@@ -234,7 +234,7 @@ pub(super) fn retain_idle<T>(
         && idle
             .iter()
             .map(|entry| entry.0.as_str())
-            .collect::<goose_ir::hash::TableSet<_>>()
+            .collect::<goose_common::hash::TableSet<_>>()
             .len()
             > 32;
     let cap = if wide { 4 } else { MAX_IDLE_PER_PEER };
@@ -318,7 +318,7 @@ impl ConnectionPool {
         let handler = self.credit_handlers.read().get(&job_id).cloned();
         match handler {
             Some(handler) => handler(msg),
-            None => WireMessage::error(goose_ir::ErrorCode::Cancelled, "Scan budget is closed"),
+            None => WireMessage::error(goose_common::ErrorCode::Cancelled, "Scan budget is closed"),
         }
     }
     pub(super) fn checkout(
@@ -432,14 +432,14 @@ pub(in super::super) fn unwrap_rpc_response(
             let mut err =
                 DistributedError::new(code, format!("Remote worker {addr} error: {message}"));
             if let Some(mut rep) = report {
-                rep.context.merge_missing(&goose_ir::ErrorContext {
+                rep.context.merge_missing(&goose_common::ErrorContext {
                     worker_id: Some(addr.to_owned()),
                     ..Default::default()
                 });
                 rep.enforce_bounds();
                 err = err.with_report(*rep);
             } else {
-                err = err.with_context(goose_ir::ErrorContext {
+                err = err.with_context(goose_common::ErrorContext {
                     worker_id: Some(addr.to_owned()),
                     ..Default::default()
                 });
@@ -872,7 +872,7 @@ fn send_rpc_typed_timed_in_pool(
     let result = send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope, receive_pool);
     if result.is_err() && goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
         exn::bail!(DistributedError::new(
-            goose_ir::ErrorCode::Cancelled,
+            goose_common::ErrorCode::Cancelled,
             "Query deadline expired"
         ));
     }
@@ -949,7 +949,7 @@ fn send_scoped_rpc_typed_timed(
     let timeout = goose_vector::QueryDeadline::current().cap(timeout);
     if timeout.is_zero() {
         exn::bail!(DistributedError::new(
-            goose_ir::ErrorCode::Cancelled,
+            goose_common::ErrorCode::Cancelled,
             "Query deadline expired"
         ));
     }

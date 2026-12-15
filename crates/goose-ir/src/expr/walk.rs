@@ -14,11 +14,12 @@
 
 use std::collections::HashSet;
 
+use goose_types::ColumnId;
+use goose_types::ColumnKey;
+use goose_types::Schema;
+
 use crate::expr::Expr;
 use crate::expr::ScalarFunc;
-use crate::types::ColumnId;
-use crate::types::ColumnKey;
-use crate::types::Schema;
 
 /// Store plans and expressions at their own sizes while preserving worklist order.
 #[derive(Default)]

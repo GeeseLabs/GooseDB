@@ -15,15 +15,15 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
-use goose_ir::DataType;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::TableScanSpec;
 use goose_ir::col_ref;
-use goose_ir::next_column_id;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
+use goose_value::ScalarValue;
 
 use super::SchemaProvider;
 use super::SqlBinder;
@@ -125,7 +125,7 @@ impl SqlBinder<'_> {
                 let (unit, quantity) = self
                     .lower_interval(interval, &scope, &SelectAliases::new())?
                     .into_parts()?;
-                if goose_ir::types::TemporalUnit::parse(&unit).is_none() {
+                if goose_types::temporal::TemporalUnit::parse(&unit).is_none() {
                     exn::bail!(SqlError::invalid_sql("Unsupported range interval unit"));
                 }
                 let quantity = goose_function::type_check(quantity, &Schema::empty())
@@ -868,9 +868,9 @@ fn extract_table_fn_int_arg(
                         error.kind(),
                         std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
                     ) {
-                        goose_ir::ErrorCode::Overflow
+                        goose_common::ErrorCode::Overflow
                     } else {
-                        goose_ir::ErrorCode::InvalidSql
+                        goose_common::ErrorCode::InvalidSql
                     };
                     SqlError::new(code, message).into()
                 });

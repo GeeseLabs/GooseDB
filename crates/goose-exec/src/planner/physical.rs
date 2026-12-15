@@ -30,7 +30,7 @@ pub enum PhysicalPlan {
         outer_on: Option<Expr>,
         input: Box<Self>,
         exprs: Vec<Expr>,
-        fields: Vec<goose_ir::Field>,
+        fields: Vec<goose_types::Field>,
     },
     Expand {
         input: Box<Self>,

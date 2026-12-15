@@ -14,11 +14,11 @@
 
 //! Active-lane-aware calendar and timestamp scalar functions.
 
-use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_ir::civil_from_days;
-use goose_ir::types::TemporalUnit;
-use goose_ir::types::days_from_civil_wide;
+use goose_types::DataType;
+use goose_types::temporal::TemporalUnit;
+use goose_types::temporal::civil_from_days;
+use goose_types::temporal::days_from_civil_wide;
 use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteType;
@@ -517,9 +517,9 @@ pub(crate) fn eval_bucket(
             return Ok(Vector::new_null(out.clone(), len));
         };
         let value = if *out == DataType::Date32 {
-            goose_ir::ScalarValue::Date32(day_of(bucket)?)
+            goose_value::ScalarValue::Date32(day_of(bucket)?)
         } else {
-            goose_ir::ScalarValue::TimestampMicros(timestamp(bucket)?.0)
+            goose_value::ScalarValue::TimestampMicros(timestamp(bucket)?.0)
         };
         return Vector::new_constant(value, len)
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
@@ -665,7 +665,7 @@ pub fn eval_strftime(
             return Ok(Vector::new_null(out.clone(), len));
         };
         format::format_into(value, format, &mut scratch)?;
-        return Vector::new_constant(goose_ir::ScalarValue::Utf8(scratch), len)
+        return Vector::new_constant(goose_value::ScalarValue::Utf8(scratch), len)
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .map_err(FunctionError::from_vector);
     }
@@ -793,7 +793,7 @@ pub fn eval_from_unixtime(
         DataType::Float64 => convert!(Float64Type, |value| float_unix_micros(value.0)),
         DataType::Decimal(_, scale) => convert!(goose_vector::Decimal128Type, |value| {
             let micros =
-                goose_ir::decimal::rescale(value.0, scale, 6).map_err(FunctionError::from_ir)?;
+                goose_types::decimal::rescale(value.0, scale, 6).map_err(FunctionError::from_ir)?;
             timestamp(micros)
         }),
         _ => exn::bail!(FunctionError::type_mismatch(
@@ -827,7 +827,7 @@ pub fn eval_try_strptime(
 
 /// Parses an ISO date or timestamp literal in UTC.
 pub fn parse_timestamp_literal(text: &str) -> Option<i64> {
-    goose_ir::types::parse_iso_timestamp_micros(text).ok()
+    goose_types::temporal::parse_iso_timestamp_micros(text).ok()
 }
 
 #[cfg(test)]

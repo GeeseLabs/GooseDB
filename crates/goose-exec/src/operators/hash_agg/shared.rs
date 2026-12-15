@@ -33,11 +33,11 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::hash::TableMap;
-use goose_ir::hash::TableSet;
+use goose_common::hash::TableMap;
+use goose_common::hash::TableSet;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::BinaryView;
 use goose_vector::ColumnBuilder;
 use goose_vector::FlatVector;
@@ -262,7 +262,7 @@ mod tests {
         )]);
         let mut stage = DriverRadixStage::new(saved, 0, &[DataType::Int64], &[], false, 2);
         let data = (0..256)
-            .map(goose_ir::ScalarValue::Int64)
+            .map(goose_value::ScalarValue::Int64)
             .collect::<Vec<_>>();
         let keys = Arc::new(Vector::from_scalars(&DataType::Int64, &data).unwrap());
         stage.hash_buf.resize(keys.len(), 0);

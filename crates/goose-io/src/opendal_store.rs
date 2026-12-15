@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use opendal::Execute;
 use opendal::Executor;
 use opendal::HttpTransporter;
@@ -110,7 +110,7 @@ fn service_detail(text: &str) -> String {
     } else {
         text.to_owned()
     };
-    goose_ir::error::truncate_utf8(&redact_storage_error(detail.trim()), 1024)
+    goose_common::error::truncate_utf8(&redact_storage_error(detail.trim()), 1024)
 }
 
 // Never display a partial body. A cut through URI userinfo can lose the '@'
@@ -324,7 +324,7 @@ pub(crate) async fn send_admitted<
             };
             drop(permit);
             let jitter = u64::from(
-                goose_ir::GlobalContext::current()
+                goose_common::GlobalContext::current()
                     .now_system_time()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -409,7 +409,7 @@ fn finish_version_hash(
     if etag.is_none() && version.is_none() && mtime.is_none() {
         return None;
     }
-    let mut hasher = goose_ir::hash::Xxh3_64::new();
+    let mut hasher = goose_common::hash::Xxh3_64::new();
     hasher.update(&content_len.to_le_bytes());
     for (tag, val) in [
         (b"etag:" as &[u8], etag),
@@ -576,7 +576,7 @@ impl OpenDalObjectStore {
         crate::io_scheduler::acquire_transfer(
             &self.queue,
             &self.slots,
-            &goose_ir::TenantTag::current(),
+            &goose_common::TenantTag::current(),
             bytes,
             io_deadline(),
         )
@@ -945,7 +945,7 @@ impl OpenDalObjectStore {
         let mut permit = crate::io_scheduler::acquire_wire(
             &self.queue,
             &self.slots,
-            &goose_ir::TenantTag::current(),
+            &goose_common::TenantTag::current(),
             bytes,
             crate::io_scheduler::inherited_read(&self.queue).as_deref(),
             &limits,

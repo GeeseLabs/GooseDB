@@ -20,7 +20,10 @@ mod preagg;
 mod probe;
 
 fn enabled(name: &str) -> bool {
-    goose_ir::GlobalContext::global().env_var(name).as_deref() == Some("1")
+    goose_common::GlobalContext::global()
+        .env_var(name)
+        .as_deref()
+        == Some("1")
 }
 
 fn smoke() -> bool {

@@ -63,7 +63,7 @@ use spill::Record;
 use stream::*;
 
 fn soft_hot_limit_cap() -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map(|bytes| (bytes / 8).clamp(64 << 20, 1024 << 20))
         .unwrap_or(256 << 20)
@@ -134,7 +134,7 @@ impl WorkerInbox {
             .pipeline_tickets;
         let std::collections::hash_map::Entry::Vacant(entry) = tickets.entry(stage) else {
             return Err(DistributedError::new(
-                goose_ir::ErrorCode::CasConflict,
+                goose_common::ErrorCode::CasConflict,
                 "Stage already reserved",
             ));
         };
@@ -619,7 +619,7 @@ impl WorkerInbox {
                                 .pool
                                 .as_ref()
                                 .map_or(logical, |pool| logical.min(pool.available_bytes()));
-                            let now_ns = goose_ir::GlobalContext::current().monotonic_ns();
+                            let now_ns = goose_common::GlobalContext::current().monotonic_ns();
                             let deadline_ns = queue.capacity_deadline(available, now_ns);
                             stalled = now_ns >= deadline_ns;
                             capacity_deadline = Some(deadline_ns);
@@ -1040,7 +1040,7 @@ fn soft_hot_limit_scales_with_memory_capacity() {
         (None, 256 << 20),
     ];
     for &(capacity, cap) in cases {
-        let _guard = goose_ir::GlobalContext::isolated()
+        let _guard = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(capacity)
             .build()
             .enter();

@@ -18,13 +18,14 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
-use crate::ColumnKey;
-use crate::error::IrError;
+use goose_common::error::IrError;
+use goose_types::ColumnKey;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+
 use crate::expr::Expr;
-use crate::types::DataType;
-use crate::types::Field;
-use crate::types::ScalarValue;
-use crate::types::Schema;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum SinkFormat {
@@ -1176,14 +1177,14 @@ impl LogicalPlan {
         });
     }
 
-    /// Collect authoritative [`crate::types::ColumnKey`] references to a given enclosing query,
+    /// Collect authoritative [`goose_types::ColumnKey`] references to a given enclosing query,
     /// resolving unbound outer references against `schema`.
     #[stacksafe::stacksafe]
     pub fn outer_reference_keys_in(
         &self,
         depth: usize,
         schema: &Schema,
-        out: &mut std::collections::HashSet<crate::types::ColumnKey>,
+        out: &mut std::collections::HashSet<goose_types::ColumnKey>,
     ) {
         self.any_expr(&mut |e| {
             match e {
@@ -1197,7 +1198,7 @@ impl LogicalPlan {
                     let key = schema
                         .resolve_column(*id, qualifier.as_deref(), name)
                         .map_or_else(
-                            || crate::types::ColumnKey::from_column(*id, name),
+                            || goose_types::ColumnKey::from_column(*id, name),
                             |idx| schema.field(idx).key(),
                         );
                     out.insert(key);
@@ -1213,20 +1214,20 @@ impl LogicalPlan {
         });
     }
 
-    /// Collect authoritative [`crate::types::ColumnKey`] references to a given enclosing query,
+    /// Collect authoritative [`goose_types::ColumnKey`] references to a given enclosing query,
     /// respecting nested lexical scopes.
     #[stacksafe::stacksafe]
     pub fn outer_reference_keys(
         &self,
         depth: usize,
-        out: &mut std::collections::HashSet<crate::types::ColumnKey>,
+        out: &mut std::collections::HashSet<goose_types::ColumnKey>,
     ) {
         self.any_expr(&mut |e| {
             match e {
                 Expr::OuterColumn {
                     id, name, depth: d, ..
                 } if *d == depth => {
-                    out.insert(crate::types::ColumnKey::from_column(*id, name));
+                    out.insert(goose_types::ColumnKey::from_column(*id, name));
                 }
                 Expr::ScalarSubquery(p)
                 | Expr::Exists { subquery: p, .. }

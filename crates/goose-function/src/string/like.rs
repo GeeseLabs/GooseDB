@@ -16,8 +16,8 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::ConcreteVector;
 use goose_vector::DictionaryVector;
@@ -750,8 +750,8 @@ impl LiteralLikeMatcher<'_> {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_value::ScalarValue;
     use goose_vector::StringViewBuilder;
 
     use super::*;
@@ -949,8 +949,8 @@ mod tests {
 
     #[test]
     fn bulk_literal_like_handles_gaps_inline_slabs_reordering_and_nulls() {
-        use goose_ir::DataType;
-        use goose_ir::ScalarValue;
+        use goose_types::DataType;
+        use goose_value::ScalarValue;
         use goose_vector::AlignedBuffer;
         use goose_vector::Bitmap;
         use goose_vector::StringBuffer;

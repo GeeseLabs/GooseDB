@@ -12,25 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod decimal;
 mod ops;
 mod walk;
 
 use std::hash::Hash;
 use std::hash::Hasher;
 
+use goose_common::IrError;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::temporal::TemporalUnit;
+use goose_value::ScalarValue;
 pub use ops::*;
 use stacksafe::stacksafe;
 pub(crate) use walk::DropWorklist;
 pub(crate) use walk::expr_children;
 pub(crate) use walk::impl_expr_walk;
-
-use crate::IrError;
-use crate::types::ColumnId;
-use crate::types::DataType;
-use crate::types::Field;
-use crate::types::ScalarValue;
-use crate::types::Schema;
-use crate::types::TemporalUnit;
 
 #[derive(Debug)]
 pub enum Expr {
@@ -363,8 +363,8 @@ impl Expr {
     /// Literal object-member reads from the root outward. Only the final read may
     /// request text: formatting and reparsing an intermediate string is observable.
     pub fn exact_variant_path(&self) -> Option<(&Expr, Vec<String>, bool)> {
-        use crate::variant::PathSegment;
-        use crate::variant::VariantPath;
+        use goose_variant::PathSegment;
+        use goose_variant::VariantPath;
         let mut fields = Vec::new();
         let mut node = self;
         let mut text = false;
@@ -511,7 +511,7 @@ impl Expr {
                     (a == DataType::Boolean || untyped_null(left))
                         && (b == DataType::Boolean || untyped_null(right))
                 } else {
-                    let native = crate::decimal::arithmetic_type(&a, *op, &b);
+                    let native = crate::expr::decimal::arithmetic_type(&a, *op, &b);
                     let output_matches =
                         *data_type == DataType::Null || Some(data_type) == native.as_ref();
                     output_matches
@@ -525,7 +525,7 @@ impl Expr {
                                 )
                             ),
                             BinaryOp::IntDiv if matches!(native, Some(DataType::Decimal(..))) => {
-                                match (crate::decimal::parts(&a), &native, right.as_ref()) {
+                                match (goose_types::decimal::parts(&a), &native, right.as_ref()) {
                                     (
                                         Some((p @ 1..=38, sx)),
                                         Some(DataType::Decimal(q, s)),
@@ -534,16 +534,18 @@ impl Expr {
                                         // For a fixed divisor the largest input magnitude also
                                         // gives the largest output magnitude.
                                         let limit = 10_i128.pow(u32::from(p)) - 1;
-                                        crate::decimal::coefficient(v).is_some_and(|denominator| {
-                                            crate::decimal::fixed_arithmetic(
-                                                (limit, sx),
-                                                *op,
-                                                denominator,
-                                                *q,
-                                                *s,
-                                            )
-                                            .is_ok()
-                                        })
+                                        goose_value::decimal::coefficient(v).is_some_and(
+                                            |denominator| {
+                                                crate::expr::decimal::fixed_arithmetic(
+                                                    (limit, sx),
+                                                    *op,
+                                                    denominator,
+                                                    *q,
+                                                    *s,
+                                                )
+                                                .is_ok()
+                                            },
+                                        )
                                     }
                                     _ => false,
                                 }
@@ -632,7 +634,7 @@ impl Expr {
                         ScalarFunc::JsonExtractScalar,
                         [value, Self::Literal(ScalarValue::Utf8(path))],
                     ) if ty(value) == DataType::Variant => {
-                        crate::VariantPath::parse_strict_json_path(path).is_ok()
+                        goose_variant::VariantPath::parse_strict_json_path(path).is_ok()
                     }
                     _ => false,
                 };
@@ -746,7 +748,7 @@ impl Expr {
                 if op.is_comparison() || op.is_logical() || op.is_distinct_comparison() {
                     Ok(DataType::Boolean)
                 } else {
-                    crate::decimal::arithmetic_type(&lt, *op, &rt).ok_or_else(|| {
+                    crate::expr::decimal::arithmetic_type(&lt, *op, &rt).ok_or_else(|| {
                         IrError::type_mismatch(format!(
                             "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
                         ))

@@ -15,7 +15,7 @@
 pub mod bloom;
 pub mod page_index;
 
-use goose_ir::Schema;
+use goose_types::Schema;
 use parquet::file::metadata::ParquetMetaData;
 
 /// Metadata shared by bloom and page-index pruning for a single file.

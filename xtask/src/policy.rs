@@ -76,28 +76,75 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "bytes",
             "crc32fast",
             "exn",
+            "goose-common",
             "goose-function",
             "goose-ir",
+            "goose-types",
+            "goose-value",
             "goose-vector",
             "lz4_flex",
             "rkyv",
             "zstd",
         ]),
-        "goose-ir" => Some(&["hashcrew", "stacksafe"]),
-        "goose-vector" => Some(&["goose-ir", "exn", "macroweave"]),
-        "goose-function" => Some(&["goose-ir", "goose-vector", "exn", "regex", "stacksafe"]),
-        "goose-optimizer" => Some(&["goose-function", "goose-ir", "goose-vector", "stacksafe"]),
-        "goose-sql" => Some(&[
+        "goose-common" => Some(&["hashcrew"]),
+        "goose-types" => Some(&["goose-common"]),
+        "goose-variant" => Some(&["goose-common", "goose-types", "stacksafe"]),
+        "goose-value" => Some(&["goose-common", "goose-types", "goose-variant"]),
+        "goose-ir" => Some(&[
+            "goose-common",
+            "goose-types",
+            "goose-value",
+            "goose-variant",
+            "stacksafe",
+        ]),
+        "goose-vector" => Some(&[
+            "goose-common",
+            "goose-ir",
+            "goose-types",
+            "goose-value",
+            "goose-variant",
+            "exn",
+            "macroweave",
+        ]),
+        "goose-function" => Some(&[
+            "goose-common",
+            "goose-ir",
+            "goose-types",
+            "goose-value",
+            "goose-variant",
+            "goose-vector",
+            "exn",
+            "regex",
+            "stacksafe",
+        ]),
+        "goose-optimizer" => Some(&[
+            "goose-common",
             "goose-function",
             "goose-ir",
+            "goose-types",
+            "goose-value",
+            "goose-variant",
+            "goose-vector",
+            "stacksafe",
+        ]),
+        "goose-sql" => Some(&[
+            "goose-common",
+            "goose-function",
+            "goose-ir",
+            "goose-types",
+            "goose-value",
             "exn",
             "nom",
             "nom-rule",
             "stacksafe",
         ]),
         "goose-exec" => Some(&[
+            "goose-common",
             "goose-function",
             "goose-ir",
+            "goose-types",
+            "goose-value",
+            "goose-variant",
             "goose-vector",
             "crossbeam-deque",
             "datasketches",
@@ -107,12 +154,16 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "stacksafe",
         ]),
         "goose-dataframe" => Some(&[
+            "goose-common",
             "goose-exec",
             "goose-function",
             "goose-io",
             "goose-ir",
             "goose-optimizer",
             "goose-sql",
+            "goose-types",
+            "goose-value",
+            "goose-variant",
             "goose-vector",
             "exn",
             "parking_lot",
@@ -121,12 +172,16 @@ fn dependencies(package: &Package) -> Result<(), String> {
         "goose-control" => Some(&[
             "asyncband",
             "blake3",
+            "goose-common",
             "goose-dataframe",
             "goose-exec",
             "goose-io",
             "goose-ir",
             "goose-optimizer",
             "goose-sql",
+            "goose-types",
+            "goose-value",
+            "goose-variant",
             "goose-vector",
             "bytes",
             "exn",
@@ -152,7 +207,15 @@ fn dependencies(package: &Package) -> Result<(), String> {
 
     if matches!(
         package.name.as_str(),
-        "goose-ir" | "goose-vector" | "goose-function" | "goose-optimizer" | "goose-exec"
+        "goose-common"
+            | "goose-types"
+            | "goose-variant"
+            | "goose-value"
+            | "goose-ir"
+            | "goose-vector"
+            | "goose-function"
+            | "goose-optimizer"
+            | "goose-exec"
     ) {
         for forbidden in [
             "goose-io",
@@ -298,7 +361,7 @@ pub fn check() -> Result<(), String> {
 }
 
 const HOST_BOUNDARIES: &[&str] = &[
-    "crates/goose-ir/src/global.rs",
+    "crates/goose-common/src/global.rs",
     "crates/goose-dataframe/build.rs",
 ];
 
@@ -310,6 +373,10 @@ const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
 ];
 
 const LIBRARIES: &[&str] = &[
+    "goose-common",
+    "goose-types",
+    "goose-variant",
+    "goose-value",
     "goose-ir",
     "goose-vector",
     "goose-function",
@@ -324,11 +391,15 @@ const LIBRARIES: &[&str] = &[
 ];
 
 /// Foundation crates without a `parking_lot` dependency, which keep `std::sync` locks.
-const STD_LOCKS: &[&str] = &["goose-ir", "goose-vector"];
+const STD_LOCKS: &[&str] = &["goose-common", "goose-ir", "goose-vector"];
 
 /// Core engine and storage crates that must remain CPU-architecture-agnostic so
 /// the compiler chooses instruction scheduling and vectorization uniformly.
 const PORTABLE_CORE: &[&str] = &[
+    "goose-common",
+    "goose-types",
+    "goose-variant",
+    "goose-value",
     "goose-ir",
     "goose-vector",
     "goose-function",
@@ -820,9 +891,9 @@ impl Unmanaged {
 /// Files that implement a host service for everything else. They read the host
 /// directly and are exempt from the unmanaged clock, entropy and spawn checks.
 const RUNTIME_ADAPTERS: &[&str] = &[
-    "crates/goose-ir/src/global.rs",
-    "crates/goose-ir/src/global/",
-    "crates/goose-ir/src/runtime/",
+    "crates/goose-common/src/global.rs",
+    "crates/goose-common/src/global/",
+    "crates/goose-common/src/runtime/",
 ];
 
 /// Shipping crates whose production sources must route time, randomness and
@@ -2048,7 +2119,7 @@ mod tests {
                 assert!(check_source(path, source).is_err(), "{path}: {source}");
             }
             for path in [
-                "crates/goose-ir/src/global.rs",
+                "crates/goose-common/src/global.rs",
                 "crates/goose-vector/src/scan_budget.rs",
                 "crates/goose-io/tests/it/main.rs",
                 "crates/goose-io/examples/tpchgen.rs",
@@ -2225,9 +2296,9 @@ mod tests {
                 assert!(error.starts_with(&format!("{path}:1: ")), "{error}");
             }
             for path in [
-                "crates/goose-ir/src/global.rs",
-                "crates/goose-ir/src/global/cpu_clock.rs",
-                "crates/goose-ir/src/runtime/sim.rs",
+                "crates/goose-common/src/global.rs",
+                "crates/goose-common/src/global/cpu_clock.rs",
+                "crates/goose-common/src/runtime/sim.rs",
                 "crates/goose-exec/tests/a.rs",
                 "crates/goose-bench/src/lib.rs",
                 "crates/goose-test-utils/src/fixtures.rs",
@@ -2620,8 +2691,8 @@ mod tests {
             assert!(!counts_unmanaged(path, true), "{path}");
         }
         for path in [
-            "crates/goose-ir/src/runtime/sim.rs",
-            "crates/goose-ir/src/global.rs",
+            "crates/goose-common/src/runtime/sim.rs",
+            "crates/goose-common/src/global.rs",
             "crates/goose-exec/tests/a.rs",
             "crates/goose-bench/src/lib.rs",
             "xtask/src/policy.rs",

@@ -14,14 +14,14 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::Vector;
@@ -137,7 +137,7 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     let denied = restricted
         .plan_morsels(None, &[], 1024)
         .expect_err("manifest outside the allowed root");
-    assert_eq!(denied.code, goose_ir::ErrorCode::AccessDenied);
+    assert_eq!(denied.code, goose_common::ErrorCode::AccessDenied);
     assert!(
         denied.to_string().contains("outside the configured roots"),
         "{denied}"
@@ -351,7 +351,7 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
 
 #[test]
 fn legacy_calendar_year_partition_bound_does_not_falsely_prune_manifest() {
-    use goose_ir::days_from_civil;
+    use goose_types::temporal::days_from_civil;
 
     use crate::iceberg::manifest::ManifestListEntry;
     use crate::iceberg::manifest::PartitionFieldSummary;

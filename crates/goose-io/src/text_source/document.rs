@@ -154,7 +154,7 @@ impl<R: BufRead> DocumentRecords<R> {
             {
                 if n > limit {
                     exn::bail!(IoError::new(
-                        goose_ir::ErrorCode::MemoryLimitExceeded,
+                        goose_common::ErrorCode::MemoryLimitExceeded,
                         format!("JSON object exceeds the {limit}-byte scan window")
                     ));
                 }
@@ -179,7 +179,7 @@ impl<R: BufRead> DocumentRecords<R> {
                 .min(limit.saturating_add(1));
             if self.pending.len() >= target {
                 exn::bail!(IoError::new(
-                    goose_ir::ErrorCode::MemoryLimitExceeded,
+                    goose_common::ErrorCode::MemoryLimitExceeded,
                     format!("JSON object exceeds the {limit}-byte scan window")
                 ));
             }
@@ -283,7 +283,7 @@ impl<R: BufRead> DocumentRecords<R> {
             let n = end.map_or(buf.len(), |i| i + 1);
             if out.len().saturating_add(n) > limit {
                 exn::bail!(IoError::new(
-                    goose_ir::ErrorCode::MemoryLimitExceeded,
+                    goose_common::ErrorCode::MemoryLimitExceeded,
                     format!("JSON object exceeds the {limit}-byte scan window")
                 ));
             }

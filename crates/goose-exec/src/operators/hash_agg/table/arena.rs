@@ -34,7 +34,7 @@ pub(in super::super) struct StringArena {
     // out-of-line keys can point directly into the original buffers.
     adopt_after: Option<usize>,
     retained_input_bytes: usize,
-    slab_index: goose_ir::hash::TableMap<(usize, usize), u32>,
+    slab_index: goose_common::hash::TableMap<(usize, usize), u32>,
     indexed: usize,
     active_batch: Option<(Arc<Vec<StringBuffer>>, u32)>,
 }

@@ -14,7 +14,7 @@
 
 //! Per-group sets use the input type’s native representation. Partial cardinalities must never be
 //! added across workers, so DISTINCT runs after the ordinary grouping exchange.
-use goose_ir::hash::TableSet;
+use goose_common::hash::TableSet;
 
 use super::*;
 
@@ -170,7 +170,7 @@ impl StringGroups {
         self.insert(
             group,
             value,
-            (goose_ir::hash::hash_bytes(value) as u32).max(1),
+            (goose_common::hash::hash_bytes(value) as u32).max(1),
         );
     }
 
@@ -409,7 +409,7 @@ pub(super) enum DistinctCounts {
     I64(IntegerGroups<i64>),
     Utf8(Box<StringGroups>),
     Binary(HashGroups<Box<[u8]>>),
-    Variant(HashGroups<goose_ir::VariantValue>),
+    Variant(HashGroups<goose_variant::VariantValue>),
     Bool(Vec<u8>),
     Decimal(HashGroups<i128>),
 }

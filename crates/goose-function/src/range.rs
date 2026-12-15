@@ -15,10 +15,10 @@
 //! Propagate column ranges through typed expressions using registered operators.
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::DataRange;
 use goose_vector::NullRange;
 use stacksafe::stacksafe;
@@ -234,15 +234,15 @@ fn covers_integer_interval(range: &DataRange, list: &[Expr]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
     use goose_ir::ScalarFunc;
-    use goose_ir::ScalarValue;
     use goose_ir::cast;
     use goose_ir::col;
     use goose_ir::lit;
     use goose_ir::scalar_fn;
     use goose_ir::try_cast;
     use goose_ir::unary;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
 
     use super::*;
 

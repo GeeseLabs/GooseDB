@@ -83,7 +83,7 @@ When a session call returns `-1`, `goose_session_last_error_json(session)` seria
 | JSON Field | Type | Description |
 | --- | --- | --- |
 | `error` | `string` | Top-level human-readable diagnostic message (with sensitive URI tokens redacted). |
-| `error_code` | `string` | Stable snake_case `goose_ir::ErrorCode` identifier (for example `"division_by_zero"`, `"invalid_sql"`, `"memory_limit_exceeded"`). |
+| `error_code` | `string` | Stable snake_case `goose_common::ErrorCode` identifier (for example `"division_by_zero"`, `"invalid_sql"`, `"memory_limit_exceeded"`). |
 | `category` | `string` | High-level error classification derived from `error_code`. |
 | `retryable` | `boolean` | `true` only when retrying the same operation can succeed without modifying the query or inputs. |
 | `context` | `object` (optional) | Execution origin metadata (`query_id`, `stage_id`, `attempt`, `worker_id`, `operator`) when available. |

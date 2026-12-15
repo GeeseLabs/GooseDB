@@ -16,10 +16,11 @@ use std::collections::HashSet;
 
 use goose_dataframe::SessionContext;
 use goose_ir::AggFunc;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+use goose_value::VariantBuilderExt;
 
 use super::eval_expr;
 use crate::TestUtilError;
@@ -150,7 +151,7 @@ pub(super) fn eval_oracle_agg(
         }
         AggFunc::ArrayAgg if vals.is_empty() => Ok(ScalarValue::Null(out_dt)),
         AggFunc::ArrayAgg => {
-            let mut result = goose_ir::VariantBuilder::new();
+            let mut result = goose_variant::VariantBuilder::new();
             result.begin_array();
             for val in vals {
                 result.add_scalar(&val).unwrap();
@@ -228,7 +229,7 @@ pub(super) fn eval_oracle_agg(
                             Err(TestUtilError::type_mismatch("Expected decimal"))
                         }
                     })?;
-                    goose_ir::decimal::checked(sum, p, s).map_err(TestUtilError::from_ir)
+                    goose_value::decimal::checked(sum, p, s).map_err(TestUtilError::from_ir)
                 }
                 DataType::UInt64 => {
                     let sum = vals.iter().try_fold(0u64, |sum, value| {

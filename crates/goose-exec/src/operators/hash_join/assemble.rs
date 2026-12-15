@@ -15,9 +15,9 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;

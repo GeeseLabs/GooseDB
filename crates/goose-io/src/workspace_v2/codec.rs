@@ -15,7 +15,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de;

@@ -21,13 +21,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
+use goose_common::hash::TableSet;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::hash::TableSet;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_types::types::canonical_f32_bits;
+use goose_types::types::canonical_f64_bits;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
@@ -83,7 +83,7 @@ pub(super) enum EqKeyValue<'a> {
     Utf8(Cow<'a, str>),
     Binary(Cow<'a, [u8]>),
     Integer(i128),
-    Variant(goose_ir::VariantValue),
+    Variant(goose_variant::VariantValue),
 }
 
 impl PartialEq for EqKeyValue<'_> {
@@ -160,7 +160,9 @@ impl<'a> EqKeyValue<'a> {
 
     pub(super) fn from_scalar(sv: &ScalarValue) -> Self {
         match sv {
-            ScalarValue::Decimal128(v, _, s) => Self::Decimal(goose_ir::decimal::normalize(*v, *s)),
+            ScalarValue::Decimal128(v, _, s) => {
+                Self::Decimal(goose_types::decimal::normalize(*v, *s))
+            }
             ScalarValue::Null(_) => Self::Null,
             ScalarValue::Boolean(b) => Self::Bool(*b),
             ScalarValue::Int32(v) | ScalarValue::Date32(v) => Self::Int32(*v),
@@ -500,7 +502,7 @@ pub(super) fn bind_equality_deletes(
                 let (historical, dt) = source.resolve_iceberg_field_by_id(eq_id)?;
                 let new_idx = scan_schema.len();
                 scan_indices.insert(eq_id, new_idx);
-                scan_schema.fields.push(goose_ir::Field::new(
+                scan_schema.fields.push(goose_types::Field::new(
                     format!("_iceberg_dropped_{eq_id}"),
                     dt,
                     true,

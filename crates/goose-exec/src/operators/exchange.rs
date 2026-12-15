@@ -17,13 +17,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Partitioning;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -41,7 +41,7 @@ use crate::spill_arbiter::CheckCancelled;
 // lowering. The retained program replaces this temporary high-water estimate.
 fn matcher_workspace(exprs: &[Expr]) -> usize {
     let mut bytes = 0usize;
-    let mut patterns = goose_ir::hash::TableSet::default();
+    let mut patterns = goose_common::hash::TableSet::default();
     for expr in exprs {
         expr.any_expr(&mut |node| {
             match node {
@@ -761,18 +761,18 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
     #[test]
     fn borrowed_keys_admit_literals_in_evaluation_order() {
+        use goose_common::ErrorCode;
         use goose_ir::BinaryOp;
-        use goose_ir::ErrorCode;
         use goose_ir::ScalarFunc;
         use goose_ir::lit;
 
@@ -960,7 +960,7 @@ mod tests {
                     ))
                 })
                 .unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+            assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
             assert_eq!(calls, 1);
             assert_eq!(err.message, "sink refused shard");
             drop(compiled);
@@ -991,7 +991,7 @@ mod tests {
                 |_, _| panic!("cancel before finishing the first bucket"),
             )
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+        assert_eq!(err.code, goose_common::ErrorCode::Cancelled);
         assert_eq!(checks.get(), 5);
         drop(compiled);
         assert_eq!(pool.reserved_bytes(), 0);
@@ -1017,7 +1017,7 @@ mod tests {
         let err = compiled
             .partition_batch_compiled(batch, 4, &Default::default(), &|| Ok(()))
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
         drop(compiled);
         assert_eq!(pool.reserved_bytes(), 0);
 
@@ -1082,7 +1082,7 @@ mod tests {
         ] {
             assert_eq!(
                 result.unwrap_err().code,
-                goose_ir::ErrorCode::MemoryLimitExceeded
+                goose_common::ErrorCode::MemoryLimitExceeded
             );
         }
         drop(scope);
@@ -1131,7 +1131,7 @@ mod tests {
         let err = tiny_exchange
             .partition_batch_compiled(batch, 4, &Default::default(), &|| Ok(()))
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
         assert_eq!(tiny_pool.reserved_bytes(), 0);
 
         // Plain expressions without matchers fall back uncached under spill pressure, then
@@ -1267,7 +1267,7 @@ mod tests {
                 |_, _| Ok(()),
             )
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
         assert!(oversize_pool.peak_bytes() <= 1 << 20);
         drop(oversize_exchange);
         assert_eq!(oversize_pool.reserved_bytes(), 0);
@@ -1344,7 +1344,7 @@ mod tests {
             .and(binary(lit(8_i64), BinaryOp::IntDiv, col("d")).gt(lit(0_i64)))
             .alias("a");
         let expected = super::eval_filter(&pred, &batch).unwrap_err();
-        assert_eq!(expected.code, goose_ir::ErrorCode::DivisionByZero);
+        assert_eq!(expected.code, goose_common::ErrorCode::DivisionByZero);
         let actual = super::PreparedFilter::default()
             .eval(&pred, &batch)
             .unwrap_err();

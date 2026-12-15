@@ -14,7 +14,7 @@
 
 //! MIN and MAX over string, binary and variant values.
 
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 
 pub(in crate::operators::hash_agg) struct ViewExtrema {

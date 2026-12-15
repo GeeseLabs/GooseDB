@@ -20,10 +20,10 @@ use std::time::UNIX_EPOCH;
 use goose_exec::ExecutionProfile;
 use goose_exec::ExecutionProfileNode;
 use goose_exec::MetricsSnapshot;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::format_date32;
 use goose_optimizer::RuleTraceEntry;
+use goose_types::Schema;
+use goose_types::temporal::format_date32;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -223,10 +223,10 @@ pub struct QueryRecord {
 }
 
 pub(crate) fn default_tenant_id() -> String {
-    goose_ir::tenant::DEFAULT_TENANT_ID.into()
+    goose_common::tenant::DEFAULT_TENANT_ID.into()
 }
 pub(crate) fn default_tenant_weight() -> u32 {
-    goose_ir::tenant::DEFAULT_TENANT_WEIGHT
+    goose_common::tenant::DEFAULT_TENANT_WEIGHT
 }
 
 pub struct QueryHistory {
@@ -288,7 +288,7 @@ impl QueryHistory {
 }
 
 pub fn now_epoch_ms() -> u64 {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .now_system_time()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -509,7 +509,9 @@ pub fn scalar_to_json(val: &ScalarValue) -> Value {
             serde_json::from_str(&json).unwrap_or(Value::String(json))
         }
         ScalarValue::Date32(days) => Value::String(format_date32(*days)),
-        ScalarValue::TimestampMicros(us) => Value::String(goose_ir::format_timestamp_micros(*us)),
+        ScalarValue::TimestampMicros(us) => {
+            Value::String(goose_types::temporal::format_timestamp_micros(*us))
+        }
     }
 }
 

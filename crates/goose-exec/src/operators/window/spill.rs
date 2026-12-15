@@ -25,11 +25,11 @@ mod tests;
 
 use std::sync::atomic::AtomicBool;
 
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
+use goose_common::ErrorCode;
+use goose_common::hash::TableSet;
 use goose_ir::SortExpr;
-use goose_ir::hash::TableSet;
+use goose_types::DataType;
+use goose_types::Field;
 use goose_vector::MutableBuffer;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;

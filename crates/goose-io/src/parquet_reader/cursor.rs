@@ -27,8 +27,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::MorselBatchCursor;
 use goose_vector::MorselPoll;
 use goose_vector::RowVector;

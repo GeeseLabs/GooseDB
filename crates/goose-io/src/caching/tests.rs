@@ -359,7 +359,7 @@ async fn oversized_remote_prefetch_reuses_hits_and_leaves_misses_unadmitted() {
 
 #[tokio::test]
 async fn off_owner_scan_reads_owner_hits_without_filling_cold_blocks() {
-    let context = goose_ir::GlobalContext::isolated().build();
+    let context = goose_common::GlobalContext::isolated().build();
     let _global = context.enter();
     let dir = std::env::temp_dir().join(crate::new_run_id());
     let inner = Arc::new(ProbeStore::new(true));
@@ -813,7 +813,7 @@ fn test_cache_settings() -> CacheSettings {
 
 #[tokio::test]
 async fn warm_cache_bypasses_busy_origin_and_missing_blocks_obey_host_admission() {
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let io = Arc::new(crate::IoGlobalContext::default().with_io_concurrency(1));
     host.set_extension(io.clone());
     let _host = host.enter();
@@ -1125,7 +1125,7 @@ async fn cache_unversioned_and_transport_head_reads_leave_tiers_unopened() {
 
 #[tokio::test]
 async fn opendal_mutations_invalidate_the_installed_cache_lease() {
-    let context = goose_ir::GlobalContext::isolated().build();
+    let context = goose_common::GlobalContext::isolated().build();
     let _global = context.enter();
     let dir = std::env::temp_dir().join(crate::new_run_id());
     let cache_dir = dir.join("cache");

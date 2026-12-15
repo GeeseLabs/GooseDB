@@ -541,7 +541,7 @@ struct CompactedIngestCtx<'a> {
     base_prefix: Option<&'a str>,
     next_snap: i64,
     commit_id: &'a str,
-    ir_schema: &'a goose_ir::Schema,
+    ir_schema: &'a goose_types::Schema,
     active_schema: &'a IcebergSchema,
 }
 

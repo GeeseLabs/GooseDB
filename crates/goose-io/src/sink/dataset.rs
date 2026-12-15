@@ -19,8 +19,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
-use goose_ir::Schema;
+use goose_common::ErrorCode;
+use goose_types::Schema;
 
 use super::SinkCommitSummary;
 use super::SinkConfig;

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use reqsign_core::Context;
 use reqsign_core::Env;
 use reqsign_core::Error;

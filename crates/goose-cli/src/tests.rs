@@ -35,7 +35,7 @@ fn container_memory_envelope_reserves_process_headroom() {
 }
 #[test]
 fn automatic_query_limits_share_memory_across_server_slots() {
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(512 << 20))
         .build();
     let _host = host.enter();
@@ -515,7 +515,7 @@ max_local_scan = "48MiB"
     assert_eq!(file.pool.max_local_scan, Some(ByteSize(48 << 20)));
 
     // Verify strict precedence: CLI > Env > TOML > Default.
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(1_000_000_000))
         .env("GOOSE_SHUFFLE_INBOX_LIMIT", "1GiB")
         .env("GOOSE_HTTP_ADDR", "127.0.0.1:9090")
@@ -569,7 +569,7 @@ max_local_scan = "48MiB"
 
     // Multiple workers sharing a large cgroup cap shuffle retention at per-worker memory_limit.
     drop(_context);
-    let host_large_cgroup = goose_ir::GlobalContext::isolated()
+    let host_large_cgroup = goose_common::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(96usize << 30))
         .env("GOOSE_MEMORY_LIMIT", "12GiB")
         .build();
@@ -586,7 +586,7 @@ max_local_scan = "48MiB"
     drop(_large_cgroup_ctx);
 
     // Outside a cgroup, worker shuffle retention scales with the configured stage memory limit.
-    let host_no_cgroup = goose_ir::GlobalContext::isolated()
+    let host_no_cgroup = goose_common::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(None)
         .env("GOOSE_MEMORY_LIMIT", "512MiB")
         .build();
@@ -623,7 +623,7 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     file.auth.token_file = Some(std::path::PathBuf::from("/nonexistent/stale/goose-token"));
 
     // Baseline without higher-priority credentials still fails cleanly on the missing token file.
-    let host_empty = goose_ir::GlobalContext::isolated().build();
+    let host_empty = goose_common::GlobalContext::isolated().build();
     let _g = host_empty.enter();
     let Command::Serve(serve_bare) = Cli::try_parse_from(["goose", "serve"]).unwrap().command
     else {
@@ -647,7 +647,7 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     assert!(Cli::try_parse_from(["goose", "worker", "--token", "cli-secret"]).is_err());
 
     // GOOSE_TOKEN env beats stale config token_file for the server.
-    let host_env = goose_ir::GlobalContext::isolated()
+    let host_env = goose_common::GlobalContext::isolated()
         .env("GOOSE_TOKEN", "env-secret")
         .build();
     let _g_env = host_env.enter();
@@ -791,13 +791,13 @@ fn malformed_nr_open_text_is_ignored() {
 #[test]
 fn nr_open_ceiling_reads_through_the_host_boundary() {
     for (text, expected) in [("65536\n", Some(65_536)), ("garbage", None)] {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .host_file(super::NR_OPEN_PATH, text)
             .build();
         let _host = host.enter();
         assert_eq!(super::nr_open_ceiling(), expected, "{text:?}");
     }
-    let missing = goose_ir::GlobalContext::isolated().build();
+    let missing = goose_common::GlobalContext::isolated().build();
     let _missing = missing.enter();
     assert_eq!(super::nr_open_ceiling(), None);
 }
@@ -815,7 +815,7 @@ fn serve_read_only_resolves_from_flag_env_and_server_config() {
     let cfg: ServerConfigFile = toml::from_str("[server]\nread_only = true\n").unwrap();
     assert_eq!(cfg.server.read_only, Some(true));
 
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .env("GOOSE_READ_ONLY", "true")
         .build();
     let _guard = host.enter();
@@ -837,7 +837,7 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
         };
         crate::serve::resolve_serve_config(&args, &toml::from_str(config).unwrap())
     };
-    let host = goose_ir::GlobalContext::isolated().build();
+    let host = goose_common::GlobalContext::isolated().build();
     let _guard = host.enter();
     for flags in [
         ["--state-uri", "/tmp/state"],
@@ -856,7 +856,7 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
     );
     let file = "[server]\nstate_uri='s3://bucket/file'\nscratch_dir='tmp'\njob_store_tier='auto'";
     assert_eq!(resolve(&[], file).unwrap().job_store_tier, ObjectStore);
-    let env = goose_ir::GlobalContext::isolated()
+    let env = goose_common::GlobalContext::isolated()
         .env("GOOSE_STATE_URI", "s3://bucket/env")
         .env("GOOSE_JOB_STORE_TIER", "scratch")
         .build();

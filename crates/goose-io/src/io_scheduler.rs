@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use asyncband::semaphore::OwnedSemaphorePermit;
 use asyncband::semaphore::Semaphore;
-use goose_ir::TenantTag;
+use goose_common::TenantTag;
 pub use goose_vector::io_scheduler::WeightedIoLimiter;
 pub use goose_vector::io_scheduler::WeightedIoPermit;
 use parking_lot::Mutex;

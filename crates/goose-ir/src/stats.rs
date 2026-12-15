@@ -26,6 +26,7 @@ mod range_selectivity;
 pub use bounds::column_literal;
 pub use bounds::disjunction_arms;
 pub use bounds::scan_bounds;
+use goose_value::ScalarValue;
 pub use range_selectivity::estimate_filter_selectivity;
 pub use range_selectivity::merge_closed_ranges;
 use stacksafe::stacksafe;
@@ -33,7 +34,6 @@ use stacksafe::stacksafe;
 use crate::BinaryOp;
 use crate::Expr;
 use crate::ScalarFunc;
-use crate::ScalarValue;
 /// Logical table statistics exposed to the optimizer without binding `goose-ir`
 /// to storage or I/O implementations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -518,7 +518,7 @@ mod domain_tests {
         let like_expr = |pat: &str| Expr::ScalarFunction {
             func: ScalarFunc::Like,
             args: vec![crate::col("p_name"), crate::lit(pat)],
-            data_type: crate::DataType::Boolean,
+            data_type: goose_types::DataType::Boolean,
         };
         assert_eq!(estimate_predicate_selectivity(&like_expr("%green%")), 0.20);
         assert_eq!(estimate_predicate_selectivity(&like_expr("exact")), 0.05);
@@ -529,7 +529,7 @@ mod domain_tests {
             estimate_predicate_selectivity(&Expr::ScalarFunction {
                 func: ScalarFunc::Contains,
                 args: vec![crate::col("p_name"), crate::lit("green")],
-                data_type: crate::DataType::Boolean,
+                data_type: goose_types::DataType::Boolean,
             }),
             0.20
         );

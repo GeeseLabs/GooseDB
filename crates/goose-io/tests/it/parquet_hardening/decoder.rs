@@ -15,13 +15,13 @@
 use std::sync::Arc;
 
 use goose_io::*;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
-use goose_ir::parse_date32;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::temporal::parse_date32;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -1143,14 +1143,14 @@ fn parquet_unsupported_types_are_rejected_only_when_referenced() {
     assert_eq!(source.read_morsel(&empty[0], 32).unwrap()[0].num_rows, 1);
     for projection in [None, Some(&[1][..])] {
         let err = source.plan_morsels(projection, &[], 32).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
         assert!(err.message.contains("Bson"));
     }
     let filter = goose_ir::Expr::IsNull(Box::new(col("bad")));
     assert!(source.plan_morsels(Some(&[0]), &[filter], 32).is_err());
     let (overflow, _) = source.plan_morsels(Some(&[3]), &[], 32).unwrap();
     let err = source.read_morsel(&overflow[0], 32).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(err.code, goose_common::ErrorCode::Overflow);
 }
 
 #[test]

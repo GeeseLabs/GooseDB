@@ -308,9 +308,9 @@ mod maintenance_tests {
     use goose_io::iceberg::manifest::write_manifest_file;
     use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
     use goose_io::iceberg::writer::IcebergTableWriter;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;

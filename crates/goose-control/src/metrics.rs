@@ -464,7 +464,7 @@ mod tests {
         let control = ControlPlane::new(Default::default());
         control.execute_sql("SELECT 1", None).unwrap();
         for id in ["metric-a", "metric-b"] {
-            let _scope = goose_ir::TenantTag::new(id, 150).unwrap().enter();
+            let _scope = goose_common::TenantTag::new(id, 150).unwrap().enter();
             drop(control.cluster.begin_query());
         }
         let metrics = control.prometheus_metrics();
@@ -541,7 +541,7 @@ pub(crate) fn tenant_utilizations(cluster: &crate::ClusterState) -> Vec<TenantUt
     // An active layer takes precedence over an idle observation of an earlier weight.
     fn row<'a>(
         rows: &'a mut BTreeMap<String, TenantUtilization>,
-        s: &goose_ir::TenantWfqSnapshot,
+        s: &goose_common::TenantWfqSnapshot,
     ) -> &'a mut TenantUtilization {
         let r = rows
             .entry(s.tenant_id.clone())

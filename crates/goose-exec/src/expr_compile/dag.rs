@@ -14,6 +14,7 @@
 
 use std::fmt;
 
+use goose_common::hash::TableMap;
 use goose_function::BinaryOpEntry;
 use goose_function::CompiledLikeMatcher;
 use goose_function::CompiledRegexMatcher;
@@ -21,7 +22,6 @@ use goose_function::FuncRegistry;
 use goose_function::ScalarFuncEntry;
 use goose_function::UnaryOpEntry;
 use goose_ir::UnaryOp;
-use goose_ir::hash::TableMap;
 
 use super::matchers::CompiledInSet;
 use super::matchers::CompiledShortPrefix;
@@ -164,7 +164,10 @@ impl DagBlock {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn approx_memory_bytes(&self, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
+    pub(super) fn approx_memory_bytes(
+        &self,
+        seen: &mut goose_common::hash::TableSet<usize>,
+    ) -> usize {
         let mut bytes = self.schedule_bytes();
         for node in &self.nodes {
             if !seen.insert(Arc::as_ptr(&node.op) as usize) {
@@ -297,8 +300,8 @@ impl DagBlock {
                         (Op::Literal(v), Op::Column(slot)) => (b, *slot, a, v, true),
                         _ => continue,
                     };
-                if goose_ir::decimal::coefficient(literal).is_none()
-                    || goose_ir::decimal::parts(&nodes[col].output_type).is_none()
+                if goose_value::decimal::coefficient(literal).is_none()
+                    || goose_types::decimal::parts(&nodes[col].output_type).is_none()
                 {
                     continue;
                 }

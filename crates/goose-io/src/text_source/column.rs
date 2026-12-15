@@ -14,8 +14,8 @@
 
 use std::borrow::Cow;
 
-use goose_ir::DataType;
-use goose_ir::VariantBuilder;
+use goose_types::DataType;
+use goose_variant::VariantBuilder;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::FixedColumnBuilder;
 use goose_vector::StringViewBuilder;
@@ -49,7 +49,7 @@ fn short_number_text(raw: &str) -> Option<&str> {
 
 pub(super) enum Column {
     Siblings {
-        paths: goose_ir::variant::json::FieldProjection,
+        paths: goose_variant::json::FieldProjection,
         values: Vec<Column>,
         ranges: Vec<(usize, usize)>,
     },
@@ -94,7 +94,7 @@ impl Column {
             return Self::leaf(leaf, cap);
         }
         Self::Siblings {
-            paths: goose_ir::variant::json::FieldProjection::leaves(
+            paths: goose_variant::json::FieldProjection::leaves(
                 leaves.iter().map(|leaf| leaf.path.as_ref()),
             ),
             values: leaves
@@ -120,12 +120,12 @@ impl Column {
     }
 
     fn append_leaf(&mut self, raw: Option<&str>) -> exn::Result<(), IoError> {
-        let error = |e: goose_ir::IrError| IoError::data_corruption(e.to_string());
+        let error = |e: goose_common::IrError| IoError::data_corruption(e.to_string());
         match self {
             Self::Variant { rows, scratch } => {
                 if let Some(raw) = raw {
                     scratch.clear();
-                    goose_ir::variant::parse_json_into(raw, scratch).map_err(error)?;
+                    goose_variant::parse_json_into(raw, scratch).map_err(error)?;
                     rows.try_append_builder(scratch)
                         .map_err(IoError::from_vector)?;
                 } else {
@@ -148,7 +148,7 @@ impl Column {
                 } else if let Some(number) = short_number_text(raw) {
                     Cow::Borrowed(number)
                 } else {
-                    let value = goose_ir::variant::parse_json(raw).map_err(error)?;
+                    let value = goose_variant::parse_json(raw).map_err(error)?;
                     Cow::Owned(
                         value
                             .as_ref()
@@ -185,7 +185,7 @@ impl Column {
                 raw.filter(|s| !is_null_text_with(s, opts) && !is_null_text_with(s.trim(), opts))
             {
                 scratch.clear();
-                if goose_ir::variant::parse_json_into(text.trim(), scratch).is_err() {
+                if goose_variant::parse_json_into(text.trim(), scratch).is_err() {
                     scratch.clear();
                     scratch.add_string(text).map_err(IoError::from)?;
                 }
@@ -230,7 +230,7 @@ impl Column {
         &mut self,
         raw: Option<&serde_json::value::RawValue>,
         dt: &DataType,
-        fields: Option<&goose_ir::variant::json::FieldProjection>,
+        fields: Option<&goose_variant::json::FieldProjection>,
     ) -> exn::Result<(), IoError> {
         let raw = raw.map(|v| v.get()).filter(|s| *s != "null");
         if let Self::Siblings {
@@ -255,7 +255,7 @@ impl Column {
         }
         if let Self::Leaf { path, values } = self {
             let found = raw
-                .map(|s| goose_ir::variant::json::json_leaf(s, path))
+                .map(|s| goose_variant::json::json_leaf(s, path))
                 .transpose()
                 .map_err(|e| IoError::data_corruption(e.to_string()))?
                 .flatten();
@@ -264,7 +264,7 @@ impl Column {
         if let Self::Variant { rows, scratch } = self {
             if let Some(s) = raw {
                 scratch.clear();
-                goose_ir::variant::json::parse_json_paths_into(s, scratch, fields)
+                goose_variant::json::parse_json_paths_into(s, scratch, fields)
                     .map_err(|e| IoError::data_corruption(e.to_string()))?;
                 rows.try_append_builder(scratch)
                     .map_err(IoError::from_vector)?;

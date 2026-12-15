@@ -38,7 +38,7 @@ mod tests;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 
 pub(crate) use self::prepare::preflight_existing_overwrite;
 pub(crate) use self::publish::CommitArtifacts;

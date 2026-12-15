@@ -12,672 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod temporal;
+//! Typed scalar literals (`ScalarValue`) with SQL comparison, hashing, display, and casts
+//! between Goose types, including `Variant`.
+
+pub mod decimal;
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
 
-use self::temporal::MICROS_PER_DAY_I64;
-use self::temporal::MICROS_PER_DAY_I128;
-pub use self::temporal::*;
-use crate::error::IrError;
-
-/// Logical data types supported by the Goose IR and execution engine.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DataType {
-    Boolean,
-    Int32,
-    Int64,
-    Float32,
-    Float64,
-    Decimal(u8, i8),
-    Utf8,
-    /// Days since Unix epoch (1970-01-01).
-    Date32,
-    /// Microseconds since Unix epoch (1970-01-01T00:00:00Z).
-    TimestampMicros,
-    /// Self-contained binary semi-structured value (trailer-rooted layout).
-    Variant,
-    Null,
-    Int8,
-    Int16,
-    UInt8,
-    UInt16,
-    UInt32,
-    UInt64,
-    Binary,
-}
-
-impl DataType {
-    /// Cold planning estimate for one decoded value.
-    pub fn nominal_byte_width(&self) -> usize {
-        match self {
-            Self::Boolean | Self::Null | Self::Int8 | Self::UInt8 => 1,
-            Self::Int16 | Self::UInt16 => 2,
-            Self::Int32 | Self::UInt32 | Self::Float32 | Self::Date32 => 4,
-            Self::Int64 | Self::UInt64 | Self::Float64 | Self::TimestampMicros => 8,
-            Self::Decimal(..) => 16,
-            Self::Utf8 | Self::Binary => 24,
-            Self::Variant => 32,
-        }
-    }
-
-    pub fn is_variable_width(&self) -> bool {
-        matches!(self, Self::Utf8 | Self::Binary | Self::Variant)
-    }
-
-    pub fn is_signed_integer(&self) -> bool {
-        matches!(self, Self::Int8 | Self::Int16 | Self::Int32 | Self::Int64)
-    }
-
-    pub fn is_unsigned_integer(&self) -> bool {
-        matches!(
-            self,
-            Self::UInt8 | Self::UInt16 | Self::UInt32 | Self::UInt64
-        )
-    }
-
-    pub fn is_integer(&self) -> bool {
-        self.is_signed_integer() || self.is_unsigned_integer()
-    }
-
-    pub fn integer_bits(&self) -> Option<u32> {
-        Some(match self {
-            Self::Int8 | Self::UInt8 => 8,
-            Self::Int16 | Self::UInt16 => 16,
-            Self::Int32 | Self::UInt32 => 32,
-            Self::Int64 | Self::UInt64 => 64,
-            _ => return None,
-        })
-    }
-
-    /// Every value of this type is exactly representable in the destination.
-    pub fn widens_to(&self, dest: &Self) -> bool {
-        if self == dest {
-            return true;
-        }
-        match (self, dest) {
-            (Self::Float32, Self::Float64) => true,
-            (src, Self::Decimal(q, t)) => crate::decimal::parts(src).is_some_and(|(p, s)| {
-                *t >= s && i16::from(*q) - i16::from(*t) >= i16::from(p) - i16::from(s)
-            }),
-            _ => match (self.integer_bits(), dest.integer_bits()) {
-                (Some(a), Some(b)) if self.is_signed_integer() == dest.is_signed_integer() => {
-                    a <= b
-                }
-                (Some(a), Some(b)) => self.is_unsigned_integer() && a < b,
-                _ => false,
-            },
-        }
-    }
-
-    fn integer_super_type(lhs: &Self, rhs: &Self) -> Option<Self> {
-        let l = lhs.integer_bits()?;
-        let r = rhs.integer_bits()?;
-        let signed = lhs.is_signed_integer() || rhs.is_signed_integer();
-        let bits = if lhs.is_signed_integer() != rhs.is_signed_integer() {
-            let (s, u) = if lhs.is_signed_integer() {
-                (l, r)
-            } else {
-                (r, l)
-            };
-            if u >= s { u * 2 } else { s }
-        } else {
-            l.max(r)
-        };
-        Some(match (signed, bits) {
-            (true, 8) => Self::Int8,
-            (true, 16) => Self::Int16,
-            (true, 32) => Self::Int32,
-            (true, 64) => Self::Int64,
-            (true, 128) => Self::Decimal(20, 0),
-            (false, 8) => Self::UInt8,
-            (false, 16) => Self::UInt16,
-            (false, 32) => Self::UInt32,
-            (false, 64) => Self::UInt64,
-            _ => unreachable!("invalid integer width"),
-        })
-    }
-
-    pub fn is_float(&self) -> bool {
-        matches!(self, DataType::Float32 | DataType::Float64)
-    }
-
-    pub fn is_numeric(&self) -> bool {
-        self.is_integer() || self.is_float() || matches!(self, Self::Decimal(..))
-    }
-
-    /// A DOUBLE key may only be used as a candidate for this comparison. Adjacent
-    /// 64-bit integers can round to the same float, so equality needs the original keys.
-    pub fn is_wide_integer_float_pair(&self, other: &Self) -> bool {
-        (matches!(self, Self::Int64 | Self::UInt64) && other.is_float())
-            || (self.is_float() && matches!(other, Self::Int64 | Self::UInt64))
-    }
-
-    /// Computes the canonical common super-type for two data types across binary operations,
-    /// comparisons, CASE branches, COALESCE, IN lists, and set operations.
-    pub fn super_type(lhs: &DataType, rhs: &DataType) -> Option<DataType> {
-        if lhs == rhs {
-            return Some(lhs.clone());
-        }
-        match (lhs, rhs) {
-            (DataType::Decimal(..), other) | (other, DataType::Decimal(..))
-                if other.is_numeric() =>
-            {
-                if other.is_float() {
-                    return Some(DataType::Float64);
-                }
-                let (p, s) = crate::decimal::parts(lhs)?;
-                let (q, t) = crate::decimal::parts(rhs)?;
-                Some(DataType::Decimal(
-                    ((p - s as u8).max(q - t as u8) + s.max(t) as u8).min(38),
-                    s.max(t),
-                ))
-            }
-            (DataType::Null, other) | (other, DataType::Null) => Some(other.clone()),
-            (a, b) if a.is_integer() && b.is_integer() => Self::integer_super_type(a, b),
-            (a, b)
-                if (a.is_float() && (b.is_float() || b.is_integer()))
-                    || (a.is_integer() && b.is_float()) =>
-            {
-                Some(Self::Float64)
-            }
-            (DataType::Date32, DataType::TimestampMicros)
-            | (DataType::TimestampMicros, DataType::Date32) => Some(DataType::TimestampMicros),
-            (DataType::Date32, DataType::Utf8) | (DataType::Utf8, DataType::Date32) => {
-                Some(DataType::Date32)
-            }
-            (DataType::Variant, _) | (_, DataType::Variant) => Some(DataType::Variant),
-            _ => None,
-        }
-    }
-
-    /// Coerce two data types for binary operations or comparisons.
-    pub fn coerce(lhs: &DataType, rhs: &DataType) -> Option<DataType> {
-        Self::super_type(lhs, rhs)
-    }
-}
-
-/// Unique logical column identifier scoped within a bound query plan.
-///
-/// `ColumnId::UNBOUND` (`ColumnId(0)`) denotes an unbound / hand-constructed expression or field
-/// that falls back to `(qualifier, name)` lookup. Bound columns minted by `SqlBinder`,
-/// `DataFrame`, and optimizer rules always carry non-zero `ColumnId`s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-pub struct ColumnId(pub u32);
-
-impl ColumnId {
-    pub const UNBOUND: Self = Self(0);
-
-    #[inline]
-    pub const fn is_bound(self) -> bool {
-        self.0 != 0
-    }
-}
-
-impl fmt::Display for ColumnId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "#{}", self.0)
-    }
-}
-
-/// Monotonic generator for globally unique [`ColumnId`]s.
-///
-/// Backed by an atomic counter so independently constructed subqueries, CTEs, DataFrames, and
-/// optimizer rewrites never allocate colliding `ColumnId`s.
-#[derive(Debug)]
-pub struct ColumnIdGenerator {
-    next: std::sync::atomic::AtomicU32,
-}
-
-impl ColumnIdGenerator {
-    pub const fn new() -> Self {
-        Self::with_start(1)
-    }
-
-    pub const fn with_start(start: u32) -> Self {
-        Self {
-            next: std::sync::atomic::AtomicU32::new(if start == 0 { 1 } else { start }),
-        }
-    }
-
-    #[inline]
-    pub fn next_id(&self) -> ColumnId {
-        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ColumnId(if id == 0 {
-            self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        } else {
-            id
-        })
-    }
-}
-
-impl Default for ColumnIdGenerator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-static GLOBAL_COLUMN_ID_GEN: ColumnIdGenerator = ColumnIdGenerator::new();
-
-/// Allocates a globally unique non-zero [`ColumnId`].
-#[inline]
-pub fn next_column_id() -> ColumnId {
-    GLOBAL_COLUMN_ID_GEN.next_id()
-}
-
-/// Authoritative column identity key used across optimizer and planner maps/sets.
-///
-/// Bound columns carry [`ColumnKey::Id`], eliminating display-name collisions across self-joins,
-/// duplicate aliases, and aggregate outputs; unbound test-constructed columns fall back to
-/// [`ColumnKey::Name`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ColumnKey {
-    Id(ColumnId),
-    Name(String),
-}
-
-impl ColumnKey {
-    pub fn from_field(field: &Field) -> Self {
-        match field.id {
-            Some(id) if id.is_bound() => Self::Id(id),
-            _ => Self::Name(field.name.clone()),
-        }
-    }
-
-    pub fn from_column(id: ColumnId, name: &str) -> Self {
-        if id.is_bound() {
-            Self::Id(id)
-        } else {
-            Self::Name(name.to_owned())
-        }
-    }
-}
-
-/// A column field inside a `Schema`.
-#[derive(Debug, Clone)]
-pub struct Field {
-    pub id: Option<ColumnId>,
-    pub qualifier: Option<String>,
-    pub name: String,
-    pub data_type: DataType,
-    pub nullable: bool,
-}
-
-impl PartialEq for Field {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.name == other.name
-            && self.data_type == other.data_type
-            && self.nullable == other.nullable
-    }
-}
-
-impl Eq for Field {}
-
-impl Hash for Field {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.name.hash(state);
-        self.data_type.hash(state);
-        self.nullable.hash(state);
-    }
-}
-
-impl Field {
-    pub fn new(name: impl Into<String>, data_type: DataType, nullable: bool) -> Self {
-        Self {
-            id: None,
-            qualifier: None,
-            name: name.into(),
-            data_type,
-            nullable,
-        }
-    }
-
-    pub fn with_id(mut self, id: ColumnId) -> Self {
-        self.id = if id.is_bound() { Some(id) } else { None };
-        self
-    }
-
-    pub fn with_id_opt(mut self, id: Option<ColumnId>) -> Self {
-        self.id = id.filter(|id| id.is_bound());
-        self
-    }
-
-    #[inline]
-    pub fn column_id(&self) -> ColumnId {
-        self.id.unwrap_or(ColumnId::UNBOUND)
-    }
-
-    #[inline]
-    pub fn key(&self) -> ColumnKey {
-        ColumnKey::from_field(self)
-    }
-
-    pub fn with_qualifier(mut self, qualifier: impl Into<String>) -> Self {
-        self.qualifier = Some(qualifier.into());
-        self
-    }
-
-    pub fn with_nullable(mut self, nullable: bool) -> Self {
-        self.nullable = nullable;
-        self
-    }
-
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = name.into();
-        self
-    }
-}
-
-/// Ordered collection of column fields describing a relation's rows.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct Schema {
-    pub fields: Vec<Field>,
-}
-
-impl Schema {
-    pub fn nominal_row_bytes(&self) -> usize {
-        self.fields
-            .iter()
-            .map(|f| f.data_type.nominal_byte_width())
-            .sum::<usize>()
-            .max(1)
-    }
-
-    /// Physical positions of the requested columns in schema order.
-    pub fn required_indices(&self, required: &HashSet<ColumnKey>) -> Vec<usize> {
-        self.fields
-            .iter()
-            .enumerate()
-            .filter_map(|(index, field)| required.contains(&field.key()).then_some(index))
-            .collect()
-    }
-
-    pub fn projected_nominal_row_bytes(&self, projection: Option<&[usize]>) -> usize {
-        projection.map_or_else(
-            || self.nominal_row_bytes(),
-            |indices| {
-                indices
-                    .iter()
-                    .filter_map(|&i| self.fields.get(i))
-                    .map(|f| f.data_type.nominal_byte_width())
-                    .sum::<usize>()
-                    .max(1)
-            },
-        )
-    }
-
-    pub fn has_variable_width_fields(&self) -> bool {
-        self.fields.iter().any(|f| f.data_type.is_variable_width())
-    }
-
-    pub fn empty() -> Self {
-        Self { fields: Vec::new() }
-    }
-
-    pub fn new(fields: Vec<Field>) -> Self {
-        Self { fields }
-    }
-
-    pub fn len(&self) -> usize {
-        self.fields.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
-    }
-
-    pub fn fields(&self) -> &[Field] {
-        &self.fields
-    }
-
-    pub fn field(&self, index: usize) -> &Field {
-        &self.fields[index]
-    }
-
-    /// Returns true when both schemas have identical field names, data types, and nullability
-    /// (ignoring logical `ColumnId` and `qualifier` display metadata).
-    pub fn same_layout(&self, other: &Schema) -> bool {
-        self.fields.len() == other.fields.len()
-            && self.fields.iter().zip(&other.fields).all(|(a, b)| {
-                a.name == b.name && a.data_type == b.data_type && a.nullable == b.nullable
-            })
-    }
-
-    pub fn index_of(&self, name: &str) -> Option<usize> {
-        self.fields.iter().position(|f| f.name == name)
-    }
-
-    pub fn index_of_id(&self, id: ColumnId) -> Option<usize> {
-        if !id.is_bound() {
-            return None;
-        }
-        self.fields.iter().position(|f| f.id == Some(id))
-    }
-
-    pub fn index_of_key(&self, key: &ColumnKey) -> Option<usize> {
-        match key {
-            ColumnKey::Id(id) => self.index_of_id(*id),
-            ColumnKey::Name(name) => self.index_of(name),
-        }
-    }
-
-    /// Resolves a bound reference by [`ColumnId`]. Fields supplied by Arrow and other
-    /// physical sources can have no planner ID. Resolve those fields, and unbound
-    /// references, by qualifier and name.
-    pub fn resolve_column(
-        &self,
-        id: ColumnId,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Option<usize> {
-        if id.is_bound() {
-            if let Some(idx) = self.index_of_id(id) {
-                return Some(idx);
-            }
-            return self
-                .index_of_column(qualifier, name)
-                .filter(|&idx| self.fields[idx].id.is_none());
-        }
-        self.index_of_column(qualifier, name)
-    }
-
-    pub fn index_of_column(&self, qualifier: Option<&str>, name: &str) -> Option<usize> {
-        if let Some(q) = qualifier {
-            return self.fields.iter().position(|f| {
-                (f.qualifier.as_deref() == Some(q) && f.name == name)
-                    || f.name
-                        .strip_prefix(q)
-                        .and_then(|rest| rest.strip_prefix('.'))
-                        == Some(name)
-            });
-        }
-        self.index_of(name)
-    }
-
-    /// Returns a copy of this schema where every field is stamped with a fresh [`ColumnId`] from
-    /// `generator`.
-    pub fn with_fresh_ids(&self, generator: &ColumnIdGenerator) -> Self {
-        Self::new(
-            self.fields
-                .iter()
-                .map(|f| f.clone().with_id(generator.next_id()))
-                .collect(),
-        )
-    }
-
-    /// Returns a copy of this schema where every field is stamped with a globally unique
-    /// [`ColumnId`].
-    pub fn with_global_ids(&self) -> Self {
-        Self::new(
-            self.fields
-                .iter()
-                .map(|f| f.clone().with_id(next_column_id()))
-                .collect(),
-        )
-    }
-
-    pub fn field_by_name(&self, name: &str) -> Option<&Field> {
-        self.index_of(name).map(|i| &self.fields[i])
-    }
-
-    pub fn project(&self, indices: &[usize]) -> Result<Schema, IrError> {
-        let mut projected = Vec::with_capacity(indices.len());
-        for &idx in indices {
-            let field = self.fields.get(idx).ok_or_else(|| {
-                IrError::invalid_plan(format!(
-                    "Column index {idx} out of bounds for schema of len {}",
-                    self.fields.len()
-                ))
-            })?;
-            projected.push(field.clone());
-        }
-        Ok(Schema::new(projected))
-    }
-
-    pub fn merge(&self, other: &Schema) -> Schema {
-        let mut fields = Vec::with_capacity(self.fields.len() + other.fields.len());
-        fields.extend(self.fields.iter().cloned());
-        fields.extend(other.fields.iter().cloned());
-        Schema::new(fields)
-    }
-
-    pub fn with_qualifier(&self, qualifier: impl Into<String>) -> Schema {
-        let q = qualifier.into();
-        Schema::new(
-            self.fields
-                .iter()
-                .map(|f| f.clone().with_qualifier(q.clone()))
-                .collect(),
-        )
-    }
-}
-
-/// Normalize float bits for consistent `Eq`, `Hash`, and `Ord`:
-/// `-0.0` is canonicalized to `+0.0`, and any `NaN` to `f32::NAN` / `f64::NAN`.
-#[inline]
-pub fn canonical_f32_bits(v: f32) -> u32 {
-    if v.is_nan() {
-        f32::NAN.to_bits()
-    } else if v == 0.0 {
-        0
-    } else {
-        v.to_bits()
-    }
-}
-
-#[inline]
-pub fn canonical_f64_bits(v: f64) -> u64 {
-    if v.is_nan() {
-        f64::NAN.to_bits()
-    } else if v == 0.0 {
-        0
-    } else {
-        v.to_bits()
-    }
-}
-
-macro_rules! impl_ordered_float {
-    ($Name:ident, $Float:ty, $canon:ident, $doc:literal) => {
-        #[doc = $doc]
-        #[derive(Debug, Clone, Copy)]
-        pub struct $Name(pub $Float);
-
-        impl $Name {
-            #[inline]
-            pub fn into_inner(self) -> $Float {
-                self.0
-            }
-        }
-
-        impl PartialEq for $Name {
-            #[inline]
-            fn eq(&self, other: &Self) -> bool {
-                $canon(self.0) == $canon(other.0)
-            }
-        }
-        impl Eq for $Name {}
-
-        impl Hash for $Name {
-            #[inline]
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                $canon(self.0).hash(state);
-            }
-        }
-
-        impl PartialOrd for $Name {
-            #[inline]
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        impl Ord for $Name {
-            #[inline]
-            fn cmp(&self, other: &Self) -> Ordering {
-                self.0
-                    .partial_cmp(&other.0)
-                    .unwrap_or_else(|| self.0.is_nan().cmp(&other.0.is_nan()))
-            }
-        }
-    };
-}
-
-impl_ordered_float!(
-    OrderedF32,
-    f32,
-    canonical_f32_bits,
-    "Canonical SQL-ordered `f32` wrapper (`-0.0 == +0.0`, `NaN == NaN` and sorts last)."
-);
-impl_ordered_float!(
-    OrderedF64,
-    f64,
-    canonical_f64_bits,
-    "Canonical SQL-ordered `f64` wrapper (`-0.0 == +0.0`, `NaN == NaN` and sorts last)."
-);
-
-#[inline]
-pub fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
-    if b.is_nan() {
-        return Some(Ordering::Less);
-    }
-    // i64::MIN == -2^63 is exactly representable in f64; 2^63 == 9223372036854775808.0 is exact
-    // and strictly greater than i64::MAX (2^63 - 1).
-    if b < -9_223_372_036_854_775_808.0 {
-        return Some(Ordering::Greater);
-    }
-    if b >= 9_223_372_036_854_775_808.0 {
-        return Some(Ordering::Less);
-    }
-    let trunc = b.trunc() as i64;
-    match a.cmp(&trunc) {
-        Ordering::Equal => 0.0_f64.partial_cmp(&b.fract()),
-        ord => Some(ord),
-    }
-}
-
-#[inline]
-pub fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
-    cmp_integer_f64(i128::from(a), b)
-}
-
-#[inline]
-fn cmp_integer_f64(a: i128, b: f64) -> Option<Ordering> {
-    if b.is_nan() {
-        return Some(Ordering::Less);
-    }
-    // Every accepted integer is representable in i128. Saturation of an out-of-range
-    // float is still far beyond the range of any signed or unsigned 64-bit operand.
-    match a.cmp(&(b.trunc() as i128)) {
-        Ordering::Equal => 0.0_f64.partial_cmp(&b.fract()),
-        ord => Some(ord),
-    }
-}
+use goose_common::IrError;
+use goose_types::DataType;
+use goose_types::temporal::MICROS_PER_DAY_I64;
+use goose_types::temporal::MICROS_PER_DAY_I128;
+use goose_types::temporal::format_date32;
+use goose_types::temporal::parse_date32;
+use goose_types::temporal::parse_iso_timestamp_micros;
+use goose_types::temporal::write_timestamp_micros;
+use goose_types::types::OrderedF32;
+use goose_types::types::OrderedF64;
+use goose_types::types::canonical_f32_bits;
+use goose_types::types::canonical_f64_bits;
+use goose_types::types::cmp_integer_f64;
+use goose_variant::VariantBuilder;
 
 /// Typed scalar literal value used in IR expressions, tests, and constants.
 #[derive(Debug, Clone)]
@@ -691,7 +49,7 @@ pub enum ScalarValue {
     Utf8(String),
     Date32(i32),
     TimestampMicros(i64),
-    Variant(crate::variant::VariantValue),
+    Variant(goose_variant::VariantValue),
     Null(DataType),
     Int8(i8),
     Int16(i16),
@@ -796,7 +154,7 @@ impl ScalarValue {
                 crate::decimal::coefficient(self),
                 crate::decimal::coefficient(other),
             ) {
-                return Some(crate::decimal::compare(a, s, b, t));
+                return Some(goose_types::decimal::compare(a, s, b, t));
             }
             return match (
                 self.cast_to(&DataType::Float64).ok()?,
@@ -849,7 +207,7 @@ impl ScalarValue {
 
     pub fn cast_to(&self, target: &DataType) -> Result<ScalarValue, IrError> {
         if let DataType::Decimal(precision, scale) = target {
-            crate::decimal::decimal_type((*precision).into(), (*scale).into())?;
+            goose_types::decimal::decimal_type((*precision).into(), (*scale).into())?;
         }
         if &self.data_type() == target {
             return Ok(self.clone());
@@ -862,25 +220,23 @@ impl ScalarValue {
         }
         if matches!(target, DataType::Variant) {
             let v = match self {
-                ScalarValue::Boolean(b) => crate::variant::VariantValue::boolean(*b),
-                ScalarValue::Int32(i) => crate::variant::VariantValue::int(i64::from(*i)),
-                ScalarValue::Int64(i) => crate::variant::VariantValue::int(*i),
-                Self::Int8(n) => crate::variant::VariantValue::int(i64::from(*n)),
-                Self::Int16(n) => crate::variant::VariantValue::int(i64::from(*n)),
-                Self::UInt8(n) => crate::variant::VariantValue::uint(u64::from(*n)),
-                Self::UInt16(n) => crate::variant::VariantValue::uint(u64::from(*n)),
-                Self::UInt32(n) => crate::variant::VariantValue::uint(u64::from(*n)),
-                Self::UInt64(n) => crate::variant::VariantValue::uint(*n),
-                Self::Binary(b) => crate::variant::VariantValue::binary(b)?,
-                ScalarValue::Float32(f) => crate::variant::VariantValue::float(f64::from(*f)),
-                ScalarValue::Float64(f) => crate::variant::VariantValue::float(*f),
-                ScalarValue::Decimal128(d, _, s) => {
-                    crate::variant::VariantValue::decimal128(*d, *s)
-                }
-                ScalarValue::Utf8(s) => crate::variant::VariantValue::string(s)?,
-                ScalarValue::Date32(d) => crate::variant::VariantValue::date32(*d),
+                ScalarValue::Boolean(b) => goose_variant::VariantValue::boolean(*b),
+                ScalarValue::Int32(i) => goose_variant::VariantValue::int(i64::from(*i)),
+                ScalarValue::Int64(i) => goose_variant::VariantValue::int(*i),
+                Self::Int8(n) => goose_variant::VariantValue::int(i64::from(*n)),
+                Self::Int16(n) => goose_variant::VariantValue::int(i64::from(*n)),
+                Self::UInt8(n) => goose_variant::VariantValue::uint(u64::from(*n)),
+                Self::UInt16(n) => goose_variant::VariantValue::uint(u64::from(*n)),
+                Self::UInt32(n) => goose_variant::VariantValue::uint(u64::from(*n)),
+                Self::UInt64(n) => goose_variant::VariantValue::uint(*n),
+                Self::Binary(b) => goose_variant::VariantValue::binary(b)?,
+                ScalarValue::Float32(f) => goose_variant::VariantValue::float(f64::from(*f)),
+                ScalarValue::Float64(f) => goose_variant::VariantValue::float(*f),
+                ScalarValue::Decimal128(d, _, s) => goose_variant::VariantValue::decimal128(*d, *s),
+                ScalarValue::Utf8(s) => goose_variant::VariantValue::string(s)?,
+                ScalarValue::Date32(d) => goose_variant::VariantValue::date32(*d),
                 ScalarValue::TimestampMicros(us) => {
-                    crate::variant::VariantValue::timestamp_micros(*us)
+                    goose_variant::VariantValue::timestamp_micros(*us)
                 }
                 ScalarValue::Variant(v) => v.clone(),
                 ScalarValue::Null(_) => unreachable!(),
@@ -893,7 +249,7 @@ impl ScalarValue {
                     Self::Boolean(value) => Some((i128::from(*value), 0)),
                     _ => None,
                 }) {
-                    crate::decimal::checked(crate::decimal::rescale(v, t, *s)?, *p, *s)
+                    crate::decimal::checked(goose_types::decimal::rescale(v, t, *s)?, *p, *s)
                 } else {
                     crate::decimal::parse(&val.to_string(), *p, *s)
                 }
@@ -911,7 +267,7 @@ impl ScalarValue {
             (_, DataType::Null) => Ok(Self::Null(DataType::Null)),
             (_, DataType::Utf8) => Ok(Self::Utf8(self.to_string())),
             (Self::Decimal128(v, _, s), dst) if dst.is_integer() => {
-                Self::from_integer(crate::decimal::rescale(*v, *s, 0)?, dst)
+                Self::from_integer(goose_types::decimal::rescale(*v, *s, 0)?, dst)
             }
             (Self::Boolean(v), dst) if dst.is_integer() => Self::from_integer(i128::from(*v), dst),
             (Self::Float32(v), dst) if dst.is_integer() => cast_float_integer(f64::from(*v), dst),
@@ -978,7 +334,7 @@ impl PartialEq for ScalarValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Decimal128(a, _, s), Self::Decimal128(b, _, t)) => {
-                crate::decimal::compare(*a, *s, *b, *t).is_eq()
+                goose_types::decimal::compare(*a, *s, *b, *t).is_eq()
             }
             (ScalarValue::Null(a), ScalarValue::Null(b)) => a == b,
             (ScalarValue::Boolean(a), ScalarValue::Boolean(b)) => a == b,
@@ -1012,7 +368,7 @@ impl Hash for ScalarValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.discriminant().hash(state);
         match self {
-            Self::Decimal128(v, _, s) => crate::decimal::normalize(*v, *s).hash(state),
+            Self::Decimal128(v, _, s) => goose_types::decimal::normalize(*v, *s).hash(state),
             ScalarValue::Null(dt) => dt.hash(state),
             ScalarValue::Boolean(v) => v.hash(state),
             Self::Int8(v) => v.hash(state),
@@ -1044,7 +400,7 @@ impl Ord for ScalarValue {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Decimal128(a, _, s), Self::Decimal128(b, _, t)) => {
-                crate::decimal::compare(*a, *s, *b, *t)
+                goose_types::decimal::compare(*a, *s, *b, *t)
             }
             (ScalarValue::Null(a), ScalarValue::Null(b)) => a.cmp(b),
             (ScalarValue::Boolean(a), ScalarValue::Boolean(b)) => a.cmp(b),
@@ -1075,7 +431,7 @@ impl Ord for ScalarValue {
 impl fmt::Display for ScalarValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Decimal128(v, _, s) => f.write_str(&crate::decimal::format(*v, *s)),
+            Self::Decimal128(v, _, s) => f.write_str(&goose_types::decimal::format(*v, *s)),
             ScalarValue::Boolean(v) => v.fmt(f),
             Self::Int8(v) => v.fmt(f),
             Self::Int16(v) => v.fmt(f),
@@ -1271,15 +627,15 @@ fn timestamp_micros_to_date(
         .map_err(|_| IrError::overflow(overflow_msg()))
 }
 
-/// Casts a [`crate::variant::VariantRef`] to a target Goose [`DataType`].
+/// Casts a [`goose_variant::VariantRef`] to a target Goose [`DataType`].
 /// `JsonNull` maps to SQL `NULL` (`ScalarValue::Null(target.clone())`).
 pub fn cast_variant_ref(
-    value: crate::variant::VariantRef<'_>,
+    value: goose_variant::VariantRef<'_>,
     target: &DataType,
 ) -> Result<ScalarValue, IrError> {
-    use crate::variant::VariantRef;
+    use goose_variant::VariantRef;
     if let DataType::Decimal(precision, scale) = target {
-        crate::decimal::decimal_type((*precision).into(), (*scale).into())?;
+        goose_types::decimal::decimal_type((*precision).into(), (*scale).into())?;
     }
     if matches!(value, VariantRef::JsonNull) {
         return Ok(ScalarValue::Null(target.clone()));
@@ -1309,7 +665,7 @@ pub fn cast_variant_ref(
                 VariantRef::UInt(v) => i128::from(v),
                 VariantRef::Boolean(v) => i128::from(v),
                 VariantRef::Float(v) => return cast_float_integer(v, target),
-                VariantRef::Decimal(v, s) => crate::decimal::rescale(v, s, 0)?,
+                VariantRef::Decimal(v, s) => goose_types::decimal::rescale(v, s, 0)?,
                 VariantRef::String(s) => return parse_integer(s, "Variant string", target),
                 ref other => return Err(mismatch(other, target)),
             };
@@ -1335,7 +691,7 @@ pub fn cast_variant_ref(
                 .map(ScalarValue::Int32)
                 .map_err(|_| IrError::overflow(format!("Variant uint {u} overflows Int32"))),
             VariantRef::Float(f) => cast_float_integer(f, target),
-            VariantRef::Decimal(d, s) => crate::decimal::rescale(d, s, 0)?
+            VariantRef::Decimal(d, s) => goose_types::decimal::rescale(d, s, 0)?
                 .try_into()
                 .map(ScalarValue::Int32)
                 .map_err(|_| IrError::overflow("Variant decimal overflows Int32")),
@@ -1352,7 +708,7 @@ pub fn cast_variant_ref(
                 .map(ScalarValue::Int64)
                 .map_err(|_| IrError::overflow(format!("Variant uint {u} overflows Int64"))),
             VariantRef::Float(f) => cast_float_integer(f, target),
-            VariantRef::Decimal(d, s) => crate::decimal::rescale(d, s, 0)?
+            VariantRef::Decimal(d, s) => goose_types::decimal::rescale(d, s, 0)?
                 .try_into()
                 .map(ScalarValue::Int64)
                 .map_err(|_| IrError::overflow("Variant decimal overflows Int64")),
@@ -1389,14 +745,18 @@ pub fn cast_variant_ref(
             ref other => Err(mismatch(other, &"Float64")),
         },
         DataType::Decimal(p, s) => match value {
-            VariantRef::Int(i) => {
-                crate::decimal::checked(crate::decimal::rescale(i128::from(i), 0, *s)?, *p, *s)
-            }
-            VariantRef::UInt(u) => {
-                crate::decimal::checked(crate::decimal::rescale(i128::from(u), 0, *s)?, *p, *s)
-            }
+            VariantRef::Int(i) => crate::decimal::checked(
+                goose_types::decimal::rescale(i128::from(i), 0, *s)?,
+                *p,
+                *s,
+            ),
+            VariantRef::UInt(u) => crate::decimal::checked(
+                goose_types::decimal::rescale(i128::from(u), 0, *s)?,
+                *p,
+                *s,
+            ),
             VariantRef::Decimal(d, ds) => {
-                crate::decimal::checked(crate::decimal::rescale(d, ds, *s)?, *p, *s)
+                crate::decimal::checked(goose_types::decimal::rescale(d, ds, *s)?, *p, *s)
             }
             VariantRef::Float(f) if f.is_finite() => crate::decimal::parse(&f.to_string(), *p, *s),
             VariantRef::String(st) => crate::decimal::parse(st.trim(), *p, *s),
@@ -1428,8 +788,76 @@ pub fn cast_variant_ref(
     }
 }
 
+macro_rules! scalar_from {
+    ($($ty:ty => $variant:ident),* $(,)?) => {
+        $(
+            impl From<$ty> for ScalarValue {
+                fn from(v: $ty) -> Self {
+                    ScalarValue::$variant(v)
+                }
+            }
+        )*
+    };
+}
+
+scalar_from! {
+    bool => Boolean,
+    i32 => Int32,
+    i64 => Int64,
+    i8 => Int8,
+    i16 => Int16,
+    u8 => UInt8,
+    u16 => UInt16,
+    u32 => UInt32,
+    u64 => UInt64,
+    Vec<u8> => Binary,
+    f32 => Float32,
+    f64 => Float64,
+    String => Utf8,
+}
+
+impl From<&str> for ScalarValue {
+    fn from(v: &str) -> Self {
+        ScalarValue::Utf8(v.to_string())
+    }
+}
+
+/// Appends [`ScalarValue`]s to a [`VariantBuilder`].
+pub trait VariantBuilderExt {
+    /// Appends a scalar, preserving its value type and representing SQL NULL as JSON null.
+    fn add_scalar(&mut self, value: &ScalarValue) -> Result<(), IrError>;
+}
+
+impl VariantBuilderExt for VariantBuilder {
+    fn add_scalar(&mut self, value: &ScalarValue) -> Result<(), IrError> {
+        match value {
+            ScalarValue::Null(_) => self.add_json_null(),
+            ScalarValue::Boolean(v) => self.add_bool(*v),
+            ScalarValue::Int32(v) => self.add_i64(i64::from(*v)),
+            ScalarValue::Int64(v) => self.add_i64(*v),
+            ScalarValue::Int8(v) => self.add_i64(i64::from(*v)),
+            ScalarValue::Int16(v) => self.add_i64(i64::from(*v)),
+            ScalarValue::UInt8(v) => self.add_u64(u64::from(*v)),
+            ScalarValue::UInt16(v) => self.add_u64(u64::from(*v)),
+            ScalarValue::UInt32(v) => self.add_u64(u64::from(*v)),
+            ScalarValue::UInt64(v) => self.add_u64(*v),
+            ScalarValue::Binary(v) => self.add_binary(v)?,
+            ScalarValue::Float32(v) => self.add_f32(*v),
+            ScalarValue::Float64(v) => self.add_f64(*v),
+            ScalarValue::Decimal128(v, _, s) => self.add_decimal128(*v, *s),
+            ScalarValue::Utf8(v) => self.add_string(v)?,
+            ScalarValue::Date32(v) => self.add_date32(*v),
+            ScalarValue::TimestampMicros(v) => self.add_timestamp_micros(*v),
+            ScalarValue::Variant(v) => self.add_value(v.as_ref())?,
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use goose_types::temporal::format_timestamp_micros;
+
     use super::*;
 
     #[test]
@@ -1450,7 +878,7 @@ mod tests {
 
     #[test]
     fn integer_text_casts_separate_malformed_input_from_out_of_range_numbers() {
-        use crate::ErrorCode;
+        use goose_common::ErrorCode;
         let cast = |text: &str, target: DataType| {
             ScalarValue::Utf8(text.to_owned())
                 .cast_to(&target)
@@ -1490,7 +918,7 @@ mod tests {
         ] {
             assert_eq!(format_timestamp_micros(micros), expected);
             assert_eq!(ScalarValue::TimestampMicros(micros).to_string(), expected);
-            let mut builder = crate::variant::VariantBuilder::with_capacity(16);
+            let mut builder = goose_variant::VariantBuilder::with_capacity(16);
             builder.add_timestamp_micros(micros);
             let variant = builder.finish().unwrap();
             assert_eq!(variant.to_json_string(), format!("\"{expected}\""));
@@ -1524,21 +952,5 @@ mod tests {
         let f = ScalarValue::Float64((1i64 << 53) as f64);
         assert_eq!(exact_p1.sql_partial_cmp(&f), Some(Ordering::Greater));
         assert_eq!(f.sql_partial_cmp(&exact_p1), Some(Ordering::Less));
-    }
-
-    #[test]
-    fn qualified_column_lookup_never_binds_to_unrelated_table() {
-        let schema = Schema::new(vec![
-            Field::new("id", DataType::Int64, false).with_qualifier("a"),
-            Field::new("x", DataType::Int64, false).with_qualifier("a"),
-            Field::new("y", DataType::Int64, false).with_qualifier("b"),
-        ]);
-        assert_eq!(schema.index_of_column(Some("a"), "id"), Some(0));
-        assert_eq!(schema.index_of_column(Some("b"), "id"), None);
-        assert_eq!(schema.index_of_column(None, "id"), Some(0));
-
-        let bare = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-        assert_eq!(bare.index_of_column(Some("b"), "id"), None);
-        assert_eq!(bare.index_of_column(None, "id"), Some(0));
     }
 }

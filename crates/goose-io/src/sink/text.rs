@@ -17,8 +17,8 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 
 use super::SinkFormat;
@@ -259,12 +259,12 @@ fn write_scalar_as_json(out: &mut Vec<u8>, sv: &ScalarValue) {
         ScalarValue::Utf8(s) => write_json_escaped_str(out, s),
         ScalarValue::Binary(_) => write_json_escaped_str(out, &sv.to_string()),
         ScalarValue::Date32(days) => {
-            let (y, m, d) = goose_ir::civil_from_days(*days);
+            let (y, m, d) = goose_types::temporal::civil_from_days(*days);
             let s = format!("\"{y:04}-{m:02}-{d:02}\"");
             out.extend_from_slice(s.as_bytes());
         }
         ScalarValue::TimestampMicros(us) => {
-            write_json_escaped_str(out, &goose_ir::format_timestamp_micros(*us))
+            write_json_escaped_str(out, &goose_types::temporal::format_timestamp_micros(*us))
         }
         // Emit Variant natively as unescaped nested JSON (never double-escaped as a string).
         ScalarValue::Variant(v) => out.extend_from_slice(v.to_json_string().as_bytes()),
@@ -316,12 +316,12 @@ fn write_scalar_as_csv(out: &mut Vec<u8>, sv: &ScalarValue) {
         ScalarValue::Utf8(s) => write_csv_cell(out, s),
         ScalarValue::Binary(_) => write_csv_cell(out, &sv.to_string()),
         ScalarValue::Date32(days) => {
-            let (y, m, d) = goose_ir::civil_from_days(*days);
+            let (y, m, d) = goose_types::temporal::civil_from_days(*days);
             let s = format!("{y:04}-{m:02}-{d:02}");
             out.extend_from_slice(s.as_bytes());
         }
         ScalarValue::TimestampMicros(us) => {
-            out.extend_from_slice(goose_ir::format_timestamp_micros(*us).as_bytes())
+            out.extend_from_slice(goose_types::temporal::format_timestamp_micros(*us).as_bytes())
         }
         ScalarValue::Variant(v) => {
             let raw = v.to_json_string();

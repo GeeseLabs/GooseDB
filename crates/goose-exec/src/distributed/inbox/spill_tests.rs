@@ -16,10 +16,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use goose_io::DiskSpillRuntime;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::IoError;
 use goose_vector::Vector;
 use goose_vector::encode_row_vector_chunk;
@@ -95,11 +95,11 @@ fn pending_eviction_leaves_other_buckets_live_and_cannot_publish_after_clear() {
         resume.send(()).unwrap();
         assert_eq!(
             late.join().unwrap().unwrap_err().code,
-            goose_ir::ErrorCode::Cancelled
+            goose_common::ErrorCode::Cancelled
         );
         assert_eq!(
             waiting.next_batch().unwrap_err().code,
-            goose_ir::ErrorCode::Cancelled
+            goose_common::ErrorCode::Cancelled
         );
     });
     assert_eq!(
@@ -293,7 +293,7 @@ fn hot_wire_keeps_its_inbox_charge_while_cold_decode_charges_the_stage_once() {
         );
 
         let stream = inbox.open_stream(1, 3, None, false, stage.clone()).unwrap();
-        let isolated = goose_ir::GlobalContext::isolated().build();
+        let isolated = goose_common::GlobalContext::isolated().build();
         let _scope = isolated.enter();
         let stage_probe = stage.clone();
         let worker_probe = worker.clone();
@@ -355,7 +355,7 @@ fn drain_keeps_earlier_hot_wire_charged_while_encoding_later_batches() {
     inbox
         .push_local(1, 3, 1, vec![large_batch()], 1 << 20)
         .unwrap();
-    let isolated = goose_ir::GlobalContext::isolated().build();
+    let isolated = goose_common::GlobalContext::isolated().build();
     let _scope = isolated.enter();
     let observed = Arc::new(AtomicBool::new(false));
     let seen = observed.clone();
@@ -424,7 +424,7 @@ fn draining_a_spilled_exchange_charges_the_worker_pool() {
     // Reading the spilled chunk back would exceed the worker limit, so the drain must fail
     // with a memory error rather than load it outside the pool.
     let err = inbox.drain_exchange_wire_chunks(1, 7).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(pool.reserved_bytes(), 0);
     inbox.clear(1).unwrap();
     drop(disk);

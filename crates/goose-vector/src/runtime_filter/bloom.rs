@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use goose_ir::hash::hash_u64;
+use goose_common::hash::hash_u64;
 
 // Each block has 64 bits. Four expected keys per block targets 16 bits per key;
 // sparse_key_bytes uses the 512-byte minimum for tiny lists. Budgeted lists may use up to 8 KiB.

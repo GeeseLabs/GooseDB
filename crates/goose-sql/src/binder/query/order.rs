@@ -15,16 +15,16 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::ColumnId;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
 use goose_ir::col_with_id;
-use goose_ir::next_column_id;
 use goose_ir::transform_expr_up_infallible;
+use goose_types::ColumnId;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
 
 use super::transform::reject_unnest;
 use crate::binder::SqlBinder;
@@ -411,7 +411,7 @@ fn parse_order_ordinal(expr: &SqlExpr, len: usize) -> exn::Result<Option<usize>,
 }
 
 fn missing_order_column(error: &SqlError) -> bool {
-    error.code == goose_ir::ErrorCode::InvalidSql
+    error.code == goose_common::ErrorCode::InvalidSql
         && error.message.starts_with("Column '")
         && error.message.contains(" not found in scope [")
 }

@@ -31,8 +31,6 @@ use crate::plan::Partitioning;
 use crate::plan::SinkFormat;
 use crate::plan::SinkWriteMode;
 use crate::plan::SortExpr;
-use crate::types::DataType;
-use crate::types::Schema;
 
 // Formatting expressions can recursively format a subquery. Its references
 // must use the same labels as the enclosing tree, including outer CTEs.
@@ -64,42 +62,6 @@ pub fn cte_label(id: u64) -> u64 {
         let next = labels.len() as u64 + 1;
         *labels.entry(id).or_insert(next)
     })
-}
-
-impl fmt::Display for DataType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DataType::Boolean => write!(f, "Boolean"),
-            DataType::Int32 => write!(f, "Int32"),
-            DataType::Int64 => write!(f, "Int64"),
-            DataType::Float32 => write!(f, "Float32"),
-            DataType::Decimal(p, s) => write!(f, "Decimal({p},{s})"),
-            DataType::Float64 => write!(f, "Float64"),
-            DataType::Utf8 => write!(f, "Utf8"),
-            DataType::Date32 => write!(f, "Date32"),
-            DataType::TimestampMicros => write!(f, "TimestampMicros"),
-            DataType::Variant => write!(f, "Variant"),
-            DataType::Null => write!(f, "Null"),
-            DataType::Int8 => f.write_str("Int8"),
-            DataType::Int16 => f.write_str("Int16"),
-            DataType::UInt8 => f.write_str("UInt8"),
-            DataType::UInt16 => f.write_str("UInt16"),
-            DataType::UInt32 => f.write_str("UInt32"),
-            DataType::UInt64 => f.write_str("UInt64"),
-            DataType::Binary => f.write_str("Binary"),
-        }
-    }
-}
-
-impl fmt::Display for Schema {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cols: Vec<String> = self
-            .fields
-            .iter()
-            .map(|c| format!("{}: {}", c.name, c.data_type))
-            .collect();
-        write!(f, "[{}]", cols.join(", "))
-    }
 }
 
 impl fmt::Display for BinaryOp {
@@ -249,8 +211,8 @@ impl fmt::Display for Expr {
                 None => write!(f, "{name}"),
             },
             Expr::Literal(v) => match v {
-                crate::types::ScalarValue::Utf8(s) => write!(f, "'{s}'"),
-                crate::types::ScalarValue::Date32(_) => write!(f, "DATE '{v}'"),
+                goose_value::ScalarValue::Utf8(s) => write!(f, "'{s}'"),
+                goose_value::ScalarValue::Date32(_) => write!(f, "DATE '{v}'"),
                 other => write!(f, "{other}"),
             },
             Expr::BinaryExpr {

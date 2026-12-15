@@ -17,7 +17,7 @@ use arrow_array::BinaryArray;
 use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType as ArrowType;
-use goose_ir::VariantBuilder;
+use goose_variant::VariantBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 

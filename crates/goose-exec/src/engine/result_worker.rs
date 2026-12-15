@@ -169,7 +169,7 @@ mod tests {
         let pool = Arc::new(ResultWorkers::new(1));
         let failed = pool.start(|| panic!("injected producer failure")).unwrap();
         let error = failed.finish().unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::Internal);
+        assert_eq!(error.code, goose_common::ErrorCode::Internal);
         assert!(pool.idle.lock().is_empty());
         pool.start(|| None).unwrap().finish().unwrap();
         assert_eq!(pool.idle.lock().len(), 1);

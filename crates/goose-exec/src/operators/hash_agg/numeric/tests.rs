@@ -13,13 +13,13 @@
 // limitations under the License.
 
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::Schema;
 use goose_ir::avg;
 use goose_ir::col;
 use goose_ir::max;
 use goose_ir::min;
 use goose_ir::sum;
+use goose_types::Field;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 use super::super::DriverAggState;
@@ -524,7 +524,8 @@ fn numeric_merge_partials_rejects_negative_counts() {
 
 #[test]
 fn int_avg_preserves_exact_i128_sum_across_partial_merge_and_finalize() {
-    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new("x", DataType::Int64, true)]);
+    let schema =
+        goose_types::Schema::new(vec![goose_types::Field::new("x", DataType::Int64, true)]);
     let expr = goose_ir::Expr::Aggregate {
         func: AggFunc::Avg,
         args: vec![goose_ir::col("x")],
@@ -657,7 +658,8 @@ fn int_avg_preserves_exact_i128_sum_across_partial_merge_and_finalize() {
 
 #[test]
 fn stddev_centered_int_matches_moments_bit_exact_and_roundtrips_wire() {
-    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new("x", DataType::Int64, true)]);
+    let schema =
+        goose_types::Schema::new(vec![goose_types::Field::new("x", DataType::Int64, true)]);
     let expr = goose_ir::Expr::Aggregate {
         func: AggFunc::StddevSampCentered,
         args: vec![goose_ir::col("x")],
@@ -866,7 +868,7 @@ fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
     ));
 
     // Round-trip through GooseFrame and merge directly without flattening constants.
-    let schema = Arc::new(goose_ir::Schema::new(sum_spec.partial_fields(0)));
+    let schema = Arc::new(goose_types::Schema::new(sum_spec.partial_fields(0)));
     let batch = goose_vector::RowVector::new(Arc::clone(&schema), partial).unwrap();
     let slab = goose_vector::GooseFrame::encode_batch_aligned(&batch);
     let decoded = goose_vector::GooseFrame::mount_slab(slab).unwrap();

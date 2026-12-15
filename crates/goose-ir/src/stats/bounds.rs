@@ -14,12 +14,12 @@
 
 use std::collections::BTreeMap;
 
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use stacksafe::stacksafe;
 
 use crate::BinaryOp;
 use crate::Expr;
-use crate::ScalarValue;
-use crate::Schema;
 use crate::domain::ProvenDomain;
 use crate::properties::MAX_DOMAIN_RANGES;
 use crate::properties::widen_domain;

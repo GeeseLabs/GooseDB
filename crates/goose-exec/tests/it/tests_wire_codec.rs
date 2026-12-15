@@ -14,13 +14,13 @@
 
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_io::ensure_wire_chunk_compression;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::variant::parse_json;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+use goose_variant::parse_json;
 use goose_vector::COMPRESSED_CHUNK_FLAG;
 use goose_vector::DictionaryVector;
 use goose_vector::RowVector;

@@ -20,10 +20,8 @@ use std::sync::Arc;
 
 use goose_function::expr_is_infallible;
 use goose_ir::CteDef;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::domain::DomainCut;
 use goose_ir::domain::ProvenDomain;
@@ -34,6 +32,8 @@ use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::widen_domain;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_up;
+use goose_types::DataType;
+use goose_types::Schema;
 
 use super::bindings::ExprKey;
 use super::bindings::column_key;
@@ -189,7 +189,7 @@ pub(crate) fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
 
 /// Repeated consumers of a scan can each push their own predicates and projections.
 fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {
-    let safe_expr = |e: &Expr, schema: &goose_ir::Schema| {
+    let safe_expr = |e: &Expr, schema: &goose_types::Schema| {
         if allow_registry {
             expr_is_infallible(e, Some(schema))
         } else {
@@ -224,7 +224,7 @@ fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {
 fn replace_cte_refs_in_expr(
     expr: Expr,
     inlined: &mut HashMap<u64, (LogicalPlan, usize)>,
-) -> Result<Transformed<Expr>, goose_ir::IrError> {
+) -> Result<Transformed<Expr>, goose_common::IrError> {
     if inlined.is_empty() {
         return Ok(Transformed::no(expr));
     }
@@ -246,7 +246,7 @@ fn replace_cte_refs_in_expr(
 fn replace_cte_refs(
     plan: LogicalPlan,
     inlined: &mut HashMap<u64, (LogicalPlan, usize)>,
-) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
     if inlined.is_empty() {
         return Ok(Transformed::no(plan));
     }
@@ -283,7 +283,7 @@ impl OptimizerRule for InlineCte {
     fn name(&self) -> &'static str {
         "InlineCte"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         if !contains_cte(&plan) {
             return Ok((plan, false));
         }
@@ -524,7 +524,7 @@ impl OptimizerRule for SharedCteFilters {
     fn name(&self) -> &'static str {
         "SharedCteFilters"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         if !contains_cte(&plan) {
             return Ok((plan, false));
         }
@@ -1304,7 +1304,7 @@ impl OptimizerRule for SharedCteFilters {
             mut restrictions: Vec<Expr>,
             mut split_truncated: bool,
             mut fallible_above: bool,
-        ) -> Result<PushSharedOut, goose_ir::IrError> {
+        ) -> Result<PushSharedOut, goose_common::IrError> {
             let mut sub_uses = UseMap::new();
             visit_direct_subqueries(&plan, &mut |sub| {
                 collect(sub, vec![], false, false, &mut sub_uses);
@@ -1331,7 +1331,7 @@ impl OptimizerRule for SharedCteFilters {
 
             if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
                 let mut undo = Vec::with_capacity(ctes.len());
-                let res = (|| -> Result<_, goose_ir::IrError> {
+                let res = (|| -> Result<_, goose_common::IrError> {
                     let mut changed = false;
                     let mut safe = true;
                     let mut per_cte_uses = Vec::with_capacity(ctes.len());
@@ -1510,12 +1510,12 @@ impl OptimizerRule for SharedCteFilters {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
     use goose_ir::ScalarFunc;
-    use goose_ir::ScalarValue;
     use goose_ir::col;
     use goose_ir::lit;
     use goose_ir::scalar_fn;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
 
     use super::*;
     use crate::rules::bindings::TEST_SLOT_FIELDS;
@@ -1592,7 +1592,7 @@ mod tests {
             (swapped, col("k"), false),
             (
                 original.clone(),
-                goose_ir::col_with_id(goose_ir::ColumnId(17), None, "k", DataType::Int64),
+                goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64),
                 false,
             ),
             (original, col("k"), true),
@@ -1811,8 +1811,8 @@ mod tests {
 
     #[test]
     fn ambiguous_consumer_columns_do_not_restrict_a_producer() {
-        let field = goose_ir::Field::new("x", DataType::Int64, false).with_qualifier("q");
-        let schema = goose_ir::Schema::new(vec![field.clone(), field]);
+        let field = goose_types::Field::new("x", DataType::Int64, false).with_qualifier("q");
+        let schema = goose_types::Schema::new(vec![field.clone(), field]);
         let producer = LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", schema.clone()));
         let inputs = [1i64, 3]
             .into_iter()
@@ -2089,7 +2089,7 @@ mod tests {
 
     #[test]
     fn unnest_join_condition_contributes_cte_dependencies() {
-        let schema = goose_ir::Schema::empty();
+        let schema = goose_types::Schema::empty();
         let dependency = LogicalPlan::CteRef { id: 1, schema };
         let unnest = LogicalPlan::Unnest {
             input: Box::default(),
@@ -2696,9 +2696,9 @@ mod tests {
                 })
                 .collect(),
         );
-        let mut prune_fields = vec![goose_ir::Field::new(
+        let mut prune_fields = vec![goose_types::Field::new(
             "gid",
-            goose_ir::DataType::Int64,
+            goose_types::DataType::Int64,
             false,
         )];
         prune_fields.extend(
@@ -2706,13 +2706,15 @@ mod tests {
                 .schema()
                 .fields
                 .iter()
-                .map(|f| goose_ir::Field::new(f.name.clone(), f.data_type.clone(), true)),
+                .map(|f| goose_types::Field::new(f.name.clone(), f.data_type.clone(), true)),
         );
-        let prune_schema = goose_ir::Schema::new(prune_fields);
+        let prune_schema = goose_types::Schema::new(prune_fields);
         let mut alt0 = vec![lit(0i64)];
         alt0.extend((0..30).map(|i| col(format!("x{i}"))));
         let mut alt1 = vec![lit(1i64)];
-        alt1.extend((0..30).map(|_| lit(goose_ir::ScalarValue::Null(goose_ir::DataType::Int64))));
+        alt1.extend(
+            (0..30).map(|_| lit(goose_value::ScalarValue::Null(goose_types::DataType::Int64))),
+        );
         let prune_projections = vec![alt0, alt1];
         assert!(
             goose_ir::plan::validate_expand_schema(
@@ -2797,9 +2799,11 @@ mod tests {
         // Nested WithCtes inside a materialized CTE enforces the 128-node budget through body.
         let nested_scan = LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
             "nested_t",
-            goose_ir::Schema::new(
+            goose_types::Schema::new(
                 (0..30)
-                    .map(|i| goose_ir::Field::new(format!("s{i}"), goose_ir::DataType::Utf8, true))
+                    .map(|i| {
+                        goose_types::Field::new(format!("s{i}"), goose_types::DataType::Utf8, true)
+                    })
                     .collect(),
             ),
         ));
@@ -2811,7 +2815,7 @@ mod tests {
             },
             (0..30)
                 .map(|i| {
-                    goose_ir::try_cast(col(format!("s{i}")), goose_ir::DataType::Int64)
+                    goose_ir::try_cast(col(format!("s{i}")), goose_types::DataType::Int64)
                         .alias(format!("x{i}"))
                 })
                 .collect(),
@@ -2885,16 +2889,20 @@ mod tests {
         // Shared CTE over an inner join converges without duplicating ON/residual predicates.
         let jl = LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
             "jl",
-            goose_ir::Schema::new(vec![
-                goose_ir::Field::new("a", goose_ir::DataType::Int64, true).with_qualifier("jl"),
-                goose_ir::Field::new("x", goose_ir::DataType::Int64, true).with_qualifier("jl"),
+            goose_types::Schema::new(vec![
+                goose_types::Field::new("a", goose_types::DataType::Int64, true)
+                    .with_qualifier("jl"),
+                goose_types::Field::new("x", goose_types::DataType::Int64, true)
+                    .with_qualifier("jl"),
             ]),
         ));
         let jr = LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
             "jr",
-            goose_ir::Schema::new(vec![
-                goose_ir::Field::new("b", goose_ir::DataType::Int64, true).with_qualifier("jr"),
-                goose_ir::Field::new("y", goose_ir::DataType::Int64, true).with_qualifier("jr"),
+            goose_types::Schema::new(vec![
+                goose_types::Field::new("b", goose_types::DataType::Int64, true)
+                    .with_qualifier("jr"),
+                goose_types::Field::new("y", goose_types::DataType::Int64, true)
+                    .with_qualifier("jr"),
             ]),
         ));
         let j_plan = crate::test_utils::inner_join(

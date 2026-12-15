@@ -31,10 +31,10 @@ use std::borrow::Cow;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -593,7 +593,7 @@ fn validate_adj(
     else {
         return None;
     };
-    let (constant, cs) = goose_ir::decimal::coefficient(&adj.literal)?;
+    let (constant, cs) = goose_value::decimal::coefficient(&adj.literal)?;
     if !(0..=(*ip as i8)).contains(is)
         || !(0..=(*p as i8)).contains(s)
         || cs < 0
@@ -603,7 +603,7 @@ fn validate_adj(
     {
         return None;
     }
-    let constant = goose_ir::decimal::rescale(constant, cs, *is).ok()?;
+    let constant = goose_types::decimal::rescale(constant, cs, *is).ok()?;
     let k_mag = constant.unsigned_abs();
     if k_mag > max_k {
         return None;
@@ -964,11 +964,11 @@ pub(super) fn try_update(
 mod tests {
     use std::sync::Arc;
 
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::binary;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::Bitmap;
     use goose_vector::ConstantVector;
     use goose_vector::DictionaryVector;
@@ -998,7 +998,7 @@ mod tests {
 
     fn q01_specs(schema: &Schema) -> Arc<Vec<AggSpec>> {
         let one = lit(ScalarValue::Decimal128(100, 15, 2));
-        let one_minus_d_dt = goose_ir::decimal::arithmetic_type(
+        let one_minus_d_dt = goose_ir::expr::decimal::arithmetic_type(
             &DataType::Decimal(15, 2),
             BinaryOp::Sub,
             &DataType::Decimal(15, 2),
@@ -1010,7 +1010,7 @@ mod tests {
             right: Box::new(col("d")),
             data_type: one_minus_d_dt.clone(),
         };
-        let one_plus_t_dt = goose_ir::decimal::arithmetic_type(
+        let one_plus_t_dt = goose_ir::expr::decimal::arithmetic_type(
             &DataType::Decimal(15, 2),
             BinaryOp::Add,
             &DataType::Decimal(15, 2),
@@ -1022,7 +1022,7 @@ mod tests {
             right: Box::new(col("t")),
             data_type: one_plus_t_dt.clone(),
         };
-        let disc_price_dt = goose_ir::decimal::arithmetic_type(
+        let disc_price_dt = goose_ir::expr::decimal::arithmetic_type(
             &DataType::Decimal(15, 2),
             BinaryOp::Mul,
             &one_minus_d_dt,
@@ -1035,7 +1035,7 @@ mod tests {
             data_type: disc_price_dt.clone(),
         };
         let charge_dt =
-            goose_ir::decimal::arithmetic_type(&disc_price_dt, BinaryOp::Mul, &one_plus_t_dt)
+            goose_ir::expr::decimal::arithmetic_type(&disc_price_dt, BinaryOp::Mul, &one_plus_t_dt)
                 .unwrap();
         let charge = Expr::BinaryExpr {
             left: Box::new(disc_price.clone()),
@@ -1268,7 +1268,7 @@ mod tests {
 
         // 4. Standalone 1-step with reversed operand order `(d - 1) * ep` matches fallback.
         let one = lit(ScalarValue::Decimal128(100, 15, 2));
-        let d_minus_one_dt = goose_ir::decimal::arithmetic_type(
+        let d_minus_one_dt = goose_ir::expr::decimal::arithmetic_type(
             &DataType::Decimal(15, 2),
             BinaryOp::Sub,
             &DataType::Decimal(15, 2),
@@ -1280,7 +1280,7 @@ mod tests {
             right: Box::new(one),
             data_type: d_minus_one_dt.clone(),
         };
-        let rev_prod_dt = goose_ir::decimal::arithmetic_type(
+        let rev_prod_dt = goose_ir::expr::decimal::arithmetic_type(
             &d_minus_one_dt,
             BinaryOp::Mul,
             &DataType::Decimal(15, 2),
@@ -1399,9 +1399,10 @@ mod tests {
 
     fn step1_specs(schema: &Schema) -> Arc<Vec<AggSpec>> {
         let dt = DataType::Decimal(15, 2);
-        let one_minus_d_dt = goose_ir::decimal::arithmetic_type(&dt, BinaryOp::Sub, &dt).unwrap();
+        let one_minus_d_dt =
+            goose_ir::expr::decimal::arithmetic_type(&dt, BinaryOp::Sub, &dt).unwrap();
         let disc_price_dt =
-            goose_ir::decimal::arithmetic_type(&dt, BinaryOp::Mul, &one_minus_d_dt).unwrap();
+            goose_ir::expr::decimal::arithmetic_type(&dt, BinaryOp::Mul, &one_minus_d_dt).unwrap();
         let disc_price = Expr::BinaryExpr {
             left: Box::new(col("ep")),
             op: BinaryOp::Mul,

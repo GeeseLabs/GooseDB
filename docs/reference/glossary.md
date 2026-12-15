@@ -7,7 +7,7 @@ Terms used across the GooseDB documentation, each linked to the architecture pag
 | Admission | The coordinator's decision whether a query may run now and on which workers. | [Optimizer](../architecture/optimizer.md) |
 | Adaptive execution (AQE) | Changing the plan while it runs, from observed sizes. | [Distributed execution](../architecture/distributed.md#adaptive-execution) |
 | Binder | The step that resolves names and types against the catalog. | [SQL front end](../architecture/sql.md#binder) |
-| Core crates | `goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`; they do no I/O. | [Crate boundaries](../architecture/crates.md) |
+| Core crates | `goose-common`, `goose-types`, `goose-variant`, `goose-value`, `goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`; they do no I/O. | [Crate boundaries](../architecture/crates.md) |
 | Credit | Permission to send a number of bytes or batches, granted by the receiver. | [Distributed execution](../architecture/distributed.md#direct-tcp-shuffle) |
 | Driver | One pipeline running on one thread. | [Execution engine](../architecture/execution.md#scheduler) |
 | Exchange | A plan node that moves rows between workers or threads. | [Physical planning](../architecture/physical-plan.md#physical-properties) |

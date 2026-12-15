@@ -16,9 +16,9 @@ use std::any::Any;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 
-use goose_ir::GlobalContext;
-use goose_ir::runtime::FaultPoint;
-use goose_ir::runtime::SimConfig;
+use goose_common::GlobalContext;
+use goose_common::runtime::FaultPoint;
+use goose_common::runtime::SimConfig;
 use goose_vector::MorselIoState;
 use parking_lot::Mutex;
 
@@ -36,7 +36,7 @@ const HOUR: u64 = 3_600_000 * MS;
 struct Sim {
     runtime: Arc<SimRuntime>,
     pool: MorselThreadPool,
-    _entered: goose_ir::GlobalContextGuard,
+    _entered: goose_common::GlobalContextGuard,
 }
 
 fn simulate(config: SimConfig, workers: usize) -> Sim {
@@ -737,7 +737,7 @@ fn credit_exhaustion_suspends_a_producer_until_the_simulated_consumer_grants_cre
         window.send()
     })
     .unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
     assert!(
         (5 * MS..5 * MS + MS / 10).contains(&sim.runtime.now_ns()),
         "{}",

@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 

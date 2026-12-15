@@ -39,7 +39,7 @@ pub(in super::super) fn pool_sizes(cpus: usize) -> (usize, usize) {
 }
 
 pub(in super::super) fn host_cpus() -> usize {
-    goose_ir::GlobalContext::current().available_parallelism()
+    goose_common::GlobalContext::current().available_parallelism()
 }
 
 pub(in super::super) fn rpc_timeout(max: Duration) -> exn::Result<Duration, DistributedError> {
@@ -664,7 +664,7 @@ pub(super) fn with_scheduled_transfer<T>(
     let millis = u64::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
     let deadline = goose_vector::QueryDeadline::after_ms(Some(millis));
     let _transfer = queue
-        .acquire_blocking(&goose_ir::TenantTag::current(), bytes as u64, deadline)
+        .acquire_blocking(&goose_common::TenantTag::current(), bytes as u64, deadline)
         .map_err(|_| {
             frame_error(
                 "TCP transfer admission timed out",

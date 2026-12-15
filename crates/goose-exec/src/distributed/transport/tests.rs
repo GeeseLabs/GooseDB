@@ -42,7 +42,7 @@ fn root_delivery_error_is_recorded_before_stopping_the_worker() {
             let (mut socket, _) = listener.accept().unwrap();
             read_frame(&mut socket).unwrap();
             let row = goose_vector::RowVector::new_with_rows(
-                Arc::new(goose_ir::Schema::empty()),
+                Arc::new(goose_types::Schema::empty()),
                 Vec::new(),
                 1,
             )
@@ -68,13 +68,13 @@ fn root_delivery_error_is_recorded_before_stopping_the_worker() {
             &sink,
             crate::MemoryPool::unbounded(),
             |error| {
-                assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+                assert_eq!(error.code, goose_common::ErrorCode::Transport);
                 assert_eq!(error.message, "output closed");
                 assert!(!recorded.swap(true, Ordering::AcqRel));
             },
         )
         .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+        assert_eq!(error.code, goose_common::ErrorCode::Transport);
         worker.join().unwrap();
     });
 }
@@ -88,7 +88,7 @@ fn failed_root_reply_cannot_be_checked_out_for_the_next_rpc() {
         read_frame(&mut failed).unwrap();
         write_frame(
             &mut failed,
-            &WireMessage::error(goose_ir::ErrorCode::Cancelled, "root closed"),
+            &WireMessage::error(goose_common::ErrorCode::Cancelled, "root closed"),
         )
         .unwrap();
         failed
@@ -111,7 +111,7 @@ fn failed_root_reply_cannot_be_checked_out_for_the_next_rpc() {
         |_| panic!("worker reply failed before result delivery"),
     )
     .unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
     assert!(matches!(
         send_rpc(&addr, &WireMessage::ping()).unwrap(),
         WireMessage::Ack
@@ -203,7 +203,7 @@ fn cleanup_rpcs_survive_an_expired_query_deadline() {
         ));
     }
     let error = send_rpc_typed(&addr.to_string(), &WireMessage::ping()).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
     peer.join().unwrap();
 }
 
@@ -222,7 +222,12 @@ fn direct_rpc_auth_precedes_requests_and_limits_pool_reuse() {
     )
     .unwrap();
     let send = || send_rpc(&addr, &WireMessage::ping());
-    let assert_denied = || assert_eq!(send().unwrap_err().code, goose_ir::ErrorCode::AuthRequired);
+    let assert_denied = || {
+        assert_eq!(
+            send().unwrap_err().code,
+            goose_common::ErrorCode::AuthRequired
+        )
+    };
     assert_denied();
     {
         let _scope = RpcAuthScope::enter(Some(&token));
@@ -258,7 +263,7 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
         num_workers: 1,
         plan: crate::PhysicalPlan::EmptyRelation {
             produce_one_row: false,
-            schema: goose_ir::Schema::empty(),
+            schema: goose_types::Schema::empty(),
         },
         stage_scans: vec![],
         outgoing: None,
@@ -268,13 +273,13 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
         split_policy: None,
         memory_limit_bytes: None,
         deadline: goose_vector::QueryDeadline::after_ms(Some(40)),
-        tenant: goose_ir::TenantTag::current(),
+        tenant: goose_common::TenantTag::current(),
         max_scan_bytes: None,
     };
     // The listener accepts connections in its backlog but sends no response.
     let t = Instant::now();
     let error = send_rpc_typed(&addr, &msg).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
     assert!(t.elapsed() < Duration::from_secs(1));
 }
 
@@ -366,7 +371,7 @@ fn checkout_reuses_live_socket_and_discards_clean_eof() {
 
 #[test]
 fn shuffle_saturation_preserves_control_frames_and_recovers_on_the_same_socket() {
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
     host.set_extension(scheduler.clone());
     let _host = host.enter();
@@ -382,13 +387,13 @@ fn shuffle_saturation_preserves_control_frames_and_recovers_on_the_same_socket()
     {
         let _slot = scheduler
             .network
-            .try_acquire(&goose_ir::TenantTag::default(), 1)
+            .try_acquire(&goose_common::TenantTag::default(), 1)
             .unwrap();
         {
             let _deadline = goose_vector::QueryDeadline::after_ms(Some(50)).enter();
             assert_eq!(
                 write_frame(&mut client, &bulk).unwrap_err().code,
-                goose_ir::ErrorCode::Cancelled
+                goose_common::ErrorCode::Cancelled
             );
         }
         write_frame(&mut client, &WireMessage::ping()).unwrap();
@@ -411,11 +416,11 @@ fn shuffle_saturation_preserves_control_frames_and_recovers_on_the_same_socket()
 
 #[test]
 fn worker_serves_control_requests_while_bulk_replies_wait_for_network_admission() {
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
     host.set_extension(scheduler.clone());
     let _host = host.enter();
-    let tag = goose_ir::TenantTag::default();
+    let tag = goose_common::TenantTag::default();
     let slot = scheduler.network.try_acquire(&tag, 1).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -468,13 +473,13 @@ fn worker_serves_control_requests_while_bulk_replies_wait_for_network_admission(
 
 #[test]
 fn incoming_shuffle_waits_off_the_control_rpc_pool() {
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
     host.set_extension(scheduler.clone());
     let _host = host.enter();
     let slot = scheduler
         .network_receive
-        .try_acquire(&goose_ir::TenantTag::default(), 1)
+        .try_acquire(&goose_common::TenantTag::default(), 1)
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -513,7 +518,7 @@ fn incoming_shuffle_waits_off_the_control_rpc_pool() {
 
 #[test]
 fn refused_restore_frame_leaves_next_chunk_readable() {
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let _host = host.enter();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -591,7 +596,10 @@ fn restore_exchange_chunks_batches_and_retries_only_unaccepted_suffix() {
                 seen.push((bucket_id, chunk_bytes));
                 WireMessage::PushShuffleAck
             }
-            _ => WireMessage::error(goose_ir::ErrorCode::Internal, "Unexpected restore request"),
+            _ => WireMessage::error(
+                goose_common::ErrorCode::Internal,
+                "Unexpected restore request",
+            ),
         }
     })
     .unwrap();
@@ -630,7 +638,7 @@ fn push_chunk_vectored_round_trips_wire_message_push_shuffle_chunk() {
                 WireMessage::PushShuffleAck
             }
             other => WireMessage::error(
-                goose_ir::ErrorCode::Internal,
+                goose_common::ErrorCode::Internal,
                 format!("unexpected message: {other:?}"),
             ),
         },
@@ -663,7 +671,7 @@ fn bounded_worker_rpc_pool_handles_burst_above_pool_size_and_joins_cleanly() {
             active_tasks: 0,
         },
         other => WireMessage::error(
-            goose_ir::ErrorCode::Internal,
+            goose_common::ErrorCode::Internal,
             format!("unexpected message: {other:?}"),
         ),
     })
@@ -725,7 +733,7 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
                 WireMessage::PushShuffleAck
             }
             other => WireMessage::error(
-                goose_ir::ErrorCode::Internal,
+                goose_common::ErrorCode::Internal,
                 format!("unexpected message: {other:?}"),
             ),
         },
@@ -736,7 +744,7 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
     let ok_count = std::sync::atomic::AtomicUsize::new(0);
     let empty_plan = crate::planner::PhysicalPlan::EmptyRelation {
         produce_one_row: false,
-        schema: goose_ir::Schema::empty(),
+        schema: goose_types::Schema::empty(),
     };
     std::thread::scope(|s| {
         for i in 0..burst {
@@ -760,7 +768,7 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
                         incoming_object_store_exchanges: Vec::new(),
                         incoming_exchanges: Vec::new(),
                         deadline: Default::default(),
-                        tenant: goose_ir::TenantTag::current(),
+                        tenant: goose_common::TenantTag::current(),
                         max_scan_bytes: None,
                         split_policy: None,
                         memory_limit_bytes: None,
@@ -822,7 +830,7 @@ fn reused_keepalive_connection_is_not_delayed_by_silent_idle_peers() {
         WireMessage::Ping { .. } => WireMessage::Ack,
         WireMessage::PushShuffleChunk { .. } => WireMessage::PushShuffleAck,
         other => WireMessage::error(
-            goose_ir::ErrorCode::Internal,
+            goose_common::ErrorCode::Internal,
             format!("unexpected message: {other:?}"),
         ),
     })
@@ -895,7 +903,7 @@ fn pull_committed_chunks_set_nodelay_and_complete_without_nagle_stalls() {
                 send_profile: None,
             },
             other => WireMessage::error(
-                goose_ir::ErrorCode::Internal,
+                goose_common::ErrorCode::Internal,
                 format!("unexpected message: {other:?}"),
             ),
         },
@@ -1091,7 +1099,7 @@ fn timeout_cache_shortens_a_long_socket_timeout_for_a_nearer_deadline() {
         .read_header(&mut server, 256, Duration::from_millis(30))
         .err()
         .expect("short deadline must time out");
-    assert_eq!(err.code, goose_ir::ErrorCode::Transport);
+    assert_eq!(err.code, goose_common::ErrorCode::Transport);
     // The OS rounds socket timeouts to its timer resolution.
     assert!(server.read_timeout().unwrap().unwrap() < Duration::from_secs(1));
 }
@@ -1105,7 +1113,7 @@ fn zero_frame_length_is_corruption_even_when_the_peer_closes_before_the_tag() {
         .read_header(&mut server, 256, Duration::from_secs(5))
         .err()
         .expect("zero-length frame must fail");
-    assert_eq!(corrupt.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(corrupt.code, goose_common::ErrorCode::DataCorruption);
 }
 
 #[test]
@@ -1121,7 +1129,7 @@ fn send_rpc_typed_timed_reports_connection_reuse_and_linux_kernel_rtt() {
             active_tasks: 0,
         },
         other => WireMessage::error(
-            goose_ir::ErrorCode::Internal,
+            goose_common::ErrorCode::Internal,
             format!("unexpected {other:?}"),
         ),
     })
@@ -1165,7 +1173,7 @@ fn send_rpc_typed_timed_reports_connection_reuse_and_linux_kernel_rtt() {
 
 #[test]
 fn idle_pool_retains_four_sockets_per_peer_across_64_peers() {
-    let host = goose_ir::GlobalContext::isolated().build();
+    let host = goose_common::GlobalContext::isolated().build();
     let _host = host.enter();
     const PEERS: usize = 64;
     let now = Instant::now();
@@ -1239,7 +1247,7 @@ fn idle_pool_caps_one_peer_and_expires_stale_sockets() {
 
 #[test]
 fn rpc_reply_in_query_pool_succeeds_when_process_receive_pool_is_full() {
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(1 << 30))
         .build();
     let _host = host.enter();
@@ -1278,14 +1286,14 @@ fn rpc_reply_in_query_pool_succeeds_when_process_receive_pool_is_full() {
     // server-side close (`ErrorCode::Transport`) before reading the oversized reply.
     let (addr2, server2) = serve_once(payload);
     let err = send_rpc_typed(&addr2, &WireMessage::ping()).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     drop(pinned);
     server2.join().unwrap();
 }
 
 #[test]
 fn process_receive_pool_scales_with_host_memory_up_to_four_frames() {
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(16 << 30))
         .build();
     let _host = host.enter();

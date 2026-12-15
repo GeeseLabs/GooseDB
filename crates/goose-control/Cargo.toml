@@ -39,12 +39,16 @@ bytes = { workspace = true }
 exn = { workspace = true }
 fastant = { workspace = true }
 fastrace = { workspace = true }
+goose-common = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }
 goose-sql = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 goose-vector = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }

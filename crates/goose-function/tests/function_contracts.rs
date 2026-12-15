@@ -21,22 +21,22 @@
 
 use std::collections::HashSet;
 
+use goose_common::ErrorCode;
 use goose_function::FuncRegistry;
 use goose_function::FunctionError;
 use goose_function::expr_is_infallible;
 use goose_function::scalar_is_total;
 use goose_function::type_check_expr;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::col;
-use goose_ir::days_from_civil;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::temporal::days_from_civil;
+use goose_value::ScalarValue;
 use goose_vector::Vector;
 
 type Eval = exn::Result<Vector, FunctionError>;
@@ -82,7 +82,7 @@ fn reg() -> &'static FuncRegistry {
 }
 
 fn json(text: &str) -> ScalarValue {
-    ScalarValue::Variant(goose_ir::variant::parse_json(text).expect("valid JSON"))
+    ScalarValue::Variant(goose_variant::parse_json(text).expect("valid JSON"))
 }
 
 fn json_texts() -> Vec<ScalarValue> {
@@ -342,7 +342,7 @@ fn eval(expr: &Expr, schema: &Schema, batch: &[Vector], rows: usize) -> Eval {
     let child = |e: &Expr| eval(e, schema, batch, rows);
     Ok(match expr {
         Expr::Column { name, .. } => {
-            let index = schema.resolve_column(goose_ir::ColumnId::UNBOUND, None, name);
+            let index = schema.resolve_column(goose_types::ColumnId::UNBOUND, None, name);
             batch[index.expect("column")].clone()
         }
         Expr::Literal(value) => Vector::new_constant(value.clone(), rows),

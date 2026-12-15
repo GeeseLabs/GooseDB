@@ -19,12 +19,12 @@ mod stores;
 use std::sync::Arc;
 use std::sync::Weak;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
-use goose_ir::variant::VariantRef;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_types::types::canonical_f32_bits;
+use goose_types::types::canonical_f64_bits;
+use goose_value::ScalarValue;
+use goose_variant::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::Bitmap;
@@ -105,7 +105,7 @@ pub(crate) fn check_group_capacity(
 ) -> exn::Result<(), crate::error::ExecError> {
     if num_groups.saturating_add(additional) > MAX_GROUPS {
         exn::bail!(crate::error::ExecError::new(
-            goose_ir::ErrorCode::QuotaExceeded,
+            goose_common::ErrorCode::QuotaExceeded,
             format!(
                 "Hash aggregation table holds {num_groups} groups; {additional} more would exceed \
                  the per-table limit of {MAX_GROUPS}"
@@ -661,7 +661,7 @@ mod group_id_tests {
     fn group_capacity_rejects_the_empty_slot_sentinel_before_insertion() {
         assert!(check_group_capacity(MAX_GROUPS - 1, 1).is_ok());
         let error = check_group_capacity(MAX_GROUPS - 1, 2).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::QuotaExceeded);
+        assert_eq!(error.code, goose_common::ErrorCode::QuotaExceeded);
         assert!(check_group_capacity(MAX_GROUPS, 1).is_err());
         assert!(check_group_capacity(usize::MAX, usize::MAX).is_err());
 
@@ -701,23 +701,23 @@ mod slot_hash_tests {
         // A 64-bucket exchange routes on the low six hash bits, so one worker
         // can receive only keys that agree on them.
         let keys: Vec<i64> = (0..)
-            .filter(|&k: &i64| goose_ir::hash::hash_u64(k as u64) & 63 == 0)
+            .filter(|&k: &i64| goose_common::hash::hash_u64(k as u64) & 63 == 0)
             .take(10_000)
             .collect();
         let mut table = I64AggTable::with_config(&DataType::Int64, Arc::new(vec![]), 16);
         for (gid, &k) in keys.iter().enumerate() {
-            let hash = goose_ir::hash::hash_u64(k as u64);
+            let hash = goose_common::hash::hash_u64(k as u64);
             assert_eq!(table.find_or_insert(k, hash), gid as u32);
         }
         for (gid, &k) in keys.iter().enumerate() {
-            let hash = goose_ir::hash::hash_u64(k as u64);
+            let hash = goose_common::hash::hash_u64(k as u64);
             assert_eq!(table.find_or_insert(k, hash), gid as u32);
         }
         assert_eq!(table.num_groups, keys.len());
         let mask = table.slots.len() - 1;
-        let homes: goose_ir::hash::TableSet<usize> = keys
+        let homes: goose_common::hash::TableSet<usize> = keys
             .iter()
-            .map(|&k| slot_hash(goose_ir::hash::hash_u64(k as u64)) as usize & mask)
+            .map(|&k| slot_hash(goose_common::hash::hash_u64(k as u64)) as usize & mask)
             .collect();
         // The raw low bits would leave at most one home slot in 64 reachable.
         assert!(
@@ -725,13 +725,13 @@ mod slot_hash_tests {
             "{} distinct homes",
             homes.len()
         );
-        let mean = mean_probe_length(&table, |gid| goose_ir::hash::hash_u64(keys[gid] as u64));
+        let mean = mean_probe_length(&table, |gid| goose_common::hash::hash_u64(keys[gid] as u64));
         assert!(mean < 2.0, "mean probe length {mean}");
 
         // String keys also derive their slot tags from the mixed hash.
         let mut strings = Utf8AggTable::new(Arc::new(vec![]), 16);
         let names: Vec<String> = (0..).map(|i| format!("key-{i}")).take(4096).collect();
-        let hash = |gid: usize| goose_ir::hash::hash_u64(gid as u64) << 6;
+        let hash = |gid: usize| goose_common::hash::hash_u64(gid as u64) << 6;
         for _ in 0..2 {
             for (gid, name) in names.iter().enumerate() {
                 let view = StringView::new_inline(name.as_bytes());

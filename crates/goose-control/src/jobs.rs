@@ -56,16 +56,16 @@ pub fn new_job_id() -> String {
     static STATE: Mutex<(u64, u16, u64)> = Mutex::new((0, 0, 0));
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-    let context = goose_ir::GlobalContext::current();
+    let context = goose_common::GlobalContext::current();
     if let Some(runtime) = context.simulation() {
         // Virtual time, a per-run tag, and the run's own sequence: replayable for a
         // seed and ordered by creation, independent of other runs in the process.
-        let tag = goose_ir::runtime::EntropyDomain::Ids.derive_seed(runtime.seed()) as u16;
+        let tag = goose_common::runtime::EntropyDomain::Ids.derive_seed(runtime.seed()) as u16;
         let ms = u64::try_from(context.now_unix_millis()).unwrap_or(0);
         return encode_job_id(
             (u128::from(ms) << 80)
                 | (u128::from(tag) << 64)
-                | u128::from(runtime.next_sequence(goose_ir::runtime::EntropyDomain::Ids)),
+                | u128::from(runtime.next_sequence(goose_common::runtime::EntropyDomain::Ids)),
         );
     }
     let now = now_epoch_ms();
@@ -76,7 +76,7 @@ pub fn new_job_id() -> String {
         // Include a random seed even if two hosts report identical clocks and process IDs.
         hash.update(
             &context
-                .entropy_u64(goose_ir::runtime::EntropyDomain::Ids)
+                .entropy_u64(goose_common::runtime::EntropyDomain::Ids)
                 .to_le_bytes(),
         );
         hash.update(&context.now_unix_nanos().to_le_bytes());
@@ -171,7 +171,7 @@ impl JobState {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(try_from = "JobEnvelope")]
 pub struct JobRequest {
-    pub tenant: goose_ir::TenantTag,
+    pub tenant: goose_common::TenantTag,
     pub sql: String,
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
@@ -180,7 +180,7 @@ pub struct JobRequest {
     pub wait_ms: Option<u64>,
     pub limits: JobLimits,
     pub result_mode: Option<String>,
-    pub stage_execution_mode: Option<goose_ir::StageExecutionMode>,
+    pub stage_execution_mode: Option<goose_common::StageExecutionMode>,
     /// Optional upstream materialized job results bound as read-only cell tables (`alias ->
     /// job_id`).
     pub inputs: BTreeMap<String, String>,
@@ -198,7 +198,7 @@ pub(crate) struct JobEnvelope {
     limits: JobLimits,
     result_mode: Option<String>,
     #[serde(default, deserialize_with = "stage_execution_mode")]
-    stage_execution_mode: Option<goose_ir::StageExecutionMode>,
+    stage_execution_mode: Option<goose_common::StageExecutionMode>,
     /// Optional upstream materialized job results bound as read-only cell tables (`alias ->
     /// job_id`).
     #[serde(default)]
@@ -279,7 +279,7 @@ pub(super) fn parse_remote_workspace(
 
 fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<goose_ir::StageExecutionMode>, D::Error> {
+) -> Result<Option<goose_common::StageExecutionMode>, D::Error> {
     Option::<String>::deserialize(deserializer)?
         .map(|s| s.parse().map_err(serde::de::Error::custom))
         .transpose()
@@ -352,7 +352,7 @@ const MAX_INPUTS_PER_JOB: usize = 32;
 
 /// Default inline input limit, capped at one eighth of memory with a 16 MiB floor.
 pub fn default_max_input_bytes() -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map(|bytes| (bytes / 8).clamp(16 << 20, DEFAULT_MAX_INPUT_BYTES))
         .unwrap_or(DEFAULT_MAX_INPUT_BYTES)
@@ -557,7 +557,7 @@ impl JobRecord {
 
     pub fn into_query_response(
         self,
-        schema: goose_ir::Schema,
+        schema: goose_types::Schema,
         batches: Vec<goose_vector::RowVector>,
     ) -> QueryExecutionResponse {
         QueryExecutionResponse {
@@ -636,7 +636,7 @@ impl JobRecord {
         }
     }
     fn finish_error(&mut self, error: &ControlError) {
-        let state = if error.code == goose_ir::ErrorCode::Cancelled {
+        let state = if error.code == goose_common::ErrorCode::Cancelled {
             JobState::Cancelled
         } else {
             JobState::Failed
@@ -644,7 +644,7 @@ impl JobRecord {
         self.finish(state, Some((error.code, error.message.clone())));
     }
 
-    fn finish(&mut self, state: JobState, error: Option<(goose_ir::ErrorCode, String)>) {
+    fn finish(&mut self, state: JobState, error: Option<(goose_common::ErrorCode, String)>) {
         self.state = state;
         self.progress.phase = format!("{state:?}").to_ascii_lowercase();
         self.progress.active_workers = 0;
@@ -652,7 +652,7 @@ impl JobRecord {
         if self.error_detail.is_none()
             && let Some((code, message)) = &error
         {
-            let report = goose_ir::ErrorReport::new(*code, message.clone());
+            let report = goose_common::ErrorReport::new(*code, message.clone());
             self.error_detail = Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
         }
         self.error =
@@ -970,7 +970,7 @@ impl Drop for JobReservation {
                     record.finish(
                         JobState::Failed,
                         Some((
-                            goose_ir::ErrorCode::Internal,
+                            goose_common::ErrorCode::Internal,
                             "Job execution interrupted".into(),
                         )),
                     );
@@ -1253,7 +1253,7 @@ impl JobManager {
                 >= max as usize
         }) {
             return Err(ControlError::new(
-                goose_ir::ErrorCode::QuotaExceeded,
+                goose_common::ErrorCode::QuotaExceeded,
                 "Principal concurrent job quota reached",
             )
             .into());
@@ -1271,7 +1271,7 @@ impl JobManager {
             match prepare(&mut job) {
                 Ok(value) => Some(value),
                 Err(e)
-                    if e.code == goose_ir::ErrorCode::Timeout
+                    if e.code == goose_common::ErrorCode::Timeout
                         || deadline.remaining_ms() == Some(0) =>
                 {
                     None
@@ -1398,7 +1398,7 @@ impl JobManager {
     pub(crate) fn root_output(
         &self,
         id: &str,
-        schema: &goose_ir::Schema,
+        schema: &goose_types::Schema,
     ) -> Option<goose_exec::engine::RootOutput> {
         let mut active = self.active.lock();
         let job = active.get_mut(id)?;
@@ -1660,7 +1660,7 @@ impl JobManager {
             }
             let Some(upstream) = self.store.get(upstream_id) else {
                 exn::bail!(ControlError::new(
-                    goose_ir::ErrorCode::Expired,
+                    goose_common::ErrorCode::Expired,
                     format!(
                         "Materialized result for cell '{alias}' (job {upstream_id}) has expired or is no longer retained; re-run the upstream cell"
                     ),
@@ -1691,7 +1691,7 @@ impl JobManager {
             }
             let data = self.results.open(&upstream).map_err(|err| match err {
                 PageError::Expired => ControlError::new(
-                    goose_ir::ErrorCode::Expired,
+                    goose_common::ErrorCode::Expired,
                     format!(
                         "Materialized result for cell '{alias}' (job {upstream_id}) has expired; re-run the upstream cell"
                     ),
@@ -2029,8 +2029,8 @@ impl JobManager {
                 let code = r
                     .error_code
                     .as_deref()
-                    .and_then(goose_ir::ErrorCode::from_str_name)
-                    .unwrap_or(goose_ir::ErrorCode::Cancelled);
+                    .and_then(goose_common::ErrorCode::from_str_name)
+                    .unwrap_or(goose_common::ErrorCode::Cancelled);
                 exn::bail!(ControlError::new(
                     code,
                     r.error.unwrap_or_else(|| CANCELLED.into())
@@ -2096,14 +2096,14 @@ impl JobManager {
             let mut q = execute(last, max_rows, id)?;
             q.referenced_tables.get_or_insert_default().extend(sources);
             if let Some(plan) = &q.explain_text {
-                let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+                let schema = Arc::new(goose_types::Schema::new(vec![goose_types::Field::new(
                     "plan",
-                    goose_ir::DataType::Utf8,
+                    goose_types::DataType::Utf8,
                     false,
                 )]));
                 let v = goose_vector::Vector::from_scalars(
-                    &goose_ir::DataType::Utf8,
-                    &[goose_ir::ScalarValue::Utf8(plan.clone())],
+                    &goose_types::DataType::Utf8,
+                    &[goose_value::ScalarValue::Utf8(plan.clone())],
                 )
                 .map_err(|e| ControlError::internal(e.to_string()))?;
                 q.batches = vec![
@@ -2266,7 +2266,7 @@ impl JobManager {
                 };
                 r.sql_location = err.sql_location.clone();
                 let mut report = err.error_report();
-                report.context.merge_missing(&goose_ir::ErrorContext {
+                report.context.merge_missing(&goose_common::ErrorContext {
                     query_id: Some(id.to_string()),
                     ..Default::default()
                 });
@@ -2333,7 +2333,7 @@ fn default_input_limit_scales_with_memory_capacity() {
         (Some(2 << 30), DEFAULT_MAX_INPUT_BYTES),
         (None, DEFAULT_MAX_INPUT_BYTES),
     ] {
-        let _guard = goose_ir::GlobalContext::isolated()
+        let _guard = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(capacity)
             .build()
             .enter();
@@ -2346,8 +2346,8 @@ mod tests;
 
 #[cfg(test)]
 mod simulated_ids {
-    use goose_ir::GlobalContext;
-    use goose_ir::runtime::SimRuntime;
+    use goose_common::GlobalContext;
+    use goose_common::runtime::SimRuntime;
 
     #[test]
     fn simulated_job_ids_replay_by_seed_and_sort_by_creation() {

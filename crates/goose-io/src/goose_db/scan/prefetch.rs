@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use exn::Result;
 use goose_format::predicate::EarlyPredicate;
-use goose_ir::Schema;
+use goose_types::Schema;
 
 use super::GooseFilterStage;
 use super::GooseTableSource;
@@ -151,7 +151,7 @@ pub(in crate::goose_db) fn slice_coalesced_paged_col(
 pub(super) fn estimate_col_selectivity(
     sv: catalog::StripeView<'_>,
     orig_col: usize,
-    col_type: &goose_ir::DataType,
+    col_type: &goose_types::DataType,
     preds: &[EarlyPredicate],
 ) -> f64 {
     let col_view = sv.column(orig_col).ok();

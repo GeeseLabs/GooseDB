@@ -18,7 +18,7 @@
 //! Set `GOOSE_FUZZ_SMOKE_SEED` to explore another mutation stream and `GOOSE_FUZZ_SMOKE_CASES`
 //! to override the per-target case count; a failure prints the case number and input bytes.
 
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use goose_test_utils::fuzz;
 use goose_test_utils::fuzz::goose_file::Depth;
 

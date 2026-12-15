@@ -35,7 +35,7 @@
 //! same width.
 
 use exn::Result;
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
@@ -502,7 +502,7 @@ pub fn aggregate_pfor_i64(
 #[cfg(test)]
 mod tests {
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
+    use goose_types::DataType;
 
     use super::*;
     use crate::paged::bitpack::encode_null_header;

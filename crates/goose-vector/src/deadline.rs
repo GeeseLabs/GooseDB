@@ -17,7 +17,7 @@ use std::time::Duration;
 
 /// An admission deadline on this host's monotonic clock. RPCs transmit only the
 /// remaining duration, because monotonic readings are meaningful in one process only.
-/// The clock comes from [`goose_ir::GlobalContext::monotonic_ns`], so deadlines keep
+/// The clock comes from [`goose_common::GlobalContext::monotonic_ns`], so deadlines keep
 /// expiring under a fixed wall clock and follow virtual time in a simulation. The end
 /// is kept in nanoseconds; milliseconds are only an interface unit.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +71,7 @@ impl QueryDeadline {
     }
 }
 fn now_ns() -> u64 {
-    goose_ir::GlobalContext::current().monotonic_ns()
+    goose_common::GlobalContext::current().monotonic_ns()
 }
 
 #[cfg(test)]
@@ -79,8 +79,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
-    use goose_ir::GlobalContext;
-    use goose_ir::runtime::SimRuntime;
+    use goose_common::GlobalContext;
+    use goose_common::runtime::SimRuntime;
 
     use super::*;
 
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn deadlines_expire_under_a_fixed_wall_clock() {
-        let clock = Arc::new(goose_ir::runtime::SimClock::new(0));
+        let clock = Arc::new(goose_common::runtime::SimClock::new(0));
         let context = GlobalContext::isolated()
             .unix_micros(0)
             .monotonic_clock(clock.clone())
@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn the_earliest_deadline_wins_in_either_order() {
-        let clock = Arc::new(goose_ir::runtime::SimClock::new(0));
+        let clock = Arc::new(goose_common::runtime::SimClock::new(0));
         let context = GlobalContext::isolated()
             .monotonic_clock(clock.clone())
             .build();
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn deadlines_keep_nanosecond_precision_and_saturate_in_one_unit() {
-        let clock = Arc::new(goose_ir::runtime::SimClock::new(1_500_000));
+        let clock = Arc::new(goose_common::runtime::SimClock::new(1_500_000));
         let context = GlobalContext::isolated()
             .monotonic_clock(clock.clone())
             .build();

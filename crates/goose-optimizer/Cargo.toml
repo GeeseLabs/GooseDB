@@ -29,8 +29,12 @@ workspace = true
 
 # Pure IR + function constant-folding optimizer (no tokio, serde, arrow, parquet, or cache2).
 [dependencies]
+goose-common = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 goose-vector = { workspace = true }
 stacksafe = { workspace = true }
 

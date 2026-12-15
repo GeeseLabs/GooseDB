@@ -23,10 +23,10 @@ use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
-use goose_ir::GlobalContext;
-use goose_ir::TenantTag;
-use goose_ir::TenantWfqSnapshot;
-use goose_ir::WfqClock;
+use goose_common::GlobalContext;
+use goose_common::TenantTag;
+use goose_common::TenantWfqSnapshot;
+use goose_common::WfqClock;
 
 use crate::IoError;
 use crate::QueryDeadline;
@@ -398,7 +398,7 @@ impl Drop for WeightedIoPermit<'_> {
 
 fn expired() -> IoError {
     IoError::new(
-        goose_ir::ErrorCode::Cancelled,
+        goose_common::ErrorCode::Cancelled,
         "I/O admission deadline expired",
     )
 }

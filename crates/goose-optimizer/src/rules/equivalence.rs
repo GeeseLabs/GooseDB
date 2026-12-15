@@ -22,13 +22,9 @@ use std::sync::Arc;
 
 use goose_function::expr_is_infallible;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::combine_conjunction;
 use goose_ir::domain::DomainCut;
@@ -44,6 +40,10 @@ pub(super) use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::properties::widen_domain;
 use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::bindings::ExprKey;
 use super::bindings::column_key;
@@ -101,7 +101,7 @@ fn resolved_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     (f.key() == column_key(e)?).then_some(i)
 }
 
-fn bound(e: &Expr, s: &goose_ir::Schema) -> Option<Expr> {
+fn bound(e: &Expr, s: &goose_types::Schema) -> Option<Expr> {
     map_columns(e, |c| resolved_col_ref(s, resolved_slot(c, s)?))
 }
 
@@ -1322,7 +1322,7 @@ fn derive_direct_consts(plan: &LogicalPlan, mut children: Vec<DirectConsts>) -> 
 
 fn substitute_constant_columns(
     plan: LogicalPlan,
-) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
     #[stacksafe::stacksafe]
     fn walk(
         mut plan: LogicalPlan,
@@ -1336,13 +1336,13 @@ fn substitute_constant_columns(
             bool,
             DirectConsts,
         ),
-        goose_ir::IrError,
+        goose_common::IrError,
     > {
         if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
             let with_ptr = ctes.as_ptr() as usize;
             let mut undo = Vec::with_capacity(ctes.len());
             let outcome =
-                (|| -> Result<(bool, LogicalProperties, bool, DirectConsts), goose_ir::IrError> {
+                (|| -> Result<(bool, LogicalProperties, bool, DirectConsts), goose_common::IrError> {
                     let mut changed = false;
                     let mut safe = true;
                     for def in ctes.iter_mut() {
@@ -1759,7 +1759,7 @@ fn propagate_key_bounds(
     filter: Option<&Expr>,
     scope: &mut Scope,
     target_infallible: bool,
-) -> Result<bool, goose_ir::IrError> {
+) -> Result<bool, goose_common::IrError> {
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
     let mut keys = HashSet::new();
@@ -3651,15 +3651,15 @@ fn propagate(
     rewrite: &mut impl FnMut(
         LogicalPlan,
         RewriteCtx<'_>,
-    ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError>,
-) -> Result<PropagateOut, goose_ir::IrError> {
+    ) -> Result<Transformed<LogicalPlan>, goose_common::IrError>,
+) -> Result<PropagateOut, goose_common::IrError> {
     let mark = arena.entries.len();
     if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
         let with_ptr = ctes.as_ptr() as usize;
         let layer_map = Rc::new(std::cell::RefCell::new(ScopeLog::with_capacity(ctes.len())));
         let mut step = 0usize;
         let mut undo = Vec::with_capacity(ctes.len());
-        let outcome = (|| -> Result<_, goose_ir::IrError> {
+        let outcome = (|| -> Result<_, goose_common::IrError> {
             let mut changed = false;
             let mut safe = true;
             for (idx, def) in ctes.iter_mut().enumerate() {
@@ -4334,11 +4334,11 @@ impl OptimizerRule for EquivalencePropagation {
     fn name(&self) -> &'static str {
         "EquivalencePropagation"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         fn rewrite(
             mut p: LogicalPlan,
             ctx: RewriteCtx<'_>,
-        ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+        ) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
             let scope = ctx.scope;
             let safe = ctx.safe;
             let allow_ineq = ctx.allow_ineq;
@@ -4943,13 +4943,13 @@ impl OptimizerRule for EquivalencePropagation {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
     use crate::test_utils::filter;
@@ -5354,7 +5354,11 @@ mod tests {
         let d = col_ref(schema.field(0));
         let b = col_ref(schema.field(1));
         let t = LogicalPlan::TableScan(TableScanSpec::new("t", schema));
-        let date = |s| lit(ScalarValue::Date32(goose_ir::parse_date32(s).unwrap()));
+        let date = |s| {
+            lit(ScalarValue::Date32(
+                goose_types::temporal::parse_date32(s).unwrap(),
+            ))
+        };
         let bounded = filter(
             t,
             d.clone()
@@ -5876,7 +5880,7 @@ mod tests {
             Schema::new(vec![Field::new("b", DataType::Variant, false)]),
         ));
         let v_lit = lit(ScalarValue::Variant(
-            goose_ir::variant::VariantValue::decimal128(10, 1),
+            goose_variant::VariantValue::decimal128(10, 1),
         ));
         let v_filtered = filter(v_a, col("a").eq(v_lit.clone()));
         let v_schema = v_filtered.schema();

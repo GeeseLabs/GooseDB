@@ -123,7 +123,7 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
     fn discover_pivot_values(
         &self,
         plan: LogicalPlan,
-    ) -> exn::Result<Vec<goose_ir::ScalarValue>, goose_sql::SqlError> {
+    ) -> exn::Result<Vec<goose_value::ScalarValue>, goose_sql::SqlError> {
         match self.pivot_discovery {
             PivotDiscovery::Execute => return self.session.discover_pivot_values(plan),
             PivotDiscovery::Defer(requested) => requested.set(true),
@@ -295,9 +295,9 @@ impl QueryPreview {
                     .and_then(|_| u64::try_from(self.known_bytes).ok());
                 if matches!(statement, SqlStatement::Explain { .. }) {
                     // Materialized jobs expose the plan as one text row.
-                    self.schema = Schema::new(vec![goose_ir::Field::new(
+                    self.schema = Schema::new(vec![goose_types::Field::new(
                         "plan",
-                        goose_ir::DataType::Utf8,
+                        goose_types::DataType::Utf8,
                         false,
                     )]);
                     self.rows = Some(1);

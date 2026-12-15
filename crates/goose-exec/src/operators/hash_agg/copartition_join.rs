@@ -24,9 +24,9 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::DataType;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::FixedColumnRef;
@@ -943,7 +943,7 @@ fn find_i64_match(
     if right.num_groups == 0 {
         return None;
     }
-    let hash = goose_ir::hash::hash_u64(key as u64);
+    let hash = goose_common::hash::hash_u64(key as u64);
     let mask = right.slots.len() - 1;
     let slot_key = AggHashTable::<I64KeyStore>::slot_key(hash);
     let (ids, tag) = AggHashTable::<I64KeyStore>::slot_bits(mask, slot_key);

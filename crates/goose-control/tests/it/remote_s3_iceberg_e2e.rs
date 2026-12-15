@@ -24,6 +24,7 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use goose_common::ErrorCode;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::RoutingMode;
@@ -38,11 +39,10 @@ use goose_io::caching::process_cache;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use serde_json::json;
 
 use crate::common;
@@ -147,11 +147,11 @@ async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {
         let cleanup = |age_secs: u64, dry_run| {
             let now_secs = 1_767_225_600 + age_secs;
             let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now_secs);
-            let _clock = goose_ir::GlobalContext::builder_from_host()
+            let _clock = goose_common::GlobalContext::builder_from_host()
                 .fixed_time(now)
                 .build()
                 .enter();
-            let cutoff = goose_ir::GlobalContext::current().now_unix_millis() - 1000;
+            let cutoff = goose_common::GlobalContext::current().now_unix_millis() - 1000;
             goose_io::iceberg::remove_orphan_files_location(
                 &location,
                 Some(cutoff),
@@ -205,7 +205,7 @@ fn build_remote_s3_iceberg_v3_objects(prefix: &str) -> (String, HashMap<String, 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_s3_iceberg_rest_vended_creds_cache2_and_distributed_worker_e2e() {
-    goose_ir::GlobalContext::builder_from_host()
+    goose_common::GlobalContext::builder_from_host()
         .build()
         .scope(check_isolated_remote_cache())
         .await;
@@ -214,7 +214,7 @@ async fn remote_s3_iceberg_rest_vended_creds_cache2_and_distributed_worker_e2e()
 fn spawn_with_test_context<T: Send + 'static>(
     run: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let global = goose_ir::GlobalContext::current();
+    let global = goose_common::GlobalContext::current();
     tokio::task::spawn_blocking(move || {
         let _context = global.enter();
         run()
@@ -780,7 +780,7 @@ async fn check_isolated_remote_cache() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coordinator_cache_counts_parquet_and_iceberg_source_reads_seen_by_s1() {
-    goose_ir::GlobalContext::builder_from_host()
+    goose_common::GlobalContext::builder_from_host()
         .build()
         .scope(check_remote_origin_counters())
         .await;

@@ -289,7 +289,7 @@ impl ControlCatalog {
             match staged.register_goose_table(name.clone(), &location, Some(&physical), credentials)
             {
                 Ok(record) => changes.records.push(record),
-                Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => {
+                Err(error) if error.code == goose_common::ErrorCode::TableNotFound => {
                     changes.removed.push(name)
                 }
                 Err(error) => return Err(error),

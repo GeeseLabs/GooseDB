@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use goose_ir::BinaryOp;
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 
 use super::filter::FilterStage;
 use super::filter::defer_sparse_stage;
@@ -187,9 +187,9 @@ fn sparse_stages_keep_required_membership_and_static_predicates() {
 fn compressed_sorted_key_does_not_hide_the_cost_of_dense_membership_probes() {
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use parquet::file::metadata::ColumnChunkMetaData;
     use parquet::file::metadata::RowGroupMetaData;
     use parquet::schema::parser::parse_message_type;
@@ -277,9 +277,9 @@ fn compressed_sorted_key_does_not_hide_the_cost_of_dense_membership_probes() {
 fn same_column_cmp_bounds_match_between_selectivity() {
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use parquet::file::metadata::ColumnChunkMetaData;
     use parquet::file::metadata::RowGroupMetaData;
     use parquet::file::statistics::Statistics;
@@ -530,11 +530,11 @@ fn online_feedback_reorders_filter_stages_and_disables_ineffective_advisory_rf()
 fn hive_schema_union_widens_before_filtering_hidden_columns() {
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
@@ -948,9 +948,9 @@ fn on_disk_bloom_bails_out_on_unproductive_column_and_keeps_productive_column() 
 
 #[test]
 fn integer_membership_prunes_metadata_gaps_only_with_a_complete_key_set() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use crate::stats::can_prune_with_filters;
     let sparse = [i64::MIN, -10, -10, i64::MAX];
@@ -981,10 +981,10 @@ fn integer_membership_prunes_metadata_gaps_only_with_a_complete_key_set() {
 
 #[test]
 fn bounded_sparse_domains_reject_only_complete_signed_intervals() {
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::filter::SparseRowGroups;
 
@@ -1693,7 +1693,7 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
     let truncated_table = build_byte_array_table(&overlap_str_ranges, false);
     assert_eq!(
         truncated_table.column_stats("s").and_then(|c| c.min_value),
-        Some(goose_ir::ScalarValue::Utf8("k1a".to_string()))
+        Some(goose_value::ScalarValue::Utf8("k1a".to_string()))
     );
     assert_eq!(
         truncated_table.equi_join_distinct_estimate("s"),
@@ -2363,9 +2363,9 @@ mod object_store_scan {
     use arrow_schema::Schema as ArrowSchema;
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
-    use goose_ir::ScalarValue;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_value::ScalarValue;
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
 
@@ -2834,7 +2834,7 @@ mod object_store_scan {
         for rg in 0..GROUPS {
             let range = super::super::morsel::dictionary_first_range(
                 cf.metadata.row_group(rg).column(1),
-                &goose_ir::DataType::Utf8,
+                &goose_types::DataType::Utf8,
                 cf.file_size,
                 table.object_store_opts.coalesce,
             )
@@ -3010,7 +3010,7 @@ fn parallel_local_open_plan_lazy_stats_and_cursor_metadata_parity() {
     use arrow_array::Int64Array;
     use arrow_array::RecordBatch;
     use arrow_array::StringArray;
-    use goose_ir::GlobalContext;
+    use goose_common::GlobalContext;
     use goose_ir::col;
     use goose_ir::lit;
     use parquet::arrow::ArrowWriter;
@@ -3337,11 +3337,11 @@ fn hive_scan_estimate_counts_unprojected_filter_columns_once() {
 fn hive_filters_run_before_file_reads_with_no_output_columns() {
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
@@ -3382,7 +3382,7 @@ fn hive_filters_run_before_file_reads_with_no_output_columns() {
     )
     .unwrap();
     assert!(table.supports_unprojected_filters());
-    let ds = goose_ir::parse_date32("2026-01-01").unwrap();
+    let ds = goose_types::temporal::parse_date32("2026-01-01").unwrap();
     let filters = [
         col("ds").eq(lit(ScalarValue::Date32(ds))),
         col("amount").gt(lit(100i64)),
@@ -3460,7 +3460,7 @@ fn narrow_bloom_and_prefix_page_index_skip_scan_work() {
     let table = ParquetTableSource::from_bytes("t", writer.into_inner().unwrap().into()).unwrap();
     // TRY_CAST is only a zone-map predicate. Its bounds exclude the first
     // group before any page index is loaded or decoder predicate is built.
-    let above = goose_ir::try_cast(col("k"), goose_ir::DataType::Int64).gt(lit(510_i64));
+    let above = goose_ir::try_cast(col("k"), goose_types::DataType::Int64).gt(lit(510_i64));
     let (_, stats) = table.plan_morsels(Some(&[0]), &[above], 256).unwrap();
     assert_eq!((stats.total_row_groups, stats.pruned_row_groups), (2, 1));
     assert!(table.files()[0].index_cache.is_empty());
@@ -3497,9 +3497,9 @@ fn narrow_bloom_and_prefix_page_index_skip_scan_work() {
 fn parquet_split_sort_bounds_report_exact_row_group_values() {
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::RowVector;
     use goose_vector::SplitSortBounds;
     use goose_vector::Vector;

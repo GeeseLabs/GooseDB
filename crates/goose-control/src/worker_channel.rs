@@ -524,7 +524,7 @@ impl WorkerChannelClient {
         let reader_tx = tx.clone();
         let reader_coord = Arc::clone(&coord_session);
         let reader_coord_addr = coord_addr.clone();
-        let global = goose_ir::GlobalContext::current();
+        let global = goose_common::GlobalContext::current();
         let reader_task = tokio::spawn(global.scope(async move {
             loop {
                 let msg = match reader.read_message(MAX_TUNNEL_MESSAGE_BYTES).await {

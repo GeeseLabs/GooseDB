@@ -26,10 +26,10 @@ use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
 use goose_control::RoutingMode;
 use goose_control::http_request;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use serde_json::json;
 
 use crate::common;

@@ -47,10 +47,10 @@ use goose_io::iceberg::writer::IcebergTableWriter;
 use goose_io::iceberg::writer::PartitionConfig;
 use goose_io::iceberg::writer::PartitionTransform;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 use goose_vector::Vector;
@@ -1384,7 +1384,11 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
         ),
     ] {
         let err = control.execute_sql(&sql, None).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql, "{sql}: {err}");
+        assert_eq!(
+            err.code,
+            goose_common::ErrorCode::InvalidSql,
+            "{sql}: {err}"
+        );
     }
     assert!(control.catalog.get_table("invalid").is_none());
     assert!(!output.exists());

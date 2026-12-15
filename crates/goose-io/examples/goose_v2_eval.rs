@@ -55,9 +55,9 @@ use goose_io::arrow_ipc::record_batch_to_row_vector;
 use goose_io::arrow_ipc::schema_from_arrow;
 use goose_io::credentials::StorageCredentials;
 use goose_io::is_remote_uri;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::ScanPlanStats;
@@ -1168,7 +1168,7 @@ fn build_parquet_props(
     row_group_rows: usize,
     page_rows: Option<usize>,
     bloom_filter: bool,
-    schema: &goose_ir::Schema,
+    schema: &goose_types::Schema,
 ) -> EvalResult<WriterProperties> {
     let compression = parse_parquet_compression(profile, compression_override)?;
     let row_group_rows = row_group_rows.max(1);
@@ -1695,7 +1695,7 @@ impl ObjectStore for CountingObjectStore {
 }
 
 fn non_empty_env(names: &[&str]) -> Option<String> {
-    let ctx = goose_ir::GlobalContext::current();
+    let ctx = goose_common::GlobalContext::current();
     names.iter().find_map(|name| {
         ctx.env_var(name)
             .map(|v| v.trim().to_owned())

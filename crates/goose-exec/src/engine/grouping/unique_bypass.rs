@@ -18,11 +18,11 @@
 use std::collections::HashSet;
 
 use fastant::Instant;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::GroupingRequest;
 use super::bare_column_index;

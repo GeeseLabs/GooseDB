@@ -17,8 +17,8 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_types::Schema;
 
 use super::GroupingOutput;
 use super::GroupingRequest;
@@ -786,7 +786,7 @@ fn try_enable_narrow_decimal_scan(
             !group_slots[slot]
                 && matches!(
                     input_schema.field(slot).data_type,
-                    goose_ir::DataType::Decimal(1..=18, _)
+                    goose_types::DataType::Decimal(1..=18, _)
                 )
         })
         .collect();
@@ -806,8 +806,8 @@ fn compile_pushed_scan_aggregates(
 ) -> Option<(Vec<goose_vector::ScanAggSpec>, Arc<Schema>)> {
     use goose_ir::AggFunc;
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
     use goose_ir::Expr;
+    use goose_types::DataType;
     use goose_vector::ScanAggAdjOp;
     use goose_vector::ScanAggOp;
     use goose_vector::ScanAggSpec;
@@ -860,11 +860,11 @@ fn compile_pushed_scan_aggregates(
         if col_s != *is {
             return None;
         }
-        let (k_coeff, ks) = goose_ir::decimal::coefficient(lit)?;
+        let (k_coeff, ks) = goose_value::decimal::coefficient(lit)?;
         if ks < 0 || ks > *is {
             return None;
         }
-        let k_scaled = goose_ir::decimal::rescale(k_coeff, ks, *is).ok()?;
+        let k_scaled = goose_types::decimal::rescale(k_coeff, ks, *is).ok()?;
         let k_i64 = i64::try_from(k_scaled).ok()?;
         let max_k = 10u64.pow(u32::from((*ip).min(18)));
         if k_i64.unsigned_abs() >= max_k {

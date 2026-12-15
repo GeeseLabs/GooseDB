@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use arrow_schema::Field as ArrowField;
 use arrow_schema::Schema as ArrowSchema;
-use goose_ir::DataType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;

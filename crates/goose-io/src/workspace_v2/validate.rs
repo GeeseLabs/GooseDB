@@ -280,7 +280,7 @@ impl WorkspaceSpec {
             exn::bail!(IoError::invalid_sql("Empty workspace timezone"));
         }
         if let Some(mode) = &self.defaults.stage_execution_mode {
-            mode.parse::<goose_ir::StageExecutionMode>()
+            mode.parse::<goose_common::StageExecutionMode>()
                 .map_err(|e| IoError::invalid_sql(e.to_string()))?;
         }
         self.limits.validate()?;

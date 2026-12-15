@@ -14,23 +14,23 @@
 
 //! Move eligible aggregate states below dimension joins.
 use goose_ir::AggFunc;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
-use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::cast;
 use goose_ir::col_ref;
 use goose_ir::count;
 use goose_ir::count_star;
 use goose_ir::lit;
-use goose_ir::next_column_id;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::scalar_fn;
 use goose_ir::sum;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
 
 use super::bindings::map_columns;
 use super::bindings::slot;

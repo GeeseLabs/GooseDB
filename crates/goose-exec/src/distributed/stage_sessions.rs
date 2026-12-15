@@ -69,7 +69,7 @@ impl<T: Send + 'static> StageSessions<T> {
                 return Err(item);
             }
             let sessions = self.clone();
-            let context = goose_ir::GlobalContext::current();
+            let context = goose_common::GlobalContext::current();
             let Ok(handle) = Builder::new().name("goose-stage".into()).spawn(move || {
                 let _context = context.enter();
                 sessions.serve();

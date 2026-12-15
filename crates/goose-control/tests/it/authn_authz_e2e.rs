@@ -74,7 +74,7 @@ async fn request(
     )
 }
 fn control(auth: Authenticator) -> ControlPlane {
-    let global = goose_ir::GlobalContext::isolated()
+    let global = goose_common::GlobalContext::isolated()
         .fixed_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         .build();
     ControlPlane::new(goose_control::ControlPlaneConfig {
@@ -815,7 +815,7 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
             let error = invalid_exchange
                 .rest_client_for(&Default::default(), Some(&identity))
                 .expect_err("invalid token type rejected");
-            assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
+            assert_eq!(error.code, goose_common::ErrorCode::AuthRequired);
             for (path, message) in [
                 ("sts-error", "Credential exchange rejected"),
                 ("sts-expired", "Invalid or expired STS credentials"),
@@ -830,7 +830,7 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                 let error = cloud
                     .delegated_storage(Some(&identity), "s3://bucket/events/data")
                     .unwrap_err();
-                assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
+                assert_eq!(error.code, goose_common::ErrorCode::AuthRequired);
                 assert_eq!(error.message, message);
             }
             let mut second_role = spec.mounts["cloud"].clone();

@@ -359,7 +359,7 @@ impl ProgressLine {
             enabled: io::stderr().is_terminal(),
             styled: color
                 && super::color_enabled()
-                && goose_ir::GlobalContext::current()
+                && goose_common::GlobalContext::current()
                     .env_var("TERM")
                     .as_deref()
                     != Some("dumb"),

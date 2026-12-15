@@ -15,8 +15,8 @@
 //! Column payload encodings used before block compression.
 
 use exn::Result;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::StringView;
 use goose_vector::Vector;

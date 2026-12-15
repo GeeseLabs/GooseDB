@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::Vector;
 
 use super::super::stage_layout::Layouts;

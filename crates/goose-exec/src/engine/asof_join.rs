@@ -18,12 +18,12 @@ use std::sync::Arc;
 
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
-use goose_ir::types::cmp_i64_f64;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_types::types::cmp_i64_f64;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -238,7 +238,7 @@ impl Cursor {
             let scope = pool.as_ref().and_then(MemoryPool::enter_eval_memory_scope);
             let mut group = self.keys.eval(&batch)?;
             let time = group.pop().expect("time follows group keys");
-            let mut seen = goose_ir::hash::TableSet::default();
+            let mut seen = goose_common::hash::TableSet::default();
             batch.visit_allocations(|id, _| {
                 seen.insert(id);
             });
@@ -436,7 +436,7 @@ impl AsofMerge {
 
 #[test]
 fn asof_cursor_adopts_evaluated_keys_at_the_live_byte_limit() {
-    let schema = Schema::new(vec![goose_ir::Field::new("t", DataType::Int64, false)]);
+    let schema = Schema::new(vec![goose_types::Field::new("t", DataType::Int64, false)]);
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 1))],
@@ -467,10 +467,10 @@ fn asof_cursor_adopts_evaluated_keys_at_the_live_byte_limit() {
 #[test]
 fn computed_asof_cursors_match_interpreted_predecessors() {
     use goose_ir::BinaryOp;
-    use goose_ir::Field;
     use goose_ir::binary;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::Field;
 
     use crate::expr_eval::eval_expr;
 

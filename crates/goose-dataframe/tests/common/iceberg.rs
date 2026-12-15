@@ -15,7 +15,7 @@
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 use goose_io::IcebergTableSource;
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 
 fn source<'a>(ctx: &'a SessionContext, name: &str) -> &'a IcebergTableSource {
     ctx.catalog()[name].as_any().downcast_ref().unwrap()

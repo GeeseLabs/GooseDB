@@ -29,11 +29,11 @@ use aggregate::build_empty_pushed_agg_batch;
 use bytes::Bytes;
 use exn::Result;
 use fastant::Instant;
+use goose_common::ErrorCode;
 use goose_format::predicate::eval_early_predicates;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_value::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::ConstantVector;
 use goose_vector::FlatVector;
@@ -524,8 +524,9 @@ impl GooseMorselCursor {
             .iter()
             .map(|&i| self.decode_field_for(i))
             .collect();
-        let mut merged = RowVector::concat(Arc::new(goose_ir::Schema::new(phys_fields)), batches)
-            .map_err(IoError::from_vector)?;
+        let mut merged =
+            RowVector::concat(Arc::new(goose_types::Schema::new(phys_fields)), batches)
+                .map_err(IoError::from_vector)?;
         merged.schema = Arc::clone(&self.morsel.output_schema);
         Ok(merged)
     }

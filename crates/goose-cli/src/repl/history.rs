@@ -159,7 +159,7 @@ pub(super) fn config(color: bool, limit: usize) -> rustyline::Result<Config> {
 }
 
 pub(crate) fn path() -> Option<PathBuf> {
-    let global = goose_ir::GlobalContext::current();
+    let global = goose_common::GlobalContext::current();
     let path = crate::config::non_empty_env("GOOSE_HISTORY")
         .map(PathBuf::from)
         .or_else(|| global.home_dir().map(|home| home.join(".goose_history")))?;
@@ -493,14 +493,14 @@ mod tests {
     fn history_persists_multiline_entries_with_private_permissions() {
         let home = std::env::temp_dir().join(goose_io::new_run_id());
         let explicit = home.join("nested").join("sql-history");
-        let global = goose_ir::GlobalContext::isolated()
+        let global = goose_common::GlobalContext::isolated()
             .home_dir(home.clone())
             .build();
         {
             let _context = global.enter();
             assert_eq!(path(), Some(home.join(".goose_history")));
         }
-        let global = goose_ir::GlobalContext::isolated()
+        let global = goose_common::GlobalContext::isolated()
             .home_dir(home.clone())
             .env("GOOSE_HISTORY", explicit.as_os_str())
             .build();

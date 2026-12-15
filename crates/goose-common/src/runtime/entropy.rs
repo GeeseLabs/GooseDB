@@ -67,7 +67,7 @@ impl SplitMix64 {
         Self { state: seed }
     }
 
-    /// The finalizer applied to `state + GAMMA`; it matches `goose_ir::sample_bits`.
+    /// The finalizer applied to `state + GAMMA`; it matches `goose_common::sample_bits`.
     pub const fn mix(value: u64) -> u64 {
         let x = value.wrapping_add(Self::GAMMA);
         let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

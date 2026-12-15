@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 
 use super::*;
 use crate::registry::FuncRegistry;

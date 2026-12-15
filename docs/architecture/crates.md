@@ -16,15 +16,19 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 
 | Crate | Allowed normal dependencies | Kind of rule |
 | --- | --- | --- |
-| `goose-ir` | `hashcrew`, `stacksafe` | Exact |
-| `goose-vector` | `goose-ir`, `exn`, `macroweave` | Exact |
-| `goose-function` | `goose-ir`, `goose-vector`, `exn`, `regex`, `stacksafe` | Exact |
-| `goose-optimizer` | `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` | Exact |
-| `goose-sql` | `goose-function`, `goose-ir`, `exn`, `nom`, `nom-rule`, `stacksafe` | Exact |
-| `goose-exec` | `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` | Exact |
-| `goose-dataframe` | `goose-exec`, `goose-function`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `exn`, `parking_lot`, `tikv-jemallocator` | Exact |
-| `goose-control` | `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` | Exact |
-| `goose-format` | `bytes`, `crc32fast`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `rkyv`, `zstd` | Exact |
+| `goose-common` | `hashcrew` | Exact |
+| `goose-types` | `goose-common` | Exact |
+| `goose-variant` | `goose-common`, `goose-types`, `stacksafe` | Exact |
+| `goose-value` | `goose-common`, `goose-types`, `goose-variant` | Exact |
+| `goose-ir` | `goose-common`, `goose-types`, `goose-value`, `goose-variant`, `stacksafe` | Exact |
+| `goose-vector` | `goose-common`, `goose-ir`, `goose-types`, `goose-value`, `goose-variant`, `exn`, `macroweave` | Exact |
+| `goose-function` | `goose-common`, `goose-ir`, `goose-types`, `goose-value`, `goose-variant`, `goose-vector`, `exn`, `regex`, `stacksafe` | Exact |
+| `goose-optimizer` | `goose-common`, `goose-function`, `goose-ir`, `goose-types`, `goose-value`, `goose-variant`, `goose-vector`, `stacksafe` | Exact |
+| `goose-sql` | `goose-common`, `goose-function`, `goose-ir`, `goose-types`, `goose-value`, `exn`, `nom`, `nom-rule`, `stacksafe` | Exact |
+| `goose-exec` | `goose-common`, `goose-function`, `goose-ir`, `goose-types`, `goose-value`, `goose-variant`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` | Exact |
+| `goose-dataframe` | `goose-common`, `goose-exec`, `goose-function`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-types`, `goose-value`, `goose-variant`, `goose-vector`, `exn`, `parking_lot`, `tikv-jemallocator` | Exact |
+| `goose-control` | `asyncband`, `blake3`, `goose-common`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-types`, `goose-value`, `goose-variant`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` | Exact |
+| `goose-format` | `bytes`, `crc32fast`, `exn`, `goose-common`, `goose-function`, `goose-ir`, `goose-types`, `goose-value`, `goose-vector`, `lz4_flex`, `rkyv`, `zstd` | Exact |
 | `goose-parquet` | Synchronous Parquet and Arrow decoding, core data crates and page codecs | Forbidden list |
 | `goose-io` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
 | `goose-cli` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
@@ -71,13 +75,13 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 
 ## Host access
 
-Library code does not read the host directly. Environment variables, the clock, the CPU count and cgroup paths are read through one type, the global context (`goose_ir::GlobalContext`). The global context runs in one of two modes: `System` reads the real host, `Hermetic` returns fixed values for tests.
+Library code does not read the host directly. Environment variables, the clock, the CPU count and cgroup paths are read through one type, the global context (`goose_common::GlobalContext`). The global context runs in one of two modes: `System` reads the real host, `Hermetic` returns fixed values for tests.
 
-`cargo x lint` rejects direct host calls outside two allowed files: `crates/goose-ir/src/global.rs` and `crates/goose-dataframe/build.rs`.
+`cargo x lint` rejects direct host calls outside two allowed files: `crates/goose-common/src/global.rs` and `crates/goose-dataframe/build.rs`.
 
 ## Library code rules
 
-The library crates are the nine crates from `goose-ir` to `goose-control` in the table. `cargo x lint` checks their `src/` code for three rules:
+The library crates are the thirteen crates from `goose-common` to `goose-control` in the table. `cargo x lint` checks their `src/` code for three rules:
 
 - No string errors such as `Result<_, String>`; errors use typed error values.
 - No `println!` or `eprintln!`; output goes through return values or structured logging.
@@ -91,4 +95,4 @@ A fourth rule comes from the workspace Clippy settings, which the crates inherit
 
 - `xtask/src/policy.rs`: dependency and source policy.
 - `Cargo.toml`: workspace members and lint levels.
-- `crates/goose-ir/src/global.rs`: the global context.
+- `crates/goose-common/src/global.rs`: the global context.

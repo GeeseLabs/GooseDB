@@ -36,13 +36,13 @@ use goose_io::iceberg::compact::CompactionRun;
 use goose_io::iceberg::decode_compaction_outcome_json;
 use goose_io::iceberg::encode_compaction_task_json;
 use goose_io::mounts::MountKind;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_sql::ContextOptions;
 use goose_sql::ContextTarget;
 use goose_sql::OptimizeKind;
 use goose_sql::SchemaProvider;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use parking_lot::Mutex;
 
 use super::SessionContext;
@@ -509,7 +509,7 @@ pub fn execute_optimize_target_with_cancel(
     let io = DataFrameError::from_io;
     if maintenance_cancelled(cancel) {
         exn::bail!(DataFrameError::new(
-            goose_ir::ErrorCode::Cancelled,
+            goose_common::ErrorCode::Cancelled,
             "OPTIMIZE cancelled"
         ));
     }
@@ -586,7 +586,7 @@ pub fn execute_optimize_target_with_cancel(
         *committed |= counts.committed;
     }
     let cutoff = options.older_than_secs.map(|seconds| {
-        let epoch_ms = goose_ir::GlobalContext::current()
+        let epoch_ms = goose_common::GlobalContext::current()
             .now_system_time()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -632,7 +632,7 @@ fn cancelled_maintenance(
     if counts.committed {
         Ok(counts)
     } else {
-        Err(DataFrameError::new(goose_ir::ErrorCode::Cancelled, "OPTIMIZE cancelled").into())
+        Err(DataFrameError::new(goose_common::ErrorCode::Cancelled, "OPTIMIZE cancelled").into())
     }
 }
 

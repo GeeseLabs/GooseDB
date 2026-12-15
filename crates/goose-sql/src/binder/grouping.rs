@@ -14,18 +14,18 @@
 
 use std::collections::HashSet;
 
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::lit;
-use goose_ir::next_column_id;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
+use goose_value::ScalarValue;
 
 use super::SqlBinder;
 use super::expr::SelectAliases;
@@ -468,7 +468,7 @@ impl Grouping {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
 
     use super::*;
     use crate::binder::test_support::bind;

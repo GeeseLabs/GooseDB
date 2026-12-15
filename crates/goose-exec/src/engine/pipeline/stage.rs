@@ -115,7 +115,7 @@ pub(super) fn seal_pipeline_output<'plan>(
 /// the output or raise an error from the checked SQL filters and pipeline expressions
 /// (matching `LIMIT` early-stop semantics for unread source records).
 fn enable_right_semi_early_stop(source: &PipelineSource<'_>, steps: &mut [StreamStep]) {
-    let mut cur_schema: &goose_ir::Schema = match source {
+    let mut cur_schema: &goose_types::Schema = match source {
         PipelineSource::Table {
             infallible_filters: true,
             output_schema,

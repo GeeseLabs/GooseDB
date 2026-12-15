@@ -19,10 +19,10 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 
 use super::PipelineSinkKind;
 use super::decompose::decompose_pipeline;

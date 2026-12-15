@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
@@ -235,33 +235,33 @@ fn lookup_for(
     Ok((index, charge))
 }
 
-pub(crate) fn is_fixed_width_scalar_type(dt: &goose_ir::DataType) -> bool {
+pub(crate) fn is_fixed_width_scalar_type(dt: &goose_types::DataType) -> bool {
     match dt {
-        goose_ir::DataType::Null
-        | goose_ir::DataType::Boolean
-        | goose_ir::DataType::Int8
-        | goose_ir::DataType::Int16
-        | goose_ir::DataType::Int32
-        | goose_ir::DataType::Int64
-        | goose_ir::DataType::UInt8
-        | goose_ir::DataType::UInt16
-        | goose_ir::DataType::UInt32
-        | goose_ir::DataType::UInt64
-        | goose_ir::DataType::Float32
-        | goose_ir::DataType::Float64
-        | goose_ir::DataType::Decimal(..)
-        | goose_ir::DataType::Date32
-        | goose_ir::DataType::TimestampMicros => true,
-        goose_ir::DataType::Utf8 | goose_ir::DataType::Binary | goose_ir::DataType::Variant => {
-            false
-        }
+        goose_types::DataType::Null
+        | goose_types::DataType::Boolean
+        | goose_types::DataType::Int8
+        | goose_types::DataType::Int16
+        | goose_types::DataType::Int32
+        | goose_types::DataType::Int64
+        | goose_types::DataType::UInt8
+        | goose_types::DataType::UInt16
+        | goose_types::DataType::UInt32
+        | goose_types::DataType::UInt64
+        | goose_types::DataType::Float32
+        | goose_types::DataType::Float64
+        | goose_types::DataType::Decimal(..)
+        | goose_types::DataType::Date32
+        | goose_types::DataType::TimestampMicros => true,
+        goose_types::DataType::Utf8
+        | goose_types::DataType::Binary
+        | goose_types::DataType::Variant => false,
     }
 }
 
 pub(crate) fn single_scalar_value(
     right: &RowVector,
     schema: &Schema,
-) -> exn::Result<goose_ir::ScalarValue, ExecError> {
+) -> exn::Result<goose_value::ScalarValue, ExecError> {
     let dt = &schema
         .fields
         .last()
@@ -549,7 +549,7 @@ impl<'a> SubqueryJoin<'a> {
                     .first()
                     .ok_or_else(|| ExecError::internal("Missing scalar payload"))?;
                 let v = take_with_null_sentinel(column, &payload, dt);
-                if *dt == goose_ir::DataType::Null {
+                if *dt == goose_types::DataType::Null {
                     v
                 } else {
                     Vector::Flat(v.to_flat())
@@ -606,19 +606,19 @@ pub(crate) fn execute(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::ErrorCode;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue::Boolean;
-    use goose_ir::ScalarValue::Int64;
-    use goose_ir::ScalarValue::Null;
-    use goose_ir::ScalarValue::Utf8;
+    use goose_common::ErrorCode;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue::Boolean;
+    use goose_value::ScalarValue::Int64;
+    use goose_value::ScalarValue::Null;
+    use goose_value::ScalarValue::Utf8;
 
     use super::*;
 
-    fn batch(fields: Vec<Field>, columns: Vec<Vec<goose_ir::ScalarValue>>) -> RowVector {
+    fn batch(fields: Vec<Field>, columns: Vec<Vec<goose_value::ScalarValue>>) -> RowVector {
         let schema = Arc::new(Schema::new(fields));
         let columns = schema
             .fields

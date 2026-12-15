@@ -40,9 +40,9 @@ mod union;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::Schema;
 use goose_ir::SinkSpec;
 use goose_ir::SortExpr;
+use goose_types::Schema;
 use goose_vector::RuntimeFilter;
 use goose_vector::SinkDriverWriter;
 use goose_vector::SinkRuntime;

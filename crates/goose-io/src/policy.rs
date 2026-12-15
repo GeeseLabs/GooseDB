@@ -365,7 +365,7 @@ mod tests {
             let location = format!("{}{suffix}", path.display());
             assert_eq!(
                 policy.check_write_path(&location).unwrap_err().code,
-                goose_ir::ErrorCode::AccessDenied,
+                goose_common::ErrorCode::AccessDenied,
                 "{location}"
             );
         }

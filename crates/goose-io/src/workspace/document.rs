@@ -316,7 +316,7 @@ mount second iceberg_rest "https://b.example" {auth=secret.b}"#;
 
     #[test]
     fn resolved_scope_conflicts_are_checked_in_files_and_remote_json() {
-        let context = goose_ir::GlobalContext::isolated()
+        let context = goose_common::GlobalContext::isolated()
             .env("A", "s3://logs/data")
             .env("B", "s3a://logs/data/")
             .build();

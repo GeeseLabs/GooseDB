@@ -15,9 +15,9 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 use super::*;
 
@@ -65,7 +65,7 @@ fn only_the_winning_catalog_revision_is_discoverable_by_location() {
     let stale = prepare();
     let winner = prepare().publish("winner", 2, bytes.clone()).unwrap();
     let error = stale.publish("loser", 2, bytes.clone()).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+    assert_eq!(error.code, goose_common::ErrorCode::CasConflict);
     assert_eq!(catalog.store.discover_metadata(location).unwrap().0, winner);
     let next = prepare().publish("next", 3, bytes).unwrap();
     let delayed = Path::new(&winner).file_name().unwrap().to_str().unwrap();
@@ -129,7 +129,7 @@ fn revisions_are_pinned_per_table_and_recover_after_later_commits() {
             .commit(&orders, &latest, &second, "first-order-commit")
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::CasConflict
+        goose_common::ErrorCode::CasConflict
     );
     assert_eq!(open().lookup(&name("orders")).unwrap().unwrap().1, latest);
     catalog.rename(&orders, name("archived")).unwrap();
@@ -175,7 +175,7 @@ fn independent_processes_compare_the_same_table_revision() {
     use std::process::Stdio;
 
     const CHILD: &str = "GOOSE_TEST_CATALOG_WRITER";
-    if let Some(request) = goose_ir::GlobalContext::current().env_var_os(CHILD) {
+    if let Some(request) = goose_common::GlobalContext::current().env_var_os(CHILD) {
         let (root, table, base, metadata, id): (
             PathBuf,
             NamedTable,
@@ -188,7 +188,7 @@ fn independent_processes_compare_the_same_table_revision() {
         std::io::stdin().read_exact(&mut [0]).unwrap();
         let outcome = match catalog.commit(&table, &base, &metadata, &id) {
             Ok(_) => "published",
-            Err(e) if e.code == goose_ir::ErrorCode::CasConflict => "conflict",
+            Err(e) if e.code == goose_common::ErrorCode::CasConflict => "conflict",
             Err(e) => panic!("unexpected commit error: {e}"),
         };
         std::fs::write(root.join(format!("{id}.out")), outcome).unwrap();
@@ -258,7 +258,7 @@ fn concurrent_registration_publishes_only_one_table_for_a_name() {
     });
     let winner = match (one, two) {
         (Ok(entry), Err(e)) | (Err(e), Ok(entry)) => {
-            assert_eq!(e.code, goose_ir::ErrorCode::CasConflict, "{e}");
+            assert_eq!(e.code, goose_common::ErrorCode::CasConflict, "{e}");
             entry
         }
         _ => panic!("only one UUID can occupy the name"),
@@ -336,9 +336,9 @@ async fn object_store_publishes_one_winner_per_generation() {
         let open = || DirectoryCatalog::open(root, creds.clone()).unwrap();
         let created = name("writable");
         let location = format!("{root}/writable");
-        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        let schema = goose_types::Schema::new(vec![goose_types::Field::new(
             "id",
-            goose_ir::DataType::Int64,
+            goose_types::DataType::Int64,
             true,
         )]);
         let create = |target| {
@@ -372,7 +372,10 @@ async fn object_store_publishes_one_winner_per_generation() {
             )
         };
         let first = commit().unwrap();
-        assert_eq!(commit().unwrap_err().code, goose_ir::ErrorCode::CasConflict);
+        assert_eq!(
+            commit().unwrap_err().code,
+            goose_common::ErrorCode::CasConflict
+        );
         let (_, head) = open().lookup(&created).unwrap().unwrap();
         let current = open().store.metadata(&head.metadata_location).unwrap();
         assert_eq!(current.current_snapshot_id, Some(first.snapshot_id));
@@ -398,7 +401,7 @@ async fn object_store_publishes_one_winner_per_generation() {
         });
         let winner = match (a, b) {
             (Ok(w), Err(e)) | (Err(e), Ok(w)) => {
-                assert_eq!(e.code, goose_ir::ErrorCode::CasConflict);
+                assert_eq!(e.code, goose_common::ErrorCode::CasConflict);
                 w
             }
             _ => panic!("one current-pointer change must win"),

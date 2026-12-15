@@ -26,10 +26,10 @@ use goose_dataframe::goose_session_query_arrow_stream;
 use goose_io::ArrowArrayStream;
 use goose_io::export_arrow_stream;
 use goose_io::import_arrow_stream;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -378,10 +378,10 @@ fn arrow_c_exports_native_integer_and_binary_columns() {
 
     use goose_io::arrow_ffi::export_arrow_batch;
     use goose_io::arrow_ffi::import_arrow_batch;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 

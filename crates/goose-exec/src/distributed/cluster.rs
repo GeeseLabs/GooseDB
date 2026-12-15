@@ -44,7 +44,7 @@ use std::sync::atomic::Ordering;
 pub use coordinator::Coordinator;
 pub use coordinator::StageMembership;
 use exchange_stream::StageExchanges;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use goose_ir::Partitioning;
 use goose_vector::MemoryTableSource;
 use goose_vector::STAGE_SOURCE_KIND_IO;
@@ -116,7 +116,7 @@ struct TcpExecEnv<'a> {
 
 // Bound a direct in-memory transfer even when all workers have ample inbox space.
 fn max_direct_exchange_bytes() -> u64 {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map(|bytes| ((bytes / 16) as u64).clamp(128 << 20, 1024 << 20))
         .unwrap_or(256 << 20)

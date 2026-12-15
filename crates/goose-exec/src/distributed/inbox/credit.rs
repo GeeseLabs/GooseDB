@@ -473,7 +473,7 @@ mod tests {
         let oversized = inbox.push_wire(1, 3, 0, vec![2; limit], 2 * limit);
         assert_eq!(
             oversized.unwrap_err().code,
-            goose_ir::ErrorCode::MemoryLimitExceeded
+            goose_common::ErrorCode::MemoryLimitExceeded
         );
         let ingress = remote.ingress(&inbox, frame.len()).unwrap();
         assert!(!offer().unwrap());
@@ -528,10 +528,10 @@ mod tests {
             .capacity_wait
             .as_mut()
             .unwrap()
-            .deadline_ns = goose_ir::GlobalContext::current().monotonic_ns();
+            .deadline_ns = goose_common::GlobalContext::current().monotonic_ns();
         inbox.cv.notify_all();
         let error = push(3).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
         assert!(
             error
                 .message
@@ -600,7 +600,7 @@ mod tests {
         expire();
         assert_eq!(
             stream.fund(&inbox).unwrap_err().code,
-            goose_ir::ErrorCode::MemoryLimitExceeded
+            goose_common::ErrorCode::MemoryLimitExceeded
         );
         frames.clear(1);
         assert!(!stream.fund(&inbox).unwrap());

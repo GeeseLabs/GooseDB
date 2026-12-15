@@ -35,8 +35,8 @@ pub use cmp::eval_comparison;
 pub use cmp::eval_comparison_with_active;
 pub use cmp::eval_is_null;
 pub use cmp::select_boolean;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 pub use hash::hash_key_column;
 pub use hash::hash_key_row;
 pub use hash::hash_vector;
@@ -85,10 +85,10 @@ pub fn eval_extract_year(vec: &Vector) -> exn::Result<Vector, VectorError> {
             return Ok(Vector::new_null(DataType::Int32, c.len));
         }
         let year = match &c.value {
-            ScalarValue::Date32(days) => goose_ir::civil_from_days(*days).0,
+            ScalarValue::Date32(days) => goose_types::temporal::civil_from_days(*days).0,
             ScalarValue::TimestampMicros(us) => {
                 let days = us.div_euclid(86_400_000_000) as i32;
-                goose_ir::civil_from_days(days).0
+                goose_types::temporal::civil_from_days(days).0
             }
             other => exn::bail!(VectorError::type_mismatch(format!(
                 "EXTRACT(YEAR) not supported on {other}"
@@ -100,7 +100,7 @@ pub fn eval_extract_year(vec: &Vector) -> exn::Result<Vector, VectorError> {
         FlatVector::Date32 { values, nulls } => {
             let mut out = MutableBuffer::with_capacity(values.len());
             for &d in values.as_slice() {
-                out.push(goose_ir::civil_from_days(d).0);
+                out.push(goose_types::temporal::civil_from_days(d).0);
             }
             FlatVector::Int32 {
                 values: out.freeze(),
@@ -111,7 +111,7 @@ pub fn eval_extract_year(vec: &Vector) -> exn::Result<Vector, VectorError> {
             let mut out = MutableBuffer::with_capacity(values.len());
             for &us in values.as_slice() {
                 let d = us.div_euclid(86_400_000_000) as i32;
-                out.push(goose_ir::civil_from_days(d).0);
+                out.push(goose_types::temporal::civil_from_days(d).0);
             }
             FlatVector::Int32 {
                 values: out.freeze(),

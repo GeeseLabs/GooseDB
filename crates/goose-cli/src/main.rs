@@ -52,7 +52,7 @@ fn parse_nr_open<T: std::str::FromStr>(text: &str) -> Option<T> {
 /// is unreadable or malformed.
 #[cfg(target_os = "linux")]
 fn nr_open_ceiling() -> Option<libc::rlim_t> {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .read_host_to_string(NR_OPEN_PATH)
         .ok()
         .and_then(|text| parse_nr_open(&text))
@@ -194,7 +194,7 @@ fn main() {
             Err(e) if e.is_interrupted() => 130,
             Err(e) if e.reported => 1,
             Err(e) => {
-                let show_trace = goose_ir::GlobalContext::current()
+                let show_trace = goose_common::GlobalContext::current()
                     .env_var("GOOSE_ERROR_TRACE")
                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                 if show_trace {

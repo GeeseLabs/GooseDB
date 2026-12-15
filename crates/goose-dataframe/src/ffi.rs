@@ -251,7 +251,7 @@ fn run(
         },
         |e| {
             let text = diagnostic(e);
-            let report = goose_ir::ErrorReport::new(goose_ir::ErrorCode::Internal, e);
+            let report = goose_common::ErrorReport::new(goose_common::ErrorCode::Internal, e);
             let json = diagnostic(&report.to_json_with_redactor(goose_io::redact_uri_in_text));
             Some((text, json))
         },

@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_common::ErrorCode;
 use goose_ir::AggFunc;
-use goose_ir::ColumnId;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
 use goose_ir::TypeDiagnostic;
 use goose_ir::UntypedSortExpr;
 use goose_ir::UntypedWindowExpr;
 use goose_ir::WindowFunc;
+use goose_types::ColumnId;
+use goose_types::Field;
 
 use super::*;
 

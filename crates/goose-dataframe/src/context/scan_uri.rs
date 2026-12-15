@@ -550,8 +550,8 @@ mod tests {
         assert_eq!(
             batches[0].get_row(0),
             [
-                goose_ir::ScalarValue::Int64(7),
-                goose_ir::ScalarValue::Utf8(location.to_owned())
+                goose_value::ScalarValue::Int64(7),
+                goose_value::ScalarValue::Utf8(location.to_owned())
             ]
         );
         std::fs::remove_file(path).unwrap();
@@ -571,7 +571,7 @@ mod tests {
             .iter()
             .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
             .collect();
-        use goose_ir::ScalarValue;
+        use goose_value::ScalarValue;
         assert_eq!(
             rows,
             [
@@ -581,7 +581,7 @@ mod tests {
                 ],
                 vec![
                     ScalarValue::Utf8("002".into()),
-                    ScalarValue::Null(goose_ir::DataType::Utf8)
+                    ScalarValue::Null(goose_types::DataType::Utf8)
                 ],
             ]
         );

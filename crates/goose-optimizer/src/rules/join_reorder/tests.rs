@@ -363,10 +363,10 @@ fn binary_unmeasured_join_reports_point_risk_and_an_independent_bound() {
 #[test]
 fn cte_literal_count_and_limit_bound_an_unmeasured_composite_join() {
     use goose_ir::CteDef;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
 
     use crate::test_utils::inner_join;
     use crate::test_utils::scan;
@@ -468,9 +468,9 @@ fn connected_greedy_fallback_handles_more_than_one_machine_word() {
 
 #[test]
 fn reorders_three_way_join_through_trivial_using_projects_with_fk_ndv() {
-    use goose_ir::DataType;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;
@@ -532,9 +532,9 @@ fn reorders_three_way_join_through_trivial_using_projects_with_fk_ndv() {
 
 #[test]
 fn cyclic_mn_join_keeps_cycle_closing_dimension_before_large_fact() {
-    use goose_ir::DataType;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;
@@ -619,8 +619,8 @@ fn cyclic_mn_join_keeps_cycle_closing_dimension_before_large_fact() {
 
 #[test]
 fn reorders_inner_joins_across_intermediate_residual_filter() {
-    use goose_ir::DataType;
     use goose_ir::lit;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;
@@ -772,8 +772,8 @@ fn reorders_inner_joins_across_intermediate_residual_filter() {
 
 #[test]
 fn fallible_intermediate_filter_blocks_reordering_across_join() {
-    use goose_ir::DataType;
     use goose_ir::lit;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;
@@ -827,8 +827,8 @@ fn fallible_intermediate_filter_blocks_reordering_across_join() {
 
 #[test]
 fn reorders_through_stacked_project_and_filter_preserving_output_schema() {
-    use goose_ir::DataType;
     use goose_ir::lit;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;
@@ -920,9 +920,9 @@ fn disconnected_search_has_local_masks_and_preserves_admission_boundary() {
 
 #[test]
 fn residual_bounds_use_only_leaf_domains() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use crate::test_utils::inner_join;
     use crate::test_utils::join;
@@ -975,8 +975,8 @@ impl StatisticsProvider for CountingStats {
 
 #[test]
 fn repeated_projected_operands_visit_each_slot_once() {
-    use goose_ir::DataType;
     use goose_ir::lit;
+    use goose_types::DataType;
 
     use crate::test_utils::bound_field;
     use crate::test_utils::bound_scan;
@@ -1038,7 +1038,7 @@ fn assert_subtree(plan: &LogicalPlan, expected: &LogicalPlan) {
 
 #[test]
 fn selective_bridge_precedes_many_to_many_join() {
-    use goose_ir::DataType;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;
@@ -1099,9 +1099,9 @@ fn deferred_root_filter_requires_every_referenced_key() {
 #[test]
 fn only_the_root_join_can_defer_a_fallible_residual() {
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
     use goose_ir::binary;
     use goose_ir::lit;
+    use goose_types::DataType;
 
     use crate::test_utils::bound_field;
     use crate::test_utils::bound_scan;
@@ -1160,8 +1160,8 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
 
 #[test]
 fn unbound_projection_alias_cannot_capture_a_sibling_output() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use crate::test_utils::inner_join;
     use crate::test_utils::join;
@@ -1195,7 +1195,7 @@ fn unbound_projection_alias_cannot_capture_a_sibling_output() {
 
 #[test]
 fn later_equalities_cannot_delay_a_selective_product() {
-    use goose_ir::DataType;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;
@@ -1248,9 +1248,9 @@ fn later_equalities_cannot_delay_a_selective_product() {
 #[test]
 fn floating_division_never_requests_integer_statistics() {
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
     use goose_ir::binary;
     use goose_ir::cast;
+    use goose_types::DataType;
 
     use crate::test_utils::bound_field;
     use crate::test_utils::bound_scan;
@@ -1326,7 +1326,7 @@ fn floating_division_never_requests_integer_statistics() {
 
 #[test]
 fn selective_product_can_move_through_measured_one_to_one_edges() {
-    use goose_ir::DataType;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;
@@ -1393,7 +1393,7 @@ fn selective_product_can_move_through_measured_one_to_one_edges() {
 
 #[test]
 fn unrelated_equality_does_not_connect_an_early_residual() {
-    use goose_ir::DataType;
+    use goose_types::DataType;
 
     use crate::test_utils::MockStats;
     use crate::test_utils::bound_field;

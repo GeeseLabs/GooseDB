@@ -120,10 +120,10 @@ mod manifest_tests {
 
 #[cfg(test)]
 mod replay_tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;
@@ -136,7 +136,7 @@ mod replay_tests {
         use crate::distributed::packed::Publisher;
         use crate::distributed::packed::Segment;
 
-        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let host = goose_common::GlobalContext::builder_from_host().build();
         let io = Arc::new(goose_io::IoGlobalContext::default());
         host.set_extension(io.clone());
         let _host = host.enter();
@@ -239,7 +239,7 @@ mod replay_tests {
         use crate::distributed::packed::Publisher;
         use crate::distributed::packed::Segment;
 
-        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let host = goose_common::GlobalContext::builder_from_host().build();
         let io = Arc::new(goose_io::IoGlobalContext::default());
         host.set_extension(io.clone());
         let _host = host.enter();
@@ -356,10 +356,10 @@ mod replay_tests {
     fn store_prefetch_memory_pressure_does_not_fail_stream() {
         use std::sync::Arc;
 
-        use goose_ir::DataType;
-        use goose_ir::Field;
-        use goose_ir::ScalarValue;
-        use goose_ir::Schema;
+        use goose_types::DataType;
+        use goose_types::Field;
+        use goose_types::Schema;
+        use goose_value::ScalarValue;
         use goose_vector::RowVector;
         use goose_vector::ShuffleStore;
         use goose_vector::Vector;
@@ -668,7 +668,7 @@ mod replay_tests {
                         }
                     }
                     _ => WireMessage::Error {
-                        code: goose_ir::ErrorCode::Internal,
+                        code: goose_common::ErrorCode::Internal,
                         message: "frame requested before cursor resumed".into(),
                         report: None,
                     },
@@ -794,7 +794,7 @@ mod replay_tests {
         let small = MemoryPool::new(32);
         assert_eq!(
             stream(small.clone()).next_batch().unwrap_err().code,
-            goose_ir::ErrorCode::MemoryLimitExceeded
+            goose_common::ErrorCode::MemoryLimitExceeded
         );
         assert_eq!(small.reserved_bytes(), 0);
         let regular = MemoryPool::new(1 << 20);
@@ -807,7 +807,7 @@ mod replay_tests {
         cancelled.store(true, Ordering::Release);
         assert_eq!(
             reader.next_batch().unwrap_err().code,
-            goose_ir::ErrorCode::Cancelled
+            goose_common::ErrorCode::Cancelled
         );
         drop(reader);
         assert_eq!(regular.reserved_bytes(), 0);
@@ -1028,7 +1028,7 @@ mod replay_tests {
                                 send_profile: None,
                             }
                         }
-                        _ => WireMessage::error(goose_ir::ErrorCode::Internal, "unexpected"),
+                        _ => WireMessage::error(goose_common::ErrorCode::Internal, "unexpected"),
                     }
                 }
             })
@@ -1690,7 +1690,7 @@ mod replay_tests {
             }
         }
 
-        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let host = goose_common::GlobalContext::builder_from_host().build();
         let io = Arc::new(goose_io::IoGlobalContext::default());
         host.set_extension(io);
         let _host = host.enter();

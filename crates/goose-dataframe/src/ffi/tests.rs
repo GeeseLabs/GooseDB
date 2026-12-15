@@ -14,7 +14,7 @@
 
 #[test]
 fn arrow_stream_slots_have_defined_ownership_after_validation_errors() {
-    let mut input = goose_io::export_arrow_stream(goose_ir::Schema::empty(), vec![]);
+    let mut input = goose_io::export_arrow_stream(goose_types::Schema::empty(), vec![]);
     // SAFETY: The stream is valid, and the null handle is handled by the API.
     assert_ne!(
         unsafe {
@@ -52,9 +52,9 @@ fn c_query_exports_empty_dynamic_pivot() {
     // SAFETY: The sandbox and all streams are live and each query writes into
     // an empty stream slot. Import consumes and releases its stream.
     unsafe {
-        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        let schema = goose_types::Schema::new(vec![goose_types::Field::new(
             "n",
-            goose_ir::DataType::Int64,
+            goose_types::DataType::Int64,
             false,
         )]);
         let mut input = goose_io::export_arrow_stream(schema, Vec::new());
@@ -97,7 +97,7 @@ fn c_query_reports_a_panicking_table_source() {
         fn name(&self) -> &str {
             "panicking"
         }
-        fn schema(&self) -> &goose_ir::Schema {
+        fn schema(&self) -> &goose_types::Schema {
             panic!("schema discovery panic")
         }
         fn estimated_size_bytes(&self) -> Option<u64> {
@@ -170,11 +170,11 @@ fn progress_never_waits_for_a_statement_that_holds_the_catalog() {
     use goose_io::MemoryTableSource;
     use goose_io::ScanPlanStats;
     use goose_io::TableSource;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
@@ -339,10 +339,10 @@ fn imported_stream_stops_at_the_first_over_budget_batch() {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
     let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
@@ -433,14 +433,14 @@ fn c_open_diagnostics_and_borrowed_parameter_validation() {
 
 #[test]
 fn borrowed_parameters_require_named_scalar_fields_and_a_valid_struct_row() {
-    let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+    let schema = Arc::new(goose_types::Schema::new(vec![goose_types::Field::new(
         "n",
-        goose_ir::DataType::Int64,
+        goose_types::DataType::Int64,
         true,
     )]));
     let column = goose_vector::Vector::from_scalars(
-        &goose_ir::DataType::Int64,
-        &[goose_ir::ScalarValue::Int64(8)],
+        &goose_types::DataType::Int64,
+        &[goose_value::ScalarValue::Int64(8)],
     )
     .unwrap();
     let batch = goose_vector::RowVector::new(schema, vec![Arc::new(column)]).unwrap();
@@ -607,7 +607,7 @@ fn every_entrypoint_rejects_hostile_handles_strings_and_sizes() {
         );
         assert_eq!((status, error), (0, None));
         let (_, batches) = goose_io::import_arrow_stream(&mut out).unwrap();
-        assert_eq!(batches[0].get_row(0), [goose_ir::ScalarValue::Int64(25)]);
+        assert_eq!(batches[0].get_row(0), [goose_value::ScalarValue::Int64(25)]);
 
         let mut released = ArrowArrayStream::empty();
         for (name, stream) in [
@@ -666,7 +666,7 @@ fn concurrent_sessions_on_one_database_keep_their_own_tables_and_errors() {
                         let (_, batches) = goose_io::import_arrow_stream(&mut out).unwrap();
                         assert_eq!(
                             batches[0].get_row(0),
-                            [goose_ir::ScalarValue::Int64(index as i64 * 100 + round)]
+                            [goose_value::ScalarValue::Int64(index as i64 * 100 + round)]
                         );
                         let missing = sql(format!("SELECT * FROM missing_{index}_{round}"));
                         let (status, error) = query(session, missing.as_ptr(), &mut out);

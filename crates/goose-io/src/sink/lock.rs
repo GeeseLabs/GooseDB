@@ -42,7 +42,7 @@ pub(super) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 /// Generates a unique run ID for staging directories and append-safe shard filenames.
 pub fn new_run_id() -> String {
     let seq = crate::IoGlobalContext::next_run_sequence();
-    let nanos = goose_ir::GlobalContext::current()
+    let nanos = goose_common::GlobalContext::current()
         .now_system_time()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -366,7 +366,7 @@ pub(super) fn delete_remote_objects(
                     let st = &st;
                     Box::pin(async move {
                         Ok(match st.delete_object(key).await {
-                            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Ok(()),
+                            Err(e) if e.code == goose_common::ErrorCode::TableNotFound => Ok(()),
                             result => result,
                         })
                     })

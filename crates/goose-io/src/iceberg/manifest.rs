@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::Path;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use super::avro::AvroCodec;
 use super::avro::AvroReader;
@@ -97,7 +97,7 @@ pub struct ManifestEntry {
 
 pub fn encode_iceberg_bound(val: &ScalarValue) -> Option<Vec<u8>> {
     match val {
-        ScalarValue::Decimal128(v, _, _) => Some(goose_ir::decimal::minimal_be_bytes(*v)),
+        ScalarValue::Decimal128(v, _, _) => Some(goose_types::decimal::minimal_be_bytes(*v)),
         ScalarValue::Boolean(b) => Some(vec![u8::from(*b)]),
         ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(v.to_le_bytes().to_vec()),
         ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Some(v.to_le_bytes().to_vec()),
@@ -120,7 +120,8 @@ pub fn encode_iceberg_bound(val: &ScalarValue) -> Option<Vec<u8>> {
 pub fn decode_iceberg_bound(bytes: &[u8], dt: &DataType) -> Option<ScalarValue> {
     match dt {
         DataType::Decimal(p, s) => {
-            goose_ir::decimal::checked(goose_ir::decimal::from_be_bytes(bytes).ok()?, *p, *s).ok()
+            goose_value::decimal::checked(goose_types::decimal::from_be_bytes(bytes).ok()?, *p, *s)
+                .ok()
         }
         DataType::Boolean if !bytes.is_empty() => Some(ScalarValue::Boolean(bytes[0] != 0)),
         DataType::Binary => Some(ScalarValue::Binary(bytes.to_vec())),
@@ -965,8 +966,9 @@ fn parse_manifest_file_reader<R: std::io::Read>(
                             IoError::data_corruption("Missing decimal partition type")
                         })?;
                         Some(
-                            goose_ir::decimal::checked(
-                                goose_ir::decimal::from_be_bytes(bytes).map_err(IoError::from)?,
+                            goose_value::decimal::checked(
+                                goose_types::decimal::from_be_bytes(bytes)
+                                    .map_err(IoError::from)?,
                                 *p,
                                 *s,
                             )
@@ -1188,7 +1190,7 @@ fn decode_i32_array(val: &AvroValue) -> Vec<i32> {
 }
 
 fn decimal_fixed_size(precision: u8) -> usize {
-    goose_ir::decimal::minimal_be_bytes(10i128.pow(u32::from(precision)) - 1).len()
+    goose_types::decimal::minimal_be_bytes(10i128.pow(u32::from(precision)) - 1).len()
 }
 
 fn scalar_to_avro(sv: &ScalarValue) -> AvroValue {
@@ -1437,7 +1439,7 @@ mod manifest_length_tests {
         let error = read_with_stored_len(32, 64, (1, 0, 0)).unwrap_err();
         assert_eq!(
             error.code,
-            goose_ir::ErrorCode::DataCorruption,
+            goose_common::ErrorCode::DataCorruption,
             "{}",
             error.message
         );
@@ -1502,7 +1504,7 @@ mod manifest_length_tests {
         let error = check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap_err();
         assert_eq!(
             error.code,
-            goose_ir::ErrorCode::DataCorruption,
+            goose_common::ErrorCode::DataCorruption,
             "{}",
             error.message
         );

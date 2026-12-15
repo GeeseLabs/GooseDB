@@ -30,14 +30,6 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::TextTableSource;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::VariantBuilder;
-use goose_ir::VariantValue;
-use goose_ir::parse_date32;
-use goose_ir::variant::parse_json_into;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::concat_batches_to_rows;
@@ -45,6 +37,14 @@ use goose_test_utils::fixtures::format_rows;
 use goose_test_utils::fixtures::plan_is_ordered;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::temporal::parse_date32;
+use goose_value::ScalarValue;
+use goose_variant::VariantBuilder;
+use goose_variant::VariantValue;
+use goose_variant::parse_json_into;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -476,7 +476,7 @@ fn four_way_execution_and_format_differential_correctness() {
         let expected = eval_oracle(frame.logical_plan(), &ctx_mem_1t)
             .unwrap_err()
             .code;
-        assert_eq!(expected, goose_ir::ErrorCode::Overflow);
+        assert_eq!(expected, goose_common::ErrorCode::Overflow);
         for context in [&ctx_mem_1t, &ctx_pq_8t_tiny, &ctx_tcp_2w, &ctx_spill] {
             let error = context.fixture_query(sql).unwrap().collect().unwrap_err();
             assert_eq!(error.code, expected, "{sql}: {error}");
@@ -793,7 +793,7 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
             let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
             assert_eq!(
                 execute_physical_plan(&plan, &ctx).unwrap_err().code,
-                goose_ir::ErrorCode::MemoryLimitExceeded
+                goose_common::ErrorCode::MemoryLimitExceeded
             );
             let ctx = ctx.with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(dir.path())));
             let mut out = execute_physical_plan_stream(&plan, &ctx).unwrap();

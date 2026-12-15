@@ -32,12 +32,12 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
-use goose_ir::GlobalContext;
-use goose_ir::runtime::FailureKind;
-use goose_ir::runtime::SimConfig;
-use goose_ir::runtime::SimFailure;
-use goose_ir::runtime::SimRuntime;
+use goose_common::ErrorCode;
+use goose_common::GlobalContext;
+use goose_common::runtime::FailureKind;
+use goose_common::runtime::SimConfig;
+use goose_common::runtime::SimFailure;
+use goose_common::runtime::SimRuntime;
 use goose_vector::QueryDeadline;
 pub use scenarios::Scenario;
 
@@ -170,7 +170,7 @@ pub(crate) fn ensure(
 
 /// Folds 64-bit words into a stable digest.
 pub(crate) fn fold(digest: u64, word: u64) -> u64 {
-    goose_ir::runtime::SplitMix64::mix(digest ^ word)
+    goose_common::runtime::SplitMix64::mix(digest ^ word)
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {

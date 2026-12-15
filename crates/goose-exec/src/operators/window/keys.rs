@@ -59,7 +59,7 @@ fn groups_single_int<T: Copy>(
     to_u64: impl Fn(T) -> u64,
 ) -> (Vec<u32>, Vec<usize>) {
     let init_cap = (rows.len() / 16).clamp(64, 4_096);
-    let mut map = goose_ir::hash::TableMap::<u64, u32>::with_capacity_and_hasher(
+    let mut map = goose_common::hash::TableMap::<u64, u32>::with_capacity_and_hasher(
         init_cap,
         Default::default(),
     );
@@ -171,7 +171,7 @@ pub(super) fn groups(
             .iter()
             .all(|compare| compare(a as usize, b as usize).is_eq())
     };
-    let mut heads = goose_ir::hash::TableMap::<u64, u32>::default();
+    let mut heads = goose_common::hash::TableMap::<u64, u32>::default();
     let mut groups = Vec::<(u32, u32, u32)>::new();
     let mut ids = Vec::with_capacity(rows.len());
     for &row in &rows {

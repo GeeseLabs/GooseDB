@@ -53,7 +53,7 @@ pub(super) fn fold_majority(
         if sample.iter().filter(|&&k| k == candidate).count() <= sample.len() / 2 {
             return None;
         }
-        let hash = goose_ir::hash::hash_u64(candidate.into() as u64);
+        let hash = goose_common::hash::hash_u64(candidate.into() as u64);
         let table = match state {
             DriverAggState::I64(AdaptiveState::Local { table, .. }) => table,
             DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) => {
@@ -293,7 +293,7 @@ mod tests {
                 unreachable!()
             };
             let group =
-                table.find_or_insert(-9, goose_ir::hash::hash_u64((-9_i64) as u64)) as usize;
+                table.find_or_insert(-9, goose_common::hash::hash_u64((-9_i64) as u64)) as usize;
             let TypedAccCol::SumI64 { sums, .. } = &mut table.accs.cols[0] else {
                 unreachable!()
             };

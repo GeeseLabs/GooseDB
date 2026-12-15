@@ -26,10 +26,10 @@ use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
 use goose_exec::metrics::CardinalitySummary;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_optimizer::OptimizationResult;
 use goose_optimizer::PricedSubset;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 

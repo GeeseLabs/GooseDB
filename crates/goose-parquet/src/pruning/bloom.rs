@@ -16,10 +16,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use goose_common::ErrorCode;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use parquet::DecodeResult;
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;

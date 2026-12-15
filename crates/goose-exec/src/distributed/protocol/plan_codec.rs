@@ -18,15 +18,11 @@ use goose_ir::AggFunc;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::ParquetEncoderProfile;
 use goose_ir::Partitioning;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SetOp;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
@@ -40,6 +36,10 @@ use goose_ir::WindowFrame;
 use goose_ir::WindowFrameBound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::buf::BufReader;
 use super::buf::BufWriter;
@@ -315,7 +315,7 @@ pub fn decode_datatype(r: &mut BufReader) -> exn::Result<DataType, DistributedEr
         5 => Ok(DataType::Utf8),
         6 => Ok(DataType::Date32),
         7 => Ok(DataType::TimestampMicros),
-        9 => goose_ir::decimal::decimal_type(r.u8()?.into(), r.u8()?.into())
+        9 => goose_types::decimal::decimal_type(r.u8()?.into(), r.u8()?.into())
             .map_err(|e| exn::Exn::new(DistributedError::data_corruption(e.to_string()))),
         10 => Ok(DataType::Variant),
         11 => Ok(DataType::Int8),
@@ -349,7 +349,7 @@ pub fn decode_schema(r: &mut BufReader) -> exn::Result<Schema, DistributedError>
         let nullable = r.bool()?;
         let mut field = Field::new(name, dt, nullable);
         if let Some(id) = r.read_opt(BufReader::u32)? {
-            field = field.with_id(goose_ir::ColumnId(id));
+            field = field.with_id(goose_types::ColumnId(id));
         }
         if let Some(qualifier) = r.opt_str()? {
             field = field.with_qualifier(qualifier);
@@ -449,8 +449,12 @@ pub fn decode_scalar(r: &mut BufReader) -> exn::Result<ScalarValue, DistributedE
         9 => {
             let p = r.u8()?;
             let s = r.u8()? as i8;
-            goose_ir::decimal::checked(i128::from_le_bytes(r.take(16)?.try_into().unwrap()), p, s)
-                .map_err(|e| exn::Exn::new(DistributedError::data_corruption(e.to_string())))
+            goose_value::decimal::checked(
+                i128::from_le_bytes(r.take(16)?.try_into().unwrap()),
+                p,
+                s,
+            )
+            .map_err(|e| exn::Exn::new(DistributedError::data_corruption(e.to_string())))
         }
         11 => Ok(ScalarValue::Int8(r.u8()? as i8)),
         12 => Ok(ScalarValue::Int16(r.u16()? as i16)),
@@ -462,7 +466,7 @@ pub fn decode_scalar(r: &mut BufReader) -> exn::Result<ScalarValue, DistributedE
         10 => {
             let len = r.u32()? as usize;
             let bytes = r.take(len)?;
-            let val = goose_ir::VariantValue::from_bytes(bytes)
+            let val = goose_variant::VariantValue::from_bytes(bytes)
                 .map_err(|e| exn::Exn::new(DistributedError::data_corruption(e.to_string())))?;
             val.as_ref()
                 .validate_deep()
@@ -638,7 +642,7 @@ pub fn decode_expr(r: &mut BufReader) -> exn::Result<Expr, DistributedError> {
 fn decode_expr_body(r: &mut BufReader) -> exn::Result<Expr, DistributedError> {
     match r.u8()? {
         0 => Ok(Expr::Column {
-            id: goose_ir::ColumnId(r.u32()?),
+            id: goose_types::ColumnId(r.u32()?),
             qualifier: r.opt_str()?,
             name: r.str()?,
             data_type: decode_datatype(r)?,

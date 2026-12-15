@@ -16,10 +16,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use chrono::Timelike;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
-use goose_ir::parse_date32;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::temporal::parse_date32;
 use serde::de::DeserializeSeed;
 
 use super::TextFormat;
@@ -398,7 +398,7 @@ fn timestamp(raw: &str) -> Option<i64> {
 fn hex_word(text: &str, scratch: Option<&mut Vec<u8>>) -> Option<u128> {
     let hex = text.strip_prefix(r"\x")?;
     match scratch {
-        Some(bytes) => goose_ir::types::decode_hex_into(hex, bytes).is_ok(),
+        Some(bytes) => goose_value::decode_hex_into(hex, bytes).is_ok(),
         None => hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()),
     }
     .then_some(0)
@@ -469,7 +469,7 @@ fn temporal_or_decimal(raw: &str, dt: &DataType) -> Option<u128> {
         DataType::Date32 => Some(parse_date32(raw).ok()? as u128),
         DataType::TimestampMicros => Some(timestamp(raw)? as u128),
         DataType::Decimal(p, s) => {
-            Some(goose_ir::decimal::parse_coefficient(raw, *p, *s).ok()? as u128)
+            Some(goose_types::decimal::parse_coefficient(raw, *p, *s).ok()? as u128)
         }
         _ => None,
     }
@@ -592,8 +592,8 @@ fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let days = goose_ir::types::days_from_civil_wide(year, month, day);
-    if goose_ir::civil_from_days(i32::try_from(days).ok()?) != (year, month, day) {
+    let days = goose_types::temporal::days_from_civil_wide(year, month, day);
+    if goose_types::temporal::civil_from_days(i32::try_from(days).ok()?) != (year, month, day) {
         return None;
     }
     let time = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S%.f").ok()?;
@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn timestamp_text_round_trips_at_microsecond_limits() {
         for micros in [i64::MIN, -1, 0, 120_000, i64::MAX] {
-            let text = goose_ir::format_timestamp_micros(micros);
+            let text = goose_types::temporal::format_timestamp_micros(micros);
             assert_eq!(parse_iso_timestamp_micros(&text), Some(micros));
         }
         assert_eq!(parse_iso_timestamp_micros("+294247-02-30 04:00:54"), None);

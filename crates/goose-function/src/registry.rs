@@ -27,14 +27,14 @@ use std::sync::OnceLock;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::WindowFunc;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::DataRange;
 use goose_vector::DictionaryVector;
@@ -921,8 +921,9 @@ impl FuncRegistry {
                         |ordinal| {
                             let index = (ordinal.0.saturating_sub(1) as u64) / (block as u64);
                             Int64(
-                                (goose_ir::sample_bits(index ^ goose_ir::sample_bits(seed as u64))
-                                    ^ (1u64 << 63)) as i64,
+                                (goose_common::sample_bits(
+                                    index ^ goose_common::sample_bits(seed as u64),
+                                ) ^ (1u64 << 63)) as i64,
                             )
                         },
                     );

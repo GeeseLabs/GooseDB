@@ -22,12 +22,12 @@ use std::any::Any;
 use std::sync::Arc;
 
 use exn::Result;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
+use goose_common::sample_bits;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::Schema;
-use goose_ir::sample_bits;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 use goose_vector::CustomMorsel;
 use goose_vector::FlatVector;
 use goose_vector::IoMorsel;
@@ -860,7 +860,7 @@ mod tests {
         assert_eq!(crate::source_format_name(worker.as_ref()), "sample");
     }
 
-    fn metadata_rows(source: &SampleMetadataSource) -> Vec<Vec<goose_ir::ScalarValue>> {
+    fn metadata_rows(source: &SampleMetadataSource) -> Vec<Vec<goose_value::ScalarValue>> {
         let (morsels, _) = source.plan_morsels(None, &[], 5).unwrap();
         morsels
             .iter()
@@ -871,7 +871,7 @@ mod tests {
 
     #[test]
     fn metadata_constructors_and_lookup_agree() {
-        use goose_ir::ScalarValue;
+        use goose_value::ScalarValue;
 
         let datasets = metadata_rows(&SampleMetadataSource::datasets("datasets"));
         let expected = [

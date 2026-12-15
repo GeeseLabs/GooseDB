@@ -21,8 +21,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use goose_ir::AggFunc;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;

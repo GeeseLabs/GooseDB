@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use exn::Result;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_value::ScalarValue;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::ConstantVector;

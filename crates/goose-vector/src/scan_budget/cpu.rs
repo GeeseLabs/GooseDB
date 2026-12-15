@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
-use goose_ir::ThreadCpuClock;
+use goose_common::ThreadCpuClock;
 
 use super::ScanByteBudget;
 
@@ -143,7 +143,7 @@ fn decode_flow_op(encoded: u32) -> Option<u32> {
 }
 
 fn begin(ledger: Ledger) -> Option<(Ledger, u64)> {
-    let clock = goose_ir::GlobalContext::current().executor_thread_clock()?;
+    let clock = goose_common::GlobalContext::current().executor_thread_clock()?;
     let start = clock.nanos()?;
     let (label, slot) = current_thread_info();
     if slot.active_op.load(Ordering::Relaxed) == NO_FLOW_OP {
@@ -218,7 +218,7 @@ impl ScanByteBudget {
         if let Some(s) = &self.1 {
             let mut state = s.cpu.lock().expect("CPU ledger");
             state.capacity = capacity as u64;
-            state.supported = goose_ir::GlobalContext::current()
+            state.supported = goose_common::GlobalContext::current()
                 .executor_thread_clock()
                 .is_some();
         }
@@ -341,7 +341,7 @@ mod tests {
             let task_query = &query;
             scope.spawn(move || {
                 let _running = task_query.enter_query_cpu();
-                let clock = goose_ir::GlobalContext::current()
+                let clock = goose_common::GlobalContext::current()
                     .executor_thread_clock()
                     .unwrap();
                 for _ in 0..3 {
@@ -383,7 +383,7 @@ mod tests {
                 .spawn_scoped(scope, move || {
                     let _running = task_query.enter_query_cpu();
                     let _op = enter_thread_flow_op(13); // 0-based node idx 12 ("n12")
-                    let clock = goose_ir::GlobalContext::current()
+                    let clock = goose_common::GlobalContext::current()
                         .executor_thread_clock()
                         .unwrap();
                     let start = clock.nanos().unwrap();

@@ -16,7 +16,7 @@ use std::io::Seek;
 use std::io::Write;
 
 use exn::Result;
-use goose_ir::DataType;
+use goose_types::DataType;
 use goose_vector::Bitmap;
 use goose_vector::StringView;
 

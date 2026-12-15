@@ -13,6 +13,10 @@
 // limitations under the License.
 
 use goose_ir::*;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
 
 #[derive(Default)]
 pub(crate) struct MockStats {

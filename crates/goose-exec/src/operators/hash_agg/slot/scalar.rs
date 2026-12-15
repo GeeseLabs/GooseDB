@@ -15,10 +15,10 @@
 //! Row-at-a-time aggregate state used by window frames, empty ROLLUP groups and
 //! aggregates without a columnar accumulator.
 
+use goose_common::hash::TableSet;
 use goose_ir::AggFunc;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::hash::TableSet;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use super::AggSpec;
 use super::scalar_as_f64;
@@ -487,7 +487,7 @@ impl AggSlot {
                             "Decimal SUM type mismatch",
                         )));
                     };
-                    return goose_ir::decimal::checked(sum.sum()?, *p, *s)
+                    return goose_value::decimal::checked(sum.sum()?, *p, *s)
                         .map_err(|e| exn::Exn::new(ExecError::from(e)));
                 }
             }

@@ -275,13 +275,14 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
+
     use super::*;
     use crate::BinaryOp;
     use crate::ColumnStatistics;
-    use crate::DataType;
-    use crate::Field;
-    use crate::ScalarValue;
-    use crate::Schema;
     use crate::TableStatistics;
     use crate::binary;
     use crate::col_typed;

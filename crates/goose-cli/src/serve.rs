@@ -881,7 +881,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     }
     let workspace_hint = if workspace_path.is_none()
         && warehouse_location.is_none()
-        && goose_ir::GlobalContext::current()
+        && goose_common::GlobalContext::current()
             .host_file_is_regular(std::path::Path::new("Goosefile"))
     {
         "\n  Workspace Hint     : ./Goosefile detected (pass -w Goosefile to load it)"

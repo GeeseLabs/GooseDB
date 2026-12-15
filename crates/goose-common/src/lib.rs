@@ -1,0 +1,47 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Runtime and host foundation shared by every Goose crate: `IrError`/`ErrorCode`
+//! reporting, the `GlobalContext` host boundary, XXH3 query hashing (`hashcrew`), tenant
+//! tags, WFQ clocks, timeline observers, task paths, and `StageExecutionMode`.
+
+pub mod error;
+mod global;
+pub mod hash;
+mod stage_mode;
+pub mod task_path;
+pub mod tenant;
+pub mod timeline;
+pub mod wfq;
+
+pub use error::ErrorCategory;
+pub use error::ErrorCode;
+pub use error::ErrorContext;
+pub use error::ErrorFrame;
+pub use error::ErrorReport;
+pub use error::IrError;
+pub use global::GlobalContext;
+pub use global::GlobalContextBuilder;
+pub use global::GlobalContextGuard;
+pub use global::ThreadCpuClock;
+pub use global::WithGlobalContext;
+pub use global::runtime;
+pub use global::sample_bits;
+pub use stage_mode::StageExecutionMode;
+pub use tenant::TenantScope;
+pub use tenant::TenantTag;
+pub use tenant::TenantTagError;
+pub use tenant::WithTenantTag;
+pub use wfq::TenantWfqSnapshot;
+pub use wfq::WfqClock;

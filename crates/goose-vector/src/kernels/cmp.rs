@@ -15,8 +15,8 @@
 use std::cmp::Ordering;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
@@ -395,7 +395,7 @@ fn between_entries(bytes: usize) -> exn::Result<Option<EvalScratchGuard>, Vector
     let mut entries = EvalScratchGuard::default();
     match entries.try_reserve_total(bytes) {
         Ok(()) => Ok(Some(entries)),
-        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(None),
+        Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -435,7 +435,7 @@ pub fn eval_between_selection(
     // Compare in the stored coefficient domain only if both bounds are exactly representable.
     if let Vector::Flat(FlatVector::Decimal128 { values, nulls, .. }) = vec {
         let bound = |v: &ScalarValue| {
-            goose_ir::decimal::coefficient(v)?;
+            goose_value::decimal::coefficient(v)?;
             let cast = v.cast_to(&vec.data_type()).ok()?;
             if v.sql_partial_cmp(&cast)? != Ordering::Equal {
                 return None;
@@ -1062,7 +1062,7 @@ fn eval_cmp_bitmaps_inner(
                                 },
                                 _ => return None,
                             };
-                            goose_ir::types::cmp_i64_f64(value, float)
+                            goose_types::types::cmp_i64_f64(value, float)
                         } else {
                             let value = match int_col {
                                 Vector::Flat(FlatVector::UInt64 { values, .. }) => values[ii],
@@ -1072,7 +1072,7 @@ fn eval_cmp_bitmaps_inner(
                                 },
                                 _ => return None,
                             };
-                            goose_ir::types::cmp_u64_f64(value, float)
+                            goose_types::types::cmp_u64_f64(value, float)
                         };
                         cmp.map(|ord| if reverse { ord.reverse() } else { ord })
                     },
@@ -1110,7 +1110,7 @@ fn eval_cmp_bitmaps_inner(
                     Vector::Flat(FlatVector::UInt16 { values, .. }) => (i128::from(values[i]), 0),
                     Vector::Flat(FlatVector::UInt32 { values, .. }) => (i128::from(values[i]), 0),
                     Vector::Flat(FlatVector::UInt64 { values, .. }) => (i128::from(values[i]), 0),
-                    Vector::Constant(c) => goose_ir::decimal::coefficient(&c.value)?,
+                    Vector::Constant(c) => goose_value::decimal::coefficient(&c.value)?,
                     _ => return None,
                 })
             };
@@ -1126,7 +1126,7 @@ fn eval_cmp_bitmaps_inner(
                     Some(if ls == rs {
                         lc.cmp(&rc)
                     } else {
-                        goose_ir::decimal::compare(lc, ls, rc, rs)
+                        goose_types::decimal::compare(lc, ls, rc, rs)
                     })
                 },
             ));
@@ -1155,9 +1155,9 @@ fn eval_cmp_bitmaps_inner(
                 let value = ints.get(i);
                 let float = floats.get(i);
                 let cmp = if *int_type == DataType::Int64 {
-                    goose_ir::types::cmp_i64_f64(value as i64, float)
+                    goose_types::types::cmp_i64_f64(value as i64, float)
                 } else {
-                    goose_ir::types::cmp_u64_f64(value as u64, float)
+                    goose_types::types::cmp_u64_f64(value as u64, float)
                 };
                 cmp.map(|ord| if reverse { ord.reverse() } else { ord })
             })
@@ -1172,7 +1172,12 @@ fn eval_cmp_bitmaps_inner(
                 })
             } else {
                 eval_order_words(len, active_bm, left.as_ref(), right.as_ref(), op, |i| {
-                    Some(goose_ir::decimal::compare(lhs.get(i), ls, rhs.get(i), rs))
+                    Some(goose_types::decimal::compare(
+                        lhs.get(i),
+                        ls,
+                        rhs.get(i),
+                        rs,
+                    ))
                 })
             }
         };
@@ -1525,12 +1530,12 @@ fn eval_cmp_bitmaps_inner(
             };
             let l_slices_s = l_slices.as_slice();
             let l_arena_s = l_arena.as_slice();
-            let cmp_variant = |lv: goose_ir::VariantRef<'_>, rv: goose_ir::VariantRef<'_>| match op
-            {
-                BinaryOp::Eq => lv == rv,
-                BinaryOp::NotEq => lv != rv,
-                _ => op_matches_ord(op, lv.cmp(&rv)),
-            };
+            let cmp_variant =
+                |lv: goose_variant::VariantRef<'_>, rv: goose_variant::VariantRef<'_>| match op {
+                    BinaryOp::Eq => lv == rv,
+                    BinaryOp::NotEq => lv != rv,
+                    _ => op_matches_ord(op, lv.cmp(&rv)),
+                };
             match rhs_cast {
                 Vector::Constant(c) => {
                     let ScalarValue::Variant(rv_val) = &c.value else {
@@ -1842,7 +1847,7 @@ mod dictionary_tests {
     fn comparisons_and_between_match_flat() {
         use ScalarValue::*;
 
-        let variant = |s| Variant(goose_ir::variant::parse_json(s).unwrap());
+        let variant = |s| Variant(goose_variant::parse_json(s).unwrap());
         let dec = |n| Decimal128(n, 8, 2);
         let [masked, sparse] = masks();
         for [a, b, c] in [
@@ -2012,7 +2017,7 @@ mod dictionary_tests {
                     let next = cur.saturating_add(bytes);
                     if next > self.limit {
                         exn::bail!(VectorError::new(
-                            goose_ir::ErrorCode::MemoryLimitExceeded,
+                            goose_common::ErrorCode::MemoryLimitExceeded,
                             "test limit"
                         ));
                     }

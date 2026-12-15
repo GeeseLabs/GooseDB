@@ -15,10 +15,10 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use goose_ir::DataType;
+use goose_common::hash::TableSet;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::hash::TableSet;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -380,7 +380,7 @@ pub(super) fn literal_in(input: &Vector, list: &[Expr], negated: bool) -> Option
     // Only coerce between exact numeric types, and only if the converted literal
     // compares equal to the original (e.g. 1.5 cannot become the integer 1).
     let exact = |v: &ScalarValue| {
-        goose_ir::decimal::coefficient(v)?;
+        goose_value::decimal::coefficient(v)?;
         let cast = v.cast_to(&target).ok()?;
         v.sql_partial_cmp(&cast)?.is_eq().then_some(cast)
     };
@@ -435,10 +435,10 @@ pub(super) fn literal_in(input: &Vector, list: &[Expr], negated: bool) -> Option
             typed!(ScalarValue::TimestampMicros(v) => *v, |r|values[r])
         }
         FlatVector::Float32 { values, .. } => {
-            typed!(ScalarValue::Float32(v) => goose_ir::types::canonical_f32_bits(*v), |r| goose_ir::types::canonical_f32_bits(values[r]))
+            typed!(ScalarValue::Float32(v) => goose_types::types::canonical_f32_bits(*v), |r| goose_types::types::canonical_f32_bits(values[r]))
         }
         FlatVector::Float64 { values, .. } => {
-            typed!(ScalarValue::Float64(v) => goose_ir::types::canonical_f64_bits(*v), |r| goose_ir::types::canonical_f64_bits(values[r]))
+            typed!(ScalarValue::Float64(v) => goose_types::types::canonical_f64_bits(*v), |r| goose_types::types::canonical_f64_bits(values[r]))
         }
         FlatVector::Utf8 { views, buffers, .. } => {
             typed!(ScalarValue::Utf8(s) => s.as_bytes(), |r: usize| views[r].as_bytes(buffers))
@@ -785,10 +785,10 @@ pub(super) fn case(
 #[cfg(test)]
 mod tests {
     use goose_ir::BinaryOp;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::SelectivityVector;
 
     use super::*;

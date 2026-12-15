@@ -14,8 +14,8 @@
 
 //! Field ID resolution and the schema and partition spec evolution of overwrites.
 
-use goose_ir::DataType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;

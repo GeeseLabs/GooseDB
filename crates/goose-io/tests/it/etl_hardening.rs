@@ -27,10 +27,10 @@ use goose_io::commit_sink;
 use goose_io::discover_parquet_files;
 use goose_io::new_run_id;
 use goose_io::staging_dir_for;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 

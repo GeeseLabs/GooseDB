@@ -15,9 +15,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
@@ -312,7 +312,7 @@ pub(super) fn lineage_source(
 /// A column the data file does not store: its identity partition value, its v3
 /// `initial-default`, or NULL when the column is optional.
 pub(super) fn absent_column_source(
-    field: &goose_ir::Field,
+    field: &goose_types::Field,
     ice_field: &IcebergField,
     df: &DataFileEntry,
     part_spec: Option<&PartitionSpec>,
@@ -393,13 +393,13 @@ pub(super) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<
             DataType::Variant,
         ) => {
             let mut out = goose_vector::VariantVectorBuilder::with_capacity(views.len());
-            let mut vb = goose_ir::VariantBuilder::new();
+            let mut vb = goose_variant::VariantBuilder::new();
             for (i, view) in views.as_slice().iter().enumerate() {
                 if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
                     out.append_null();
                 } else {
                     vb.clear();
-                    goose_ir::variant::parse_json_into(view.as_str(&buffers), &mut vb).map_err(
+                    goose_variant::parse_json_into(view.as_str(&buffers), &mut vb).map_err(
                         |e| IoError::data_corruption(format!("Invalid Iceberg variant JSON: {e}")),
                     )?;
                     out.try_append_builder(&mut vb)

@@ -18,10 +18,10 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 use super::GroupingOutput;

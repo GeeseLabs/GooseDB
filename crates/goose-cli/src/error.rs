@@ -15,12 +15,12 @@
 use std::fmt;
 
 use exn::Exn;
+use goose_common::ErrorCode;
+use goose_common::ErrorReport;
 use goose_control::ControlError;
 use goose_control::error::ErrorDetailDto;
 use goose_exec::DistributedError;
 use goose_io::IoError;
-use goose_ir::ErrorCode;
-use goose_ir::ErrorReport;
 use goose_vector::report_from_exn_frame;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

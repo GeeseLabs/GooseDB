@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 use bcol::BcolDriver;
 use bcol::dataset;
 use bcol::encode_file;
+use goose_common::ErrorCode;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
@@ -29,8 +30,7 @@ use goose_io::FormatRegistry;
 use goose_io::IoStorageProvider;
 use goose_io::LocationPolicy;
 use goose_io::SinkFormat;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 
 use crate::sql_fixture::SqlFixture;

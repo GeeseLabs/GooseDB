@@ -14,21 +14,21 @@
 
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
+use goose_common::StageExecutionMode;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfileNode;
 use goose_exec::ProfileOperatorKind;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::StageExecutionMode;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::TestWorkerCluster;
 use goose_test_utils::fixtures::collect_formatted;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 

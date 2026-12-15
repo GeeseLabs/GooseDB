@@ -17,9 +17,9 @@ use std::collections::HashMap;
 
 use arrow_schema::DataType;
 use arrow_schema::Field;
-use goose_ir::VariantValue;
 pub(super) use goose_parquet::variant::Child;
 pub(super) use goose_parquet::variant::Layout;
+use goose_variant::VariantValue;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::Value;
 
@@ -158,11 +158,11 @@ impl super::EvolvedField {
                         let v =
                             crate::iceberg::metadata::parse_iceberg_default_value(default, &dt)?;
                         let value = match v
-                            .cast_to(&goose_ir::DataType::Variant)
+                            .cast_to(&goose_types::DataType::Variant)
                             .map_err(IoError::from)?
                         {
-                            goose_ir::ScalarValue::Variant(value) => value,
-                            goose_ir::ScalarValue::Null(_) => VariantValue::json_null(),
+                            goose_value::ScalarValue::Variant(value) => value,
+                            goose_value::ScalarValue::Null(_) => VariantValue::json_null(),
                             _ => {
                                 return Err(
                                     IoError::internal("Unexpected Iceberg default type").into()

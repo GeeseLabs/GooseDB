@@ -51,18 +51,18 @@ use goose_io::staging_dir_for;
 use goose_io::write_parquet_file;
 use goose_io::write_parquet_file_with_field_ids;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 
 fn unique_dir(tag: &str) -> PathBuf {
-    let nanos = goose_ir::GlobalContext::current()
+    let nanos = goose_common::GlobalContext::current()
         .now_system_time()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -586,7 +586,7 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
     // = 'beta'`)
     let filter_promoted = Expr::BinaryExpr {
         left: Box::new(Expr::Column {
-            id: goose_ir::ColumnId::UNBOUND,
+            id: goose_types::ColumnId::UNBOUND,
             qualifier: None,
             name: "id".into(),
             data_type: DataType::Int64,
@@ -615,7 +615,7 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
 
     let filter_renamed = Expr::BinaryExpr {
         left: Box::new(Expr::Column {
-            id: goose_ir::ColumnId::UNBOUND,
+            id: goose_types::ColumnId::UNBOUND,
             qualifier: None,
             name: "label".into(),
             data_type: DataType::Utf8,
@@ -1199,7 +1199,7 @@ fn all_parquet_decimal_encodings_preserve_nulls_sign_and_row_group_bounds() {
             ColumnWriter::ByteArrayColumnWriter(w) => w
                 .write_batch(
                     &[-129i128, 258]
-                        .map(|c| ByteArray::from(goose_ir::decimal::minimal_be_bytes(c))),
+                        .map(|c| ByteArray::from(goose_types::decimal::minimal_be_bytes(c))),
                     levels,
                     None,
                 )
@@ -1372,8 +1372,7 @@ fn shredded_variant_merges_residual_objects_and_nested_arrays() {
     assert_eq!(
         scan_all_rows(&table, Some(&[0]), &[]),
         vec![vec![ScalarValue::Variant(
-            goose_ir::variant::parse_json(r#"{"x":true,"tags":[4,null,"z"],"present":null}"#)
-                .unwrap()
+            goose_variant::parse_json(r#"{"x":true,"tags":[4,null,"z"],"present":null}"#).unwrap()
         )]]
     );
 }
@@ -1604,7 +1603,7 @@ fn local_error_if_exists_preserves_existing_table() {
 
     let second = staged_file("second.parquet", 2);
     let error = commit(&second).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+    assert_eq!(error.code, goose_common::ErrorCode::CasConflict);
     assert!(
         second.staged_path.exists(),
         "a rejected commit must not adopt staged files"

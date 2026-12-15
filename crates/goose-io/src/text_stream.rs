@@ -17,7 +17,7 @@ use std::io::BufReader;
 use std::io::Read;
 use std::io::{self};
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 
 use crate::IoError;
 

@@ -56,13 +56,13 @@ use arrow_array::types::UInt32Type;
 use arrow_array::types::UInt64Type;
 use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::TimeUnit;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::Schema;
-use goose_ir::VariantValue;
-use goose_ir::variant::VariantBuilder;
-use goose_ir::variant::parse_json_into;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_variant::VariantBuilder;
+use goose_variant::VariantValue;
+use goose_variant::parse_json_into;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
@@ -1386,7 +1386,7 @@ fn arrow_map_key_to_string(
     }
     Ok(match keys.data_type() {
         ArrowDataType::Date32 => {
-            goose_ir::format_date32(keys.as_primitive::<Date32Type>().value(row))
+            goose_types::temporal::format_date32(keys.as_primitive::<Date32Type>().value(row))
         }
         ArrowDataType::Utf8View => keys.as_string_view().value(row).to_string(),
         ArrowDataType::Utf8 => keys.as_string::<i32>().value(row).to_string(),
@@ -1401,7 +1401,7 @@ fn arrow_map_key_to_string(
         ArrowDataType::Float32 => keys.as_primitive::<Float32Type>().value(row).to_string(),
         ArrowDataType::Float64 => keys.as_primitive::<Float64Type>().value(row).to_string(),
         ArrowDataType::Decimal128(_, scale) => {
-            goose_ir::decimal::format(keys.as_primitive::<Decimal128Type>().value(row), *scale)
+            goose_types::decimal::format(keys.as_primitive::<Decimal128Type>().value(row), *scale)
         }
         ArrowDataType::UInt32 => keys.as_primitive::<UInt32Type>().value(row).to_string(),
         ArrowDataType::UInt64 => keys.as_primitive::<UInt64Type>().value(row).to_string(),
@@ -1418,10 +1418,10 @@ fn arrow_map_key_to_string(
     })
 }
 
-/// Converts a `serde_json::Value` directly into a Goose binary [`goose_ir::VariantValue`].
+/// Converts a `serde_json::Value` directly into a Goose binary [`goose_variant::VariantValue`].
 pub fn serde_json_to_variant_value(
     v: &serde_json::Value,
-) -> exn::Result<goose_ir::VariantValue, IoError> {
+) -> exn::Result<goose_variant::VariantValue, IoError> {
     let mut vb = VariantBuilder::new();
     encode_serde_json(v, &mut vb).map_err(IoError::from)?;
     Ok(vb.finish().map_err(IoError::from)?)
@@ -1430,7 +1430,7 @@ pub fn serde_json_to_variant_value(
 fn encode_serde_json(
     v: &serde_json::Value,
     vb: &mut VariantBuilder,
-) -> Result<(), goose_ir::IrError> {
+) -> Result<(), goose_common::IrError> {
     match v {
         serde_json::Value::Null => vb.add_json_null(),
         serde_json::Value::Bool(b) => vb.add_bool(*b),

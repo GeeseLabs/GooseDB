@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use goose_function::eval_expr_range_with;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::DataRange;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -184,11 +184,11 @@ pub fn can_prune_with_filters(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
     use goose_ir::col;
     use goose_ir::domain::ObservedDomain;
     use goose_ir::domain::ProvenDomain;
     use goose_ir::lit;
+    use goose_types::Field;
 
     use super::*;
 

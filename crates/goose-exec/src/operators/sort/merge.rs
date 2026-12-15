@@ -19,11 +19,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use fastant::Instant;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_common::ErrorCode;
 use goose_ir::SortExpr;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::ColumnBuilder;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
@@ -51,7 +51,7 @@ use crate::spill_buffer::spill_decode_scratch;
 const MAX_SORT_MERGE_FAN_IN: usize = 128;
 
 fn max_sort_merge_fan_in() -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .open_file_limit()
         .map_or(MAX_SORT_MERGE_FAN_IN, |limit| {
             (limit / 8).clamp(16, MAX_SORT_MERGE_FAN_IN)
@@ -130,7 +130,7 @@ fn compare_flat_rows(
             if sa == sb {
                 va[row_a].cmp(&vb[row_b])
             } else {
-                goose_ir::decimal::compare(va[row_a], *sa, vb[row_b], *sb)
+                goose_types::decimal::compare(va[row_a], *sa, vb[row_b], *sb)
             }
         }
         (FlatVector::Float32 { values: va, .. }, FlatVector::Float32 { values: vb, .. }) => {
@@ -288,7 +288,7 @@ impl SortRunCursor {
             }
             self.num_rows = compact.num_rows;
             self.flat_cols = compact.columns.iter().map(|c| c.to_flat()).collect();
-            let mut seen = goose_ir::hash::TableSet::default();
+            let mut seen = goose_common::hash::TableSet::default();
             self.batch_bytes = 0;
             for col in &self.flat_cols {
                 col.visit_allocations(&mut |id, bytes| {
@@ -481,7 +481,7 @@ pub struct LocalSortState {
     schema: Arc<Schema>,
     spill_batch_size: usize,
     buffered: Vec<RowVector>,
-    seen_allocs: goose_ir::hash::TableSet<usize>,
+    seen_allocs: goose_common::hash::TableSet<usize>,
     spilled_runs: Vec<Box<dyn SpillFileReader>>,
     deferred: Option<Box<dyn SpillFileWriter>>,
     can_defer: bool,
@@ -526,7 +526,7 @@ impl LocalSortState {
             compiled,
             spill_batch_size,
             buffered: Vec::new(),
-            seen_allocs: goose_ir::hash::TableSet::default(),
+            seen_allocs: goose_common::hash::TableSet::default(),
             spilled_runs: Vec::new(),
             deferred: None,
             can_defer: true,
@@ -1572,7 +1572,7 @@ fn finish_kway_merge(
         }
         intermediate
             .fields
-            .push(goose_ir::Field::new(&name, DataType::UInt64, false));
+            .push(goose_types::Field::new(&name, DataType::UInt64, false));
         // The augmented input has a different schema and one additional key.
         let mut merge_keys = compiled.exprs.as_ref().clone();
         merge_keys.push(SortExpr::new(goose_ir::col(&name), true, false));
@@ -1678,9 +1678,9 @@ mod merge_budget_tests {
         use goose_ir::lit;
 
         let schema = Arc::new(Schema::new(vec![
-            goose_ir::Field::new("s", DataType::Utf8, false),
-            goose_ir::Field::new("c", DataType::Utf8, false),
-            goose_ir::Field::new("d", DataType::Int64, false),
+            goose_types::Field::new("s", DataType::Utf8, false),
+            goose_types::Field::new("c", DataType::Utf8, false),
+            goose_types::Field::new("d", DataType::Int64, false),
         ]));
         let batch = |c: &str, d| {
             let columns = [
@@ -1748,7 +1748,7 @@ mod merge_budget_tests {
         use goose_ir::lit;
         use goose_ir::scalar_fn;
 
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "s",
             DataType::Utf8,
             false,
@@ -1828,7 +1828,7 @@ mod merge_budget_tests {
 
     #[test]
     fn spilling_drivers_share_one_in_list_program_after_flush() {
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "s",
             DataType::Utf8,
             false,
@@ -1869,10 +1869,10 @@ mod merge_budget_tests {
     #[test]
     fn computed_sort_and_spill_merge_match_interpreted_null_order() {
         use goose_ir::BinaryOp;
-        use goose_ir::Field;
         use goose_ir::binary;
         use goose_ir::col;
         use goose_ir::lit;
+        use goose_types::Field;
 
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
         let keys = Arc::new(vec![SortExpr::new(
@@ -1935,7 +1935,7 @@ mod merge_budget_tests {
     #[test]
     fn copies_utf8_winning_ranges_within_output_batch() {
         let pool = MemoryPool::new(64 << 10);
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "s",
             DataType::Utf8,
             false,
@@ -2006,7 +2006,7 @@ mod merge_budget_tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let mut expected = Vec::new();
         let pool = MemoryPool::new(1 << 20);
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "k",
             DataType::UInt64,
             false,
@@ -2065,7 +2065,7 @@ mod merge_budget_tests {
 
     #[test]
     fn finite_pool_reduces_cursor_rows_and_fan_in() {
-        let schema = Schema::new(vec![goose_ir::Field::new("text", DataType::Utf8, false)]);
+        let schema = Schema::new(vec![goose_types::Field::new("text", DataType::Utf8, false)]);
         let tight = MemoryPool::new(48 * 1024);
         let (rows, fan) = merge_layout(&schema, 2048, Some(&tight));
         assert!((1..2048).contains(&rows));
@@ -2083,7 +2083,7 @@ mod merge_budget_tests {
         producer.try_grow(pool.limit_bytes() - 100).unwrap();
         let metrics = OperatorMetrics::new_arc();
         let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "k",
             DataType::Int64,
             false,
@@ -2103,7 +2103,8 @@ mod merge_budget_tests {
         assert_eq!(runtime.files_created(), 0);
         for n in (0..32).rev() {
             let column =
-                Vector::from_scalars(&DataType::Int64, &[goose_ir::ScalarValue::Int64(n)]).unwrap();
+                Vector::from_scalars(&DataType::Int64, &[goose_value::ScalarValue::Int64(n)])
+                    .unwrap();
             state
                 .ingest(RowVector::new(schema.clone(), vec![Arc::new(column)]).unwrap())
                 .unwrap();
@@ -2136,7 +2137,7 @@ mod merge_budget_tests {
             .flat_map(|batch| (0..batch.num_rows).map(|i| batch.get_row(i)))
             .collect();
         let expected = (0..32)
-            .map(|n| vec![goose_ir::ScalarValue::Int64(n)])
+            .map(|n| vec![goose_value::ScalarValue::Int64(n)])
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
         assert_eq!(pool.reserved_bytes(), 0);
@@ -2172,7 +2173,7 @@ mod merge_budget_tests {
             pool.clone(),
             goose_io::DiskSpillRuntime::new(std::env::temp_dir()),
         ));
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "k",
             DataType::Int64,
             false,
@@ -2180,7 +2181,7 @@ mod merge_budget_tests {
         let keys = Arc::new(vec![SortExpr::new(goose_ir::col("k"), true, false)]);
         let values = (0..16_384)
             .rev()
-            .map(goose_ir::ScalarValue::Int64)
+            .map(goose_value::ScalarValue::Int64)
             .collect::<Vec<_>>();
         let input = RowVector::new(
             schema.clone(),
@@ -2228,7 +2229,7 @@ mod merge_budget_tests {
             for row in 0..batch.num_rows {
                 assert_eq!(
                     batch.get_row(row),
-                    vec![goose_ir::ScalarValue::Int64(expected)]
+                    vec![goose_value::ScalarValue::Int64(expected)]
                 );
                 expected += 1;
             }
@@ -2250,7 +2251,7 @@ mod merge_budget_tests {
             }
             fn read_batch(&self, idx: usize) -> exn::Result<RowVector, goose_vector::IoError> {
                 self.1.fetch_add(1, Relaxed);
-                let key = goose_ir::ScalarValue::Int64(self.2 + 2 * idx as i64);
+                let key = goose_value::ScalarValue::Int64(self.2 + 2 * idx as i64);
                 Ok(
                     RowVector::new(self.0.clone(), vec![Arc::new(Vector::new_constant(key, 1))])
                         .unwrap(),
@@ -2258,7 +2259,7 @@ mod merge_budget_tests {
             }
         }
         let pool = MemoryPool::new(64 * 1024);
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "k",
             DataType::Int64,
             false,
@@ -2292,7 +2293,7 @@ mod merge_budget_tests {
         assert_eq!(reads.load(Relaxed), 2);
         for i in 0..3 {
             let batch = stream.next_batch().unwrap().unwrap();
-            assert_eq!(batch.get_row(0), [goose_ir::ScalarValue::Int64(i)]);
+            assert_eq!(batch.get_row(0), [goose_value::ScalarValue::Int64(i)]);
             assert_eq!(reads.load(Relaxed), i as usize + 2);
         }
         assert_eq!(metrics.snapshot().rows_out, 3);
@@ -2321,7 +2322,7 @@ mod merge_budget_tests {
                 Ok(self.0.clone())
             }
         }
-        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(Schema::new(vec![goose_types::Field::new(
             "k",
             DataType::Int64,
             false,
@@ -2330,7 +2331,7 @@ mod merge_budget_tests {
             let values: Vec<_> = keys
                 .iter()
                 .copied()
-                .map(goose_ir::ScalarValue::Int64)
+                .map(goose_value::ScalarValue::Int64)
                 .collect();
             let vector = Vector::from_scalars(&DataType::Int64, &values).unwrap();
             Box::new(TrackedRun(
@@ -2363,7 +2364,7 @@ mod merge_budget_tests {
                 emitted += 1;
                 assert_eq!(
                     batch.get_row(0),
-                    vec![goose_ir::ScalarValue::Int64(emitted)]
+                    vec![goose_value::ScalarValue::Int64(emitted)]
                 );
                 assert!(first.load(Relaxed));
                 assert_eq!(second.load(Relaxed), emitted == 3);

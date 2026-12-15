@@ -37,11 +37,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_ir::ErrorCode;
-use goose_ir::Schema;
+use goose_common::ErrorCode;
 use goose_ir::SinkFormat as IrSinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode as IrSinkWriteMode;
+use goose_types::Schema;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
@@ -2387,9 +2387,9 @@ fn commit_iceberg(
 mod goose_memory_tests {
     use std::sync::atomic::AtomicUsize;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;
@@ -2642,9 +2642,9 @@ mod iceberg_layout_tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::IcebergLayoutKey;
     use super::shared_iceberg_write_layout;

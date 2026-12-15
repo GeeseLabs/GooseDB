@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use goose_common::GlobalContext;
 use goose_io::IoError;
 use goose_io::secrets::SecretSpec;
 use goose_io::workspace::AuthMode;
@@ -22,7 +23,6 @@ use goose_io::workspace_v2::AuthSpec;
 use goose_io::workspace_v2::SecretValue;
 use goose_io::workspace_v2::TrustPosture;
 use goose_io::workspace_v2::WorkspaceSpec;
-use goose_ir::GlobalContext;
 
 fn resolve(value: &SecretValue, posture: &TrustPosture) -> exn::Result<String, IoError> {
     let host = GlobalContext::current();

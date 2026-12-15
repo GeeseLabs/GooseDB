@@ -13,80 +13,21 @@
 // limitations under the License.
 
 //! Pure logical relational algebra (`LogicalPlan`), untyped/typed expressions (`UntypedExpr`,
-//! `Expr`), query-unique `ColumnId` identity, 8-byte trailer-rooted binary
-//! `Variant`, `SinkSpec`, and `StatisticsProvider`. Shared query hashing uses XXH3 from `hashcrew`.
+//! `Expr`), `SinkSpec`, and `StatisticsProvider`.
 
-pub mod decimal;
 pub mod display;
 pub mod domain;
-pub mod error;
 pub mod expr;
-mod global;
-pub mod task_path;
-pub mod timeline;
-pub use global::runtime;
-pub use global::sample_bits;
-pub mod hash;
 pub mod plan;
 pub mod properties;
 mod span;
 pub use span::SourceSpan;
 pub use span::TypeDiagnostic;
 pub mod stats;
-pub mod tenant;
-pub mod wfq;
-/// Execution policy for distributed stage boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StageExecutionMode {
-    #[default]
-    Auto,
-    Interactive,
-    Batch,
-}
-
-impl StageExecutionMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Interactive => "interactive",
-            Self::Batch => "batch",
-        }
-    }
-}
-
-impl std::str::FromStr for StageExecutionMode {
-    type Err = IrError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "interactive" => Ok(Self::Interactive),
-            "batch" => Ok(Self::Batch),
-            _ => Err(IrError::invalid_plan(
-                "stage_execution_mode must be auto, interactive or batch",
-            )),
-        }
-    }
-}
-
-pub use tenant::TenantScope;
-pub use tenant::TenantTag;
-pub use tenant::TenantTagError;
-pub use tenant::WithTenantTag;
-pub use wfq::TenantWfqSnapshot;
-pub use wfq::WfqClock;
 pub mod tree;
-pub mod types;
 pub mod untyped_expr;
-pub mod variant;
 
 mod window;
-pub use error::ErrorCategory;
-pub use error::ErrorCode;
-pub use error::ErrorContext;
-pub use error::ErrorFrame;
-pub use error::ErrorReport;
-pub use error::IrError;
 pub use expr::AggFunc;
 pub use expr::BinaryOp;
 pub use expr::Expr;
@@ -115,11 +56,6 @@ pub use expr::split_conjunction;
 pub use expr::sum;
 pub use expr::try_cast;
 pub use expr::unary;
-pub use global::GlobalContext;
-pub use global::GlobalContextBuilder;
-pub use global::GlobalContextGuard;
-pub use global::ThreadCpuClock;
-pub use global::WithGlobalContext;
 pub use plan::AsofJoinType;
 pub use plan::AsofMatchOp;
 pub use plan::ColumnWriteOptions;
@@ -163,31 +99,9 @@ pub use tree::try_transform_expr_up;
 pub use tree::try_transform_plan_down;
 pub use tree::try_transform_plan_exprs;
 pub use tree::try_transform_plan_up;
-pub use types::ColumnId;
-pub use types::ColumnIdGenerator;
-pub use types::ColumnKey;
-pub use types::DataType;
-pub use types::Field;
-pub use types::ScalarValue;
-pub use types::Schema;
-pub use types::cast_variant_ref;
-pub use types::civil_from_days;
-pub use types::days_from_civil;
-pub use types::format_date32;
-pub use types::format_timestamp_micros;
-pub use types::next_column_id;
-pub use types::parse_date32;
-pub use types::write_timestamp_micros;
 pub use untyped_expr::UntypedExpr;
 pub use untyped_expr::UntypedSortExpr;
 pub use untyped_expr::UntypedWindowExpr;
-pub use variant::ArrayRef;
-pub use variant::ObjectRef;
-pub use variant::PathSegment;
-pub use variant::VariantBuilder;
-pub use variant::VariantPath;
-pub use variant::VariantRef;
-pub use variant::VariantValue;
 pub use window::RangeOffset;
 pub use window::WindowExpr;
 pub use window::WindowFrame;
@@ -198,6 +112,14 @@ pub use window::WindowFunc;
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_types::next_column_id;
+    use goose_types::temporal::format_date32;
+    use goose_types::temporal::parse_date32;
+    use goose_value::ScalarValue;
 
     use super::*;
 

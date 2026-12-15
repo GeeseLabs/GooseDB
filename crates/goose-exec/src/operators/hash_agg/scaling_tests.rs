@@ -514,7 +514,7 @@ fn shared_partitioned_micro_scatter_matches_exact_counts_and_sums_across_key_kin
         Field::new("k_yr", DataType::Int64, true),
         Field::new("v", DataType::Int64, true),
     ]));
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .env("GOOSE_HASH_AGG_RADIX_MIN_ROWS", "0")
         .build();
     let _guard = host.enter();
@@ -1350,7 +1350,7 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         )
         .unwrap();
         if radix {
-            let host = goose_ir::GlobalContext::isolated()
+            let host = goose_common::GlobalContext::isolated()
                 .env("GOOSE_HASH_AGG_RADIX_MIN_ROWS", "0")
                 .build();
             let _guard = host.enter();
@@ -1576,7 +1576,7 @@ fn mandatory_slot_growth_reserves_replacement_before_updating_counts() {
     let denied = agg.ingest_driver_batch(&mut state, &batch, Some(&mut retained));
     assert_eq!(
         denied.unwrap_err().code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
+        goose_common::ErrorCode::MemoryLimitExceeded
     );
     competitor.shrink(1);
     agg.ingest_driver_batch(&mut state, &batch, Some(&mut retained))
@@ -1644,7 +1644,7 @@ fn merging_existing_groups_needs_no_replacement_and_a_new_key_pays_the_peak() {
             .merge_from(&mut make(43..45), &mut retained)
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
+        goose_common::ErrorCode::MemoryLimitExceeded
     );
     assert_eq!(table.num_groups, 44);
     competitor.shrink(1);
@@ -1703,7 +1703,7 @@ fn partitioned_final_retry_does_not_merge_a_sparse_batch_twice() {
     let keys: Vec<Vec<_>> = (0..2)
         .map(|part| {
             (0_i64..)
-                .filter(|&k| (goose_ir::hash::hash_u64(k as u64) >> 48) & 1 == part)
+                .filter(|&k| (goose_common::hash::hash_u64(k as u64) >> 48) & 1 == part)
                 .take(23)
                 .collect()
         })
@@ -1744,7 +1744,7 @@ fn partitioned_final_retry_does_not_merge_a_sparse_batch_twice() {
         agg.ingest_partial_batch(&mut state, &input, Some(&mut retained))
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
+        goose_common::ErrorCode::MemoryLimitExceeded
     );
     let DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) = &state else {
         unreachable!()
@@ -2004,7 +2004,7 @@ fn sparse_hits_can_use_row_scratch_when_slot_credit_would_fill_the_pool() {
     let err = agg
         .ingest_driver_batch(&mut state, &misses, Some(&mut driver))
         .unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert!(
         err.message.contains("HashAggAdmissionMisses"),
         "{}",
@@ -2247,7 +2247,7 @@ fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
     // 3) Sweep overrides via GlobalContext env vars: lower window (8,192 rows) and lower uniqueness
     //    threshold (0.50) switch a 73%-unique stream at 8,192 rows (which stays Partitioned under
     //    the default 0.75 threshold).
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .env("GOOSE_HASH_AGG_RADIX_MIN_ROWS", "8192")
         .env("GOOSE_HASH_AGG_RADIX_MIN_UNIQUE", "0.50")
         .build();
@@ -2933,7 +2933,7 @@ fn adaptive_partitioned_fanout_keeps_full_partitions_for_distinct_agg() {
 
 #[test]
 fn preagg_radix_triggers_on_basket_clustered_growth_and_skips_uniform_streams() {
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "4096")
         .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "1024")
         .build();
@@ -2998,7 +2998,7 @@ fn preagg_radix_triggers_on_basket_clustered_growth_and_skips_uniform_streams() 
     let all_driver_batches: Vec<Vec<RowVector>> = (0..4).map(make_driver_batches).collect();
 
     let run_once = |disable_preagg: bool| -> (Vec<Vec<ScalarValue>>, Option<String>) {
-        let disabled_host = goose_ir::GlobalContext::isolated()
+        let disabled_host = goose_common::GlobalContext::isolated()
             .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "0")
             .build();
         let _inner = disable_preagg.then(|| disabled_host.enter());
@@ -3143,7 +3143,7 @@ fn preagg_radix_triggers_on_basket_clustered_growth_and_skips_uniform_streams() 
 
 #[test]
 fn preagg_radix_handles_i64_utf8_and_mixed_raw_partial_drivers() {
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "2048")
         .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "512")
         .build();
@@ -3334,7 +3334,7 @@ fn preagg_radix_spills_cleanly_under_tight_memory_pool() {
     use crate::memory_pool::MemoryReservation;
     use crate::operators::hash_agg::spill::AggSpillCoordinator;
 
-    let host = goose_ir::GlobalContext::isolated()
+    let host = goose_common::GlobalContext::isolated()
         .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "2048")
         .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "512")
         .build();
@@ -3407,7 +3407,7 @@ fn preagg_radix_spills_cleanly_under_tight_memory_pool() {
             {
                 exec::Ingest::Applied => {
                     if let Err(err) = state.charge_to(&mut res) {
-                        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+                        assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
                         let prev = std::mem::replace(&mut state, agg.new_driver_state());
                         spill.spill_driver_state(prev, &mut res, None).unwrap();
                         res.clear();
@@ -3415,7 +3415,7 @@ fn preagg_radix_spills_cleanly_under_tight_memory_pool() {
                     break;
                 }
                 exec::Ingest::Denied(err) => {
-                    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+                    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
                     let prev = std::mem::replace(&mut state, agg.new_driver_state());
                     spill.spill_driver_state(prev, &mut res, None).unwrap();
                     res.clear();
@@ -3539,7 +3539,7 @@ fn preagg_radix_bails_back_to_partitioned_on_repeated_stages_and_bounds_memory()
         .collect();
 
     let run_mode = |trig: &str, compact_bytes: &str| {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", trig)
             .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
             .env("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES", compact_bytes)
@@ -3655,7 +3655,7 @@ fn preagg_radix_bails_back_to_partitioned_on_repeated_stages_and_bounds_memory()
             *expected_utf8.entry(k).or_default() += (grp % 97 + 1) as i64;
         }
     }
-    let host_u = goose_ir::GlobalContext::isolated()
+    let host_u = goose_common::GlobalContext::isolated()
         .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "2000")
         .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
         .env("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES", "65536")
@@ -3795,7 +3795,7 @@ fn preagg_radix_bails_back_to_partitioned_on_repeated_stages_and_bounds_memory()
     // 4. Bounded memory pool: `preagg_compact_bytes` clamps to `max(1 MiB, limit / (4 * D))` and an
     //    eligible Partitioned table already consuming >= half of that budget stays in Partitioned
     //    instead of entering PreAggRadix and spilling un-merged chunks.
-    let host_tight = goose_ir::GlobalContext::isolated()
+    let host_tight = goose_common::GlobalContext::isolated()
         .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "1500")
         .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
         .build();
@@ -3894,7 +3894,7 @@ fn preagg_radix_bails_back_to_partitioned_on_repeated_stages_and_bounds_memory()
             scalar_batch(schema.clone(), &[&wk, &st, &d0, &d1])
         })
         .collect();
-    let host_nov = goose_ir::GlobalContext::isolated()
+    let host_nov = goose_common::GlobalContext::isolated()
         .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "1800")
         .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
         .build();
@@ -3976,7 +3976,7 @@ fn preagg_bailout_charges_the_folded_table_to_a_bounded_pool() {
         })
         .collect();
     let run = |trigger: &str, compact_bytes: &str| {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", trigger)
             .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
             .env("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES", compact_bytes)

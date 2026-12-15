@@ -577,10 +577,10 @@ pub(super) fn search<const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
 

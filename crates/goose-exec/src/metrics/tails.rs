@@ -102,12 +102,12 @@ impl Distribution {
 /// The returned `RestBreakdown` fields sum strictly to `parts[4]` (`rest`).
 pub(crate) fn partition(
     wall: u64,
-    path: Option<goose_ir::task_path::Sample>,
-) -> ([u64; 6], goose_ir::task_path::RestBreakdown) {
+    path: Option<goose_common::task_path::Sample>,
+) -> ([u64; 6], goose_common::task_path::RestBreakdown) {
     let Some(path) = path else {
         return (
             [0, 0, 0, 0, wall, 0],
-            goose_ir::task_path::RestBreakdown {
+            goose_common::task_path::RestBreakdown {
                 residual_ns: wall,
                 ..Default::default()
             },
@@ -122,7 +122,7 @@ pub(crate) fn partition(
     else {
         return (
             [0, 0, 0, 0, wall, 0],
-            goose_ir::task_path::RestBreakdown {
+            goose_common::task_path::RestBreakdown {
                 residual_ns: wall,
                 ..Default::default()
             },
@@ -135,7 +135,7 @@ pub(crate) fn partition(
         clamped
     };
     let rpc_overhead = wall.saturating_sub(path.worker_wall_ns);
-    let breakdown = goose_ir::task_path::RestBreakdown {
+    let breakdown = goose_common::task_path::RestBreakdown {
         rpc_overhead_ns: take(rpc_overhead),
         stage_setup_ns: take(path.breakdown.stage_setup_ns),
         scan_io_ns: take(path.breakdown.scan_io_ns),
@@ -158,9 +158,9 @@ pub struct Attempt {
     pub input_rows: Option<u64>,
     pub success: bool,
     pub parts: [u64; 6],
-    pub rest_breakdown: goose_ir::task_path::RestBreakdown,
+    pub rest_breakdown: goose_common::task_path::RestBreakdown,
     pub first_frame_ns: Option<u64>,
-    pub skew: Option<goose_ir::task_path::DriverSkew>,
+    pub skew: Option<goose_common::task_path::DriverSkew>,
 }
 impl Attempt {
     pub fn wall(&self) -> u64 {
@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(
             partition(
                 10,
-                Some(goose_ir::task_path::Sample {
+                Some(goose_common::task_path::Sample {
                     phases: [2, 1, 3, 0],
                     driver_tail_ns: 3,
                     worker_wall_ns: 10,
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(
             partition(
                 10,
-                Some(goose_ir::task_path::Sample {
+                Some(goose_common::task_path::Sample {
                     phases: [u64::MAX, 1, 0, 0],
                     ..Default::default()
                 })
@@ -408,12 +408,12 @@ mod tests {
         // Normal observed sample with RPC overhead + worker breakdown + small residual.
         let (parts, bd) = partition(
             100,
-            Some(goose_ir::task_path::Sample {
+            Some(goose_common::task_path::Sample {
                 phases: [20, 5, 0, 0],
                 driver_tail_ns: 5,
                 skew: None,
                 worker_wall_ns: 90,
-                breakdown: goose_ir::task_path::RestBreakdown {
+                breakdown: goose_common::task_path::RestBreakdown {
                     rpc_overhead_ns: 0,
                     stage_setup_ns: 8,
                     scan_io_ns: 12,

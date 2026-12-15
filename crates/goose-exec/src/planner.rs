@@ -44,15 +44,10 @@ use std::sync::Arc;
 
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
-use goose_ir::ColumnKey;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Partitioning;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SortExpr;
@@ -60,9 +55,14 @@ use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::next_column_id;
 use goose_ir::properties::OrderKey;
 use goose_ir::split_conjunction;
+use goose_types::ColumnKey;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
+use goose_value::ScalarValue;
 use goose_vector::TableSource;
 pub use size::FanoutEstimate;
 
@@ -1726,7 +1726,7 @@ fn remap_preference(
                         .resolve_column(*id, qualifier.as_deref(), name)
                         .and_then(&source)
                         .ok_or_else(|| {
-                            goose_ir::IrError::InvalidPlan(
+                            goose_common::IrError::InvalidPlan(
                                 "Partition column is computed or missing".into(),
                             )
                         })?;

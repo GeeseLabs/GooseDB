@@ -39,11 +39,11 @@ fn error(code: u16, message: impl ToString) -> HttpOut {
         return HttpOut::json(404, &json!({"error": message}));
     }
     let error_code = match code {
-        400 => goose_ir::ErrorCode::InvalidSql,
-        403 => goose_ir::ErrorCode::AccessDenied,
-        409 => goose_ir::ErrorCode::CasConflict,
-        410 => goose_ir::ErrorCode::Expired,
-        _ => goose_ir::ErrorCode::Internal,
+        400 => goose_common::ErrorCode::InvalidSql,
+        403 => goose_common::ErrorCode::AccessDenied,
+        409 => goose_common::ErrorCode::CasConflict,
+        410 => goose_common::ErrorCode::Expired,
+        _ => goose_common::ErrorCode::Internal,
     };
     HttpOut::json(
         code,
@@ -148,8 +148,8 @@ pub(super) fn failed_job_error(job: &JobRecord, default_message: &str) -> Contro
     let code = job
         .error_code
         .as_deref()
-        .and_then(goose_ir::ErrorCode::from_str_name)
-        .unwrap_or(goose_ir::ErrorCode::Internal);
+        .and_then(goose_common::ErrorCode::from_str_name)
+        .unwrap_or(goose_common::ErrorCode::Internal);
     let mut err = ControlError::new(code, job.error.as_deref().unwrap_or(default_message));
     err.sql_location = job.sql_location.clone();
     err
@@ -356,7 +356,7 @@ pub(super) fn validate_workspace(req: &ParsedHttpRequest, control: &ControlPlane
 pub(super) async fn route(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
-    tenant: goose_ir::TenantTag,
+    tenant: goose_common::TenantTag,
     explicit_tenant: Option<&str>,
 ) -> HttpOut {
     let path = req.path.strip_prefix("/api/v1/jobs").unwrap_or(&req.path);
@@ -395,7 +395,7 @@ pub(super) async fn route(
                 .await
                 {
                     Ok(j) => j,
-                    Err(e) if e.code == goose_ir::ErrorCode::QuotaExceeded => {
+                    Err(e) if e.code == goose_common::ErrorCode::QuotaExceeded => {
                         return HttpOut::error(&e).with_header("Retry-After", "1");
                     }
                     Err(e) => return HttpOut::error(&e),

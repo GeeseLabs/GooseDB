@@ -14,8 +14,8 @@
 
 //! Resolve concrete builtin signatures before inserting casts into the expression.
 
-use goose_ir::DataType;
 use goose_ir::TypeDiagnostic;
+use goose_types::DataType;
 
 use crate::FunctionError;
 

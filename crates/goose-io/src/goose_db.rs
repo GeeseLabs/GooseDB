@@ -43,6 +43,8 @@ use catalog::CATALOG_CODEC_NONE;
 use catalog::CatalogChain;
 use catalog::CatalogView;
 use exn::Result;
+#[cfg(test)]
+use goose_common::ErrorCode;
 use goose_format::DATA_START;
 use goose_format::MAX_CATALOG_BYTES;
 use goose_format::ROOT_BYTES;
@@ -60,9 +62,7 @@ pub(super) use goose_format::paged;
 pub(super) use goose_format::schema;
 pub(super) use goose_format::skip_index;
 pub(super) use goose_format::stripe;
-#[cfg(test)]
-use goose_ir::ErrorCode;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::RowVector;
 #[cfg(test)]
 use goose_vector::TableSource;
@@ -167,7 +167,7 @@ const CACHED_LOCAL_CATALOG_BYTES: u64 = 64 << 20;
 const CACHED_LOCAL_CATALOG_MAX_BYTES: u64 = 1 << 20;
 
 fn cached_local_catalog_bytes() -> u64 {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map_or(CACHED_LOCAL_CATALOG_BYTES, |mem| {
             (mem as u64 / 64).clamp(4 << 20, 256 << 20)
@@ -304,7 +304,7 @@ impl GooseDb {
         };
         let state = LocalFileState::read(&reader, len);
         let catalogs =
-            goose_ir::GlobalContext::current().extension_or_init(|_| LocalCatalogs::default());
+            goose_common::GlobalContext::current().extension_or_init(|_| LocalCatalogs::default());
         if let Some((resolved, parsed)) = state.as_ref().and_then(|s| catalogs.get(location, s)) {
             return Ok(Self::from_parsed(resolved, reader, credentials, parsed));
         }
@@ -795,9 +795,9 @@ mod tests;
 
 #[cfg(test)]
 mod local_catalog_tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;
@@ -838,7 +838,7 @@ mod local_catalog_tests {
     /// replacement or a retargeted link reads the file again.
     #[test]
     fn reopened_local_files_reuse_catalogs_until_they_change() {
-        let context = goose_ir::GlobalContext::builder_from_host().build();
+        let context = goose_common::GlobalContext::builder_from_host().build();
         let _guard = context.enter();
         let dir = tempfile::tempdir().unwrap();
         let dir_path = std::fs::canonicalize(dir.path()).unwrap();
@@ -893,7 +893,7 @@ mod local_catalog_tests {
         use std::io::SeekFrom;
         use std::io::Write;
 
-        let context = goose_ir::GlobalContext::builder_from_host().build();
+        let context = goose_common::GlobalContext::builder_from_host().build();
         let _guard = context.enter();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("slots.goose");

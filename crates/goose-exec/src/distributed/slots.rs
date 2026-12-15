@@ -20,9 +20,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fastant::Instant;
-use goose_ir::ErrorCode;
-use goose_ir::TenantTag;
-use goose_ir::WfqClock;
+use goose_common::ErrorCode;
+use goose_common::TenantTag;
+use goose_common::WfqClock;
 use goose_vector::QueryDeadline;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
@@ -43,7 +43,7 @@ pub(super) fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<
     // Keep automatic sizing conservative. An operator who budgets more than
     // half a host for a single stage also opts into that shared pool size.
     // It still admits only one slot and cannot exceed the container limit.
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map(|n| (n / 2).max(stage_memory_bytes.unwrap_or(0).min(n)))
 }
@@ -258,7 +258,7 @@ impl WorkerSlots {
             drivers: Vec::new(),
             remote_payload_bytes: 0,
             remote_read_ns: 0,
-            thread_cpu_clock: goose_ir::GlobalContext::current()
+            thread_cpu_clock: goose_common::GlobalContext::current()
                 .thread_cpu_time_ns()
                 .is_some(),
             events: state
@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn admission_accounts_for_memory_independently_of_driver_count() {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .parallelism(8)
             .cgroup_memory_limit_bytes(Some(1 << 30))
             .build();

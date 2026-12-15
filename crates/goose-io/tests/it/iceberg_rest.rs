@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_common::ErrorCode;
 use goose_io::LocationPolicy;
 use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::iceberg::rest_client::RestCatalogAuth;
 use goose_io::mounts::MountSpec;
 use goose_io::secrets::SecretRegistry;
-use goose_ir::ErrorCode;
 
 use super::common::TestDir;
 

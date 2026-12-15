@@ -17,13 +17,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
+use goose_common::hash::TableMap;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::hash::TableMap;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::BloomFilter;
 use goose_vector::EXACT_BITSET_MAX_SPAN;
@@ -281,7 +281,7 @@ fn concat_utf8_parallel(
         }
     }
 
-    let _phase = goose_ir::timeline::phase("parallel utf8 build copy");
+    let _phase = goose_common::timeline::phase("parallel utf8 build copy");
     let any_null = col_vecs.iter().any(|v| v.may_have_nulls());
     let groups = partition_row_groups(&lens, total_rows, workers);
 
@@ -567,7 +567,7 @@ fn estimate_column_concat_bytes(
 }
 
 fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>>) -> usize {
-    let mut seen = goose_ir::hash::TableSet::default();
+    let mut seen = goose_common::hash::TableSet::default();
     let mut total = 0usize;
     for vec in vecs {
         if let Vector::Flat(FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }) =
@@ -586,7 +586,7 @@ fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>
 }
 
 fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>>) -> usize {
-    let mut seen = goose_ir::hash::TableSet::default();
+    let mut seen = goose_common::hash::TableSet::default();
     let mut total = 0usize;
     for vec in vecs {
         vec.visit_allocations(&mut |id, bytes| {
@@ -844,7 +844,7 @@ fn optional_build<T>(
     result: exn::Result<Option<T>, ExecError>,
 ) -> exn::Result<Option<T>, ExecError> {
     match result {
-        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(None),
+        Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => Ok(None),
         other => other,
     }
 }
@@ -1381,7 +1381,7 @@ impl HashJoinTable {
             }
         }
         let compacted = {
-            let _phase = goose_ir::timeline::phase("compact input");
+            let _phase = goose_common::timeline::phase("compact input");
             compact_batches_fast(batches, drivers)
         };
 
@@ -1425,7 +1425,7 @@ impl HashJoinTable {
         let mut pre_eval_keys: Vec<Option<Arc<Vector>>> = vec![None; key_ordinals.len()];
         let mut pre_eval_bytes = 0usize;
         if needs_keys && key_ordinals.iter().any(Option::is_none) {
-            let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
+            let _keys_phase = goose_common::timeline::phase("evaluate build keys");
             let pool = MorselThreadPool::global();
             let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
             let computed = key_ordinals
@@ -1433,7 +1433,7 @@ impl HashJoinTable {
                 .enumerate()
                 .filter_map(|(i, slot)| slot.is_none().then_some(i))
                 .collect::<Vec<_>>();
-            let mut seen = goose_ir::hash::TableSet::default();
+            let mut seen = goose_common::hash::TableSet::default();
             for batch in &compacted {
                 batch.visit_allocations(|id, _| {
                     seen.insert(id);
@@ -1600,7 +1600,7 @@ impl HashJoinTable {
             };
             reservation.resize(concat_peak)?;
             let build_batch = {
-                let _phase = goose_ir::timeline::phase("copy build columns");
+                let _phase = goose_common::timeline::phase("copy build columns");
                 if kept_orig.is_empty() {
                     RowVector::new_with_rows(kept_schema, vec![], n)
                         .map_err(ExecError::from_vector)?
@@ -1618,7 +1618,7 @@ impl HashJoinTable {
             let mut extra =
                 TableMap::with_capacity_and_hasher(extra_key_cols.len(), Default::default());
             if !extra_key_cols.is_empty() {
-                let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
+                let _keys_phase = goose_common::timeline::phase("evaluate build keys");
                 let key_drivers = if MorselThreadPool::effective_workers(n, 8, drivers) > 1 {
                     drivers
                 } else {
@@ -1646,7 +1646,7 @@ impl HashJoinTable {
         let payload_bytes = build_batch
             .approx_memory_bytes()
             .saturating_add(matched_bytes);
-        let mut payload_ids = goose_ir::hash::TableSet::default();
+        let mut payload_ids = goose_common::hash::TableSet::default();
         let computed_keys = pre_eval_keys.iter().any(Option::is_some);
         if computed_keys || !pinned.is_empty() {
             build_batch.visit_allocations(|id, _| {
@@ -1745,7 +1745,7 @@ impl HashJoinTable {
         drop(extra_key_map);
         let mut shared = 0usize;
         let lookup = {
-            let _phase = goose_ir::timeline::phase("construct lookup");
+            let _phase = goose_common::timeline::phase("construct lookup");
             let mut live = pinned_input_bytes
                 .saturating_add(payload_bytes)
                 .saturating_add(extra_key_bytes);
@@ -2204,7 +2204,7 @@ impl HashJoinTable {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
+    use goose_types::Field;
     use goose_vector::AlignedBuffer;
     use goose_vector::DictionaryVector;
     use goose_vector::StringViewBuilder;
@@ -2214,7 +2214,9 @@ mod tests {
     #[test]
     fn concat_budget_distinguishes_owned_broadcasts_and_shared_codes() {
         let values = Arc::new(Vector::new_constant(
-            ScalarValue::Variant(goose_ir::VariantValue::string(&"v".repeat(1 << 20)).unwrap()),
+            ScalarValue::Variant(
+                goose_variant::VariantValue::string(&"v".repeat(1 << 20)).unwrap(),
+            ),
             1,
         ));
         for value in [

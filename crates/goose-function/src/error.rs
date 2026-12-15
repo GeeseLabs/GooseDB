@@ -14,8 +14,8 @@
 
 use std::fmt;
 
-use goose_ir::ErrorCode;
-use goose_ir::IrError;
+use goose_common::ErrorCode;
+use goose_common::IrError;
 use goose_vector::VectorError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +24,7 @@ pub struct FunctionError {
     pub message: String,
     pub diagnostic: Option<goose_ir::TypeDiagnostic>,
     /// Types of the primary and related expressions in a conflict.
-    pub conflicting_types: Option<Box<[goose_ir::DataType; 2]>>,
+    pub conflicting_types: Option<Box<[goose_types::DataType; 2]>>,
     pub span: Option<goose_ir::SourceSpan>,
     pub related_span: Option<goose_ir::SourceSpan>,
 }

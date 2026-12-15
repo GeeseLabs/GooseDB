@@ -165,7 +165,7 @@ impl Interrupt {
 }
 
 pub(crate) fn color_enabled() -> bool {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .env_var_os("NO_COLOR")
         .is_none_or(|value| value.is_empty())
 }
@@ -698,7 +698,7 @@ impl Session {
             }
             ".cd" => {
                 let path = if value.is_empty() {
-                    goose_ir::GlobalContext::current()
+                    goose_common::GlobalContext::current()
                         .home_dir()
                         .ok_or_else(|| CliError::invalid_arg("Home directory is unavailable"))?
                 } else {

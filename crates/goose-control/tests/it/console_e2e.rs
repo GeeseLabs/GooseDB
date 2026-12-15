@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use goose_common::GlobalContext;
 use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
@@ -26,7 +27,6 @@ use goose_io::caching::CachingObjectStore;
 use goose_io::caching::LocalFileStore;
 use goose_io::caching::close_process_cache;
 use goose_io::caching::install_process_cache;
-use goose_ir::GlobalContext;
 use serde_json::Value;
 use serde_json::json;
 

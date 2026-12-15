@@ -22,9 +22,9 @@ mod tests;
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::ColumnKey;
-use goose_ir::DataType;
 use goose_ir::JoinType;
+use goose_types::ColumnKey;
+use goose_types::DataType;
 use goose_vector::Vector;
 
 use self::encode::EncodedColumn;

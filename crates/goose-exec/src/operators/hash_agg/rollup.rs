@@ -18,9 +18,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::hash::TableSet;
+use goose_common::ErrorCode;
+use goose_common::hash::TableSet;
+use goose_types::Field;
 
 use super::*;
 use crate::config::ExecutionConfig;
@@ -909,7 +909,7 @@ mod tests {
                 vector(&[ScalarValue::Int64(0)]),
             ])
             .unwrap_err();
-        assert_eq!(overflow.code, goose_ir::ErrorCode::Overflow);
+        assert_eq!(overflow.code, goose_common::ErrorCode::Overflow);
     }
 
     #[test]
@@ -1099,7 +1099,11 @@ mod tests {
         // Without a spill runtime, a claimed batch that exceeds the budget is an error.
         let limited = MemoryPool::new(64);
         let err = run(batches, false, Some(&limited)).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded, "{err}");
+        assert_eq!(
+            err.code,
+            goose_common::ErrorCode::MemoryLimitExceeded,
+            "{err}"
+        );
         assert_eq!(limited.reserved_bytes(), 0);
         assert_eq!(grouped, ungrouped);
         assert_eq!(grouped.len(), 10); // 6 level-0 + 3 level-1 + 1 grand total
@@ -1107,7 +1111,7 @@ mod tests {
 
     #[test]
     fn cascading_rollup_uses_bounded_pool_limit_and_finishes_ingest() {
-        let _host = goose_ir::GlobalContext::isolated().build().enter();
+        let _host = goose_common::GlobalContext::isolated().build().enter();
         let bounded = MemoryPool::new(4 * 1024 * 1024);
         let unbounded = MemoryPool::unbounded();
         let cfg = ExecutionConfig::default().with_num_drivers(2);
@@ -1692,7 +1696,11 @@ mod tests {
             RollupCancel::default(),
         )
         .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded, "{err}");
+        assert_eq!(
+            err.code,
+            goose_common::ErrorCode::MemoryLimitExceeded,
+            "{err}"
+        );
         assert_eq!(pool.reserved_bytes(), 0);
     }
 
@@ -1716,7 +1724,7 @@ mod tests {
             let err =
                 run_count_rollup(batches.clone(), &input, &sets, 2, Some(&pool), None, cancel)
                     .unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::Cancelled, "{err}");
+            assert_eq!(err.code, goose_common::ErrorCode::Cancelled, "{err}");
             assert_eq!(pool.reserved_bytes(), 0);
         }
     }

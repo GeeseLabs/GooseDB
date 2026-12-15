@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use bytes::Bytes;
+use goose_common::ErrorCode;
 use goose_format::DATA_START;
 use goose_format::MAX_CATALOG_BYTES;
 use goose_format::ROOT_BYTES;
@@ -26,10 +27,9 @@ use goose_format::catalog::OwnedCatalog;
 use goose_format::catalog::RootDecode;
 use goose_format::catalog::VerifiedSegment;
 use goose_format::catalog::read_catalog;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 fn segment() -> CatalogSegment {
     let mut catalog = OwnedCatalog::default();

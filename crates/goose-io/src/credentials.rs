@@ -218,7 +218,7 @@ pub(crate) fn grant_fingerprint(grant: &ScopedGrant) -> u64 {
 }
 
 pub(crate) fn current_epoch_ms() -> i64 {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .now_system_time()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

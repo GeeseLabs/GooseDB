@@ -166,7 +166,7 @@ fn completion_expands_home_for_sql_strings_and_meta_paths() {
     let home = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir_all(home.join("folder")).unwrap();
     std::fs::write(home.join("file.sql"), "SELECT 1;").unwrap();
-    let global = goose_ir::GlobalContext::isolated()
+    let global = goose_common::GlobalContext::isolated()
         .home_dir(home.clone())
         .build();
     let _context = global.enter();

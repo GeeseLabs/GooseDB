@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use goose_ir::Expr;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 use super::DriverAggState;

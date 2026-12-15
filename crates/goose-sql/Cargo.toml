@@ -29,8 +29,11 @@ workspace = true
 
 [dependencies]
 exn = { workspace = true }
+goose-common = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
 nom = { workspace = true }
 nom-rule = { workspace = true }
 stacksafe = { workspace = true }

@@ -14,16 +14,16 @@
 
 use std::fmt::Write as _;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::VariantRef;
-use goose_ir::decimal;
-use goose_ir::types::float_to_bool;
-use goose_ir::types::parse_cast_bool;
-use goose_ir::types::parse_int_text;
-use goose_ir::types::parse_iso_timestamp_micros;
-use goose_ir::types::rounded_integer;
-use goose_ir::types::write_date32;
+use goose_types::DataType;
+use goose_types::decimal;
+use goose_types::temporal::parse_iso_timestamp_micros;
+use goose_types::temporal::write_date32;
+use goose_value::ScalarValue;
+use goose_value::float_to_bool;
+use goose_value::parse_cast_bool;
+use goose_value::parse_int_text;
+use goose_value::rounded_integer;
+use goose_variant::VariantRef;
 
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
@@ -212,7 +212,9 @@ fn format_value(value: CastValue<'_>, scratch: &mut String) {
         CastValue::Float64(value) => write!(scratch, "{value}"),
         CastValue::Decimal(value, scale) => decimal::write_decimal(value, scale, scratch),
         CastValue::Date32(value) => write_date32(value, scratch),
-        CastValue::TimestampMicros(value) => goose_ir::write_timestamp_micros(value, scratch),
+        CastValue::TimestampMicros(value) => {
+            goose_types::temporal::write_timestamp_micros(value, scratch)
+        }
         CastValue::Binary(bytes) => {
             scratch.push_str("\\x");
             for byte in bytes {
@@ -239,7 +241,7 @@ fn variant_display_workspace(value: VariantRef<'_>) -> usize {
                 }
             }
             let mut bytes = Length(0);
-            goose_ir::variant::json::write_variant_json_to(value, &mut bytes)
+            goose_variant::json::write_variant_json_to(value, &mut bytes)
                 .expect("counting bytes cannot fail");
             bytes.0
         }
@@ -420,11 +422,11 @@ pub fn cast_vector_with_active(
             let narrow = super::arith::decimal_magnitude_bound(slice) <= i64::MAX as u128;
             let out = match (narrow, *scale == 0) {
                 (true, true) => {
-                    let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
+                    let _phase = goose_common::timeline::phase("decimal cast i64->f64");
                     crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64)
                 }
                 (true, false) => {
-                    let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
+                    let _phase = goose_common::timeline::phase("decimal cast i64->f64");
                     crate::AlignedBuffer::from_fn(len, |i| {
                         (slice[i] as i64) as f64 / decimal_divisor
                     })
@@ -444,7 +446,7 @@ pub fn cast_vector_with_active(
 
     macro_rules! cast_variant {
         ($value:expr, $variant:ident $(, $extra:pat)*) => {
-            match goose_ir::cast_variant_ref($value, target).map_err(VectorError::from)? {
+            match goose_value::cast_variant_ref($value, target).map_err(VectorError::from)? {
                 ScalarValue::Null(_) => Ok(None),
                 ScalarValue::$variant(value $(, $extra)*) => Ok(Some(value)),
                 _ => unreachable!("variant cast returns its target type"),
@@ -603,7 +605,7 @@ pub fn cast_vector_with_active(
                         Ok(Some(value.div_euclid(MICROS_PER_DAY) as i32))
                     }
                     CastValue::Utf8(value) => Ok(Some(
-                        goose_ir::parse_date32(value).map_err(VectorError::from)?,
+                        goose_types::temporal::parse_date32(value).map_err(VectorError::from)?,
                     )),
                     _ => Err(unsupported(&source, target).into()),
                 })?;
@@ -715,7 +717,7 @@ pub fn try_cast_vector(vec: &Vector, target: &DataType) -> exn::Result<Vector, V
 fn cast_flat_to_variant(flat: &FlatVector) -> exn::Result<Vector, VectorError> {
     let len = flat.len();
     let mut out = VariantVectorBuilder::try_with_capacity(len)?;
-    let mut vb = goose_ir::VariantBuilder::new();
+    let mut vb = goose_variant::VariantBuilder::new();
     macro_rules! encode_slice {
         ($slice:expr, $nulls:expr, |$item:ident| $add:stmt) => {
             encode_slice!($slice, $nulls, |$item| 0, $add);
@@ -846,9 +848,9 @@ mod typed_cast_tests {
             ScalarValue::Binary(vec![0xff]),
             ScalarValue::Date32(-1),
             ScalarValue::TimestampMicros(i64::MIN),
-            ScalarValue::Variant(goose_ir::variant::parse_json("null").unwrap()),
-            ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"x":["é",1]}"#).unwrap()),
-            ScalarValue::Variant(goose_ir::variant::parse_json(r#""42""#).unwrap()),
+            ScalarValue::Variant(goose_variant::parse_json("null").unwrap()),
+            ScalarValue::Variant(goose_variant::parse_json(r#"{"x":["é",1]}"#).unwrap()),
+            ScalarValue::Variant(goose_variant::parse_json(r#""42""#).unwrap()),
         ];
         let destinations = [
             DataType::Int8,

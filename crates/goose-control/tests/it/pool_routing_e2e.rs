@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use asyncband::shutdown as async_shutdown;
 use fastant::Instant;
+use goose_common::ErrorCode;
 use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
@@ -40,11 +41,10 @@ use goose_control::WorkerProvisioner;
 use goose_io::BoxFuture;
 use goose_io::credentials::StorageCredentials;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use serde_json::json;
 
 use crate::common;

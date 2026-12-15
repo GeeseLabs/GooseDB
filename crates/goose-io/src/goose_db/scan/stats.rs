@@ -21,9 +21,9 @@ use crate::goose_db::stripe::DistinctCount;
 
 impl GooseTableSource {
     fn compute_column_ndv(&self, index: usize) -> Option<CachedNdv> {
-        use goose_ir::ScalarValue;
         use goose_ir::stats::Estimate;
         use goose_ir::stats::Provenance;
+        use goose_value::ScalarValue;
 
         let tv = self.table_view().ok()?;
         let total_rows = tv.loc.total_rows;

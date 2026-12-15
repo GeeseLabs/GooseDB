@@ -81,7 +81,7 @@ impl ReadLimiter {
 
     pub fn try_acquire(
         &self,
-        tenant: &goose_ir::TenantTag,
+        tenant: &goose_common::TenantTag,
         bytes: u64,
     ) -> Option<Vec<crate::io_scheduler::WeightedIoPermit<'_>>> {
         self.0
@@ -92,7 +92,7 @@ impl ReadLimiter {
 
     pub async fn acquire_owned(
         &self,
-        tenant: &goose_ir::TenantTag,
+        tenant: &goose_common::TenantTag,
         bytes: u64,
     ) -> Vec<crate::io_scheduler::WeightedIoPermit<'static>> {
         let mut permits = Vec::with_capacity(self.0.len());

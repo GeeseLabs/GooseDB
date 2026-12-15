@@ -21,11 +21,11 @@ use std::collections::HashMap;
 pub use feedback::AdaptiveFilterFeedback;
 pub use feedback::ColumnFilterFeedback;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::split_conjunction;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use parquet::file::metadata::FileMetaData;
@@ -931,7 +931,7 @@ mod tests {
         let meta = ParquetMetaDataReader::new()
             .parse_and_finish(&bytes::Bytes::from(buf))
             .unwrap();
-        let schema = Schema::new(vec![goose_ir::Field::new("k", DataType::Int64, false)]);
+        let schema = Schema::new(vec![goose_types::Field::new("k", DataType::Int64, false)]);
         let keys_wide: Vec<i64> = (0..600).collect();
         let keys_tight: Vec<i64> = (0..40).collect();
         let rf_wide = RuntimeFilter::from_i64_keys("k", &keys_wide).with_selectivity(0.60);

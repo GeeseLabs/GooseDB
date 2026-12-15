@@ -15,9 +15,9 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::ErrorCode;
-use goose_ir::Schema;
-use goose_ir::hash::TableMap;
+use goose_common::ErrorCode;
+use goose_common::hash::TableMap;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use goose_vector::ScanMorsels;
 
@@ -148,7 +148,7 @@ impl PartialOutput<'_> {
 /// pre-reduces shuffle volume, so a larger table mainly holds memory that an overlapped
 /// consumer stage on the same worker needs for its decoders and final aggregation.
 fn streaming_partial_driver_cap() -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map(|bytes| (bytes / 64).clamp(32 << 20, 256 << 20))
         .unwrap_or(64 << 20)
@@ -735,10 +735,10 @@ pub(in crate::engine) fn try_execute_partial_for_shuffle(
 #[cfg(test)]
 mod tests {
     use goose_ir::AggFunc;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;
@@ -1331,7 +1331,7 @@ mod tests {
             (None, 64 << 20),
         ];
         for &(capacity, cap) in cases {
-            let _guard = goose_ir::GlobalContext::isolated()
+            let _guard = goose_common::GlobalContext::isolated()
                 .cgroup_memory_limit_bytes(capacity)
                 .build()
                 .enter();
@@ -1343,7 +1343,7 @@ mod tests {
     fn streaming_partial_caps_its_table_and_flushes_under_pool_pressure() {
         use crate::memory_pool::MemoryPool;
 
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(None)
             .build();
         let _host = host.enter();

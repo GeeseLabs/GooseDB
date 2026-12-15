@@ -423,7 +423,7 @@ fn order_pool(ty: &DataType) -> Vec<ScalarValue> {
             .map(Binary)
             .to_vec(),
         DataType::Variant => [-2, 0, 9]
-            .map(|v| Variant(goose_ir::VariantValue::int(v)))
+            .map(|v| Variant(goose_variant::VariantValue::int(v)))
             .to_vec(),
         DataType::Decimal(..) => [-12_345, -5, 0, 5, 99_999]
             .map(|v| Decimal128(v, 12, 2))

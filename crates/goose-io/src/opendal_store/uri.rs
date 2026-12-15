@@ -15,7 +15,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use opendal::ErrorKind;
 use reqwest::StatusCode;
 use reqwest::Url;
@@ -374,7 +374,7 @@ pub(super) fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> 
     let abs = if Path::new(key).is_absolute() {
         key.to_owned()
     } else {
-        goose_ir::GlobalContext::current()
+        goose_common::GlobalContext::current()
             .absolute_path(key)
             .map_err(|e| IoError::transport(format!("Failed to resolve cwd: {e}")))?
             .to_string_lossy()

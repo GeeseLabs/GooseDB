@@ -152,7 +152,7 @@ impl CandidateIndex {
         });
         match result {
             Ok(()) => Ok(Some(index)),
-            Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(None),
+            Err(e) if e.code == goose_common::ErrorCode::MemoryLimitExceeded => Ok(None),
             Err(e) => Err(e),
         }
     }

@@ -19,14 +19,14 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::IcebergTableWriter;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::*;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -109,7 +109,7 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
         input: Box::new(LogicalPlan::Filter {
             input: Box::new(input("k", &[2, 2])),
             predicate: col("k").eq(Expr::OuterColumn {
-                id: goose_ir::ColumnId::UNBOUND,
+                id: goose_types::ColumnId::UNBOUND,
                 qualifier: None,
                 name: "x".into(),
                 data_type: DataType::Int64,
@@ -471,8 +471,8 @@ fn stacksafe_2000_deep_sql_and_range_pruning() {
             vec![ScalarValue::Int64(1), ScalarValue::Int64(2)],
             vec![ScalarValue::Int64(50), ScalarValue::Int64(150)],
             vec![
-                ScalarValue::Date32(goose_ir::parse_date32("2024-06-15").unwrap()),
-                ScalarValue::Date32(goose_ir::parse_date32("2025-03-10").unwrap()),
+                ScalarValue::Date32(goose_types::temporal::parse_date32("2024-06-15").unwrap()),
+                ScalarValue::Date32(goose_types::temporal::parse_date32("2025-03-10").unwrap()),
             ],
         ],
     );
@@ -500,7 +500,7 @@ fn stacksafe_2000_deep_sql_and_range_pruning() {
             vec![ScalarValue::Int64(1)],
             vec![ScalarValue::Int64(50)],
             vec![ScalarValue::Date32(
-                goose_ir::parse_date32("2024-06-15").unwrap(),
+                goose_types::temporal::parse_date32("2024-06-15").unwrap(),
             )],
         ],
     );
@@ -510,7 +510,7 @@ fn stacksafe_2000_deep_sql_and_range_pruning() {
             vec![ScalarValue::Int64(2)],
             vec![ScalarValue::Int64(150)],
             vec![ScalarValue::Date32(
-                goose_ir::parse_date32("2025-03-10").unwrap(),
+                goose_types::temporal::parse_date32("2025-03-10").unwrap(),
             )],
         ],
     );
@@ -1184,7 +1184,7 @@ fn column_id_flip_join_agg_subquery_orderby_insert_dataframe() {
         u.schema()
             .field(0)
             .id
-            .is_some_and(goose_ir::ColumnId::is_bound)
+            .is_some_and(goose_types::ColumnId::is_bound)
     );
     assert_eq!(
         u.collect()
@@ -1209,10 +1209,10 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
     use goose_exec::planner::PhysicalPlan;
     use goose_exec::planner::PhysicalPlanner;
     use goose_io::iceberg::metadata::IcebergTableMetadata;
-    use goose_ir::ColumnId;
     use goose_ir::Expr;
     use goose_ir::LogicalPlan;
     use goose_sql::SchemaProvider;
+    use goose_types::ColumnId;
 
     // 1. Expr::Column & OuterColumn PartialEq/Hash compare by bound ColumnId only.
     let id = ColumnId(42);

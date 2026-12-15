@@ -410,7 +410,7 @@ where
             .saturating_mul(size_of::<AggHashTable<K>>() + 128);
         let estimate = saved.saturating_mul(2).saturating_add(fanout);
         if let Err(err) = split_charge.try_resize(estimate) {
-            if err.code != goose_ir::ErrorCode::MemoryLimitExceeded {
+            if err.code != goose_common::ErrorCode::MemoryLimitExceeded {
                 return Err(err);
             }
             spill.spill_radix_inputs(locals, per_part_stages)?;
@@ -428,7 +428,7 @@ where
         if let Err(err) =
             split_charge.resize_state(bytes.saturating_sub(slabs.values().sum()), slabs)
         {
-            if err.code != goose_ir::ErrorCode::MemoryLimitExceeded {
+            if err.code != goose_common::ErrorCode::MemoryLimitExceeded {
                 return Err(err);
             }
             spill.spill_radix_inputs(locals.into_iter().flatten(), per_part_stages)?;
@@ -453,7 +453,7 @@ where
             if let Err(error) = tbl.merge_from(&mut other, &mut charge) {
                 let Some(spill) = params
                     .spill
-                    .filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
+                    .filter(|_| error.code == goose_common::ErrorCode::MemoryLimitExceeded)
                 else {
                     return Err(error);
                 };
@@ -507,7 +507,7 @@ where
                 if let Err(error) = charge.resize_state(private, slabs) {
                     let Some(spill) = params
                         .spill
-                        .filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
+                        .filter(|_| error.code == goose_common::ErrorCode::MemoryLimitExceeded)
                     else {
                         return Err(error);
                     };

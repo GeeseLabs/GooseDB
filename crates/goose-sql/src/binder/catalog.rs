@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 use crate::SqlError;
 use crate::syntax::catalog::CatalogCommand;

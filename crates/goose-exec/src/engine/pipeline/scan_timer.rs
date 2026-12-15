@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 
 use crate::engine::ProfileStart;
 use crate::metrics::ScanTiming;
@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn simulated_scan_intervals_report_only_virtual_time() {
-        let runtime = goose_ir::runtime::SimRuntime::from_seed(7);
+        let runtime = goose_common::runtime::SimRuntime::from_seed(7);
         let context = GlobalContext::isolated()
             .simulation(runtime.clone())
             .build();

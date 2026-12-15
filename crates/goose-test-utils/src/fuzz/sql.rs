@@ -17,9 +17,6 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 use goose_sql::max_positional_parameter;
@@ -30,6 +27,9 @@ use goose_sql::sql_to_plan;
 use goose_sql::strip_leading_sql_comments;
 use goose_sql::validate_read_only_sql;
 use goose_sql::validate_sql_syntax;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 /// Statements bound per input; a script of many tiny statements should not dominate a run.
 const MAX_STATEMENTS: usize = 8;

@@ -19,7 +19,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::IoError;
 use goose_vector::IoMorsel;
 use goose_vector::LocalScanPrefetcher;
@@ -260,9 +260,10 @@ pub(super) fn run_table_source<'a>(
         let charge = prepaid
             .unwrap_or_else(|| MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec"));
         let sequence = scan_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _morsel =
-            goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
-        let _scan = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+        let _morsel = goose_common::timeline::enter(|| goose_common::timeline::Activity::Morsel {
+            id: sequence,
+        });
+        let _scan = goose_common::timeline::enter(|| goose_common::timeline::Activity::Compute {
             operator: "Scan",
             instance: Some(source_metrics.profile_id()),
             rows: 0,
@@ -377,14 +378,16 @@ pub(super) fn run_table_source<'a>(
         let _budget = ctx.config.scan_byte_budget.enter();
         ctx.check_cancelled()?;
         let poll = {
-            let _morsel = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel {
-                id: active.sequence,
-            });
-            let _scan = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
-                operator: "Scan",
-                instance: Some(source_metrics.profile_id()),
-                rows: 0,
-            });
+            let _morsel =
+                goose_common::timeline::enter(|| goose_common::timeline::Activity::Morsel {
+                    id: active.sequence,
+                });
+            let _scan =
+                goose_common::timeline::enter(|| goose_common::timeline::Activity::Compute {
+                    operator: "Scan",
+                    instance: Some(source_metrics.profile_id()),
+                    rows: 0,
+                });
             let _flow_op = crate::flow::enter_op(source_metrics);
             active.timer.start();
             let res = active.cursor.poll_next_batch();
@@ -404,10 +407,11 @@ pub(super) fn run_table_source<'a>(
             MorselPoll::Batch(mut batch) => {
                 let processed = (|| -> exn::Result<(), ExecError> {
                     ctx.check_cancelled()?;
-                    let _morsel =
-                        goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel {
+                    let _morsel = goose_common::timeline::enter(|| {
+                        goose_common::timeline::Activity::Morsel {
                             id: active.sequence,
-                        });
+                        }
+                    });
                     if let Some(schema) = scan_schema_override
                         .as_ref()
                         .filter(|s| s.len() == batch.columns.len())
@@ -423,13 +427,14 @@ pub(super) fn run_table_source<'a>(
                         .charge
                         .try_resize(bytes.saturating_sub(decoder_slot))?;
                     {
-                        let _scan =
-                            goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+                        let _scan = goose_common::timeline::enter(|| {
+                            goose_common::timeline::Activity::Compute {
                                 operator: "Scan",
                                 instance: Some(source_metrics.profile_id()),
                                 rows: 0,
-                            });
-                        goose_ir::timeline::output(|| (batch.active_rows(), Some(bytes)));
+                            }
+                        });
+                        goose_common::timeline::output(|| (batch.active_rows(), Some(bytes)));
                     }
                     source_metrics.add_output_bytes(bytes as u64);
                     source_metrics.add_rows_out(batch.active_rows() as u64);

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_common::ErrorCode;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 use goose_exec::ExecutionConfig;
@@ -20,11 +21,10 @@ use goose_exec::ShuffleMode;
 use goose_exec::StageExecutionMode;
 use goose_io::ensure_wire_chunk_compression;
 use goose_io::io_storage_provider_with_spill_dir;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use crate::parquet_fixture::assert_dir_empty_or_missing;
 use crate::parquet_fixture::high_entropy_tag;

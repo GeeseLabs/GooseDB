@@ -247,7 +247,7 @@ pub(super) fn plain(
         .ok_or_else(|| IoError::data_corruption("Truncated decimal page"))?;
     let mut out = MutableBuffer::with_capacity(count);
     for bytes in values.chunks_exact(width) {
-        out.push(goose_ir::decimal::from_be_bytes(bytes).map_err(IoError::from)?);
+        out.push(goose_types::decimal::from_be_bytes(bytes).map_err(IoError::from)?);
     }
     flat(out.freeze(), None, p, s)
 }
@@ -330,7 +330,7 @@ pub(super) fn gather_plain(
                 precision,
                 scale,
                 |i| {
-                    let v = goose_ir::decimal::from_be_bytes(&bytes[i * width..(i + 1) * width])
+                    let v = goose_types::decimal::from_be_bytes(&bytes[i * width..(i + 1) * width])
                         .map_err(IoError::from)?;
                     if v.unsigned_abs() >= limit {
                         return Err(exn::Exn::new(IoError::data_corruption(

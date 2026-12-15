@@ -17,12 +17,12 @@
 
 use goose_function::registry::FuncRegistry;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::IoError;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -389,11 +389,11 @@ fn string_predicate(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
     use goose_ir::binary;
     use goose_ir::col;
     use goose_ir::lit;
     use goose_ir::unary;
+    use goose_types::Field;
 
     use super::*;
     use crate::filter::collect_table_early_predicates;

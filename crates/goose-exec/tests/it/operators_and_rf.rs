@@ -18,17 +18,17 @@ use std::sync::Arc;
 use goose_exec::*;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_ir::DataType;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::count_star;
 use goose_ir::lit;
 use goose_ir::sum;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -891,7 +891,7 @@ fn spilled_membership_checks_late_duplicates_before_eliding_inner_join() {
 #[test]
 fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
     use goose_ir::SortExpr;
-    let _host = goose_ir::GlobalContext::isolated().build().enter();
+    let _host = goose_common::GlobalContext::isolated().build().enter();
     let key = |name| Field::new(name, DataType::Int64, false);
     let fs = Schema::new(vec![key("fk")]);
     let ds = Schema::new(vec![key("id"), Field::new("label", DataType::Utf8, true)]);
@@ -996,7 +996,7 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
 fn deferred_rank_preserves_qualified_columns_without_ids_with_the_same_name() {
     use goose_ir::SortExpr;
     use goose_ir::qualified_col;
-    let _host = goose_ir::GlobalContext::isolated().build().enter();
+    let _host = goose_common::GlobalContext::isolated().build().enter();
     let key = |name| Field::new(name, DataType::Int64, false);
     let metric = |qualifier| key("metric").with_qualifier(qualifier);
     let fs = Schema::new(vec![key("fk"), metric("f")]);

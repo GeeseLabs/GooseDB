@@ -19,8 +19,8 @@
 //! This prevents spurious division-by-zero, `i64::MIN / -1`, checked-cast, or `DATE_ADD`
 //! overflows on masked-out rows in `CASE` arms and short-circuited `AND` predicates.
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::ConcreteDatum;
 use goose_vector::ConcreteFlatVector;

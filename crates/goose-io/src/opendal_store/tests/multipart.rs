@@ -22,7 +22,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use asyncband::mpsc;
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use goose_vector::QueryDeadline;
 use goose_vector::ShuffleSegmentId;
 use goose_vector::ShuffleStore;
@@ -130,7 +130,7 @@ fn interrupt_upload(completion_stalled: Option<mpsc::UnboundedSender<()>>) {
         let _completion_deadline = QueryDeadline::after_ms((!stall_part).then_some(800)).enter();
         writer.finish()
     })();
-    assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(result.unwrap_err().code, goose_common::ErrorCode::Cancelled);
     drop(writer);
     peer.join().unwrap();
 }
@@ -446,7 +446,7 @@ fn concurrent_multipart_upload_cancellation_aborts_in_flight_parts() {
         }
         writer.finish()
     })();
-    assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(result.unwrap_err().code, goose_common::ErrorCode::Cancelled);
     drop(writer);
 
     stop.store(true, Ordering::Release);

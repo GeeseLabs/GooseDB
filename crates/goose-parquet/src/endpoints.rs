@@ -22,8 +22,8 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::ColumnEndpoints;
 use parquet::basic::ColumnOrder;
 use parquet::basic::Type as PhysicalType;

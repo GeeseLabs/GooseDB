@@ -386,7 +386,7 @@ fn membership(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ScalarValue;
+    use goose_value::ScalarValue;
 
     use super::*;
     use crate::Coordinator;

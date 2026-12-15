@@ -20,11 +20,11 @@
 
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_ir::AggFunc;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::ColumnEndpoints;
 use goose_vector::IoError;
 use goose_vector::RowVector;
@@ -155,7 +155,7 @@ pub(super) fn witness_source(
         // Build variable-width vectors with exact byte capacity so two large (>512 KiB)
         // endpoints never trigger multiple 1 MiB StringView/BinaryView chunk allocations.
         let vector = match field.data_type {
-            goose_ir::DataType::Utf8 => {
+            goose_types::DataType::Utf8 => {
                 let mut builder = goose_vector::StringViewBuilder::with_capacity_and_bytes(
                     values.len(),
                     scalar_bytes,
@@ -169,7 +169,7 @@ pub(super) fn witness_source(
                 }
                 Vector::Flat(builder.finish())
             }
-            goose_ir::DataType::Binary => {
+            goose_types::DataType::Binary => {
                 let mut builder = goose_vector::BinaryViewBuilder::with_capacity_and_bytes(
                     values.len(),
                     scalar_bytes,

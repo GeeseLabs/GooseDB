@@ -39,8 +39,8 @@ pub use catalog::ContextTarget;
 pub use catalog::OptimizeKind;
 pub use catalog::parse_context_sql;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
+use goose_types::Schema;
 pub use guardrails::validate_read_only_sql;
 pub use sample::load_sample_result_schema;
 pub use sample_options::SampleLoadSpec;
@@ -190,7 +190,7 @@ pub trait SchemaProvider {
     fn discover_pivot_values(
         &self,
         _plan: LogicalPlan,
-    ) -> exn::Result<Vec<goose_ir::ScalarValue>, SqlError> {
+    ) -> exn::Result<Vec<goose_value::ScalarValue>, SqlError> {
         exn::bail!(SqlError::invalid_sql(
             "Dynamic PIVOT requires a query executor"
         ));

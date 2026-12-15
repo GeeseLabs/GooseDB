@@ -175,7 +175,7 @@ pub(super) struct Projection {
     folded: std::collections::HashMap<String, usize>,
 }
 impl Projection {
-    pub(super) fn new(schema: &goose_ir::Schema, indices: &[usize]) -> Self {
+    pub(super) fn new(schema: &goose_types::Schema, indices: &[usize]) -> Self {
         let names = crate::unique_folded_names(schema.fields.iter().map(|f| (f.name.as_str(), ())));
         let mut exact = std::collections::HashMap::new();
         let mut folded = std::collections::HashMap::new();
@@ -278,9 +278,9 @@ mod tests {
 
     #[test]
     fn sparse_projection_validates_skipped_objects_and_resolves_case_collisions() {
-        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        let schema = goose_types::Schema::new(vec![goose_types::Field::new(
             "Id",
-            goose_ir::DataType::Int64,
+            goose_types::DataType::Int64,
             true,
         )]);
         let proj = Projection::new(&schema, &[0]);

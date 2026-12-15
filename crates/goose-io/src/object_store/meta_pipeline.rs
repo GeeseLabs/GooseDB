@@ -47,14 +47,14 @@ const MAX_DECODE_WORKERS: usize = 32;
 const MAX_LOCAL_METADATA_WORKERS: usize = 64;
 
 pub(crate) fn metadata_decode_threads(work_hint: usize) -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .available_parallelism()
         .clamp(1, MAX_DECODE_WORKERS)
         .min(work_hint.max(1))
 }
 
 pub(crate) fn local_metadata_threads(work_hint: usize) -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .available_parallelism()
         .clamp(1, MAX_LOCAL_METADATA_WORKERS)
         .min(work_hint.max(1))
@@ -232,8 +232,8 @@ where
     if cpu_workers <= 1 {
         run_consumer(rx);
     } else {
-        let host = goose_ir::GlobalContext::current();
-        let tenant = goose_ir::TenantTag::current();
+        let host = goose_common::GlobalContext::current();
+        let tenant = goose_common::TenantTag::current();
         std::thread::scope(|scope| {
             for _ in 0..cpu_workers.saturating_sub(1) {
                 let rx_worker = rx.clone();
@@ -518,8 +518,8 @@ where
     if cpu_workers <= 1 {
         run_consumer(rx);
     } else {
-        let host = goose_ir::GlobalContext::current();
-        let tenant = goose_ir::TenantTag::current();
+        let host = goose_common::GlobalContext::current();
+        let tenant = goose_common::TenantTag::current();
         std::thread::scope(|scope| {
             for _ in 0..cpu_workers.saturating_sub(1) {
                 let rx_worker = rx.clone();

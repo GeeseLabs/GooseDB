@@ -18,16 +18,16 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_test_utils::Comparison;
 use goose_test_utils::comparison::ColumnPolicy;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::*;
 use goose_test_utils::sql_fixture::SqlFixture;
 use goose_test_utils::write_tpch_parquet_and_iceberg;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -343,7 +343,7 @@ fn scalar_oracle_checks_signed_arithmetic_and_null_logic() {
         )
         .unwrap();
     let err = eval_oracle(frame.logical_plan(), &ctx).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(err.code, goose_common::ErrorCode::Overflow);
 }
 
 #[test]
@@ -2041,9 +2041,9 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
 
 #[test]
 fn eight_worker_small_dim_broadcast_and_cross_stage_rf_match_four_workers() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
@@ -2269,14 +2269,14 @@ fn eight_worker_small_dim_broadcast_and_cross_stage_rf_match_four_workers() {
 #[test]
 fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
     use goose_exec::PhysicalPlan;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
     use goose_ir::JoinType;
     use goose_ir::Partitioning;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;

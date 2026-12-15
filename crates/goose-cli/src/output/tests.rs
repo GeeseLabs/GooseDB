@@ -62,7 +62,7 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
             assert!(grid.contains("----:"), "{grid}");
         }
     }
-    let enabled = goose_ir::GlobalContext::isolated().build();
+    let enabled = goose_common::GlobalContext::isolated().build();
     let _global = enabled.enter();
     let grid = render(OutputFormat::Box, &columns, &rows, |opts| {
         opts.terminal = true;
@@ -71,12 +71,12 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
     assert!(grid.contains("\x1b[1m名\x1b[0m"));
     assert!(grid.contains("\x1b[2mvarchar\x1b[0m"));
     assert!(grid.contains("\x1b[2mNULL\x1b[0m"));
-    let empty_no_color = goose_ir::GlobalContext::isolated()
+    let empty_no_color = goose_common::GlobalContext::isolated()
         .env("NO_COLOR", "")
         .build();
     let _global = empty_no_color.enter();
     assert!(crate::repl::color_enabled());
-    let no_color = goose_ir::GlobalContext::isolated()
+    let no_color = goose_common::GlobalContext::isolated()
         .env("NO_COLOR", "1")
         .build();
     let _global = no_color.enter();

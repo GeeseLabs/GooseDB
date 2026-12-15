@@ -21,8 +21,8 @@ use std::sync::OnceLock;
 
 use datasketches::common::NumStdDev;
 use datasketches::theta::CompactThetaSketch;
+use goose_common::ErrorCode;
 use goose_ir::ColumnStatistics;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;

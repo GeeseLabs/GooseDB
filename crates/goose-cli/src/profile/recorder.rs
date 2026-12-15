@@ -23,11 +23,11 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use fastant::Instant;
-use goose_ir::timeline::Activity;
-use goose_ir::timeline::DriverInterval;
-use goose_ir::timeline::Event;
-use goose_ir::timeline::Observer;
-use goose_ir::timeline::OperatorContext;
+use goose_common::timeline::Activity;
+use goose_common::timeline::DriverInterval;
+use goose_common::timeline::Event;
+use goose_common::timeline::Observer;
+use goose_common::timeline::OperatorContext;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
@@ -158,11 +158,11 @@ pub(crate) fn start() -> Result<(), &'static str> {
         .map_err(|_| "a capture is already active")?;
     // The calibration run measures process counters over the same SQL boundary
     // with event collection disabled. Both runs still use an isolated child.
-    if goose_ir::GlobalContext::current()
+    if goose_common::GlobalContext::current()
         .env_var_os("GOOSE_PROFILE_COUNTERS_ONLY")
         .is_none()
     {
-        goose_ir::timeline::install(Observer {
+        goose_common::timeline::install(Observer {
             event: record,
             current_operator,
             operator_cost,
@@ -247,7 +247,7 @@ fn record(event: Event) {
         }
         let tick = Tick {
             wall: capture.origin.elapsed().as_nanos() as u64,
-            cpu: goose_ir::GlobalContext::current().thread_cpu_time_ns(),
+            cpu: goose_common::GlobalContext::current().thread_cpu_time_ns(),
         };
         if let (Some(frame), Some(last)) = (lane.stack.last_mut(), lane.previous) {
             let duration = tick.wall.saturating_sub(last.wall);
@@ -354,9 +354,9 @@ fn record(event: Event) {
     });
 }
 
-fn operator_cost(id: u64) -> Option<goose_ir::timeline::OperatorCost> {
+fn operator_cost(id: u64) -> Option<goose_common::timeline::OperatorCost> {
     let capture = CAPTURE.get()?;
-    let mut cost = goose_ir::timeline::OperatorCost::default();
+    let mut cost = goose_common::timeline::OperatorCost::default();
     let mut seen = false;
     let mut missing = false;
     let mut add = |label: &Label, total: &Total| {
@@ -508,12 +508,12 @@ mod tests {
 
     #[test]
     fn nested_pool_work_inherits_only_the_submitting_operator() {
+        use goose_common::timeline;
         use goose_exec::pool::MorselThreadPool;
-        use goose_ir::timeline;
 
         // The CLI recorder and scheduler observer live for one process.
         const CHILD: &str = "GOOSE_TEST_PARALLEL_PROFILE";
-        if goose_ir::GlobalContext::current()
+        if goose_common::GlobalContext::current()
             .env_var_os(CHILD)
             .is_none()
         {

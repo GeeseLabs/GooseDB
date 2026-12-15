@@ -17,7 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use goose_ir::Expr;
-use goose_ir::Schema;
+use goose_types::Schema;
 pub use goose_vector::CustomMorsel;
 pub use goose_vector::IoMorsel;
 pub use goose_vector::MemoryMorsel;
@@ -198,7 +198,7 @@ impl ParquetMorsel {
         output: usize,
         reserve: &mut dyn FnMut(usize) -> bool,
     ) -> Option<goose_vector::SplitSortBounds> {
-        use goose_ir::ScalarValue;
+        use goose_value::ScalarValue;
         let root = match &self.projection {
             Some(cols) => *cols.get(output)?,
             None => output,
@@ -317,10 +317,10 @@ impl ParquetMorsel {
             return None;
         }
         let (lo, hi) = match (&field.data_type, stats) {
-            (goose_ir::DataType::Int32, Statistics::Int32(s)) => {
+            (goose_types::DataType::Int32, Statistics::Int32(s)) => {
                 (i64::from(*s.min_opt()?), i64::from(*s.max_opt()?))
             }
-            (goose_ir::DataType::Int64, Statistics::Int64(s)) => (*s.min_opt()?, *s.max_opt()?),
+            (goose_types::DataType::Int64, Statistics::Int64(s)) => (*s.min_opt()?, *s.max_opt()?),
             _ => return None,
         };
         (lo <= hi).then_some((lo, hi))

@@ -22,6 +22,9 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use goose_common::ErrorCode;
+use goose_common::GlobalContext;
+use goose_common::TenantTag;
 use goose_exec::ExecutionProfile;
 use goose_io::caching::CachingObjectStore;
 use goose_io::caching::LocalFileStore;
@@ -31,14 +34,11 @@ use goose_io::workspace::WorkspaceMount;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::GlobalContext;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::TenantTag;
 use goose_sql::SqlStatement;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use parking_lot::Mutex;
@@ -855,7 +855,7 @@ fn bind_params<'a>(
             DataType::Variant => "VARIANT",
             DataType::Binary => "BINARY",
             DataType::Decimal(p, s) => {
-                goose_ir::decimal::decimal_type(p.into(), s.into())
+                goose_types::decimal::decimal_type(p.into(), s.into())
                     .map_err(|e| goose_sql::SqlError::invalid_sql(e.to_string()))?;
                 &format!("DECIMAL({p},{s})")
             }

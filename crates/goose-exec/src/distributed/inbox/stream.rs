@@ -166,7 +166,7 @@ impl ConsumingInboxStream {
             }
             if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
                 exn::bail!(ExecError::new(
-                    goose_ir::ErrorCode::Cancelled,
+                    goose_common::ErrorCode::Cancelled,
                     "Query deadline expired while waiting for shuffle"
                 ));
             }
@@ -185,7 +185,7 @@ impl ExchangeBatchStream for ConsumingInboxStream {
             if let std::task::Poll::Ready(next) = self.poll_batch()? {
                 return Ok(next);
             }
-            let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+            let _upstream = goose_common::task_path::wait(goose_common::task_path::Wait::Input);
             self.inbox.cv.wait_for(
                 &mut self.inbox.inner.lock(),
                 std::time::Duration::from_millis(2),
@@ -281,7 +281,7 @@ impl ExchangeBatchStream for SharedInboxStream {
                         "Query deadline expired while waiting for shuffle"
                     ));
                 }
-                let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                let _upstream = goose_common::task_path::wait(goose_common::task_path::Wait::Input);
                 self.advanced
                     .wait_for(&mut cur, std::time::Duration::from_millis(2));
                 continue;

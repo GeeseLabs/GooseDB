@@ -363,8 +363,8 @@ pub(super) fn try_merge(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
 
     use super::*;
 

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::ErrorCode;
-use goose_ir::Schema;
+use goose_common::ErrorCode;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use goose_vector::SinkMemoryReservation;
 use goose_vector::SinkMemoryReservations;

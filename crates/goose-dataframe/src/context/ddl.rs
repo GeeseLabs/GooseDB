@@ -15,12 +15,12 @@
 use std::sync::Arc;
 
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_sql::SchemaProvider;
 use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 use super::SessionContext;
@@ -111,13 +111,17 @@ impl SessionContext {
                     );
                     let msg = match created {
                         Ok(()) => format!("Created table '{name}' at {location}"),
-                        Err(e) if if_not_exists && e.code == goose_ir::ErrorCode::CasConflict => {
+                        Err(e)
+                            if if_not_exists && e.code == goose_common::ErrorCode::CasConflict =>
+                        {
                             let database =
                                 goose_io::GooseDb::inspect_location(&location, credentials)
                                     .map_err(DataFrameError::from_io)?;
                             match database.open_table(&name, Some(table)) {
                                 Ok(_) => {}
-                                Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => {
+                                Err(error)
+                                    if error.code == goose_common::ErrorCode::TableNotFound =>
+                                {
                                     return Err(DataFrameError::from_io(e));
                                 }
                                 Err(error) => return Err(DataFrameError::from_io(error)),
@@ -157,7 +161,8 @@ impl SessionContext {
                     let msg = match goose_io::commit_sink(&cfg, &schema, Vec::new()) {
                         Ok(_) => format!("Created table '{name}' at {location}"),
                         Err(err)
-                            if if_not_exists && err.code == goose_ir::ErrorCode::CasConflict =>
+                            if if_not_exists
+                                && err.code == goose_common::ErrorCode::CasConflict =>
                         {
                             format!("Table '{name}' already exists; registered")
                         }
@@ -570,7 +575,7 @@ impl SessionContext {
             &creds,
         ) {
             Ok(_) => {}
-            Err(err) if if_not_exists && err.code == goose_ir::ErrorCode::CasConflict => {
+            Err(err) if if_not_exists && err.code == goose_common::ErrorCode::CasConflict => {
                 if options.iceberg_catalog.is_some() {
                     if self
                         .mounted_table(name)
@@ -718,10 +723,10 @@ impl SessionContext {
             .map_err(DataFrameError::from_io)?;
         match goose_io::GooseDb::drop_table_at(&mount.source, table, credentials) {
             Ok(()) => {}
-            Err(err) if if_exists && err.code == goose_ir::ErrorCode::TableNotFound => {
+            Err(err) if if_exists && err.code == goose_common::ErrorCode::TableNotFound => {
                 return Ok(Some(format!("Table '{name}' does not exist; skipped")));
             }
-            Err(err) if err.code == goose_ir::ErrorCode::TableNotFound => {
+            Err(err) if err.code == goose_common::ErrorCode::TableNotFound => {
                 exn::bail!(DataFrameError::table_not_found(
                     self.missing_table_message(name)
                 ));
@@ -836,7 +841,7 @@ impl SessionContext {
             if let Err(error) = purged {
                 if !matches!(
                     error.code,
-                    goose_ir::ErrorCode::AccessDenied | goose_ir::ErrorCode::InvalidSql
+                    goose_common::ErrorCode::AccessDenied | goose_common::ErrorCode::InvalidSql
                 ) {
                     self.unregister_table(&canonical);
                 }
@@ -1028,14 +1033,14 @@ pub(crate) fn single_utf8_batch(
     col_name: &str,
     value: &str,
 ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
-    let schema = Schema::new(vec![goose_ir::Field::new(
+    let schema = Schema::new(vec![goose_types::Field::new(
         col_name,
-        goose_ir::DataType::Utf8,
+        goose_types::DataType::Utf8,
         false,
     )]);
     let batch = super::metadata::row_vector_from_columns(
         &schema,
-        &[vec![goose_ir::ScalarValue::Utf8(value.to_string())]],
+        &[vec![goose_value::ScalarValue::Utf8(value.to_string())]],
         1,
     )?;
     Ok((vec![batch], schema))
@@ -1048,9 +1053,9 @@ pub(super) fn build_ddl_status_batch(
 }
 
 pub(super) fn ddl_status_schema() -> Schema {
-    Schema::new(vec![goose_ir::Field::new(
+    Schema::new(vec![goose_types::Field::new(
         "status",
-        goose_ir::DataType::Utf8,
+        goose_types::DataType::Utf8,
         false,
     )])
 }
@@ -1094,7 +1099,7 @@ mod tests {
         });
         for statement in [&ddl, &sink] {
             let error = session.validate_statement_location(statement).unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+            assert_eq!(error.code, goose_common::ErrorCode::InvalidSql);
             assert!(error.message.contains("read-only mount"));
         }
         assert!(

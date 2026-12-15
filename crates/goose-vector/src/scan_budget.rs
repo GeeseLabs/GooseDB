@@ -745,7 +745,7 @@ mod tests {
                 .unwrap();
         }
         let child = a.clone().with_parent_limits(None, &[&b, &a]);
-        let tenant = goose_ir::TenantTag::default();
+        let tenant = goose_common::TenantTag::default();
         for i in 0..2 {
             let gate = |b: &ScanByteBudget| b.read_limiters("bucket")[i].clone().unwrap();
             let shared = gate(&child);

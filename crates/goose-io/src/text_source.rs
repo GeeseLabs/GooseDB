@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::ConstantVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -169,7 +169,7 @@ fn capture_input(reader: impl Read, limit: usize) -> exn::Result<Arc<[u8]>, IoEr
     let (bytes, truncated) = read_prefix(reader, limit)?;
     if truncated {
         exn::bail!(IoError::new(
-            goose_ir::ErrorCode::MemoryLimitExceeded,
+            goose_common::ErrorCode::MemoryLimitExceeded,
             format!("Stdin exceeds the {limit}-byte input limit"),
         ));
     }
@@ -289,7 +289,7 @@ pub struct TextMorsel {
     pub projection: Option<Vec<usize>>,
     pub hive_values: Vec<ScalarValue>,
     leaves: Vec<goose_vector::VariantLeaf>,
-    variant_fields: Vec<(usize, Arc<goose_ir::variant::json::FieldProjection>)>,
+    variant_fields: Vec<(usize, Arc<goose_variant::json::FieldProjection>)>,
     /// True when `byte_start..byte_end` is already aligned to exact record boundaries (CSV/TSV
     /// or single-stripe JSONL); false for lazy JSONL mid-file byte ranges that trim the partial
     /// leading line and extend through the trailing newline.
@@ -316,7 +316,7 @@ impl TextMorsel {
                     leaf.output
                 };
                 let field = self.physical_schema.fields.get(phys)?;
-                (field.data_type == goose_ir::DataType::Variant && !leaf.path.is_empty()).then(
+                (field.data_type == goose_types::DataType::Variant && !leaf.path.is_empty()).then(
                     || goose_vector::VariantLeaf {
                         output: phys,
                         ..leaf.clone()
@@ -360,7 +360,7 @@ impl CustomMorsel for TextMorsel {
                     (phys < self.physical_schema.len()).then(|| {
                         (
                             phys,
-                            Arc::new(goose_ir::variant::json::FieldProjection::new(
+                            Arc::new(goose_variant::json::FieldProjection::new(
                                 keys.iter().map(Vec::as_slice),
                             )),
                         )
@@ -558,7 +558,7 @@ impl TextTableSource {
             .map_err(|error| exn::Exn::new((**error).clone()))?;
         if bytes.len() > limit {
             exn::bail!(IoError::new(
-                goose_ir::ErrorCode::MemoryLimitExceeded,
+                goose_common::ErrorCode::MemoryLimitExceeded,
                 format!("Stdin exceeds the {limit}-byte input limit"),
             ));
         }
@@ -1549,7 +1549,7 @@ struct TextOutput<'a> {
     csv_validate: Vec<(usize, String)>,
     json_validate: Vec<usize>,
     json_projection: jsonl::Projection,
-    variant_fields: Vec<Option<&'a goose_ir::variant::json::FieldProjection>>,
+    variant_fields: Vec<Option<&'a goose_variant::json::FieldProjection>>,
     builders: Vec<column::Column>,
     buffered_rows: usize,
     buffered_bytes: usize,
@@ -1642,9 +1642,9 @@ impl<'a> TextOutput<'a> {
                 needed_phys.binary_search(i).is_err()
                     && !matches!(
                         morsel.physical_schema.fields[*i].data_type,
-                        goose_ir::DataType::Null
-                            | goose_ir::DataType::Utf8
-                            | goose_ir::DataType::Variant
+                        goose_types::DataType::Null
+                            | goose_types::DataType::Utf8
+                            | goose_types::DataType::Variant
                     )
             })
             .map(|i| (i, String::new()))
@@ -1654,9 +1654,9 @@ impl<'a> TextOutput<'a> {
                 needed_phys.binary_search(i).is_err()
                     && !matches!(
                         morsel.physical_schema.fields[*i].data_type,
-                        goose_ir::DataType::Null
-                            | goose_ir::DataType::Utf8
-                            | goose_ir::DataType::Variant
+                        goose_types::DataType::Null
+                            | goose_types::DataType::Utf8
+                            | goose_types::DataType::Variant
                     )
             })
             .collect();
@@ -1781,7 +1781,7 @@ impl<'a> TextOutput<'a> {
                 // successful validation, and bound the space retained per column.
                 let cacheable = matches!(
                     dt,
-                    goose_ir::DataType::Date32 | goose_ir::DataType::TimestampMicros
+                    goose_types::DataType::Date32 | goose_types::DataType::TimestampMicros
                 ) && !raw.is_empty()
                     && raw.len() <= 64;
                 if (cacheable && raw == previous) || infer::csv_value_fits(raw.as_bytes(), dt) {
@@ -1810,7 +1810,7 @@ impl<'a> TextOutput<'a> {
             let dt = &self.morsel.physical_schema.fields[phys].data_type;
             let (raw, quoted) = raw.unzip();
             if let Err(error) = builder.csv(raw, quoted == Some(true), dt, opts) {
-                if opts.ignore_errors && error.code == goose_ir::ErrorCode::DataCorruption {
+                if opts.ignore_errors && error.code == goose_common::ErrorCode::DataCorruption {
                     self.rollback_row();
                     return Ok(true);
                 }
@@ -1883,7 +1883,7 @@ impl<'a> TextOutput<'a> {
             {
                 let dt = &self.morsel.physical_schema.fields[phys].data_type;
                 if let Err(error) = builder.json(cell.get(), dt, *fields) {
-                    if ignore && error.code == goose_ir::ErrorCode::DataCorruption {
+                    if ignore && error.code == goose_common::ErrorCode::DataCorruption {
                         self.rollback_row();
                         continue 'records;
                     }

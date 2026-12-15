@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use goose_ir::hash::TableMap;
+use goose_common::hash::TableMap;
 use goose_vector::MutableBitmap;
 use goose_vector::eval_between_selection;
 use goose_vector::eval_cmp_selection_with_active;

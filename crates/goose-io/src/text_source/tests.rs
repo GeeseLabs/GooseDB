@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
+use goose_types::DataType;
 
 use super::csv::CsvStripeScanner;
 use super::infer::json_word;
@@ -261,7 +261,7 @@ fn jsonl_variant_builder_recovers_after_a_rejected_row() {
     for (row, json) in [(0, r#"{"a":[2],"z":3}"#), (2, last.get())] {
         assert_eq!(
             result.get_scalar(row),
-            ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap())
+            ScalarValue::Variant(goose_variant::parse_json(json).unwrap())
         );
     }
 }
@@ -304,7 +304,7 @@ fn jsonl_scalar_leaf_observes_duplicates_unicode_numbers_and_nulls() {
         }
         let result = column.take(&leaf.data_type(), 0);
         for (i, raw) in rows.iter().enumerate() {
-            let full = goose_ir::variant::parse_json(raw).unwrap();
+            let full = goose_variant::parse_json(raw).unwrap();
             let found = full.as_ref().get_field("a").and_then(|v| v.get_field("x"));
             let expected = if text {
                 found
@@ -353,7 +353,7 @@ fn sibling_leaves_validate_overwritten_objects_and_reset_missing_descendants() {
     for (i, leaf) in leaves.iter().enumerate() {
         let out = builder.take_leaf(i, &leaf.data_type(), 0);
         for (r, raw) in rows.iter().enumerate() {
-            let full = goose_ir::variant::parse_json(raw).unwrap();
+            let full = goose_variant::parse_json(raw).unwrap();
             let found = leaf
                 .path
                 .iter()
@@ -376,7 +376,7 @@ fn sibling_leaves_validate_overwritten_objects_and_reset_missing_descendants() {
 #[test]
 fn jsonl_projected_variant_validates_skipped_values_and_decodes_selected_keys() {
     let dtype = DataType::Variant;
-    let keep = goose_ir::variant::json::FieldProjection::new([&[String::from("a")][..]]);
+    let keep = goose_variant::json::FieldProjection::new([&[String::from("a")][..]]);
     let mut column = column::Column::new(&dtype, 2);
     let raw = |text: &str| serde_json::from_str::<Box<serde_json::value::RawValue>>(text).unwrap();
     let row = raw(r#"{"a":1,"skip":{"nested":[1,2]},"\u0061":{"x":2,"y":3}}"#);
@@ -385,7 +385,7 @@ fn jsonl_projected_variant_validates_skipped_values_and_decodes_selected_keys() 
         assert!(column.json(Some(&raw(bad)), &dtype, Some(&keep)).is_err());
     }
     let nested =
-        goose_ir::variant::json::FieldProjection::new([&["a".to_string(), "y".to_string()][..]]);
+        goose_variant::json::FieldProjection::new([&["a".to_string(), "y".to_string()][..]]);
     column.json(Some(&row), &dtype, Some(&nested)).unwrap();
     let missing = raw(r#"{"A":5}"#);
     column.json(Some(&missing), &dtype, Some(&keep)).unwrap();
@@ -397,7 +397,7 @@ fn jsonl_projected_variant_validates_skipped_values_and_decodes_selected_keys() 
     ] {
         assert_eq!(
             result.get_scalar(idx),
-            ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap())
+            ScalarValue::Variant(goose_variant::parse_json(json).unwrap())
         );
     }
 }
@@ -406,7 +406,7 @@ fn jsonl_projected_variant_validates_skipped_values_and_decodes_selected_keys() 
 fn non_null_jsonl_values_require_a_successful_conversion() {
     let invalid = r#""not an integer""#;
     let error = json_word(invalid, &DataType::Int64, None).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
     let missing = json_word("null", &DataType::Int64, None).unwrap();
     assert_eq!(missing, None);
     assert_eq!(
@@ -941,7 +941,7 @@ fn hive_pruned_text_and_worker_plan_identical_driver_stripes() {
 #[test]
 fn csv_local_drivers_claim_each_remote_byte_once() {
     use bytes::Bytes;
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let io = Arc::new(crate::IoGlobalContext::default().with_io_concurrency(1));
     host.set_extension(io.clone());
     let _host = host.enter();
@@ -997,13 +997,13 @@ fn csv_local_drivers_claim_each_remote_byte_once() {
         let _deadline = goose_vector::QueryDeadline::after_ms(Some(25)).enter();
         let key = &source.files[0].key;
         let err = read_byte_range(key, source.store.as_ref(), 0, 4).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+        assert_eq!(err.code, goose_common::ErrorCode::Cancelled);
         let mut stream =
             open_text_file(key, source.store.as_ref(), store.data.len() as u64).unwrap();
         let err = stream.read(&mut [0; 4]).unwrap_err();
         assert_eq!(
             crate::text_stream::text_read_error(err).code,
-            goose_ir::ErrorCode::Cancelled
+            goose_common::ErrorCode::Cancelled
         );
         assert!(store.ranges.lock().unwrap().is_empty());
     }
@@ -1074,13 +1074,13 @@ fn csv_local_cursor_checks_cancellation_and_limits_during_record_framing() {
             calls.get() == 3
         })
         .unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
     let error = cursor().next(0, 128, &|| false).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
     let budget = goose_vector::ScanByteBudget::new(Some(64));
     let _scope = budget.enter();
     let error = cursor().next(0, 1024, &|| false).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(error.code, goose_common::ErrorCode::InvalidSql);
     assert!(error.message.contains("max_scan_bytes"));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1468,14 +1468,14 @@ fn compressed_csv_framing_respects_escapes_boundaries_and_record_budget() {
             Ok(None) => panic!("oversized row must fail"),
         }
     };
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn local_text_inference_and_compressed_rows_share_the_spill_device_gate() {
     use std::io::Write;
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     host.set_extension(Arc::new(
         crate::IoGlobalContext::default().with_local_io_concurrency(1),
     ));
@@ -1498,7 +1498,10 @@ fn local_text_inference_and_compressed_rows_share_the_spill_device_gate() {
     {
         let _slot = device.acquire(1).unwrap();
         let _deadline = goose_vector::QueryDeadline::after_ms(Some(25)).enter();
-        assert_eq!(open().err().unwrap().code, goose_ir::ErrorCode::Cancelled);
+        assert_eq!(
+            open().err().unwrap().code,
+            goose_common::ErrorCode::Cancelled
+        );
     }
     let source = open().unwrap();
     let (morsels, _) = source.plan_morsels(None, &[], 4096).unwrap();
@@ -1508,7 +1511,7 @@ fn local_text_inference_and_compressed_rows_share_the_spill_device_gate() {
         let err = source
             .read_morsel_streaming(&morsels[0], 4096, 1 << 20, &mut |_| Ok(true))
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+        assert_eq!(err.code, goose_common::ErrorCode::Cancelled);
     }
     let mut rows = 0;
     source

@@ -17,10 +17,10 @@ use std::collections::HashMap;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SetOp;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
+use goose_types::Schema;
 
 use super::*;
 
@@ -113,10 +113,10 @@ fn groups_from_a_join_are_bounded_by_the_source_domain_and_padding() {
 
 #[test]
 fn group_certificates_follow_scan_occurrences_and_exclude_unnest_elements() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use crate::test_utils::join;
     use crate::test_utils::scan;
@@ -155,8 +155,9 @@ fn group_certificates_follow_scan_occurrences_and_exclude_unnest_elements() {
         Some(625.)
     );
 
-    let array = Field::new("arr", DataType::Variant, true).with_id(goose_ir::next_column_id());
-    let element = Field::new("elem", DataType::Variant, true).with_id(goose_ir::next_column_id());
+    let array = Field::new("arr", DataType::Variant, true).with_id(goose_types::next_column_id());
+    let element =
+        Field::new("elem", DataType::Variant, true).with_id(goose_types::next_column_id());
     let input = LogicalPlan::TableScan(TableScanSpec::new(
         "arrays",
         Schema::new(vec![array.clone()]),
@@ -183,11 +184,11 @@ fn group_certificates_follow_scan_occurrences_and_exclude_unnest_elements() {
 #[test]
 fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
     use goose_ir::CteDef;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     let stats = MockStats {
         column: Some((
             "origin",
@@ -206,7 +207,7 @@ fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
         ..MockStats::rows([("origin", 100)])
     };
 
-    let key = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let key = Field::new("k", DataType::Int64, false).with_id(goose_types::next_column_id());
     let schema = Schema::new(vec![key.clone()]);
     let scan = || LogicalPlan::TableScan(TableScanSpec::new("origin", schema.clone()));
     let filter = |input, predicate| LogicalPlan::Filter {
@@ -278,7 +279,7 @@ fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
     );
 
     let projected_key =
-        Field::new("renamed", DataType::Int64, false).with_id(goose_ir::next_column_id());
+        Field::new("renamed", DataType::Int64, false).with_id(goose_types::next_column_id());
     let projected_schema = Schema::new(vec![projected_key.clone()]);
     let project = LogicalPlan::Project {
         input: Box::new(scan()),
@@ -322,13 +323,13 @@ fn key_domains() -> MockStats {
 
 #[test]
 fn column_origin_stops_at_a_filter_on_its_key() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
 
-    let key = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
-    let other = Field::new("v", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let key = Field::new("k", DataType::Int64, false).with_id(goose_types::next_column_id());
+    let other = Field::new("v", DataType::Int64, false).with_id(goose_types::next_column_id());
     let schema = Schema::new(vec![key.clone(), other.clone()]);
     let expr = col_ref(&key);
     let mut scan = TableScanSpec::new("left", schema);
@@ -361,12 +362,12 @@ fn column_origin_stops_at_a_filter_on_its_key() {
 #[test]
 fn distinct_aggregate_and_join_resolve_cte_key_domains() {
     use goose_ir::CteDef;
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::col_ref;
+    use goose_types::DataType;
+    use goose_types::Field;
 
-    let left_key = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
-    let right_key = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let left_key = Field::new("k", DataType::Int64, false).with_id(goose_types::next_column_id());
+    let right_key = Field::new("k", DataType::Int64, false).with_id(goose_types::next_column_id());
     let left_schema = Schema::new(vec![left_key.clone()]);
     let right_schema = Schema::new(vec![right_key.clone()]);
     let left = || {
@@ -434,12 +435,13 @@ fn distinct_aggregate_and_join_resolve_cte_key_domains() {
 
 #[test]
 fn leaf_estimates_follow_external_cte_definitions_and_nested_aliases() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::col_ref;
+    use goose_types::DataType;
+    use goose_types::Field;
 
-    let raw = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
-    let output = Field::new("renamed", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let raw = Field::new("k", DataType::Int64, false).with_id(goose_types::next_column_id());
+    let output =
+        Field::new("renamed", DataType::Int64, false).with_id(goose_types::next_column_id());
     let schema = Schema::new(vec![output]);
     let definition = LogicalPlan::Project {
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
@@ -491,10 +493,10 @@ fn set_estimates_respect_smallest_input_and_left_difference() {
 }
 #[test]
 fn foreign_key_overlap_requires_filtered_key_and_bounds_the_fact() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
     let stats = MockStats::default().with_ndvs([
         ("fact", "k", 100),
         ("unique", "k", 10_000),

@@ -32,14 +32,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_parquet::filter;
 use goose_parquet::schema::is_direct_fixed_storage;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::ColumnEndpoints;
 use goose_vector::ConstantVector;
 use goose_vector::LocalScanPrefetcher;
@@ -158,7 +158,7 @@ fn merged_type(left: &DataType, right: &DataType) -> Option<DataType> {
 }
 
 fn unify_file_schemas(files: &mut [CachedParquetFile]) -> exn::Result<Schema, IoError> {
-    let mut fields: Vec<goose_ir::Field> = Vec::new();
+    let mut fields: Vec<goose_types::Field> = Vec::new();
     let mut indices = HashMap::<String, usize>::new();
     for (file_idx, file) in files.iter().enumerate() {
         let mut names = HashSet::new();

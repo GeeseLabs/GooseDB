@@ -14,6 +14,9 @@
 
 //! Untyped expression IR produced by SQL / DataFrame frontends before `type_check`.
 
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use stacksafe::stacksafe;
 
 use crate::expr::AggFunc;
@@ -23,9 +26,6 @@ use crate::expr::ScalarFunc;
 use crate::expr::UnaryOp;
 use crate::plan::LogicalPlan;
 use crate::plan::SortExpr;
-use crate::types::ColumnId;
-use crate::types::DataType;
-use crate::types::ScalarValue;
 use crate::window::WindowExpr;
 use crate::window::WindowFrame;
 use crate::window::WindowFunc;

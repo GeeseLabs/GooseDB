@@ -20,10 +20,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::TableSource;
 use goose_vector::WireGrantEntry;
 use serde::Deserialize;
@@ -122,7 +122,7 @@ impl WireDataType {
             Self::Date32 => Ok(DataType::Date32),
             Self::TimestampMicros => Ok(DataType::TimestampMicros),
             Self::Decimal(p, s) => {
-                goose_ir::decimal::decimal_type(p.into(), s.into()).map_err(|e| {
+                goose_types::decimal::decimal_type(p.into(), s.into()).map_err(|e| {
                     exn::Exn::new(IoError::data_corruption(format!(
                         "Invalid decimal type in stage scan: {e}"
                     )))
@@ -259,7 +259,7 @@ impl WireScalar {
             Self::Date32(v) => ScalarValue::Date32(v),
             Self::TimestampMicros(v) => ScalarValue::TimestampMicros(v),
             Self::Decimal128(v, p, s) => {
-                let _ = goose_ir::decimal::decimal_type(p.into(), s.into()).map_err(|e| {
+                let _ = goose_types::decimal::decimal_type(p.into(), s.into()).map_err(|e| {
                     exn::Exn::new(IoError::data_corruption(format!(
                         "Invalid decimal scalar in stage scan: {e}"
                     )))
@@ -267,7 +267,7 @@ impl WireScalar {
                 ScalarValue::Decimal128(v, p, s)
             }
             Self::Variant(bytes) => {
-                let val = goose_ir::VariantValue::from_bytes(&bytes).map_err(|e| {
+                let val = goose_variant::VariantValue::from_bytes(&bytes).map_err(|e| {
                     exn::Exn::new(IoError::data_corruption(format!(
                         "Invalid variant scalar in stage scan: {e}"
                     )))
@@ -760,8 +760,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_ir::ErrorCode;
-    use goose_ir::GlobalContext;
+    use goose_common::ErrorCode;
+    use goose_common::GlobalContext;
     use goose_vector::WorkerStorageProvider;
 
     use super::*;

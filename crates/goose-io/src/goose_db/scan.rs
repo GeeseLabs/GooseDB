@@ -32,7 +32,7 @@ use bytes::Bytes;
 use exn::Result;
 use goose_format::predicate::EarlyPredicate;
 use goose_ir::Expr;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::CustomMorsel;
 use goose_vector::IoMorsel;
 use goose_vector::RowVector;
@@ -113,8 +113,8 @@ pub(super) struct SortedStripeBounds {
 }
 
 #[inline]
-fn scalar_to_ordered_i128(v: &goose_ir::ScalarValue) -> Option<i128> {
-    use goose_ir::ScalarValue;
+fn scalar_to_ordered_i128(v: &goose_value::ScalarValue) -> Option<i128> {
+    use goose_value::ScalarValue;
     match v {
         ScalarValue::Int8(n) => Some(i128::from(*n)),
         ScalarValue::Int16(n) => Some(i128::from(*n)),
@@ -134,7 +134,7 @@ fn scalar_to_ordered_i128(v: &goose_ir::ScalarValue) -> Option<i128> {
 /// `None` if no supported range/equality/in-set predicate is present.
 fn extract_ordered_i128_bounds(
     preds: &[EarlyPredicate],
-    col_type: &goose_ir::DataType,
+    col_type: &goose_types::DataType,
 ) -> Option<(Option<i128>, Option<i128>)> {
     use goose_ir::BinaryOp;
     let mut lo: Option<i128> = None;
@@ -553,7 +553,7 @@ impl CustomMorsel for GooseMorsel {
             .ok()?;
         let check_col = |local_col: usize| -> bool {
             let dt = &self.schema.field(local_col).data_type;
-            if matches!(dt, goose_ir::DataType::Decimal(..)) {
+            if matches!(dt, goose_types::DataType::Decimal(..)) {
                 let orig = self.needed_cols[local_col];
                 sv.column(orig)
                     .and_then(|c| c.paged_meta())

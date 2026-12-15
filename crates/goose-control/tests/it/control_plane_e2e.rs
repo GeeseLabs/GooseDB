@@ -26,11 +26,11 @@ use goose_io::PartitionConfig;
 use goose_io::PartitionTransform;
 use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::parse_date32;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::temporal::parse_date32;
+use goose_value::ScalarValue;
 use serde_json::Value;
 use serde_json::json;
 
@@ -1477,9 +1477,9 @@ fn dynamic_pivot_discovery_releases_catalog_writers_and_observes_cancellation() 
             assert_eq!(
                 error.code,
                 if replace_source {
-                    goose_ir::ErrorCode::CasConflict
+                    goose_common::ErrorCode::CasConflict
                 } else {
-                    goose_ir::ErrorCode::Cancelled
+                    goose_common::ErrorCode::Cancelled
                 }
             );
         });
@@ -1491,7 +1491,7 @@ fn dynamic_pivot_discovery_releases_catalog_writers_and_observes_cancellation() 
                     .execute_sql_with_cancel(sql, None, cancel.clone())
                     .unwrap_err()
                     .code,
-                goose_ir::ErrorCode::Cancelled
+                goose_common::ErrorCode::Cancelled
             );
         }
         assert_eq!(source.reads.load(Ordering::Relaxed), 1);
@@ -1645,7 +1645,7 @@ async fn query_http_surfaces_redact_locations_without_altering_execution() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coordinator_uses_fixed_clock_for_http_queries_and_spawned_jobs() {
     let micros = 1_234_000;
-    let global = goose_ir::GlobalContext::isolated()
+    let global = goose_common::GlobalContext::isolated()
         .unix_micros(micros)
         .build();
     let control = ControlPlane::new(ControlPlaneConfig::default()).with_global_context(global);

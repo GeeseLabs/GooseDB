@@ -14,14 +14,14 @@
 
 //! Reuse measures from a grouped relation that already supplies membership by its full key.
 use goose_ir::AggFunc;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col_ref;
 use goose_ir::sum;
+use goose_types::DataType;
+use goose_types::Schema;
 
 use super::bindings::slot;
 use super::bindings::unalias;
@@ -103,7 +103,7 @@ impl crate::OptimizerRule for GroupedMembership {
     fn name(&self) -> &'static str {
         "GroupedMembership"
     }
-    fn optimize(&self, p: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, p: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         let result = goose_ir::transform_plan_up(p, &mut |node| {
             Ok(match reuse(&node) {
                 Some(new) => goose_ir::Transformed::yes(new),

@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goose_ir::Expr;
-use goose_ir::Schema;
 use goose_ir::split_conjunction;
+use goose_types::Schema;
 use goose_vector::IoError;
 use goose_vector::RowVector;
 use goose_vector::Vector;

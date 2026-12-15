@@ -18,15 +18,15 @@
 mod codec {
     use std::sync::Arc;
 
+    use goose_common::ErrorCode;
     use goose_exec::distributed::protocol::BufReader;
     use goose_exec::distributed::protocol::PROTOCOL_VERSION;
     use goose_exec::distributed::protocol::ShuffleStreamId;
     use goose_exec::distributed::protocol::WireMessage;
-    use goose_ir::DataType;
-    use goose_ir::ErrorCode;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::Bitmap;
     use goose_vector::COMPRESSED_CHUNK_FLAG;
     use goose_vector::DictionaryVector;
@@ -50,8 +50,7 @@ mod codec {
     }
 
     fn column_cases() -> Vec<(DataType, Vec<ScalarValue>)> {
-        let variant =
-            |json: &str| ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap());
+        let variant = |json: &str| ScalarValue::Variant(goose_variant::parse_json(json).unwrap());
         vec![
             (
                 DataType::Boolean,
@@ -593,10 +592,10 @@ mod distributed {
     use goose_control::RoutingMode;
     use goose_exec::ExecutionConfig;
     use goose_exec::distributed::WorkerNode;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
@@ -1057,7 +1056,7 @@ mod distributed {
                 }
                 Err(error) => assert_eq!(
                     error.code,
-                    goose_ir::ErrorCode::Cancelled,
+                    goose_common::ErrorCode::Cancelled,
                     "{}",
                     error.message
                 ),
@@ -1410,7 +1409,7 @@ mod http {
     #[test]
     fn accept_failures_do_not_stop_the_server() {
         const CHILD: &str = "GOOSE_HTTP_ACCEPT_FD_CHILD";
-        if goose_ir::GlobalContext::current()
+        if goose_common::GlobalContext::current()
             .env_var_os(CHILD)
             .is_none()
         {

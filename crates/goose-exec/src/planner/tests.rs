@@ -744,7 +744,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         let chain = inner(probe, dimension.clone(), "fk", "dk");
         let result = Coordinator::execute(&chain, &local, &catalog);
         if precision == 38 {
-            assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Overflow);
+            assert_eq!(result.unwrap_err().code, goose_common::ErrorCode::Overflow);
         } else {
             let (out, prof) = result.unwrap();
             assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), 4);
@@ -839,14 +839,14 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
                         goose_ir::BinaryOp::IntDiv,
                         goose_ir::binary(lit(63i64), goose_ir::BinaryOp::Sub, product.clone()),
                     ),
-                    goose_ir::ErrorCode::DivisionByZero,
+                    goose_common::ErrorCode::DivisionByZero,
                 ),
                 (
                     goose_ir::cast(
                         goose_ir::binary(product, goose_ir::BinaryOp::Mul, lit(3i64)),
                         DataType::Int8,
                     ),
-                    goose_ir::ErrorCode::Overflow,
+                    goose_common::ErrorCode::Overflow,
                 ),
             ] {
                 let checked = PhysicalPlan::Filter {
@@ -887,7 +887,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         }
         let plan = inner(first.clone(), nested, "fk", "sk");
         let err = Coordinator::execute(&plan, &local, &catalog).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+        assert_eq!(err.code, goose_common::ErrorCode::Overflow);
     }
     let mut preserved = inner(first.clone(), sibling, "fk", "alias");
     if let PhysicalPlan::HashJoin { join_type, .. } = &mut preserved {
@@ -1793,7 +1793,7 @@ fn physical_filter_rows_uses_group_key_ndv_for_final_hash_agg() {
 
 #[test]
 fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_setop() {
-    use goose_ir::next_column_id;
+    use goose_types::next_column_id;
     let schema = |a: &str, b: &str| {
         Schema::new(vec![
             Field::new(a, DataType::Utf8, true).with_id(next_column_id()),
@@ -1915,7 +1915,7 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
 
 #[test]
 fn lowered_set_operations_handle_nulls_duplicates_empty_left_and_all_null_right() {
-    use goose_ir::next_column_id;
+    use goose_types::next_column_id;
     let mk_schema = |a: &str, b: &str| {
         Schema::new(vec![
             Field::new(a, DataType::Utf8, true).with_id(next_column_id()),
@@ -2074,7 +2074,7 @@ fn lowered_set_operations_handle_nulls_duplicates_empty_left_and_all_null_right(
 
 #[test]
 fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
-    use goose_ir::next_column_id;
+    use goose_types::next_column_id;
     let dir = std::env::temp_dir().join(format!("goose-setop-spill-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -3624,10 +3624,10 @@ fn int64_float_join_repartitions_on_double_casts_without_false_matches() {
     let raw_l_schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
     let raw_r_schema = Schema::new(vec![Field::new("k", DataType::Float64, true)]);
     let id_l_schema = Schema::new(vec![
-        Field::new("k", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+        Field::new("k", DataType::Int64, true).with_id(goose_types::next_column_id()),
     ]);
     let id_r_schema = Schema::new(vec![
-        Field::new("k", DataType::Float64, true).with_id(goose_ir::next_column_id()),
+        Field::new("k", DataType::Float64, true).with_id(goose_types::next_column_id()),
     ]);
     let l_vals = ints(&[TWO_53, TWO_53 + 1, i64::MAX]);
     let r_vals: Vec<_> = [TWO_53 as f64, i64::MAX as f64]
@@ -4015,7 +4015,7 @@ fn partial_before_join_counts_unmatched_input_keys() {
 
 #[test]
 fn distinct_below_customer_pushes_down_with_filtered_date_dim_across_sales_scales() {
-    let bind = |f: Field| f.with_id(goose_ir::next_column_id());
+    let bind = |f: Field| f.with_id(goose_types::next_column_id());
     let sales_schema = Schema::new(vec![
         bind(Field::new("s_date_sk", DataType::Int32, false)),
         bind(Field::new("s_cust_sk", DataType::Int32, false)),
@@ -4193,7 +4193,7 @@ fn filtered_fact_unique_key_declines_eager_agg_and_composite_distinct() {
     // no unique constraint) filtered on another column down to 100K rows, joined to a
     // 100K-row dimension with a Utf8 label. Neither ordinary GROUP BY COUNT(*) nor
     // composite DISTINCT on the filtered fact spine may double-attenuate the filter.
-    let bind = |f: Field| f.with_id(goose_ir::next_column_id());
+    let bind = |f: Field| f.with_id(goose_types::next_column_id());
     let k_field = bind(Field::new("k", DataType::Int32, false));
     let k2_field = bind(Field::new("k2", DataType::Int32, false));
     let flag_field = bind(Field::new("flag", DataType::Int32, false));

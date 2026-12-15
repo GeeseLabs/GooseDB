@@ -30,7 +30,11 @@ workspace = true
 # Strictly pure Arrow-free, serde-free, tokio-free function & type-checking registry.
 [dependencies]
 exn = { workspace = true }
+goose-common = { workspace = true }
 goose-ir = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 goose-vector = { workspace = true }
 regex = { workspace = true }
 stacksafe = { workspace = true }

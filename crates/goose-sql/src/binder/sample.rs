@@ -14,9 +14,9 @@
 
 use std::fmt::Write;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 use super::SqlBinder;
 use super::SqlStatement;

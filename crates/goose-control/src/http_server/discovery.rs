@@ -17,13 +17,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use goose_ir::AggFunc;
-use goose_ir::DataType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::TableScanSpec;
-use goose_ir::VariantRef;
 use goose_ir::WindowFunc;
 use goose_sql::FuncRegistry;
+use goose_types::DataType;
+use goose_variant::VariantRef;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
@@ -665,14 +665,14 @@ mod tests {
     fn observed_paths_are_bounded_and_unambiguous() {
         let mut paths = Paths::new();
         let data =
-            goose_ir::variant::parse_json(r#"{"a.b":1,"a":{"b":{"c":{"d":{"e":{"f":{"g":1}}}}}}}"#)
+            goose_variant::parse_json(r#"{"a.b":1,"a":{"b":{"c":{"d":{"e":{"f":{"g":1}}}}}}}"#)
                 .unwrap();
         observe(data.as_ref(), "", 0, &mut paths);
         assert!(paths.contains_key(r#"["a.b"]"#));
         assert!(paths.contains_key("a.b.c.d.e.f"));
         assert!(!paths.contains_key("a.b.c.d.e.f.g"));
         for i in 0..100 {
-            let data = goose_ir::variant::parse_json(&format!(r#"{{"k{i}":1}}"#)).unwrap();
+            let data = goose_variant::parse_json(&format!(r#"{{"k{i}":1}}"#)).unwrap();
             observe(data.as_ref(), "", 0, &mut paths);
         }
         assert_eq!(paths.len(), MAX_PATHS);
@@ -681,8 +681,8 @@ mod tests {
         let mut capped = Paths::new();
         let mut fields = vec![r#""x":null"#.to_owned()];
         fields.extend((1..MAX_PATHS).map(|i| format!(r#""p{i}":1"#)));
-        let row1 = goose_ir::variant::parse_json(&format!("{{{}}}", fields.join(","))).unwrap();
-        let row2 = goose_ir::variant::parse_json(r#"{"x":true,"extra":1}"#).unwrap();
+        let row1 = goose_variant::parse_json(&format!("{{{}}}", fields.join(","))).unwrap();
+        let row2 = goose_variant::parse_json(r#"{"x":true,"extra":1}"#).unwrap();
         observe(row1.as_ref(), "", 0, &mut capped);
         observe(row2.as_ref(), "", 0, &mut capped);
         assert_eq!(capped.len(), MAX_PATHS);

@@ -15,11 +15,11 @@
 use std::fmt;
 
 use exn::Exn;
+use goose_common::ErrorCode;
+use goose_common::IrError;
 use goose_dataframe::DataFrameError;
 use goose_function::FunctionError;
 use goose_io::IoError;
-use goose_ir::ErrorCode;
-use goose_ir::IrError;
 use goose_vector::VectorError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

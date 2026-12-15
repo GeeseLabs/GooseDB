@@ -129,9 +129,9 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
     subtitle: 'Enforced by cargo x lint (xtask/src/policy.rs)',
     badge: 'LAYERS',
     description:
-      'Six-layer Cargo workspace architecture showing surface crates (goose-cli, goose-control, goose-dataframe), the I/O and SQL edge (goose-io, goose-sql), the strict no-I/O boundary into the five engine core crates (goose-optimizer, goose-exec, goose-vector, goose-function, goose-ir), and unchecked test and benchmark crates.',
+      'Six-layer Cargo workspace architecture showing surface crates (goose-cli, goose-control, goose-dataframe), the I/O and SQL edge (goose-io, goose-sql), the strict no-I/O boundary into the engine core crates (goose-optimizer, goose-exec, goose-vector, goose-function, goose-ir) and their foundation crates (goose-common, goose-types, goose-variant, goose-value), and unchecked test and benchmark crates.',
     caption:
-      'Five core crates forbid goose-io, tokio, serde, Arrow/Parquet, and all 11 IO_ONLY crates; storage is trait-injected.',
+      'Core crates forbid goose-io, tokio, serde, Arrow/Parquet, and all 11 IO_ONLY crates; storage is trait-injected.',
     legend: [
       { label: 'Dependency', kind: 'solid' },
       { label: 'Trait / wiring', kind: 'accent' },
@@ -247,7 +247,14 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
             id: 'goose-ir',
             title: 'goose-ir',
             tag: 'No I/O',
-            detail: 'Logical IR · expressions · schemas · GlobalContext',
+            detail: 'Logical IR · expressions · plan properties',
+            tone: 'subtle',
+          },
+          {
+            id: 'goose-foundation',
+            title: 'goose-common · goose-types · goose-variant · goose-value',
+            tag: 'No I/O',
+            detail: 'ErrorCode · GlobalContext · DataType · Variant · ScalarValue',
             tone: 'subtle',
           },
         ],

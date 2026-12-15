@@ -25,27 +25,27 @@ use std::process::Command;
 use std::sync::Arc;
 
 use fastant::Instant;
+use goose_common::hash::Xxh3_64;
 use goose_dataframe::Database;
 use goose_dataframe::QueryStream;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::VariantBuilder;
-use goose_ir::VariantValue;
-use goose_ir::hash::Xxh3_64;
-use goose_ir::parse_date32;
-use goose_ir::variant::parse_json_into;
 use goose_test_utils::comparison::Comparison;
 use goose_test_utils::comparison::FloatIdentity;
 use goose_test_utils::comparison::compare_values;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::plan_is_ordered;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::temporal::parse_date32;
+use goose_value::ScalarValue;
+use goose_variant::VariantBuilder;
+use goose_variant::VariantValue;
+use goose_variant::parse_json_into;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 pub use input::QuerySuite;
@@ -110,7 +110,7 @@ pub struct BenchConfig {
 
 impl Default for BenchConfig {
     fn default() -> Self {
-        let threads = goose_ir::GlobalContext::current().available_parallelism();
+        let threads = goose_common::GlobalContext::current().available_parallelism();
         Self {
             suite: BenchSuiteKind::Core,
             seed: DEFAULT_BENCH_SEED,

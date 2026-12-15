@@ -20,13 +20,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::ScanAggOp;
@@ -176,7 +176,7 @@ fn write_format_property_parses_case_insensitively_and_rejects_other_formats() {
         IcebergDataFormat::Parquet
     );
     let err = IcebergDataFormat::parse("orc").unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(err.code, goose_common::ErrorCode::InvalidSql);
 
     let dir = temp_table("orc");
     let mut config = iceberg_config(&dir, SinkWriteMode::Overwrite);
@@ -1278,7 +1278,7 @@ fn is_parquet_split(morsel: &IoMorsel) -> bool {
 /// prefetches and reads its splits through the ring, returning every row once.
 #[test]
 fn local_parquet_files_scan_through_driver_uring_prefetchers() {
-    let context = goose_ir::GlobalContext::builder_from_host()
+    let context = goose_common::GlobalContext::builder_from_host()
         .env("GOOSE_LOCAL_IO", "uring_buffered")
         .build();
     let _guard = context.enter();
@@ -1310,7 +1310,7 @@ fn local_parquet_files_scan_through_driver_uring_prefetchers() {
 /// the same ring, streams adapted Parquet splits, and returns every row once.
 #[test]
 fn local_goose_files_scan_through_driver_uring_prefetchers() {
-    let context = goose_ir::GlobalContext::builder_from_host()
+    let context = goose_common::GlobalContext::builder_from_host()
         .env("GOOSE_LOCAL_IO", "uring_buffered")
         .build();
     let _guard = context.enter();
@@ -1381,7 +1381,7 @@ fn local_goose_files_scan_through_driver_uring_prefetchers() {
 /// `PreadFile`.
 #[test]
 fn pread_mode_scans_local_files_without_uring_prefetchers() {
-    let context = goose_ir::GlobalContext::builder_from_host()
+    let context = goose_common::GlobalContext::builder_from_host()
         .env("GOOSE_LOCAL_IO", "pread")
         .build();
     let _guard = context.enter();

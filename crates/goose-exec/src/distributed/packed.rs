@@ -42,7 +42,7 @@ fn max_adaptive_stage_bytes(pool: &MemoryPool) -> usize {
     if pool.is_bounded() {
         return (pool.limit_bytes() / 8).clamp(128 << 20, 1024 << 20);
     }
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map(|bytes| (bytes / 16).clamp(128 << 20, 1024 << 20))
         .unwrap_or(256 << 20)
@@ -1048,7 +1048,7 @@ mod tests {
         };
         assert_eq!(
             Segment::open(&store, 50, run, &pool).err().unwrap().code,
-            goose_ir::ErrorCode::TableNotFound
+            goose_common::ErrorCode::TableNotFound
         );
         for attempt in [11, 12] {
             let small_writer = MemoryPool::new(1 << 20);
@@ -1085,7 +1085,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .code,
-            goose_ir::ErrorCode::TableNotFound
+            goose_common::ErrorCode::TableNotFound
         );
         let large = vec![0xaf; WINDOW + 321];
         let small_writer = MemoryPool::new(1 << 20);
@@ -1628,7 +1628,7 @@ mod tests {
     fn stage_limit_scales_with_consumer_owners_and_pool_headroom() {
         const REQUESTED: usize = 32 << 20;
         const BLOCK: usize = 1 << 20;
-        let host = goose_ir::GlobalContext::isolated().build().enter();
+        let host = goose_common::GlobalContext::isolated().build().enter();
         let unbounded = MemoryPool::unbounded();
         for (owners, want) in [
             (1, 32 << 20),

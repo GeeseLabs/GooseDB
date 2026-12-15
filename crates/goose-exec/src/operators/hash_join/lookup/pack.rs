@@ -14,7 +14,7 @@
 
 //! Key domain analysis, bit-packing, and hashing for `Lookup`.
 
-use goose_ir::DataType;
+use goose_types::DataType;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -94,9 +94,11 @@ pub(super) fn pack_scalar(key: &FlatVector, start: usize, out: &mut [u64]) {
             }
         }
         FlatVector::Float32 { values, .. } => encode!(values, |v| u64::from(
-            goose_ir::types::canonical_f32_bits(v)
+            goose_types::types::canonical_f32_bits(v)
         )),
-        FlatVector::Float64 { values, .. } => encode!(values, goose_ir::types::canonical_f64_bits),
+        FlatVector::Float64 { values, .. } => {
+            encode!(values, goose_types::types::canonical_f64_bits)
+        }
         _ => unreachable!(),
     }
 }
@@ -143,8 +145,8 @@ const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 /// Returns the build-domain integer that `probe` could equal under SQL comparison
 /// against a bitset whose keys have type `build`.
-fn integer_candidate(probe: &goose_ir::ScalarValue, build: &DataType) -> Option<i64> {
-    use goose_ir::ScalarValue as S;
+fn integer_candidate(probe: &goose_value::ScalarValue, build: &DataType) -> Option<i64> {
+    use goose_value::ScalarValue as S;
     // `i64::MAX as f64` rounds up to 2^63, so the exclusive bound keeps the cast exact.
     let from_float = |f: f64| {
         (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64)
@@ -159,9 +161,11 @@ fn integer_candidate(probe: &goose_ir::ScalarValue, build: &DataType) -> Option<
         (S::TimestampMicros(us), DataType::Date32) => {
             (us % MICROS_PER_DAY == 0).then_some(us / MICROS_PER_DAY)
         }
-        (S::Utf8(s), DataType::Date32) => goose_ir::types::parse_date32(s).ok().map(i64::from),
+        (S::Utf8(s), DataType::Date32) => {
+            goose_types::temporal::parse_date32(s).ok().map(i64::from)
+        }
         _ => {
-            let (value, scale) = goose_ir::decimal::coefficient(probe)?;
+            let (value, scale) = goose_value::decimal::coefficient(probe)?;
             let unit = 10i128.checked_pow(u32::from(scale.unsigned_abs()))?;
             let whole = if scale < 0 {
                 value.checked_mul(unit)?
@@ -186,7 +190,7 @@ pub(super) fn pack_cross_type_int_probe(
     out: &mut [u64],
     valid: Option<Bitmap>,
 ) -> Option<Bitmap> {
-    use goose_ir::ScalarValue as S;
+    use goose_value::ScalarValue as S;
     let rows = out.len();
     let mut representable = MutableBitmap::new_all_set(rows);
     for (row, dst) in out.iter_mut().enumerate() {
@@ -325,7 +329,7 @@ pub(super) fn compute_domain_bounds(
     }
     let chunk = rows.div_ceil(workers);
     let num_chunks = rows.div_ceil(chunk);
-    let _phase = goose_ir::timeline::phase("measure key domains");
+    let _phase = goose_common::timeline::phase("measure key domains");
     let partials = MorselThreadPool::global().map(num_chunks, workers, |c| {
         let start = c * chunk;
         let end = (start + chunk).min(rows);
@@ -441,7 +445,7 @@ where
     }
 }
 pub(super) fn hash_wide(v: u128) -> u64 {
-    goose_ir::hash::hash_bytes(&v.to_le_bytes())
+    goose_common::hash::hash_bytes(&v.to_le_bytes())
 }
 
 pub(super) fn hashed(keys: &[FlatVector], start: usize, out: &mut [u64]) {

@@ -23,12 +23,12 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use fastant::Instant;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
@@ -61,7 +61,7 @@ const MAX_SPILL_DEPTH: u8 = 6;
 const UNPOOLED_CHUNK_BYTES: usize = 64 << 20;
 
 fn unpooled_chunk_bytes() -> usize {
-    match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+    match goose_common::GlobalContext::current().memory_capacity_bytes() {
         Some(capacity) => (capacity / 64)
             .clamp(8 << 20, 128 << 20)
             .min((capacity / 4).max(1)),
@@ -168,12 +168,11 @@ impl SpillKeyRange {
                 FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. },
             ) => bounds(values),
             Vector::Constant(c) => match &c.value {
-                goose_ir::ScalarValue::Int32(v) | goose_ir::ScalarValue::Date32(v) => {
+                goose_value::ScalarValue::Int32(v) | goose_value::ScalarValue::Date32(v) => {
                     Some((i64::from(*v), i64::from(*v)))
                 }
-                goose_ir::ScalarValue::Int64(v) | goose_ir::ScalarValue::TimestampMicros(v) => {
-                    Some((*v, *v))
-                }
+                goose_value::ScalarValue::Int64(v)
+                | goose_value::ScalarValue::TimestampMicros(v) => Some((*v, *v)),
                 _ => None,
             },
             _ => unreachable!("key type checked when building the filter"),
@@ -819,7 +818,7 @@ impl GracePartitionWriters {
 enum CollectorState {
     InMemory {
         batches: Vec<RowVector>,
-        seen_allocs: goose_ir::hash::TableSet<usize>,
+        seen_allocs: goose_common::hash::TableSet<usize>,
         reservation: MemoryReservation,
         scratch: MemoryReservation,
     },
@@ -891,7 +890,7 @@ impl GraceBuildCollector {
             drain: Mutex::new(()),
             state: Mutex::new(CollectorState::InMemory {
                 batches: Vec::new(),
-                seen_allocs: goose_ir::hash::TableSet::default(),
+                seen_allocs: goose_common::hash::TableSet::default(),
                 reservation: MemoryReservation::new(memory_pool.clone(), "HashJoinBuildCollect"),
                 scratch: MemoryReservation::new(memory_pool.clone(), "Grace partition scratch"),
             }),
@@ -1511,8 +1510,8 @@ fn chunked_join(
     params: &GraceJoinParams<'_>,
     out: &mut Emit<'_>,
 ) -> exn::Result<(), ExecError> {
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Bitmap;
     use goose_vector::FlatVector;
     let left_only = matches!(params.join_type, JoinType::LeftSemi | JoinType::LeftAnti);
@@ -1538,7 +1537,7 @@ fn chunked_join(
     }
     tagged
         .fields
-        .push(Field::new(row_name, DataType::Int64, false).with_id(goose_ir::next_column_id()));
+        .push(Field::new(row_name, DataType::Int64, false).with_id(goose_types::next_column_id()));
     let tagged = Arc::new(tagged);
     let joined = if left_only {
         tagged.clone()
@@ -1766,7 +1765,7 @@ fn emit_probe_outcome(
 
 #[cfg(test)]
 mod arbitration_tests {
-    use goose_ir::ScalarValue;
+    use goose_value::ScalarValue;
 
     use super::*;
     use crate::spill_arbiter::SpillConsumer;

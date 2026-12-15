@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Shrink highly repetitive inputs before materializing an INTERSECT DISTINCT.
-use goose_ir::IrError;
+use goose_common::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::SetOp;
 use goose_ir::StatisticsProvider;

@@ -18,7 +18,7 @@ use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;

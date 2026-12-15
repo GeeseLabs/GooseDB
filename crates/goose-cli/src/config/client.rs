@@ -217,7 +217,11 @@ impl ClientSettings {
             history_file: non_empty_env("GOOSE_HISTORY")
                 .map(PathBuf::from)
                 .or_else(|| file.repl.history_file.clone())
-                .and_then(|path| goose_ir::GlobalContext::current().absolute_path(path).ok())
+                .and_then(|path| {
+                    goose_common::GlobalContext::current()
+                        .absolute_path(path)
+                        .ok()
+                })
                 .or_else(crate::repl::history_path),
             history_size: file
                 .repl

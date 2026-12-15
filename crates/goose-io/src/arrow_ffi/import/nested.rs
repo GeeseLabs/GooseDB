@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
+use goose_value::VariantBuilderExt;
 
 use super::*;
 
@@ -119,7 +120,7 @@ impl Layout {
     ) -> exn::Result<FlatVector, IoError> {
         let mut out = VariantVectorBuilder::with_capacity(len);
         let mut builder = VariantBuilder::new();
-        let invalid = |e: goose_ir::IrError| IoError::data_corruption(e.to_string());
+        let invalid = |e: goose_common::IrError| IoError::data_corruption(e.to_string());
         match self {
             Self::Struct(fields) => {
                 let mut columns = Vec::with_capacity(fields.len());

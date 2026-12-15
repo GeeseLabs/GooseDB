@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use fastant::Instant;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;

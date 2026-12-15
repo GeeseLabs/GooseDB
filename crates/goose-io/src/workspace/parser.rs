@@ -183,7 +183,7 @@ impl<'a> Parser<'a> {
         let mut base = base_dir.to_owned();
         let mut relative = path.strip_prefix(".").unwrap_or(path);
         if let Ok(rest) = path.strip_prefix("~")
-            && let Some(home) = goose_ir::GlobalContext::current().home_dir()
+            && let Some(home) = goose_common::GlobalContext::current().home_dir()
         {
             base = home;
             relative = rest;
@@ -262,7 +262,7 @@ impl<'a> Parser<'a> {
     }
 
     fn host_value(&self, op: &str, arg: &str, site: usize) -> exn::Result<String, IoError> {
-        let host = goose_ir::GlobalContext::current();
+        let host = goose_common::GlobalContext::current();
         if op == "env" {
             return host
                 .env_var(arg)

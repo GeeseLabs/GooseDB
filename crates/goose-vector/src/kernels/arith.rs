@@ -16,8 +16,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use crate::bitmap::Bitmap;
 use crate::bitmap::combine_nulls;
@@ -86,7 +86,7 @@ impl<'a> Coefficients<'a> {
             Vector::Flat(FlatVector::UInt32 { values, .. }) => (Self::U32(values.as_slice()), 0),
             Vector::Flat(FlatVector::UInt64 { values, .. }) => (Self::U64(values.as_slice()), 0),
             Vector::Constant(c) => {
-                let (v, s) = goose_ir::decimal::coefficient(&c.value)?;
+                let (v, s) = goose_value::decimal::coefficient(&c.value)?;
                 (Self::Constant(v), s)
             }
             // Inner NULL entries are reported by the vector's null bitmap, which
@@ -296,7 +296,7 @@ pub fn decimal_magnitude_bound(values: &[i128]) -> u128 {
 pub fn try_adjusted_decimal_product(
     factor: &Vector,
     input: &Vector,
-    literal: &goose_ir::ScalarValue,
+    literal: &goose_value::ScalarValue,
     adjustment: (BinaryOp, bool),
     intermediate: &DataType,
     output: &DataType,
@@ -498,7 +498,7 @@ fn try_narrow_encoded_products(
 pub fn try_adjusted_decimal_product_selected(
     factor: &Vector,
     input: &Vector,
-    literal: &goose_ir::ScalarValue,
+    literal: &goose_value::ScalarValue,
     adjustment: (BinaryOp, bool),
     intermediate: &DataType,
     output: &DataType,
@@ -556,7 +556,7 @@ pub fn try_adjusted_decimal_product_selected(
     else {
         return None;
     };
-    let (constant, cs) = goose_ir::decimal::coefficient(literal)?;
+    let (constant, cs) = goose_value::decimal::coefficient(literal)?;
     if !(0..=(*ip as i8)).contains(is)
         || !(0..=(*p as i8)).contains(s)
         || cs < 0
@@ -570,7 +570,7 @@ pub fn try_adjusted_decimal_product_selected(
         return None;
     }
     let len = input.len();
-    let constant = goose_ir::decimal::rescale(constant, cs, *is).ok()?;
+    let constant = goose_types::decimal::rescale(constant, cs, *is).ok()?;
     let inner_limit = 10u128.pow((*ip).into());
     let limit = 10u128.pow((*p).into());
     let checked_adjust = |x: i128| match adjustment {
@@ -684,7 +684,7 @@ fn unscaled_arithmetic(
         Coefficients::Constant(value)
             if from != scale && matches!(op, BinaryOp::Add | BinaryOp::Sub) =>
         {
-            goose_ir::decimal::rescale(value, from, scale)
+            goose_types::decimal::rescale(value, from, scale)
                 .map_or((operand, from), |v| (Coefficients::Constant(v), scale))
         }
         _ => (operand, from),
@@ -711,7 +711,7 @@ fn unscaled_arithmetic(
         if !can_wrap {
             return None;
         }
-        let _phase = goose_ir::timeline::phase("decimal fast add/sub");
+        let _phase = goose_common::timeline::phase("decimal fast add/sub");
         Some(match (left, right, is_add) {
             (Coefficients::Decimal(a), Coefficients::Decimal(b), true) => {
                 crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b[i]))
@@ -872,7 +872,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
     let lt = lhs.data_type();
     let rt = rhs.data_type();
     if matches!(op, BinaryOp::Div | BinaryOp::IntDiv) {
-        let result = goose_ir::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(|| {
+        let result = goose_ir::expr::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(|| {
             VectorError::type_mismatch(format!("Cannot apply {op} to {lt} and {rt}"))
         })?;
         if lt == DataType::Null || rt == DataType::Null {
@@ -896,14 +896,15 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         || matches!(rhs.data_type(), DataType::Decimal(..))
         || matches!(common, Some(DataType::Decimal(..)))
     {
-        let dt = goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type())
+        let dt = goose_ir::expr::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type())
             .ok_or_else(|| VectorError::type_mismatch("Incompatible decimal operands"))?;
         if len == 0 {
             return Ok(Vector::new_null(dt, 0));
         }
         if let (Vector::Constant(a), Vector::Constant(b)) = (lhs, rhs) {
             return Ok(Vector::new_constant(
-                goose_ir::decimal::arithmetic(&a.value, op, &b.value).map_err(VectorError::from)?,
+                goose_ir::expr::decimal::arithmetic(&a.value, op, &b.value)
+                    .map_err(VectorError::from)?,
                 len,
             ));
         }
@@ -930,7 +931,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 {
                     let slice = values.as_slice();
                     if decimal_magnitude_bound(slice) <= i64::MAX as u128 {
-                        let _phase = goose_ir::timeline::phase("decimal fused div const");
+                        let _phase = goose_common::timeline::phase("decimal fused div const");
                         let d = 10f64.powi(i32::from(*scale));
                         let exact_pow2 = y.is_finite()
                                 && y != 0.0
@@ -1025,7 +1026,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             let a = (left.get(i), sx);
             let b = (right.get(i), sy);
             out.push(
-                goose_ir::decimal::fixed_arithmetic(a, op, b, precision, scale)
+                goose_ir::expr::decimal::fixed_arithmetic(a, op, b, precision, scale)
                     .map_err(VectorError::from)?,
             );
         }

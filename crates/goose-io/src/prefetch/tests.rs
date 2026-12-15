@@ -560,7 +560,7 @@ fn object_store_scan_options_scale_by_node_cores_and_respect_memory_caps() {
 
 #[test]
 fn object_store_scan_options_default_follows_global_context_and_env_overrides() {
-    use goose_ir::GlobalContext;
+    use goose_common::GlobalContext;
     const MIB: usize = 1024 * 1024;
     const GIB: usize = 1024 * MIB;
 

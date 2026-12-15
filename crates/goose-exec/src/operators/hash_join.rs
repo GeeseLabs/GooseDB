@@ -29,10 +29,10 @@ use std::sync::atomic::Ordering;
 
 pub(crate) use assemble::take_with_null_sentinel;
 pub(crate) use build::InputCharge;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
@@ -55,7 +55,7 @@ pub(crate) const RF_DEFAULT_SELECTIVITY: f64 = 0.25;
 pub(crate) fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     match pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
         Some(limit) => (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024),
-        None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+        None => match goose_common::GlobalContext::current().memory_capacity_bytes() {
             Some(capacity) => (capacity / 32).clamp(256 * 1024, 512 * 1024 * 1024),
             None => DEFAULT_RF_MEMORY_BUDGET_BYTES,
         },
@@ -73,7 +73,7 @@ pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> 
     match pool.filter(|p| p.is_bounded()) {
         // Lookup checks key density and reserves space for duplicate links before allocation.
         Some(p) => p.available_bytes() / 2,
-        None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
+        None => match goose_common::GlobalContext::current().memory_capacity_bytes() {
             Some(capacity) => (capacity / 16)
                 .clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
                 .min((capacity / 2).max(1)),
@@ -82,7 +82,7 @@ pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> 
     }
 }
 
-pub(super) use goose_ir::hash::hash_u64;
+pub(super) use goose_common::hash::hash_u64;
 
 /// Outer joins emit unmatched build rows and right semi joins emit matched build
 /// rows after every probe row has been seen, so each tracks a flag per build row.

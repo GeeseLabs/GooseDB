@@ -14,12 +14,12 @@
 
 use std::collections::HashSet;
 
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::Schema;
-use goose_ir::next_column_id;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
 
 use crate::error::SqlError;
 use crate::syntax::ast;
@@ -360,7 +360,7 @@ pub(super) fn build_output_scope(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
     use goose_ir::col_with_id;
     use goose_ir::lit;
 

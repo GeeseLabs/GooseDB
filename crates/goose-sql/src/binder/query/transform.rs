@@ -14,21 +14,21 @@
 
 use std::collections::HashSet;
 
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
-use goose_ir::next_column_id;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::try_transform_expr_up;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
 
 use crate::binder::SqlBinder;
 use crate::binder::expr::SelectAliases;
@@ -64,18 +64,18 @@ impl SqlBinder<'_> {
             exn::bail!(SqlError::invalid_sql("Unknown wildcard qualifier"));
         }
         if let Some(ilike) = &opts.opt_ilike {
-            let pattern = goose_ir::ScalarValue::Utf8(ilike.pattern.to_lowercase());
+            let pattern = goose_value::ScalarValue::Utf8(ilike.pattern.to_lowercase());
             let mut matched = Vec::new();
             for col in candidates {
-                let value = goose_ir::ScalarValue::Utf8(col.orig_name.to_lowercase());
+                let value = goose_value::ScalarValue::Utf8(col.orig_name.to_lowercase());
                 let hit = goose_function::FuncRegistry::get()
                     .eval_scalar_func(
                         goose_ir::ScalarFunc::Like,
                         &[value, pattern.clone()],
-                        &goose_ir::DataType::Boolean,
+                        &goose_types::DataType::Boolean,
                     )
                     .map_err(SqlError::from_function)?;
-                if hit == goose_ir::ScalarValue::Boolean(true) {
+                if hit == goose_value::ScalarValue::Boolean(true) {
                     matched.push(col);
                 }
             }

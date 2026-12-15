@@ -149,7 +149,7 @@ async fn request_with_policy(
         }
 
         let sent = body.map_or(0, |b| b.len() as u64);
-        let tenant = goose_ir::TenantTag::current();
+        let tenant = goose_common::TenantTag::current();
         let host;
         let (mut resp, mut permit) = match mode {
             RequestMode::Single => (

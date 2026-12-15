@@ -14,9 +14,9 @@
 
 use std::convert::Infallible;
 
+use goose_common::error::IrError;
 use stacksafe::stacksafe;
 
-use crate::error::IrError;
 use crate::expr::Expr;
 use crate::plan::LogicalPlan;
 

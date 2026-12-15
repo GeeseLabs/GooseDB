@@ -134,7 +134,7 @@ fn authenticate_connection(
         WireMessage::Ack
     } else {
         WireMessage::error(
-            goose_ir::ErrorCode::AuthRequired,
+            goose_common::ErrorCode::AuthRequired,
             "Worker RPC authentication required",
         )
     };
@@ -203,7 +203,7 @@ fn serve_connection(
             let _ = tc.write_frame(
                 &mut s,
                 &WireMessage::error(
-                    goose_ir::ErrorCode::QuotaExceeded,
+                    goose_common::ErrorCode::QuotaExceeded,
                     "Worker transfer queue is saturated",
                 ),
             );
@@ -212,7 +212,7 @@ fn serve_connection(
     }
     let msg = match timeouts.read_body(&mut stream, header) {
         Ok(msg) => msg,
-        Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+        Err(e) if e.code == goose_common::ErrorCode::MemoryLimitExceeded => {
             let _ =
                 timeouts.write_frame(&mut stream, &WireMessage::error(e.code, e.message.clone()));
             return;
@@ -248,7 +248,7 @@ fn serve_connection(
             let _ = tc.write_frame(
                 &mut s,
                 &WireMessage::error(
-                    goose_ir::ErrorCode::QuotaExceeded,
+                    goose_common::ErrorCode::QuotaExceeded,
                     "Worker request queue is saturated",
                 ),
             );
@@ -332,7 +332,7 @@ pub(crate) fn start_stage_listener(
     } else {
         "goose-worker-listener"
     };
-    let context = goose_ir::GlobalContext::current();
+    let context = goose_common::GlobalContext::current();
     thread::Builder::new()
         .name(listener_name.into())
         .spawn(move || {

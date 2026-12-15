@@ -620,8 +620,8 @@ fn union_hash_distribution_intersects_equivalence_classes_across_branches() {
 fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
     use goose_ir::AggFunc;
     use goose_ir::LogicalPlan as L;
-    use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
+    use goose_value::ScalarValue;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::Vector;

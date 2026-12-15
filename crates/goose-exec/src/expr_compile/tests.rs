@@ -14,12 +14,12 @@
 
 mod tests {
     use goose_ir::BinaryOp;
-    use goose_ir::ErrorCode;
-    use goose_ir::Field;
+    use goose_common::ErrorCode;
+    use goose_types::Field;
     use goose_ir::ScalarFunc;
-    use goose_ir::ScalarValue;
+    use goose_value::ScalarValue;
     use goose_ir::UnaryOp;
-    use goose_ir::VariantValue;
+    use goose_variant::VariantValue;
     use goose_ir::binary;
     use goose_ir::cast;
     use goose_ir::col;
@@ -3606,7 +3606,7 @@ mod tests {
                 "v",
                 Vector::new_constant(
                     ScalarValue::Variant(
-                        goose_ir::variant::parse_json(r#"{"a":{"b":9}}"#).unwrap(),
+                        goose_variant::parse_json(r#"{"a":{"b":9}}"#).unwrap(),
                     ),
                     2,
                 ),
@@ -4039,7 +4039,7 @@ mod tests {
 
     #[test]
     fn case_concat_preserves_physically_distinct_variant_constants() {
-        use goose_ir::VariantValue;
+        use goose_variant::VariantValue;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("p", DataType::Boolean, false),

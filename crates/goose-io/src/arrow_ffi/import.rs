@@ -23,11 +23,11 @@ use std::os::raw::c_void;
 use std::ptr;
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
-use goose_ir::VariantBuilder;
-use goose_ir::variant::parse_json_into;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_variant::VariantBuilder;
+use goose_variant::parse_json_into;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::BinaryViewBuilder;
@@ -282,7 +282,7 @@ fn parse_arrow_field_format(
             let sc: i8 = parts[1].parse().map_err(|_| {
                 IoError::data_corruption(format!("Invalid Arrow decimal scale in '{s}'"))
             })?;
-            goose_ir::decimal::decimal_type(p.into(), sc.into()).map_err(|e| {
+            goose_types::decimal::decimal_type(p.into(), sc.into()).map_err(|e| {
                 exn::Exn::new(IoError::data_corruption(format!(
                     "Invalid Arrow decimal({p},{sc}): {e}"
                 )))

@@ -17,10 +17,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -503,7 +503,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
         .jobs
         .submit(control.clone(), req_evicted)
         .expect_err("evicted upstream job must return Expired");
-    assert_eq!(err.code, goose_ir::ErrorCode::Expired);
+    assert_eq!(err.code, goose_common::ErrorCode::Expired);
     assert_eq!(err.code.http_status(), 410);
 
     // 2. Upstream job in FAILED state -> rejected.
@@ -567,7 +567,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
         .jobs
         .submit(tenant_b, req_xtenant)
         .expect_err("cross-tenant job input must be rejected");
-    assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied);
+    assert_eq!(err.code, goose_common::ErrorCode::AccessDenied);
 
     // Same idempotency_key with different `inputs` -> CasConflict (409).
     let mut req_idem1 = JobRequest::sql("SELECT * FROM cell_1");
@@ -589,7 +589,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
         .jobs
         .submit(tenant_a, req_idem2)
         .expect_err("changing inputs with same idempotency_key must conflict");
-    assert_eq!(err.code, goose_ir::ErrorCode::CasConflict);
+    assert_eq!(err.code, goose_common::ErrorCode::CasConflict);
 }
 
 #[tokio::test]
@@ -1002,7 +1002,7 @@ async fn cell_input_rejects_cross_owner_job_reference() {
         .jobs
         .submit(owner_b, req)
         .expect_err("cross-owner job input must be rejected");
-    assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied);
+    assert_eq!(err.code, goose_common::ErrorCode::AccessDenied);
 }
 
 #[cfg(unix)]
@@ -1134,12 +1134,15 @@ async fn check_versions_bounds_input_concurrency_and_lifetime() {
 
     // An abandoned request or an expired inspection deadline stops before resolving tables.
     let abandoned = check_source_versions(&control, None, &one, &AtomicBool::new(true));
-    assert_eq!(abandoned.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(
+        abandoned.unwrap_err().code,
+        goose_common::ErrorCode::Cancelled
+    );
     let expired = {
         let _limits = control.enter_inspection_limits(Some(0));
         check_source_versions(&control, None, &one, &AtomicBool::new(false))
     };
-    assert_eq!(expired.unwrap_err().code, goose_ir::ErrorCode::Timeout);
+    assert_eq!(expired.unwrap_err().code, goose_common::ErrorCode::Timeout);
 }
 
 #[test]
@@ -1171,7 +1174,7 @@ fn notebook_reads_stop_at_the_size_limit_even_if_the_file_grows() {
     );
     let grown = vec![b'-'; MAX_NOTEBOOK_BYTES + 1];
     let error = read_notebook_text(grown.as_slice(), "n").unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(error.code, goose_common::ErrorCode::InvalidSql);
 }
 
 #[tokio::test]

@@ -678,7 +678,7 @@ mod tests {
             let producer = stream.clone();
             let worker = std::thread::spawn(move || {
                 producer
-                    .start_empty(&goose_ir::Schema::new(vec![]))
+                    .start_empty(&goose_types::Schema::new(vec![]))
                     .unwrap();
                 producer.finish_encoder().unwrap();
                 producer.publish(committed);

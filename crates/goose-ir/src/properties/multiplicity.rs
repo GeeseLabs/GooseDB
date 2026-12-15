@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Upper and lower row counts and candidate keys proven by relational multiplicity.
+use goose_types::Schema;
+
 use super::LogicalProperties as Facts;
 use super::equal_key_slots;
 use super::is_substitutable_eq_type;
@@ -20,7 +22,6 @@ use super::non_null_domain;
 use super::nullable_domain;
 use crate::Expr;
 use crate::JoinType;
-use crate::Schema;
 use crate::SetOp;
 
 fn product(a: Option<usize>, b: Option<usize>) -> Option<usize> {
@@ -258,12 +259,13 @@ pub(super) fn set(
 mod tests {
     use std::collections::BTreeSet;
 
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
+
     use super::*;
     use crate::CteDef;
-    use crate::DataType;
-    use crate::Field;
     use crate::LogicalPlan;
-    use crate::ScalarValue;
     use crate::SortExpr;
     use crate::col;
     use crate::domain::ProvenDomain;

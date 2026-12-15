@@ -18,8 +18,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_types::Schema;
 
 use super::IcebergCommitMode;
 use super::IcebergCommitResult;

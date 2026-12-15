@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::IoError;
@@ -308,23 +308,23 @@ pub fn decode_column_chunk(
         }
         return match reader {
             ColumnReader::Int32ColumnReader(r) => {
-                decimal_values!(r, i32_vals, |v: &i32| Ok::<_, goose_ir::IrError>(
+                decimal_values!(r, i32_vals, |v: &i32| Ok::<_, goose_common::IrError>(
                     i128::from(*v)
                 ))
             }
             ColumnReader::Int64ColumnReader(r) => {
-                decimal_values!(r, i64_vals, |v: &i64| Ok::<_, goose_ir::IrError>(
+                decimal_values!(r, i64_vals, |v: &i64| Ok::<_, goose_common::IrError>(
                     i128::from(*v)
                 ))
             }
             ColumnReader::ByteArrayColumnReader(r) => {
                 decimal_values!(r, byte_array_values, |v: &ByteArray| {
-                    goose_ir::decimal::from_be_bytes(v.data())
+                    goose_types::decimal::from_be_bytes(v.data())
                 })
             }
             ColumnReader::FixedLenByteArrayColumnReader(r) => {
                 decimal_values!(r, fixed_len_byte_array_values, |v: &FixedLenByteArray| {
-                    goose_ir::decimal::from_be_bytes(v.data())
+                    goose_types::decimal::from_be_bytes(v.data())
                 })
             }
             _ => Err(exn::Exn::new(IoError::data_corruption(
@@ -442,16 +442,16 @@ pub fn decode_column_chunk(
                 read += recs;
             }
             let mut builder = goose_vector::VariantVectorBuilder::with_capacity(read);
-            let mut vb = goose_ir::VariantBuilder::new();
+            let mut vb = goose_variant::VariantBuilder::new();
             let push_json = |data: &[u8],
-                             vb: &mut goose_ir::VariantBuilder,
+                             vb: &mut goose_variant::VariantBuilder,
                              builder: &mut goose_vector::VariantVectorBuilder|
              -> exn::Result<(), IoError> {
                 let s = std::str::from_utf8(data).map_err(|e| {
                     IoError::data_corruption(format!("Invalid UTF-8 in parquet variant: {e}"))
                 })?;
                 vb.clear();
-                goose_ir::variant::parse_json_into(s, vb).map_err(|e| {
+                goose_variant::parse_json_into(s, vb).map_err(|e| {
                     IoError::data_corruption(format!("Invalid JSON in parquet variant: {e}"))
                 })?;
                 builder.try_append_builder(vb).map_err(crate::from_vector)?;

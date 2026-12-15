@@ -21,13 +21,13 @@ pub(super) use cte::CteScope;
 use goose_function::common_type::TypeInput;
 use goose_function::common_type::coerce_literal;
 use goose_function::common_type::common_type;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
-use goose_ir::next_column_id;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
 pub(super) use transform::allocate_cte_id;
 use transform::build_aggregate_plan;
 pub(super) use transform::reject_unnest;
@@ -61,7 +61,7 @@ use crate::syntax::ast::Value;
 #[derive(Clone, Default)]
 struct OutputSite {
     span: Option<goose_ir::SourceSpan>,
-    literal: Option<goose_ir::ScalarValue>,
+    literal: Option<goose_value::ScalarValue>,
 }
 
 impl OutputSite {
@@ -486,7 +486,7 @@ impl SqlBinder<'_> {
             match item {
                 SelectItem::UnnamedExpr(e) => {
                     let expr = self.bind_expr(e, from_scope)?;
-                    fn source_name(scope: &BindScope, id: goose_ir::ColumnId) -> Option<&str> {
+                    fn source_name(scope: &BindScope, id: goose_types::ColumnId) -> Option<&str> {
                         scope
                             .cols
                             .iter()

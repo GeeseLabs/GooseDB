@@ -13,6 +13,11 @@
 // limitations under the License.
 
 use goose_ir::*;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+use goose_variant::VariantValue;
 
 use super::*;
 use crate::OptimizerRule;
@@ -620,7 +625,7 @@ fn speculative_masks_only_evaluate_total_arithmetic() {
         &schema
     ));
     let outer = Expr::OuterColumn {
-        id: goose_ir::ColumnId(1),
+        id: goose_types::ColumnId(1),
         qualifier: None,
         name: "i".into(),
         data_type: DataType::Int64,

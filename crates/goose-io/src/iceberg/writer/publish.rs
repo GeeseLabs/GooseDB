@@ -229,7 +229,7 @@ pub(crate) fn move_file(src: &Path, dst: &Path) -> exn::Result<(), IoError> {
 }
 
 pub(crate) fn current_timestamp_ms() -> i64 {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .now_system_time()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -268,7 +268,7 @@ pub(super) fn publish_remote_metadata_cas(
     match read_res {
         Ok(current) if current == meta_bytes => RemoteMetadataPublish::Committed,
         Ok(_) => {
-            let error = if error.code == goose_ir::ErrorCode::CasConflict {
+            let error = if error.code == goose_common::ErrorCode::CasConflict {
                 error
             } else {
                 error.raise(IoError::cas_conflict(format!(
@@ -279,7 +279,7 @@ pub(super) fn publish_remote_metadata_cas(
             RemoteMetadataPublish::DefiniteConflict(error)
         }
         Err(read_error)
-            if read_error.code == goose_ir::ErrorCode::TableNotFound
+            if read_error.code == goose_common::ErrorCode::TableNotFound
                 && is_definite_publish_rejection(error.code) =>
         {
             RemoteMetadataPublish::DefiniteNotCommitted(error)
@@ -295,17 +295,17 @@ pub(super) fn publish_remote_metadata_cas(
     }
 }
 
-fn is_definite_publish_rejection(code: goose_ir::ErrorCode) -> bool {
+fn is_definite_publish_rejection(code: goose_common::ErrorCode) -> bool {
     // A missing read-back proves absence after a definitive rejection. After a timeout
     // or transport fault, the request can still reach the origin after that read.
     matches!(
         code,
-        goose_ir::ErrorCode::CasConflict
-            | goose_ir::ErrorCode::AccessDenied
-            | goose_ir::ErrorCode::AuthRequired
-            | goose_ir::ErrorCode::Expired
-            | goose_ir::ErrorCode::InvalidSql
-            | goose_ir::ErrorCode::TableNotFound
+        goose_common::ErrorCode::CasConflict
+            | goose_common::ErrorCode::AccessDenied
+            | goose_common::ErrorCode::AuthRequired
+            | goose_common::ErrorCode::Expired
+            | goose_common::ErrorCode::InvalidSql
+            | goose_common::ErrorCode::TableNotFound
     )
 }
 

@@ -16,8 +16,8 @@
 
 use std::path::Path;
 
-use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_types::Schema;
 
 use super::IcebergTableWriter;
 use super::commit::validate_format_version;

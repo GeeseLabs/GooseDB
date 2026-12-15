@@ -15,7 +15,6 @@
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::WindowExpr;
@@ -24,6 +23,7 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
 use goose_ir::split_conjunction;
 use goose_ir::transform_plan_up;
+use goose_types::Schema;
 
 use crate::OptimizerRule;
 
@@ -32,7 +32,7 @@ impl OptimizerRule for WindowTopNPushdown {
     fn name(&self) -> &'static str {
         "WindowTopNPushdown"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         let result = transform_plan_up(plan, &mut |mut node| {
             let mut changed = false;
             if let LogicalPlan::Filter { input, predicate } = &mut node {
@@ -156,8 +156,8 @@ impl OptimizerRule for WindowTopNPushdown {
                         let rank_key = schema
                             .fields
                             .get(base_len + idx)
-                            .map(goose_ir::Field::key)
-                            .unwrap_or_else(|| goose_ir::ColumnKey::Name(w.output_name.clone()));
+                            .map(goose_types::Field::key)
+                            .unwrap_or_else(|| goose_types::ColumnKey::Name(w.output_name.clone()));
                         for e in &predicates {
                             if let Some(k) = rank_limit(e, &rank_key)
                                 && partition_limit.is_none_or(|old| k < old)
@@ -198,7 +198,7 @@ fn prefix_safe(window: &WindowExpr, input: &Schema) -> bool {
 }
 
 #[stacksafe::stacksafe]
-fn rank_limit(expr: &Expr, rank: &goose_ir::ColumnKey) -> Option<usize> {
+fn rank_limit(expr: &Expr, rank: &goose_types::ColumnKey) -> Option<usize> {
     fn positive(e: &Expr) -> Option<usize> {
         let Expr::Literal(value) = e else { return None };
         usize::try_from(value.as_integer()?).ok()
@@ -268,15 +268,15 @@ fn rank_limit(expr: &Expr, rank: &goose_ir::ColumnKey) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ColumnKey;
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::TableScanSpec;
     use goose_ir::binary;
     use goose_ir::cast;
     use goose_ir::col;
     use goose_ir::lit;
     use goose_ir::unary;
+    use goose_types::ColumnKey;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
 

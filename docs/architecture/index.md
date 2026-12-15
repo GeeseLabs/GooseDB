@@ -26,7 +26,9 @@ The rule behind the split is strict: **the engine core never touches the outside
 
 **Core (zero I/O):**
 
-- **`goose-ir`**: the shared vocabulary — logical plans, expressions, schemas, error codes, statistics, and `GlobalContext`. Every other crate depends on it, so it depends on almost nothing.
+- **`goose-common`**: the runtime foundation — error codes, the `GlobalContext` host boundary, hashing, tenant tags and WFQ clocks. It has no workspace dependencies.
+- **`goose-types`**, **`goose-variant`**, **`goose-value`**: the logical type system and schemas, the binary `Variant`, and `ScalarValue`, layered in that order on `goose-common`.
+- **`goose-ir`**: the shared plan vocabulary — logical plans, expressions, plan properties, and statistics. Every engine crate depends on it, so it depends only on the foundation crates.
 - **`goose-vector`**: columnar data in memory — 64-byte aligned buffers, string views, selection masks, and `GooseFrame` — plus the storage traits through which the engine reads and writes without depending on storage crates. → [Types, vectors and functions](./types.md)
 - **`goose-function`**: scalar, aggregate, and window functions with their type rules, kept in one shared registry for both the binder and the executor.
 - **`goose-optimizer`**: logical rewrites, CTE planning, and topology-aware join ordering over plans and statistics. → [Optimizer](./optimizer.md)

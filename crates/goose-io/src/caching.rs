@@ -39,7 +39,7 @@ use cache2::ReadAdmission;
 use cache2::RuntimeOptions;
 use cache2::StorageOptions;
 use fastant::Instant;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use parking_lot::Mutex;
 use refill::ScanRefill;
 use serde::Deserialize;
@@ -87,7 +87,7 @@ pub struct CacheSettings {
 }
 impl Default for CacheSettings {
     fn default() -> Self {
-        Self::for_container(goose_ir::GlobalContext::current().memory_capacity_bytes())
+        Self::for_container(goose_common::GlobalContext::current().memory_capacity_bytes())
     }
 }
 impl CacheSettings {
@@ -405,7 +405,7 @@ fn metadata_version_inner(
     #[cfg(windows)] file: &File,
     #[cfg(windows)] path: Option<&Path>,
 ) -> exn::Result<(u64, u64), IoError> {
-    let mut hash = goose_ir::hash::Xxh3_64::new();
+    let mut hash = goose_common::hash::Xxh3_64::new();
     hash.update(&m.len().to_le_bytes());
     let modified = m
         .modified()

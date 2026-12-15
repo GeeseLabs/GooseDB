@@ -27,7 +27,9 @@ GooseDB 是使用 Rust 编写的分析型 SQL 引擎。同一套核心执行引�
 
 ### 核心层（Core —— 零 I/O、纯同步）
 
-- **`goose-ir`**：全工作区共享的中间表示词典——逻辑计划、表达式、Schema、统一错误码（`ErrorCode`）、半结构化 `Variant`、统计信息与宿主边界 `GlobalContext`。由于所有上层模块都依赖它，它仅保留极简基础依赖。
+- **`goose-common`**：运行时基础——统一错误码（`ErrorCode`）、宿主边界 `GlobalContext`、哈希、租户标签与 WFQ 时钟，不依赖任何工作区 Crate。
+- **`goose-types`**、**`goose-variant`**、**`goose-value`**：依次构建在 `goose-common` 之上的逻辑类型系统与 Schema、半结构化 `Variant` 以及 `ScalarValue`。
+- **`goose-ir`**：全工作区共享的计划词典——逻辑计划、表达式、计划属性与统计信息。所有引擎 Crate 都依赖它，它只依赖上述基础 Crate。
 - **`goose-vector`**：内存列存表示——64 字节对齐缓冲区（`AlignedBuffer`）、字符串视图、选择掩码（`SelectivityVector`）、`GooseFrame` 以及引擎读写存储所用的抽象 Trait（Trait 定义在此处，使核心执行层无需依赖存储实现即可调用数据源）。
 - **`goose-function`**：全部标量、聚合与窗口函数的类型规则与向量化内核注册表；独立成包以保证 SQL 绑定器与执行器共用唯一的函数真值源。
 - **`goose-optimizer`**：逻辑代数重写与拓扑感知的关联顺序搜索，仅消费逻辑计划与统计信息。

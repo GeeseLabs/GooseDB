@@ -23,7 +23,7 @@ use goose_dataframe::context::StatementPlan;
 use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlan;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 pub struct FixtureQuery<'a> {

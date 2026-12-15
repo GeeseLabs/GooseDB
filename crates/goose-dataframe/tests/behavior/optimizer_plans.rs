@@ -60,7 +60,7 @@ fn sql_optimizer_plans() {
 #[test]
 fn explain_analyze_tree() {
     // Keep the sort's peak reservation independent of the host's memory limit.
-    let _host = goose_ir::GlobalContext::isolated().build().enter();
+    let _host = goose_common::GlobalContext::isolated().build().enter();
     let sql = include_str!("../../../../tests/optimizer/analyze/values.sql");
     let SqlOutput::Explain(tree) = SessionContext::new().fixture_output(sql).unwrap() else {
         panic!("expected an execution tree")

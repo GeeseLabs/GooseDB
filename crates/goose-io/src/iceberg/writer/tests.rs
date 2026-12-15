@@ -18,10 +18,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Barrier;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -117,7 +117,7 @@ fn check_concurrent_snapshots(location: &str, dir: &Path, creds: &StorageCredent
                 Ok(result) => result,
                 Err(e) => {
                     assert_eq!(mode, SinkWriteMode::ErrorIfExists);
-                    assert_eq!(e.code, goose_ir::ErrorCode::CasConflict);
+                    assert_eq!(e.code, goose_common::ErrorCode::CasConflict);
                     commit(&files, SinkWriteMode::Append).unwrap()
                 }
             }
@@ -368,7 +368,7 @@ fn overwrite_assigns_new_id_to_nested_column_rewritten_as_variant() {
         resolve_iceberg_write_field_ids(&table_dir, &schema, SinkWriteMode::Overwrite).unwrap();
     assert_eq!(field_ids, [1, 4]);
 
-    let payload = goose_ir::variant::parse_json(r#"{"a":1}"#).unwrap();
+    let payload = goose_variant::parse_json(r#"{"a":1}"#).unwrap();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![

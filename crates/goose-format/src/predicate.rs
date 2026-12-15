@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_common::hash::TableSet;
 use goose_ir::BinaryOp;
-use goose_ir::ScalarValue;
-use goose_ir::hash::TableSet;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::IoError;

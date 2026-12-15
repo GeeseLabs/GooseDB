@@ -119,7 +119,7 @@ fn delimited(
     }
     out.write_all(b"\r\n")
 }
-fn ndjson_keys(schema: &goose_ir::Schema) -> Vec<String> {
+fn ndjson_keys(schema: &goose_types::Schema) -> Vec<String> {
     let reserved: HashSet<&str> = schema
         .fields
         .iter()
@@ -170,7 +170,7 @@ pub(crate) enum Encoder<W: Write> {
 impl<W: Write> Encoder<W> {
     pub(crate) fn new(
         writer: W,
-        schema: &goose_ir::Schema,
+        schema: &goose_types::Schema,
         format: Format,
         window: Option<JsonWindow>,
     ) -> Result<Self, PageError> {

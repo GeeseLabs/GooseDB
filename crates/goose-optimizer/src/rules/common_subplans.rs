@@ -63,7 +63,7 @@ fn shareable(p: &LogicalPlan, allow_reorderable_joins: bool) -> bool {
 /// payload of an actual candidate that contains all its projected columns.
 fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
     use goose_ir::JoinType;
-    use goose_ir::Schema;
+    use goose_types::Schema;
 
     use super::bindings::map_columns;
     let rebind = |e: &Expr, src: &Schema, slots: &[usize], dst: &Schema| {
@@ -295,7 +295,7 @@ impl<'a> Candidates<'a> {
         use std::hash::Hash;
         use std::hash::Hasher;
 
-        use goose_ir::hash::Xxh3_64;
+        use goose_common::hash::Xxh3_64;
         let pos = self.ends.len();
         self.ends.push(pos);
         let mut hash = Xxh3_64::new();
@@ -386,7 +386,7 @@ fn optimize_common_subplans(
     mut plan: LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
     allow_inner_joins: bool,
-) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+) -> Result<(LogicalPlan, bool), goose_common::IrError> {
     // Keep `LogicalPlan::Sink` at the root so post-commit catalog registration and distributed
     // sink staging always see `Sink` as the root operator.
     if let LogicalPlan::Sink { input, spec } = &mut plan {
@@ -403,7 +403,7 @@ fn optimize_common_subplans(
         ends: &[usize],
         matches: &HashMap<usize, Consumer<'_>>,
         created: &mut Vec<(u64, LogicalPlan)>,
-    ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    ) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
         let index = *pos;
         *pos += 1;
         if index > 0 && matches!(p, LogicalPlan::WithCtes { .. }) {
@@ -598,14 +598,14 @@ impl OptimizerRule for CommonSubplans {
     fn name(&self) -> &'static str {
         "CommonSubplans"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         optimize_common_subplans(plan, None, true)
     }
     fn optimize_with_stats(
         &self,
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    ) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         optimize_common_subplans(plan, stats, true)
     }
 }
@@ -614,26 +614,26 @@ impl OptimizerRule for PreReorderCommonSubplans {
     fn name(&self) -> &'static str {
         "CommonSubplans"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         optimize_common_subplans(plan, None, false)
     }
     fn optimize_with_stats(
         &self,
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    ) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         optimize_common_subplans(plan, stats, false)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::JoinType;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
     use goose_ir::qualified_col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
     #[test]

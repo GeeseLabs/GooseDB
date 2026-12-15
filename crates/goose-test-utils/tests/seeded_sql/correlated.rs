@@ -77,7 +77,7 @@ fn correlated_subqueries_match_per_outer_row_evaluation() {
         ));
         let integer = |x: Option<i64>| {
             x.map_or(
-                ScalarValue::Null(goose_ir::DataType::Int64),
+                ScalarValue::Null(goose_types::DataType::Int64),
                 ScalarValue::Int64,
             )
         };
@@ -95,7 +95,7 @@ fn correlated_subqueries_match_per_outer_row_evaluation() {
             let is_member = if v.is_some() && values.contains(&v) {
                 ScalarValue::Boolean(true)
             } else if !values.is_empty() && (v.is_none() || values.contains(&None)) {
-                ScalarValue::Null(goose_ir::DataType::Boolean)
+                ScalarValue::Null(goose_types::DataType::Boolean)
             } else {
                 ScalarValue::Boolean(false)
             };
@@ -116,7 +116,7 @@ fn correlated_subqueries_match_per_outer_row_evaluation() {
                 if comparisons.contains(&Some(!all)) {
                     ScalarValue::Boolean(!all)
                 } else if comparisons.contains(&None) {
-                    ScalarValue::Null(goose_ir::DataType::Boolean)
+                    ScalarValue::Null(goose_types::DataType::Boolean)
                 } else {
                     ScalarValue::Boolean(all)
                 }
@@ -183,7 +183,7 @@ fn correlated_union_and_window_match_per_binding_rows() {
         ));
         let integer = |v: Option<i64>| {
             v.map_or(
-                ScalarValue::Null(goose_ir::DataType::Int64),
+                ScalarValue::Null(goose_types::DataType::Int64),
                 ScalarValue::Int64,
             )
         };

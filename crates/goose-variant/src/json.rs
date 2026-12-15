@@ -16,13 +16,13 @@
 
 use std::fmt::Write;
 
+use goose_common::error::IrError;
+use goose_types::temporal::format_date32;
 use stacksafe::stacksafe;
 
 use super::builder::VariantBuilder;
 use super::value::VariantRef;
 use super::value::VariantValue;
-use crate::error::IrError;
-use crate::types::format_date32;
 
 /// Parses an RFC 8259 JSON text into a self-contained [`VariantValue`].
 pub fn parse_json(input: &str) -> Result<VariantValue, IrError> {
@@ -679,12 +679,12 @@ pub(super) fn write_json_with_timestamp_mode<W: Write + ?Sized>(
             }
             Ok(())
         }
-        VariantRef::Decimal(v, s) => out.write_str(&crate::decimal::format(v, s)),
+        VariantRef::Decimal(v, s) => out.write_str(&goose_types::decimal::format(v, s)),
         VariantRef::Date32(days) => write_json_str_to(&format_date32(days), out),
         VariantRef::TimestampMicros(us) if numeric_timestamps => write!(out, "{us}"),
         VariantRef::TimestampMicros(us) => {
             out.write_char('"')?;
-            crate::write_timestamp_micros(us, out)?;
+            goose_types::temporal::write_timestamp_micros(us, out)?;
             out.write_char('"')
         }
         VariantRef::String(s) => write_json_str_to(s, out),

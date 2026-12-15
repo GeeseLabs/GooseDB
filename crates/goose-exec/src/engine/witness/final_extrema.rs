@@ -292,7 +292,7 @@ pub(in crate::engine) fn try_build(
     // Replay the entire left input on refusal. The right stream has not
     // been opened, and no output from either plan has been published.
     if let Err(err) = groups.reserve(batches.num_rows(), budget, &mut charge) {
-        if err.code != goose_ir::ErrorCode::MemoryLimitExceeded {
+        if err.code != goose_common::ErrorCode::MemoryLimitExceeded {
             return Err(err);
         }
         let disk = SpillableBatchBuffer::new(

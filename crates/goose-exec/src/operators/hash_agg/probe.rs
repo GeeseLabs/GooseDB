@@ -232,7 +232,7 @@ pub(super) struct ShortPairs {
 
 impl ShortPairs {
     fn slot(key: u64) -> usize {
-        goose_ir::hash::hash_u64(key) as usize & 63
+        goose_common::hash::hash_u64(key) as usize & 63
     }
 
     fn insert(&mut self, key: u64) {

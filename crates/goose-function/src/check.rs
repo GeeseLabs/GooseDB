@@ -25,15 +25,15 @@
 //!    '1998-01-01'` -> `Date32(...)`) so Parquet pushdown & zone-map pruning stay intact.
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
 use goose_ir::WindowExpr;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use stacksafe::stacksafe;
 
 use crate::common_type::TypeInput;
@@ -74,7 +74,7 @@ fn check_cast_node(
 ) -> exn::Result<Expr, FunctionError> {
     let dt = std::mem::replace(data_type, DataType::Null);
     if let DataType::Decimal(p, s) = dt {
-        goose_ir::decimal::decimal_type(p.into(), s.into()).map_err(FunctionError::from_ir)?;
+        goose_types::decimal::decimal_type(p.into(), s.into()).map_err(FunctionError::from_ir)?;
     }
     let inner = type_check(inner_expr, schema)?;
     if inner.get_type() == dt {
@@ -276,8 +276,8 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             let mut plan = subquery.take();
             if value.get_type() != field.data_type {
                 let name = field.name.clone();
-                let output = goose_ir::Field::new(&name, value.get_type(), field.nullable)
-                    .with_id(goose_ir::next_column_id());
+                let output = goose_types::Field::new(&name, value.get_type(), field.nullable)
+                    .with_id(goose_types::next_column_id());
                 plan = goose_ir::LogicalPlan::Project {
                     input: Box::new(plan),
                     exprs: vec![value.take().alias(name)],
@@ -820,17 +820,18 @@ fn check_binary(
                 )));
             }
         }
-        let result_type = goose_ir::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(|| {
-            FunctionError::type_mismatch(format!(
-                "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
-            ))
-        })?;
+        let result_type =
+            goose_ir::expr::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(|| {
+                FunctionError::type_mismatch(format!(
+                    "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
+                ))
+            })?;
         // Keep the integer input types for division. The kernel distinguishes
         // integer zero from IEEE floating-point zero even when the output is DOUBLE.
         if lt == DataType::Null
             || rt == DataType::Null
-            || (goose_ir::decimal::parts(&lt).is_some()
-                && goose_ir::decimal::parts(&rt).is_some()
+            || (goose_types::decimal::parts(&lt).is_some()
+                && goose_types::decimal::parts(&rt).is_some()
                 && matches!(op, BinaryOp::Div | BinaryOp::IntDiv))
         {
             return Ok(Expr::BinaryExpr {
@@ -858,14 +859,14 @@ fn check_binary(
             }
             let l_dec = if matches!(lt, DataType::Decimal(..)) {
                 l
-            } else if let Some((p, s)) = goose_ir::decimal::parts(&lt) {
+            } else if let Some((p, s)) = goose_types::decimal::parts(&lt) {
                 coerce_to(l, &DataType::Decimal(p, s))
             } else {
                 l
             };
             let r_dec = if matches!(rt, DataType::Decimal(..)) {
                 r
-            } else if let Some((p, s)) = goose_ir::decimal::parts(&rt) {
+            } else if let Some((p, s)) = goose_types::decimal::parts(&rt) {
                 coerce_to(r, &DataType::Decimal(p, s))
             } else {
                 r
@@ -936,7 +937,7 @@ pub fn comparison_operands(
     {
         // An integer and a fractional decimal can need more than 38 digits together.
         // Keep each scale and only change the integer's physical representation.
-        let decimal = |expr, ty: &DataType| match goose_ir::decimal::parts(ty) {
+        let decimal = |expr, ty: &DataType| match goose_types::decimal::parts(ty) {
             Some((p, s)) if ty.is_integer() => coerce_to(expr, &DataType::Decimal(p, s)),
             _ => expr,
         };
@@ -1083,7 +1084,7 @@ fn coerce_temporal(arg: Expr) -> Expr {
     ) {
         arg
     } else if let Expr::Literal(ScalarValue::Utf8(text)) = &arg {
-        if let Ok(days) = goose_ir::parse_date32(text) {
+        if let Ok(days) = goose_types::temporal::parse_date32(text) {
             Expr::Literal(ScalarValue::Date32(days))
         } else if let Some(micros) = crate::temporal::parse_timestamp_literal(text) {
             Expr::Literal(ScalarValue::TimestampMicros(micros))

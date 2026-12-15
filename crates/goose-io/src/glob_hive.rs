@@ -20,12 +20,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::parse_date32;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::temporal::parse_date32;
+use goose_value::ScalarValue;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
@@ -649,7 +649,7 @@ where
 /// Resolves a local path against the coordinator context directory for worker handoff.
 pub fn absolute_local_path(location: &str) -> exn::Result<PathBuf, IoError> {
     let path = local_path_from_location(location)?;
-    Ok(goose_ir::GlobalContext::current()
+    Ok(goose_common::GlobalContext::current()
         .absolute_path(&path)
         .map_err(|e| crate::local_access_error(&path, e))?)
 }
@@ -1046,7 +1046,9 @@ mod tests {
             std::fs::create_dir_all(&sub).unwrap();
             let file = sub.join("sample.csv");
             std::fs::write(&file, name).unwrap();
-            let context = goose_ir::GlobalContext::isolated().working_dir(sub).build();
+            let context = goose_common::GlobalContext::isolated()
+                .working_dir(sub)
+                .build();
             let _scope = context.fork_extensions().enter();
             let found = expand_locations_with_roots(
                 &["*.csv".to_owned()],
@@ -1058,7 +1060,7 @@ mod tests {
             assert_eq!(Path::new(&found[0].uri), file);
             assert_eq!(std::fs::read_to_string(&found[0].uri).unwrap(), name);
         }
-        let _scope = goose_ir::GlobalContext::isolated().build().enter();
+        let _scope = goose_common::GlobalContext::isolated().build().enter();
         assert!(absolute_local_path("sample.csv").is_err());
         assert_eq!(absolute_local_path(root.to_str().unwrap()).unwrap(), root);
         std::fs::remove_dir_all(root).unwrap();

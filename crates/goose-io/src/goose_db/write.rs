@@ -27,8 +27,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use exn::Result;
 use goose_ir::ParquetEncoderProfile;
-use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 use serde::Deserialize;
@@ -371,7 +371,7 @@ impl GooseDb {
         }
         match Self::inspect_location(location, credentials) {
             Ok(db) => next_generation(db.root).map(|_| ()),
-            Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => Ok(()),
+            Err(error) if error.code == goose_common::ErrorCode::TableNotFound => Ok(()),
             Err(error) => Err(error),
         }
     }

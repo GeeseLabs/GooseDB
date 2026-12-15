@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
 use goose_ir::RangeOffset;
-use goose_ir::decimal;
-use goose_ir::types::OrderedF64;
+use goose_types::DataType;
+use goose_types::types::OrderedF64;
+use goose_value::decimal;
 use goose_vector::ColumnBuilder;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
@@ -852,9 +852,9 @@ mod tests {
 
     #[test]
     fn float_sum_to_unbounded_following_is_linear_and_exact() {
-        use goose_ir::Field;
-        use goose_ir::Schema;
         use goose_ir::SortExpr;
+        use goose_types::Field;
+        use goose_types::Schema;
 
         let rows = 200_000usize;
         let input = Schema::new(vec![
@@ -998,10 +998,10 @@ mod tests {
             ScalarValue::Int64(i64::MIN),
         ] {
             let error = resolve_offset_target(WindowFunc::Lead, Some(negative), 0, 5).unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+            assert_eq!(error.code, goose_common::ErrorCode::InvalidSql);
         }
         let error = resolve_offset_target(WindowFunc::Lag, Some(ScalarValue::Float64(1.0)), 0, 5)
             .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::TypeMismatch);
+        assert_eq!(error.code, goose_common::ErrorCode::TypeMismatch);
     }
 }

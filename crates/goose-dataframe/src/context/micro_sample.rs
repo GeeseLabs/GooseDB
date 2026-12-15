@@ -24,11 +24,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use goose_common::GlobalContext;
 use goose_exec::planner::filter_sample::FilterSample;
 use goose_exec::planner::filter_sample::normalize_sample_filters;
 use goose_exec::planner::filter_sample::sample_filter_selectivity;
 use goose_ir::Expr;
-use goose_ir::GlobalContext;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use goose_ir::AggFunc;
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 
 use super::numeric::weighted_product;
 use crate::distributed::protocol::BufReader;

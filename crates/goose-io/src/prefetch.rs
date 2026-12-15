@@ -125,7 +125,10 @@ impl ObjectStoreScanOptions {
 
     /// Computes object-store scan defaults for `host`, applying optional `GOOSE_OBJECT_*`
     /// tuning overrides from `host`'s environment while keeping container memory caps enforced.
-    pub fn for_host(host: &goose_ir::GlobalContext, container_memory_limit: Option<usize>) -> Self {
+    pub fn for_host(
+        host: &goose_common::GlobalContext,
+        container_memory_limit: Option<usize>,
+    ) -> Self {
         let mut opts = Self::for_node(
             host.available_parallelism(),
             host.memory_capacity_bytes(),
@@ -152,7 +155,7 @@ impl ObjectStoreScanOptions {
 
 impl Default for ObjectStoreScanOptions {
     fn default() -> Self {
-        let host = goose_ir::GlobalContext::current();
+        let host = goose_common::GlobalContext::current();
         let container_limit = goose_vector::ContainerMemory::current().map(|b| b.limit());
         Self::for_host(&host, container_limit)
     }
@@ -365,7 +368,7 @@ impl RgSlot {
 
 struct MorselPrefetchHubInner {
     scan_budget: goose_vector::ScanByteBudget,
-    tenant: goose_ir::TenantTag,
+    tenant: goose_common::TenantTag,
     memory: Option<goose_vector::ContainerMemory>,
     io: Arc<crate::IoGlobalContext>,
     deadline: goose_vector::QueryDeadline,
@@ -710,7 +713,7 @@ impl MorselPrefetchHubInner {
                 }
                 SlotState::InFlight { .. } => match self.deadline.remaining_ms() {
                     Some(0) => exn::bail!(IoError::new(
-                        goose_ir::ErrorCode::Cancelled,
+                        goose_common::ErrorCode::Cancelled,
                         "Prefetch deadline expired"
                     )),
                     Some(ms) => {
@@ -800,7 +803,7 @@ impl MorselPrefetchHub {
 
         let inner = Arc::new(MorselPrefetchHubInner {
             scan_budget: goose_vector::ScanByteBudget::current(),
-            tenant: goose_ir::TenantTag::current(),
+            tenant: goose_common::TenantTag::current(),
             memory: goose_vector::ContainerMemory::current(),
             io: crate::IoGlobalContext::current(),
             deadline: crate::object_store::io_deadline(),
@@ -1088,7 +1091,7 @@ impl PrefetchMorselTicket {
             SlotState::InFlight { .. } => {
                 if inner.deadline.remaining_ms() == Some(0) {
                     exn::bail!(IoError::new(
-                        goose_ir::ErrorCode::Cancelled,
+                        goose_common::ErrorCode::Cancelled,
                         "Prefetch deadline expired"
                     ));
                 }

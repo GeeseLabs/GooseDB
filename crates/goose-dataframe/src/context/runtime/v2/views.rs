@@ -15,13 +15,12 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use goose_common::ErrorCode;
 use goose_io::workspace_v2::TrustPosture;
 use goose_io::workspace_v2::WorkspaceSpec;
 use goose_ir::CteDef;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_plan_exprs_infallible;
@@ -31,6 +30,7 @@ use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
 use goose_sql::StatementSource;
 use goose_sql::StatementSources;
+use goose_types::Schema;
 
 use super::SessionContext;
 use crate::DataFrameError;

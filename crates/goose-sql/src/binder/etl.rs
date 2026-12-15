@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
 use goose_ir::cast;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 use syntax::CopySource;
 use syntax::CreateSource;
 use syntax::ParsedCopy;
@@ -682,7 +682,7 @@ fn align_insert_source(
             &sf.data_type,
             tf,
         ));
-        fields.push(tf.clone().with_id(goose_ir::next_column_id()));
+        fields.push(tf.clone().with_id(goose_types::next_column_id()));
     }
     Ok(LogicalPlan::Project {
         input: Box::new(input_plan),

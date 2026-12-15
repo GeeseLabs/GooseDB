@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::IoError;
 use parquet::basic::ConvertedType;
 use parquet::basic::LogicalType;
@@ -105,7 +105,7 @@ fn parquet_decimal_type(
     precision: i32,
     scale: i32,
 ) -> exn::Result<DataType, IoError> {
-    let data_type = goose_ir::decimal::decimal_type(precision, scale).map_err(|error| {
+    let data_type = goose_types::decimal::decimal_type(precision, scale).map_err(|error| {
         IoError::data_corruption(format!(
             "Invalid Parquet decimal column '{}': {error}",
             col.name()

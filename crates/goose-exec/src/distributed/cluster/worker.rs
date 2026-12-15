@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 
 use exn::Exn;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use goose_vector::IoError;
 use goose_vector::MemoryTableSource;
 use goose_vector::STAGE_SOURCE_KIND_IO;
@@ -1139,7 +1139,7 @@ fn dispatch_worker_request(
                     worker_id,
                     outgoing,
                     ..
-                } => goose_ir::ErrorContext {
+                } => goose_common::ErrorContext {
                     query_id: Some(job_id.to_string()),
                     stage_id: Some(*stage_id),
                     attempt: outgoing.as_ref().and_then(|o| o.attempt),
@@ -1151,7 +1151,7 @@ fn dispatch_worker_request(
                     stage_id,
                     worker_id,
                     ..
-                } => goose_ir::ErrorContext {
+                } => goose_common::ErrorContext {
                     query_id: Some(job_id.to_string()),
                     stage_id: Some(*stage_id),
                     attempt: None,
@@ -1541,7 +1541,7 @@ fn execute_worker_stage(
         .stage_identity()
         .and_then(|(job, _)| state.inbox.shuffle_profile(job))
         .map(|_| {
-            goose_ir::task_path::Attempt::begin(|| {
+            goose_common::task_path::Attempt::begin(|| {
                 static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
                 ORIGIN
                     .get_or_init(fastant::Instant::now)
@@ -1552,7 +1552,7 @@ fn execute_worker_stage(
     let stage_ttff_ns = task_clock
         .is_some()
         .then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
-    let setup_wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::StageSetup);
+    let setup_wait = goose_common::task_path::wait(goose_common::task_path::Wait::StageSetup);
     // Extract only the output-specific fields before destructuring the common stage envelope.
     let stream_results = matches!(
         &message,
@@ -1750,7 +1750,7 @@ fn execute_worker_stage(
     let (mem_bytes, live_disk_bytes) = state.inbox.job_resource_bytes(job_id);
     progress.mem_bytes = mem_bytes;
     progress.live_disk_bytes = live_disk_bytes;
-    let finish_task_path = |clock: Option<goose_ir::task_path::Attempt>| {
+    let finish_task_path = |clock: Option<goose_common::task_path::Attempt>| {
         clock.map(|c| {
             let mut sample = c.finish();
             if let Some(slot) = &stage_ttff_ns {
@@ -1939,7 +1939,7 @@ fn execute_worker_shuffle(
         },
         |stream| crate::engine::execute_streaming_stage(plan, ctx, stream),
     )?;
-    let _finish_wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::ExchangeFinish);
+    let _finish_wait = goose_common::task_path::wait(goose_common::task_path::Wait::ExchangeFinish);
     if let Some(writer) = attempt_writer {
         writer.seal()?;
     }
@@ -2007,7 +2007,7 @@ mod tests {
     #[test]
     fn explicit_stage_can_borrow_above_half_but_siblings_share_the_ceiling() {
         const MIB: usize = 1 << 20;
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .parallelism(8)
             .cgroup_memory_limit_bytes(Some(128 * MIB))
             .build();
@@ -2034,11 +2034,11 @@ mod tests {
 
     #[test]
     fn join_reclaim_uses_sealed_build_bucket_share() {
-        use goose_ir::DataType;
-        use goose_ir::Field;
         use goose_ir::JoinType;
-        use goose_ir::Schema;
         use goose_ir::col;
+        use goose_types::DataType;
+        use goose_types::Field;
+        use goose_types::Schema;
 
         use crate::distributed::protocol::ChunkRun;
         let source = |id, name: &str, filtered| PhysicalPlan::ExchangeSource {
@@ -2102,7 +2102,7 @@ mod tests {
     #[test]
     fn idle_stages_borrow_capacity_and_siblings_share_one_worker_limit() {
         const MIB: usize = 1 << 20;
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .parallelism(8)
             .cgroup_memory_limit_bytes(Some(128 * MIB))
             .build();
@@ -2155,7 +2155,7 @@ mod tests {
     #[test]
     fn shuffle_pool_scales_with_stage_memory_limit_and_honors_explicit_inbox_limit() {
         const MIB: usize = 1 << 20;
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .parallelism(4)
             .cgroup_memory_limit_bytes(Some(16 * 1024 * MIB))
             .build();

@@ -131,13 +131,15 @@ impl HeartbeatAt {
 
 /// The current reading of the context's monotonic clock.
 fn monotonic_now_ns() -> u64 {
-    goose_ir::GlobalContext::current().monotonic_ns()
+    goose_common::GlobalContext::current().monotonic_ns()
 }
 
 /// Whether the current context runs under a simulation runtime.
 fn simulation_active() -> bool {
-    goose_ir::runtime::simulation_installed()
-        && goose_ir::GlobalContext::current().simulation().is_some()
+    goose_common::runtime::simulation_installed()
+        && goose_common::GlobalContext::current()
+            .simulation()
+            .is_some()
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -219,7 +221,7 @@ pub struct ClusterState {
     stale_timeout_ms: AtomicU64,
     worker_generation: AtomicU64,
     active_queries: AtomicUsize,
-    pub(crate) tenant_queries: parking_lot::Mutex<goose_ir::WfqClock>,
+    pub(crate) tenant_queries: parking_lot::Mutex<goose_common::WfqClock>,
     last_activity_ms: AtomicU64,
     reconcile_enabled: AtomicBool,
 }
@@ -289,11 +291,11 @@ impl ClusterState {
             scale_out_threshold_bytes: AtomicU64::new(scale_out_threshold_bytes),
             stale_timeout_ms: AtomicU64::new(DEFAULT_STALE_TIMEOUT_MS),
             worker_generation: AtomicU64::new(
-                goose_ir::GlobalContext::current()
-                    .entropy_u64(goose_ir::runtime::EntropyDomain::Ids),
+                goose_common::GlobalContext::current()
+                    .entropy_u64(goose_common::runtime::EntropyDomain::Ids),
             ),
             active_queries: AtomicUsize::new(0),
-            tenant_queries: parking_lot::Mutex::new(goose_ir::WfqClock::new(0)),
+            tenant_queries: parking_lot::Mutex::new(goose_common::WfqClock::new(0)),
             last_activity_ms: AtomicU64::new(now_epoch_ms()),
             reconcile_enabled: AtomicBool::new(true),
         }
@@ -870,7 +872,7 @@ impl ClusterState {
         self.active_queries.fetch_add(1, Ordering::Relaxed);
         self.last_activity_ms
             .store(now_epoch_ms(), Ordering::Relaxed);
-        let tenant = goose_ir::TenantTag::current();
+        let tenant = goose_common::TenantTag::current();
         self.tenant_queries.lock().activate(&tenant);
         ActiveQueryGuard {
             tenant,
@@ -1055,7 +1057,7 @@ impl ClusterState {
 }
 
 pub struct ActiveQueryGuard {
-    tenant: goose_ir::TenantTag,
+    tenant: goose_common::TenantTag,
     cluster: Arc<ClusterState>,
 }
 
@@ -1116,8 +1118,8 @@ mod tests {
 
     #[test]
     fn worker_liveness_follows_virtual_time_under_a_simulation() {
-        let runtime = goose_ir::runtime::SimRuntime::from_seed(3);
-        let context = goose_ir::GlobalContext::isolated()
+        let runtime = goose_common::runtime::SimRuntime::from_seed(3);
+        let context = goose_common::GlobalContext::isolated()
             .simulation(runtime.clone())
             .build();
         let _entered = context.enter();
@@ -1136,8 +1138,8 @@ mod tests {
     #[test]
     fn drain_samples_never_order_against_heartbeats_by_host_time_under_a_simulation() {
         use goose_exec::distributed::cluster::WorkerActivityObserver;
-        let runtime = goose_ir::runtime::SimRuntime::from_seed(11);
-        let context = goose_ir::GlobalContext::isolated()
+        let runtime = goose_common::runtime::SimRuntime::from_seed(11);
+        let context = goose_common::GlobalContext::isolated()
             .simulation(runtime.clone())
             .build();
         let _entered = context.enter();
@@ -1166,8 +1168,8 @@ mod tests {
 
     #[test]
     fn idle_eviction_follows_virtual_time_under_a_simulation() {
-        let runtime = goose_ir::runtime::SimRuntime::from_seed(5);
-        let context = goose_ir::GlobalContext::isolated()
+        let runtime = goose_common::runtime::SimRuntime::from_seed(5);
+        let context = goose_common::GlobalContext::isolated()
             .simulation(runtime.clone())
             .build();
         let _entered = context.enter();
@@ -1204,13 +1206,13 @@ mod tests {
 
     #[test]
     fn routing_estimate_charges_projected_and_filter_columns_once_per_cte() {
-        use goose_ir::DataType;
-        use goose_ir::Field;
-        use goose_ir::ScalarValue;
-        use goose_ir::Schema;
         use goose_ir::TableScanSpec;
         use goose_ir::col;
         use goose_ir::lit;
+        use goose_types::DataType;
+        use goose_types::Field;
+        use goose_types::Schema;
+        use goose_value::ScalarValue;
         use goose_vector::RowVector;
         use goose_vector::Vector;
         let schema = Schema::new(

@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_ir::Expr;
-use goose_ir::Schema;
+use goose_types::Schema;
 use parquet::file::metadata::RowGroupMetaData;
 
 use super::CachedParquetFile;
@@ -212,8 +212,8 @@ impl ParquetTableSource {
             let slots: Vec<PlannedFileSlot> = (0..files.len())
                 .map(|_| std::sync::OnceLock::new())
                 .collect();
-            let host = goose_ir::GlobalContext::current();
-            let tenant = goose_ir::TenantTag::current();
+            let host = goose_common::GlobalContext::current();
+            let tenant = goose_common::TenantTag::current();
             let deadline = crate::object_store::io_deadline();
             let base_plan = FileRowGroupPlan {
                 file_schema: &self.physical_schema,

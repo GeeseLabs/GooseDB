@@ -16,9 +16,9 @@
 
 use std::fmt::Write as _;
 
-use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::ConcreteFlatVector;
@@ -185,7 +185,7 @@ pub fn eval_unhex(
     let mut bytes = Vec::new();
     if let ConcreteVector::Const { value, .. } = &text {
         return if let Some(value) = value {
-            goose_ir::types::decode_hex_into(value, &mut bytes).map_err(FunctionError::from_ir)?;
+            goose_value::decode_hex_into(value, &mut bytes).map_err(FunctionError::from_ir)?;
             Ok(Vector::new_constant(ScalarValue::Binary(bytes), len))
         } else {
             Ok(Vector::new_null(DataType::Binary, len))
@@ -200,7 +200,7 @@ pub fn eval_unhex(
             .then(|| text.get(row))
             .flatten()
         {
-            goose_ir::types::decode_hex_into(value, &mut bytes).map_err(FunctionError::from_ir)?;
+            goose_value::decode_hex_into(value, &mut bytes).map_err(FunctionError::from_ir)?;
             output
                 .try_append(&bytes)
                 .map_err(FunctionError::from_vector)?;
@@ -1101,7 +1101,7 @@ fn concat_arg_len(source: &Vector, row: usize) -> usize {
         Vector::Flat(FlatVector::Binary { views, .. }) => return binary(views[row].0.len as usize),
         Vector::Flat(FlatVector::Variant { slices, arena, .. }) => {
             let mut count = Counter(0);
-            goose_ir::variant::json::write_variant_json_to(
+            goose_variant::json::write_variant_json_to(
                 slices[row].as_variant(arena.as_slice()),
                 &mut count,
             )
@@ -1161,7 +1161,7 @@ fn eval_mixed_concat(
                     guard,
                     error: None,
                 };
-                if goose_ir::variant::json::write_variant_json_to(
+                if goose_variant::json::write_variant_json_to(
                     slices[i].as_variant(arena.as_slice()),
                     &mut writer,
                 )

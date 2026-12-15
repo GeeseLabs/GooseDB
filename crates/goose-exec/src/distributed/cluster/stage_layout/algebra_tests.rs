@@ -14,14 +14,14 @@
 
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 use proptest::prelude::*;
 
 use super::*;

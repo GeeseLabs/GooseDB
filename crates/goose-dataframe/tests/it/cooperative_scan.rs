@@ -25,6 +25,8 @@ use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
+use goose_common::GlobalContext;
+use goose_common::TenantTag;
 use goose_dataframe::ExecutionConfig;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecGlobalContext;
@@ -39,12 +41,10 @@ use goose_io::ObjectStoreScanMode;
 use goose_io::ObjectStoreScanOptions;
 use goose_io::ParquetTableSource;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::GlobalContext;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::TenantTag;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::ScanByteBudget;
 use parking_lot::Mutex;
 

@@ -14,9 +14,9 @@
 
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
-use goose_ir::Schema;
+use goose_common::ErrorCode;
 use goose_ir::SetOp;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
@@ -191,7 +191,7 @@ impl SetOperation<'_> {
         self.visit(input, |b, h| {
             let mut ids: [Vec<u32>; 8] = Default::default();
             for (i, &hash) in h.iter().enumerate() {
-                let part = (goose_ir::hash::hash_u64(hash ^ u64::from(depth)) & 7) as usize;
+                let part = (goose_common::hash::hash_u64(hash ^ u64::from(depth)) & 7) as usize;
                 ids[part].push(i as u32);
             }
             for (part, rows) in parts.iter_mut().zip(ids) {
@@ -234,9 +234,9 @@ impl SetOperation<'_> {
 }
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
 
     use super::*;
 

@@ -15,13 +15,13 @@
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
 use goose_ir::properties::MAX_DOMAIN_RANGES;
 use goose_ir::transform_plan_up;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::bindings::resolved_col_ref;
 use crate::OptimizerRule;
@@ -71,7 +71,7 @@ impl OptimizerRule for FilterMerge {
         "FilterMerge"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         let res = transform_plan_up(plan, &mut |mut node| match &mut node {
             LogicalPlan::Filter { input, predicate } => {
                 let mut changed = false;
@@ -119,12 +119,12 @@ impl OptimizerRule for FilterMerge {
 #[cfg(test)]
 mod tests {
     use goose_function::FuncRegistry;
-    use goose_ir::DataType;
     use goose_ir::UnaryOp;
     use goose_ir::col_ref;
     use goose_ir::is_null;
     use goose_ir::transform_expr_up;
     use goose_ir::unary;
+    use goose_types::DataType;
 
     use super::*;
     use crate::test_utils::project;
@@ -132,7 +132,8 @@ mod tests {
 
     #[test]
     fn singleton_range_keeps_its_qualified_slot() {
-        let field = |q: &str| goose_ir::Field::new("x", DataType::Int64, false).with_qualifier(q);
+        let field =
+            |q: &str| goose_types::Field::new("x", DataType::Int64, false).with_qualifier(q);
         let x = goose_ir::qualified_col("r", "x");
         let pred = x.clone().gte(lit(3i64)).and(x.clone().lte(lit(3i64)));
         let schema = Schema::new(vec![field("l"), field("r")]);
@@ -212,7 +213,7 @@ mod tests {
 
     #[test]
     fn signed_zero_and_nan() {
-        let schema = Schema::new(vec![goose_ir::Field::new("x", DataType::Float64, true)]);
+        let schema = Schema::new(vec![goose_types::Field::new("x", DataType::Float64, true)]);
         let x = col_ref(schema.field(0));
         let zero = x.clone().gte(lit(-0.0f64)).and(x.clone().lte(lit(0.0f64)));
         assert!(simplify(&zero, &schema).is_none());

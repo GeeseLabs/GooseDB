@@ -31,7 +31,7 @@ pub use commit::rewrite_manifests_location;
 pub use execute::execute_compaction_group;
 pub use execute::execute_compaction_group_location;
 pub use execute::execute_managed_compaction_group;
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 pub use maintenance::expire_snapshots;
 pub use maintenance::expire_snapshots_location;
 pub(crate) use maintenance::purge_files;
@@ -1079,9 +1079,9 @@ pub(super) fn write_snapshot_manifests(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 

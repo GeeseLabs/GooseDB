@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 
 use crate::distributed::transport::ConnectionPool;
 use crate::pool::MorselThreadPool;
@@ -65,7 +65,7 @@ impl ExecGlobalContext {
     }
 
     pub(crate) fn morsel_pool(&self) -> Arc<MorselThreadPool> {
-        if goose_ir::runtime::simulation_installed() {
+        if goose_common::runtime::simulation_installed() {
             let context = GlobalContext::current();
             if let Some(runtime) = context.simulation() {
                 let simulated = || {
@@ -133,7 +133,7 @@ impl ExecGlobalContext {
 /// Captures a context before handing a closure to a different host thread.
 pub(crate) fn with_current<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let context = GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
+    let tenant = goose_common::TenantTag::current();
     move || {
         let _context = context.enter();
         let _tenant = tenant.enter();

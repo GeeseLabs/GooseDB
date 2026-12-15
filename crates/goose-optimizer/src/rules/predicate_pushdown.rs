@@ -15,17 +15,13 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use goose_common::IrError;
 use goose_function::expr_is_infallible;
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnKey;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
@@ -40,6 +36,10 @@ use goose_ir::properties::expr_proven_numeric_bound;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::properties::sum_bound;
 use goose_ir::split_conjunction;
+use goose_types::ColumnKey;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 pub(super) mod offset;
 
@@ -835,7 +835,8 @@ pub(super) fn schema_has_unique_legacy_keys(schema: &Schema) -> bool {
 /// key-based lookup (duplicate `ColumnKey`, or an unbound field shadowed by an
 /// earlier field of the same name regardless of ID), in O(W) time.
 fn schema_legacy_key_collisions(schema: &Schema) -> HashSet<usize> {
-    let mut first_key: HashMap<goose_ir::ColumnKey, usize> = HashMap::with_capacity(schema.len());
+    let mut first_key: HashMap<goose_types::ColumnKey, usize> =
+        HashMap::with_capacity(schema.len());
     let mut seen_names: HashSet<&str> = HashSet::with_capacity(schema.len());
     let mut collisions = HashSet::new();
     for (i, field) in schema.fields.iter().enumerate() {
@@ -846,7 +847,7 @@ fn schema_legacy_key_collisions(schema: &Schema) -> HashSet<usize> {
         } else {
             first_key.insert(key, i);
         }
-        if !field.id.is_some_and(goose_ir::ColumnId::is_bound)
+        if !field.id.is_some_and(goose_types::ColumnId::is_bound)
             && seen_names.contains(field.name.as_str())
         {
             collisions.insert(i);
@@ -872,22 +873,28 @@ fn conjuncts_need_new_key_proof(
 }
 
 fn legacy_key_sets<'a>(
-    cache: &'a mut Option<(HashSet<goose_ir::ColumnKey>, HashSet<goose_ir::ColumnKey>)>,
+    cache: &'a mut Option<(
+        HashSet<goose_types::ColumnKey>,
+        HashSet<goose_types::ColumnKey>,
+    )>,
     columns: &JoinColumns,
-) -> &'a (HashSet<goose_ir::ColumnKey>, HashSet<goose_ir::ColumnKey>) {
+) -> &'a (
+    HashSet<goose_types::ColumnKey>,
+    HashSet<goose_types::ColumnKey>,
+) {
     cache.get_or_insert_with(|| {
         (
             columns
                 .left_schema
                 .fields
                 .iter()
-                .map(goose_ir::Field::key)
+                .map(goose_types::Field::key)
                 .collect(),
             columns
                 .right_schema
                 .fields
                 .iter()
-                .map(goose_ir::Field::key)
+                .map(goose_types::Field::key)
                 .collect(),
         )
     })
@@ -1163,7 +1170,7 @@ pub(super) fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
 /// references always stay above.
 fn split_ordered(
     conjuncts: Vec<Expr>,
-    schema: &goose_ir::Schema,
+    schema: &goose_types::Schema,
     mut movable: impl FnMut(&mut Expr) -> bool,
 ) -> (Vec<Expr>, Vec<Expr>) {
     let (mut push, mut keep) = (Vec::new(), Vec::new());
@@ -1228,7 +1235,7 @@ pub(super) fn rejected_constants<'a>(
 }
 
 fn unnest_arg_is_safe_array(expr: &Expr, schema: &Schema) -> bool {
-    use goose_ir::variant::VariantRef;
+    use goose_variant::VariantRef;
     let safe_literal = |v: &ScalarValue| {
         v.is_null()
             || matches!(v, ScalarValue::Variant(val)
@@ -1460,7 +1467,7 @@ fn partition_filter(
             cursor += size - 1;
             needs_proof |= !matches!(e, Expr::Column { .. });
             coarse |= !is_substitutable_eq_type(&dt);
-            let field = goose_ir::Field::new(placeholders.len().to_string(), dt, true);
+            let field = goose_types::Field::new(placeholders.len().to_string(), dt, true);
             let key = col_ref(&field);
             placeholders.fields.push(field);
             return Transformed::yes(key);
@@ -2205,8 +2212,8 @@ fn push_filter_through(
             let mut existing_on: Option<HashSet<_>> = None;
             let mut existing_filter: Option<HashSet<_>> = None;
             let mut legacy_keys: Option<(
-                HashSet<goose_ir::ColumnKey>,
-                HashSet<goose_ir::ColumnKey>,
+                HashSet<goose_types::ColumnKey>,
+                HashSet<goose_types::ColumnKey>,
             )> = None;
 
             for c in conjuncts {
@@ -2679,8 +2686,8 @@ impl<'a> JoinColumns<'a> {
 
 fn legacy_join_side(
     expr: &Expr,
-    left_keys: &HashSet<goose_ir::ColumnKey>,
-    right_keys: &HashSet<goose_ir::ColumnKey>,
+    left_keys: &HashSet<goose_types::ColumnKey>,
+    right_keys: &HashSet<goose_types::ColumnKey>,
 ) -> JoinSide {
     let mut refs = HashSet::new();
     expr.referenced_column_keys(&mut refs);
@@ -3134,10 +3141,7 @@ fn common_conjuncts(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::ScalarFunc;
-    use goose_ir::Schema;
     use goose_ir::SetOp;
     use goose_ir::TableScanSpec;
     use goose_ir::WindowExpr;
@@ -3147,6 +3151,9 @@ mod tests {
     use goose_ir::col_typed;
     use goose_ir::lit;
     use goose_ir::scalar_fn;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
     use crate::rules::disjunction::TEST_FOLD_EXPR_NODES;
@@ -3174,7 +3181,12 @@ mod tests {
     }
 
     fn missing_x(q: &str) -> Expr {
-        goose_ir::col_with_id(goose_ir::ColumnId(17), Some(q.into()), "x", DataType::Int64)
+        goose_ir::col_with_id(
+            goose_types::ColumnId(17),
+            Some(q.into()),
+            "x",
+            DataType::Int64,
+        )
     }
 
     #[test]
@@ -3221,7 +3233,7 @@ mod tests {
         let LogicalPlan::TableScan(scan) = &mut input else {
             panic!()
         };
-        scan.schema.fields[0].id = Some(goose_ir::ColumnId(17));
+        scan.schema.fields[0].id = Some(goose_types::ColumnId(17));
         scan.projection = Some(vec![1]);
         let plan = filter(input, missing_x("r").eq(lit(1i64)));
         assert_eq!(
@@ -3250,7 +3262,7 @@ mod tests {
     #[test]
     fn plain_partition_key_mismatch_requires_one_child_proof() {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
-        let missing = goose_ir::col_with_id(goose_ir::ColumnId(17), None, "k", DataType::Int64);
+        let missing = goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64);
         let predicate = col("k").eq(lit(1i64));
         for (key, safe, expected, calls) in [
             (col("k"), false, true, 0),
@@ -3295,7 +3307,7 @@ mod tests {
             Field::new("k", DataType::Int64, false),
             Field::new("v", DataType::Variant, false),
         ]);
-        let missing = goose_ir::col_with_id(goose_ir::ColumnId(17), None, "k", DataType::Int64);
+        let missing = goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64);
         for (key, arg, push) in [
             (col_ref(schema.field(0)), col_ref(schema.field(1)), true),
             (missing.clone(), col_ref(schema.field(1)), false),
@@ -3332,7 +3344,7 @@ mod tests {
         };
         let left = values(&["k", "m"]);
         let right = values(&["j"]);
-        let result = Field::new("m", DataType::Boolean, true).with_id(goose_ir::ColumnId(17));
+        let result = Field::new("m", DataType::Boolean, true).with_id(goose_types::ColumnId(17));
         let mut output = left.schema();
         output.fields.push(result.clone());
         for kind in [JoinType::LeftMark, JoinType::LeftMarkIn, JoinType::Single] {
@@ -3388,7 +3400,7 @@ mod tests {
                 .map(|q| Field::new("x", DataType::Int64, false).with_qualifier(q))
                 .to_vec(),
         );
-        let id = goose_ir::ColumnId(17);
+        let id = goose_types::ColumnId(17);
         let x = |q: &str| goose_ir::col_with_id(id, Some(q.into()), "x", DataType::Int64);
         let mut rows = vec![vec![x("l")]; 256];
         rows.push(vec![x("r")]);
@@ -3779,7 +3791,7 @@ mod tests {
             values(&["k", "a"], 0, 8),
             vec![col("a").alias("k"), col("k").alias("original")],
         );
-        let k = goose_ir::col_with_id(goose_ir::ColumnId(17), None, "k", DataType::Int64);
+        let k = goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64);
         let expand = LogicalPlan::Expand {
             input: Box::new(values(&["a", "b"], 1, 2)),
             projections: vec![
@@ -3845,7 +3857,7 @@ mod tests {
     fn outer_unnest_requires_array_or_null() {
         let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
         let variant = |v| lit(ScalarValue::Variant(v));
-        use goose_ir::variant::VariantValue;
+        use goose_variant::VariantValue;
         assert!(!unnest_arg_is_safe_array(
             &variant(VariantValue::int(1)),
             &schema
@@ -3873,7 +3885,7 @@ mod tests {
         let right_schema = Schema::new(vec![
             Field::new("x", DataType::Utf8, true)
                 .with_qualifier("r")
-                .with_id(goose_ir::ColumnId(1)),
+                .with_id(goose_types::ColumnId(1)),
         ]);
         let l_scan = LogicalPlan::TableScan(TableScanSpec::new("l", left_schema));
         let r_scan = LogicalPlan::TableScan(TableScanSpec::new("r", right_schema));
@@ -3960,12 +3972,12 @@ mod tests {
             Field::new("x", DataType::Int64, true).with_qualifier("l"),
             Field::new("y", DataType::Int64, true)
                 .with_qualifier("l")
-                .with_id(goose_ir::ColumnId(1)),
+                .with_id(goose_types::ColumnId(1)),
         ]);
         let mix_right = Schema::new(vec![
             Field::new("x", DataType::Int64, true)
                 .with_qualifier("r")
-                .with_id(goose_ir::ColumnId(2)),
+                .with_id(goose_types::ColumnId(2)),
         ]);
         let mix_l = LogicalPlan::TableScan(TableScanSpec::new("l", mix_left));
         let mix_r = LogicalPlan::TableScan(TableScanSpec::new("r", mix_right));
@@ -3998,12 +4010,12 @@ mod tests {
             Field::new("s", DataType::Utf8, true).with_qualifier("l"),
             Field::new("y", DataType::Int64, true)
                 .with_qualifier("l")
-                .with_id(goose_ir::ColumnId(1)),
+                .with_id(goose_types::ColumnId(1)),
         ]);
         let fallible_or_right = Schema::new(vec![
             Field::new("x", DataType::Int64, true)
                 .with_qualifier("r")
-                .with_id(goose_ir::ColumnId(2)),
+                .with_id(goose_types::ColumnId(2)),
         ]);
         let full_outer_l = LogicalPlan::TableScan(TableScanSpec::new("l", fallible_or_left));
         let full_outer_r = LogicalPlan::TableScan(TableScanSpec::new("r", fallible_or_right));
@@ -4049,10 +4061,10 @@ mod tests {
             Schema::new(vec![
                 Field::new("s", DataType::Utf8, true)
                     .with_qualifier("l")
-                    .with_id(goose_ir::ColumnId(0)),
+                    .with_id(goose_types::ColumnId(0)),
                 Field::new("y", DataType::Int64, true)
                     .with_qualifier("l")
-                    .with_id(goose_ir::ColumnId(1)),
+                    .with_id(goose_types::ColumnId(1)),
             ]),
         ));
         let barrier_r = LogicalPlan::TableScan(TableScanSpec::new(
@@ -4060,7 +4072,7 @@ mod tests {
             Schema::new(vec![
                 Field::new("x", DataType::Int64, true)
                     .with_qualifier("r")
-                    .with_id(goose_ir::ColumnId(2)),
+                    .with_id(goose_types::ColumnId(2)),
             ]),
         ));
         let barrier_pred = Expr::Cast {
@@ -4589,7 +4601,7 @@ mod tests {
     #[test]
     fn factoring_does_not_replace_a_missing_id_with_an_exact_key() {
         let schema = scan("t", &["k", "n"]).schema();
-        let missing = goose_ir::col_with_id(goose_ir::ColumnId(17), None, "k", DataType::Int64);
+        let missing = goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64);
         let left = missing.eq(lit(1i64)).and(col("n").gt(lit(0i64)));
         let right = col("k").eq(lit(1i64)).and(col("n").lt(lit(0i64)));
         for predicate in [left.clone().or(right.clone()), right.or(left)] {
@@ -5681,7 +5693,7 @@ mod tests {
             schema: Schema::new(vec![
                 Field::new("x", DataType::Int64, false)
                     .with_qualifier("l")
-                    .with_id(goose_ir::ColumnId(17)),
+                    .with_id(goose_types::ColumnId(17)),
                 Field::new("x", DataType::Int64, true).with_qualifier("r"),
             ]),
         };
@@ -5745,7 +5757,7 @@ mod tests {
             schema: Schema::new(vec![
                 Field::new("x", DataType::Boolean, false)
                     .with_qualifier("l")
-                    .with_id(goose_ir::ColumnId(17)),
+                    .with_id(goose_types::ColumnId(17)),
                 Field::new("x", DataType::Boolean, false).with_qualifier("r"),
             ]),
         };
@@ -5785,7 +5797,7 @@ mod tests {
             schema: Schema::new(vec![
                 Field::new("x", DataType::Boolean, false)
                     .with_qualifier("l")
-                    .with_id(goose_ir::ColumnId(17)),
+                    .with_id(goose_types::ColumnId(17)),
                 Field::new("x", DataType::Boolean, false).with_qualifier("r"),
             ]),
         };
@@ -5831,7 +5843,7 @@ mod tests {
             schema: Schema::new(vec![
                 Field::new("x", DataType::Int64, false)
                     .with_qualifier("l")
-                    .with_id(goose_ir::ColumnId(17)),
+                    .with_id(goose_types::ColumnId(17)),
                 Field::new("x", DataType::Int64, false).with_qualifier("r"),
             ]),
         };

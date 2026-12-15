@@ -180,7 +180,7 @@ fn uring_discard_and_drop_are_cancellation_safe() {
 fn uring_speculative_prefetch_never_deadlocks_under_single_device_slot() {
     use std::io::Write;
 
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let io = std::sync::Arc::new(crate::IoGlobalContext::default().with_local_io_concurrency(1));
     host.set_extension(io);
     let _host = host.enter();
@@ -304,7 +304,7 @@ fn uring_speculative_respects_tight_budget_without_submitting() {
 fn uring_demand_multi_span_never_deadlocks_under_single_device_slot() {
     use std::io::Write;
 
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let io = std::sync::Arc::new(crate::IoGlobalContext::default().with_local_io_concurrency(1));
     host.set_extension(io);
     let _host = host.enter();
@@ -353,7 +353,7 @@ fn uring_demand_multi_span_never_deadlocks_under_single_device_slot() {
 fn uring_overlapping_lookahead_and_demand_never_deadlocks_under_tight_device_slots() {
     use std::io::Write;
 
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let io = std::sync::Arc::new(crate::IoGlobalContext::default().with_local_io_concurrency(2));
     host.set_extension(io);
     let _host = host.enter();
@@ -420,7 +420,7 @@ fn uring_overlapping_lookahead_and_demand_never_deadlocks_under_tight_device_slo
 fn uring_lookahead_plus_budget_deferred_demand_never_deadlocks_under_single_slot() {
     use std::io::Write;
 
-    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let host = goose_common::GlobalContext::builder_from_host().build();
     let io = std::sync::Arc::new(crate::IoGlobalContext::default().with_local_io_concurrency(1));
     host.set_extension(io);
     let _host = host.enter();
@@ -488,7 +488,7 @@ fn uring_lookahead_plus_direct_pread_never_deadlocks_under_concurrency_1_and_2()
     tmp.flush().unwrap();
 
     for concurrency in [1usize, 2usize] {
-        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let host = goose_common::GlobalContext::builder_from_host().build();
         let io = std::sync::Arc::new(
             crate::IoGlobalContext::default().with_local_io_concurrency(concurrency),
         );

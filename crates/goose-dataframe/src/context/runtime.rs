@@ -20,6 +20,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_io::GooseDb;
 use goose_io::IcebergTableSource;
 use goose_io::IoError;
@@ -36,10 +37,9 @@ use goose_io::secrets::SecretRegistry;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_sql::ContextStatement;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::TableSource;
 pub use v2::workspace_limits;
 
@@ -54,7 +54,7 @@ pub struct RuntimeContext {
     database: Option<String>,
     namespace: Option<String>,
     settings: BTreeMap<String, String>,
-    stage_mode: Option<goose_ir::StageExecutionMode>,
+    stage_mode: Option<goose_common::StageExecutionMode>,
     workspace: WorkspaceSpec,
     v2: Option<Arc<v2::BoundWorkspace>>,
 }

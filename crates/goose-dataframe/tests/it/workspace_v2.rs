@@ -20,6 +20,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
+use goose_common::ErrorCode;
+use goose_common::GlobalContext;
 use goose_dataframe::Database;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
@@ -28,10 +30,8 @@ use goose_io::workspace_v2::TrustPosture::*;
 use goose_io::workspace_v2::WorkspaceFormat;
 use goose_io::workspace_v2::WorkspaceSpec;
 use goose_io::workspace_v2::parse_str;
-use goose_ir::ErrorCode;
-use goose_ir::GlobalContext;
-use goose_ir::ScalarValue;
 use goose_sql::SchemaProvider;
+use goose_value::ScalarValue;
 use goose_vector::ScanByteBudget;
 
 fn spec(src: &str) -> WorkspaceSpec {
@@ -431,7 +431,7 @@ tables:
     assert_eq!(ctx.runtime_context().settings(), runtime.settings());
     assert_eq!(
         ctx.config().stage_execution_mode,
-        goose_ir::StageExecutionMode::Batch
+        goose_common::StageExecutionMode::Batch
     );
     assert_eq!(
         ctx.workspace_digest(),
@@ -1666,7 +1666,7 @@ fn discovery_scan_intersects_and_shares_host_and_ambient_read_admission() {
             );
             let gate = active.read_limiters("")[1].clone().unwrap();
             let _permit = gate
-                .try_acquire(&goose_ir::TenantTag::default(), 1)
+                .try_acquire(&goose_common::TenantTag::default(), 1)
                 .unwrap();
             assert_eq!(shared.available(), 0);
             seen.fetch_add(n, Ordering::Relaxed);

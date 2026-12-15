@@ -15,13 +15,13 @@
 use std::collections::HashMap;
 
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::map_plan_children;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::direct_slot;
+use goose_types::Schema;
 
 use super::bindings::map_columns;
 use super::bindings::slot;
@@ -34,7 +34,7 @@ impl OptimizerRule for LimitPushdown {
         "LimitPushdown"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         let res = push_in_scope(plan, &CteScope::new())?;
         Ok((res.data, res.transformed))
     }
@@ -46,7 +46,7 @@ type CteScope = HashMap<u64, LogicalProperties>;
 fn push_in_scope(
     mut plan: LogicalPlan,
     scope: &CteScope,
-) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+) -> Result<Transformed<LogicalPlan>, goose_common::IrError> {
     if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
         let mut scoped = scope.clone();
         let mut changed = false;
@@ -275,12 +275,12 @@ fn bound_branches(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::TableScanSpec;
     use goose_ir::cast;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
 

@@ -236,7 +236,7 @@ impl FdPool {
 fn default_fd_pool_capacity() -> usize {
     // Reserve at least 3/4 of RLIMIT_NOFILE for io_uring rings, spill files,
     // shuffle sockets, and stdio.
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .open_file_limit()
         .map_or(128, |limit| (limit / 4).clamp(8, 512))
 }
@@ -729,7 +729,7 @@ impl PreadFile {
         if dst.is_empty() {
             return Ok(());
         }
-        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
+        let _io = goose_common::task_path::wait_if_running(goose_common::task_path::Wait::ScanIo);
         let _permit = self.inner.device.acquire(dst.len())?;
         let file = self.buffered_handle().map_err(|e| {
             if let Some(cause) = e.get_ref().and_then(|e| e.downcast_ref::<IoError>()) {
@@ -806,7 +806,7 @@ impl Read for PreadStream {
             return Ok(0);
         }
         let max_len = (self.end - self.pos).min(buf.len() as u64) as usize;
-        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
+        let _io = goose_common::task_path::wait_if_running(goose_common::task_path::Wait::ScanIo);
         let _permit = self
             .device
             .acquire(max_len)
@@ -870,7 +870,7 @@ impl ChunkReader for PreadFile {
         if length == 0 {
             return Ok(Bytes::new());
         }
-        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
+        let _io = goose_common::task_path::wait_if_running(goose_common::task_path::Wait::ScanIo);
         let _permit = self
             .inner
             .device
@@ -907,7 +907,7 @@ mod tests {
     use std::io::{self};
     use std::sync::Arc;
 
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
     use parquet::file::reader::ChunkReader;
 
     use super::FdPool;

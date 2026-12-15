@@ -15,15 +15,15 @@
 use std::fmt;
 
 use exn::Exn;
+use goose_common::ErrorCode;
+use goose_common::ErrorContext;
+use goose_common::ErrorFrame;
+use goose_common::ErrorReport;
+use goose_common::IrError;
 use goose_dataframe::DataFrameError;
 use goose_exec::DistributedError;
 use goose_exec::ExecError;
 use goose_io::IoError;
-use goose_ir::ErrorCode;
-use goose_ir::ErrorContext;
-use goose_ir::ErrorFrame;
-use goose_ir::ErrorReport;
-use goose_ir::IrError;
 use goose_sql::SqlError;
 use goose_vector::report_from_exn_frame;
 

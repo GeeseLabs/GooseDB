@@ -23,20 +23,20 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
+use goose_common::GlobalContext;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlanner;
 use goose_ir::BinaryOp;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::GlobalContext;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
 use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_optimizer::Optimizer;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_value::ScalarValue;
 
 const RULES: [&str; 18] = [
     "SubqueryDecorrelation",

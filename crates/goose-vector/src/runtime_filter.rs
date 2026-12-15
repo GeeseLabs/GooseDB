@@ -26,13 +26,13 @@ pub use exact_bitset::CompressedBitsetPlan;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
 pub use exact_bitset::ExactBitset;
 pub use exact_bitset::exact_bitset_allowed_with_budget;
-use goose_ir::DataType;
+use goose_common::hash::hash_bytes;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::col;
-use goose_ir::hash::hash_bytes;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use crate::Bitmap;
 use crate::FlatVector;
@@ -341,7 +341,7 @@ impl RuntimeFilter {
     /// Narrow exchange summaries encode exact offsets. Bloom summaries, explicit or
     /// wider than their ring, store a fixed-size blocked Bloom in the same words,
     /// shared across scan readers.
-    pub fn from_exchange_keys(field: &goose_ir::Field, set: &goose_ir::ScanKeySet) -> Self {
+    pub fn from_exchange_keys(field: &goose_types::Field, set: &goose_ir::ScanKeySet) -> Self {
         let span = set.max.abs_diff(set.base);
         let capacity = set.words.len() as u64 * 64;
         let is_bloom = set.is_bloom || span >= capacity;

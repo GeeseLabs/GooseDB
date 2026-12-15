@@ -15,9 +15,9 @@
 use std::fmt;
 
 use exn::Exn;
+use goose_common::ErrorCode;
+use goose_common::IrError;
 use goose_function::FunctionError;
-use goose_ir::ErrorCode;
-use goose_ir::IrError;
 
 /// Structured SQL parsing and binding error carrying a typed `ErrorCode`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct SqlError {
     pub message: String,
     pub diagnostic: Option<goose_ir::TypeDiagnostic>,
     /// Types of the primary and related expressions in a conflict.
-    pub conflicting_types: Option<Box<[goose_ir::DataType; 2]>>,
+    pub conflicting_types: Option<Box<[goose_types::DataType; 2]>>,
     /// Half-open byte range in the submitted UTF-8 SQL.
     pub span: Option<crate::SourceSpan>,
     pub related_span: Option<crate::SourceSpan>,

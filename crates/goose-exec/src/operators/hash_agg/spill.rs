@@ -27,10 +27,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use fastant::Instant;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_common::ErrorCode;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
@@ -57,7 +57,7 @@ use crate::spill_buffer::spill_working_bytes;
 /// Maximum recursive re-partitioning depth when a single skewed partition overflows memory.
 const MAX_SPILL_DEPTH: u8 = 6;
 
-use goose_ir::hash::hash_u64;
+use goose_common::hash::hash_u64;
 
 #[inline]
 pub(super) fn check_cancelled(
@@ -865,7 +865,7 @@ impl DistinctAggregation<'_> {
     fn finish_group(
         &self,
         raw: &BatchStream,
-        key: &[goose_ir::ScalarValue],
+        key: &[goose_value::ScalarValue],
     ) -> exn::Result<RowVector, ExecError> {
         use crate::operators::distinct::SetOperation;
         let mut columns = key
@@ -910,7 +910,9 @@ impl DistinctAggregation<'_> {
                         types
                             .into_iter()
                             .enumerate()
-                            .map(|(i, dt)| goose_ir::Field::new(format!("__distinct{i}"), dt, true))
+                            .map(|(i, dt)| {
+                                goose_types::Field::new(format!("__distinct{i}"), dt, true)
+                            })
                             .collect(),
                     ))
                 };
@@ -1038,7 +1040,7 @@ impl DistinctAggregation<'_> {
         let [sort] = &*spec.order_by else {
             exn::bail!(ExecError::invalid_sql("Expected a single WITHIN GROUP key"));
         };
-        let field = goose_ir::Field::new("value", spec.input_type.clone(), false);
+        let field = goose_types::Field::new("value", spec.input_type.clone(), false);
         let order = Arc::new(vec![goose_ir::SortExpr::new(
             goose_ir::col_ref(&field),
             sort.asc,
@@ -1225,9 +1227,9 @@ fn float_from_key(key: u64) -> f64 {
 mod tests {
     use goose_ir::AggFunc;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
     use goose_ir::col;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;

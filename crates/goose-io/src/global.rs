@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
 use fastant::Instant;
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use reqwest::Client;
@@ -206,7 +206,7 @@ impl IoGlobalContext {
         crate::io_scheduler::acquire_transfer(
             &self.weighted_io,
             &self.io_semaphore,
-            &goose_ir::TenantTag::current(),
+            &goose_common::TenantTag::current(),
             bytes,
             crate::object_store::io_deadline(),
         )
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn io_bridge_restores_tenant_after_each_poll() {
-        use goose_ir::TenantTag;
+        use goose_common::TenantTag;
         let tag = TenantTag::new("io/scope", 750).unwrap();
         let outer = TenantTag::current();
         let future = {

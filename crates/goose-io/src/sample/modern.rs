@@ -14,9 +14,9 @@
 
 use std::ops::Range;
 
-use goose_ir::DataType;
-use goose_ir::IrError;
-use goose_ir::VariantBuilder;
+use goose_common::IrError;
+use goose_types::DataType;
+use goose_variant::VariantBuilder;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::FlatVector;
@@ -526,7 +526,7 @@ mod tests {
     use std::collections::HashMap;
     use std::collections::HashSet;
 
-    use goose_ir::ScalarValue;
+    use goose_value::ScalarValue;
     use goose_vector::IoMorsel;
     use goose_vector::TableSource;
 

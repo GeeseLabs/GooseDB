@@ -20,13 +20,13 @@ use goose_exec::ExecutionMode;
 use goose_io::IcebergTableWriter;
 use goose_io::ParquetTableSource;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_test_utils::fixtures::collect_formatted;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 fn hive(root: &std::path::Path, text: bool) -> Arc<ParquetTableSource> {
     let schema = Schema::new(vec![

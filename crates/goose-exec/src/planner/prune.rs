@@ -60,8 +60,8 @@ fn merge_column_project(input: &mut Box<PhysicalPlan>, exprs: &mut Vec<Expr>) {
 }
 
 fn qualifier_compatible(
-    src: &goose_ir::Field,
-    dst: &goose_ir::Field,
+    src: &goose_types::Field,
+    dst: &goose_types::Field,
     output: &Schema,
     idx: usize,
 ) -> bool {

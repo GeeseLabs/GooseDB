@@ -24,8 +24,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fastant::Instant;
-use goose_ir::ErrorCode;
-use goose_ir::GlobalContext;
+use goose_common::ErrorCode;
+use goose_common::GlobalContext;
 use goose_vector::QueryDeadline;
 use parking_lot::Mutex;
 
@@ -649,7 +649,7 @@ impl<'a> StageRoster<'a> {
                     error: response
                         .as_ref()
                         .err()
-                        .map(|e| goose_ir::error::truncate_utf8(&e.message, 2048)),
+                        .map(|e| goose_common::error::truncate_utf8(&e.message, 2048)),
                     failed_at_ms,
                     scanned_splits,
                     output_chunks,
@@ -771,7 +771,7 @@ mod tests {
             let error = DistributedError::transport(format!(
                 "OpenDAL write shuffle segment failed for 's3://b/seg': HTTP 500 rejected at {time}"
             ))
-            .with_context(goose_ir::ErrorContext {
+            .with_context(goose_common::ErrorContext {
                 worker_id: Some("writer".into()),
                 ..Default::default()
             });
@@ -924,12 +924,12 @@ mod tests {
     fn root_pair() -> crate::planner::PhysicalPlan {
         crate::planner::PhysicalPlan::Exchange {
             input: Box::new(crate::planner::PhysicalPlan::Values {
-                schema: goose_ir::Schema::new(vec![goose_ir::Field::new(
+                schema: goose_types::Schema::new(vec![goose_types::Field::new(
                     "x",
-                    goose_ir::DataType::Int64,
+                    goose_types::DataType::Int64,
                     false,
                 )]),
-                rows: vec![vec![goose_ir::ScalarValue::Int64(17)]],
+                rows: vec![vec![goose_value::ScalarValue::Int64(17)]],
             }),
             partitioning: goose_ir::Partitioning::Single,
         }
@@ -983,9 +983,9 @@ mod tests {
         let calls = Arc::new(AtomicUsize::default());
         let count = calls.clone();
         let output: crate::engine::RootOutput = Arc::new(move |batch| {
-            assert_eq!(batch.get_row(0), vec![goose_ir::ScalarValue::Int64(17)]);
+            assert_eq!(batch.get_row(0), vec![goose_value::ScalarValue::Int64(17)]);
             count.fetch_add(1, Ordering::Relaxed);
-            Err(crate::ExecError::new(goose_ir::ErrorCode::Transport, "output failed").into())
+            Err(crate::ExecError::new(goose_common::ErrorCode::Transport, "output failed").into())
         });
         for plan in [root_pair(), interior_pair()] {
             let before = calls.load(Ordering::Relaxed);
@@ -1003,7 +1003,7 @@ mod tests {
                     Some(&output),
                 )
                 .unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::Transport);
+            assert_eq!(err.code, goose_common::ErrorCode::Transport);
             assert_eq!(calls.load(Ordering::Relaxed), before + 1);
         }
     }
@@ -1037,7 +1037,7 @@ mod tests {
                         budget.charge(7).unwrap();
                         lost.store(true, Ordering::Release);
                         WireMessage::Error {
-                            code: goose_ir::ErrorCode::Transport,
+                            code: goose_common::ErrorCode::Transport,
                             message: "producer lost".into(),
                             report: None,
                         }
@@ -1086,7 +1086,7 @@ mod tests {
                 Some(membership),
             )
             .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::TableNotFound);
+        assert_eq!(error.code, goose_common::ErrorCode::TableNotFound);
         assert!(
             !lost.load(Ordering::Acquire),
             "preflight must precede seat reservations"
@@ -1111,7 +1111,10 @@ mod tests {
                 budget.distributed_execution_id().unwrap()
             );
             assert_eq!(rows.iter().map(|b| b.num_rows).sum::<usize>(), 1);
-            assert_eq!(rows[0].get_row(0), vec![goose_ir::ScalarValue::Int64(17)]);
+            assert_eq!(
+                rows[0].get_row(0),
+                vec![goose_value::ScalarValue::Int64(17)]
+            );
             assert_eq!(budget.charged_bytes(), Some(3));
         }
         shutdown.store(true, Ordering::Release);
@@ -1184,7 +1187,10 @@ mod tests {
         assert_ne!(budget.distributed_execution_id(), Some(*old_job));
         assert_eq!(budget.charged_bytes(), Some(3));
         assert_eq!(rows.iter().map(|b| b.num_rows).sum::<usize>(), 1);
-        assert_eq!(rows[0].get_row(0), vec![goose_ir::ScalarValue::Int64(17)]);
+        assert_eq!(
+            rows[0].get_row(0),
+            vec![goose_value::ScalarValue::Int64(17)]
+        );
         for worker in &workers {
             assert_eq!(worker.active_tasks(), 0);
         }
@@ -1196,7 +1202,7 @@ mod tests {
 
         use crate::planner::PhysicalPlan;
 
-        let host = goose_ir::GlobalContext::builder_from_host()
+        let host = goose_common::GlobalContext::builder_from_host()
             .cgroup_memory_limit_bytes(Some(1 << 30))
             .build();
         let _host = host.enter();
@@ -1295,7 +1301,10 @@ mod tests {
             (2, 2, 0)
         );
         assert_eq!(rows.iter().map(|b| b.num_rows).sum::<usize>(), 1);
-        assert_eq!(rows[0].get_row(0), vec![goose_ir::ScalarValue::Int64(17)]);
+        assert_eq!(
+            rows[0].get_row(0),
+            vec![goose_value::ScalarValue::Int64(17)]
+        );
     }
 
     #[test]
@@ -1333,7 +1342,8 @@ mod tests {
     fn worker_read_error_does_not_overwrite_prior_exchange_write_error() {
         let with_worker = |msg: &str| {
             let mut err = super::DistributedError::transport(msg);
-            let mut report = goose_ir::ErrorReport::new(goose_ir::ErrorCode::Transport, msg);
+            let mut report =
+                goose_common::ErrorReport::new(goose_common::ErrorCode::Transport, msg);
             report.context.worker_id = Some("worker-1".into());
             err.report = Some(Box::new(report));
             err

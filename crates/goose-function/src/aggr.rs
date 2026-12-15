@@ -15,10 +15,10 @@
 //! Aggregate and window function descriptors registered in [`FuncRegistry`](crate::FuncRegistry).
 
 use goose_ir::AggFunc;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
 use goose_ir::WindowFunc;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 use crate::error::FunctionError;
 

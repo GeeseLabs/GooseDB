@@ -837,7 +837,7 @@ fn coerce_join_keys(
         if matches!(common, DataType::Decimal(..)) {
             // Keep each operand's native scale. Align the scalar representation of integers with
             // the normalized decimal keys used by mark and scalar joins.
-            let exact = |e: &Expr, t: &DataType| match goose_ir::decimal::parts(t) {
+            let exact = |e: &Expr, t: &DataType| match goose_types::decimal::parts(t) {
                 Some((p, s)) if t.is_integer() => {
                     goose_ir::cast(e.clone(), DataType::Decimal(p, s))
                 }

@@ -180,8 +180,8 @@ fn pending_requests_age_across_tenant_weights() {
         )
         .unwrap();
     let pool = &guard.pool;
-    let a = goose_ir::TenantTag::new("bulk", 100).unwrap();
-    let b = goose_ir::TenantTag::new("priority", 300).unwrap();
+    let a = goose_common::TenantTag::new("bulk", 100).unwrap();
+    let b = goose_common::TenantTag::new("priority", 300).unwrap();
     let mut state = pool.state.lock();
     let now = Instant::now();
     for (id, tag, bytes) in [
@@ -356,10 +356,10 @@ fn auto_warm_routing_prices_barriers_at_the_admitted_capacity() {
             None
         }
     }
-    let field = goose_ir::Field::new("v", goose_ir::DataType::Int64, false);
+    let field = goose_types::Field::new("v", goose_types::DataType::Int64, false);
     let scan = LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
         "t",
-        goose_ir::Schema::new(vec![field.clone()]),
+        goose_types::Schema::new(vec![field.clone()]),
     ));
     let sorted = LogicalPlan::Sort {
         input: Box::new(scan.clone()),
@@ -417,9 +417,9 @@ fn optional_fanout_prices_sql_join_spellings_equally() {
     ] {
         ctx.register_memory(
             name,
-            goose_ir::Schema::new(
+            goose_types::Schema::new(
                 cols.iter()
-                    .map(|k| goose_ir::Field::new(*k, goose_ir::DataType::Int64, false))
+                    .map(|k| goose_types::Field::new(*k, goose_types::DataType::Int64, false))
                     .collect(),
             ),
             vec![],
@@ -472,8 +472,8 @@ fn spare_slot_is_available_when_lower_runtime_lease_already_holds_worker() {
         .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
         .unwrap();
     register(&cluster, "w1", "addr1");
-    let heavy = goose_ir::TenantTag::new("heavy", 300).unwrap();
-    let light = goose_ir::TenantTag::new("light", 100).unwrap();
+    let heavy = goose_common::TenantTag::new("heavy", 300).unwrap();
+    let light = goose_common::TenantTag::new("light", 100).unwrap();
     {
         let _tag = light.enter();
         // Historical service puts light ahead of heavy on the fair clock.

@@ -20,8 +20,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_ir::AggFunc;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 
 use super::AggSlot;
@@ -569,8 +569,8 @@ impl TypedAccCol {
 #[cfg(test)]
 mod tests {
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
 

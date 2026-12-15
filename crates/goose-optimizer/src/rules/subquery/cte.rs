@@ -15,14 +15,14 @@
 //! Attach correlated WITH definitions to their binding domain before lifting them.
 use std::collections::HashMap;
 
+use goose_common::IrError;
 use goose_ir::Expr;
-use goose_ir::IrError;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 use goose_ir::transform_plan_up;
+use goose_types::Schema;
 
 use super::Rewrite;
 use super::dependent::DependentJoin;

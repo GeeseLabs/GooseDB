@@ -17,11 +17,11 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -285,7 +285,7 @@ impl IcebergDataFormat {
 /// format named in `options.format_options["write.format.default"]` or `fallback_format`.
 pub(super) fn validate_iceberg_write_options(
     options: &SinkOptions,
-    schema: &goose_ir::Schema,
+    schema: &goose_types::Schema,
     fallback_format: Option<IcebergDataFormat>,
 ) -> exn::Result<(), IoError> {
     let format = match options.format_options.get(WRITE_FORMAT_DEFAULT) {
@@ -683,7 +683,7 @@ pub(super) fn remote_metadata_names(
         let prefix = prefix.to_owned();
         match crate::run_io(async move { store.list_entries(&prefix, false).await }) {
             Ok(entries) => entries,
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
+            Err(e) if e.code == goose_common::ErrorCode::TableNotFound => Vec::new(),
             Err(e) => return Err(e),
         }
     };
@@ -755,7 +755,7 @@ pub fn find_latest_metadata_location_in_store(
         let uri = uri.to_owned();
         match crate::run_io(async move { store.read_all(&uri).await }) {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Ok(None),
+            Err(e) if e.code == goose_common::ErrorCode::TableNotFound => Ok(None),
             Err(e) => Err(e),
         }
     };
@@ -851,7 +851,7 @@ pub fn iceberg_type_to_ir(t: &serde_json::Value) -> exn::Result<DataType, IoErro
             let (p, s) = d[8..d.len() - 1]
                 .split_once(',')
                 .ok_or_else(|| IoError::data_corruption("Invalid Iceberg decimal"))?;
-            goose_ir::decimal::decimal_type(
+            goose_types::decimal::decimal_type(
                 p.trim()
                     .parse()
                     .map_err(|_| IoError::data_corruption("Invalid precision"))?,
@@ -926,7 +926,7 @@ pub fn parse_iceberg_default_value(
                 IoError::data_corruption("Expected Iceberg binary default string")
             })?;
             Ok(ScalarValue::Binary(
-                goose_ir::types::decode_hex(text).map_err(IoError::from)?,
+                goose_value::decode_hex(text).map_err(IoError::from)?,
             ))
         }
         DataType::Int8
@@ -959,7 +959,7 @@ pub fn parse_iceberg_default_value(
                     "Invalid Iceberg float default {val}"
                 )))
             }),
-        DataType::Decimal(p, s) => goose_ir::decimal::parse(
+        DataType::Decimal(p, s) => goose_value::decimal::parse(
             val.as_str()
                 .ok_or_else(|| IoError::data_corruption("Expected decimal string"))?,
             *p,
@@ -1057,7 +1057,7 @@ pub fn path_to_file_uri(path: &Path) -> exn::Result<String, IoError> {
 }
 
 fn canonicalize_best_effort(path: &Path) -> exn::Result<PathBuf, IoError> {
-    let abs = goose_ir::GlobalContext::current()
+    let abs = goose_common::GlobalContext::current()
         .absolute_path(path)
         .map_err(|e| crate::local_access_error(path, e))?;
     if let Ok(canon) = abs.canonicalize() {

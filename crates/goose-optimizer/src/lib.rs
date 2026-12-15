@@ -23,7 +23,7 @@ mod test_utils;
 
 use std::fmt::Write;
 
-use goose_ir::IrError;
+use goose_common::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 pub use rules::join_reorder::JoinTrace;

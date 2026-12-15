@@ -460,7 +460,8 @@ pub fn remove_orphan_files_location(
         let st = Arc::clone(store);
         match crate::run_io(async move { st.list_entries(&sub_uri, true).await }) {
             Ok(entries) => all_entries.extend(entries),
-            Err(error) if sub == "data" && error.code == goose_ir::ErrorCode::TableNotFound => {}
+            Err(error) if sub == "data" && error.code == goose_common::ErrorCode::TableNotFound => {
+            }
             Err(error) => return Err(error),
         }
     }

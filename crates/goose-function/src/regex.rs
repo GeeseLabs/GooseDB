@@ -16,9 +16,9 @@
 
 use std::sync::Arc;
 
-use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
@@ -434,7 +434,7 @@ impl<'a> Programs<'a> {
         let program = loop {
             match Program::dynamic(pattern, flags, self.replacement) {
                 Err(err)
-                    if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                    if err.code == goose_common::ErrorCode::MemoryLimitExceeded
                         && !self.entries.is_empty() =>
                 {
                     self.entries.remove(0);
@@ -710,7 +710,7 @@ pub(crate) fn eval_regex(
                 .and_then(|text| out.try_append_str(text).map_err(FunctionError::from_vector));
             match result {
                 Err(err)
-                    if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                    if err.code == goose_common::ErrorCode::MemoryLimitExceeded
                         && programs.entries.len() > 1 =>
                 {
                     // Failed admission hasn't appended a view. Keep the active

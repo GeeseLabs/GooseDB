@@ -37,12 +37,12 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goose_ir::runtime::EntropyDomain;
-use goose_ir::runtime::EventKind;
-use goose_ir::runtime::FailureKind;
-use goose_ir::runtime::SimEvent;
-use goose_ir::runtime::SimFailure;
-use goose_ir::runtime::SimRuntime;
+use goose_common::runtime::EntropyDomain;
+use goose_common::runtime::EventKind;
+use goose_common::runtime::FailureKind;
+use goose_common::runtime::SimEvent;
+use goose_common::runtime::SimFailure;
+use goose_common::runtime::SimRuntime;
 
 use super::DriverBlock;
 use super::DriverTicket;
@@ -175,7 +175,7 @@ fn recheck_at(runtime: &SimRuntime, block: &DriverBlock) -> Option<u64> {
 /// Restores the scope's tenant accounting when the scope ends or unwinds.
 struct ActiveTenant<'a> {
     shared: &'a PoolState,
-    tenant: &'a goose_ir::TenantTag,
+    tenant: &'a goose_common::TenantTag,
 }
 
 impl Drop for ActiveTenant<'_> {
@@ -199,7 +199,7 @@ pub(super) fn scope_quanta<S, Init, Step>(
     Step: Fn(usize, S, &QuantumBudget<'_>) -> QuantumStep<S> + Sync,
 {
     let shared = &pool.state;
-    let tenant = goose_ir::TenantTag::current();
+    let tenant = goose_common::TenantTag::current();
     {
         let mut queue = shared.queue.lock();
         queue.clock.activate(&tenant);
@@ -211,9 +211,9 @@ pub(super) fn scope_quanta<S, Init, Step>(
         shared,
         tenant: &tenant,
     };
-    let path = goose_ir::task_path::Fork::detach(num_drivers);
+    let path = goose_common::task_path::Fork::detach(num_drivers);
     let branch = path.branch();
-    let pipeline = goose_ir::timeline::pipeline_id();
+    let pipeline = goose_common::timeline::pipeline_id();
     let scope = runtime.next_sequence(EntropyDomain::Scheduler);
     let tag = |driver: usize| (scope << 16) | driver as u64;
 

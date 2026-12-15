@@ -470,7 +470,7 @@ fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
         pages: vec![page(3_000, 2_000)],
     };
     let err = oversized.encode().unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::Internal);
+    assert_eq!(err.code, goose_common::ErrorCode::Internal);
     assert!(err.message.contains("stats block"), "{}", err.message);
     // A directory whose own record exceeds the limit is rejected rather than dropped.
     let too_many = PageIndex {

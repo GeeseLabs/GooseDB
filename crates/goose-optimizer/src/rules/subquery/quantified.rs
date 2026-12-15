@@ -13,15 +13,11 @@
 // limitations under the License.
 
 //! A scope-independent quantified comparison needs one global RHS summary.
+use goose_common::IrError;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::binary;
 use goose_ir::col_ref;
@@ -31,8 +27,12 @@ use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::max;
 use goose_ir::min;
-use goose_ir::next_column_id;
 use goose_ir::unary;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
+use goose_value::ScalarValue;
 
 use super::Rewrite;
 use super::conditional;

@@ -33,7 +33,7 @@ mod zstd_dict;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_ir::DataType;
+use goose_types::DataType;
 
 pub use self::bitpack::V2PageDecompressor;
 pub use self::bitpack::V2StripeDecomp;

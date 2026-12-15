@@ -516,7 +516,7 @@ impl WorkspaceSpec {
     /// Optional distributed execution preference declared by this workspace.
     pub fn stage_execution_mode(
         &self,
-    ) -> exn::Result<Option<goose_ir::StageExecutionMode>, IoError> {
+    ) -> exn::Result<Option<goose_common::StageExecutionMode>, IoError> {
         self.settings
             .get(STAGE_MODE)
             .map(|value| {
@@ -524,7 +524,7 @@ impl WorkspaceSpec {
                     .as_str()
                     .unwrap_or_default()
                     .parse()
-                    .map_err(|e: goose_ir::IrError| {
+                    .map_err(|e: goose_common::IrError| {
                         exn::Exn::new(IoError::invalid_sql(e.to_string()))
                     })
             })
@@ -904,7 +904,7 @@ mod tests {
 
     #[test]
     fn trusted_workload_resolves_and_cannot_be_confined() {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .env("AWS_ACCESS_KEY_ID", "fixture-id")
             .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
             .build();
@@ -981,7 +981,7 @@ mod tests {
 
     #[test]
     fn missing_named_config_is_optional_only_for_legacy_aws_chain() {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .env("AWS_PROFILE", "reader")
             .env("AWS_CONFIG_FILE", "/fixture/missing")
             .env("AWS_SHARED_CREDENTIALS_FILE", "/fixture/credentials")
@@ -1007,7 +1007,7 @@ mod tests {
     }
     #[test]
     fn existing_aws_chain_fingerprint_matches_static_workspace() {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .env("AWS_ACCESS_KEY_ID", "fixture-id")
             .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
             .env("AWS_CONFIG_FILE", "/fixture/config")
@@ -1025,7 +1025,7 @@ mod tests {
 
     #[test]
     fn workspace_refs_order_roundtrip_and_redaction() {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .env("CLIENT", "test-client")
             .host_file("/test/credential", "unit-test-secret\r\n")
             .build();

@@ -1049,7 +1049,7 @@ fn append_dense_dict_ids_handles_subchunk_holes_across_32_row_blocks() {
 
 #[test]
 fn append_dense_dict_ids_specialized_widths_and_oob_validation() {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
     for (bw, dict_len) in [
         (1u8, 2usize),
         (2, 3),

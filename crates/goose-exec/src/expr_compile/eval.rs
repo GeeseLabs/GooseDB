@@ -639,7 +639,7 @@ impl DagNode {
                 (args[0].as_ref(), args[1].as_ref())
             && matches!(dict.values.as_ref(), Vector::Flat(_))
             && dict.values.len() < dict.indices.len()
-            && goose_ir::decimal::arithmetic_type(
+            && goose_ir::expr::decimal::arithmetic_type(
                 &args[0].data_type(),
                 entry.op,
                 &args[1].data_type(),
@@ -798,14 +798,14 @@ impl DagNode {
                 let native_division = matches!(entry.op, BinaryOp::IntDiv | BinaryOp::Div)
                     && args
                         .iter()
-                        .all(|v| goose_ir::decimal::parts(&v.data_type()).is_some());
+                        .all(|v| goose_types::decimal::parts(&v.data_type()).is_some());
                 let masked_cast = partial_active && !native_division;
                 // Sparse decimal evaluation converts integer inputs before
                 // running the fixed-point loop. Dense native kernels read
                 // coefficients directly, including integer division.
                 let decimal_cast = decimal
                     && !native_division
-                    && (goose_ir::decimal::arithmetic_type(
+                    && (goose_ir::expr::decimal::arithmetic_type(
                         &args[0].data_type(),
                         entry.op,
                         &args[1].data_type(),

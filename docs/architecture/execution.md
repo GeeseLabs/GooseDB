@@ -105,7 +105,7 @@ Each execution context keeps up to one idle producer per available CPU, to reuse
 ## Code entry points
 
 - `crates/goose-exec/src/morsel.rs`, `pool.rs`, `pool/`: dispatcher and thread pool.
-- `crates/goose-ir/src/wfq.rs`: the WFQ clock.
+- `crates/goose-common/src/wfq.rs`: the WFQ clock.
 - `crates/goose-vector/src/source.rs`: storage traits.
 - `crates/goose-exec/src/operators/`: operators (`hash_agg/`, `hash_join/`, `window/`, `sort/`).
 - `crates/goose-vector/src/runtime_filter/`: runtime filters.

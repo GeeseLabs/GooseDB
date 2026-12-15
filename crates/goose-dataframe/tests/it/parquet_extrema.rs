@@ -29,10 +29,10 @@ use goose_io::LocalPathPolicy;
 use goose_io::ObjectStore;
 use goose_io::ObjectStoreScanOptions;
 use goose_io::ParquetTableSource;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use crate::parquet_fixture::collect_rows;
 use crate::parquet_fixture::make_batch;

@@ -19,10 +19,10 @@ use std::sync::Arc;
 
 use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use stacksafe::stacksafe;
@@ -214,7 +214,7 @@ mod tests {
             .add(goose_ir::lit(1_i64));
         let program = IntegerProgram::compile(&expr).unwrap();
         let batch = RowVector::new(
-            Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+            Arc::new(goose_types::Schema::new(vec![goose_types::Field::new(
                 "v",
                 DataType::Int64,
                 true,

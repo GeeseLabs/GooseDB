@@ -23,10 +23,10 @@ use goose_dataframe::DataFrameError;
 use goose_dataframe::Database;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 

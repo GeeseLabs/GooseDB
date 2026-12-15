@@ -28,7 +28,7 @@ use std::task::Wake;
 use std::task::Waker;
 
 pub use bytes::Bytes;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use parking_lot::Mutex;
 use parquet::errors::ParquetError;
 use parquet::errors::Result as ParquetResult;
@@ -67,8 +67,8 @@ pub fn io_runtime() -> Arc<crate::IoRuntime> {
 pub(crate) fn spawn_blocking_io<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
+    let host = goose_common::GlobalContext::current();
+    let tenant = goose_common::TenantTag::current();
     let deadline = io_deadline();
     tokio::task::spawn_blocking(move || {
         let _host = host.enter();
@@ -106,8 +106,8 @@ pub(crate) fn scope_io<F: Future>(
     deadline: goose_vector::QueryDeadline,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    goose_ir::GlobalContext::current().scope(
-        goose_ir::TenantTag::current()
+    goose_common::GlobalContext::current().scope(
+        goose_common::TenantTag::current()
             .scope(IN_IO_SCOPE.scope((), scope_request(query_scan(), deadline, future))),
     )
 }
@@ -146,7 +146,7 @@ pub(crate) async fn query_read<T>(
     };
     tokio::select! {
         biased;
-        () = wait_for_cancellation(flag) => Err(IoError::new(goose_ir::ErrorCode::Cancelled, "Storage read cancelled").into()),
+        () = wait_for_cancellation(flag) => Err(IoError::new(goose_common::ErrorCode::Cancelled, "Storage read cancelled").into()),
         result = before_deadline(deadline, future) => result,
     }
 }
@@ -157,13 +157,16 @@ pub(crate) async fn before_deadline<T>(
 ) -> exn::Result<T, IoError> {
     match deadline.remaining_ms() {
         Some(0) => exn::bail!(IoError::new(
-            goose_ir::ErrorCode::Cancelled,
+            goose_common::ErrorCode::Cancelled,
             "Storage deadline expired"
         )),
         Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), future)
             .await
             .map_err(|_| {
-                IoError::new(goose_ir::ErrorCode::Cancelled, "Storage deadline expired")
+                IoError::new(
+                    goose_common::ErrorCode::Cancelled,
+                    "Storage deadline expired",
+                )
             })?,
         None => future.await,
     }
@@ -1195,18 +1198,20 @@ fn wrap_listed_len_footer_error(
     // so callers keep retrying with the recorded length named, and anything
     // else (cancelled, expired) is passed through so it is not misreported.
     match (listed_len, error.code) {
-        (Some(len), goose_ir::ErrorCode::DataCorruption) => {
+        (Some(len), goose_common::ErrorCode::DataCorruption) => {
             error.raise(IoError::data_corruption(format!(
                 "Parquet footer of {} does not match the recorded length {len} bytes (from the \
                  Iceberg manifest or listing)",
                 crate::redact_uri(key)
             )))
         }
-        (Some(len), goose_ir::ErrorCode::Transport) => error.raise(IoError::transport(format!(
-            "reading {} with the recorded length {len} bytes (from the Iceberg manifest \
+        (Some(len), goose_common::ErrorCode::Transport) => {
+            error.raise(IoError::transport(format!(
+                "reading {} with the recorded length {len} bytes (from the Iceberg manifest \
                  or listing) failed",
-            crate::redact_uri(key)
-        ))),
+                crate::redact_uri(key)
+            )))
+        }
         _ => error,
     }
 }

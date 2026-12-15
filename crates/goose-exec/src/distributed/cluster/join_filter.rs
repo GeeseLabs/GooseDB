@@ -17,14 +17,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Partitioning;
-use goose_ir::ScalarValue;
 use goose_ir::TableScanSpec;
 use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::TableSource;
 
 use crate::distributed::protocol::KeyRange;
@@ -57,8 +57,11 @@ pub(super) fn all_slots(
         .collect()
 }
 
-fn unwrap_bound_col<'a>(e: &Expr, schema: &'a goose_ir::Schema) -> Option<(usize, &'a DataType)> {
-    fn unwrap_col(expr: &Expr, schema: &goose_ir::Schema) -> Option<usize> {
+fn unwrap_bound_col<'a>(
+    e: &Expr,
+    schema: &'a goose_types::Schema,
+) -> Option<(usize, &'a DataType)> {
+    fn unwrap_col(expr: &Expr, schema: &goose_types::Schema) -> Option<usize> {
         match expr {
             Expr::Alias { expr, .. } => unwrap_col(expr, schema),
             Expr::Cast { expr, data_type } => {
@@ -116,7 +119,7 @@ pub(super) fn residual_bounds(
     let left_len = ls.len();
     fn collect(
         expr: &Expr,
-        combined: &goose_ir::Schema,
+        combined: &goose_types::Schema,
         left_len: usize,
         out: &mut Vec<(usize, usize, BinaryOp)>,
     ) {
@@ -728,9 +731,9 @@ mod tests {
     #[test]
     fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
         use PhysicalPlan as P;
-        use goose_ir::Field;
-        use goose_ir::Schema;
         use goose_ir::col;
+        use goose_types::Field;
+        use goose_types::Schema;
         use goose_vector::MemoryTableSource;
         use goose_vector::RowVector;
         use goose_vector::Vector;
@@ -853,11 +856,11 @@ mod tests {
 
     #[test]
     fn membership_follows_projected_build_keys_to_their_completed_source() {
-        use goose_ir::Field;
         use goose_ir::JoinType;
-        use goose_ir::Schema;
         use goose_ir::col;
         use goose_ir::lit;
+        use goose_types::Field;
+        use goose_types::Schema;
         let schema = |names: &[&str]| {
             Schema::new(
                 names
@@ -920,11 +923,11 @@ mod tests {
         assert_eq!(key_source_exchange(&ordered, 1), None);
     }
 
-    fn int_schema(names: &[&str]) -> goose_ir::Schema {
-        goose_ir::Schema::new(
+    fn int_schema(names: &[&str]) -> goose_types::Schema {
+        goose_types::Schema::new(
             names
                 .iter()
-                .map(|n| goose_ir::Field::new(*n, DataType::Int64, true))
+                .map(|n| goose_types::Field::new(*n, DataType::Int64, true))
                 .collect(),
         )
     }
@@ -942,7 +945,7 @@ mod tests {
         fn name(&self) -> &str {
             self.inner.name()
         }
-        fn schema(&self) -> &goose_ir::Schema {
+        fn schema(&self) -> &goose_types::Schema {
             self.inner.schema()
         }
         fn estimated_size_bytes(&self) -> Option<u64> {
@@ -973,7 +976,7 @@ mod tests {
 
     fn catalog_with(
         table: &str,
-        schema: &goose_ir::Schema,
+        schema: &goose_types::Schema,
         ndv: &[(&'static str, u64)],
     ) -> HashMap<String, Arc<dyn TableSource>> {
         let source = DistinctCounts {
@@ -1189,16 +1192,16 @@ mod tests {
         let set = wide.into_scan_set(0).unwrap();
         let bits = goose_vector::BloomFilter::from_blocks(set.words);
         for key in [i64::MIN, -65, -1, 0, i64::MAX] {
-            assert!(bits.might_contain_hash(goose_ir::hash::hash_u64(key as u64)));
+            assert!(bits.might_contain_hash(goose_common::hash::hash_u64(key as u64)));
         }
-        assert!(!bits.might_contain_hash(goose_ir::hash::hash_u64(1)));
+        assert!(!bits.might_contain_hash(goose_common::hash::hash_u64(1)));
     }
 
     #[test]
     fn all_slots_and_residual_bounds_extract_multi_key_and_cast_inequality() {
-        use goose_ir::Field;
-        use goose_ir::Schema;
         use goose_ir::col;
+        use goose_types::Field;
+        use goose_types::Schema;
         let left_schema = Schema::new(vec![
             Field::new("inv_item_sk", DataType::Int32, false),
             Field::new("inv_date_sk", DataType::Int32, false),
@@ -1297,8 +1300,8 @@ mod tests {
 
     #[test]
     fn range_bound_attachment_handles_empty_overflow_and_tautology() {
-        use goose_ir::Field;
-        use goose_ir::Schema;
+        use goose_types::Field;
+        use goose_types::Schema;
         let schema = Schema::new(vec![
             Field::new("q32", DataType::Int32, true),
             Field::new("q64", DataType::Int64, true),

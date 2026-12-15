@@ -16,14 +16,14 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::types::cmp_i64_f64;
-use goose_ir::types::cmp_u64_f64;
-use goose_ir::types::parse_cast_bool;
-use goose_ir::types::parse_date32;
-use goose_ir::types::parse_iso_timestamp_micros;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_types::temporal::parse_date32;
+use goose_types::temporal::parse_iso_timestamp_micros;
+use goose_types::types::cmp_i64_f64;
+use goose_types::types::cmp_u64_f64;
+use goose_value::ScalarValue;
+use goose_value::parse_cast_bool;
 use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
@@ -323,8 +323,8 @@ fn compile_filter_value(
         DataType::Decimal(_, scale) => {
             let frac_digits = decimal_fractional_digits(trimmed) as i8;
             let target_scale = (*scale).max(frac_digits).min(38);
-            let coeff =
-                goose_ir::decimal::parse_coefficient(trimmed, 38, target_scale).map_err(|_| {
+            let coeff = goose_types::decimal::parse_coefficient(trimmed, 38, target_scale)
+                .map_err(|_| {
                     ControlError::invalid_sql(format!(
                         "Invalid decimal filter value '{val}' for column \"{col_name}\""
                     ))
@@ -482,7 +482,7 @@ fn compare_cell(cell: &ScalarValue, target: &CompiledValue) -> Option<Ordering> 
         },
         CompiledValue::Decimal { coeff, scale } => match cell {
             ScalarValue::Decimal128(v, _, s) => {
-                Some(goose_ir::decimal::compare(*v, *s, *coeff, *scale))
+                Some(goose_types::decimal::compare(*v, *s, *coeff, *scale))
             }
             _ => None,
         },
@@ -687,7 +687,7 @@ pub(super) fn execute_view(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
+    use goose_types::Field;
     use goose_vector::Vector;
 
     use super::*;

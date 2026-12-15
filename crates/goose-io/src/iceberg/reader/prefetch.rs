@@ -399,8 +399,8 @@ impl IcebergTableSource {
         }
 
         // Local filesystem path: parallelize manifest parsing and footer opens across CPU threads.
-        let host = goose_ir::GlobalContext::current();
-        let tenant = goose_ir::TenantTag::current();
+        let host = goose_common::GlobalContext::current();
+        let tenant = goose_common::TenantTag::current();
         let deadline = crate::object_store::io_deadline();
 
         if uncached_data_manifests.len() >= 4 {

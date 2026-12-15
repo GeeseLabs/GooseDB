@@ -425,7 +425,7 @@ impl AdmissionRefusal {
 pub(super) struct Ledger {
     pub(super) pool: Option<Arc<crate::memory_pool::MemoryPool>>,
     pub(super) reservation: Option<crate::memory_pool::MemoryReservation>,
-    pub(super) allocations: goose_ir::hash::TableMap<usize, usize>,
+    pub(super) allocations: goose_common::hash::TableMap<usize, usize>,
     pub(super) bytes: usize,
 }
 

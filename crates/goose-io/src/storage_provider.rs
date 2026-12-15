@@ -18,8 +18,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::Schema;
 use goose_ir::SinkSpec;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
 use goose_vector::SinkDriverWriter;
@@ -482,11 +482,11 @@ pub fn io_sink_runtime_with_credentials(credentials: StorageCredentials) -> Arc<
 mod tests {
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::ErrorCode;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_common::ErrorCode;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::COMPRESSED_CHUNK_FLAG;
     use goose_vector::RowVector;
     use goose_vector::Vector;

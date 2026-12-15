@@ -377,17 +377,18 @@ impl Layouts {
                     if !(broadcast || l == &Distribution::Single && r == &Distribution::Single) {
                         // Integer widths hash equal values to the same word. Decimal hashes
                         // normalize their scale before mixing. Other unequal types gather.
-                        let compatible_types = |a: &goose_ir::DataType, b: &goose_ir::DataType| {
-                            a == b
-                                || a.is_integer() && b.is_integer()
-                                || matches!(
-                                    (a, b),
-                                    (
-                                        goose_ir::DataType::Decimal(..),
-                                        goose_ir::DataType::Decimal(..)
+                        let compatible_types =
+                            |a: &goose_types::DataType, b: &goose_types::DataType| {
+                                a == b
+                                    || a.is_integer() && b.is_integer()
+                                    || matches!(
+                                        (a, b),
+                                        (
+                                            goose_types::DataType::Decimal(..),
+                                            goose_types::DataType::Decimal(..)
+                                        )
                                     )
-                                )
-                        };
+                            };
                         let compatible = on.iter().all(|(a, b)| {
                             a.data_type(&left.schema_ref())
                                 .ok()
@@ -451,10 +452,10 @@ pub fn verify_plan_layouts(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
 
@@ -576,10 +577,10 @@ mod tests {
     #[test]
     fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         use goose_ir::AggFunc;
-        use goose_ir::ScalarValue;
         use goose_ir::SortExpr;
         use goose_ir::WindowExpr;
         use goose_ir::WindowFunc;
+        use goose_value::ScalarValue;
 
         let schema = Schema::new(vec![
             Field::new("k0", DataType::Int64, true),

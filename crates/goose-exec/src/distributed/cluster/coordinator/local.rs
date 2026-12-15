@@ -237,9 +237,9 @@ pub(super) fn build_in_process_exchange_override(
 mod tests {
     use std::cell::Cell;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::AlignedBuffer;
     use goose_vector::FlatVector;
     use goose_vector::Vector;

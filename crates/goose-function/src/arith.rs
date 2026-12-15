@@ -15,9 +15,9 @@
 //! Vectorized arithmetic kernels built on [`ConcreteVector`] and the `vectorize_*` helpers.
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteType;
@@ -61,7 +61,7 @@ pub fn eval_binary_arith(
         let dt = if *out_type != DataType::Null {
             out_type.clone()
         } else {
-            goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type())
+            goose_ir::expr::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type())
                 .unwrap_or(DataType::Null)
         };
         return Ok(Vector::new_null(dt, len));
@@ -70,15 +70,14 @@ pub fn eval_binary_arith(
     let target_dt = if *out_type != DataType::Null {
         out_type.clone()
     } else {
-        goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type()).ok_or_else(
-            || {
+        goose_ir::expr::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type())
+            .ok_or_else(|| {
                 FunctionError::type_mismatch(format!(
                     "Cannot apply {op} to {:?} and {:?}",
                     lhs.data_type(),
                     rhs.data_type()
                 ))
-            },
-        )?
+            })?
     };
 
     if lhs.data_type() == DataType::Null || rhs.data_type() == DataType::Null {
@@ -88,7 +87,7 @@ pub fn eval_binary_arith(
     // The dense kernels derive their output type from the operands. Preserve a
     // caller's explicit decimal scale, a wider numeric output, and the masked
     // evaluator's coercions.
-    let native = goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type());
+    let native = goose_ir::expr::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type());
     let native_type = || native.as_ref() == Some(&target_dt);
     let widened = native
         .as_ref()
@@ -105,8 +104,8 @@ pub fn eval_binary_arith(
     }
 
     if matches!(op, BinaryOp::Div | BinaryOp::IntDiv)
-        && goose_ir::decimal::parts(&lhs.data_type()).is_some()
-        && goose_ir::decimal::parts(&rhs.data_type()).is_some()
+        && goose_types::decimal::parts(&lhs.data_type()).is_some()
+        && goose_types::decimal::parts(&rhs.data_type()).is_some()
     {
         let masked = if matches!(lhs, Vector::Constant(_)) && !matches!(rhs, Vector::Constant(_)) {
             vec_eval_binary(lhs, op, &mask_vector(rhs, active)?)
@@ -182,7 +181,7 @@ fn eval_fixed_decimal(
         active,
         DecimalMeta::new(p, s),
         |a, b| {
-            let coeff = goose_ir::decimal::fixed_arithmetic(
+            let coeff = goose_ir::expr::decimal::fixed_arithmetic(
                 (a.0, l_meta.scale),
                 op,
                 (b.0, r_meta.scale),
@@ -253,7 +252,7 @@ fn coerce_to_decimal_input(
             ))
         }
         ref dt if dt.is_integer() => {
-            let (p, s) = goose_ir::decimal::parts(dt).expect("integer precision");
+            let (p, s) = goose_types::decimal::parts(dt).expect("integer precision");
             eval_cast(vec, active, &DataType::Decimal(p, s))?
                 .downcast::<Decimal128Type>()
                 .ok_or_else(|| FunctionError::type_mismatch("Expected Decimal128").into())
@@ -332,13 +331,13 @@ fn round_decimal(
 ) -> exn::Result<i128, FunctionError> {
     let diff = i64::from(scale).saturating_sub(digits);
     let coefficient = if diff <= 0 {
-        goose_ir::decimal::rescale(value, scale, out_scale).map_err(FunctionError::from_ir)?
+        goose_types::decimal::rescale(value, scale, out_scale).map_err(FunctionError::from_ir)?
     } else if diff > 38 {
         0
     } else {
         let rounded = round_quotient(value, 10i128.pow(diff as u32));
         if digits >= 0 {
-            goose_ir::decimal::rescale(rounded, digits as i8, out_scale)
+            goose_types::decimal::rescale(rounded, digits as i8, out_scale)
                 .map_err(FunctionError::from_ir)?
         } else if rounded == 0 {
             0
@@ -349,7 +348,7 @@ fn round_decimal(
                 .ok_or_else(|| FunctionError::overflow("ROUND overflow"))?
         }
     };
-    goose_ir::decimal::checked_coefficient(coefficient, precision, out_scale)
+    goose_types::decimal::checked_coefficient(coefficient, precision, out_scale)
         .map_err(|e| FunctionError::from_ir(e).into())
 }
 
@@ -720,7 +719,7 @@ pub(crate) fn eval_numeric_func(
                             }
                             _ => x.0 / factor,
                         };
-                        goose_ir::decimal::checked_coefficient(rounded, p, 0)
+                        goose_types::decimal::checked_coefficient(rounded, p, 0)
                             .map(Decimal128)
                             .map_err(|e| FunctionError::from_ir(e).into())
                     },

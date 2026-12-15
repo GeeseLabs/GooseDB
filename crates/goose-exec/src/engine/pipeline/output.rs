@@ -19,7 +19,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use parking_lot::Mutex;
 
 use crate::distributed::shuffle::StreamingShuffle;
@@ -321,10 +321,10 @@ mod tests {
     fn simulated_single_lane_output_suspends_on_credit_instead_of_waiting() {
         use std::sync::Arc;
 
-        use goose_ir::runtime::EventKind;
-        use goose_ir::runtime::SimConfig;
-        use goose_ir::runtime::SimEvent;
-        use goose_ir::runtime::SimRuntime;
+        use goose_common::runtime::EventKind;
+        use goose_common::runtime::SimConfig;
+        use goose_common::runtime::SimEvent;
+        use goose_common::runtime::SimRuntime;
 
         use crate::pool::DriverSignal;
         use crate::pool::DriverTicket;

@@ -15,11 +15,11 @@
 use std::sync::Arc;
 
 use goose_io::MemoryTableSource;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -38,9 +38,9 @@ impl SessionContext {
             SqlStatement::Context(statement) => statement.result_schema(),
             SqlStatement::Query(plan) => plan.schema(),
             SqlStatement::LoadSample(_) => goose_sql::load_sample_result_schema(),
-            SqlStatement::Explain { .. } => Schema::new(vec![goose_ir::Field::new(
+            SqlStatement::Explain { .. } => Schema::new(vec![goose_types::Field::new(
                 "QUERY PLAN",
-                goose_ir::DataType::Utf8,
+                goose_types::DataType::Utf8,
                 false,
             )]),
             SqlStatement::DynamicPivot(_) => exn::bail!(DataFrameError::invalid_sql(
@@ -156,8 +156,8 @@ impl SessionContext {
                 t_names.push(ScalarValue::Utf8(name.clone()));
                 kinds.push(ScalarValue::Utf8("view".into()));
                 locs.push(ScalarValue::Utf8(String::new()));
-                rows_col.push(ScalarValue::Null(goose_ir::DataType::Int64));
-                bytes_col.push(ScalarValue::Null(goose_ir::DataType::Int64));
+                rows_col.push(ScalarValue::Null(goose_types::DataType::Int64));
+                bytes_col.push(ScalarValue::Null(goose_types::DataType::Int64));
                 continue;
             }
             let src = &registered[name];
@@ -179,19 +179,19 @@ impl SessionContext {
                         String::new()
                     }
                 });
-            t_names.push(goose_ir::ScalarValue::Utf8(name.clone()));
-            kinds.push(goose_ir::ScalarValue::Utf8(kind.to_string()));
-            locs.push(goose_ir::ScalarValue::Utf8(loc));
+            t_names.push(goose_value::ScalarValue::Utf8(name.clone()));
+            kinds.push(goose_value::ScalarValue::Utf8(kind.to_string()));
+            locs.push(goose_value::ScalarValue::Utf8(loc));
             rows_col.push(
                 src.estimated_row_count()
                     .map(goose_ir::stats::Estimate::costing_value)
-                    .map(|v| goose_ir::ScalarValue::Int64(v as i64))
-                    .unwrap_or(goose_ir::ScalarValue::Null(goose_ir::DataType::Int64)),
+                    .map(|v| goose_value::ScalarValue::Int64(v as i64))
+                    .unwrap_or(goose_value::ScalarValue::Null(goose_types::DataType::Int64)),
             );
             bytes_col.push(
                 src.estimated_size_bytes()
-                    .map(|v| goose_ir::ScalarValue::Int64(v as i64))
-                    .unwrap_or(goose_ir::ScalarValue::Null(goose_ir::DataType::Int64)),
+                    .map(|v| goose_value::ScalarValue::Int64(v as i64))
+                    .unwrap_or(goose_value::ScalarValue::Null(goose_types::DataType::Int64)),
             );
         }
         let n = t_names.len();
@@ -218,17 +218,17 @@ impl SessionContext {
         let multi = tables.len() != 1;
         let mut fields = Vec::new();
         if multi {
-            fields.push(goose_ir::Field::new(
+            fields.push(goose_types::Field::new(
                 "table_name",
-                goose_ir::DataType::Utf8,
+                goose_types::DataType::Utf8,
                 false,
             ));
         }
         fields.extend([
-            goose_ir::Field::new("column_name", goose_ir::DataType::Utf8, false),
-            goose_ir::Field::new("data_type", goose_ir::DataType::Utf8, false),
-            goose_ir::Field::new("nullable", goose_ir::DataType::Boolean, false),
-            goose_ir::Field::new("partition_key", goose_ir::DataType::Boolean, false),
+            goose_types::Field::new("column_name", goose_types::DataType::Utf8, false),
+            goose_types::Field::new("data_type", goose_types::DataType::Utf8, false),
+            goose_types::Field::new("nullable", goose_types::DataType::Boolean, false),
+            goose_types::Field::new("partition_key", goose_types::DataType::Boolean, false),
         ]);
         let rows: usize = tables.iter().map(|(_, schema)| schema.len()).sum();
         let schema = Schema::new(fields);
@@ -289,45 +289,45 @@ impl SessionContext {
     }
 }
 
-pub fn format_ir_data_type(dt: &goose_ir::DataType) -> String {
+pub fn format_ir_data_type(dt: &goose_types::DataType) -> String {
     match dt {
-        goose_ir::DataType::Boolean => "BOOLEAN".into(),
-        goose_ir::DataType::Int8 => "INT8".into(),
-        goose_ir::DataType::Int16 => "INT16".into(),
-        goose_ir::DataType::UInt8 => "UINT8".into(),
-        goose_ir::DataType::UInt16 => "UINT16".into(),
-        goose_ir::DataType::UInt32 => "UINT32".into(),
-        goose_ir::DataType::UInt64 => "UINT64".into(),
-        goose_ir::DataType::Binary => "BINARY".into(),
-        goose_ir::DataType::Int32 => "INT32".into(),
-        goose_ir::DataType::Int64 => "INT64".into(),
-        goose_ir::DataType::Float32 => "FLOAT32".into(),
-        goose_ir::DataType::Float64 => "FLOAT64".into(),
-        goose_ir::DataType::Utf8 => "UTF8".into(),
-        goose_ir::DataType::Variant => "VARIANT".into(),
-        goose_ir::DataType::Decimal(p, s) => format!("DECIMAL({p},{s})"),
-        goose_ir::DataType::Date32 => "DATE".into(),
-        goose_ir::DataType::TimestampMicros => "TIMESTAMP".into(),
-        goose_ir::DataType::Null => "NULL".into(),
+        goose_types::DataType::Boolean => "BOOLEAN".into(),
+        goose_types::DataType::Int8 => "INT8".into(),
+        goose_types::DataType::Int16 => "INT16".into(),
+        goose_types::DataType::UInt8 => "UINT8".into(),
+        goose_types::DataType::UInt16 => "UINT16".into(),
+        goose_types::DataType::UInt32 => "UINT32".into(),
+        goose_types::DataType::UInt64 => "UINT64".into(),
+        goose_types::DataType::Binary => "BINARY".into(),
+        goose_types::DataType::Int32 => "INT32".into(),
+        goose_types::DataType::Int64 => "INT64".into(),
+        goose_types::DataType::Float32 => "FLOAT32".into(),
+        goose_types::DataType::Float64 => "FLOAT64".into(),
+        goose_types::DataType::Utf8 => "UTF8".into(),
+        goose_types::DataType::Variant => "VARIANT".into(),
+        goose_types::DataType::Decimal(p, s) => format!("DECIMAL({p},{s})"),
+        goose_types::DataType::Date32 => "DATE".into(),
+        goose_types::DataType::TimestampMicros => "TIMESTAMP".into(),
+        goose_types::DataType::Null => "NULL".into(),
     }
 }
 
 fn show_tables_schema() -> Schema {
     Schema::new(vec![
-        goose_ir::Field::new("table_name", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("kind", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("location", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("estimated_rows", goose_ir::DataType::Int64, true),
-        goose_ir::Field::new("estimated_bytes", goose_ir::DataType::Int64, true),
+        goose_types::Field::new("table_name", goose_types::DataType::Utf8, false),
+        goose_types::Field::new("kind", goose_types::DataType::Utf8, false),
+        goose_types::Field::new("location", goose_types::DataType::Utf8, false),
+        goose_types::Field::new("estimated_rows", goose_types::DataType::Int64, true),
+        goose_types::Field::new("estimated_bytes", goose_types::DataType::Int64, true),
     ])
 }
 
 fn describe_fields_schema() -> Schema {
     Schema::new(vec![
-        goose_ir::Field::new("column_name", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("data_type", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("nullable", goose_ir::DataType::Boolean, false),
-        goose_ir::Field::new("partition_key", goose_ir::DataType::Boolean, false),
+        goose_types::Field::new("column_name", goose_types::DataType::Utf8, false),
+        goose_types::Field::new("data_type", goose_types::DataType::Utf8, false),
+        goose_types::Field::new("nullable", goose_types::DataType::Boolean, false),
+        goose_types::Field::new("partition_key", goose_types::DataType::Boolean, false),
     ])
 }
 
@@ -341,13 +341,13 @@ fn describe_fields_batch(
     let mut nulls = Vec::with_capacity(tbl_schema.len());
     let mut pkeys = Vec::with_capacity(tbl_schema.len());
     for f in tbl_schema.fields() {
-        col_names.push(goose_ir::ScalarValue::Utf8(f.name.clone()));
-        types.push(goose_ir::ScalarValue::Utf8(format_ir_data_type(
+        col_names.push(goose_value::ScalarValue::Utf8(f.name.clone()));
+        types.push(goose_value::ScalarValue::Utf8(format_ir_data_type(
             &f.data_type,
         )));
-        nulls.push(goose_ir::ScalarValue::Boolean(f.nullable));
+        nulls.push(goose_value::ScalarValue::Boolean(f.nullable));
         let is_part = part_cols.contains(&f.name);
-        pkeys.push(goose_ir::ScalarValue::Boolean(is_part));
+        pkeys.push(goose_value::ScalarValue::Boolean(is_part));
     }
     let n = col_names.len();
     let batch = row_vector_from_columns(&out_schema, &[col_names, types, nulls, pkeys], n)?;
@@ -380,8 +380,8 @@ mod tests {
     #[test]
     fn partition_flags_use_exact_column_names() {
         let schema = Schema::new(vec![
-            goose_ir::Field::new("Part", goose_ir::DataType::Int64, false),
-            goose_ir::Field::new("part", goose_ir::DataType::Int64, false),
+            goose_types::Field::new("Part", goose_types::DataType::Int64, false),
+            goose_types::Field::new("part", goose_types::DataType::Int64, false),
         ]);
         let (batches, _) = describe_fields_batch(&schema, &["Part".to_owned()]).unwrap();
         let flags = &batches[0].columns[3];

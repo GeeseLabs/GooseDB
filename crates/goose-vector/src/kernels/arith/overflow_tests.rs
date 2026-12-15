@@ -34,7 +34,7 @@ fn decimal_column_pairs_and_constants_check_only_valid_lanes() {
             assert!(result.is_null(1));
             assert_eq!(
                 result.get_scalar(0),
-                goose_ir::decimal::arithmetic(&values(3), op, &values(operand)).unwrap()
+                goose_ir::expr::decimal::arithmetic(&values(3), op, &values(operand)).unwrap()
             );
         }
     }
@@ -77,9 +77,12 @@ fn decimal_broadcast_alignment_preserves_wide_cancellation() {
         (&small, &rhs),
         (&rhs, &small),
     ] {
-        let expected =
-            goose_ir::decimal::arithmetic(&left.get_scalar(0), BinaryOp::Add, &right.get_scalar(0))
-                .unwrap();
+        let expected = goose_ir::expr::decimal::arithmetic(
+            &left.get_scalar(0),
+            BinaryOp::Add,
+            &right.get_scalar(0),
+        )
+        .unwrap();
         assert_eq!(
             eval_binary(left, BinaryOp::Add, right)
                 .unwrap()
@@ -108,7 +111,7 @@ fn checked_batches_report_only_visible_overflow_for_constants_and_columns() {
             let literal = Vector::new_constant(ScalarValue::Int32(operand), raw.len());
             for right in [&literal, &Vector::Flat(literal.to_flat())] {
                 let err = eval_binary(&left, op, right).unwrap_err();
-                assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+                assert_eq!(err.code, goose_common::ErrorCode::Overflow);
             }
             let mut valid = [true; 129];
             valid[row] = false;
@@ -143,7 +146,7 @@ fn signed_arithmetic_skips_null_payloads_in_both_flat_paths() {
         assert!(computed.is_null(0));
         assert_eq!(computed.get_scalar(1), ScalarValue::Int64(3));
         let err = eval_binary(&left(None), BinaryOp::Add, right).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+        assert_eq!(err.code, goose_common::ErrorCode::Overflow);
     }
 }
 
@@ -232,7 +235,7 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
     // Division by zero on active rows errors; all-NULL input stays NULL.
     let zero = Vector::new_constant(ScalarValue::Int32(0), raw_a.len());
     let err = eval_binary(&lhs, BinaryOp::Div, &zero).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+    assert_eq!(err.code, goose_common::ErrorCode::DivisionByZero);
     let all_null = Vector::Flat(FlatVector::Decimal128 {
         values: crate::AlignedBuffer::from_slice(&[100, 200]),
         precision: 7,
@@ -316,25 +319,25 @@ fn decimal_fast_paths_match_slow_paths_on_overflow_halfway_above_2p53_and_null_z
             max_p38,
             1i128,
             BinaryOp::Add,
-            Err(goose_ir::ErrorCode::Overflow),
+            Err(goose_common::ErrorCode::Overflow),
         ),
         (
             -max_p38,
             -1i128,
             BinaryOp::Add,
-            Err(goose_ir::ErrorCode::Overflow),
+            Err(goose_common::ErrorCode::Overflow),
         ),
         (
             -max_p38,
             1i128,
             BinaryOp::Sub,
-            Err(goose_ir::ErrorCode::Overflow),
+            Err(goose_common::ErrorCode::Overflow),
         ),
         (
             max_p38,
             -1i128,
             BinaryOp::Sub,
-            Err(goose_ir::ErrorCode::Overflow),
+            Err(goose_common::ErrorCode::Overflow),
         ),
         (max_p38 - 5, 5i128, BinaryOp::Add, Ok(max_p38)),
     ];
@@ -352,7 +355,7 @@ fn decimal_fast_paths_match_slow_paths_on_overflow_halfway_above_2p53_and_null_z
             nulls: None,
         });
         let rhs_const = Vector::new_constant(ScalarValue::Decimal128(b, 38, 2), 1);
-        let slow = goose_ir::decimal::fixed_arithmetic((a, 2), op, (b, 2), 38, 2);
+        let slow = goose_ir::expr::decimal::fixed_arithmetic((a, 2), op, (b, 2), 38, 2);
         for rhs in [&rhs_col, &rhs_const] {
             let fast = eval_binary(&lhs, op, rhs);
             match (expected, &slow, &fast) {
@@ -688,7 +691,7 @@ fn unreferenced_dictionary_entries_cannot_raise_errors() {
     });
     let int_ten = Vector::new_constant(ScalarValue::Int64(10), n);
     let err = eval_binary(&int_ten, BinaryOp::IntDiv, &zero).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+    assert_eq!(err.code, goose_common::ErrorCode::DivisionByZero);
     // A referenced overflowing entry still reports the error.
     let mut max_codes = zero_codes.clone();
     max_codes[9] = 1;
@@ -702,7 +705,7 @@ fn unreferenced_dictionary_entries_cannot_raise_errors() {
         nulls: None,
     });
     let err = eval_binary(&overflow, BinaryOp::Add, &one).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(err.code, goose_common::ErrorCode::Overflow);
 }
 
 #[test]
@@ -766,7 +769,7 @@ fn decimal_dictionary_operands_match_flattened_operands() {
         nulls: None,
     });
     let err = eval_binary(&huge, BinaryOp::Add, &column).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(err.code, goose_common::ErrorCode::Overflow);
 }
 
 #[test]

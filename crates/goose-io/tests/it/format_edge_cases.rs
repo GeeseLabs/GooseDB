@@ -30,13 +30,13 @@ mod parquet_files {
     use goose_io::ParquetTableSource;
     use goose_io::TableSource;
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
     use parquet::basic::Compression;
@@ -268,9 +268,7 @@ mod parquet_files {
     }
 
     fn json(text: &str) -> String {
-        goose_ir::variant::parse_json(text)
-            .unwrap()
-            .to_json_string()
+        goose_variant::parse_json(text).unwrap().to_json_string()
     }
 
     fn cmp(name: &str, op: BinaryOp, value: ScalarValue) -> Expr {
@@ -2450,6 +2448,7 @@ mod text_files {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use goose_common::ErrorCode;
     use goose_io::DriverSinkWriter;
     use goose_io::IoError;
     use goose_io::IoMorsel;
@@ -2464,11 +2463,10 @@ mod text_files {
     use goose_io::staging_dir_for;
     use goose_io::text_source::TextFormat;
     use goose_io::text_source::TextScanOptions;
-    use goose_ir::DataType;
-    use goose_ir::ErrorCode;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::ScanMorsels;
     use goose_vector::Vector;
@@ -3496,11 +3494,11 @@ mod iceberg_tables {
     use goose_io::iceberg::writer::POS_DELETE_POS_FIELD_ID;
     use goose_io::staging_dir_for;
     use goose_io::write_parquet_file_with_field_ids;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
@@ -4003,7 +4001,7 @@ mod iceberg_tables {
     }
 
     fn civil(days: i32) -> (i32, u32) {
-        let (y, m, _) = goose_ir::types::civil_from_days(days);
+        let (y, m, _) = goose_types::temporal::civil_from_days(days);
         (y, m)
     }
 

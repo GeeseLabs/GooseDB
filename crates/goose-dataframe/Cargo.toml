@@ -37,12 +37,16 @@ workspace = true
 
 [dependencies]
 exn = { workspace = true }
+goose-common = { workspace = true }
 goose-exec = { workspace = true }
 goose-function = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }
 goose-sql = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 goose-vector = { workspace = true }
 parking_lot = { workspace = true }
 

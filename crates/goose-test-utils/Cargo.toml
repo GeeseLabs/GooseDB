@@ -29,6 +29,7 @@ workspace = true
 
 [dependencies]
 exn = { workspace = true }
+goose-common = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-function = { workspace = true }
@@ -36,6 +37,9 @@ goose-function = { workspace = true }
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true }
 goose-sql = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 goose-vector = { workspace = true }
 stacksafe = { workspace = true }
 tempfile = { workspace = true }

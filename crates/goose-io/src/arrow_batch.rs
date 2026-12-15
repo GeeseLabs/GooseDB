@@ -45,7 +45,7 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::Field as ArrowField;
 use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::TimeUnit;
-use goose_ir::DataType;
+use goose_types::DataType;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
@@ -75,7 +75,7 @@ fn arrow_type(data_type: &DataType) -> ArrowDataType {
     }
 }
 
-pub(crate) fn arrow_field(field: &goose_ir::Field, variant_extension: &str) -> ArrowField {
+pub(crate) fn arrow_field(field: &goose_types::Field, variant_extension: &str) -> ArrowField {
     let result = ArrowField::new(&field.name, arrow_type(&field.data_type), field.nullable);
     if field.data_type == DataType::Variant {
         result.with_metadata(std::collections::HashMap::from([(
@@ -248,7 +248,7 @@ pub(crate) fn to_record_batch(
                 for (i, s) in slice.iter().enumerate() {
                     if nulls.as_ref().is_none_or(|bm| bm.is_set(i)) {
                         scratch.clear();
-                        goose_ir::variant::write_variant_json(s.as_variant(arena_s), &mut scratch);
+                        goose_variant::write_variant_json(s.as_variant(arena_s), &mut scratch);
                         data.extend_from_slice(scratch.as_bytes());
                         if data.len() > i32::MAX as usize {
                             exn::bail!(IoError::overflow(

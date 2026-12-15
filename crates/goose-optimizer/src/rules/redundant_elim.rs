@@ -14,11 +14,9 @@
 
 use std::collections::HashMap;
 
-use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::properties::LogicalProperties;
@@ -26,6 +24,8 @@ use goose_ir::properties::direct_slot;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::properties::rewrite_with_properties;
 use goose_ir::transform_expr_up_opt;
+use goose_types::ColumnId;
+use goose_types::Schema;
 
 use super::bindings::slot;
 use super::bindings::total;
@@ -190,8 +190,8 @@ fn rebase_scan(
 /// Exposing `src.qualifier` on an unqualified output field only affects lookups for
 /// `(src.qualifier, dst.name)`. That is safe iff no other output field matches that key.
 fn qualifier_compatible(
-    src: &goose_ir::Field,
-    dst: &goose_ir::Field,
+    src: &goose_types::Field,
+    dst: &goose_types::Field,
     output: &Schema,
     idx: usize,
 ) -> bool {
@@ -262,7 +262,7 @@ fn rebase_project(
     true
 }
 
-fn schemas_type_compatible(a: &goose_ir::Schema, b: &goose_ir::Schema) -> bool {
+fn schemas_type_compatible(a: &goose_types::Schema, b: &goose_types::Schema) -> bool {
     a.len() == b.len()
         && a.fields
             .iter()
@@ -298,7 +298,7 @@ fn unique_group_projection(
 }
 
 // An aggregate with every input column in order implements row distinctness.
-fn identity_group(input: &LogicalPlan, groups: &[Expr], schema: &goose_ir::Schema) -> bool {
+fn identity_group(input: &LogicalPlan, groups: &[Expr], schema: &goose_types::Schema) -> bool {
     let src = input.schema();
     !groups.is_empty() && schemas_type_compatible(&src, schema) && groups.len() == src.len() && groups.iter().enumerate().all(|(i,e)| {
         matches!(e, Expr::Column { id, name, qualifier, .. } if src.resolve_column(*id, qualifier.as_deref(), name) == Some(i))
@@ -404,7 +404,7 @@ fn flatten_union(
     inputs: Vec<LogicalPlan>,
     all: bool,
     outer_distinct: bool,
-    schema: goose_ir::Schema,
+    schema: goose_types::Schema,
 ) -> Transformed<LogicalPlan> {
     // Even an empty input can block pushdown through a union. Keep that
     // boundary if removing or flattening it could hide a sibling's error.
@@ -516,7 +516,7 @@ impl OptimizerRule for RedundantElimination {
         "RedundantElimination"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         let res = rewrite_with_properties(plan, &mut |mut node, children| match &mut node {
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
@@ -630,7 +630,7 @@ impl OptimizerRule for RedundantElimination {
                 std::mem::take(inputs),
                 *all,
                 false,
-                std::mem::replace(schema, goose_ir::Schema::empty()),
+                std::mem::replace(schema, goose_types::Schema::empty()),
             )),
             LogicalPlan::Distinct { input } => match input.as_mut() {
                 LogicalPlan::Union {
@@ -644,7 +644,7 @@ impl OptimizerRule for RedundantElimination {
                         std::mem::take(inputs),
                         true,
                         true,
-                        std::mem::replace(schema, goose_ir::Schema::empty()),
+                        std::mem::replace(schema, goose_types::Schema::empty()),
                     );
                     let changed = !prev_all || result.transformed;
                     **input = result.data;
@@ -680,7 +680,7 @@ impl OptimizerRule for RedundantElimination {
                     std::mem::take(inputs),
                     true,
                     true,
-                    std::mem::replace(union_schema, goose_ir::Schema::empty()),
+                    std::mem::replace(union_schema, goose_types::Schema::empty()),
                 );
                 let changed = !prev_all || result.transformed;
                 **input = result.data;
@@ -715,9 +715,9 @@ impl OptimizerRule for RedundantElimination {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
 
@@ -797,11 +797,11 @@ mod tests {
     fn mixed_bound_and_unbound_schema_is_not_rebased() {
         let mut raw = Schema::new(vec![
             Field::new("x", DataType::Int64, true),
-            Field::new("y", DataType::Int64, true).with_id(goose_ir::ColumnId(1)),
+            Field::new("y", DataType::Int64, true).with_id(goose_types::ColumnId(1)),
         ]);
         let mut scan = goose_ir::TableScanSpec::new("t", raw.clone());
         let pred = Expr::Column {
-            id: goose_ir::ColumnId(2),
+            id: goose_types::ColumnId(2),
             qualifier: None,
             name: "x".into(),
             data_type: DataType::Int64,
@@ -809,7 +809,7 @@ mod tests {
         .gt(goose_ir::lit(0_i64));
         scan.filters.push(pred.clone());
         let input = crate::test_utils::filter(LogicalPlan::TableScan(scan), pred);
-        raw.fields[1].id = Some(goose_ir::ColumnId(2));
+        raw.fields[1].id = Some(goose_types::ColumnId(2));
         let plan = LogicalPlan::Project {
             input: Box::new(input.clone()),
             exprs: input.schema().fields.iter().map(col_ref).collect(),
@@ -884,7 +884,7 @@ mod tests {
         use goose_ir::TableScanSpec;
         use goose_ir::col_with_id;
         use goose_ir::lit;
-        use goose_ir::next_column_id;
+        use goose_types::next_column_id;
 
         let a_id = next_column_id();
         let b_id = next_column_id();

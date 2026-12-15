@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use asyncband::mutex::Mutex as AsyncMutex;
 use fastant::Instant;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -433,7 +433,7 @@ impl IcebergRestClient {
             } else {
                 let prefix = match self.fetch_config().await {
                     Ok(config) => config.overrides.get("prefix").cloned().unwrap_or_default(),
-                    Err(err) if err.code == goose_ir::ErrorCode::TableNotFound => String::new(),
+                    Err(err) if err.code == goose_common::ErrorCode::TableNotFound => String::new(),
                     Err(err) => return Err(err),
                 };
                 *cached = Some(prefix.clone());

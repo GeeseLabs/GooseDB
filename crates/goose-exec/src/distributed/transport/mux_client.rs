@@ -39,8 +39,8 @@ use crate::metrics::shuffle::{self};
 struct Owner {
     profile: Option<shuffle::PeerCounters>,
     receiver: u32,
-    host: Arc<goose_ir::GlobalContext>,
-    tenant: goose_ir::TenantTag,
+    host: Arc<goose_common::GlobalContext>,
+    tenant: goose_common::TenantTag,
 }
 // One producer can wait on any destination. Publish a reset before advancing
 // the same generation that drivers sample before offering a frame.
@@ -181,8 +181,8 @@ impl MuxStream {
                 owner: Owner {
                     receiver,
                     profile,
-                    host: goose_ir::GlobalContext::current(),
-                    tenant: goose_ir::TenantTag::current(),
+                    host: goose_common::GlobalContext::current(),
+                    tenant: goose_common::TenantTag::current(),
                 },
                 queue: VecDeque::new(),
                 flight: VecDeque::new(),

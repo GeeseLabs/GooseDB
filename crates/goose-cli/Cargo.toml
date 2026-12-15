@@ -41,11 +41,15 @@ bsize = { workspace = true }
 clap = { workspace = true }
 exn = { workspace = true }
 fastant = { workspace = true }
+goose-common = { workspace = true }
 goose-control = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 goose-vector = { workspace = true }
 log = { workspace = true }
 logforth = { workspace = true }

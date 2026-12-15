@@ -18,18 +18,18 @@ use std::sync::Arc;
 use goose_dataframe::SessionContext;
 use goose_dataframe::context::StatementPlan;
 use goose_exec::PhysicalPlanner;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::join_reductions::JoinReductions;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 fn fixture() -> SessionContext {
     use ScalarValue::*;

@@ -15,15 +15,15 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::ColumnKey;
+use goose_common::IrError;
 use goose_ir::Expr;
-use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
+use goose_types::ColumnKey;
+use goose_types::Schema;
 
 use super::cte::Replay;
 use super::predicate_pushdown::schema_has_unique_legacy_keys;
@@ -184,7 +184,7 @@ fn may_fail(expr: &Expr, input: &Schema) -> bool {
 /// rewrite itself must agree, or a kept output would read a pruned column.
 fn keeps_projection(
     expr: &Expr,
-    field: &goose_ir::Field,
+    field: &goose_types::Field,
     required: &HashSet<ColumnKey>,
     input: &Schema,
 ) -> bool {
@@ -194,7 +194,7 @@ fn keeps_projection(
 /// Whether pruning keeps an aggregate output; see [`keeps_projection`].
 fn keeps_aggregate(
     agg: &Expr,
-    field: &goose_ir::Field,
+    field: &goose_types::Field,
     required: &HashSet<ColumnKey>,
     input: &Schema,
 ) -> bool {
@@ -646,9 +646,9 @@ fn prune(
             let (final_exprs, final_schema, proj_changed) =
                 if kept_exprs.is_empty() && !exprs.is_empty() {
                     let constant = vec![goose_ir::lit(true).alias("__const")];
-                    let fields = Schema::new(vec![goose_ir::Field::new(
+                    let fields = Schema::new(vec![goose_types::Field::new(
                         "__const",
-                        goose_ir::DataType::Boolean,
+                        goose_types::DataType::Boolean,
                         false,
                     )]);
                     let changed = constant != *exprs || fields != *schema;
@@ -689,7 +689,7 @@ fn prune(
         } => {
             let before = window_exprs.len();
             let base_len = old_schema.len().saturating_sub(window_exprs.len());
-            let old_win_ids: Vec<Option<goose_ir::ColumnId>> = (0..window_exprs.len())
+            let old_win_ids: Vec<Option<goose_types::ColumnId>> = (0..window_exprs.len())
                 .map(|idx| old_schema.fields.get(base_len + idx).and_then(|f| f.id))
                 .collect();
             let keep_flags =
@@ -988,10 +988,10 @@ fn prune_set_inputs(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
     use crate::rules::cte::TEST_REPLAY_FIELDS;
@@ -1063,7 +1063,7 @@ mod tests {
                 (0..WIDTH)
                     .map(|i| {
                         Field::new(format!("{prefix}{i}"), DataType::Int64, false)
-                            .with_id(goose_ir::ColumnId(i as u32 + 1))
+                            .with_id(goose_types::ColumnId(i as u32 + 1))
                     })
                     .collect(),
             )
@@ -1115,7 +1115,7 @@ mod tests {
             if values && let LogicalPlan::WithCtes { ctes, .. } = &mut input {
                 ctes[0].plan = LogicalPlan::Values {
                     schema: layout("p"),
-                    rows: vec![vec![goose_ir::ScalarValue::Int64(1); WIDTH]],
+                    rows: vec![vec![goose_value::ScalarValue::Int64(1); WIDTH]],
                 };
             }
             TEST_REPLAY_FIELDS.set(0);
@@ -1205,7 +1205,7 @@ mod tests {
             let mut x = Field::new("x", DataType::Int64, false);
             x.qualifier = qualifier.map(String::from);
             let schema = Schema::new(vec![
-                Field::new("x", DataType::Int64, false).with_id(goose_ir::ColumnId(17)),
+                Field::new("x", DataType::Int64, false).with_id(goose_types::ColumnId(17)),
                 x,
             ]);
             let plan = LogicalPlan::WithCtes {
@@ -1244,7 +1244,7 @@ mod tests {
     #[test]
     fn pruning_only_removes_visible_scan_slots() {
         let schema = Schema::new(vec![
-            Field::new("hidden", DataType::Int64, false).with_id(goose_ir::ColumnId(17)),
+            Field::new("hidden", DataType::Int64, false).with_id(goose_types::ColumnId(17)),
             Field::new("k", DataType::Int64, false),
             Field::new("unused", DataType::Int64, false),
         ]);
@@ -1300,7 +1300,7 @@ mod tests {
             let plan = LogicalPlan::Join {
                 left: Box::new(LogicalPlan::Values {
                     schema: left.clone(),
-                    rows: vec![vec![goose_ir::ScalarValue::Int64(1)]; rows],
+                    rows: vec![vec![goose_value::ScalarValue::Int64(1)]; rows],
                 }),
                 right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                     "t",

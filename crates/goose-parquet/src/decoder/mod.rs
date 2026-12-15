@@ -51,11 +51,11 @@ pub use gather::gather_payload_column;
 pub use gather::gather_payload_column_with_loader;
 #[cfg(test)]
 use gather::gather_rle_raw_dict_dense;
+use goose_common::hash::TableSet;
+use goose_common::hash::hash_u64;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::hash::TableSet;
-use goose_ir::hash::hash_u64;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;

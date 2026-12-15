@@ -15,7 +15,7 @@
 //! Per-driver aggregation state and its spill lifetime.
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
@@ -38,7 +38,7 @@ pub(in crate::engine) struct AggregateDriver {
 
 impl AggregateDriver {
     fn ingest(&mut self, batch: &RowVector, flow_bytes: Option<u64>) -> exn::Result<(), ExecError> {
-        let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+        let _span = goose_common::timeline::enter(|| goose_common::timeline::Activity::Compute {
             operator: "HashAggregate",
             instance: Some(self.exec.metrics.profile_id()),
             rows: batch.active_rows(),
@@ -217,11 +217,11 @@ impl AggregateSink {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::col;
     use goose_ir::count_star;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     use goose_vector::SpillRuntime;
     use goose_vector::Vector;
 
@@ -261,7 +261,7 @@ mod tests {
         let mut sink =
             AggregateSink::new(exec.clone(), Some(coordinator.clone()), Some(pool.clone()));
         let keys = (0..65536)
-            .map(goose_ir::ScalarValue::Int64)
+            .map(goose_value::ScalarValue::Int64)
             .collect::<Vec<_>>();
         let column = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
         let input = RowVector::new(schema, vec![column]).unwrap();
@@ -324,8 +324,8 @@ mod tests {
             for row in 0..batch.active_rows() {
                 let values = batch.get_row(row);
                 let [
-                    goose_ir::ScalarValue::Int64(k),
-                    goose_ir::ScalarValue::Int64(1),
+                    goose_value::ScalarValue::Int64(k),
+                    goose_value::ScalarValue::Int64(1),
                 ] = values.as_slice()
                 else {
                     panic!("unexpected group {values:?}");

@@ -19,7 +19,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::Weak;
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use parking_lot::Mutex;
 
 use crate::error::ExecError;
@@ -150,8 +150,8 @@ impl SpillArbiter {
             result => return result,
         }
         let mut usage = self.arbitration.try_lock().unwrap_or_else(|| {
-            let _wait = goose_ir::timeline::enter(|| {
-                goose_ir::timeline::Activity::Wait("memory arbitration")
+            let _wait = goose_common::timeline::enter(|| {
+                goose_common::timeline::Activity::Wait("memory arbitration")
             });
             self.arbitration.lock()
         });
@@ -184,7 +184,8 @@ impl SpillArbiter {
             }
             let mut work = SpillWork::new(self.byte_limit - usage.written, &check_cancelled);
             let result = {
-                let _spill = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Spill);
+                let _spill =
+                    goose_common::timeline::enter(|| goose_common::timeline::Activity::Spill);
                 consumer.spill(&mut work)
             };
             usage.written = usage.written.saturating_add(work.written);

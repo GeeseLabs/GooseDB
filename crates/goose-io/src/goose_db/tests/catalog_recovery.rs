@@ -403,7 +403,7 @@ fn native_column_options_validate_schema() {
         let err = GooseWriteOptions::from_sink_options(&options)
             .validate_for_schema(&schema)
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+        assert_eq!(err.code, goose_common::ErrorCode::InvalidSql);
     }
 }
 

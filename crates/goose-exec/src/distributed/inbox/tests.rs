@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::IoError;
 use goose_vector::Vector;
 use goose_vector::encode_row_vector_chunk;
@@ -217,7 +217,7 @@ fn finished_stage_cpu_remains_observable_while_the_other_worker_runs() {
         .with_remote_charge(workers[0].scan_charge(7));
     {
         let _cpu = running.enter_query_cpu();
-        let clock = goose_ir::GlobalContext::current()
+        let clock = goose_common::GlobalContext::current()
             .executor_thread_clock()
             .unwrap();
         let start = clock.nanos().unwrap();
@@ -271,7 +271,7 @@ fn clearing_waits_for_this_jobs_stages_to_release_their_resources() {
 
 #[test]
 fn shuffle_credit_returns_the_only_worker_to_a_consumer() {
-    let host = goose_ir::GlobalContext::isolated().build();
+    let host = goose_common::GlobalContext::isolated().build();
     host.set_extension(Arc::new(crate::ExecGlobalContext::with_morsel_threads(1)));
     let _host = host.enter();
     let inbox = Arc::new(WorkerInbox::default());
@@ -295,7 +295,7 @@ fn shuffle_credit_returns_the_only_worker_to_a_consumer() {
         // and consumer both require a grant on the same persistent worker.
         scope.spawn(|| {
             let _host = host.enter();
-            let _tenant = goose_ir::TenantTag::new("gate", 100).unwrap().enter();
+            let _tenant = goose_common::TenantTag::new("gate", 100).unwrap().enter();
             crate::pool::MorselThreadPool::global().scope(1, &|_| {
                 registered.send(()).unwrap();
                 hold.lock()
@@ -308,7 +308,9 @@ fn shuffle_credit_returns_the_only_worker_to_a_consumer() {
             .unwrap();
         let producer = scope.spawn(|| {
             let _host = host.enter();
-            let _tag = goose_ir::TenantTag::new("producer", 100).unwrap().enter();
+            let _tag = goose_common::TenantTag::new("producer", 100)
+                .unwrap()
+                .enter();
             let _limit = goose_vector::QueryDeadline::after_ms(Some(5000)).enter();
             crate::pool::credit::run(1, |_| {
                 inbox
@@ -326,7 +328,7 @@ fn shuffle_credit_returns_the_only_worker_to_a_consumer() {
         first
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
-        let _tag = goose_ir::TenantTag::new("reader", 300).unwrap().enter();
+        let _tag = goose_common::TenantTag::new("reader", 300).unwrap().enter();
         crate::pool::MorselThreadPool::global().scope(1, &|_| {
             assert_eq!(stream.next_batch().unwrap().unwrap().num_rows, 64);
         });
@@ -364,7 +366,7 @@ fn shared_and_consumed_exchanges_charge_live_allocations_once() {
     assert_eq!(drain_all(&s2).unwrap().len(), 1);
     let before = inbox.tracked_bytes();
     let err = inbox.push_local(4, 2, 0, vec![batch], 1).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert!(err.message.contains("limit exceeded"));
     assert!(err.message.contains("--scratch-dir"));
     assert_eq!(inbox.tracked_bytes(), before);
@@ -390,10 +392,10 @@ fn receiver_distinguishes_lost_jobs_from_cancelled_ones() {
             code
         );
     };
-    check(goose_ir::ErrorCode::Transport);
+    check(goose_common::ErrorCode::Transport);
     inbox.open(7);
     inbox.flag(7).unwrap().store(true, Ordering::Release);
-    check(goose_ir::ErrorCode::Cancelled);
+    check(goose_common::ErrorCode::Cancelled);
 }
 
 #[test]
@@ -409,7 +411,7 @@ fn lazy_wire_mount_defers_decode_until_pull_and_spills_when_configured() {
         .open_stream(10, 1, None, false, MemoryPool::unbounded())
         .unwrap();
     let err = corrupt_stream.next_batch().unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
     inbox.clear(10).unwrap();
     assert_eq!(inbox.tracked_bytes(), 0);
 

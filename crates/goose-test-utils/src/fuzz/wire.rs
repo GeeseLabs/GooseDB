@@ -20,6 +20,7 @@
 
 use std::sync::OnceLock;
 
+use goose_common::ErrorCode;
 use goose_dataframe::SessionContext;
 use goose_exec::DistributedError;
 use goose_exec::distributed::protocol::BufReader;
@@ -42,11 +43,10 @@ use goose_exec::distributed::protocol::encode_scalar;
 use goose_exec::distributed::protocol::encode_schema;
 use goose_exec::distributed::protocol::encode_sink_spec;
 use goose_io::ensure_wire_chunk_compression;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
 use goose_ir::col_typed;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::decode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk_compressed;

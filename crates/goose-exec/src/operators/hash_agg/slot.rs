@@ -34,8 +34,8 @@ mod typed;
 mod update;
 
 pub use columnar::ColumnarAccs;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 pub use scalar::AggSlot;
@@ -57,7 +57,7 @@ use crate::operators::ordering::sql_cmp_f64;
 pub struct RollupPruneSpec {
     /// Finalized aggregate output schema (`[group_keys..., finalized_aggs...]`, with exact
     /// `ColumnId`s) so `window_exprs` can be evaluated against finalized complete-level rows.
-    pub final_schema: goose_ir::Schema,
+    pub final_schema: goose_types::Schema,
     /// Number of leading rollup levels (`0..complete_levels`) complete on each worker.
     pub complete_levels: usize,
     /// Inclusive prefix ranking window expressions (`Rank`, `DenseRank`, or `RowNumber`).

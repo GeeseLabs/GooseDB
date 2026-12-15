@@ -18,10 +18,10 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::hash::TableSet;
+use goose_common::ErrorCode;
+use goose_common::hash::TableSet;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
@@ -1034,9 +1034,9 @@ impl SpillableBatchBuffer {
 #[cfg(test)]
 mod tests {
     use goose_io::DiskSpillRuntime;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use parking_lot::Mutex;
 
     use super::*;

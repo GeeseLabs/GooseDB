@@ -17,8 +17,8 @@ use std::ops::Bound::Excluded;
 use std::ops::Bound::Unbounded;
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_io::OpenDalObjectStore;
-use goose_ir::ErrorCode;
 use parking_lot::Mutex;
 
 use super::JobRecord;

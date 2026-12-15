@@ -18,14 +18,14 @@ use goose_io::credentials::StorageCredentials;
 use goose_io::write_parquet_file;
 use goose_io::*;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -936,7 +936,7 @@ fn parquet_column_options_validate_schema_and_legacy_task_json() {
         let error = AdaptiveEncoderConfig::from_sink_options(&opts)
             .validate_for_schema(&schema)
             .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+        assert_eq!(error.code, goose_common::ErrorCode::InvalidSql);
     }
     let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
     for opts in [
@@ -949,14 +949,14 @@ fn parquet_column_options_validate_schema_and_legacy_task_json() {
                 .validate_for_schema(&schema)
                 .unwrap_err()
                 .code,
-            goose_ir::ErrorCode::InvalidSql
+            goose_common::ErrorCode::InvalidSql
         );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
-    let context = goose_ir::GlobalContext::isolated().build();
+    let context = goose_common::GlobalContext::isolated().build();
     let _guard = context.enter();
     let dir = TestDir::new("local_parquet_bypasses_process_cache");
     let parquet_path = dir.join("sales.parquet");
@@ -1041,7 +1041,7 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_cache() {
-    let context = goose_ir::GlobalContext::isolated().build();
+    let context = goose_common::GlobalContext::isolated().build();
     let _guard = context.enter();
     let dir = TestDir::new("local_snapshot_rewrite_with_process_cache");
     let parquet_path = dir.join("orders.parquet");
@@ -1066,7 +1066,7 @@ async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_
     );
     goose_io::caching::install_process_cache(cache.clone()).unwrap();
 
-    let read_all_rows = |src: &dyn TableSource| -> Vec<Vec<goose_ir::ScalarValue>> {
+    let read_all_rows = |src: &dyn TableSource| -> Vec<Vec<goose_value::ScalarValue>> {
         let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
         let mut rows = Vec::new();
         for m in &morsels {

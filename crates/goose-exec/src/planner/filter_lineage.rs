@@ -17,14 +17,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::properties::NumericBound;
 pub(crate) use goose_ir::properties::direct_slot as column_index;
 use goose_ir::properties::sum_bound;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::RuntimeFilter;
 use goose_vector::TableSource;
 
@@ -630,7 +630,7 @@ pub(crate) fn preceding_build_key<'a>(
     consumer: &'a PhysicalPlan,
     producer: &'a PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
-) -> Option<(goose_ir::Field, &'a PhysicalPlan)> {
+) -> Option<(goose_types::Field, &'a PhysicalPlan)> {
     let PhysicalPlan::HashJoin {
         left,
         right,
@@ -895,10 +895,10 @@ pub(crate) fn union_filters(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 

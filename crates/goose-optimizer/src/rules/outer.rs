@@ -18,12 +18,12 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::col_ref;
 use goose_ir::properties::direct_slot;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::bindings::slot;
 use super::bindings::total;
@@ -403,7 +403,7 @@ fn push_inner_below_left_side(
         || acb
             .fields
             .iter()
-            .map(goose_ir::Field::key)
+            .map(goose_types::Field::key)
             .collect::<std::collections::HashSet<_>>()
             .len()
             != acb.len()
@@ -487,10 +487,10 @@ fn push_inner_below_left_side(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
     #[test]
@@ -770,7 +770,7 @@ mod tests {
             Field::new("r_flag", DataType::Boolean, true),
         ]);
         let right = |e: &Expr| slot(e, &right).is_some();
-        let null_f64 = Expr::Literal(goose_ir::ScalarValue::Null(DataType::Float64));
+        let null_f64 = Expr::Literal(goose_value::ScalarValue::Null(DataType::Float64));
 
         // Correlated scalar-subquery pattern (e.g. TPC-DS Q01/Q06/Q30/Q32/Q81/Q92, TPC-H Q20):
         // l_val > CASE WHEN true THEN CASE WHEN (r_flag IS NULL) THEN NULL ELSE r_val END ELSE NULL
@@ -914,7 +914,7 @@ mod tests {
             LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
                 name,
                 Schema::new(vec![
-                    Field::new("id", DataType::Int64, false).with_id(goose_ir::ColumnId(id)),
+                    Field::new("id", DataType::Int64, false).with_id(goose_types::ColumnId(id)),
                 ]),
             ))
         };

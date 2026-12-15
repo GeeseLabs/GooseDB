@@ -32,7 +32,7 @@ pub(super) struct ArenaStringTable {
     arena: Vec<u8>,
     offsets: Vec<u32>,
     slots: Vec<u32>,
-    hasher: goose_ir::hash::TableHashBuilder,
+    hasher: goose_common::hash::TableHashBuilder,
 }
 
 impl ArenaStringTable {
@@ -41,7 +41,7 @@ impl ArenaStringTable {
             arena: Vec::new(),
             offsets: vec![0],
             slots: Vec::new(),
-            hasher: goose_ir::hash::TableHashBuilder,
+            hasher: goose_common::hash::TableHashBuilder,
         }
     }
 
@@ -54,7 +54,7 @@ impl ArenaStringTable {
             arena: Vec::new(),
             offsets: vec![0],
             slots: vec![u32::MAX; INITIAL_SLOTS],
-            hasher: goose_ir::hash::TableHashBuilder,
+            hasher: goose_common::hash::TableHashBuilder,
         })
     }
 

@@ -48,7 +48,7 @@ const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 64 * 1024;
 const MAX_READ_CACHE_FDS: usize = 16;
 
 fn read_cache_fd_limit() -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .open_file_limit()
         .map_or(MAX_READ_CACHE_FDS, |limit| (limit / 64).clamp(16, 128))
 }
@@ -418,7 +418,7 @@ impl DiskSpillFileWriter {
 
     pub fn finish_disk(mut self) -> exn::Result<DiskSpillFileReader, IoError> {
         {
-            let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+            let _io = goose_common::task_path::wait(goose_common::task_path::Wait::Spill);
             self.writer
                 .flush()
                 .map_err(|e| exn::Exn::new(crate::local_access_error(&self.file.path, e)))?;
@@ -445,7 +445,7 @@ impl DiskSpillFileWriter {
             .unwrap_or(usize::MAX);
         self.file.pages.grow_to(pages, "Memory-backed spill")?;
         {
-            let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+            let _io = goose_common::task_path::wait(goose_common::task_path::Wait::Spill);
             self.writer
                 .write_all(bytes)
                 .map_err(|e| crate::local_access_error(&self.file.path, e))?;
@@ -624,7 +624,7 @@ impl SpillFileReader for DiskSpillFileReader {
         };
         let mut bytes = vec![0; block.uncompressed_len as usize];
         {
-            let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+            let _io = goose_common::task_path::wait(goose_common::task_path::Wait::Spill);
             self.file
                 .reader()?
                 .read_exact_at(block.file_offset, &mut bytes)?;
@@ -684,7 +684,7 @@ impl SpillFileReader for DiskSpillFileReader {
                 .map_err(|_| IoError::overflow("Coalesced spill read span overflow"))?;
             let mut buf = vec![0; span_len];
             {
-                let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+                let _io = goose_common::task_path::wait(goose_common::task_path::Wait::Spill);
                 pread.read_exact_at(span_start, &mut buf)?;
             }
             let mut ranges = Vec::with_capacity(end - pos);
@@ -728,7 +728,7 @@ impl SpillFileReader for DiskSpillFileReader {
             let ulen = chunk.uncompressed_len as usize;
             compressed.resize(comp_len, 0);
             {
-                let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+                let _io = goose_common::task_path::wait(goose_common::task_path::Wait::Spill);
                 pread.read_exact_at(chunk.file_offset, &mut compressed)?;
             }
             let actual_crc = crc32fast::hash(&compressed);
@@ -768,11 +768,11 @@ mod tests {
     use std::io::SeekFrom;
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::ErrorCode;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_common::ErrorCode;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::Vector;
 
     use super::*;
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn bounded_writer_splits_selected_dictionary_without_losing_order() {
-        let context = goose_ir::GlobalContext::isolated()
+        let context = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(Some(2 << 20))
             .build();
         let _guard = context.enter();

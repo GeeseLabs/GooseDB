@@ -22,12 +22,13 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+
 use crate::BinaryOp;
-use crate::DataType;
 use crate::Expr;
 use crate::LogicalPlan;
-use crate::ScalarValue;
-use crate::Schema;
 use crate::SortExpr;
 use crate::UnaryOp;
 use crate::WindowFunc;
@@ -60,8 +61,8 @@ std::thread_local! {
     static TEST_EQUIVALENCE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Bind a column exactly as evaluation does, using authoritative [`crate::ColumnId`] when bound and
-/// rejecting ambiguous bare name matches when unbound.
+/// Bind a column exactly as evaluation does, using authoritative [`goose_types::ColumnId`] when
+/// bound and rejecting ambiguous bare name matches when unbound.
 pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     let Expr::Column {
         id,
@@ -98,7 +99,7 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
 /// for a rewrite. A duplicate bound ID must never fall back to a name lookup.
 pub struct SchemaSlotIndex<'a> {
     schema: &'a Schema,
-    by_id: HashMap<crate::ColumnId, IndexedSlot>,
+    by_id: HashMap<goose_types::ColumnId, IndexedSlot>,
     by_name: HashMap<&'a str, IndexedSlot>,
     by_qualified: HashMap<(&'a str, &'a str), IndexedSlot>,
 }
@@ -149,17 +150,17 @@ impl<'a> SchemaSlotIndex<'a> {
         self.schema
     }
 
-    pub fn first_by_key(&self, key: &crate::ColumnKey) -> Option<usize> {
+    pub fn first_by_key(&self, key: &goose_types::ColumnKey) -> Option<usize> {
         match key {
-            crate::ColumnKey::Id(id) => self.by_id.get(id),
-            crate::ColumnKey::Name(name) => self.by_name.get(name.as_str()),
+            goose_types::ColumnKey::Id(id) => self.by_id.get(id),
+            goose_types::ColumnKey::Name(name) => self.by_name.get(name.as_str()),
         }
         .map(|s| s.first)
     }
 
     fn lookup(
         &self,
-        id: crate::ColumnId,
+        id: goose_types::ColumnId,
         qualifier: Option<&str>,
         name: &str,
     ) -> Option<IndexedSlot> {
@@ -192,7 +193,7 @@ impl<'a> SchemaSlotIndex<'a> {
     /// Same first match as [`Schema::resolve_column`], including ID-less fallback.
     pub fn resolve_column(
         &self,
-        id: crate::ColumnId,
+        id: goose_types::ColumnId,
         qualifier: Option<&str>,
         name: &str,
     ) -> Option<usize> {
@@ -1457,8 +1458,8 @@ pub fn rewrite_with_properties(
     rewrite: &mut impl FnMut(
         LogicalPlan,
         &[LogicalProperties],
-    ) -> Result<crate::Transformed<LogicalPlan>, crate::IrError>,
-) -> Result<crate::Transformed<LogicalPlan>, crate::IrError> {
+    ) -> Result<crate::Transformed<LogicalPlan>, goose_common::IrError>,
+) -> Result<crate::Transformed<LogicalPlan>, goose_common::IrError> {
     #[stacksafe::stacksafe]
     fn visit(
         plan: LogicalPlan,
@@ -1466,8 +1467,9 @@ pub fn rewrite_with_properties(
         rewrite: &mut impl FnMut(
             LogicalPlan,
             &[LogicalProperties],
-        ) -> Result<crate::Transformed<LogicalPlan>, crate::IrError>,
-    ) -> Result<(crate::Transformed<LogicalPlan>, LogicalProperties), crate::IrError> {
+        )
+            -> Result<crate::Transformed<LogicalPlan>, goose_common::IrError>,
+    ) -> Result<(crate::Transformed<LogicalPlan>, LogicalProperties), goose_common::IrError> {
         let mut inputs = Vec::new();
         let mut local = if let LogicalPlan::WithCtes { ctes, .. } = &plan {
             Some((
@@ -1672,7 +1674,7 @@ fn bound_result_type(
     rhs: &DataType,
 ) -> Option<DataType> {
     match declared {
-        DataType::Null => crate::decimal::arithmetic_type(lhs, op, rhs),
+        DataType::Null => crate::expr::decimal::arithmetic_type(lhs, op, rhs),
         ty => Some(ty.clone()),
     }
 }
@@ -1767,7 +1769,6 @@ fn expr_numeric_bound_inner(
     decimal_types: bool,
     col_bound: &impl Fn(usize) -> Option<NumericBound>,
 ) -> Option<(DataType, NumericBound)> {
-    use crate::decimal;
     let child = |e| expr_numeric_bound_inner(e, schema, decimal_types, col_bound);
     let to_dec = |b| match b {
         NumericBound::Decimal(m, s) => Some((m, s)),
@@ -1784,12 +1785,15 @@ fn expr_numeric_bound_inner(
                     checked_integer_bound(lo, hi, ty)?
                 }
                 Some(b @ NumericBound::Decimal(m, s))
-                    if m >= 0 && matches!(decimal::parts(ty), Some((_, ts)) if ts == s) =>
+                    if m >= 0
+                        && matches!(goose_types::decimal::parts(ty), Some((_, ts)) if ts == s) =>
                 {
                     b
                 }
                 _ => {
-                    let (p, s) = decimal_types.then(|| decimal::parts(ty)).flatten()?;
+                    let (p, s) = decimal_types
+                        .then(|| goose_types::decimal::parts(ty))
+                        .flatten()?;
                     NumericBound::Decimal(10_i128.checked_pow(p.into())? - 1, s)
                 }
             };
@@ -1832,7 +1836,8 @@ fn expr_numeric_bound_inner(
                         *op
                     };
                     NumericBound::Decimal(
-                        decimal::fixed_arithmetic(to_dec(a)?, op, to_dec(b)?, *p, *s).ok()?,
+                        crate::expr::decimal::fixed_arithmetic(to_dec(a)?, op, to_dec(b)?, *p, *s)
+                            .ok()?,
                         *s,
                     )
                 }
@@ -1879,10 +1884,11 @@ pub fn sum_bound(input: &DataType, output: &DataType, max_rows: u64) -> Option<N
 
 #[cfg(test)]
 mod tests {
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
+
     use super::*;
-    use crate::DataType;
-    use crate::Field;
-    use crate::ScalarValue;
     use crate::TableScanSpec;
     use crate::col;
     use crate::lit;
@@ -1905,7 +1911,7 @@ mod tests {
 
     #[test]
     fn indexed_slot_resolution_matches_schema_scans() {
-        use crate::ColumnId;
+        use goose_types::ColumnId;
         let mut schema = integers(&["x", "x", "a.x", "a.b.x", "y", "y", "z"]);
         schema.fields[0].qualifier = Some("a".into());
         schema.fields[1].qualifier = Some("b".into());
@@ -1948,7 +1954,7 @@ mod tests {
             let index = SchemaSlotIndex::new(&schema);
             assert_eq!(index.by_qualified.len(), 1);
             assert_eq!(
-                index.resolve_column(crate::ColumnId::UNBOUND, Some(q), suffix),
+                index.resolve_column(goose_types::ColumnId::UNBOUND, Some(q), suffix),
                 Some(0)
             );
             assert_eq!(index.unique_slot(&reference), None);
@@ -2036,7 +2042,7 @@ mod tests {
             nulls_first: false,
         }];
         let mut consumer = producer.project(&[2, 0, 1]).unwrap();
-        consumer.fields[0].id = Some(crate::ColumnId(17));
+        consumer.fields[0].id = Some(goose_types::ColumnId(17));
         let p = facts.for_cte_consumer(&consumer);
         assert!(p.infallible && p.ordering.is_empty());
         assert_eq!(p.constants.get(&1), Some(&ScalarValue::Int64(7)));

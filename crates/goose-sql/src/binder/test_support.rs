@@ -16,11 +16,11 @@
 
 use std::collections::HashMap;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 use super::SchemaProvider;
 use super::SqlStatement;

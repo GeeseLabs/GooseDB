@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use goose_ir::Schema;
+use goose_types::Schema;
 
 use crate::batch::RowVector;
 use crate::buffer::MutableAlignedSlab;
@@ -359,12 +359,12 @@ mod chunk_tests {
         frame.extend_from_slice(&((MAX_DECOMPRESSED_CHUNK_BYTES as u32) + 1).to_le_bytes());
         frame.push(0);
         let error = decode_row_vector_chunk(&frame).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
     }
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
 
     use super::*;
     use crate::bitmap::Bitmap;
@@ -447,7 +447,7 @@ mod chunk_tests {
         s_frame[body_start + 4] = 1;
         let s_err =
             GooseFrame::mount_slab(MutableAlignedSlab::from_slice(&s_frame).freeze()).unwrap_err();
-        assert_eq!(s_err.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(s_err.code, goose_common::ErrorCode::DataCorruption);
 
         // 2. Corrupt a dictionary index in a chunk wire payload so it points outside value domain.
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
@@ -467,7 +467,7 @@ mod chunk_tests {
         let idx_offset = wire.len() - 8;
         wire[idx_offset] = 1;
         let err = decode_row_vector_chunk(&wire).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
         assert!(err.message.contains("Dictionary key"));
     }
 }

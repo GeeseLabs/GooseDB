@@ -146,7 +146,7 @@ fn fixture(sources: &[Source]) -> (Resolver, Arc<AtomicUsize>) {
             aliyun_ecs: ctx.clone(),
             imds: ctx,
         },
-        goose_ir::GlobalContext::isolated().build(),
+        goose_common::GlobalContext::isolated().build(),
     );
     (resolver, calls)
 }

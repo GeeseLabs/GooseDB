@@ -16,13 +16,13 @@
 
 use std::cmp::Ordering;
 
+use goose_common::ErrorCode;
 use goose_function::FuncRegistry;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
 use goose_ir::scalar_fn;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::Vector;
 
 use super::civil;
@@ -822,10 +822,10 @@ fn expected_fallback(func: ScalarFunc, types: &[DataType]) -> Option<&'static st
     }
 }
 
-struct Catalog(goose_ir::Schema);
+struct Catalog(goose_types::Schema);
 
 impl goose_sql::SchemaProvider for Catalog {
-    fn table_schema(&self, name: &str) -> Option<goose_ir::Schema> {
+    fn table_schema(&self, name: &str) -> Option<goose_types::Schema> {
         (name == "t").then(|| self.0.clone())
     }
 }
@@ -984,7 +984,7 @@ fn binder_expressions() -> (Vec<String>, Vec<String>) {
 }
 
 /// Collects the scalar function calls of every projection in `plan` with their input schema.
-fn function_calls(plan: &goose_ir::LogicalPlan, out: &mut Vec<(Expr, goose_ir::Schema)>) {
+fn function_calls(plan: &goose_ir::LogicalPlan, out: &mut Vec<(Expr, goose_types::Schema)>) {
     if let goose_ir::LogicalPlan::Project { input, exprs, .. } = plan {
         let schema = input.schema();
         for expr in exprs {
@@ -1006,9 +1006,9 @@ fn binder_argument_types_of_modeled_functions_have_a_reference() {
     let columns = sample_columns();
     let fields = columns
         .iter()
-        .map(|(name, value)| goose_ir::Field::new(*name, value.data_type(), true))
+        .map(|(name, value)| goose_types::Field::new(*name, value.data_type(), true))
         .collect();
-    let catalog = Catalog(goose_ir::Schema::new(fields));
+    let catalog = Catalog(goose_types::Schema::new(fields));
     let (required, optional) = binder_expressions();
     let mut seen = std::collections::HashSet::new();
     let mut fallbacks = std::collections::HashSet::new();

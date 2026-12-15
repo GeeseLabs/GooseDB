@@ -93,7 +93,7 @@ fn builtin_sink_formats_roundtrip_the_version_one_wire_layout() {
         decode_sink_spec(&mut BufReader::new(&retired.buf))
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::DataCorruption
+        goose_common::ErrorCode::DataCorruption
     );
 }
 
@@ -126,7 +126,7 @@ fn catalog_sink_keeps_the_pinned_base_in_the_worker_plan() {
 
 #[test]
 fn column_options_reject_invalid_counts_lengths_and_duplicates() {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
     use goose_ir::SinkFormat;
     use goose_ir::SinkSpec;
     use goose_ir::SinkWriteMode;
@@ -190,7 +190,7 @@ fn column_options_reject_invalid_counts_lengths_and_duplicates() {
 
 #[test]
 fn custom_sink_format_roundtrips_and_rejects_invalid_wire_data() {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
     use goose_ir::SinkFormat;
     use goose_ir::SinkSpec;
     use goose_ir::SinkWriteMode;
@@ -254,7 +254,7 @@ fn custom_sink_format_roundtrips_and_rejects_invalid_wire_data() {
 
 #[test]
 fn custom_sink_options_enforce_wire_limits() {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
     use goose_ir::SinkFormat;
     use goose_ir::SinkSpec;
     use goose_ir::SinkWriteMode;
@@ -311,10 +311,10 @@ fn custom_sink_options_enforce_wire_limits() {
 #[test]
 fn sink_plan_displays_sorted_keys_without_option_values() {
     use goose_ir::LogicalPlan;
-    use goose_ir::Schema;
     use goose_ir::SinkFormat;
     use goose_ir::SinkSpec;
     use goose_ir::SinkWriteMode;
+    use goose_types::Schema;
 
     let mut spec = SinkSpec::new(
         "out",
@@ -349,10 +349,10 @@ fn sink_plan_displays_sorted_keys_without_option_values() {
 
 #[cfg(test)]
 mod scan_projection_tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
 
@@ -380,9 +380,9 @@ mod scan_projection_tests {
             policy(true, true),
         ] {
             for tag in [
-                goose_ir::TenantTag::default(),
-                goose_ir::TenantTag::new("default", 300).unwrap(),
-                goose_ir::TenantTag::new("ops/team", 90).unwrap(),
+                goose_common::TenantTag::default(),
+                goose_common::TenantTag::new("default", 300).unwrap(),
+                goose_common::TenantTag::new("ops/team", 90).unwrap(),
             ] {
                 let _scope = tag.enter();
                 let requests = [
@@ -400,7 +400,7 @@ mod scan_projection_tests {
                         split_policy: split_policy.clone(),
                         memory_limit_bytes: Some(17),
                         deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
-                        tenant: goose_ir::TenantTag::current(),
+                        tenant: goose_common::TenantTag::current(),
                         max_scan_bytes: None,
                         outgoing: None,
                     },
@@ -417,7 +417,7 @@ mod scan_projection_tests {
                         split_policy: split_policy.clone(),
                         memory_limit_bytes: Some(17),
                         deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
-                        tenant: goose_ir::TenantTag::current(),
+                        tenant: goose_common::TenantTag::current(),
                         max_scan_bytes: None,
                         run_id: "test".into(),
                         sink_credentials: vec![],
@@ -431,14 +431,14 @@ mod scan_projection_tests {
                         let end = data.len() - 8 - tag.id().len();
                         assert_eq!(
                             WireMessage::decode(&data[..end]).unwrap_err().code,
-                            goose_ir::ErrorCode::DataCorruption
+                            goose_common::ErrorCode::DataCorruption
                         );
                         let mut invalid = data.clone();
                         let at = invalid.len() - 4;
                         invalid[at..].copy_from_slice(&0u32.to_le_bytes());
                         assert_eq!(
                             WireMessage::decode(&invalid).unwrap_err().code,
-                            goose_ir::ErrorCode::DataCorruption
+                            goose_common::ErrorCode::DataCorruption
                         );
                     }
                     match &decoded {
@@ -622,7 +622,7 @@ mod scan_projection_tests {
                 } else {
                     assert_eq!(
                         decoded.unwrap_err().code,
-                        goose_ir::ErrorCode::DataCorruption
+                        goose_common::ErrorCode::DataCorruption
                     );
                 }
             }
@@ -666,7 +666,7 @@ mod scan_projection_tests {
             MuxStreamFinishAck { stream },
             MuxStreamReset {
                 stream,
-                code: goose_ir::ErrorCode::Cancelled,
+                code: goose_common::ErrorCode::Cancelled,
             },
             MuxPing,
             MuxPong,
@@ -876,9 +876,9 @@ fn topn_profile_counters_survive_the_wire() {
 #[test]
 fn ordered_set_without_sort_key_is_rejected_before_execution() {
     use goose_ir::AggFunc;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::ScalarValue;
+    use goose_types::DataType;
+    use goose_value::ScalarValue;
     for func in [AggFunc::Mode, AggFunc::PercentileDisc] {
         let mut args = vec![Expr::Literal(ScalarValue::Int64(10))];
         if func == AggFunc::PercentileDisc {
@@ -900,11 +900,11 @@ fn ordered_set_without_sort_key_is_rejected_before_execution() {
 
 #[test]
 fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     for last in [None, Some(810_i64), Some(i64::MAX)] {
         let mut key = KeyRange {
             words: vec![0; KeyRange::MAX_WORDS],
@@ -924,15 +924,15 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             output: None,
         }];
         let msg = WireMessage::StageResult {
-            task_path: Some(goose_ir::task_path::Sample {
+            task_path: Some(goose_common::task_path::Sample {
                 phases: [7, 3, 2, 1],
                 driver_tail_ns: 4,
-                skew: Some(goose_ir::task_path::DriverSkew {
+                skew: Some(goose_common::task_path::DriverSkew {
                     span_ns: 8,
                     last_driver: 3,
                 }),
                 worker_wall_ns: 30,
-                breakdown: goose_ir::task_path::RestBreakdown {
+                breakdown: goose_common::task_path::RestBreakdown {
                     rpc_overhead_ns: 0,
                     stage_setup_ns: 2,
                     scan_io_ns: 3,
@@ -971,15 +971,15 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         };
         assert_eq!(
             task_path,
-            Some(goose_ir::task_path::Sample {
+            Some(goose_common::task_path::Sample {
                 phases: [7, 3, 2, 1],
                 driver_tail_ns: 4,
-                skew: Some(goose_ir::task_path::DriverSkew {
+                skew: Some(goose_common::task_path::DriverSkew {
                     span_ns: 8,
                     last_driver: 3
                 }),
                 worker_wall_ns: 30,
-                breakdown: goose_ir::task_path::RestBreakdown {
+                breakdown: goose_common::task_path::RestBreakdown {
                     rpc_overhead_ns: 0,
                     stage_setup_ns: 2,
                     scan_io_ns: 3,
@@ -1516,12 +1516,12 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
 
 #[test]
 fn partial_window_decode_rejects_unordered_or_filtered_ranking() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::SortExpr;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFunc;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     let input_schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
     let out_schema = Schema::new(vec![
@@ -1565,14 +1565,14 @@ fn partial_window_decode_rejects_unordered_or_filtered_ranking() {
 #[test]
 fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
     use goose_ir::AggFunc;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::SortExpr;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFunc;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
 
     use crate::operators::hash_agg::HashAggMode;
     use crate::operators::hash_agg::RollupPruneSpec;
@@ -1715,7 +1715,7 @@ fn dense_bloom_admission_tracks_rejected_probes_and_preserves_members() {
     // fail at least one of the three probes.
     const N: u64 = 45_000;
     let mut words = vec![0; 1024];
-    let hash = |i| goose_ir::hash::hash_u64(i * 31);
+    let hash = |i| goose_common::hash::hash_u64(i * 31);
     for i in 0..N {
         goose_vector::BloomFilter::insert_block_hash(&mut words, hash(i));
     }
@@ -1763,17 +1763,17 @@ fn key_range_keeps_tens_of_millions_of_keys_below_bloom_saturation() {
     assert!(
         (0..KEYS)
             .step_by(997)
-            .all(|i| bloom.might_contain_hash(goose_ir::hash::hash_u64(key(i) as u64)))
+            .all(|i| bloom.might_contain_hash(goose_common::hash::hash_u64(key(i) as u64)))
     );
 }
 
 #[test]
 fn explicit_bloom_memberships_round_trip_untruncated_with_several_scan_sets() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     // A small observed span inside a large shared Bloom ring.
     let keys: Vec<i64> = (1_000..1_400).step_by(7).collect();
     let mut bloom = KeyRange {
@@ -1863,11 +1863,11 @@ fn explicit_bloom_memberships_round_trip_untruncated_with_several_scan_sets() {
 
 #[test]
 fn scan_memberships_reject_excess_count_total_words_and_bad_bloom_rings() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::ScanKeySet;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
     let width = KeyRange::MAX_FILTER_KEYS + 1;
     let schema = Schema::new(
         (0..width)

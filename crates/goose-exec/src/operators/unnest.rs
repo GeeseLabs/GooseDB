@@ -15,16 +15,16 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
+use goose_common::hash::TableMap;
+use goose_common::hash::TableSet;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::VariantBuilder;
-use goose_ir::hash::TableMap;
-use goose_ir::hash::TableSet;
-use goose_ir::variant::VariantRef;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+use goose_variant::VariantBuilder;
+use goose_variant::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
@@ -613,7 +613,7 @@ impl Chunk {
 #[cfg(test)]
 mod tests {
     use goose_ir::col_ref;
-    use goose_ir::variant::parse_json;
+    use goose_variant::parse_json;
     use goose_vector::Bitmap;
     use goose_vector::SelectivityVector;
 

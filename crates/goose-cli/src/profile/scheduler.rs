@@ -100,7 +100,7 @@ impl Snapshot {
 mod linux {
     use std::collections::BTreeMap;
 
-    use goose_ir::GlobalContext;
+    use goose_common::GlobalContext;
 
     use super::Snapshot;
     use super::Thread;

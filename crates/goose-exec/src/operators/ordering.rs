@@ -15,8 +15,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_types::Schema;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -124,14 +124,14 @@ pub(super) fn sort_row_indices<T: Copy + Send + Sync>(
 /// greater than `+inf`.
 #[inline]
 pub(crate) fn sql_cmp_f64(a: f64, b: f64) -> Ordering {
-    goose_ir::types::OrderedF64(a).cmp(&goose_ir::types::OrderedF64(b))
+    goose_types::types::OrderedF64(a).cmp(&goose_types::types::OrderedF64(b))
 }
 
 /// Canonical SQL `f32` total ordering: `-0.0 == +0.0`, all `NaN`s compare equal and sort
 /// greater than `+inf`.
 #[inline]
 pub(crate) fn sql_cmp_f32(a: f32, b: f32) -> Ordering {
-    goose_ir::types::OrderedF32(a).cmp(&goose_ir::types::OrderedF32(b))
+    goose_types::types::OrderedF32(a).cmp(&goose_types::types::OrderedF32(b))
 }
 
 // Resolve the physical type once per key. Use the canonical SQL float contract:
@@ -230,10 +230,10 @@ pub(super) fn comparator<'a>(keys: &'a [FlatVector], specs: &[SortExpr]) -> Comp
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::AlignedBuffer;
 
     use super::*;

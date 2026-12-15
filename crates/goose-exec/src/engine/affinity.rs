@@ -15,7 +15,7 @@
 //! Stage-local bounded-load rendezvous placement for immutable scan ranges.
 use std::sync::Arc;
 
-use goose_ir::hash::hash_u64;
+use goose_common::hash::hash_u64;
 use goose_vector::IoMorsel;
 
 use crate::ExecError;
@@ -23,7 +23,7 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
 pub(crate) fn path_hash(path: &str) -> u64 {
-    goose_ir::hash::hash_bytes(path.as_bytes())
+    goose_common::hash::hash_bytes(path.as_bytes())
 }
 
 fn key(split: &IoMorsel, subdivide: bool) -> Option<u64> {

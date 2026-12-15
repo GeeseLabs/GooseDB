@@ -37,7 +37,7 @@ pub(super) fn check_shuffle(
 pub(super) fn wait_for_shuffle_credit(
     ticket: Option<crate::pool::DriverTicket>,
 ) -> Result<(), DistributedError> {
-    let _wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::Credit);
+    let _wait = goose_common::task_path::wait(goose_common::task_path::Wait::Credit);
     match crate::pool::credit::wait_for_credit(ticket.clone()) {
         crate::pool::credit::CreditWait::Resumed => Ok(()),
         crate::pool::credit::CreditWait::Blocking => {
@@ -406,19 +406,18 @@ impl DriverShuffleWriter<'_> {
                 _ => {
                     if !matches!(
                         column.data_type(),
-                        goose_ir::DataType::Int32
-                            | goose_ir::DataType::Int64
-                            | goose_ir::DataType::Date32
-                            | goose_ir::DataType::TimestampMicros
+                        goose_types::DataType::Int32
+                            | goose_types::DataType::Int64
+                            | goose_types::DataType::Date32
+                            | goose_types::DataType::TimestampMicros
                     ) {
                         return Err(DistributedError::data_corruption("Invalid build key type"));
                     }
                     let observe = |row| match column.get_scalar(row) {
-                        goose_ir::ScalarValue::Int32(v) | goose_ir::ScalarValue::Date32(v) => {
-                            add(i64::from(v))
-                        }
-                        goose_ir::ScalarValue::Int64(v)
-                        | goose_ir::ScalarValue::TimestampMicros(v) => add(v),
+                        goose_value::ScalarValue::Int32(v)
+                        | goose_value::ScalarValue::Date32(v) => add(i64::from(v)),
+                        goose_value::ScalarValue::Int64(v)
+                        | goose_value::ScalarValue::TimestampMicros(v) => add(v),
                         _ => {}
                     };
                     match &b.selection {

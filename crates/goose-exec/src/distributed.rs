@@ -15,10 +15,10 @@
 use std::fmt;
 
 use exn::Exn;
-use goose_ir::ErrorCode;
-use goose_ir::ErrorContext;
-use goose_ir::ErrorReport;
-use goose_ir::IrError;
+use goose_common::ErrorCode;
+use goose_common::ErrorContext;
+use goose_common::ErrorReport;
+use goose_common::IrError;
 use goose_vector::IoError;
 use goose_vector::VectorError;
 use goose_vector::report_from_exn_frame;
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn wire_error_preserves_exn_report_and_decodes_legacy_frames() {
-        use goose_ir::ErrorContext;
+        use goose_common::ErrorContext;
 
         let root = Exn::new(IoError::data_corruption("truncated parquet page"));
         let wrapped = root.raise(IoError::data_corruption("scan morsel failed"));

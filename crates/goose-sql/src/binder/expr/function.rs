@@ -14,9 +14,7 @@
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
 use goose_ir::UntypedExpr;
 use goose_ir::UntypedSortExpr;
 use goose_ir::UntypedWindowExpr;
@@ -24,6 +22,8 @@ use goose_ir::WindowFrame;
 use goose_ir::WindowFrameBound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use super::SelectAliases;
 use super::ensure_arity_untyped;
@@ -460,7 +460,7 @@ impl SqlBinder<'_> {
                 tail @ ..,
             ] = args_list
             && unit.quote_style.is_none()
-            && goose_ir::types::TemporalUnit::parse(&unit.value).is_some()
+            && goose_types::temporal::TemporalUnit::parse(&unit.value).is_some()
         {
             let mut args = vec![UntypedExpr::Literal(ScalarValue::Utf8(unit.value.clone()))];
             args.extend(self.lower_fn_args(tail, scope, aliases)?);
@@ -797,7 +797,7 @@ pub(in crate::binder) fn resolve_named_windows(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
     use goose_ir::Expr;
     use goose_ir::LogicalPlan;
 

@@ -16,20 +16,20 @@ use std::collections::HashSet;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnKey;
 use goose_ir::CteDef;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::binary;
 use goose_ir::cast;
 use goose_ir::col_ref;
 use goose_ir::lit;
-use goose_ir::next_column_id;
+use goose_types::ColumnKey;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
+use goose_value::ScalarValue;
 
 use super::SqlBinder;
 use super::SqlStatement;

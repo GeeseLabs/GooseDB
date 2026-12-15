@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::DataType;
-use goose_ir::Field;
 use goose_ir::JoinType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::count;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::*;
 use crate::operators::hash_agg::HashAggMode;

@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::thread;
 
+use goose_common::GlobalContext;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
@@ -38,22 +39,21 @@ use goose_io::StreamingParquetWriter;
 use goose_io::sample::lookup_sample_query;
 use goose_io::write_parquet_file;
 use goose_ir::ColumnStatistics;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::GlobalContext;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableStatistics;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
-use goose_ir::variant::VariantRef;
-use goose_ir::variant::parse_json;
 use goose_optimizer::Optimizer;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+use goose_variant::VariantRef;
+use goose_variant::parse_json;
 use goose_vector::IoError;
 use goose_vector::IoMorsel;
 use goose_vector::RowVector;
@@ -405,7 +405,7 @@ fn events(ids: std::ops::Range<i64>) -> (Schema, RowVector) {
         Field::new("account", DataType::Int64, false),
         Field::new("event_date", DataType::Date32, false),
     ]);
-    let day = goose_ir::parse_date32("2026-01-01").unwrap();
+    let day = goose_types::temporal::parse_date32("2026-01-01").unwrap();
     let batch = rows_from_columns(
         &schema,
         &[

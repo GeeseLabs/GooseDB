@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 
 use super::*;
 use crate::buffer::AlignedBuffer;

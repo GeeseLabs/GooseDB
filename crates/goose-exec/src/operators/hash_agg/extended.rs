@@ -16,11 +16,12 @@ use datasketches::hll::HllSketch;
 use datasketches::hll::HllType;
 use datasketches::hll::HllUnion;
 use goose_ir::AggFunc;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::VariantBuilder;
-use goose_ir::VariantValue;
-use goose_ir::variant::VariantRef;
+use goose_types::DataType;
+use goose_value::ScalarValue;
+use goose_value::VariantBuilderExt;
+use goose_variant::VariantBuilder;
+use goose_variant::VariantRef;
+use goose_variant::VariantValue;
 
 use super::AggSpec;
 use super::filtered::Value;
@@ -233,7 +234,7 @@ impl ExtendedAgg {
                         if samples.len() >= MAX_VALUE_BYTES / std::mem::size_of::<f64>() {
                             self.overflow = true;
                         } else {
-                            samples.push(f64::from_bits(goose_ir::types::canonical_f64_bits(x)));
+                            samples.push(f64::from_bits(goose_types::types::canonical_f64_bits(x)));
                         }
                     }
                     None => self.add(&value.scalar_at(row), None),
@@ -533,7 +534,7 @@ impl ExtendedAgg {
         }
     }
 
-    fn array_value(&self) -> Result<Option<VariantValue>, goose_ir::IrError> {
+    fn array_value(&self) -> Result<Option<VariantValue>, goose_common::IrError> {
         if let State::Array { builder, count, .. } = &self.state
             && *count != 0
         {
@@ -731,7 +732,7 @@ impl ExtendedAgg {
 
 // Normalize NaNs and signed zero for identical ranks in quickselect and spill radix order.
 pub(super) fn quantile_sample(value: &ScalarValue) -> Option<f64> {
-    scalar_as_f64(value).map(|x| f64::from_bits(goose_ir::types::canonical_f64_bits(x)))
+    scalar_as_f64(value).map(|x| f64::from_bits(goose_types::types::canonical_f64_bits(x)))
 }
 
 pub(super) fn quantile_index(count: usize, q: f64) -> (usize, usize, f64) {

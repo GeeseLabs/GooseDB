@@ -29,11 +29,11 @@ use goose_io::parquet_decoder::filter_column_morsel;
 use goose_io::parquet_decoder::gather_payload_column;
 use goose_io::pread::PreadFile;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::Vector;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
@@ -1870,7 +1870,7 @@ fn corrupt_bloom_degrades_gracefully_and_native_parquet_mutation_sweep() {
     // from the clean rows must be exactly what the reference decoder reads
     // from the same bytes, and a predicate scan may only return such rows
     // when they satisfy the predicate.
-    let full = goose_ir::GlobalContext::global()
+    let full = goose_common::GlobalContext::global()
         .env_var("GOOSE_MUTATION_FULL")
         .is_some_and(|v| v == "1");
     let stride = if full { 1 } else { 128 };

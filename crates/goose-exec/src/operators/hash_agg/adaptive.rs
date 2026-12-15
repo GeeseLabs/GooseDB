@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::Bitmap;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
@@ -569,7 +569,7 @@ fn merge_or_spill<K: GroupKeyStore>(
         Ok(()) => Ok(false),
         Err(error) => {
             let Some(spill) =
-                spill.filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
+                spill.filter(|_| error.code == goose_common::ErrorCode::MemoryLimitExceeded)
             else {
                 return Err(error);
             };

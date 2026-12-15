@@ -65,7 +65,7 @@ impl RemoteCatalogCache {
     }
 
     pub(crate) fn snapshot(&self) -> repl::CatalogSnapshot {
-        let now_ms = goose_ir::GlobalContext::current().now_unix_millis();
+        let now_ms = goose_common::GlobalContext::current().now_unix_millis();
         match &*self.state.borrow() {
             CatalogCacheState::Ready(snapshot) => return snapshot.clone(),
             CatalogCacheState::BackoffUntilMs(until) if now_ms < *until => {
@@ -323,13 +323,13 @@ impl Remote {
                 }
                 Some(state @ ("FAILED" | "CANCELLED")) => {
                     let fallback = if state == "CANCELLED" {
-                        goose_ir::ErrorCode::Cancelled
+                        goose_common::ErrorCode::Cancelled
                     } else {
-                        goose_ir::ErrorCode::Internal
+                        goose_common::ErrorCode::Internal
                     };
                     let code = j["error_code"]
                         .as_str()
-                        .and_then(goose_ir::ErrorCode::from_str_name)
+                        .and_then(goose_common::ErrorCode::from_str_name)
                         .unwrap_or(fallback);
                     return Err(
                         CliError::new(code, j["error"].as_str().unwrap_or("Job failed"))
@@ -916,7 +916,7 @@ mod tests {
             std::time::Duration::from_millis(80),
         );
 
-        let t0 = goose_ir::GlobalContext::isolated()
+        let t0 = goose_common::GlobalContext::isolated()
             .unix_micros(1_000_000)
             .build();
         {
@@ -926,7 +926,7 @@ mod tests {
         }
 
         // Within the 5s backoff window, repeated Tab completion does not hit the server.
-        let t1 = goose_ir::GlobalContext::isolated()
+        let t1 = goose_common::GlobalContext::isolated()
             .unix_micros(3_000_000)
             .build();
         {
@@ -937,7 +937,7 @@ mod tests {
 
         respond_ok.store(true, Ordering::SeqCst);
         // Past the 5s backoff window, the next snapshot refreshes automatically.
-        let t2 = goose_ir::GlobalContext::isolated()
+        let t2 = goose_common::GlobalContext::isolated()
             .unix_micros(6_500_000)
             .build();
         {
@@ -1191,7 +1191,7 @@ mod workspace_edits {
             &payload,
             Some("Cannot fetch job results"),
         );
-        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+        assert_eq!(err.code, goose_common::ErrorCode::DivisionByZero);
         assert!(
             err.message.len() > 600,
             "error message should not be truncated at 256 chars: len={}",
@@ -1212,7 +1212,7 @@ mod workspace_edits {
         // Empty body falls back to the caller-supplied fallback message.
         let empty_err =
             parse_http_error(reqwest::StatusCode::GONE, b"", Some("Job results expired"));
-        assert_eq!(empty_err.code, goose_ir::ErrorCode::Expired);
+        assert_eq!(empty_err.code, goose_common::ErrorCode::Expired);
         assert_eq!(empty_err.message, "Job results expired");
     }
 }

@@ -24,11 +24,11 @@ use std::io::SeekFrom;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
 use goose_ir::SinkOptions;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_value::ScalarValue;
 use goose_vector::GooseFrame;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanByteBudget;
@@ -122,7 +122,7 @@ fn all_types_nulls_and_empty_tables() {
         ScalarValue::Date32(5_124),
         ScalarValue::TimestampMicros(1_000_000_000_000),
         ScalarValue::Decimal128(-12_345, 8, 2),
-        ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"a":[2,null]}"#).unwrap()),
+        ScalarValue::Variant(goose_variant::parse_json(r#"{"a":[2,null]}"#).unwrap()),
         ScalarValue::Null(DataType::Null),
     ];
     let schema = Schema::new(
@@ -273,7 +273,7 @@ fn projected_remote_ranges_and_stage_pruning() {
 
 #[test]
 fn torn_tail_slot_fallback_and_append_recovery() {
-    let context = goose_ir::GlobalContext::builder_from_host().build();
+    let context = goose_common::GlobalContext::builder_from_host().build();
     let _guard = context.enter();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recovery.goose");
@@ -482,13 +482,13 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
             let err = corrupted
                 .read_morsel(&morsels[0], READ_BATCH_ROWS)
                 .unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+            assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
             assert!(err.message.contains("page checksum"), "{}", err.message);
         }
     }
     for name in ["gzip", "zstd(0)", "zstd(23)", "zstd(-1)", "zstd(2.5)"] {
         let err = CodecChoice::parse(Some(name)).err().unwrap();
-        assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+        assert_eq!(err.code, goose_common::ErrorCode::InvalidSql);
     }
 }
 
@@ -629,7 +629,7 @@ fn integer_encodings_only_accept_int64_backed_types() {
             let result = options.validate_for_schema(&schema);
             assert_eq!(result.is_ok(), accepted.contains(&name), "{ty} {name}");
             if let Err(err) = result {
-                assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+                assert_eq!(err.code, goose_common::ErrorCode::InvalidSql);
             }
         }
     }
@@ -662,8 +662,7 @@ fn explicit_integer_encodings_write_their_page_encoding() {
 
 #[test]
 fn nested_variant_column_frame_reads_only_complete_payloads() {
-    let value =
-        goose_ir::variant::parse_json(r#"{"city":["Zürich",null],"values":[1,2]}"#).unwrap();
+    let value = goose_variant::parse_json(r#"{"city":["Zürich",null],"values":[1,2]}"#).unwrap();
     let batch = one_column(DataType::Variant, vec![ScalarValue::Variant(value); 3]);
     let raw = GooseFrame::encode_batch(&batch);
     assert_eq!(mount_frame(&raw), batch);
@@ -671,7 +670,7 @@ fn nested_variant_column_frame_reads_only_complete_payloads() {
         let partial = goose_vector::AlignedSlab::from_slice(&raw[..size]);
         assert_eq!(
             GooseFrame::mount_slab(partial).unwrap_err().code,
-            goose_ir::ErrorCode::DataCorruption
+            goose_common::ErrorCode::DataCorruption
         );
     }
 }
@@ -951,7 +950,7 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
     GooseDb::append_batches(&path, "wide", &wide.schema, std::slice::from_ref(&wide)).unwrap();
     let huge = make_const(DataType::Utf8, ScalarValue::Utf8("b".repeat(1 << 20)), 70);
     GooseDb::append_batches(&path, "huge", &huge.schema, std::slice::from_ref(&huge)).unwrap();
-    let value = goose_ir::variant::parse_json(&format!("\"{}\"", "c".repeat(8192))).unwrap();
+    let value = goose_variant::parse_json(&format!("\"{}\"", "c".repeat(8192))).unwrap();
     let variant = make_const(DataType::Variant, ScalarValue::Variant(value), 6000);
     GooseDb::append_batches(
         &path,
@@ -1288,7 +1287,7 @@ fn parallel_stripe_encoding_matches_sequential_bytes_and_round_trips() {
     }
 
     // Stripes encoded on four threads read back every row.
-    let ctx = goose_ir::GlobalContext::builder_from_host()
+    let ctx = goose_common::GlobalContext::builder_from_host()
         .parallelism(4)
         .build();
     let _guard = ctx.enter();

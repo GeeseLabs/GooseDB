@@ -16,15 +16,16 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+
 use super::ColumnStatistics;
 use super::Estimate;
 use super::Provenance;
 use crate::BinaryOp;
-use crate::DataType;
 use crate::Expr;
-use crate::Field;
-use crate::ScalarValue;
-use crate::Schema;
 use crate::domain::DomainCut as Cut;
 use crate::domain::ObservedDomain;
 use crate::domain::ProvenDomain;

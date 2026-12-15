@@ -17,9 +17,9 @@
 use std::cmp::Ordering;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::DataRange;
 use goose_vector::NullRange;
 use goose_vector::OrderedF32;
@@ -509,8 +509,8 @@ pub(crate) fn eval_range_scalar_builtin(
                 range: (lo, hi),
                 contains_null,
             } => {
-                let (y0, _, _) = goose_ir::civil_from_days(*lo);
-                let (y1, _, _) = goose_ir::civil_from_days(*hi);
+                let (y0, _, _) = goose_types::temporal::civil_from_days(*lo);
+                let (y1, _, _) = goose_types::temporal::civil_from_days(*hi);
                 NullRange::new((y0.min(y1), y0.max(y1)), *contains_null)
             }
         })),
@@ -520,8 +520,8 @@ pub(crate) fn eval_range_scalar_builtin(
                 range: (lo, hi),
                 contains_null,
             } => {
-                let (y0, m0, _) = goose_ir::civil_from_days(*lo);
-                let (y1, m1, _) = goose_ir::civil_from_days(*hi);
+                let (y0, m0, _) = goose_types::temporal::civil_from_days(*lo);
+                let (y1, m1, _) = goose_types::temporal::civil_from_days(*hi);
                 let bounds = if y0 == y1 {
                     (m0 as i32, m1 as i32)
                 } else {
@@ -536,8 +536,8 @@ pub(crate) fn eval_range_scalar_builtin(
                 range: (lo, hi),
                 contains_null,
             } => {
-                let (y0, m0, d0) = goose_ir::civil_from_days(*lo);
-                let (y1, m1, d1) = goose_ir::civil_from_days(*hi);
+                let (y0, m0, d0) = goose_types::temporal::civil_from_days(*lo);
+                let (y1, m1, d1) = goose_types::temporal::civil_from_days(*hi);
                 let bounds = if y0 == y1 && m0 == m1 {
                     (d0 as i32, d1 as i32)
                 } else {

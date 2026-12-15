@@ -37,8 +37,8 @@ use arrow_array::UInt64Array;
 use arrow_schema::DataType as ArrowType;
 use arrow_schema::Field as ArrowField;
 use arrow_schema::Schema as ArrowSchema;
-use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
+use goose_common::ErrorCode;
+use goose_value::ScalarValue;
 use goose_vector::ColumnEndpoints;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Type as PhysicalType;
@@ -319,7 +319,7 @@ fn parquet_endpoints_decode_decimals_of_every_storage() {
     );
     let table = ParquetTableSource::open("t", vec![path]).unwrap();
     for (name, precision, top) in columns {
-        let decimal = |v| goose_ir::decimal::checked(v, precision, 2).unwrap();
+        let decimal = |v| goose_value::decimal::checked(v, precision, 2).unwrap();
         assert_eq!(
             endpoints(&table, name),
             range(decimal(-top), decimal(top)),
@@ -504,9 +504,9 @@ fn parquet_endpoints_stop_while_loading_deferred_footers() {
             (path.to_string_lossy().into_owned(), len)
         })
         .collect();
-    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+    let schema = goose_types::Schema::new(vec![goose_types::Field::new(
         "seq",
-        goose_ir::DataType::Int64,
+        goose_types::DataType::Int64,
         true,
     )]);
     let open = || {
@@ -642,7 +642,7 @@ fn parquet_endpoints_decode_binary_and_variable_length_decimals() {
     }
     writer.close().unwrap();
     let table = ParquetTableSource::open("t", vec![decimal]).unwrap();
-    let value = |v| goose_ir::decimal::checked(v, 10, 2).unwrap();
+    let value = |v| goose_value::decimal::checked(v, 10, 2).unwrap();
     // 300, -5, 70000 and -129 hundredths.
     assert_eq!(endpoints(&table, "d"), range(value(-129), value(70_000)));
     std::fs::remove_dir_all(dir).unwrap();

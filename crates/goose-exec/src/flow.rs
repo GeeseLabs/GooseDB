@@ -15,8 +15,8 @@
 //! Opt-in per-query execution dataflow sampler (`goose-flow-v0` JSON Lines).
 //!
 //! Activated only when **both** `GOOSE_FLOW_SAMPLE_MS` (> 0) and `GOOSE_FLOW_SAMPLE_OUT`
-//! (non-empty file path) are set in [`goose_ir::GlobalContext`]. When disabled, execution does not
-//! allocate a registry, does not spawn a sampling thread, and skips per-batch decoded-byte
+//! (non-empty file path) are set in [`goose_common::GlobalContext`]. When disabled, execution does
+//! not allocate a registry, does not spawn a sampling thread, and skips per-batch decoded-byte
 //! accounting.
 //!
 //! ## Field semantics (`goose-flow-v0`)
@@ -54,7 +54,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use fastant::Instant;
-use goose_ir::GlobalContext;
+use goose_common::GlobalContext;
 use goose_ir::TableScanSpec;
 use goose_vector::ScanByteBudget;
 use goose_vector::SpillRuntime;
@@ -1096,18 +1096,18 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use goose_common::GlobalContext;
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::GlobalContext;
     use goose_ir::LogicalPlan;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::count_star;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::TableSource;
@@ -1216,9 +1216,9 @@ mod tests {
 
     #[test]
     fn always_on_pipeline_and_driver_ids_work_without_timeline_observer() {
-        assert!(!goose_ir::timeline::is_active());
-        let p1 = goose_ir::timeline::pipeline_id();
-        let p2 = goose_ir::timeline::pipeline_id();
+        assert!(!goose_common::timeline::is_active());
+        let p1 = goose_common::timeline::pipeline_id();
+        let p2 = goose_common::timeline::pipeline_id();
         assert_ne!(p1, 0);
         assert_ne!(p2, 0);
         assert_ne!(p1, p2);
@@ -1243,7 +1243,7 @@ mod tests {
         let _lock = SAMPLER_TEST_LOCK.lock();
         let out_path = std::env::temp_dir().join(format!(
             "goose_flow_local_{}.jsonl",
-            goose_ir::timeline::pipeline_id()
+            goose_common::timeline::pipeline_id()
         ));
         let _ = std::fs::remove_file(&out_path);
 
@@ -1363,7 +1363,7 @@ mod tests {
         // Also verify streaming execution path (`execute_physical_plan_stream`).
         let stream_out = std::env::temp_dir().join(format!(
             "goose_flow_stream_{}.jsonl",
-            goose_ir::timeline::pipeline_id()
+            goose_common::timeline::pipeline_id()
         ));
         let _ = std::fs::remove_file(&stream_out);
         let stream_host = ctx_with_env(&[
@@ -1389,7 +1389,7 @@ mod tests {
         let _lock = SAMPLER_TEST_LOCK.lock();
         let out_path = std::env::temp_dir().join(format!(
             "goose_flow_dist_{}.jsonl",
-            goose_ir::timeline::pipeline_id()
+            goose_common::timeline::pipeline_id()
         ));
         let _ = std::fs::remove_file(&out_path);
         let host = ctx_with_env(&[
@@ -1545,7 +1545,7 @@ mod tests {
         let _lock = SAMPLER_TEST_LOCK.lock();
         let out_path = std::env::temp_dir().join(format!(
             "goose_flow_threads_{}.jsonl",
-            goose_ir::timeline::pipeline_id()
+            goose_common::timeline::pipeline_id()
         ));
         let _ = std::fs::remove_file(&out_path);
         let host = host_ctx_with_env(&[
@@ -1579,7 +1579,7 @@ mod tests {
             let _op = enter_op(&metrics);
             // Fan out across the global MorselThreadPool so worker threads inherit flow_op="n0".
             crate::pool::MorselThreadPool::global().map(4, 4, |_| {
-                let clock = goose_ir::GlobalContext::current()
+                let clock = goose_common::GlobalContext::current()
                     .executor_thread_clock()
                     .unwrap();
                 let start = clock.nanos().unwrap();

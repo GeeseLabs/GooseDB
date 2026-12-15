@@ -18,18 +18,18 @@ use std::collections::HashSet;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::next_column_id;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_types::next_column_id;
 
 use super::super::bindings::canonical;
 use super::super::bindings::map_columns;
@@ -149,7 +149,7 @@ impl Rewrite {
         let func = match func {
             AggFunc::Sum
                 if data_type.is_integer()
-                    || matches!(data_type, goose_ir::DataType::Decimal(..)) =>
+                    || matches!(data_type, goose_types::DataType::Decimal(..)) =>
             {
                 WindowFunc::Sum
             }
@@ -172,7 +172,7 @@ impl Rewrite {
     }
 }
 
-fn strict_scalar(expr: &Expr, schema: &goose_ir::Schema) -> bool {
+fn strict_scalar(expr: &Expr, schema: &goose_types::Schema) -> bool {
     match unalias(expr) {
         e @ Expr::Column { .. } => slot(e, schema) == Some(0),
         Expr::Cast { expr, .. } => strict_scalar(expr, schema),
@@ -237,7 +237,7 @@ fn same_equality(expr: &Expr, a: &Expr, b: &Expr, schema: &Schema) -> bool {
     matches!(expr, Expr::BinaryExpr { left, right, op: BinaryOp::Eq, .. } if same(left, right) || same(right, left))
 }
 
-fn bound_column<'a>(c: &Expr, schema: &'a Schema) -> Option<&'a goose_ir::Field> {
+fn bound_column<'a>(c: &Expr, schema: &'a Schema) -> Option<&'a goose_types::Field> {
     let Expr::Column { id, .. } = c else {
         return None;
     };

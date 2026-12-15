@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_ir::ErrorCode;
+use goose_common::ErrorCode;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 
@@ -519,7 +519,7 @@ impl GooseTableSource {
                         } else if entry.encoding == PageEncoding::Plain
                             && matches!(
                                 field.data_type,
-                                goose_ir::DataType::Utf8 | goose_ir::DataType::Binary
+                                goose_types::DataType::Utf8 | goose_types::DataType::Binary
                             )
                             && entry.codec != PageCodec::None
                         {
@@ -1032,7 +1032,7 @@ impl GooseTableSource {
                             } else if entry.encoding == PageEncoding::Plain
                                 && matches!(
                                     field.data_type,
-                                    goose_ir::DataType::Utf8 | goose_ir::DataType::Binary
+                                    goose_types::DataType::Utf8 | goose_types::DataType::Binary
                                 )
                                 && entry.codec != PageCodec::None
                             {
@@ -1102,7 +1102,7 @@ impl GooseTableSource {
                                 } else {
                                     parts.push(goose_vector::Vector::Constant(
                                         goose_vector::ConstantVector {
-                                            value: goose_ir::ScalarValue::Null(
+                                            value: goose_value::ScalarValue::Null(
                                                 field.data_type.clone(),
                                             ),
                                             len: sb.num_rows as usize,

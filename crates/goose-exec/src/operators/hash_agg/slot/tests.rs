@@ -15,11 +15,11 @@
 use std::sync::Arc;
 
 use goose_ir::AggFunc;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::Vector;
 
 use super::AggSlot;
@@ -142,7 +142,7 @@ fn decimal_totals_survive_every_merge_order() {
                         }
                         assert_eq!(
                             total.finalize(&ty).unwrap_err().code,
-                            goose_ir::ErrorCode::Overflow
+                            goose_common::ErrorCode::Overflow
                         );
                     }
                 }
@@ -165,7 +165,7 @@ fn signed_sum_checks_emission_after_combining_wide_accumulators() {
     scalar.add_scalar(&plus);
     assert_eq!(
         scalar.finalize(&DataType::Int64).unwrap_err().code,
-        goose_ir::ErrorCode::Overflow
+        goose_common::ErrorCode::Overflow
     );
     cancelling.add_scalar(&minus);
     scalar.merge(&cancelling);
@@ -201,7 +201,7 @@ fn signed_sum_checks_emission_after_combining_wide_accumulators() {
             .emit_columns(0, 3, HashAggMode::Single)
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::Overflow
+        goose_common::ErrorCode::Overflow
     );
     let encoded = states.emit_columns(0, 3, HashAggMode::Partial).unwrap();
     assert_eq!(encoded.len(), 2);
@@ -222,7 +222,7 @@ fn signed_sum_checks_emission_after_combining_wide_accumulators() {
             dst.emit_columns(group, 1, HashAggMode::Final)
                 .unwrap_err()
                 .code,
-            goose_ir::ErrorCode::Overflow
+            goose_common::ErrorCode::Overflow
         );
     }
     dst.merge_partials(&[0, 1], &[], &cancel).unwrap();
@@ -279,7 +279,7 @@ fn signed_sum_emits_its_declared_width() {
     slot.add_scalar(&ScalarValue::Int32(i32::MAX));
     assert_eq!(
         slot.finalize(&DataType::Int32).unwrap_err().code,
-        goose_ir::ErrorCode::Overflow
+        goose_common::ErrorCode::Overflow
     );
     let col = TypedAccCol::SumI64 {
         sums: vec![5, 0, i128::from(i32::MAX) + 1],
@@ -293,7 +293,7 @@ fn signed_sum_emits_its_declared_width() {
         col.emit_slice(2, 1, &spec, HashAggMode::Single)
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::Overflow
+        goose_common::ErrorCode::Overflow
     );
 }
 
@@ -432,7 +432,7 @@ fn finalize_partial_column_fast_paths_handle_constant_high_and_count() {
             Arc::new(Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), 1)),
         ])
         .unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(err.code, goose_common::ErrorCode::Overflow);
 
     // Signed SUM fast path reuses flat low zero-copy for matching constant high limb (0 or -1)
     // and still rejects sign-mismatch overflows.
@@ -478,5 +478,5 @@ fn finalize_partial_column_fast_paths_handle_constant_high_and_count() {
     let overflow_signed = i64_spec
         .finalize_partial_column(&[neg_low, hi0])
         .unwrap_err();
-    assert_eq!(overflow_signed.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(overflow_signed.code, goose_common::ErrorCode::Overflow);
 }

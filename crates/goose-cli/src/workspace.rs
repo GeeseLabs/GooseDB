@@ -50,7 +50,7 @@ pub fn init(path: &Path) -> exn::Result<(), CliError> {
 //   auth = secret.catalog
 // }
 "#;
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .create_host_file(path, STARTER.as_bytes())
         .map_err(|error| {
             CliError::invalid_arg(format!(
@@ -69,7 +69,7 @@ pub fn location(
     flag.or_else(|| crate::config::non_empty_env("GOOSE_WORKSPACE"))
         .or(configured)
         .or_else(|| {
-            let host = goose_ir::GlobalContext::current();
+            let host = goose_common::GlobalContext::current();
             if !discover {
                 return None;
             }
@@ -229,7 +229,7 @@ pub fn edit(
 }
 
 pub(crate) fn read_local_script(path: &Path) -> exn::Result<String, CliError> {
-    let host = goose_ir::GlobalContext::current();
+    let host = goose_common::GlobalContext::current();
     if goose_io::is_stdin_location(&path.to_string_lossy()) || !host.host_file_is_regular(path) {
         exn::bail!(CliError::invalid_arg(format!(
             "Workspace is not a regular file: {}",
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn bootstrap_credentials_are_scoped_to_a_trusted_remote_workspace() {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .env("GOOSE_WORKSPACE_AUTH_FILE", "/etc/goose/bootstrap.goose")
             .host_file("/etc/goose/bootstrap.goose", r#"secret bootstrap s3 {scope="s3://config/workspaces" key_id="fixture-id" secret="fixture-key"}"#)
             .build();

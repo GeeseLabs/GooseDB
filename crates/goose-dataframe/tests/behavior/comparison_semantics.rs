@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use goose_dataframe::SessionContext;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 
 use crate::rows::collect_rows;
 use crate::sql_fixture::SqlFixture;

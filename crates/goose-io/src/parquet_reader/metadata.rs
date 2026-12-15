@@ -16,9 +16,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 pub use goose_parquet::metadata::compressed_leaf_bytes;
 pub use goose_parquet::metadata::extract_rg_col_stats_with_order;
 pub use goose_parquet::metadata::extract_rg_stats;
@@ -30,6 +27,9 @@ pub(crate) use goose_parquet::schema::ScalarEncoding;
 pub(crate) use goose_parquet::schema::map_parquet_type;
 pub use goose_parquet::schema::parquet_schema_from_metadata;
 pub(crate) use goose_parquet::schema::scalar_encoding;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
@@ -175,8 +175,8 @@ pub(super) fn load_local_files_parallel_with(
     let slots: Vec<std::sync::OnceLock<CachedParquetFile>> = (0..keys.len())
         .map(|_| std::sync::OnceLock::new())
         .collect();
-    let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
+    let host = goose_common::GlobalContext::current();
+    let tenant = goose_common::TenantTag::current();
     let deadline = crate::object_store::io_deadline();
     let work = || {
         let mut scratch = Vec::new();

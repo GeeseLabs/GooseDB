@@ -15,11 +15,11 @@
 use std::cmp::Ordering;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::types::days_from_civil_wide;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_types::temporal::days_from_civil_wide;
+use goose_value::ScalarValue;
 use goose_vector::DataRange;
 
 use crate::iceberg::manifest::PartitionFieldSummary;
@@ -149,7 +149,7 @@ fn truncate_upper(value: &ScalarValue, width: u32) -> Option<ScalarValue> {
         ScalarValue::Int64(n) => ScalarValue::Int64(n.checked_add(i64::from(after))?),
         ScalarValue::Decimal128(n, precision, scale) => {
             let high = n.checked_add(i128::from(after))?;
-            goose_ir::decimal::checked(high, *precision, *scale).ok()?
+            goose_value::decimal::checked(high, *precision, *scale).ok()?
         }
         ScalarValue::Utf8(s) if s.chars().count() < width as usize => value.clone(),
         ScalarValue::Binary(b) if b.len() < width as usize => value.clone(),
@@ -439,7 +439,7 @@ fn partition_hash(value: &ScalarValue) -> Option<u32> {
             murmur3(&value.to_le_bytes())
         }
         ScalarValue::Decimal128(value, _, _) => {
-            murmur3(&goose_ir::decimal::minimal_be_bytes(*value))
+            murmur3(&goose_types::decimal::minimal_be_bytes(*value))
         }
         ScalarValue::Utf8(value) => murmur3(value.as_bytes()),
         ScalarValue::Binary(value) => murmur3(value),
@@ -477,16 +477,16 @@ fn murmur3(input: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::parse_date32;
-    use goose_ir::types::parse_iso_timestamp_micros;
+    use goose_types::temporal::parse_date32;
+    use goose_types::temporal::parse_iso_timestamp_micros;
 
     use super::*;
 
     #[test]
     fn temporal_bounds_prune_manifest_summaries_and_file_partitions() {
         let schema = Schema::new(vec![
-            goose_ir::Field::new("event_day", DataType::Date32, true),
-            goose_ir::Field::new("event_time", DataType::TimestampMicros, true),
+            goose_types::Field::new("event_day", DataType::Date32, true),
+            goose_types::Field::new("event_time", DataType::TimestampMicros, true),
         ]);
         let late_1969 = ScalarValue::Date32(parse_date32("1969-12-31").unwrap());
         let first_1970 = ScalarValue::Date32(0);
@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn absent_partition_bounds_do_not_prove_all_values_are_null() {
-        let schema = Schema::new(vec![goose_ir::Field::new("n", DataType::Int64, true)]);
+        let schema = Schema::new(vec![goose_types::Field::new("n", DataType::Int64, true)]);
         let mut pruner = PartitionPruner::new(&schema);
         pruner.add_summary(
             0,
@@ -535,9 +535,9 @@ mod tests {
     #[test]
     fn bucket_and_prefix_projections_keep_compatible_values_and_sql_nulls() {
         let schema = Schema::new(vec![
-            goose_ir::Field::new("id", DataType::Int64, true),
-            goose_ir::Field::new("prefix", DataType::Utf8, true),
-            goose_ir::Field::new("binary", DataType::Binary, true),
+            goose_types::Field::new("id", DataType::Int64, true),
+            goose_types::Field::new("prefix", DataType::Utf8, true),
+            goose_types::Field::new("binary", DataType::Binary, true),
         ]);
         let mut pruner = PartitionPruner::new(&schema);
         let bucket = (partition_hash(&ScalarValue::Int64(34)).unwrap() & 0x7fff_ffff) % 31;
@@ -577,8 +577,8 @@ mod tests {
     #[test]
     fn projected_bounds_keep_rows_matching_cross_type_comparisons() {
         let schema = Schema::new(vec![
-            goose_ir::Field::new("amount", DataType::Decimal(38, 0), true),
-            goose_ir::Field::new("text_date", DataType::Utf8, true),
+            goose_types::Field::new("amount", DataType::Decimal(38, 0), true),
+            goose_types::Field::new("text_date", DataType::Utf8, true),
         ]);
         let coefficient = 1_i128 << 53;
         let stored_decimal = ScalarValue::Decimal128(coefficient + 1, 38, 0);

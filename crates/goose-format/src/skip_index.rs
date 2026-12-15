@@ -35,10 +35,10 @@
 use std::collections::HashSet;
 
 use bytes::Bytes;
+use goose_common::hash::hash_bytes;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::hash::hash_bytes;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 

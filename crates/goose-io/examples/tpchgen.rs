@@ -319,7 +319,7 @@ fn parse_parquet_compression(spec: &str) -> Result<(Compression, String)> {
 
 fn build_parquet_props(
     args: &Args,
-    schema: &goose_ir::Schema,
+    schema: &goose_types::Schema,
 ) -> Result<(WriterProperties, String)> {
     let (compression, compression_label) = match &args.parquet_compression {
         Some(spec) => parse_parquet_compression(spec)?,

@@ -45,7 +45,7 @@ fn write(level: log::Level, name: &str, fields: impl FnOnce() -> Value) {
     object.insert(
         "timestamp_ms".into(),
         json!(
-            goose_ir::GlobalContext::current()
+            goose_common::GlobalContext::current()
                 .now_system_time()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()

@@ -31,9 +31,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use parking_lot::Mutex;
 
 use super::ExecutionContext;
@@ -48,7 +48,7 @@ const UNION_PARALLEL_EXTRA_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum extra working memory for concurrent branches beyond the largest branch.
 pub(super) fn union_parallel_extra_budget_cap() -> u64 {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map(|bytes| ((bytes / 64) as u64).clamp(32 << 20, 256 << 20))
         .unwrap_or(UNION_PARALLEL_EXTRA_BUDGET_BYTES)
@@ -844,10 +844,10 @@ mod tests {
 
     #[test]
     fn union_passes_filters_through_nested_membership_joins() {
-        use goose_ir::Field;
-        use goose_ir::ScalarValue;
         use goose_ir::TableScanSpec;
         use goose_ir::col;
+        use goose_types::Field;
+        use goose_value::ScalarValue;
         use goose_vector::MemoryTableSource;
         use goose_vector::RowVector;
         use goose_vector::RuntimeFilter;

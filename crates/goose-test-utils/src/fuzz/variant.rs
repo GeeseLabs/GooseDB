@@ -18,10 +18,10 @@ use std::cmp::Ordering;
 use std::hash::BuildHasher;
 use std::hash::RandomState;
 
-use goose_ir::variant::VariantPath;
-use goose_ir::variant::VariantRef;
-use goose_ir::variant::VariantValue;
-use goose_ir::variant::parse_json;
+use goose_variant::VariantPath;
+use goose_variant::VariantRef;
+use goose_variant::VariantValue;
+use goose_variant::parse_json;
 
 /// Upper bound on nodes visited per input so pathological fan-out stays cheap.
 const MAX_VISITED_NODES: usize = 4096;

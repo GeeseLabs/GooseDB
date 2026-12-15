@@ -300,15 +300,18 @@ pub(super) fn scalar_bytes(value: &ScalarValue) -> usize {
     })
 }
 
-pub(super) fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
-    let mut seen = goose_ir::hash::TableSet::default();
+pub(super) fn input_allocations(batch: &RowVector) -> goose_common::hash::TableSet<usize> {
+    let mut seen = goose_common::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         seen.insert(id);
     });
     seen
 }
 
-pub(super) fn vector_bytes(value: &Vector, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
+pub(super) fn vector_bytes(
+    value: &Vector,
+    seen: &mut goose_common::hash::TableSet<usize>,
+) -> usize {
     let mut bytes = 0usize;
     value.visit_allocations(&mut |id, size| {
         if seen.insert(id) {

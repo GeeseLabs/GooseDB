@@ -22,21 +22,21 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_exec::*;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
 use goose_ir::AggFunc;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::col_typed;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 
@@ -468,7 +468,7 @@ impl Agg {
             AggFunc::ArrayAgg => {
                 let items: Vec<String> = values.iter().map(json).collect();
                 ScalarValue::Variant(
-                    goose_ir::variant::parse_json(&format!("[{}]", items.join(","))).unwrap(),
+                    goose_variant::parse_json(&format!("[{}]", items.join(","))).unwrap(),
                 )
             }
             other => panic!("no reference for {other:?}"),
@@ -1347,7 +1347,7 @@ fn variant_keys_keep_json_null_apart_from_sql_null() {
         let key = if n % 8 == 7 {
             null(DataType::Variant)
         } else {
-            ScalarValue::Variant(goose_ir::variant::parse_json(docs[n % docs.len()]).unwrap())
+            ScalarValue::Variant(goose_variant::parse_json(docs[n % docs.len()]).unwrap())
         };
         rows.push(vec![key, i(n as i64), b(n % 2 == 0)]);
     }

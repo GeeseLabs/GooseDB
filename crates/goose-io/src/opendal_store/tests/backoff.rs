@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use goose_ir::ErrorCode;
-use goose_ir::GlobalContext;
+use goose_common::ErrorCode;
+use goose_common::GlobalContext;
 use goose_vector::QueryDeadline;
 use tokio::time::Instant;
 

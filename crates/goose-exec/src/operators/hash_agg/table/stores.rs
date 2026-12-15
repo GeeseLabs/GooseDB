@@ -99,7 +99,7 @@ impl GroupKeyStore for I64KeyStore {
 
     const CACHE_HASH: bool = false;
     fn hash_at(&self, _: &[u64], group: usize) -> u64 {
-        goose_ir::hash::hash_u64(self.keys[group] as u64)
+        goose_common::hash::hash_u64(self.keys[group] as u64)
     }
     fn new_store(cfg: &DataType) -> Self {
         Self {
@@ -266,7 +266,7 @@ impl I64AggTable {
             // Partition routing already hashes every selected key. In a local
             // table or a compact radix piece, hash only keys that need a lookup.
             let hash = |r: usize, k: i64| {
-                hashes.map_or_else(|| goose_ir::hash::hash_u64(k as u64), |h| h[r])
+                hashes.map_or_else(|| goose_common::hash::hash_u64(k as u64), |h| h[r])
             };
             table.keys.refresh_index();
             if !table.keys.index.is_empty() {
@@ -514,7 +514,7 @@ impl Utf8AggTable {
         let slot = |v: StringView| {
             let tail = v.payload_u64_le();
             let tag = v.prefix_u32_le() ^ tail as u32 ^ (tail >> 32) as u32;
-            goose_ir::hash::hash_u64(u64::from(tag)) as usize & (SLOTS - 1)
+            goose_common::hash::hash_u64(u64::from(tag)) as usize & (SLOTS - 1)
         };
         let mut cache = [(StringView::default(), u32::MAX); SLOTS];
         for (group, &view) in self.keys.views.iter().enumerate() {

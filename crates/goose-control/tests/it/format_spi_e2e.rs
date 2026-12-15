@@ -21,12 +21,12 @@ use std::sync::atomic::Ordering;
 use bcol::BcolDriver;
 use bcol::dataset;
 use bcol::encode_file;
+use goose_common::ErrorCode;
 use goose_control::RoutingMode;
 use goose_control::catalog::TableKind;
 use goose_exec::ExecutionConfig;
 use goose_io::FormatRegistry;
 use goose_io::IoStorageProvider;
-use goose_ir::ErrorCode;
 use serde_json::json;
 
 use crate::common::local_coordinator;

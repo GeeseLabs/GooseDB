@@ -19,11 +19,11 @@ use std::sync::Arc;
 
 pub use flat::FlatVector;
 pub(crate) use flat::take_aligned;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::VariantBuilder;
-use goose_ir::VariantRef;
-use goose_ir::hash::TableMap;
+use goose_common::hash::TableMap;
+use goose_types::DataType;
+use goose_value::ScalarValue;
+use goose_variant::VariantBuilder;
+use goose_variant::VariantRef;
 pub use string_view::BinaryView;
 pub use string_view::BinaryViewBuilder;
 pub use string_view::StringBuffer;
@@ -181,7 +181,7 @@ impl VariantVectorBuilder {
         self.try_append_builder(&mut builder)
     }
 
-    pub fn append_value(&mut self, value: &goose_ir::VariantValue) {
+    pub fn append_value(&mut self, value: &goose_variant::VariantValue) {
         self.append_variant_bytes(value.as_bytes())
     }
 
@@ -430,10 +430,12 @@ impl Vector {
         };
         let dt = self.data_type();
         let data = match dt {
-            goose_ir::DataType::Boolean => rows.div_ceil(8),
-            goose_ir::DataType::Null => 0,
-            goose_ir::DataType::Utf8 | goose_ir::DataType::Binary | goose_ir::DataType::Variant => {
-                let descriptor = if dt != goose_ir::DataType::Variant {
+            goose_types::DataType::Boolean => rows.div_ceil(8),
+            goose_types::DataType::Null => 0,
+            goose_types::DataType::Utf8
+            | goose_types::DataType::Binary
+            | goose_types::DataType::Variant => {
+                let descriptor = if dt != goose_types::DataType::Variant {
                     16
                 } else {
                     8

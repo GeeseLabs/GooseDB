@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use fastant::Instant;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_types::Field;
+use goose_value::ScalarValue;
 use goose_vector::MutableBitmap;
 use goose_vector::Vector;
 
@@ -67,7 +67,7 @@ fn computed_keys_admit_decoded_concat_and_share_input_slabs() {
     );
     assert_eq!(
         result.err().unwrap().code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
+        goose_common::ErrorCode::MemoryLimitExceeded
     );
     assert_eq!(pool.reserved_bytes(), 0);
 
@@ -128,14 +128,14 @@ fn constant_keys_admit_flat_descriptors_before_probe_and_build() {
         );
         assert_eq!(
             result.unwrap_err().code,
-            goose_ir::ErrorCode::MemoryLimitExceeded
+            goose_common::ErrorCode::MemoryLimitExceeded
         );
     }
     drop(table);
     let result = bounded_inner(vec![batch(262144)], col("s"), &pool);
     assert_eq!(
         result.err().unwrap().code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
+        goose_common::ErrorCode::MemoryLimitExceeded
     );
     assert_eq!(pool.reserved_bytes(), 0);
 }
@@ -175,7 +175,7 @@ fn grace_fallback_keeps_dictionary_pinned_after_key_flattening() {
     );
     assert_eq!(
         result.err().unwrap().code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
+        goose_common::ErrorCode::MemoryLimitExceeded
     );
     assert_eq!(loan.bytes(), input);
     drop(loan);
@@ -212,7 +212,7 @@ fn bare_column_probe_succeeds_with_zero_pool_headroom() {
         let _scope = pool.enter_eval_memory_scope();
         let err = super::build::retained_key_bytes(&batch, std::slice::from_ref(&fragmented))
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     }
     let batch = RowVector::new(probe, vec![batch.columns[0].clone(), fragmented]).unwrap();
     // Exercise the cold fallback and a primed cache with no headroom.
@@ -320,7 +320,7 @@ fn direct_index_budget_tracks_headroom() {
     other.try_grow(896 * mib).unwrap();
     assert_eq!(direct_memory_budget_from_pool(Some(&pool)), 64 * mib);
     {
-        let host = goose_ir::GlobalContext::isolated().build();
+        let host = goose_common::GlobalContext::isolated().build();
         let _guard = host.enter();
         for unbounded in [None, Some(MemoryPool::new(usize::MAX))] {
             assert_eq!(
@@ -330,14 +330,14 @@ fn direct_index_budget_tracks_headroom() {
         }
     }
     {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(Some(1024 * mib))
             .build();
         let _guard = host.enter();
         assert_eq!(direct_memory_budget_from_pool(None), 64 * mib);
     }
     {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(Some(16 * 1024 * mib))
             .build();
         let _guard = host.enter();
@@ -763,8 +763,8 @@ fn mixed_numeric_probe_keeps_build_row_ids_and_join_semantics() {
 
 #[test]
 fn parallel_hash_join_build_direct_hashed_duplicates_and_exact_rf() {
-    use goose_ir::Field;
     use goose_ir::col;
+    use goose_types::Field;
     use goose_vector::AlignedBuffer;
     use goose_vector::StringViewBuilder;
 
@@ -1573,13 +1573,13 @@ mod multikey_rf_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::JoinType;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::TableSource;
@@ -2095,7 +2095,7 @@ fn failed_hash_index_build_returns_the_collector_charge() {
     let error = result
         .err()
         .expect("index must exceed the remaining budget");
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(collector.bytes(), bytes);
     assert_eq!(pool.reserved_bytes(), bytes);
     assert_eq!(
@@ -2164,7 +2164,7 @@ fn retained_multi_batch_concat_reserves_co_resident_buffers_before_allocating() 
     )
     .err()
     .expect("retained multi-batch concat must fail before exceeding the pool limit");
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(collector.bytes(), input_bytes);
     assert_eq!(pool.reserved_bytes(), input_bytes);
     assert!(pool.peak_bytes() <= limit);
@@ -2189,7 +2189,7 @@ fn retained_multi_batch_concat_reserves_co_resident_buffers_before_allocating() 
     )
     .err()
     .expect("retained multi-batch build with pruned key must fail cleanly into Grace spill");
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(collector.bytes(), input_bytes);
     assert_eq!(pool.reserved_bytes(), input_bytes);
     assert!(pool.peak_bytes() <= limit);
@@ -2300,7 +2300,7 @@ fn retained_multi_batch_lookup_accounts_for_pinned_input_bytes() {
     )
     .err()
     .expect("lookup build must include pinned_input_bytes while caller retains batches");
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(collector.bytes(), input_bytes);
     assert_eq!(pool.reserved_bytes(), input_bytes);
     assert!(pool.peak_bytes() <= limit);
@@ -3310,7 +3310,7 @@ fn existence_int_bitset_budget_admits_wide_dense_domain_and_respects_guards() {
         ),
         Err(err) => err,
     };
-    assert_eq!(tight_err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(tight_err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(tight_pool.reserved_bytes(), 0);
 
     // 4. End-to-end execution through `build_one_join`: when a tight memory pool (`pool / 2`)
@@ -4059,7 +4059,7 @@ fn hot_key_grace_semi_and_anti_joins_record_only_matching_probe_rows() {
 
 #[test]
 fn rf_memory_budget_scales_with_large_pools_and_bloom_steps_down_gracefully() {
-    let _host = goose_ir::GlobalContext::isolated().build().enter();
+    let _host = goose_common::GlobalContext::isolated().build().enter();
     let pool_8m = MemoryPool::new(8 * 1024 * 1024);
     let pool_32m = MemoryPool::new(32 * 1024 * 1024);
     let pool_4g = MemoryPool::new(4usize * 1024 * 1024 * 1024);
@@ -4082,19 +4082,19 @@ fn rf_memory_budget_scales_with_large_pools_and_bloom_steps_down_gracefully() {
         512 * 1024 * 1024
     );
     {
-        let host = goose_ir::GlobalContext::isolated().build();
+        let host = goose_common::GlobalContext::isolated().build();
         let _guard = host.enter();
         assert_eq!(super::rf_memory_budget_from_pool(None), 128 * 1024 * 1024);
     }
     {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(Some(4 * 1024 * 1024 * 1024))
             .build();
         let _guard = host.enter();
         assert_eq!(super::rf_memory_budget_from_pool(None), 128 * 1024 * 1024);
     }
     {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(Some(64 * 1024 * 1024 * 1024))
             .build();
         let _guard = host.enter();

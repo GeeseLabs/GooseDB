@@ -17,14 +17,14 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::combine_conjunction;
 use goose_ir::split_conjunction;
 use goose_ir::stats::disjunction_arms;
 pub(crate) use goose_ir::stats::scan_bounds;
+use goose_types::DataType;
+use goose_types::Schema;
 
 use super::bindings::ExprKey;
 use super::bindings::column_key;
@@ -190,7 +190,7 @@ pub(super) fn fold_equalities(expr: Expr, schema: &Schema) -> Transformed<Expr> 
                     let boolean = |e: &Expr| {
                         matches!(
                             e,
-                            Expr::Literal(goose_ir::ScalarValue::Null(DataType::Null))
+                            Expr::Literal(goose_value::ScalarValue::Null(DataType::Null))
                         ) || if matches!(e, Expr::Column { .. }) {
                             matches!(e.data_type(schema), Ok(DataType::Boolean))
                         } else {
@@ -320,14 +320,14 @@ fn fold_chain(expr: &mut Expr, schema: &Schema) -> Option<Expr> {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::JoinType;
     use goose_ir::LogicalPlan;
-    use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
 
     use super::*;
     use crate::OptimizerRule;
@@ -459,8 +459,13 @@ mod tests {
                 .to_vec(),
         );
         let term = |q: &str, v: i64| {
-            goose_ir::col_with_id(goose_ir::ColumnId(17), Some(q.into()), "x", DataType::Int64)
-                .eq(lit(v))
+            goose_ir::col_with_id(
+                goose_types::ColumnId(17),
+                Some(q.into()),
+                "x",
+                DataType::Int64,
+            )
+            .eq(lit(v))
         };
         let pred = term("l", 1)
             .or(term("r", 2))
@@ -486,7 +491,7 @@ mod tests {
     #[test]
     fn equality_folding_preserves_missing_id_eligibility() {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
-        let missing = goose_ir::col_with_id(goose_ir::ColumnId(17), None, "k", DataType::Int64);
+        let missing = goose_ir::col_with_id(goose_types::ColumnId(17), None, "k", DataType::Int64);
         let a = missing.eq(lit(1i64));
         let b = col("k").eq(lit(3i64));
         TEST_EQUALITY_KEYS.set(0);

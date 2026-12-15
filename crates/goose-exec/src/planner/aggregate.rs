@@ -909,7 +909,7 @@ pub(crate) fn partial(
             if !f.column_id().is_bound() {
                 f = f.with_id(next_column_id());
             }
-            Ok::<_, goose_ir::IrError>(f)
+            Ok::<_, goose_common::IrError>(f)
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(ExecError::from)?;

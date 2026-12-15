@@ -14,7 +14,7 @@
 
 //! Active-lane-aware type casting.
 
-use goose_ir::DataType;
+use goose_types::DataType;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::cast_vector_with_active;

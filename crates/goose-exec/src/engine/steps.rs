@@ -15,9 +15,9 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanMorsels;
@@ -379,9 +379,9 @@ pub(super) fn join_keys(
                         } => name
                             .len()
                             .saturating_add(qualifier.as_ref().map_or(0, String::len)),
-                        Expr::Literal(goose_ir::ScalarValue::Utf8(s)) => s.len(),
-                        Expr::Literal(goose_ir::ScalarValue::Binary(b)) => b.len(),
-                        Expr::Literal(goose_ir::ScalarValue::Variant(v)) => v.as_bytes().len(),
+                        Expr::Literal(goose_value::ScalarValue::Utf8(s)) => s.len(),
+                        Expr::Literal(goose_value::ScalarValue::Binary(b)) => b.len(),
+                        Expr::Literal(goose_value::ScalarValue::Variant(v)) => v.as_bytes().len(),
                         _ => 0,
                     };
                     bytes = bytes
@@ -484,9 +484,9 @@ pub(super) fn apply_steps_and_feed_with_bytes(
         let _flow_op = track_flow_bytes
             .then(|| crate::flow::enter_op(step.profile_label().1))
             .flatten();
-        let _span = goose_ir::timeline::enter(|| {
+        let _span = goose_common::timeline::enter(|| {
             let (operator, metrics) = step.profile_label();
-            goose_ir::timeline::Activity::Compute {
+            goose_common::timeline::Activity::Compute {
                 operator,
                 instance: Some(metrics.profile_id()),
                 rows: batch.active_rows(),
@@ -538,7 +538,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                         op.metrics.add_output_bytes(b);
                         b
                     });
-                    goose_ir::timeline::output(|| (out.active_rows(), None));
+                    goose_common::timeline::output(|| (out.active_rows(), None));
                     apply_steps_and_feed_with_bytes(
                         out,
                         out_bytes,
@@ -557,7 +557,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                         op.metrics.add_output_bytes(b);
                         b
                     });
-                    goose_ir::timeline::output(|| (out.active_rows(), None));
+                    goose_common::timeline::output(|| (out.active_rows(), None));
                     apply_steps_and_feed_with_bytes(
                         out,
                         out_bytes,
@@ -676,7 +676,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                         table.metrics.add_output_bytes(b);
                         b
                     });
-                    goose_ir::timeline::output(|| (chunk.active_rows(), None));
+                    goose_common::timeline::output(|| (chunk.active_rows(), None));
                     apply_steps_and_feed_with_bytes(
                         chunk,
                         out_bytes,
@@ -698,7 +698,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                             join.metrics.add_output_bytes(b);
                             b
                         });
-                        goose_ir::timeline::output(|| (out.active_rows(), None));
+                        goose_common::timeline::output(|| (out.active_rows(), None));
                         apply_steps_and_feed_with_bytes(
                             out,
                             out_bytes,
@@ -730,7 +730,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                     join.metrics.add_output_bytes(b);
                     b
                 });
-                goose_ir::timeline::output(|| (batch.active_rows(), None));
+                goose_common::timeline::output(|| (batch.active_rows(), None));
                 return apply_steps_and_feed_with_bytes(
                     batch,
                     out_bytes,
@@ -752,7 +752,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                     join.metrics.add_output_bytes(b);
                     b
                 });
-                goose_ir::timeline::output(|| (batch.active_rows(), None));
+                goose_common::timeline::output(|| (batch.active_rows(), None));
                 return apply_steps_and_feed_with_bytes(
                     batch,
                     out_bytes,
@@ -832,7 +832,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
             step.profile_label().1.add_output_bytes(bytes);
             in_bytes = Some(bytes);
         }
-        goose_ir::timeline::output(|| (batch.active_rows(), None));
+        goose_common::timeline::output(|| (batch.active_rows(), None));
     }
     feed_sink_with_bytes(sink, batch, in_bytes, None, ctx)
 }
@@ -853,7 +853,7 @@ pub(super) fn feed_sink_with_bytes(
     donor: Option<&mut MemoryReservation>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
-    let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+    let _span = goose_common::timeline::enter(|| goose_common::timeline::Activity::Compute {
         instance: match sink {
             DriverSink::TopN(_, m)
             | DriverSink::TableSink(_, m)

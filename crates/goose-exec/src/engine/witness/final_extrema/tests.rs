@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use goose_io::DiskSpillRuntime;
-use goose_ir::Field;
-use goose_ir::ScalarValue::Int64;
 use goose_ir::col;
+use goose_types::Field;
+use goose_value::ScalarValue::Int64;
 
 use super::*;
 

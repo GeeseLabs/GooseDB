@@ -44,7 +44,7 @@ fn dictionary_parallelism_uses_independent_columns_for_long_labels() {
 
 #[test]
 fn decoded_batches_share_labels_and_preserve_values_through_disk_spill() {
-    use goose_ir::Field;
+    use goose_types::Field;
 
     let long = ScalarValue::Utf8("z".repeat(8192));
     let text = [
@@ -352,7 +352,7 @@ fn incremental_label_builder_grows_above_initial_cap_and_bounds_tight_pools() {
         .visit_allocations(&mut |_, size| label_bytes += size);
     assert!(label_bytes > 32 * 1024);
     let shared_batch = RowVector::new(
-        Arc::new(Schema::new(vec![goose_ir::Field::new(
+        Arc::new(Schema::new(vec![goose_types::Field::new(
             "s",
             DataType::Utf8,
             true,
@@ -403,8 +403,8 @@ fn incremental_label_builder_grows_above_initial_cap_and_bounds_tight_pools() {
 #[test]
 fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_pool() {
     let schema = Schema::new(vec![
-        goose_ir::Field::new("cat", DataType::Utf8, true),
-        goose_ir::Field::new("amt", DataType::Int64, false),
+        goose_types::Field::new("cat", DataType::Utf8, true),
+        goose_types::Field::new("amt", DataType::Int64, false),
     ]);
     let schema_arc = Arc::new(schema.clone());
     let projections = vec![
@@ -565,14 +565,14 @@ fn row_filters_after_the_join_encode_only_unread_payloads() {
     use std::collections::BTreeMap;
 
     use goose_ir::BinaryOp;
-    use goose_ir::Field;
     use goose_ir::UnaryOp;
     use goose_ir::binary;
     use goose_ir::col_ref;
     use goose_ir::lit;
-    use goose_ir::next_column_id;
     use goose_ir::sum;
     use goose_ir::unary;
+    use goose_types::Field;
+    use goose_types::next_column_id;
 
     let field = |name: &str, dt: DataType| Field::new(name, dt, true).with_id(next_column_id());
     let fk = field("fk", DataType::Int32);

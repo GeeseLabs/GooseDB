@@ -303,7 +303,7 @@ impl TunnelSession {
             }
             if state.pending.len() >= MAX_INFLIGHT_CALLS {
                 exn::bail!(DistributedError::new(
-                    goose_ir::ErrorCode::QuotaExceeded,
+                    goose_common::ErrorCode::QuotaExceeded,
                     format!("Worker {addr}: too many concurrent tunnel RPCs")
                 ));
             }
@@ -325,7 +325,7 @@ impl TunnelSession {
         let effective_timeout = QueryDeadline::current().cap(timeout);
         if effective_timeout.is_zero() {
             exn::bail!(DistributedError::new(
-                goose_ir::ErrorCode::Cancelled,
+                goose_common::ErrorCode::Cancelled,
                 "Query deadline expired"
             ));
         }
@@ -427,7 +427,7 @@ pub fn dispatch_coordinator_tunnel_request(
         }) => {
             if worker != expected_worker_addr {
                 WireMessage::error(
-                    goose_ir::ErrorCode::AccessDenied,
+                    goose_common::ErrorCode::AccessDenied,
                     "Scan credit worker identity does not match tunnel",
                 )
             } else {
@@ -446,7 +446,7 @@ pub fn dispatch_coordinator_tunnel_request(
             }
         }
         Ok(_) => WireMessage::error(
-            goose_ir::ErrorCode::AccessDenied,
+            goose_common::ErrorCode::AccessDenied,
             "Unsupported worker-initiated tunnel RPC",
         ),
         Err(e) => WireMessage::error(e.code, e.message.clone()),

@@ -20,15 +20,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::col_ref;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 use goose_vector::Vector;
@@ -598,7 +598,7 @@ fn topn_scan_schedule_checks_cancellation_every_256_splits() {
             })
             .err()
             .unwrap();
-        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+        assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
         assert_eq!(calls.get(), stop);
         assert_eq!(lows(&cancelled), expected, "cancelled at check {stop}");
     }

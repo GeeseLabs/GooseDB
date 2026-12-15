@@ -186,7 +186,7 @@ impl CsvFiles {
         loop {
             if cancelled() {
                 exn::bail!(IoError::new(
-                    goose_ir::ErrorCode::Cancelled,
+                    goose_common::ErrorCode::Cancelled,
                     "CSV scan cancelled"
                 ));
             }
@@ -294,7 +294,7 @@ impl CsvFile {
                 .min(usize::try_from(self.template.file_len - offset).unwrap_or(usize::MAX));
             if request == 0 {
                 exn::bail!(IoError::new(
-                    goose_ir::ErrorCode::MemoryLimitExceeded,
+                    goose_common::ErrorCode::MemoryLimitExceeded,
                     "CSV record exceeds the available scan window"
                 ));
             }
@@ -343,7 +343,7 @@ impl CsvFile {
         let mut remaining = target.min(window.saturating_sub(self.pending.len()));
         if remaining == 0 {
             exn::bail!(IoError::new(
-                goose_ir::ErrorCode::MemoryLimitExceeded,
+                goose_common::ErrorCode::MemoryLimitExceeded,
                 "CSV record exceeds the available scan window"
             ));
         }
@@ -351,7 +351,7 @@ impl CsvFile {
         while remaining > 0 {
             if cancelled() {
                 exn::bail!(IoError::new(
-                    goose_ir::ErrorCode::Cancelled,
+                    goose_common::ErrorCode::Cancelled,
                     "CSV scan cancelled"
                 ));
             }
@@ -491,7 +491,7 @@ impl JsonFile {
         while bytes.len() < target {
             if cancelled() {
                 exn::bail!(IoError::new(
-                    goose_ir::ErrorCode::Cancelled,
+                    goose_common::ErrorCode::Cancelled,
                     "Text scan cancelled"
                 ));
             }
@@ -549,7 +549,7 @@ impl CsvFile {
     ) -> exn::Result<Option<PositionalBlock>, IoError> {
         if self.pending.len().saturating_add(data.len()) > window {
             exn::bail!(IoError::new(
-                goose_ir::ErrorCode::MemoryLimitExceeded,
+                goose_common::ErrorCode::MemoryLimitExceeded,
                 "CSV record exceeds the available scan window"
             ));
         }
@@ -652,7 +652,7 @@ impl goose_vector::MorselCursor for PositionalScan {
             loop {
                 if cancelled() {
                     exn::bail!(IoError::new(
-                        goose_ir::ErrorCode::Cancelled,
+                        goose_common::ErrorCode::Cancelled,
                         "CSV scan cancelled"
                     ));
                 }

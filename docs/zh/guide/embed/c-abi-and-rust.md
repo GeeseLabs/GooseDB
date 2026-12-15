@@ -92,7 +92,7 @@ docker build --target cabi --output dist .
 当调用返回 `-1` 时，宿主程序（例如语言绑定或网关服务）可调用 `goose_session_last_error_json(session)` 获取机器可解析的错误详情，无需依赖正则匹配错误消息文本。返回的 JSON 对象包含以下字段：
 
 - `error`：人类可读的错误摘要字符串。
-- `error_code`：稳定的 GooseDB 错误码标识符（对应 `goose_ir::ErrorCode`）。
+- `error_code`：稳定的 GooseDB 错误码标识符（对应 `goose_common::ErrorCode`）。
 - `category`：错误分类（如语法、类型、权限、资源限额或存储 I/O）。
 - `retryable`：布尔值，指示该失败是否适合自动重试。
 - `context` 与 `causes`：附加上下文帧与底层原因链数组。

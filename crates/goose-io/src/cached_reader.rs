@@ -290,7 +290,7 @@ impl CachedObjectReader {
         let deadline = io_deadline();
         let budget = self.budget();
         let reader = self.clone();
-        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
+        let _io = goose_common::task_path::wait_if_running(goose_common::task_path::Wait::ScanIo);
         run_io(async move {
             reader
                 .read_range_inner(ByteRange::new(start, len), hint, deadline, budget)
@@ -331,7 +331,7 @@ impl CachedObjectReader {
         let budget = self.budget();
         let reader = self.clone();
         let ranges = ranges.to_vec();
-        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
+        let _io = goose_common::task_path::wait_if_running(goose_common::task_path::Wait::ScanIo);
         run_io(async move {
             reader
                 .read_ranges_inner(&ranges, hint, deadline, budget)

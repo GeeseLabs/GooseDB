@@ -16,7 +16,7 @@
 //! update ordinary typed accumulators without scattering CASE results into a vector.
 use std::ops::Range;
 
-use goose_ir::hash::TableMap;
+use goose_common::hash::TableMap;
 use goose_vector::SelectivityVector;
 
 use super::shifted_sum::ShiftedSum;
@@ -1635,8 +1635,8 @@ fn constant_keys<R>(value: &ScalarValue, visit: impl FnOnce(&dyn RankKeys) -> R)
 /// Passes the keys of the base vector of a (possibly dictionary-encoded)
 /// ordering key to `visit`. The keys borrow the batch and allocate nothing.
 fn with_order_keys<R>(order: &Value, visit: impl FnOnce(&dyn RankKeys) -> R) -> R {
-    use goose_ir::types::OrderedF32;
-    use goose_ir::types::OrderedF64;
+    use goose_types::types::OrderedF32;
+    use goose_types::types::OrderedF64;
 
     let mut base = match order {
         Value::Literal(value) => return constant_keys(value, visit),
@@ -1666,7 +1666,7 @@ fn with_order_keys<R>(order: &Value, visit: impl FnOnce(&dyn RankKeys) -> R) -> 
                 move |i| values[i],
                 move |i, s| match s {
                     ScalarValue::Decimal128(v, _, t) => {
-                        Some(goose_ir::decimal::compare(values[i], *scale, *v, *t))
+                        Some(goose_types::decimal::compare(values[i], *scale, *v, *t))
                     }
                     _ => None,
                 },
@@ -2316,8 +2316,8 @@ mod tests {
         ]
         .map(|e| AggSpec::from_expr(&e, &schema).unwrap());
         for code in [
-            goose_ir::ErrorCode::DivisionByZero,
-            goose_ir::ErrorCode::Overflow,
+            goose_common::ErrorCode::DivisionByZero,
+            goose_common::ErrorCode::Overflow,
         ] {
             let current = Arc::new(specs.to_vec());
             let p = PreparedArguments::compile_with_schema(&current, false, Some(&schema)).unwrap();
@@ -2404,7 +2404,7 @@ mod tests {
         let err = arguments_for_execution(&specs, &batch, Some(&p), true)
             .err()
             .expect("NULL AND (8 DIV 0 > 0) OR FALSE must raise DivisionByZero");
-        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+        assert_eq!(err.code, goose_common::ErrorCode::DivisionByZero);
 
         // Top-level AND still short-circuits NULL left rows before evaluating fallible right.
         let top_and = col("p").and(binary(lit(8i64), BinaryOp::IntDiv, col("d")).gt(lit(0i64)));
@@ -2480,7 +2480,7 @@ mod tests {
                 res.err()
                     .expect("aliased fallible right conjunct must match interpreted error")
                     .code,
-                goose_ir::ErrorCode::DivisionByZero
+                goose_common::ErrorCode::DivisionByZero
             );
         }
     }
@@ -2535,7 +2535,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let mut mid = AggSpec::from_expr(&sum(col("v")), &schema).unwrap();
         let uncompilable = Expr::Column {
-            id: goose_ir::ColumnId::UNBOUND,
+            id: goose_types::ColumnId::UNBOUND,
             qualifier: None,
             name: "missing_col".to_string(),
             data_type: DataType::Int64,
@@ -2593,7 +2593,7 @@ mod tests {
         let err = arguments_for_execution(&specs, &batch, Some(&p), true)
             .err()
             .expect("earlier division-by-zero must report before later decimal addition");
-        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+        assert_eq!(err.code, goose_common::ErrorCode::DivisionByZero);
     }
 
     #[test]
@@ -2611,13 +2611,13 @@ mod tests {
         s2.filter_expr = Some(pos_zero);
         // Same ColumnId(1) against an ID-less schema resolves distinct columns by name.
         let col_a = Expr::Column {
-            id: goose_ir::ColumnId(1),
+            id: goose_types::ColumnId(1),
             qualifier: None,
             name: "a".to_string(),
             data_type: DataType::Int64,
         };
         let col_b = Expr::Column {
-            id: goose_ir::ColumnId(1),
+            id: goose_types::ColumnId(1),
             qualifier: None,
             name: "b".to_string(),
             data_type: DataType::Int64,
@@ -2644,7 +2644,7 @@ mod tests {
     #[test]
     fn batch_extrema_match_scalar_order_and_keep_first_tie() {
         use ScalarValue::*;
-        use goose_ir::variant::VariantValue;
+        use goose_variant::VariantValue;
 
         for (lo, hi) in [
             (Boolean(false), Boolean(true)),

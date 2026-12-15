@@ -26,11 +26,11 @@ use std::hint::black_box;
 
 use divan::Bencher;
 use divan::counter::ItemsCount;
+use goose_common::GlobalContext;
 use goose_function::FuncRegistry;
-use goose_ir::DataType;
-use goose_ir::GlobalContext;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 

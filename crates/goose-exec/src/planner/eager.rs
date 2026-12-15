@@ -271,7 +271,7 @@ fn conditional_parts<'a>(
     let null_else = match else_expr.as_deref() {
         None | Some(Expr::Literal(ScalarValue::Null(_))) => true,
         Some(Expr::Literal(v))
-            if goose_ir::decimal::coefficient(v).is_some_and(|(n, _)| n == 0) =>
+            if goose_value::decimal::coefficient(v).is_some_and(|(n, _)| n == 0) =>
         {
             false
         }
@@ -677,7 +677,7 @@ fn join(
                         Ok(dt.nominal_byte_width())
                     }
                 })
-                .sum::<Result<usize, goose_ir::IrError>>()
+                .sum::<Result<usize, goose_common::IrError>>()
                 .map_err(|e| exn::Exn::new(ExecError::from(e)))
         };
     let final_width = key_width(&groups, &fs.merge(&ds), small_dict_dim)? + cond_count;

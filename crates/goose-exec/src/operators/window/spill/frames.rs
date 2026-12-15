@@ -202,7 +202,7 @@ impl<'a> FrameState<'a> {
         if float && self.acc.removes_floats() {
             match self.float_memory.try_resize(self.acc.retained_bytes()) {
                 Ok(()) => {}
-                Err(error) if error.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                Err(error) if error.code == goose_common::ErrorCode::MemoryLimitExceeded => {
                     self.acc.stop_retaining();
                     self.float_memory.clear();
                 }

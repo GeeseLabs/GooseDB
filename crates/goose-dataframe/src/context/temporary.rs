@@ -18,10 +18,10 @@ use goose_exec::ExecutionProfile;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_sql::SinkTableTarget;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 use super::SessionContext;
@@ -154,7 +154,7 @@ impl SessionContext {
                 });
                 if used > limit {
                     exn::bail!(goose_io::IoError::new(
-                        goose_ir::ErrorCode::MemoryLimitExceeded,
+                        goose_common::ErrorCode::MemoryLimitExceeded,
                         format!(
                             "Memory tables retain {used} bytes, exceeding memory_limit_bytes {limit}"
                         )

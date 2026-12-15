@@ -41,8 +41,8 @@ mod unique_bypass;
 use std::collections::HashSet;
 
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 pub(super) use self::execute::execute_grouping_filtered;
 use self::execute::execute_grouping_filtered_inner;

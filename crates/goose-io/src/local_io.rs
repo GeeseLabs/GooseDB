@@ -21,7 +21,7 @@ use std::io::Write;
 use std::io::{self};
 use std::sync::Arc;
 
-use goose_ir::TenantTag;
+use goose_common::TenantTag;
 
 use crate::IoError;
 use crate::IoGlobalContext;
@@ -289,7 +289,7 @@ impl Seek for AdmittedFile {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
     use goose_vector::QueryDeadline;
     use goose_vector::SpillFileReader;
     use goose_vector::SpillFileWriter;
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn scheduled_file_creation_and_commit_wait_before_mutating_the_destination() {
-        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let host = goose_common::GlobalContext::builder_from_host().build();
         let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
         host.set_extension(scheduler);
         let _host = host.enter();
@@ -312,9 +312,9 @@ mod tests {
         {
             let _slot = device.acquire(1).unwrap();
             let _deadline = QueryDeadline::after_ms(Some(50)).enter();
-            let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+            let schema = goose_types::Schema::new(vec![goose_types::Field::new(
                 "n",
-                goose_ir::DataType::Int64,
+                goose_types::DataType::Int64,
                 false,
             )]);
             let writer =
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn independent_spill_and_pread_handles_compete_on_the_same_device() {
-        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let host = goose_common::GlobalContext::builder_from_host().build();
         let io = Arc::new(IoGlobalContext::default().with_local_io_concurrency(1));
         host.set_extension(io);
         let _host = host.enter();
@@ -376,15 +376,15 @@ mod tests {
         let reader = crate::PreadFile::open(&source).unwrap();
         let runtime = crate::DiskSpillRuntime::new(&path);
         let mut writer = runtime.create_disk_spill_file("quota").unwrap();
-        let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+        let schema = Arc::new(goose_types::Schema::new(vec![goose_types::Field::new(
             "n",
-            goose_ir::DataType::Int64,
+            goose_types::DataType::Int64,
             false,
         )]));
         let batch = goose_vector::RowVector::new(
             schema,
             vec![Arc::new(goose_vector::Vector::new_constant(
-                goose_ir::ScalarValue::Int64(7),
+                goose_value::ScalarValue::Int64(7),
                 3,
             ))],
         )

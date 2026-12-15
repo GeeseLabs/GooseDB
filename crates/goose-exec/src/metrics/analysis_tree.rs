@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write;
 
+use goose_common::timeline::OperatorCost;
 use goose_ir::display::TreePrefix;
 use goose_ir::stats::Estimate;
-use goose_ir::timeline::OperatorCost;
 use goose_vector::source::PlannedFilePruning;
 
 use super::ExecutionProfile;
@@ -271,7 +271,7 @@ impl Tree<'_, '_> {
             m.wall_time_ns as f64 / 1e6
         )
         .unwrap();
-        if let Some(cost) = local_cost(m, goose_ir::timeline::operator_cost) {
+        if let Some(cost) = local_cost(m, goose_common::timeline::operator_cost) {
             let rows = if node.children.is_empty() {
                 m.rows_out
             } else {

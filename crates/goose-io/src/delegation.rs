@@ -28,7 +28,7 @@ use crate::mounts::MountSpec;
 use crate::workspace::AuthMode;
 
 fn epoch() -> u64 {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .now_system_time()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -359,7 +359,7 @@ mod tests {
             expires: 0,
         };
         let error = mount.delegated_token(&caller).await.unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
+        assert_eq!(error.code, goose_common::ErrorCode::AuthRequired);
     }
 
     #[test]
@@ -367,6 +367,6 @@ mod tests {
         let policy = HttpUrlPolicy::default();
         assert!(secure_url("http://127.0.0.1/token", policy).is_ok());
         let error = secure_url("http://identity.example/token", policy).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::AccessDenied);
+        assert_eq!(error.code, goose_common::ErrorCode::AccessDenied);
     }
 }

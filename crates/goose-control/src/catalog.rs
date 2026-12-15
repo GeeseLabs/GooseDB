@@ -33,9 +33,9 @@ use goose_io::iceberg::metadata::is_iceberg_table_dir;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountSpec;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_sql::SchemaProvider;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -656,7 +656,10 @@ impl ControlCatalog {
         }
     }
 
-    pub(crate) fn fork_with_global_context(&self, global: Arc<goose_ir::GlobalContext>) -> Self {
+    pub(crate) fn fork_with_global_context(
+        &self,
+        global: Arc<goose_common::GlobalContext>,
+    ) -> Self {
         let state = self.read_state();
         Self {
             state: Arc::new(RwLock::new(CatalogState {
@@ -944,7 +947,8 @@ impl ControlPlane {
                     Err(error)
                         if matches!(
                             error.code,
-                            goose_ir::ErrorCode::TableNotFound | goose_ir::ErrorCode::AccessDenied
+                            goose_common::ErrorCode::TableNotFound
+                                | goose_common::ErrorCode::AccessDenied
                         ) => {}
                     Err(error) => {
                         log::warn!(
@@ -1133,7 +1137,7 @@ mod tests {
 
     #[tokio::test]
     async fn delegated_catalog_forwards_identity_without_a_tenant() {
-        let global = goose_ir::GlobalContext::isolated()
+        let global = goose_common::GlobalContext::isolated()
             .fixed_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             .build();
         let mut control = ControlPlane::new(crate::ControlPlaneConfig {

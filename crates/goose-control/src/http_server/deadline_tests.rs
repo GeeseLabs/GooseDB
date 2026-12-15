@@ -168,11 +168,11 @@ async fn http_error_and_failed_job_emit_redacted_error_detail() {
         "failed reading s3://user:supersecret@bucket/path?X-Amz-Signature=deadbeef",
     )
     .with_report(
-        goose_ir::ErrorReport::new(
-            goose_ir::ErrorCode::Transport,
+        goose_common::ErrorReport::new(
+            goose_common::ErrorCode::Transport,
             "failed reading s3://user:supersecret@bucket/path?X-Amz-Signature=deadbeef",
         )
-        .with_context(goose_ir::ErrorContext {
+        .with_context(goose_common::ErrorContext {
             query_id: Some("q-7".into()),
             stage_id: Some(2),
             attempt: Some(1),
@@ -270,7 +270,10 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
     assert!(body.get("tenant_weight").is_none());
     let rec = &secured.history.list(1)[0];
     assert_eq!(rec.tenant_id, "acme");
-    assert_eq!(rec.tenant_weight, goose_ir::tenant::DEFAULT_TENANT_WEIGHT);
+    assert_eq!(
+        rec.tenant_weight,
+        goose_common::tenant::DEFAULT_TENANT_WEIGHT
+    );
     let metrics = secured.prometheus_metrics();
     assert!(metrics.contains(r#"goose_tenant_queries_total{tenant="acme"} 1"#));
     assert!(metrics.contains(r#"goose_tenant_active_queries{tenant="acme"} 0"#));
@@ -284,7 +287,7 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
         assert_eq!(record.tenant_id.as_str(), id);
         assert_eq!(
             record.tenant_weight,
-            goose_ir::tenant::DEFAULT_TENANT_WEIGHT
+            goose_common::tenant::DEFAULT_TENANT_WEIGHT
         );
     }
     let job = secured
@@ -336,15 +339,15 @@ async fn duplicate_tenant_headers_are_bad_requests() {
 
 #[test]
 fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
-    let host = goose_ir::GlobalContext::isolated().build();
+    let host = goose_common::GlobalContext::isolated().build();
     host.set_extension(Arc::new(
         goose_exec::ExecGlobalContext::with_morsel_threads(1),
     ));
     let control = ControlPlane::new(Default::default()).with_global_context(host.clone());
     let _host = host.enter();
-    let a = goose_ir::TenantTag::new("a", 100).unwrap();
-    let b = goose_ir::TenantTag::new("b", 300).unwrap();
-    let hold = |tag: &goose_ir::TenantTag| {
+    let a = goose_common::TenantTag::new("a", 100).unwrap();
+    let b = goose_common::TenantTag::new("b", 300).unwrap();
+    let hold = |tag: &goose_common::TenantTag| {
         let _t = tag.enter();
         control.cluster.begin_query()
     };
@@ -367,7 +370,7 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
         )
         .unwrap_err()
         .code,
-        goose_ir::ErrorCode::Cancelled
+        goose_common::ErrorCode::Cancelled
     );
     assert!(
         crate::metrics::tenant_utilizations(&ctrl.cluster)
@@ -375,7 +378,7 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
             .all(|r| r.active_queries == 0)
     );
     let _ambient = b.enter();
-    let default = ctrl.with_tenant(goose_ir::TenantTag::default());
+    let default = ctrl.with_tenant(goose_common::TenantTag::default());
     default.execute_sql("SELECT 1", None).unwrap();
     assert_eq!(default.history.list(1)[0].tenant_id, "default");
 }
@@ -533,7 +536,7 @@ async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator(
     );
     let id = &control.jobs.coordinator_id;
     let clock = |ms| {
-        goose_ir::GlobalContext::isolated()
+        goose_common::GlobalContext::isolated()
             .fixed_time(std::time::UNIX_EPOCH + Duration::from_millis(ms))
             .build()
     };

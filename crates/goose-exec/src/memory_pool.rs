@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::hash::TableMap;
+use goose_common::hash::TableMap;
 use goose_vector::RowVector;
 use parking_lot::RwLock;
 
@@ -256,12 +256,12 @@ impl MemoryPool {
         if bytes == 0 {
             return Ok(());
         }
-        if goose_ir::runtime::simulation_installed() {
-            let context = goose_ir::GlobalContext::current();
+        if goose_common::runtime::simulation_installed() {
+            let context = goose_common::GlobalContext::current();
             if let Some(runtime) = context.simulation() {
                 // An exhausted event budget ends the run like any other simulation failure.
                 let fired = runtime
-                    .inject(goose_ir::runtime::FaultPoint::MemoryReserve)
+                    .inject(goose_common::runtime::FaultPoint::MemoryReserve)
                     .unwrap_or_else(|failure| std::panic::panic_any(*failure));
                 if fired {
                     exn::bail!(ExecError::memory_limit_exceeded(format!(
@@ -933,7 +933,7 @@ impl Drop for MemoryReservation {
 /// Estimates total heap bytes held by a slice of [`RowVector`]s, deduplicating shared
 /// underlying allocations (such as sliced batches) across the entire slice.
 pub(crate) fn estimate_batches_bytes(batches: &[RowVector]) -> usize {
-    let mut seen = goose_ir::hash::TableSet::default();
+    let mut seen = goose_common::hash::TableSet::default();
     let mut total = 0usize;
     for b in batches {
         total = total
@@ -990,7 +990,7 @@ mod tests {
             assert_eq!(pool.peak_bytes(), 1000);
 
             let err = r2.try_grow(100).unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+            assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
             assert_eq!(pool.reserved_bytes(), 1000);
 
             r1.try_resize(200).unwrap();
@@ -1003,7 +1003,7 @@ mod tests {
     }
     #[test]
     fn separate_queries_share_container_capacity_and_roll_back_failed_growth() {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(Some(4096))
             .build();
         let _host = host.enter();
@@ -1209,7 +1209,7 @@ mod tests {
                                 }
                             }
                             Err(err) => {
-                                assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+                                assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
                                 charge_rejected.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -1266,7 +1266,7 @@ mod tests {
         let error = lease
             .charge_batch(5, SharedSlabs::from_iter([((2, 30), 30)]), None)
             .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::Internal);
+        assert_eq!(error.code, goose_common::ErrorCode::Internal);
         assert_eq!(pool.reserved_bytes(), 50);
         assert_eq!(lease.bytes(), 10);
         drop(lease);
@@ -1306,11 +1306,11 @@ mod tests {
         use std::panic::AssertUnwindSafe;
         use std::panic::catch_unwind;
 
-        use goose_ir::runtime::FailureKind;
-        use goose_ir::runtime::FaultPoint;
-        use goose_ir::runtime::SimConfig;
-        use goose_ir::runtime::SimFailure;
-        use goose_ir::runtime::SimRuntime;
+        use goose_common::runtime::FailureKind;
+        use goose_common::runtime::FaultPoint;
+        use goose_common::runtime::SimConfig;
+        use goose_common::runtime::SimFailure;
+        use goose_common::runtime::SimRuntime;
 
         // The fast path holds only existing slabs; the slow path also adds a new one.
         for extra in [None, Some(((2, 30), 30))] {
@@ -1327,7 +1327,7 @@ mod tests {
                     .fault(FaultPoint::MemoryReserve, 1_000_000)
                     .max_events(0),
             );
-            let context = goose_ir::GlobalContext::isolated()
+            let context = goose_common::GlobalContext::isolated()
                 .simulation(runtime)
                 .build();
             let mut slabs = shared.clone();

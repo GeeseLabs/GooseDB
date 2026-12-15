@@ -17,10 +17,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use goose_io::credentials::StorageCredentials;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use serde_json::Value;
@@ -220,7 +220,7 @@ async fn remote_sink_commit_sweeps_only_uncommitted_run_objects() {
         cancelled.store(true, Ordering::Release);
         assert_eq!(
             writer.finish().unwrap_err().code,
-            goose_ir::ErrorCode::Cancelled
+            goose_common::ErrorCode::Cancelled
         );
         assert!(
             !state
@@ -345,7 +345,7 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
                         ..config.clone()
                     };
                     let error = commit_sink(&target, &schema, Vec::new()).unwrap_err();
-                    assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+                    assert_eq!(error.code, goose_common::ErrorCode::CasConflict);
                     assert!(!goose_vector::IoError::sink_output_published(&error));
                     assert_eq!(state.objects.read().unwrap()[&foreign], b"prior data");
                 }
@@ -357,7 +357,7 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
             state.deny_delete.write().unwrap().insert(old.clone());
             let err = commit_sink(&config, &schema, Vec::new()).unwrap_err();
             assert!(goose_vector::IoError::sink_output_published(&err));
-            assert_eq!(err.code, goose_ir::ErrorCode::AuthRequired);
+            assert_eq!(err.code, goose_common::ErrorCode::AuthRequired);
             assert_eq!(state.objects.read().unwrap()[&old], b"prior data");
         }
     })
@@ -456,13 +456,13 @@ async fn iceberg_readers_and_writer_resolve_highest_metadata_with_stale_hint() {
         goose_io::IcebergTableMetadata::load_from_table_dir(dir.path())
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::DataCorruption
+        goose_common::ErrorCode::DataCorruption
     );
     assert_eq!(
         find_latest_metadata_location_in_store(&store, &uri)
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::DataCorruption
+        goose_common::ErrorCode::DataCorruption
     );
     for name in [
         "00002-other.metadata.json",
@@ -487,13 +487,13 @@ async fn iceberg_readers_and_writer_resolve_highest_metadata_with_stale_hint() {
         find_latest_metadata_file_with_version(&meta)
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::DataCorruption
+        goose_common::ErrorCode::DataCorruption
     );
     assert_eq!(
         find_latest_metadata_location_in_store(&store, &uri)
             .unwrap_err()
             .code,
-        goose_ir::ErrorCode::DataCorruption
+        goose_common::ErrorCode::DataCorruption
     );
     shutdown.request_shutdown();
     handle.await.unwrap();
@@ -765,7 +765,7 @@ async fn assert_remote_publish_retention(check: PublishCheck) {
             file.remote_uri = staged.remote_uri;
             assert_eq!(
                 commit(SinkWriteMode::Append, &file).unwrap_err().code,
-                goose_ir::ErrorCode::Internal
+                goose_common::ErrorCode::Internal
             );
             file.precomputed_stats = staged.iceberg_footer_stats;
         }
@@ -783,7 +783,7 @@ async fn assert_remote_publish_retention(check: PublishCheck) {
                 commit(SinkWriteMode::ErrorIfExists, &file)
                     .unwrap_err()
                     .code,
-                goose_ir::ErrorCode::CasConflict,
+                goose_common::ErrorCode::CasConflict,
             );
         }
         if deny_readback {

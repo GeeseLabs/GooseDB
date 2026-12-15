@@ -131,7 +131,7 @@ impl LocalFlockSpec {
             ));
         }
 
-        let host = goose_ir::GlobalContext::current();
+        let host = goose_common::GlobalContext::current();
         let cores = host.available_parallelism();
         let host_mem = host.memory_capacity_bytes();
         let total_nodes = max_workers.saturating_add(1);
@@ -179,7 +179,7 @@ pub(crate) fn show_profiles(
     min_workers: usize,
     max_workers: usize,
 ) -> exn::Result<(), CliError> {
-    let host = goose_ir::GlobalContext::current();
+    let host = goose_common::GlobalContext::current();
     let cores = host.available_parallelism();
     let host_mem = host.memory_capacity_bytes();
     let has_request = profile.is_some()

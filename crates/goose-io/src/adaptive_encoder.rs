@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use arrow_schema::Schema as ArrowSchema;
 use fastant::Instant;
-use goose_ir::DataType;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use parquet::arrow::ArrowWriter;

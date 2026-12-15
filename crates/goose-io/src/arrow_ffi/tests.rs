@@ -20,10 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -77,7 +77,7 @@ fn import_honors_struct_offset_validity_and_decimal_precision() {
     let (schema, array) = export_arrow_batch(&batch).unwrap();
     // SAFETY: Both structs originate in the exporter and remain alive through import.
     let error = unsafe { import_arrow_batch(&schema, &array) }.unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(error.code, goose_common::ErrorCode::Overflow);
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn arrow_stream_partitions_utf8_and_variant_at_the_offset_limit() {
         .collect();
     let values: Vec<_> = ["1", "\"abcdef\"", "3"]
         .into_iter()
-        .map(|json| ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap()))
+        .map(|json| ScalarValue::Variant(goose_variant::parse_json(json).unwrap()))
         .collect();
     let batch = RowVector::new_with_rows(
         schema,
@@ -158,8 +158,8 @@ fn arrow_c_stream_roundtrip_all_types_nulls_and_variant_extension() {
         Field::new("n", DataType::Null, true),
     ]);
 
-    let v0 = goose_ir::variant::parse_json(r#"{"role":"user","steps":[1,2]}"#).unwrap();
-    let v2 = goose_ir::variant::parse_json(r#"["ok",true]"#).unwrap();
+    let v0 = goose_variant::parse_json(r#"{"role":"user","steps":[1,2]}"#).unwrap();
+    let v2 = goose_variant::parse_json(r#"["ok",true]"#).unwrap();
 
     let batch = RowVector::new_with_rows(
         Arc::new(schema.clone()),
@@ -446,7 +446,7 @@ fn import_columns(
 }
 
 fn variant(json: &str) -> ScalarValue {
-    ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap())
+    ScalarValue::Variant(goose_variant::parse_json(json).unwrap())
 }
 
 fn int32_column(values: &[i32]) -> ArrayNode {
@@ -634,14 +634,18 @@ fn import_rejects_offsets_beyond_the_addressable_extent() {
         );
         column.raw.offset = start;
         let error = import_columns(vec![field], vec![column], 1).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption, "{format}");
+        assert_eq!(
+            error.code,
+            goose_common::ErrorCode::DataCorruption,
+            "{format}"
+        );
     }
 
     // Decreasing and negative offsets are rejected as well.
     for offsets in [[0i32, 3, 1], [0, -1, 2]] {
         let error = import_columns(vec![leaf("u", "c")], vec![utf8_column(&offsets, b"abc")], 2)
             .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
     }
 }
 
@@ -670,7 +674,7 @@ fn import_rejects_map_entries_beyond_the_addressable_extent() {
     entries.raw.offset = isize::MAX as i64;
     let column = array_node(1, 0, vec![ptr::null(), buf(&map_off)], vec![entries]);
     let error = import_columns(vec![field], vec![column], 1).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
 }
 
 #[test]
@@ -690,7 +694,7 @@ fn import_rejects_null_count_without_validity_or_out_of_range() {
             .unwrap_err();
         assert_eq!(
             error.code,
-            goose_ir::ErrorCode::DataCorruption,
+            goose_common::ErrorCode::DataCorruption,
             "{null_count}"
         );
     }
@@ -706,7 +710,7 @@ fn import_rejects_null_count_without_validity_or_out_of_range() {
     let mut array = array_node(2, 1, vec![ptr::null()], vec![column(0, ptr::null())]);
     // SAFETY: All descriptors and buffers outlive the call.
     let error = unsafe { import_arrow_batch(&schema.raw, &array.raw) }.unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
     array.raw.null_count = 0;
     // SAFETY: As above.
     unsafe { import_arrow_batch(&schema.raw, &array.raw) }.unwrap();
@@ -735,7 +739,7 @@ fn import_views_bound_the_declared_buffer_count() {
         let mut column = array_node(1, 0, vec![ptr::null(), buf(&inline)], Vec::new());
         column.raw.n_buffers = n_buffers;
         let error = import_columns(vec![leaf("vu", "c")], vec![column], 1).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
     }
 
     // A view naming a buffer past the declared count is rejected.
@@ -748,7 +752,7 @@ fn import_views_bound_the_declared_buffer_count() {
         Vec::new(),
     );
     let error = import_columns(vec![leaf("vz", "c")], vec![column], 1).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(error.code, goose_common::ErrorCode::DataCorruption);
 }
 
 #[test]

@@ -268,7 +268,7 @@ pub(crate) struct Contexts {
 
 impl Contexts {
     pub fn new(
-        host: &Arc<goose_ir::GlobalContext>,
+        host: &Arc<goose_common::GlobalContext>,
         sources: &[Source],
     ) -> reqsign_core::Result<Self> {
         Ok(Self {
@@ -289,7 +289,7 @@ pub(crate) struct Resolver {
 }
 
 impl Resolver {
-    pub fn new(config: Chain, ctx: Contexts, host: Arc<goose_ir::GlobalContext>) -> Self {
+    pub fn new(config: Chain, ctx: Contexts, host: Arc<goose_common::GlobalContext>) -> Self {
         Self {
             config,
             ctx,

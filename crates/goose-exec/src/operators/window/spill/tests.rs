@@ -1683,7 +1683,7 @@ fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
 #[test]
 fn fused_post_filter_matches_exact_rows_and_preserves_metrics_in_memory_and_spill() {
     use goose_ir::BinaryOp;
-    use goose_ir::Field;
+    use goose_types::Field;
 
     let input = Arc::new(Schema::new(vec![
         Field::new("p", DataType::Int64, false),

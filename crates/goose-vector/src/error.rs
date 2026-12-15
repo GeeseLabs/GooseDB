@@ -14,9 +14,9 @@
 
 use std::fmt;
 
-use goose_ir::ErrorCode;
-use goose_ir::ErrorReport;
-use goose_ir::IrError;
+use goose_common::ErrorCode;
+use goose_common::ErrorReport;
+use goose_common::IrError;
 
 /// Walk an `exn::Frame` tree deterministically (pre-order DFS) and build a bounded,
 /// repo-relative `ErrorReport` for cross-boundary propagation (RPC / HTTP / FFI / CLI).
@@ -32,7 +32,7 @@ pub fn report_from_exn_frame(
 }
 
 fn collect_exn_frames(frame: &exn::Frame, default_code: ErrorCode, report: &mut ErrorReport) {
-    if report.causes.len() >= goose_ir::error::MAX_ERROR_CAUSE_FRAMES {
+    if report.causes.len() >= goose_common::error::MAX_ERROR_CAUSE_FRAMES {
         report.truncated = true;
         return;
     }
@@ -40,7 +40,7 @@ fn collect_exn_frames(frame: &exn::Frame, default_code: ErrorCode, report: &mut 
     let location = Some(format!("{}:{}", loc.file(), loc.line()));
     report.push_cause(default_code, frame.error().to_string(), location);
     for child in frame.children() {
-        if report.causes.len() >= goose_ir::error::MAX_ERROR_CAUSE_FRAMES {
+        if report.causes.len() >= goose_common::error::MAX_ERROR_CAUSE_FRAMES {
             report.truncated = true;
             break;
         }

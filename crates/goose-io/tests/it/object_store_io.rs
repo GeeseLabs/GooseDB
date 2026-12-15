@@ -29,12 +29,12 @@ use goose_io::RuntimeFilter;
 use goose_io::SimulatedObjectStore;
 use goose_io::TableSource;
 use goose_io::write_parquet_file;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -890,9 +890,9 @@ fn dictionary_first_probe_skips_all_data_pages_when_no_value_matches() {
 
 #[test]
 fn shared_object_admission_covers_footer_and_demand_reads() {
-    use goose_ir::ErrorCode;
-    use goose_ir::GlobalContext;
-    use goose_ir::TenantTag;
+    use goose_common::ErrorCode;
+    use goose_common::GlobalContext;
+    use goose_common::TenantTag;
     use goose_vector::QueryDeadline;
     use goose_vector::SpillFileReader;
     use goose_vector::SpillFileWriter;
@@ -1083,7 +1083,7 @@ fn iceberg_prepares_snapshot_statistics_once_before_costing() {
         let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
         assert_eq!(
             table.prepare_statistics().unwrap_err().code,
-            goose_ir::ErrorCode::Cancelled
+            goose_common::ErrorCode::Cancelled
         );
     }
     assert_eq!(*store.reads.lock().unwrap(), opened);

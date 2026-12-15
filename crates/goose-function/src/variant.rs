@@ -14,14 +14,15 @@
 
 //! Vectorized semi-structured `Variant` & JSON scalar kernels.
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::variant::PathSegment;
-use goose_ir::variant::VariantBuilder;
-use goose_ir::variant::VariantPath;
-use goose_ir::variant::VariantRef;
-use goose_ir::variant::json::parse_json_paths_with_scratch;
-use goose_ir::variant::parse_json;
+use goose_types::DataType;
+use goose_value::ScalarValue;
+use goose_value::VariantBuilderExt;
+use goose_variant::PathSegment;
+use goose_variant::VariantBuilder;
+use goose_variant::VariantPath;
+use goose_variant::VariantRef;
+use goose_variant::json::parse_json_paths_with_scratch;
+use goose_variant::parse_json;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -497,7 +498,7 @@ fn write_json(
             .map_err(FunctionError::from_vector)?;
         scratch.reserve_exact(bytes);
     }
-    goose_ir::variant::write_variant_json(value, scratch);
+    goose_variant::write_variant_json(value, scratch);
     Ok(())
 }
 
@@ -643,7 +644,7 @@ fn json_bytes(value: VariantRef<'_>) -> usize {
         }
     }
     let mut len = Length(0);
-    goose_ir::variant::json::write_variant_json_to(value, &mut len)
+    goose_variant::json::write_variant_json_to(value, &mut len)
         .expect("counting bytes cannot fail");
     len.0
 }
@@ -1050,7 +1051,7 @@ fn lookup_dynamic<'a>(
 }
 
 enum VariantSource<'a> {
-    Const(&'a goose_ir::VariantValue),
+    Const(&'a goose_variant::VariantValue),
     Flat(FlatVector),
 }
 
@@ -1376,7 +1377,7 @@ mod scalar_json_tests {
     fn series(
         args: &[ScalarValue],
         inclusive: bool,
-    ) -> Result<Option<Vec<i64>>, goose_ir::ErrorCode> {
+    ) -> Result<Option<Vec<i64>>, goose_common::ErrorCode> {
         let vectors: Vec<Vector> = args
             .iter()
             .map(|value| Vector::new_constant(value.clone(), 1))
@@ -1452,12 +1453,12 @@ mod scalar_json_tests {
         for inclusive in [true, false] {
             assert_eq!(
                 series(&[int(1), int(1), int(0)], inclusive),
-                Err(goose_ir::ErrorCode::InvalidSql)
+                Err(goose_common::ErrorCode::InvalidSql)
             );
             for args in [vec![int(0), int(max)], vec![int(min), int(max), int(1)]] {
                 assert_eq!(
                     series(&args, inclusive),
-                    Err(goose_ir::ErrorCode::Overflow),
+                    Err(goose_common::ErrorCode::Overflow),
                     "{args:?}"
                 );
             }

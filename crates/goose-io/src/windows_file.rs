@@ -26,7 +26,7 @@ use std::os::windows::io::RawHandle;
 #[cfg(windows)]
 use std::path::Path;
 
-use goose_ir::hash::Xxh3_64;
+use goose_common::hash::Xxh3_64;
 
 /// Tagged Windows file identity separating native 128-bit IDs from 64-bit fallback indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

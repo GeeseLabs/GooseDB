@@ -36,9 +36,9 @@ use goose_io::SinkCommitSummary;
 use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
 use goose_io::discover_parquet_files;
-use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use serde::Serialize;
 
@@ -130,7 +130,7 @@ fn parse_args() -> exn::Result<Args, BenchError> {
     let mut sf: usize = 1;
     let mut data_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
-    let mut threads: usize = goose_ir::GlobalContext::current()
+    let mut threads: usize = goose_common::GlobalContext::current()
         .available_parallelism()
         .min(16);
     let mut morsel_size: usize = 65_536;

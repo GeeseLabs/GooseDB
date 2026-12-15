@@ -18,12 +18,9 @@ use std::collections::HashSet;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnKey;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
@@ -32,6 +29,9 @@ use goose_ir::properties::direct_slot;
 use goose_ir::split_conjunction;
 use goose_ir::transform_plan_down_infallible;
 use goose_ir::transform_plan_up;
+use goose_types::ColumnKey;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::bindings::column_key;
 use super::bindings::unalias;
@@ -42,7 +42,7 @@ impl OptimizerRule for JoinReductions {
     fn name(&self) -> &'static str {
         "JoinReductions"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         self.optimize_with_stats(plan, None)
     }
 
@@ -50,7 +50,7 @@ impl OptimizerRule for JoinReductions {
         &self,
         plan: LogicalPlan,
         stats: Option<&dyn goose_ir::StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    ) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         let mut cte_plans = HashMap::new();
         collect_cte_defs(&plan, &mut cte_plans);
         let res = transform_plan_up(plan, &mut |p| {
@@ -393,10 +393,10 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
     #[test]

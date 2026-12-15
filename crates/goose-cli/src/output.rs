@@ -21,10 +21,10 @@ use std::io;
 use std::io::Write;
 
 use goose_control::ProfileNodeDto;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::display::TreePrefix;
-use goose_ir::variant::VariantRef;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+use goose_variant::VariantRef;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -280,7 +280,7 @@ fn rows(batch: &RowVector) -> impl Iterator<Item = usize> + '_ {
 fn format_number_or_date(value: &ScalarValue, scratch: &mut String) {
     match value {
         ScalarValue::Date32(days) => {
-            let (year, month, day) = goose_ir::civil_from_days(*days);
+            let (year, month, day) = goose_types::temporal::civil_from_days(*days);
             write!(scratch, "{year:04}-{month:02}-{day:02}").expect("write to String");
         }
         ScalarValue::Decimal128(value, _, scale) => {
@@ -606,7 +606,7 @@ pub(crate) fn tty_columns(tty: bool, stderr: bool, fallback: usize) -> usize {
             return usize::from(size.ws_col);
         }
     }
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .env_var("COLUMNS")
         .and_then(|width| width.parse::<usize>().ok())
         .filter(|width| *width > 0)

@@ -23,15 +23,15 @@ use goose_dataframe::SessionContext;
 use goose_function::FuncRegistry;
 use goose_ir::AsofJoinType;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::UnaryOp;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use self::aggregate::eval_oracle_agg;
 use crate::TestUtilError;
@@ -106,7 +106,7 @@ pub fn eval_oracle(
             exprs,
             fields,
         } => {
-            use goose_ir::variant::VariantRef;
+            use goose_variant::VariantRef;
             let schema = input.schema();
             let mut out = Vec::new();
             let output_schema = plan.schema();
@@ -643,7 +643,7 @@ fn mixed_range_cmp(
         (current, -1),
         (offset, if subtract { 1 } else { -1 }),
     ] {
-        let (text, start) = if let Some((n, scale)) = goose_ir::decimal::coefficient(value) {
+        let (text, start) = if let Some((n, scale)) = goose_value::decimal::coefficient(value) {
             (n.to_string(), SCALE - scale as usize)
         } else {
             let f = match value {
@@ -684,7 +684,6 @@ fn range_cmp(
     asc: bool,
 ) -> Ordering {
     use goose_ir::WindowFrameBound as B;
-    use goose_ir::decimal;
     let reverse = |cmp: Ordering| if asc { cmp } else { cmp.reverse() };
     let offset = match bound {
         B::UnboundedPreceding => return Ordering::Greater,
@@ -694,15 +693,15 @@ fn range_cmp(
     };
     let subtract = bound.is_preceding() == asc;
     if let (Some((a, s)), Some((b, _))) = (
-        decimal::coefficient(candidate),
-        decimal::coefficient(current),
+        goose_value::decimal::coefficient(candidate),
+        goose_value::decimal::coefficient(current),
     ) {
-        let Some((n, t)) = decimal::coefficient(&offset) else {
+        let Some((n, t)) = goose_value::decimal::coefficient(&offset) else {
             return reverse(mixed_range_cmp(candidate, current, &offset, subtract));
         };
         let delta = if subtract { -n } else { n };
         if let Some(diff) = a.checked_sub(b) {
-            return reverse(decimal::compare(diff, s, delta, t));
+            return reverse(goose_types::decimal::compare(diff, s, delta, t));
         }
         // Opposite 38-digit extremes can exceed the signed coefficient range.
         if s <= t || (a < b) != subtract {
@@ -890,7 +889,7 @@ fn bind_oracle_outer(
     row: &[ScalarValue],
     depth: usize,
 ) -> exn::Result<LogicalPlan, TestUtilError> {
-    use goose_ir::IrError;
+    use goose_common::IrError;
     use goose_ir::Transformed;
     use goose_ir::transform_expr_up;
     use goose_ir::transform_plan_exprs;
@@ -970,7 +969,7 @@ fn scalar_unary(op: UnaryOp, value: ScalarValue) -> exn::Result<ScalarValue, Tes
             let negated = value
                 .checked_neg()
                 .ok_or_else(|| TestUtilError::overflow("Decimal negation overflow"))?;
-            goose_ir::decimal::checked(negated, p, s).map_err(TestUtilError::from_ir)
+            goose_value::decimal::checked(negated, p, s).map_err(TestUtilError::from_ir)
         }
         (UnaryOp::Neg, value) if data_type.is_signed_integer() => {
             ScalarValue::from_integer(-value.as_integer().unwrap(), &data_type)
@@ -1093,7 +1092,7 @@ fn scalar_binary(
     }
 
     let dt = if *data_type == DataType::Null {
-        goose_ir::decimal::arithmetic_type(&left.data_type(), op, &right.data_type())
+        goose_ir::expr::decimal::arithmetic_type(&left.data_type(), op, &right.data_type())
             .ok_or_else(|| TestUtilError::type_mismatch("Incompatible arithmetic operands"))?
     } else {
         data_type.clone()
@@ -1102,19 +1101,24 @@ fn scalar_binary(
         return Ok(ScalarValue::Null(dt));
     }
     if op == Div
-        && goose_ir::decimal::coefficient(left).is_some()
-        && goose_ir::decimal::coefficient(right).is_some_and(|(c, _)| c == 0)
+        && goose_value::decimal::coefficient(left).is_some()
+        && goose_value::decimal::coefficient(right).is_some_and(|(c, _)| c == 0)
     {
         exn::bail!(TestUtilError::division_by_zero("Division by zero"));
     }
     if let DataType::Decimal(p, s) = dt {
         let coefficient = |value: &ScalarValue| {
-            goose_ir::decimal::coefficient(value)
+            goose_value::decimal::coefficient(value)
                 .ok_or_else(|| TestUtilError::type_mismatch("Expected fixed-point operand"))
         };
-        let result =
-            goose_ir::decimal::fixed_arithmetic(coefficient(left)?, op, coefficient(right)?, p, s)
-                .map_err(TestUtilError::from_ir)?;
+        let result = goose_ir::expr::decimal::fixed_arithmetic(
+            coefficient(left)?,
+            op,
+            coefficient(right)?,
+            p,
+            s,
+        )
+        .map_err(TestUtilError::from_ir)?;
         return Ok(ScalarValue::Decimal128(result, p, s));
     }
 
@@ -1159,7 +1163,7 @@ fn scalar_round(
         _ => exn::bail!(TestUtilError::type_mismatch("ROUND digits must be BIGINT")),
     };
     let source = &values[0];
-    if let Some((value, scale)) = goose_ir::decimal::coefficient(source) {
+    if let Some((value, scale)) = goose_value::decimal::coefficient(source) {
         let places = i64::from(scale).saturating_sub(digits);
         if places <= 0 {
             return source.cast_to(target).map_err(TestUtilError::from_ir);
@@ -1186,11 +1190,11 @@ fn scalar_round(
                 .checked_mul(multiplier)
                 .ok_or_else(|| TestUtilError::overflow("ROUND overflow"))?
         } else {
-            goose_ir::decimal::rescale(rounded, units as i8, out_scale)
+            goose_types::decimal::rescale(rounded, units as i8, out_scale)
                 .map_err(TestUtilError::from_ir)?
         };
         return if let DataType::Decimal(p, s) = target {
-            goose_ir::decimal::checked(coefficient, *p, *s).map_err(TestUtilError::from_ir)
+            goose_value::decimal::checked(coefficient, *p, *s).map_err(TestUtilError::from_ir)
         } else {
             ScalarValue::from_integer(coefficient, target).map_err(TestUtilError::from_ir)
         };

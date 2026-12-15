@@ -88,6 +88,7 @@ pub use cluster::estimate_logical_scan_bytes;
 pub use cluster::estimate_physical_scan_bytes;
 use fastant::Instant;
 use fastrace::prelude::*;
+use goose_common::ErrorCode;
 use goose_dataframe::SessionContext;
 pub use goose_dataframe::context::OptimizeOptions;
 use goose_exec::Coordinator;
@@ -96,14 +97,13 @@ use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlanner;
 use goose_io::ParquetEncodeReport;
 use goose_io::SinkCommitSummary;
-use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_sql::SchemaProvider;
 use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
+use goose_types::Schema;
 use goose_vector::RowVector;
 pub use history::MetricsDto;
 pub use history::ProfileNodeDto;
@@ -203,7 +203,7 @@ impl std::fmt::Debug for ControlPlaneConfig {
 
 impl Default for ControlPlaneConfig {
     fn default() -> Self {
-        let cpus = goose_ir::GlobalContext::current().available_parallelism();
+        let cpus = goose_common::GlobalContext::current().available_parallelism();
         Self {
             allow_local_paths: false,
             allowed_local_roots: Vec::new(),
@@ -334,8 +334,8 @@ pub type Reloader = dyn Fn() -> exn::Result<ReloadSummary, ControlError> + Send 
 pub struct ControlPlane {
     principal: Arc<goose_io::auth::Principal>,
     caller: Option<goose_io::auth::CallerIdentity>,
-    tenant: Option<goose_ir::TenantTag>,
-    global: Arc<goose_ir::GlobalContext>,
+    tenant: Option<goose_common::TenantTag>,
+    global: Arc<goose_common::GlobalContext>,
     coordinator: Arc<Coordinator>,
     pub jobs: Arc<JobManager>,
     pub catalog: ControlCatalog,
@@ -387,10 +387,10 @@ impl CatalogGate {
     }
 }
 
-fn parse_tenant(id: Option<&str>) -> Result<goose_ir::TenantTag, ControlError> {
-    goose_ir::TenantTag::new(
-        id.unwrap_or(goose_ir::tenant::DEFAULT_TENANT_ID),
-        goose_ir::tenant::DEFAULT_TENANT_WEIGHT,
+fn parse_tenant(id: Option<&str>) -> Result<goose_common::TenantTag, ControlError> {
+    goose_common::TenantTag::new(
+        id.unwrap_or(goose_common::tenant::DEFAULT_TENANT_ID),
+        goose_common::tenant::DEFAULT_TENANT_WEIGHT,
     )
     .map_err(|e| ControlError::invalid_sql(e.to_string()))
 }
@@ -400,8 +400,8 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let global = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
+    let global = goose_common::GlobalContext::current();
+    let tenant = goose_common::TenantTag::current();
     tokio::task::spawn_blocking(move || {
         let _tenant = tenant.enter();
         let _context = global.enter();
@@ -452,7 +452,7 @@ impl ControlPlane {
             principal: Arc::new(goose_io::auth::Principal::operator()),
             caller: None,
             tenant: Default::default(),
-            global: goose_ir::GlobalContext::current(),
+            global: goose_common::GlobalContext::current(),
             coordinator: Arc::new(
                 Coordinator::with_sink_runtime(sink_runtime)
                     .with_worker_activity(cluster.clone())
@@ -486,30 +486,30 @@ impl ControlPlane {
         }
     }
 
-    pub fn with_tenant(mut self, tenant: goose_ir::TenantTag) -> Self {
+    pub fn with_tenant(mut self, tenant: goose_common::TenantTag) -> Self {
         self.tenant = Some(tenant);
         self
     }
-    pub fn tenant(&self) -> goose_ir::TenantTag {
+    pub fn tenant(&self) -> goose_common::TenantTag {
         self.tenant
             .clone()
-            .unwrap_or_else(goose_ir::TenantTag::current)
+            .unwrap_or_else(goose_common::TenantTag::current)
     }
-    pub fn session_overlay_with_tenant(&self, tenant: goose_ir::TenantTag) -> Self {
+    pub fn session_overlay_with_tenant(&self, tenant: goose_common::TenantTag) -> Self {
         self.session_overlay().with_tenant(tenant)
     }
-    fn enter_tenant(&self) -> Option<goose_ir::TenantScope> {
-        self.tenant.as_ref().map(goose_ir::TenantTag::enter)
+    fn enter_tenant(&self) -> Option<goose_common::TenantScope> {
+        self.tenant.as_ref().map(goose_common::TenantTag::enter)
     }
 
     /// Uses an explicit host context for requests and new SQL session overlays.
-    pub fn with_global_context(mut self, global: Arc<goose_ir::GlobalContext>) -> Self {
+    pub fn with_global_context(mut self, global: Arc<goose_common::GlobalContext>) -> Self {
         self.catalog = self.catalog.fork_with_global_context(global.clone());
         self.global = global;
         self
     }
 
-    pub fn global_context(&self) -> &Arc<goose_ir::GlobalContext> {
+    pub fn global_context(&self) -> &Arc<goose_common::GlobalContext> {
         &self.global
     }
 

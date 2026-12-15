@@ -36,8 +36,8 @@ use goose_io::ObjectStoreScanOptions;
 use goose_io::ParquetTableSource;
 use goose_io::SimulatedObjectStore;
 use goose_io::SimulatedObjectStoreConfig;
-use goose_ir::ScalarValue;
 use goose_test_utils::fixtures::concat_batches_to_rows;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use queries::SSB_QUERIES;
 use serde::Serialize;
@@ -186,7 +186,7 @@ struct Args {
 
 fn parse_args() -> exn::Result<Args, BenchError> {
     let mut sf = 1usize;
-    let mut threads = goose_ir::GlobalContext::current().available_parallelism();
+    let mut threads = goose_common::GlobalContext::current().available_parallelism();
     let mut data_dir: Option<PathBuf> = None;
     let mut row_group_size = 65_536usize;
     let mut morsel_size = 65_536usize;

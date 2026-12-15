@@ -445,13 +445,13 @@ mod tests {
                 None
             }
         }
-        use goose_ir::DataType;
-        use goose_ir::Field;
-        use goose_ir::Schema;
         use goose_ir::TableScanSpec;
         use goose_ir::col;
         use goose_ir::is_not_null;
         use goose_ir::is_null;
+        use goose_types::DataType;
+        use goose_types::Field;
+        use goose_types::Schema;
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
         let mut scan = TableScanSpec::new("t", schema.clone());
         let pushed = is_not_null(col("k"));

@@ -17,19 +17,19 @@ use std::collections::HashSet;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
-use goose_ir::ColumnKey;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
-use goose_ir::Schema;
 use goose_ir::col_with_id;
-use goose_ir::next_column_id;
 use goose_ir::scalar_fn;
 use goose_ir::split_conjunction;
+use goose_types::ColumnId;
+use goose_types::ColumnKey;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::next_column_id;
 
 use super::SqlBinder;
 use super::query::reject_unnest;
@@ -576,7 +576,7 @@ fn extract_join_eq(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
 
     use super::*;
     use crate::binder::test_support::bind;

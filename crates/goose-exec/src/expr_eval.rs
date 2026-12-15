@@ -20,13 +20,13 @@ pub(crate) use conditional::eval_on_rows;
 pub(crate) use conditional::simple_predicate;
 use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-#[cfg(test)]
-use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_types::DataType;
+#[cfg(test)]
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
@@ -726,7 +726,7 @@ fn gather_try_result(
 /// Returns `true` when evaluating `expr` through `eval_expr_with_active(..., active)`
 /// never triggers a runtime error on unselected rows.
 #[stacksafe]
-fn active_safe_arith_value(expr: &Expr, schema: &goose_ir::Schema) -> bool {
+fn active_safe_arith_value(expr: &Expr, schema: &goose_types::Schema) -> bool {
     match expr {
         Expr::Column { .. } | Expr::Literal(_) => true,
         Expr::BinaryExpr {
@@ -742,7 +742,7 @@ fn active_safe_arith_value(expr: &Expr, schema: &goose_ir::Schema) -> bool {
 
 /// Returns `true` when `filter_with` can evaluate `expr` directly on `active` without
 /// cloning and compacting the whole `RowVector` batch first.
-pub(crate) fn active_safe_filter_expr(expr: &Expr, schema: &goose_ir::Schema) -> bool {
+pub(crate) fn active_safe_filter_expr(expr: &Expr, schema: &goose_types::Schema) -> bool {
     match expr {
         Expr::BinaryExpr {
             left, op, right, ..
@@ -892,8 +892,8 @@ mod arithmetic_tests {
     fn adjusted_decimal_product_preserves_bound_types_and_fallback_errors() {
         let dt = DataType::Decimal(18, 2);
         let schema = Arc::new(Schema::new(vec![
-            goose_ir::Field::new("v", dt.clone(), true),
-            goose_ir::Field::new("m", DataType::Decimal(36, 1), true),
+            goose_types::Field::new("v", dt.clone(), true),
+            goose_types::Field::new("m", DataType::Decimal(36, 1), true),
         ]));
         let dec = |p, s, values: &[Option<i128>]| {
             let dt = DataType::Decimal(p, s);
@@ -1059,8 +1059,8 @@ mod arithmetic_tests {
     #[test]
     fn repeated_operands_respect_names_in_schemas_without_ids() {
         let schema = Arc::new(Schema::new(vec![
-            goose_ir::Field::new("a", DataType::Int64, false),
-            goose_ir::Field::new("b", DataType::Int64, false),
+            goose_types::Field::new("a", DataType::Int64, false),
+            goose_types::Field::new("b", DataType::Int64, false),
         ]));
         let batch = RowVector::new(
             schema,
@@ -1072,7 +1072,7 @@ mod arithmetic_tests {
         .unwrap();
         let term = |name| {
             goose_ir::binary(
-                goose_ir::col_with_id(goose_ir::ColumnId(1), None, name, DataType::Int64),
+                goose_ir::col_with_id(goose_types::ColumnId(1), None, name, DataType::Int64),
                 BinaryOp::Mul,
                 goose_ir::lit(3_i64),
             )
@@ -1146,7 +1146,7 @@ mod case_tests {
         let unguarded = goose_ir::binary(col("n").eq(lit(1i64)), BinaryOp::Or, quotient);
         assert_eq!(
             eval_filter(&unguarded, &batch).unwrap_err().code,
-            goose_ir::ErrorCode::DivisionByZero
+            goose_common::ErrorCode::DivisionByZero
         );
     }
 
@@ -1194,10 +1194,10 @@ mod case_tests {
         assert!(result.is_null(2));
     }
 
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
     #[test]
@@ -1294,7 +1294,7 @@ mod case_tests {
         let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
         for batch in [&batch, &full_batch] {
             let error = eval_expr(&expr, batch).unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+            assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
         }
     }
 }

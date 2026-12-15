@@ -32,8 +32,12 @@ arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 bytes = { workspace = true }
 exn = { workspace = true }
+goose-common = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 goose-vector = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { workspace = true }

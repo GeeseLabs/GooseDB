@@ -41,7 +41,7 @@ thread_local! {
     static DELEGATED_CPU: Cell<u64> = const { Cell::new(0) };
     static WORKER_POOL: Cell<*const PoolState> = const { Cell::new(std::ptr::null()) };
     static NESTED_NS: Cell<u64> = const { Cell::new(0) };
-    static CURRENT_DRIVER: RefCell<Option<(*const PoolState, goose_ir::TenantTag)>> = const { RefCell::new(None) };
+    static CURRENT_DRIVER: RefCell<Option<(*const PoolState, goose_common::TenantTag)>> = const { RefCell::new(None) };
     static CURRENT_PIPELINE_DRIVER: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
@@ -67,14 +67,14 @@ struct ThreadTimer {
 impl ThreadTimer {
     fn start() -> Self {
         Self {
-            cpu: goose_ir::GlobalContext::current().thread_cpu_time_ns(),
+            cpu: goose_common::GlobalContext::current().thread_cpu_time_ns(),
             wall: fastant::Instant::now(),
         }
     }
     fn elapsed(self) -> u64 {
         self.cpu
             .and_then(|start| {
-                goose_ir::GlobalContext::current()
+                goose_common::GlobalContext::current()
                     .thread_cpu_time_ns()
                     .map(|end| end.saturating_sub(start))
             })
@@ -131,7 +131,7 @@ impl DriverSignal {
             let mut listeners = self.pools.lock();
             self.generation.fetch_add(1, Ordering::Release);
             if !listeners.profiled_waits.is_empty()
-                && let Some(at) = goose_ir::timeline::timestamp()
+                && let Some(at) = goose_common::timeline::timestamp()
             {
                 for wake in listeners
                     .profiled_waits
@@ -159,7 +159,7 @@ struct PoolIoWaker {
 impl goose_vector::IoSignalWaker for PoolIoWaker {
     fn wake(&self) {
         if let Some(wake) = self.wake.as_ref().and_then(|w| w.upgrade())
-            && let Some(at) = goose_ir::timeline::timestamp()
+            && let Some(at) = goose_common::timeline::timestamp()
         {
             wake.store(at, Ordering::Release);
         }
@@ -299,20 +299,20 @@ impl DriverBlock {
             UNNOTIFIED_POLL
         }
     }
-    fn task_wait(&self) -> goose_ir::task_path::Wait {
-        use goose_ir::task_path::Wait;
+    fn task_wait(&self) -> goose_common::task_path::Wait {
+        use goose_common::task_path::Wait;
         match self {
             Self::ScanIo(_) => Wait::ScanIo,
             Self::ExchangeInput(_) => Wait::Input,
             Self::OutputCredit(_) => Wait::Credit,
         }
     }
-    fn sampled_wait(&self) -> Option<goose_ir::task_path::Interval> {
-        Some(goose_ir::task_path::wait(self.task_wait()))
+    fn sampled_wait(&self) -> Option<goose_common::task_path::Interval> {
+        Some(goose_common::task_path::wait(self.task_wait()))
     }
     pub(crate) fn wait_local(&self) {
-        if goose_ir::runtime::simulation_installed() {
-            let context = goose_ir::GlobalContext::current();
+        if goose_common::runtime::simulation_installed() {
+            let context = goose_common::GlobalContext::current();
             if let Some(runtime) = context.simulation() {
                 return sim::wait_local(runtime, self);
             }
@@ -322,8 +322,8 @@ impl DriverBlock {
                 TicketSource::Pool(signal) => {
                     let mut guard = signal.pools.lock();
                     if !t.changed() {
-                        let _wait = goose_ir::timeline::enter(|| {
-                            goose_ir::timeline::Activity::Wait(self.state())
+                        let _wait = goose_common::timeline::enter(|| {
+                            goose_common::timeline::Activity::Wait(self.state())
                         });
                         let _sample = self.sampled_wait();
                         signal.local.wait_for(&mut guard, self.timeout());
@@ -337,8 +337,8 @@ impl DriverBlock {
                         if signal.subscribe(waiter_dyn, t.observed) {
                             let mut notified = waiter.notified.lock();
                             if !*notified && !t.changed() {
-                                let _wait = goose_ir::timeline::enter(|| {
-                                    goose_ir::timeline::Activity::Wait(self.state())
+                                let _wait = goose_common::timeline::enter(|| {
+                                    goose_common::timeline::Activity::Wait(self.state())
                                 });
                                 let _sample = self.sampled_wait();
                                 waiter.cv.wait_for(&mut notified, self.timeout());
@@ -348,8 +348,9 @@ impl DriverBlock {
                 }
             }
         } else {
-            let _wait =
-                goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait(self.state()));
+            let _wait = goose_common::timeline::enter(|| {
+                goose_common::timeline::Activity::Wait(self.state())
+            });
             let _sample = self.sampled_wait();
             std::thread::sleep(self.timeout());
         }
@@ -383,7 +384,7 @@ impl Drop for NestedTimer {
 }
 pub struct QuantumBudget<'a> {
     shared: &'a PoolState,
-    tenant: &'a goose_ir::TenantTag,
+    tenant: &'a goose_common::TenantTag,
     start: fastant::Instant,
     external: bool,
     task: Option<&'a ScopeTask>,
@@ -424,7 +425,10 @@ impl QuantumBudget<'_> {
         let projected = q
             .clock
             .vruntime(id)
-            .saturating_add(goose_ir::wfq::cost_to_vdelta(elapsed, q.clock.weight(id)));
+            .saturating_add(goose_common::wfq::cost_to_vdelta(
+                elapsed,
+                q.clock.weight(id),
+            ));
         q.ready.iter().any(|scope| {
             if scope.task.tenant.id() == id {
                 self.task
@@ -510,16 +514,16 @@ impl Drop for ClaimSettlement<'_> {
 enum Driver0State {
     Running,
     Ready(u64),
-    Parked(goose_ir::task_path::Wait, u64),
+    Parked(goose_common::task_path::Wait, u64),
 }
 
 struct Driver0Path {
-    handle: goose_ir::task_path::ScopeHandle,
+    handle: goose_common::task_path::ScopeHandle,
     state: Driver0State,
 }
 
 impl Driver0Path {
-    fn new(handle: goose_ir::task_path::ScopeHandle) -> Self {
+    fn new(handle: goose_common::task_path::ScopeHandle) -> Self {
         Self {
             handle,
             state: Driver0State::Running,
@@ -532,7 +536,7 @@ impl Driver0Path {
             Driver0State::Running => {}
             Driver0State::Ready(since) => {
                 self.handle.add_wait(
-                    goose_ir::task_path::Wait::PoolQueue,
+                    goose_common::task_path::Wait::PoolQueue,
                     now.saturating_sub(since),
                 );
             }
@@ -551,12 +555,12 @@ impl Driver0Path {
 struct ScopeTask {
     profile_pipeline: usize,
     profiling_active: bool,
-    profile_owner: Option<goose_ir::timeline::OperatorContext>,
+    profile_owner: Option<goose_common::timeline::OperatorContext>,
     flow_op: u32,
     driver0_path: Option<Mutex<Driver0Path>>,
     pool: std::sync::Weak<PoolState>,
-    context: Arc<goose_ir::GlobalContext>,
-    tenant: goose_ir::TenantTag,
+    context: Arc<goose_common::GlobalContext>,
+    tenant: goose_common::TenantTag,
     deadline: goose_vector::QueryDeadline,
     scan_budget: goose_vector::ScanByteBudget,
     func: ErasedFn,
@@ -581,18 +585,18 @@ struct QueueState {
     running: BTreeMap<String, usize>,
     ready: VecDeque<Runnable>,
     waiting: Vec<(fastant::Instant, Option<DriverBlock>, Arc<ScopeTask>, usize)>,
-    clock: goose_ir::WfqClock,
+    clock: goose_common::WfqClock,
     shutdown: bool,
 }
 impl QueueState {
-    fn start_driver(&mut self, tenant: &goose_ir::TenantTag) {
+    fn start_driver(&mut self, tenant: &goose_common::TenantTag) {
         if let Some(count) = self.running.get_mut(tenant.id()) {
             *count += 1;
         } else {
             self.running.insert(tenant.id().to_owned(), 1);
         }
     }
-    fn stop_driver(&mut self, tenant: &goose_ir::TenantTag) {
+    fn stop_driver(&mut self, tenant: &goose_common::TenantTag) {
         if let Some(count) = self.running.get_mut(tenant.id()) {
             *count -= 1;
             if *count == 0 {
@@ -674,18 +678,18 @@ struct PoolState {
     active: AtomicUsize,
     outer: AtomicUsize,
     /// Runs every scope cooperatively on its calling thread under this runtime.
-    sim: Option<Arc<goose_ir::runtime::SimRuntime>>,
+    sim: Option<Arc<goose_common::runtime::SimRuntime>>,
 }
 
 impl PoolState {
-    fn new(sim: Option<Arc<goose_ir::runtime::SimRuntime>>) -> Self {
+    fn new(sim: Option<Arc<goose_common::runtime::SimRuntime>>) -> Self {
         Self {
             queue: Mutex::new(QueueState {
                 profiling: Default::default(),
                 running: BTreeMap::new(),
                 ready: VecDeque::new(),
                 waiting: Vec::new(),
-                clock: goose_ir::WfqClock::new(2_000_000),
+                clock: goose_common::WfqClock::new(2_000_000),
                 shutdown: false,
             }),
             changed: Condvar::new(),
@@ -709,7 +713,7 @@ impl PoolState {
     }
 }
 
-struct PausedDriver<'a>(&'a PoolState, &'a goose_ir::TenantTag);
+struct PausedDriver<'a>(&'a PoolState, &'a goose_common::TenantTag);
 impl Drop for PausedDriver<'_> {
     fn drop(&mut self) {
         self.0.queue.lock().start_driver(self.1);
@@ -726,8 +730,10 @@ impl Drop for OuterScope<'_> {
 /// Whether the calling thread's context runs under a simulation runtime. Cheap when no
 /// runtime exists in the process, and never initializes a pool.
 pub(crate) fn simulation_active() -> bool {
-    goose_ir::runtime::simulation_installed()
-        && goose_ir::GlobalContext::current().simulation().is_some()
+    goose_common::runtime::simulation_installed()
+        && goose_common::GlobalContext::current()
+            .simulation()
+            .is_some()
 }
 
 /// Persistent workers shared by all tenants attached to this host context.
@@ -783,7 +789,10 @@ impl MorselThreadPool {
     /// A pool without host threads. Each scope runs its logical drivers on the calling
     /// thread, choosing among runnable drivers with the runtime's scheduler stream.
     /// `logical_workers` is the parallelism reported to planners.
-    pub fn simulated(runtime: Arc<goose_ir::runtime::SimRuntime>, logical_workers: usize) -> Self {
+    pub fn simulated(
+        runtime: Arc<goose_common::runtime::SimRuntime>,
+        logical_workers: usize,
+    ) -> Self {
         Self {
             state: Arc::new(PoolState::new(Some(runtime))),
             num_workers: logical_workers.max(1),
@@ -796,7 +805,7 @@ impl MorselThreadPool {
     }
 
     /// Whether this pool schedules its drivers under `runtime`.
-    pub(crate) fn simulates(&self, runtime: &Arc<goose_ir::runtime::SimRuntime>) -> bool {
+    pub(crate) fn simulates(&self, runtime: &Arc<goose_common::runtime::SimRuntime>) -> bool {
         self.state
             .sim
             .as_ref()
@@ -849,7 +858,7 @@ impl MorselThreadPool {
                 && CURRENT_DRIVER.with_borrow(|driver| {
                     driver.as_ref().is_some_and(|(pool, tenant)| {
                         std::ptr::eq(*pool, Arc::as_ptr(&self.state))
-                            && tenant == &goose_ir::TenantTag::current()
+                            && tenant == &goose_common::TenantTag::current()
                     })
                 })
             {
@@ -904,7 +913,7 @@ impl MorselThreadPool {
             .collect()
     }
 
-    pub fn snapshot(&self) -> Vec<goose_ir::TenantWfqSnapshot> {
+    pub fn snapshot(&self) -> Vec<goose_common::TenantWfqSnapshot> {
         self.state.queue.lock().clock.snapshot()
     }
 
@@ -919,9 +928,9 @@ impl MorselThreadPool {
         if let Some(runtime) = &self.state.sim {
             return sim::scope_quanta(self, runtime, num_drivers, init, step);
         }
-        let path = goose_ir::task_path::Fork::detach(num_drivers);
+        let path = goose_common::task_path::Fork::detach(num_drivers);
         let branch = path.branch();
-        let tenant = goose_ir::TenantTag::current();
+        let tenant = goose_common::TenantTag::current();
         let nested = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&self.state));
         let in_driver = CURRENT_DRIVER.with_borrow(Option::is_some);
         let _nested_timer = in_driver.then(|| NestedTimer {
@@ -959,9 +968,9 @@ impl MorselThreadPool {
 
         // The common one-driver case does not allocate slots or wake sleeping workers.
         let mut initial = None;
-        let profile_pipeline = goose_ir::timeline::pipeline_id();
-        let profiling_active = goose_ir::timeline::is_active();
-        let profile_owner = goose_ir::timeline::current_operator();
+        let profile_pipeline = goose_common::timeline::pipeline_id();
+        let profiling_active = goose_common::timeline::is_active();
+        let profile_owner = goose_common::timeline::current_operator();
         let mut initial_wait = None;
         if num_drivers == 1 && active == 1 && (!self.worker_node || nested) {
             if self.worker_node {
@@ -980,11 +989,12 @@ impl MorselThreadPool {
             };
             let cpu = self.worker_node.then(CpuCharge::start);
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let _driver = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Driver {
-                    pipeline: profile_pipeline,
-                    driver: 0,
-                    owner: profile_owner,
-                });
+                let _driver =
+                    goose_common::timeline::enter(|| goose_common::timeline::Activity::Driver {
+                        pipeline: profile_pipeline,
+                        driver: 0,
+                        owner: profile_owner,
+                    });
                 with_driver(shared, &tenant, profile_pipeline, 0, || {
                     let step_res = branch.run(0, || step(0, init(0), &budget));
                     if matches!(step_res, QuantumStep::Done) {
@@ -1074,7 +1084,7 @@ impl MorselThreadPool {
             flow_op,
             driver0_path: path.handle().map(|h| Mutex::new(Driver0Path::new(h))),
             pool: Arc::downgrade(shared),
-            context: goose_ir::GlobalContext::current(),
+            context: goose_common::GlobalContext::current(),
             tenant: tenant.clone(),
             deadline: goose_vector::QueryDeadline::current(),
             scan_budget: goose_vector::ScanByteBudget::current(),
@@ -1101,9 +1111,10 @@ impl MorselThreadPool {
         let initial_blocked = initial_wait.is_some();
         if let Some((delay, reason)) = initial_wait {
             if let Some(d0) = &task.driver0_path {
-                let wait = reason
-                    .as_ref()
-                    .map_or(goose_ir::task_path::Wait::PoolQueue, DriverBlock::task_wait);
+                let wait = reason.as_ref().map_or(
+                    goose_common::task_path::Wait::PoolQueue,
+                    DriverBlock::task_wait,
+                );
                 d0.lock().transition(Driver0State::Parked(wait, 0));
             }
             queue.profiling.park(&task, 0, delay, reason.as_ref());
@@ -1157,8 +1168,8 @@ impl MorselThreadPool {
                     run_claim(shared, &task, driver, true);
                     q = shared.queue.lock();
                 } else {
-                    let _idle = goose_ir::timeline::enter(|| {
-                        goose_ir::timeline::Activity::Wait("scheduler idle")
+                    let _idle = goose_common::timeline::enter(|| {
+                        goose_common::timeline::Activity::Wait("scheduler idle")
                     });
                     shared.wait(&mut q);
                 }
@@ -1172,8 +1183,8 @@ impl MorselThreadPool {
                     run_claim(shared, &other, driver, false);
                     q = shared.queue.lock();
                 } else {
-                    let _idle = goose_ir::timeline::enter(|| {
-                        goose_ir::timeline::Activity::Wait("scheduler idle")
+                    let _idle = goose_common::timeline::enter(|| {
+                        goose_common::timeline::Activity::Wait("scheduler idle")
                     });
                     shared.wait(&mut q);
                 }
@@ -1181,8 +1192,8 @@ impl MorselThreadPool {
         }
         let mut c = task.completion.lock();
         while c.remaining != 0 || c.in_flight != 0 {
-            let _idle = goose_ir::timeline::enter(|| {
-                goose_ir::timeline::Activity::Wait("scope completion")
+            let _idle = goose_common::timeline::enter(|| {
+                goose_common::timeline::Activity::Wait("scope completion")
             });
             task.done_cv.wait(&mut c);
         }
@@ -1197,14 +1208,14 @@ impl MorselThreadPool {
 
 fn with_driver<T>(
     pool: &PoolState,
-    tenant: &goose_ir::TenantTag,
+    tenant: &goose_common::TenantTag,
     pipeline: usize,
     driver: usize,
     run: impl FnOnce() -> T,
 ) -> T {
     let _query_cpu = goose_vector::ScanByteBudget::current().enter_query_cpu();
     struct Restore(
-        Option<(*const PoolState, goose_ir::TenantTag)>,
+        Option<(*const PoolState, goose_common::TenantTag)>,
         Option<(usize, usize)>,
     );
     impl Drop for Restore {
@@ -1238,9 +1249,9 @@ fn worker_loop(shared: &PoolState) {
             run_claim(shared, &task, driver, false);
             q = shared.queue.lock();
         } else {
-            goose_ir::timeline::worker_park(true);
+            goose_common::timeline::worker_park(true);
             shared.wait(&mut q);
-            goose_ir::timeline::worker_park(false);
+            goose_common::timeline::worker_park(false);
         }
     }
 }
@@ -1271,7 +1282,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
     let cpu = task.worker_node.then(CpuCharge::start);
     // Safety: the caller observes both remaining and in_flight under completion.lock().
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let _driver = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Driver {
+        let _driver = goose_common::timeline::enter(|| goose_common::timeline::Activity::Driver {
             pipeline: task.profile_pipeline,
             driver,
             owner: task.profile_owner,
@@ -1335,7 +1346,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
                 && let Some(d0) = &task.driver0_path
             {
                 d0.lock().transition(Driver0State::Parked(
-                    goose_ir::task_path::Wait::PoolQueue,
+                    goose_common::task_path::Wait::PoolQueue,
                     0,
                 ));
             }
@@ -1383,16 +1394,16 @@ mod tests {
     fn parked_driver_and_running_peer_have_separate_intervals() {
         use std::sync::atomic::AtomicU64;
 
-        use goose_ir::timeline::Activity;
-        use goose_ir::timeline::DriverInterval;
-        use goose_ir::timeline::Event;
-        use goose_ir::timeline::Observer;
-        use goose_ir::timeline::{self};
+        use goose_common::timeline::Activity;
+        use goose_common::timeline::DriverInterval;
+        use goose_common::timeline::Event;
+        use goose_common::timeline::Observer;
+        use goose_common::timeline::{self};
 
         // Installing the query observer affects the process. Keep parallel tests
         // and their scheduler scopes outside this fixture.
         const CHILD: &str = "GOOSE_TEST_DRIVER_PROFILE";
-        if goose_ir::GlobalContext::current()
+        if goose_common::GlobalContext::current()
             .env_var_os(CHILD)
             .is_none()
         {
@@ -1485,8 +1496,8 @@ mod tests {
     fn suspended_parent_driver_drops_out_of_runnable_demand() {
         let pool = Arc::new(MorselThreadPool::for_worker(1));
         // Directly submitted worker scopes also own a slot, without a thread-local override.
-        let parent = goose_ir::TenantTag::new("parent", 1).unwrap();
-        let child = goose_ir::TenantTag::new("child", 1).unwrap();
+        let parent = goose_common::TenantTag::new("parent", 1).unwrap();
+        let child = goose_common::TenantTag::new("child", 1).unwrap();
         let _tag = parent.enter();
         pool.scope(1, &|_| {
             let _tag = child.enter();
@@ -1522,7 +1533,7 @@ mod tests {
         let pool = Arc::new(MorselThreadPool::for_worker(2));
         let _node = MorselThreadPool::enter_worker(Some(pool.clone()));
         let gate = std::sync::Barrier::new(2);
-        let tag = goose_ir::TenantTag::new("stage", 4).unwrap();
+        let tag = goose_common::TenantTag::new("stage", 4).unwrap();
         let _tag = tag.enter();
         pool.scope(2, &|_| {
             assert!(Arc::ptr_eq(&MorselThreadPool::global(), &pool));
@@ -1543,7 +1554,7 @@ mod tests {
 
     #[test]
     fn scoped_workers_inherit_the_host_scan_budget_and_deadline() {
-        let host = goose_ir::GlobalContext::isolated()
+        let host = goose_common::GlobalContext::isolated()
             .env("WORKER_INPUT", "worker")
             .build();
         let _context = host.enter();
@@ -1552,7 +1563,7 @@ mod tests {
         let _deadline = deadline.enter();
         let _scope = budget.enter();
         MorselThreadPool::global().scope(8, &|_| {
-            assert!(Arc::ptr_eq(&goose_ir::GlobalContext::current(), &host));
+            assert!(Arc::ptr_eq(&goose_common::GlobalContext::current(), &host));
             assert_eq!(goose_vector::QueryDeadline::current(), deadline);
             goose_vector::ScanByteBudget::current().charge(1).unwrap();
         });
@@ -1568,8 +1579,8 @@ mod tests {
     fn single_item_maps_only_reuse_a_matching_grant() {
         let pool = MorselThreadPool::new(1);
         let other = MorselThreadPool::new(1);
-        let a = goose_ir::TenantTag::new("a", 100).unwrap();
-        let b = goose_ir::TenantTag::new("b", 300).unwrap();
+        let a = goose_common::TenantTag::new("a", 100).unwrap();
+        let b = goose_common::TenantTag::new("b", 300).unwrap();
         let _a = a.enter();
         assert!(pool.map(0, 4, |_| 1).is_empty());
         assert!(pool.snapshot().is_empty());
@@ -1644,7 +1655,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let _scope = goose_ir::TenantTag::new("batch", 100).unwrap().enter();
+                let _scope = goose_common::TenantTag::new("batch", 100).unwrap().enter();
                 pool.scope_quanta(
                     2,
                     &|_| {
@@ -1666,17 +1677,17 @@ mod tests {
             for _ in 0..2 {
                 rx.recv_timeout(Duration::from_secs(2)).unwrap();
             }
-            let _scope = goose_ir::TenantTag::new("interactive", 300)
+            let _scope = goose_common::TenantTag::new("interactive", 300)
                 .unwrap()
                 .enter();
             let (tx, done) = mpsc::channel();
             let pool = &pool;
             s.spawn(move || {
-                let _scope = goose_ir::TenantTag::new("interactive", 300)
+                let _scope = goose_common::TenantTag::new("interactive", 300)
                     .unwrap()
                     .enter();
                 pool.scope(1, &|_| {
-                    assert_eq!(goose_ir::TenantTag::current().weight(), 300);
+                    assert_eq!(goose_common::TenantTag::current().weight(), 300);
                     assert!(
                         std::thread::current()
                             .name()
@@ -1708,7 +1719,7 @@ mod tests {
         // can accrue service while the host is still spawning its competitors.
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let _tag = goose_ir::TenantTag::new("gate", 100).unwrap().enter();
+                let _tag = goose_common::TenantTag::new("gate", 100).unwrap().enter();
                 let release = Mutex::new(release_rx);
                 pool.scope(1, &|_| {
                     gate_tx.send(()).unwrap();
@@ -1725,7 +1736,7 @@ mod tests {
                     } else {
                         ("light", 100)
                     };
-                    let _scope = goose_ir::TenantTag::new(id, weight).unwrap().enter();
+                    let _scope = goose_common::TenantTag::new(id, weight).unwrap().enter();
                     pool.scope_quanta(1, &|_| (), &|_, (), budget| {
                         while !finished.load(Ordering::Acquire) {
                             if budget.should_yield() {
@@ -1814,7 +1825,7 @@ mod tests {
     /// A scope task on a pool without worker threads, so the test controls every claim.
     fn detached_scope(remaining: usize, in_flight: usize) -> (Arc<PoolState>, Arc<ScopeTask>) {
         let state = Arc::new(PoolState::new(None));
-        let tenant = goose_ir::TenantTag::current();
+        let tenant = goose_common::TenantTag::current();
         state.queue.lock().clock.activate(&tenant);
         let func: &'static (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync) =
             Box::leak(Box::new(|_: usize, _: &QuantumBudget<'_>| {
@@ -1827,7 +1838,7 @@ mod tests {
             flow_op: goose_vector::NO_FLOW_OP,
             driver0_path: None,
             pool: Arc::downgrade(&state),
-            context: goose_ir::GlobalContext::current(),
+            context: goose_common::GlobalContext::current(),
             tenant,
             deadline: goose_vector::QueryDeadline::current(),
             scan_budget: goose_vector::ScanByteBudget::current(),
@@ -1931,7 +1942,7 @@ mod tests {
             let _ = release_tx.send(());
         });
 
-        let attempt = goose_ir::task_path::Attempt::begin(|| {
+        let attempt = goose_common::task_path::Attempt::begin(|| {
             static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
             ORIGIN
                 .get_or_init(fastant::Instant::now)

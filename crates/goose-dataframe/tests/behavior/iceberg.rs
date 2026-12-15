@@ -24,7 +24,7 @@ use goose_io::iceberg::manifest::read_manifest_list;
 use goose_io::iceberg::manifest::write_manifest_file_with_version;
 use goose_io::iceberg::manifest::write_manifest_list_with_meta;
 use goose_io::iceberg::metadata::resolve_iceberg_path;
-use goose_ir::ScalarValue;
+use goose_value::ScalarValue;
 
 use crate::sql_fixture::SqlFixture;
 

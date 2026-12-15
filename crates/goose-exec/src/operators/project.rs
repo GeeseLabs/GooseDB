@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 
 use fastant::Instant;
 use goose_ir::Expr;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 use crate::error::ExecError;
@@ -118,12 +118,12 @@ impl ProjectOp {
 #[cfg(test)]
 mod tests {
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
     use goose_ir::binary;
     use goose_ir::col;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::Bitmap;
     use goose_vector::SelectivityVector;
     use goose_vector::Vector;

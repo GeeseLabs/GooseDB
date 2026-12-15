@@ -15,8 +15,8 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use goose_ir::BinaryOp;
-use goose_ir::Field;
 use goose_ir::TableScanSpec;
+use goose_types::Field;
 use goose_vector::MemoryTableSource;
 
 use super::super::*;

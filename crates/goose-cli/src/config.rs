@@ -378,7 +378,7 @@ impl ServerConfigFile {
 
 pub(super) fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<PathBuf, CliError> {
     if let Ok(tail) = p.strip_prefix("~") {
-        let home = goose_ir::GlobalContext::current()
+        let home = goose_common::GlobalContext::current()
             .home_dir()
             .ok_or_else(|| CliError::internal("Cannot resolve home directory"))?;
         Ok(home.join(tail))
@@ -390,7 +390,7 @@ pub(super) fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<Path
 }
 
 pub fn non_empty_env(key: &str) -> Option<String> {
-    goose_ir::GlobalContext::current().non_empty_env(key)
+    goose_common::GlobalContext::current().non_empty_env(key)
 }
 
 pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {
@@ -570,7 +570,7 @@ fn read_credential_file(path: &Path) -> exn::Result<String, CliError> {
         }
     }
     const MAX: usize = 32 * 1024;
-    let bytes = goose_ir::GlobalContext::current()
+    let bytes = goose_common::GlobalContext::current()
         .read_host_file_limited(path, MAX + 3)
         .map_err(|_| {
             CliError::auth_required(format!("Cannot read token file '{}'", path.display()))

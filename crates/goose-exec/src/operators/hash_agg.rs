@@ -53,14 +53,14 @@ use exec::est_agg_entry_bytes;
 #[cfg(test)]
 use exec::should_use_radix_scatter;
 use goose_ir::AggFunc;
-use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_types::DataType;
 #[cfg(test)]
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::types::canonical_f32_bits;
+use goose_types::types::canonical_f64_bits;
+use goose_value::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;

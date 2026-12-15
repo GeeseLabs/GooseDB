@@ -113,7 +113,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
             has_filter_or_reduction: false,
             estimated_base_rows: None,
             exchange_id: 7,
-            schema: goose_ir::Schema::empty(),
+            schema: goose_types::Schema::empty(),
         },
         incoming_exchanges: vec![super::IncomingExchangeSpec::assigned(7, 1, false, vec![0])],
         incoming_shuffle: None,
@@ -148,7 +148,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         .mux_open(stream, 1, 4096, |_| {})
         .err()
         .unwrap();
-    assert_eq!(err.code, goose_ir::ErrorCode::Transport);
+    assert_eq!(err.code, goose_common::ErrorCode::Transport);
     let finish = WireMessage::FinishShuffleStream {
         job_id: 81,
         exchange_id: 7,
@@ -156,17 +156,26 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
     };
     assert_eq!(
         rpc(&finish).unwrap_err().code,
-        goose_ir::ErrorCode::Transport
+        goose_common::ErrorCode::Transport
     );
     rpc(&open_job).unwrap();
-    assert_eq!(rpc(&run).unwrap_err().code, goose_ir::ErrorCode::Transport);
+    assert_eq!(
+        rpc(&run).unwrap_err().code,
+        goose_common::ErrorCode::Transport
+    );
     // Even a freshly opened exchange does not recreate the other generation's seat.
     rpc(&open_exchange).unwrap();
-    assert_eq!(rpc(&run).unwrap_err().code, goose_ir::ErrorCode::Transport);
+    assert_eq!(
+        rpc(&run).unwrap_err().code,
+        goose_common::ErrorCode::Transport
+    );
     rpc(&WireMessage::ClearJob { job_id: 81 }).unwrap();
     rpc(&open_job).unwrap();
     rpc(&prepare).unwrap();
-    assert_eq!(rpc(&run).unwrap_err().code, goose_ir::ErrorCode::Transport);
+    assert_eq!(
+        rpc(&run).unwrap_err().code,
+        goose_common::ErrorCode::Transport
+    );
     rpc(&WireMessage::ClearJob { job_id: 81 }).unwrap();
 }
 
@@ -204,7 +213,7 @@ fn draining_one_job_reports_other_worker_reservations() {
 fn independent_stages_overlap_and_preserve_branch_order() {
     use std::sync::mpsc::sync_channel;
 
-    use goose_ir::Schema;
+    use goose_types::Schema;
     let catalog = HashMap::new();
     let stages = StageExchanges::new(&catalog, None);
     let mut plan = PhysicalPlan::Union {
@@ -260,7 +269,7 @@ fn independent_stages_overlap_and_preserve_branch_order() {
 
 #[test]
 fn concurrent_cte_consumers_observe_one_initialization_and_the_same_error() {
-    use goose_ir::Schema;
+    use goose_types::Schema;
     for fail in [false, true] {
         let catalog = HashMap::new();
         let stages = StageExchanges::new(&catalog, None);
@@ -315,10 +324,10 @@ fn concurrent_cte_consumers_observe_one_initialization_and_the_same_error() {
 
 #[test]
 fn shared_ctes_bind_nested_names_and_reject_only_reachable_cycles() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
 
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
     let reference = |id| PhysicalPlan::CteRef {
@@ -367,11 +376,11 @@ fn shared_ctes_bind_nested_names_and_reject_only_reachable_cycles() {
 
 #[test]
 fn shared_hash_cte_stays_on_its_producer_workers_without_remote_pushes() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     let base = ExecutionConfig::default().with_num_drivers(2);
     let mut workers = Vec::new();
     let mut observed = Vec::new();
@@ -516,7 +525,7 @@ fn over_limit_wire_push_keeps_worker_reachable_and_late_chunks_are_rejected() {
     )
     .unwrap();
     let batch =
-        RowVector::new_with_rows(Arc::new(goose_ir::Schema::empty()), Vec::new(), 3).unwrap();
+        RowVector::new_with_rows(Arc::new(goose_types::Schema::empty()), Vec::new(), 3).unwrap();
     let push = WireMessage::PushShuffleChunk {
         job_id: 5,
         exchange_id: 1,
@@ -536,7 +545,7 @@ fn over_limit_wire_push_keeps_worker_reachable_and_late_chunks_are_rejected() {
     send_rpc(&addr, &WireMessage::CancelJob { job_id: 5 }).unwrap();
     assert_eq!(
         send_rpc(&addr, &push).unwrap_err().code,
-        goose_ir::ErrorCode::Transport
+        goose_common::ErrorCode::Transport
     );
 }
 
@@ -545,7 +554,7 @@ fn direct_worker_explains_registration_version_mismatch() {
     let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
     let wrong = super::super::protocol::PROTOCOL_VERSION + 1;
     let err = send_rpc(&worker.addr(), &WireMessage::Ping { version: wrong }).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(err.code, goose_common::ErrorCode::DataCorruption);
     assert!(
         err.message
             .contains("Incompatible distributed protocol version")
@@ -618,7 +627,10 @@ fn terminal_read_replays_its_original_shard_on_a_survivor() {
                 .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            return WireMessage::error(goose_ir::ErrorCode::Transport, "Worker lost during stage");
+            return WireMessage::error(
+                goose_common::ErrorCode::Transport,
+                "Worker lost during stage",
+            );
         }
         handle_worker_request(msg, &state, &shutting_down)
     })
@@ -627,13 +639,13 @@ fn terminal_read_replays_its_original_shard_on_a_survivor() {
         worker_addrs: vec![addr, survivor.addr()],
     });
     let plan = PhysicalPlan::Values {
-        schema: goose_ir::Schema::new(vec![goose_ir::Field::new(
+        schema: goose_types::Schema::new(vec![goose_types::Field::new(
             "k",
-            goose_ir::DataType::Int64,
+            goose_types::DataType::Int64,
             false,
         )]),
         rows: (0..151)
-            .map(|k| vec![goose_ir::ScalarValue::Int64(k)])
+            .map(|k| vec![goose_value::ScalarValue::Int64(k)])
             .collect(),
     };
     let result = Coordinator::execute(&plan, &cfg, &HashMap::new());
@@ -655,10 +667,10 @@ fn terminal_read_replays_its_original_shard_on_a_survivor() {
 
 #[test]
 fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
 
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
     let values: Vec<_> = (0..8).map(|i| vec![ScalarValue::Int64(i)]).collect();
@@ -731,7 +743,7 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
                         {
                             cancel.store(failure == Failure::Cancel, Ordering::Release);
                             return WireMessage::error(
-                                goose_ir::ErrorCode::Transport,
+                                goose_common::ErrorCode::Transport,
                                 "Lost direct producer",
                             );
                         }
@@ -751,7 +763,7 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
                         if !first && failure == Failure::LostConsumerAndRetry && outgoing.is_none()
                         {
                             return WireMessage::error(
-                                goose_ir::ErrorCode::Transport,
+                                goose_common::ErrorCode::Transport,
                                 "Lost materialized retry consumer",
                             );
                         }
@@ -782,10 +794,10 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
             server.join().unwrap();
         }
         if failure == Failure::Cancel {
-            assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
+            assert_eq!(result.unwrap_err().code, goose_common::ErrorCode::Cancelled);
             assert_eq!(jobs.lock().len(), 1);
         } else if failure == Failure::LostConsumerAndRetry {
-            assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Transport);
+            assert_eq!(result.unwrap_err().code, goose_common::ErrorCode::Transport);
             assert_eq!(jobs.lock().len(), 2);
         } else {
             let (batches, profile) = result.unwrap();
@@ -811,10 +823,10 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
 
 #[test]
 fn published_direct_exchange_never_replays_the_root_output() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
 
     let cfg = ExecutionConfig::default().with_num_drivers(2);
     let workers: [WorkerNode; 2] =
@@ -855,7 +867,7 @@ fn published_direct_exchange_never_replays_the_root_output() {
             Some(&output),
         )
         .unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+    assert_eq!(error.code, goose_common::ErrorCode::Transport);
     assert_eq!(delivered.load(Ordering::Relaxed), 1);
 }
 
@@ -984,11 +996,11 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
 
 #[test]
 fn two_workers_return_exchange_profile_by_peer() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
 
     use crate::metrics::shuffle::ShuffleMetric as M;
     let base = ExecutionConfig::default().with_num_drivers(2);
@@ -1093,11 +1105,11 @@ fn committed_producer_loss_after_root_publication_does_not_restart() {
 fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
     use std::sync::OnceLock;
 
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(1);
     cfg.stage_execution_mode = crate::config::StageExecutionMode::Batch;
@@ -1158,7 +1170,10 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                     {
                         failed.store(true, Ordering::Release);
                         shutting_down.store(true, Ordering::Release);
-                        return WireMessage::error(goose_ir::ErrorCode::Transport, "producer lost");
+                        return WireMessage::error(
+                            goose_common::ErrorCode::Transport,
+                            "producer lost",
+                        );
                     }
                     if first_run.get().is_none()
                         && let WireMessage::ReadCommittedChunks { keys, .. } = &mut msg
@@ -1258,7 +1273,7 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
     );
     let same_execution = budget.distributed_execution_id() == Some(first_run.get().unwrap().1);
     if matches!(case, ProducerLoss::Sink | ProducerLoss::Published) {
-        assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Transport);
+        assert_eq!(result.unwrap_err().code, goose_common::ErrorCode::Transport);
         assert!(same_execution);
         if case == ProducerLoss::Sink {
             assert!(!target.exists(), "a failed sink must not publish its file");
@@ -1323,7 +1338,7 @@ impl goose_vector::SinkRuntime for ScratchStorage {
     fn open_driver_writer(
         &self,
         _spec: &goose_ir::SinkSpec,
-        _input_schema: &goose_ir::Schema,
+        _input_schema: &goose_types::Schema,
         _staging_dir: &std::path::Path,
         _worker_id: usize,
         _driver_id: usize,
@@ -1333,7 +1348,7 @@ impl goose_vector::SinkRuntime for ScratchStorage {
     fn commit_sink_local(
         &self,
         _spec: &goose_ir::SinkSpec,
-        _input_schema: &goose_ir::Schema,
+        _input_schema: &goose_types::Schema,
         _staged_outcomes: &[Vec<u8>],
     ) -> exn::Result<goose_vector::SinkCommitInfo, goose_vector::IoError> {
         exn::bail!(goose_vector::IoError::internal("unsupported"))
@@ -1341,7 +1356,7 @@ impl goose_vector::SinkRuntime for ScratchStorage {
     fn commit_sink_distributed(
         &self,
         _spec: &goose_ir::SinkSpec,
-        _input_schema: &goose_ir::Schema,
+        _input_schema: &goose_types::Schema,
         _staging_dir: &std::path::Path,
         _worker_outcomes: &[(usize, Vec<u8>)],
     ) -> exn::Result<goose_vector::SinkCommitInfo, goose_vector::IoError> {
@@ -1364,7 +1379,7 @@ impl goose_vector::WorkerStorageProvider for ScratchStorage {
     fn decode_stage_source(
         &self,
         _name: &str,
-        _schema: &goose_ir::Schema,
+        _schema: &goose_types::Schema,
         _payload: &[u8],
         _credentials: Vec<goose_vector::WireGrantEntry>,
     ) -> exn::Result<Arc<dyn goose_vector::TableSource>, goose_vector::IoError> {
@@ -1385,15 +1400,15 @@ impl goose_vector::WorkerStorageProvider for ScratchStorage {
 fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
     use goose_ir::AggFunc;
     use goose_ir::BinaryOp;
-    use goose_ir::DataType;
     use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_ir::binary;
     use goose_ir::col;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
 
     use crate::operators::hash_agg::AggSpec;
     use crate::operators::hash_agg::HashAggMode;
@@ -1473,7 +1488,7 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
     // the other worker in this process.
     let workers: Vec<_> = (0..2)
         .map(|_| {
-            let host = goose_ir::GlobalContext::isolated()
+            let host = goose_common::GlobalContext::isolated()
                 .parallelism(4)
                 .cgroup_memory_limit_bytes(Some(16 << 20))
                 .build();

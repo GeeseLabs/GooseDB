@@ -20,7 +20,7 @@ use std::sync::Arc;
 use fastant::Instant;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::Schema;
+use goose_types::Schema;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::SpillFileReader;
@@ -377,7 +377,7 @@ pub(super) fn build_one_join(
     };
     let build_result = {
         let _flow_op = crate::flow::enter_op(&join_metrics);
-        let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+        let _span = goose_common::timeline::enter(|| goose_common::timeline::Activity::Compute {
             operator: "HashJoinBuild",
             instance: Some(join_metrics.profile_id()),
             rows: build_rows,
@@ -408,7 +408,7 @@ pub(super) fn build_one_join(
             table
         }
         Err(err)
-            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+            if err.code == goose_common::ErrorCode::MemoryLimitExceeded
                 && grace_writers.is_some()
                 && retain_for_grace =>
         {
@@ -490,7 +490,7 @@ fn drain_grace_build(
         let mut permit = MemoryReservation::new(drain_pool.clone(), "Grace partition scratch");
         match permit.try_grow(writers.min_slice_scratch()) {
             Ok(()) => permits.push(Mutex::new(permit)),
-            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => break,
+            Err(err) if err.code == goose_common::ErrorCode::MemoryLimitExceeded => break,
             Err(err) => return Err(err),
         }
     }
@@ -696,11 +696,11 @@ pub(super) fn execute_grace_join_step(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
     use goose_ir::col;
     use goose_ir::count_star;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_value::ScalarValue;
     use goose_vector::SpillRuntime;
     use goose_vector::Vector;
 

@@ -354,7 +354,7 @@ pub(crate) fn record(peer: &PeerCounters, values: &[(ShuffleMetric, u64)]) {
 }
 
 pub(crate) fn cpu_now() -> Option<u64> {
-    goose_ir::GlobalContext::current().thread_cpu_time_ns()
+    goose_common::GlobalContext::current().thread_cpu_time_ns()
 }
 
 pub(crate) fn cpu_delta(metric: ShuffleMetric, start: Option<u64>) -> (ShuffleMetric, u64) {
@@ -367,7 +367,7 @@ pub(crate) fn cpu_delta(metric: ShuffleMetric, start: Option<u64>) -> (ShuffleMe
 /// Distributed profiles collect exchange counters by default. A coordinator
 /// can disable the collector when measuring its overhead on the same plan.
 pub(crate) fn enabled() -> bool {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .env_var("GOOSE_SHUFFLE_PROFILE")
         .as_deref()
         != Some("0")

@@ -529,7 +529,7 @@ impl SecretSpec {
                 let region = self.option("region").map(str::to_owned);
                 if let Some((chain, cell)) = &self.workload {
                     if cell.get().is_none() {
-                        let host = goose_ir::GlobalContext::current();
+                        let host = goose_common::GlobalContext::current();
                         let contexts = Contexts::new(&host, &chain.sources).map_err(|_| {
                             IoError::auth_required("Cannot initialize AWS workload")
                         })?;
@@ -758,7 +758,7 @@ mod tests {
             ]),
         )
         .unwrap_err();
-        assert_eq!(failure.code, goose_ir::ErrorCode::InvalidSql);
+        assert_eq!(failure.code, goose_common::ErrorCode::InvalidSql);
         assert_eq!(failure.message, "Unsupported secret option 'aa_unknown'");
 
         let failure = SecretSpec::new(
@@ -772,7 +772,7 @@ mod tests {
             ]),
         )
         .unwrap_err();
-        assert_eq!(failure.code, goose_ir::ErrorCode::InvalidSql);
+        assert_eq!(failure.code, goose_common::ErrorCode::InvalidSql);
         assert!(
             failure
                 .message
@@ -902,7 +902,7 @@ mod tests {
                 .unwrap()
                 .confined()
                 .unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::AccessDenied);
+            assert_eq!(error.code, goose_common::ErrorCode::AccessDenied);
         }
         let secret = SecretSpec::new(
             "scoped",
@@ -946,7 +946,7 @@ mod tests {
         assert!(internal.is_internal());
 
         let confined_err = internal.clone().confined().unwrap_err();
-        assert_eq!(confined_err.code, goose_ir::ErrorCode::AccessDenied);
+        assert_eq!(confined_err.code, goose_common::ErrorCode::AccessDenied);
 
         let mut registry = SecretRegistry::default();
         registry.insert(internal);

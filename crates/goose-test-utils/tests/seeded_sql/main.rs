@@ -16,14 +16,14 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use goose_common::GlobalContext;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
-use goose_ir::GlobalContext;
-use goose_ir::ScalarValue;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_value::ScalarValue;
 
 struct Case {
     seed: u64,
@@ -144,7 +144,7 @@ fn check_seed(seed: u64, ctx: &SessionContext, coverage: &mut Coverage) {
         let padded = vec![
             ScalarValue::Int64(32),
             ScalarValue::Int64(2),
-            ScalarValue::Null(goose_ir::DataType::Int64),
+            ScalarValue::Null(goose_types::DataType::Int64),
         ];
         assert!(
             baseline.contains(&padded),

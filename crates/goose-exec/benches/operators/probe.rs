@@ -14,7 +14,7 @@
 
 use divan::Bencher;
 use divan::counter::ItemsCount;
-use goose_ir::hash::hash_u64;
+use goose_common::hash::hash_u64;
 
 const EMPTY_BUCKET: u32 = u32::MAX;
 

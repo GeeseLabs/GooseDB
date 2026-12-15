@@ -19,10 +19,10 @@ use goose_exec::ExecutionMode;
 use goose_exec::WorkerNode;
 use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 
 use crate::common::TestDir;
@@ -141,7 +141,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
                 incoming_exchanges: vec![],
                 memory_limit_bytes: None,
                 deadline: Default::default(),
-                tenant: goose_ir::TenantTag::current(),
+                tenant: goose_common::TenantTag::current(),
                 max_scan_bytes: None,
                 split_policy: Some(config.stage_split_policy(addrs.len())),
             },

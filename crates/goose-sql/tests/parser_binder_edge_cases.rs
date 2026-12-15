@@ -20,11 +20,11 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
-use goose_ir::Schema;
+use goose_common::ErrorCode;
 use goose_sql::*;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
 
 /// Default stack of a spawned thread; binding must not rely on a larger main stack.
 const WORKER_STACK: usize = 2 << 20;

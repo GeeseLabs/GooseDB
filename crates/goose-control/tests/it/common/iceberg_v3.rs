@@ -25,10 +25,10 @@ use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
 use goose_io::iceberg::writer::IcebergTableWriter;
 use goose_io::iceberg::writer::PartitionConfig;
 use goose_io::iceberg::writer::PartitionTransform;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::test_dir::TestDir;
 

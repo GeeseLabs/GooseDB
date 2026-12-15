@@ -14,10 +14,10 @@
 
 use std::net::TcpListener;
 
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::Vector;
 
 use super::super::protocol::WireMessage;
@@ -210,7 +210,7 @@ fn cancellation_during_retry_releases_queued_frame_charge() {
     stop.store(true, Ordering::Release);
     listener.thread().unpark();
     listener.join().unwrap();
-    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(error.code, goose_common::ErrorCode::Cancelled);
     assert!(pool.peak_bytes() > 0);
     assert_eq!(pool.reserved_bytes(), 0);
 }

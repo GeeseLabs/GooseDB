@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_types::Schema;
 
 use super::IcebergCommitMode;
 use super::allocate_snapshot_id;

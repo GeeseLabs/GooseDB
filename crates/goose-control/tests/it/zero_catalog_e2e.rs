@@ -24,14 +24,14 @@ use goose_control::RoutingMode;
 use goose_io::AdaptiveEncoderConfig;
 use goose_io::AdaptiveParquetWriter;
 use goose_io::credentials::StorageCredentials;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_test_utils::Comparison;
 use goose_test_utils::ResultPolicy;
 use goose_test_utils::comparison::compare_batches;
 use goose_test_utils::comparison::compare_schemas;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use serde_json::Value;
 use serde_json::json;
 

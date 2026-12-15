@@ -20,9 +20,9 @@ pub mod suite;
 use std::fmt;
 
 use exn::Exn;
+use goose_common::ErrorCode;
 use goose_dataframe::DataFrameError;
 use goose_io::IoError;
-use goose_ir::ErrorCode;
 use goose_test_utils::TestUtilError;
 use goose_vector::VectorError;
 

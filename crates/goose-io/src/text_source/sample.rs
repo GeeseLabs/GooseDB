@@ -24,7 +24,7 @@ use super::*;
 struct SampleKey {
     path: String,
     version: (u64, u64),
-    tenant: goose_ir::TenantTag,
+    tenant: goose_common::TenantTag,
     format: TextFormat,
     options: TextScanOptions,
     byte_limit: usize,
@@ -91,7 +91,7 @@ pub(super) fn sample_file(
         .map(|version| SampleKey {
             path: entry.key.clone(),
             version,
-            tenant: goose_ir::TenantTag::current(),
+            tenant: goose_common::TenantTag::current(),
             format,
             options: options.clone(),
             byte_limit,
@@ -99,7 +99,7 @@ pub(super) fn sample_file(
         });
     let cache = cache_key
         .as_ref()
-        .map(|_| goose_ir::GlobalContext::current().extension_or_init(|_| Samples::default()));
+        .map(|_| goose_common::GlobalContext::current().extension_or_init(|_| Samples::default()));
     if let (Some(cache), Some(key)) = (&cache, &cache_key) {
         let entries = cache.0.lock();
         if let Some((_, sample)) = entries.iter().rev().find(|(k, _)| k == key) {

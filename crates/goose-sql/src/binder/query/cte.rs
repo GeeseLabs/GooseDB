@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use goose_ir::CteDef;
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
+use goose_types::Schema;
 
 use super::allocate_cte_id;
 use crate::binder::SqlBinder;
@@ -156,8 +156,8 @@ impl SqlBinder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
+    use goose_types::DataType;
 
     use super::*;
     use crate::binder::test_support::bind;

@@ -126,7 +126,7 @@ impl RotatingStore {
     pub fn new(data: Vec<u8>) -> Self {
         // reqsign also validates the lease against its signing wall clock.
         let clock = Arc::new(Clock {
-            elapsed: AtomicI64::new(goose_ir::GlobalContext::current().now_unix_millis()),
+            elapsed: AtomicI64::new(goose_common::GlobalContext::current().now_unix_millis()),
             ..Clock::default()
         });
         let ctx = Context::new()
@@ -154,7 +154,7 @@ impl RotatingStore {
                 aliyun_ecs: Context::new(),
                 container: ctx,
             },
-            goose_ir::GlobalContext::isolated().build(),
+            goose_common::GlobalContext::isolated().build(),
         );
         let time = clock.clone();
         let resolver = Arc::new(resolver.with_clock(move || time.elapsed.load(Ordering::SeqCst)));

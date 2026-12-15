@@ -256,7 +256,7 @@ impl ControlPlane {
                 return false;
             }
             evicted_workers.get() > 0
-                && (stage_mode == goose_ir::StageExecutionMode::Interactive
+                && (stage_mode == goose_common::StageExecutionMode::Interactive
                     || scan_budget.stage_progress().1 == previous_stages)
         };
         let attempt = |dispatch: ExecutionDispatch<'_>,
@@ -520,7 +520,7 @@ impl ControlPlane {
             });
         }
         let response = res.as_ref().ok();
-        let tenant = goose_ir::TenantTag::current();
+        let tenant = goose_common::TenantTag::current();
         self.history.record(QueryRecord {
             tenant_id: tenant.id().into(),
             tenant_weight: tenant.weight(),
@@ -1499,7 +1499,10 @@ mod tests {
             else {
                 panic!("expected rows");
             };
-            assert_eq!(batches[0].get_row(0)[0], goose_ir::ScalarValue::Int64(id));
+            assert_eq!(
+                batches[0].get_row(0)[0],
+                goose_value::ScalarValue::Int64(id)
+            );
         }
     }
 

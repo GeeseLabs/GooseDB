@@ -27,10 +27,10 @@ use goose_io::OpenDalObjectStore;
 use goose_io::ParquetTableSource;
 use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use parking_lot::Mutex;
@@ -1174,6 +1174,6 @@ fn forced_spill_requires_storage_even_for_empty_results() {
         .writer("job_empty", &schema, true)
         .finish(&results)
         .unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert!(results.cached("job_empty").is_none());
 }

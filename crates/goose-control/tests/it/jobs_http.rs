@@ -28,10 +28,10 @@ use goose_control::jobs::Authenticator;
 use goose_io::MemoryTableSource;
 use goose_io::auth::Principal;
 use goose_io::auth::StaticTokens;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use serde_json::Value;
 use serde_json::json;
 

@@ -109,9 +109,9 @@ fn history_and_catalog_display_redact_embedded_credentials() {
     assert!(!history.contains("sample-password"));
     assert!(!history.contains("sample-value"));
     let control = ControlPlane::new(Default::default());
-    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+    let schema = goose_types::Schema::new(vec![goose_types::Field::new(
         "n",
-        goose_ir::DataType::Int64,
+        goose_types::DataType::Int64,
         false,
     )]);
     control.catalog.register_memory("display", schema, vec![]);
@@ -162,7 +162,7 @@ async fn read_only_server_mode_allows_select_and_blocks_writes_and_workspace_ove
             .jobs
             .submit(control.clone(), JobRequest::sql(sql))
             .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied, "{sql}");
+        assert_eq!(err.code, goose_common::ErrorCode::AccessDenied, "{sql}");
     }
 
     // Per-job workspace overrides are rejected in read-only mode.
@@ -175,7 +175,7 @@ async fn read_only_server_mode_allows_select_and_blocks_writes_and_workspace_ove
     let mut req = JobRequest::sql("SELECT 1");
     req.workspace = Some(spec);
     let err = control.jobs.submit(control.clone(), req).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied);
+    assert_eq!(err.code, goose_common::ErrorCode::AccessDenied);
 }
 
 #[test]
@@ -273,12 +273,12 @@ fn expired_deadline_skips_preflight_and_returns_timeout() {
     let control = ControlPlane::new(Default::default());
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
     let error = control.execute_sql("select 1", None).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
+    assert_eq!(error.code, goose_common::ErrorCode::Timeout);
     let error = control
         .jobs
         .execute(&control, "select 1", None)
         .unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
+    assert_eq!(error.code, goose_common::ErrorCode::Timeout);
     assert_eq!(control.jobs.active_job_count(), 0);
 }
 
@@ -296,7 +296,7 @@ fn timeouts_during_admission_survive_cancellation_and_cleanup() {
         assert_eq!(stopped.state, JobState::Failed);
         assert_eq!(stopped.error_code.as_deref(), Some("timeout"));
         let error = jobs.run(&control, id, req, None, false).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
+        assert_eq!(error.code, goose_common::ErrorCode::Timeout);
         drop(reservation);
         assert_eq!(jobs.active_job_count(), 0);
         assert_eq!(jobs.store.get(id).unwrap().error_code, stopped.error_code);
@@ -366,7 +366,7 @@ fn inline_lru_and_spill_page_boundaries() {
     register_int_table(&c, "nums", 0..9000, 9000);
     let sql = "select i, i as i, NULL as z from nums order by i";
     let error = c.jobs.execute(&c, sql, None).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert!(error.message.contains("stream_arrow"));
     let failed = c.jobs.store.list(None, 1).pop().unwrap();
     assert_eq!(failed.state, JobState::Failed);
@@ -485,10 +485,10 @@ fn register_int_table(
     values: impl IntoIterator<Item = i64>,
     chunk_size: usize,
 ) {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::RowVector;
     use goose_vector::Vector;
     let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
@@ -574,10 +574,12 @@ fn preflight_counts_toward_quota_and_failed_binding_releases_the_key() {
         let rejected = jobs.reserve(&control, &other, |_| -> exn::Result<(), ControlError> {
             panic!("bound a second query while the first held the only slot");
         });
-        assert!(matches!(rejected, Err(error) if error.code == goose_ir::ErrorCode::QuotaExceeded));
+        assert!(
+            matches!(rejected, Err(error) if error.code == goose_common::ErrorCode::QuotaExceeded)
+        );
         Err::<(), _>(ControlError::invalid_sql("preflight failed").into())
     });
-    assert!(matches!(failure, Err(error) if error.code == goose_ir::ErrorCode::InvalidSql));
+    assert!(matches!(failure, Err(error) if error.code == goose_common::ErrorCode::InvalidSql));
     assert_eq!(jobs.active_job_count(), 0);
     assert!(jobs.store.list(None, 1).is_empty());
     let (record, running) = jobs.reserve(&control, &request, |_| Ok(())).unwrap();
@@ -685,7 +687,7 @@ fn cancelled_queued_job_keeps_its_concurrency_slot_until_cleanup() {
     // The worker that owns the reservation has not released it yet.
     assert_eq!(jobs.active_job_count(), 1);
     let rejected = jobs.reserve(&control, &JobRequest::sql("select 2"), |_| Ok(()));
-    assert!(matches!(rejected, Err(error) if error.code == goose_ir::ErrorCode::QuotaExceeded));
+    assert!(matches!(rejected, Err(error) if error.code == goose_common::ErrorCode::QuotaExceeded));
     assert_eq!(
         jobs.run(&control, &record.job_id, req, None, true)
             .unwrap_err()
@@ -725,7 +727,7 @@ fn source_versions_resolve_without_holding_the_shared_job_lock() {
         fn name(&self) -> &str {
             self.table.name()
         }
-        fn schema(&self) -> &goose_ir::Schema {
+        fn schema(&self) -> &goose_types::Schema {
             self.table.schema()
         }
         fn estimated_size_bytes(&self) -> Option<u64> {
@@ -759,14 +761,14 @@ fn source_versions_resolve_without_holding_the_shared_job_lock() {
         }
     }
 
-    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+    let schema = goose_types::Schema::new(vec![goose_types::Field::new(
         "n",
-        goose_ir::DataType::Int64,
+        goose_types::DataType::Int64,
         false,
     )]);
     let column = goose_vector::Vector::from_scalars(
-        &goose_ir::DataType::Int64,
-        &[goose_ir::ScalarValue::Int64(7)],
+        &goose_types::DataType::Int64,
+        &[goose_value::ScalarValue::Int64(7)],
     )
     .unwrap();
     let batch =

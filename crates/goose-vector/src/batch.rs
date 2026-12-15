@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use crate::bitmap::SelectedIter;
 use crate::bitmap::SelectivityVector;
@@ -308,7 +308,7 @@ impl RowVector {
     }
 
     pub fn approx_memory_bytes(&self) -> usize {
-        let mut seen = goose_ir::hash::TableSet::default();
+        let mut seen = goose_common::hash::TableSet::default();
         let mut total = std::mem::size_of::<Self>()
             + self.columns.capacity() * std::mem::size_of::<Arc<Vector>>();
         self.visit_allocations(|id, bytes| {
@@ -426,8 +426,8 @@ impl RowVector {
 
 #[cfg(test)]
 mod decoded_size_tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
+    use goose_types::DataType;
+    use goose_types::Field;
 
     use super::*;
     use crate::bitmap::Bitmap;
@@ -445,7 +445,7 @@ mod decoded_size_tests {
         let matching = RowVector::new(wide.clone(), vec![column.clone(), column]).unwrap();
         for batches in [vec![narrow.clone()], vec![matching, narrow]] {
             let failure = RowVector::concat(wide.clone(), &batches).unwrap_err();
-            assert_eq!(failure.code, goose_ir::ErrorCode::TypeMismatch);
+            assert_eq!(failure.code, goose_common::ErrorCode::TypeMismatch);
         }
     }
 

@@ -20,10 +20,10 @@ use goose_io::MemoryTableSource;
 use goose_io::TableSource;
 use goose_io::mounts::MountKind;
 use goose_io::sample::SampleDataset;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::SessionContext;
 use super::TableStorageOwnership;

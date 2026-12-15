@@ -232,7 +232,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         let mask = slots.len() - 1;
         // Hash exchange has already partitioned single integer keys on
         // the low bits. Reusing them here clusters a shard into long runs.
-        let mut pos = goose_ir::hash::hash_u64(key as u64).rotate_right(32) as usize & mask;
+        let mut pos = goose_common::hash::hash_u64(key as u64).rotate_right(32) as usize & mask;
         while slots[pos].0 != 0 && slots[pos].0 != key {
             pos = (pos + 1) & mask;
         }
@@ -370,7 +370,7 @@ mod tests {
         let mut occupied = [false; 4096];
         let mut keys = 0;
         for key in (1_i64..)
-            .filter(|&k| goose_ir::hash::hash_u64(k as u64) & 63 == 0)
+            .filter(|&k| goose_common::hash::hash_u64(k as u64) & 63 == 0)
             .take(2048)
         {
             let home = WitnessGroups::<Extrema>::position(&slots, key);

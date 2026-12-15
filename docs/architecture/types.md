@@ -1,6 +1,6 @@
 # Types, vectors and functions
 
-This page covers how data looks in memory and how functions are typed. Data is columnar: each column of a batch is a vector of one type. Three crates share this work. `goose-ir` defines types and `goose-vector` holds the data. `goose-function` defines the functions over it.
+This page covers how data looks in memory and how functions are typed. Data is columnar: each column of a batch is a vector of one type. `goose-types` defines the logical types, `goose-variant` the binary `Variant`, and `goose-value` scalar values. `goose-vector` holds the data. `goose-function` defines the functions over it.
 
 ## Data types
 
@@ -62,7 +62,9 @@ The registry also provides range pruning. Given the value range of each input co
 
 ## Code entry points
 
-- `crates/goose-ir/src/types.rs`, `decimal.rs`, `variant/`: types.
+- `crates/goose-types/src/types.rs`, `temporal.rs`, `decimal.rs`: types.
+- `crates/goose-variant/src/`: `Variant`.
+- `crates/goose-value/src/lib.rs`: scalar values.
 - `crates/goose-vector/src/buffer.rs`, `vector/`, `concrete.rs`: vectors.
 - `crates/goose-vector/src/bitmap.rs`: selection masks.
 - `crates/goose-vector/src/frame.rs`: GooseFrame.

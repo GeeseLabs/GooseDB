@@ -57,7 +57,7 @@ fn distribution(d: &Distribution) -> Value {
            "approximate":d.approximate()})
 }
 
-fn rest_breakdown(b: goose_ir::task_path::RestBreakdown) -> Value {
+fn rest_breakdown(b: goose_common::task_path::RestBreakdown) -> Value {
     json!({
         "rpc_overhead_ns": b.rpc_overhead_ns,
         "stage_setup_ns": b.stage_setup_ns,
@@ -309,7 +309,7 @@ mod tests {
                 start_ns: 10,
                 end_ns: 16,
                 parts: [2, 1, 1, 1, 1, 0],
-                rest_breakdown: goose_ir::task_path::RestBreakdown {
+                rest_breakdown: goose_common::task_path::RestBreakdown {
                     residual_ns: 1,
                     ..Default::default()
                 },
@@ -376,7 +376,7 @@ mod tests {
             is_root: true,
             ..Default::default()
         };
-        let bd = goose_ir::task_path::RestBreakdown {
+        let bd = goose_common::task_path::RestBreakdown {
             rpc_overhead_ns: 100,
             stage_setup_ns: 20,
             scan_io_ns: 30,

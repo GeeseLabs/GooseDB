@@ -16,9 +16,9 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use fastant::Instant;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -53,7 +53,7 @@ fn until(mut f: impl FnMut() -> bool) {
 fn payload() -> (Vec<u8>, ScalarValue) {
     let value = ScalarValue::Utf8("abcd".repeat(16384));
     let batch = RowVector::new(
-        Arc::new(goose_ir::Schema::new(vec![Field::new(
+        Arc::new(goose_types::Schema::new(vec![Field::new(
             "value",
             DataType::Utf8,
             false,
@@ -532,7 +532,7 @@ fn acknowledged_but_starved_stream_probes_the_peer_and_preserves_first_reset() {
 
 fn small_exchange_frame(pool: &Arc<MemoryPool>, bytes: usize) -> Frame {
     let batch = RowVector::new(
-        Arc::new(goose_ir::Schema::new(vec![Field::new(
+        Arc::new(goose_types::Schema::new(vec![Field::new(
             "s",
             DataType::Utf8,
             false,
@@ -628,7 +628,7 @@ fn adaptive_lz4_distinguishes_throttled_peer_from_fast_cpu_heavy_peer_over_tcp()
     }
     let consumer_addr = consumer.addr();
 
-    let schema = Arc::new(goose_ir::Schema::new(vec![Field::new(
+    let schema = Arc::new(goose_types::Schema::new(vec![Field::new(
         "s",
         DataType::Utf8,
         false,

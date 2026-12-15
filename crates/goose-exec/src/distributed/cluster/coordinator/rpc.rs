@@ -164,7 +164,7 @@ pub(super) fn send_stage_rpc(
     let resp = match response {
         Ok(reply) => reply,
         Err(error)
-            if error.code == goose_ir::ErrorCode::Transport
+            if error.code == goose_common::ErrorCode::Transport
                 && error
                     .report
                     .as_ref()
@@ -192,7 +192,7 @@ pub(super) fn send_stage_rpc(
                 };
                 match store.completion(id, crate::distributed::transport::MAX_FRAME_BYTES) {
                     Ok(bytes) => Some(ChunkPayload::from(bytes)),
-                    Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => None,
+                    Err(e) if e.code == goose_common::ErrorCode::TableNotFound => None,
                     Err(e) => return Err(DistributedError::from_io_value(&e)),
                 }
             } else {

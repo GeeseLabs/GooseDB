@@ -18,9 +18,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;

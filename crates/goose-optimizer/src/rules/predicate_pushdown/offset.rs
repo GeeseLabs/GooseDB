@@ -15,12 +15,9 @@
 use std::collections::HashMap;
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::properties::LogicalProperties;
@@ -30,6 +27,9 @@ use goose_ir::properties::cte_replay_slots;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::expr_proven_numeric_bound;
 use goose_ir::stats::cardinality::estimate_with_evidence;
+use goose_types::DataType;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::super::bindings::slot;
 use super::JoinColumns;
@@ -636,12 +636,12 @@ pub(super) fn date_offset<'a>(
 #[cfg(test)]
 mod tests {
     use goose_ir::CteDef;
-    use goose_ir::Field;
     use goose_ir::SetOp;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_types::Field;
 
     use super::*;
     use crate::OptimizerRule;
@@ -841,7 +841,12 @@ mod tests {
                 .to_vec(),
         );
         let missing = |q: &str| {
-            goose_ir::col_with_id(goose_ir::ColumnId(17), Some(q.into()), "x", DataType::Int64)
+            goose_ir::col_with_id(
+                goose_types::ColumnId(17),
+                Some(q.into()),
+                "x",
+                DataType::Int64,
+            )
         };
         let left = missing("l");
         let right = missing("r");

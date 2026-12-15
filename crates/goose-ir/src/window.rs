@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_common::IrError;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_types::types::OrderedF64;
+use goose_value::ScalarValue;
+
 use crate::AggFunc;
-use crate::DataType;
 use crate::Expr;
-use crate::Field;
-use crate::IrError;
-use crate::ScalarValue;
-use crate::Schema;
 use crate::SortExpr;
-use crate::decimal;
-use crate::types::OrderedF64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowFunc {
@@ -86,7 +86,7 @@ impl RangeOffset {
             ScalarValue::Float32(f) => Self::Float(OrderedF64(f64::from(*f))),
             ScalarValue::Float64(f) => Self::Float(OrderedF64(*f)),
             _ => {
-                let (n, scale) = decimal::coefficient(value)
+                let (n, scale) = goose_value::decimal::coefficient(value)
                     .ok_or_else(|| IrError::invalid_sql("RANGE offset must be numeric"))?;
                 Self::Exact(n, scale)
             }
@@ -97,7 +97,9 @@ impl RangeOffset {
 
     fn validate(self) -> Result<(), IrError> {
         match self {
-            Self::Exact(n, s) if n >= 0 && decimal::check_unbounded(n, s).is_ok() => Ok(()),
+            Self::Exact(n, s) if n >= 0 && goose_types::decimal::check_unbounded(n, s).is_ok() => {
+                Ok(())
+            }
             Self::Float(OrderedF64(f)) if f.is_finite() && f >= 0.0 => Ok(()),
             _ => Err(IrError::invalid_sql(
                 "RANGE offset must be finite and nonnegative",

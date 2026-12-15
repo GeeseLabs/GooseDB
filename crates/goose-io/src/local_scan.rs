@@ -143,7 +143,7 @@ impl LocalUringDriver {
         };
         match self.ring.lock().reap_batch(*batch, false) {
             Ok(chunks) => Ok(Some(chunks)),
-            Err(err) if err.code == goose_ir::ErrorCode::Cancelled => Err(err),
+            Err(err) if err.code == goose_common::ErrorCode::Cancelled => Err(err),
             Err(err) => {
                 log::debug!("Local io_uring prefetch failed ({err}); reading on demand");
                 Ok(None)
@@ -165,7 +165,7 @@ mod tests {
     use super::*;
 
     fn with_local_io<T>(mode: &str, f: impl FnOnce() -> T) -> T {
-        let context = goose_ir::GlobalContext::builder_from_host()
+        let context = goose_common::GlobalContext::builder_from_host()
             .env("GOOSE_LOCAL_IO", mode)
             .build();
         let _guard = context.enter();

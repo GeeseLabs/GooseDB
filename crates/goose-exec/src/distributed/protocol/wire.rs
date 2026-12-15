@@ -15,13 +15,13 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
-use goose_ir::ErrorContext;
-use goose_ir::ErrorFrame;
-use goose_ir::ErrorReport;
+use goose_common::ErrorCode;
+use goose_common::ErrorContext;
+use goose_common::ErrorFrame;
+use goose_common::ErrorReport;
+use goose_common::error::MAX_ERROR_CAUSE_FRAMES;
 use goose_ir::Partitioning;
-use goose_ir::Schema;
-use goose_ir::error::MAX_ERROR_CAUSE_FRAMES;
+use goose_types::Schema;
 
 use super::buf::BufReader;
 use super::buf::BufWriter;
@@ -162,14 +162,17 @@ impl KeyRange {
     }
 
     fn hash_value(words: &mut [u64], value: i64) {
-        goose_vector::BloomFilter::insert_block_hash(words, goose_ir::hash::hash_u64(value as u64));
+        goose_vector::BloomFilter::insert_block_hash(
+            words,
+            goose_common::hash::hash_u64(value as u64),
+        );
     }
 
     /// Concurrent `hash_value` into a Bloom ring shared by a producer's drivers.
     pub(crate) fn insert_shared(words: &[std::sync::atomic::AtomicU64], value: i64) {
         goose_vector::BloomFilter::insert_block_hash_atomic(
             words,
-            goose_ir::hash::hash_u64(value as u64),
+            goose_common::hash::hash_u64(value as u64),
         );
     }
 
@@ -561,7 +564,7 @@ pub enum WireMessage {
     },
     MuxStreamReset {
         stream: ShuffleStreamId,
-        code: goose_ir::ErrorCode,
+        code: goose_common::ErrorCode,
     },
     MuxPing,
     MuxPong,
@@ -619,10 +622,10 @@ pub enum WireMessage {
         memory_limit_bytes: Option<u64>,
         deadline: goose_vector::QueryDeadline,
         max_scan_bytes: Option<u64>,
-        tenant: goose_ir::TenantTag,
+        tenant: goose_common::TenantTag,
     },
     StageResult {
-        task_path: Option<goose_ir::task_path::Sample>,
+        task_path: Option<goose_common::task_path::Sample>,
         progress: goose_vector::WorkerScanSnapshot,
         batches_bytes: Vec<u8>,
         profile: ExecutionProfileNode,
@@ -674,7 +677,7 @@ pub enum WireMessage {
         job_id: u64,
         stage_id: u64,
         reserve: bool,
-        tenant: goose_ir::TenantTag,
+        tenant: goose_common::TenantTag,
         deadline: goose_vector::QueryDeadline,
     },
     PipelineBusy,
@@ -709,10 +712,10 @@ pub enum WireMessage {
         memory_limit_bytes: Option<u64>,
         deadline: goose_vector::QueryDeadline,
         max_scan_bytes: Option<u64>,
-        tenant: goose_ir::TenantTag,
+        tenant: goose_common::TenantTag,
     },
     SinkStageResult {
-        task_path: Option<goose_ir::task_path::Sample>,
+        task_path: Option<goose_common::task_path::Sample>,
         progress: goose_vector::WorkerScanSnapshot,
         outcomes_json: Vec<u8>,
         profile: ExecutionProfileNode,
@@ -916,7 +919,7 @@ fn read_incoming_exchanges(
     })
 }
 
-fn write_task_path(w: &mut BufWriter, sample: goose_ir::task_path::Sample) {
+fn write_task_path(w: &mut BufWriter, sample: goose_common::task_path::Sample) {
     for ns in sample.phases {
         w.u64(ns);
     }
@@ -936,18 +939,18 @@ fn write_task_path(w: &mut BufWriter, sample: goose_ir::task_path::Sample) {
 
 fn read_task_path(
     r: &mut BufReader<'_>,
-) -> exn::Result<goose_ir::task_path::Sample, DistributedError> {
-    Ok(goose_ir::task_path::Sample {
+) -> exn::Result<goose_common::task_path::Sample, DistributedError> {
+    Ok(goose_common::task_path::Sample {
         phases: [r.u64()?, r.u64()?, r.u64()?, r.u64()?],
         driver_tail_ns: r.u64()?,
         skew: r.read_opt(|r| {
-            Ok(goose_ir::task_path::DriverSkew {
+            Ok(goose_common::task_path::DriverSkew {
                 span_ns: r.u64()?,
                 last_driver: r.u64()?,
             })
         })?,
         worker_wall_ns: r.u64()?,
-        breakdown: goose_ir::task_path::RestBreakdown {
+        breakdown: goose_common::task_path::RestBreakdown {
             rpc_overhead_ns: 0,
             stage_setup_ns: r.u64()?,
             scan_io_ns: r.u64()?,
@@ -1247,7 +1250,7 @@ fn write_stage_tail(
     memory_limit_bytes: Option<u64>,
     deadline: goose_vector::QueryDeadline,
     max_scan_bytes: Option<u64>,
-    tenant: &goose_ir::TenantTag,
+    tenant: &goose_common::TenantTag,
 ) {
     w.split_policy(split_policy);
     w.opt_u64(memory_limit_bytes);
@@ -1269,7 +1272,7 @@ struct StageTail {
     memory_limit_bytes: Option<u64>,
     deadline: goose_vector::QueryDeadline,
     max_scan_bytes: Option<u64>,
-    tenant: goose_ir::TenantTag,
+    tenant: goose_common::TenantTag,
 }
 
 fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedError> {
@@ -1290,17 +1293,17 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
     let timeout_ms = optional_tail(r)?;
     let max_scan_bytes = optional_tail(r)?;
     let tenant = if r.remaining() == 0 {
-        goose_ir::TenantTag::default()
+        goose_common::TenantTag::default()
     } else {
         let len = r.u32()? as usize;
-        if len > goose_ir::tenant::MAX_TENANT_ID_LEN {
+        if len > goose_common::tenant::MAX_TENANT_ID_LEN {
             exn::bail!(DistributedError::data_corruption(
                 "Tenant ID exceeds 128 bytes"
             ));
         }
         let id = std::str::from_utf8(r.take(len)?)
             .map_err(|_| DistributedError::data_corruption("Invalid UTF-8 in tenant ID"))?;
-        goose_ir::TenantTag::new(id, r.u32()?)
+        goose_common::TenantTag::new(id, r.u32()?)
             .map_err(|e| DistributedError::data_corruption(e.to_string()))?
     };
     Ok(StageTail {
@@ -1425,10 +1428,10 @@ impl WireMessage {
         }
     }
 
-    pub fn stage_tenant(&self) -> goose_ir::TenantTag {
+    pub fn stage_tenant(&self) -> goose_common::TenantTag {
         match self {
             Self::RunStage { tenant, .. } | Self::RunSinkStage { tenant, .. } => tenant.clone(),
-            _ => goose_ir::TenantTag::default(),
+            _ => goose_common::TenantTag::default(),
         }
     }
     pub(crate) fn stage_scan_limit(&self) -> Option<u64> {

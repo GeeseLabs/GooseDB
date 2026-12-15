@@ -1133,7 +1133,7 @@ mod tests {
                     None => assert!(decoded.is_null(i), "trial {trial} row {i}"),
                     Some(s) => assert_eq!(
                         decoded.get_scalar(i),
-                        goose_ir::ScalarValue::Utf8(s.clone()),
+                        goose_value::ScalarValue::Utf8(s.clone()),
                         "trial {trial} row {i}"
                     ),
                 }

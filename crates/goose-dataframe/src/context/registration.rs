@@ -22,9 +22,9 @@ use goose_io::IcebergTableSource;
 use goose_io::MemoryTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_sql::SinkTableTarget;
+use goose_types::Schema;
 use goose_vector::RowVector;
 
 use super::SessionContext;
@@ -363,7 +363,7 @@ impl SessionContext {
                 && let Err(error) = self.reopen_sink(&name, target, SinkOrigin::Explicit)
             {
                 // A stale snapshot must stay hidden even if storage was removed.
-                if error.code != goose_ir::ErrorCode::TableNotFound {
+                if error.code != goose_common::ErrorCode::TableNotFound {
                     goose_io::execution_log::warn_message(
                         "catalog_refresh_failed",
                         &goose_io::redact_uri_in_text(&error.message),

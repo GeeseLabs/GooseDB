@@ -312,7 +312,7 @@ impl Layout {
                     None => U192::shifted(1, field.null_bit.expect("static layout has null bits")),
                 };
             }
-            return goose_ir::hash::hash_bytes(&word.to_le_bytes());
+            return goose_common::hash::hash_bytes(&word.to_le_bytes());
         }
         let mut word = 0u128;
         for (&field, reader) in self.fields.iter().zip(readers) {
@@ -336,7 +336,7 @@ impl Layout {
                     None => U192::shifted(1, field.null_bit.expect("static layout has null bits")),
                 };
             }
-            return goose_ir::hash::hash_bytes(&word.to_le_bytes());
+            return goose_common::hash::hash_bytes(&word.to_le_bytes());
         }
         let mut word = 0u128;
         for (&field, column) in self.fields.iter().zip(columns) {
@@ -353,9 +353,9 @@ impl Layout {
     #[inline]
     fn hash_word(&self, word: u128) -> u64 {
         if self.bits <= 64 {
-            goose_ir::hash::hash_u64(word as u64)
+            goose_common::hash::hash_u64(word as u64)
         } else {
-            goose_ir::hash::hash_bytes(&word.to_le_bytes())
+            goose_common::hash::hash_bytes(&word.to_le_bytes())
         }
     }
 
@@ -871,19 +871,19 @@ impl Packed {
             Words::Small(words) => {
                 hashes.resize(words.len(), 0);
                 for (dst, &word) in hashes.iter_mut().zip(words.iter()) {
-                    *dst = goose_ir::hash::hash_u64(word);
+                    *dst = goose_common::hash::hash_u64(word);
                 }
             }
             Words::Large(words) => {
                 hashes.resize(words.len(), 0);
                 for (dst, &word) in hashes.iter_mut().zip(words.iter()) {
-                    *dst = goose_ir::hash::hash_bytes(&word.to_le_bytes());
+                    *dst = goose_common::hash::hash_bytes(&word.to_le_bytes());
                 }
             }
             Words::Wide(words) => {
                 hashes.resize(words.len(), 0);
                 for (dst, &word) in hashes.iter_mut().zip(words.iter()) {
-                    *dst = goose_ir::hash::hash_bytes(&word.to_le_bytes());
+                    *dst = goose_common::hash::hash_bytes(&word.to_le_bytes());
                 }
             }
         }
@@ -1156,7 +1156,7 @@ mod tests {
             Decimal(p, s) => ScalarValue::Decimal128((r as i128 % 3 - 2) * 10i128.pow(37), *p, *s),
             Utf8 => ScalarValue::Utf8(["short", "a long out-of-line string"][r % 2].into()),
             Variant => ScalarValue::Variant(
-                goose_ir::variant::parse_json([r#"{"a":1}"#, r#"{"b":[2,3]}"#][r % 2]).unwrap(),
+                goose_variant::parse_json([r#"{"a":1}"#, r#"{"b":[2,3]}"#][r % 2]).unwrap(),
             ),
             Binary => ScalarValue::Binary(vec![0xff; r % 3 * 13]),
             Int8 | Int16 | UInt8 | UInt16 | UInt32 | UInt64 => {

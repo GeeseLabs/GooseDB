@@ -22,8 +22,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use fastant::Instant;
+use goose_common::ErrorCode;
 use goose_io::TableSource;
-use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
@@ -145,7 +145,7 @@ pub(crate) fn split_count(
     Some(total)
 }
 struct Waiting {
-    tenant: goose_ir::TenantTag,
+    tenant: goose_common::TenantTag,
     need: usize,
     bytes: u64,
     since: Instant,
@@ -161,12 +161,12 @@ struct PrewarmHint {
     expires_at: Instant,
 }
 struct ActiveLease {
-    tenant: goose_ir::TenantTag,
+    tenant: goose_common::TenantTag,
     width: usize,
     provisioning_target: usize,
 }
 struct State {
-    clock: goose_ir::WfqClock,
+    clock: goose_common::WfqClock,
     pending: BTreeMap<String, Waiting>,
     active_leases: BTreeMap<String, ActiveLease>,
     leased_slots: BTreeMap<String, usize>,
@@ -178,7 +178,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            clock: goose_ir::WfqClock::new(1000),
+            clock: goose_common::WfqClock::new(1000),
             pending: Default::default(),
             active_leases: Default::default(),
             leased_slots: Default::default(),
@@ -300,7 +300,7 @@ impl Drop for PoolGuard {
 /// before the state lock, so unwinding unlocks the pool before rollback.
 struct Registration<'a> {
     pool: &'a Pool,
-    tenant: &'a goose_ir::TenantTag,
+    tenant: &'a goose_common::TenantTag,
     job_id: String,
     armed: bool,
 }
@@ -318,7 +318,7 @@ impl Drop for Registration<'_> {
 }
 
 pub(crate) struct Lease<'a> {
-    tenant: goose_ir::TenantTag,
+    tenant: goose_common::TenantTag,
     granted: Instant,
     pool: &'a Pool,
     cluster: &'a ClusterState,
@@ -459,7 +459,7 @@ impl Pool {
                 })
             });
         }
-        let tenant = goose_ir::TenantTag::current();
+        let tenant = goose_common::TenantTag::current();
         state.clock.activate(&tenant);
         let lease = self.grant(
             &mut state,
@@ -478,7 +478,7 @@ impl Pool {
         state: &mut State,
         cluster: &'a ClusterState,
         id: &str,
-        tenant: goose_ir::TenantTag,
+        tenant: goose_common::TenantTag,
         target: usize,
         workers: impl Iterator<Item = WorkerEntry>,
     ) -> Lease<'a> {
@@ -537,7 +537,7 @@ impl Pool {
         cluster.set_scale_out_threshold_bytes(pool.cfg.scale_out_threshold_bytes);
         let weak = Arc::downgrade(cluster);
         let background = pool.clone();
-        let host = goose_ir::GlobalContext::current();
+        let host = goose_common::GlobalContext::current();
         let thread = std::thread::spawn(move || {
             let _context = host.enter();
             background.reconciler(weak, provisioner)
@@ -649,7 +649,7 @@ impl Pool {
     }
 
     /// Pending jobs and held worker slots for each tenant in the pool clock.
-    pub(crate) fn tenant_slots(&self) -> Vec<(goose_ir::TenantWfqSnapshot, usize, usize)> {
+    pub(crate) fn tenant_slots(&self) -> Vec<(goose_common::TenantWfqSnapshot, usize, usize)> {
         let state = self.state.lock();
         let mut counts = BTreeMap::<&str, (usize, usize)>::new();
         for w in state.pending.values() {
@@ -791,7 +791,7 @@ impl Pool {
         cancel: Option<&AtomicBool>,
         mut status: impl FnMut(JobState) -> exn::Result<(), ControlError>,
     ) -> exn::Result<AcquireOutcome<'a>, ControlError> {
-        let tenant = goose_ir::TenantTag::current();
+        let tenant = goose_common::TenantTag::current();
         let mut registration = Registration {
             pool: self,
             tenant: &tenant,

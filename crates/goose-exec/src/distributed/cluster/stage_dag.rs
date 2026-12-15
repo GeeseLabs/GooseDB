@@ -1426,7 +1426,7 @@ impl StageDag {
             let mut read_only = true;
             plan.visit(&mut |node| read_only &= !matches!(node, PhysicalPlan::Sink { .. }));
             let discover = env.roster.discovers_members();
-            let auto = env.config.stage_execution_mode == goose_ir::StageExecutionMode::Auto;
+            let auto = env.config.stage_execution_mode == goose_common::StageExecutionMode::Auto;
             let stage_mem_limit = effective_stage_memory_limit(
                 env.memory_limit_bytes,
                 env.config.remote_stage_memory_limit_bytes,
@@ -2481,10 +2481,10 @@ mod tests {
 
     #[test]
     fn auto_pipeline_gate_isolates_tight_memory_and_unlocks_aqe_while_keeping_light_queries_live() {
-        use goose_ir::DataType;
-        use goose_ir::Field;
-        use goose_ir::Schema;
         use goose_ir::col;
+        use goose_types::DataType;
+        use goose_types::Field;
+        use goose_types::Schema;
 
         let schema = Schema::new(vec![
             Field::new("k", DataType::Int64, false),
@@ -2676,13 +2676,13 @@ mod tests {
     fn estimate_plan_memory_tracks_stateful_ops_broadcast_builds_and_confidence() {
         use std::sync::Arc;
 
-        use goose_ir::DataType;
-        use goose_ir::Field;
         use goose_ir::JoinType;
-        use goose_ir::ScalarValue;
-        use goose_ir::Schema;
         use goose_ir::TableScanSpec;
         use goose_ir::col;
+        use goose_types::DataType;
+        use goose_types::Field;
+        use goose_types::Schema;
+        use goose_value::ScalarValue;
         use goose_vector::MemoryTableSource;
         use goose_vector::RowVector;
         use goose_vector::Vector;
@@ -2812,11 +2812,11 @@ mod tests {
 
     #[test]
     fn mark_aqe_skew_join_inputs_protects_skew_eligible_and_skips_tiny_or_full_joins() {
-        use goose_ir::DataType;
-        use goose_ir::Field;
         use goose_ir::JoinType;
-        use goose_ir::Schema;
         use goose_ir::col;
+        use goose_types::DataType;
+        use goose_types::Field;
+        use goose_types::Schema;
 
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
         let mut s0 = empty_stage(10);

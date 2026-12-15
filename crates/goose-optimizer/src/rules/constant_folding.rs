@@ -17,13 +17,13 @@ use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 use goose_ir::transform_plan_up;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 
 use super::bindings::total;
 use crate::OptimizerRule;
@@ -37,10 +37,10 @@ impl OptimizerRule for ConstantFolding {
         "ConstantFolding"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_common::IrError> {
         let res = transform_plan_up(plan, &mut |node| {
-            let mut cached_schema: Option<goose_ir::Schema> = None;
-            let input_schema = || -> goose_ir::Schema {
+            let mut cached_schema: Option<goose_types::Schema> = None;
+            let input_schema = || -> goose_types::Schema {
                 let inputs = node.children();
                 match inputs.as_slice() {
                     [] => node.schema(),
@@ -124,7 +124,7 @@ fn fold_boolean_identity(
     op: BinaryOp,
     left: &mut Expr,
     right: &mut Expr,
-    schema: &goose_ir::Schema,
+    schema: &goose_types::Schema,
 ) -> Option<Expr> {
     let (identity, absorb) = match op {
         BinaryOp::And => (true, false),
@@ -206,8 +206,8 @@ fn push_not(inner: &mut Expr) -> Option<Expr> {
 
 pub(super) fn fold_expr(
     expr: Expr,
-    schema: &goose_ir::Schema,
-) -> Result<Transformed<Expr>, goose_ir::IrError> {
+    schema: &goose_types::Schema,
+) -> Result<Transformed<Expr>, goose_common::IrError> {
     // Local callers fold constants while translating predicates. Leave the
     // predicate shape intact for their own matching and deduplication.
     simplify(expr, schema, false)
@@ -217,7 +217,7 @@ fn simplify(
     expr: Expr,
     schema: &Schema,
     normalize_not: bool,
-) -> Result<Transformed<Expr>, goose_ir::IrError> {
+) -> Result<Transformed<Expr>, goose_common::IrError> {
     let reg = FuncRegistry::get();
     transform_expr_up(expr, &mut |mut node| {
         let all_lit = match &node {
@@ -277,7 +277,7 @@ fn simplify(
                         right.data_type(schema),
                     ) {
                         let result_type =
-                            goose_ir::decimal::arithmetic_type(&left_type, op, &right_type);
+                            goose_ir::expr::decimal::arithmetic_type(&left_type, op, &right_type);
                         let operand_type = if is_left { &left_type } else { &right_type };
                         // `-0.0 + 0` is `+0.0`, so a float sum keeps its zero operand.
                         let signed_zero = op == BinaryOp::Add && operand_type.is_float();
@@ -434,10 +434,10 @@ fn is_one_lit(expr: &Expr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_ir::col;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
 
     use super::*;
 

@@ -14,23 +14,23 @@
 
 use std::sync::Arc;
 
+use goose_common::ErrorCode;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
 use goose_exec::distributed::verify_plan_layouts;
-use goose_ir::DataType;
-use goose_ir::ErrorCode;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_optimizer::Optimizer;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::ConstantVector;
 use goose_vector::DictionaryVector;
@@ -322,7 +322,7 @@ fn total_casts_membership_and_variant_paths_can_be_discarded() {
             vec![ScalarValue::Int64(i64::MIN), ScalarValue::Int64(i64::MAX)],
             vec![ScalarValue::Int32(1), ScalarValue::Int32(3)],
             vec![ScalarValue::Boolean(true), ScalarValue::Boolean(false)],
-            vec![ScalarValue::Variant(goose_ir::VariantValue::int(7)); 2],
+            vec![ScalarValue::Variant(goose_variant::VariantValue::int(7)); 2],
         ],
     );
     ctx.register_memory("typed", schema, vec![batch]);

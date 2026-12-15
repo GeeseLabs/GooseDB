@@ -15,8 +15,8 @@
 use std::sync::Arc;
 
 use exn::Result;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_types::DataType;
+use goose_value::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::BinaryViewBuilder;
@@ -984,7 +984,10 @@ mod tests {
     fn dict_codes_reject_corrupt_pages() {
         let mut tmp = Vec::new();
         let corrupt = |r: Result<AlignedBuffer<u32>, IoError>| {
-            assert_eq!(r.err().unwrap().code, goose_ir::ErrorCode::DataCorruption);
+            assert_eq!(
+                r.err().unwrap().code,
+                goose_common::ErrorCode::DataCorruption
+            );
         };
         // Codes 0..=4 against a 4-entry dictionary, at a byte-aligned and an unaligned width.
         for bw in [3u8, 8, 16] {

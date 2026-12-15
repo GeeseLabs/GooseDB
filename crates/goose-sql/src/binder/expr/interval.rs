@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
 use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
-use goose_ir::types::TemporalUnit;
+use goose_types::DataType;
+use goose_types::temporal::TemporalUnit;
+use goose_value::ScalarValue;
 
 use super::BindScope;
 use super::SelectAliases;

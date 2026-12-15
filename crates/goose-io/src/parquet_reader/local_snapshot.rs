@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use goose_ir::TenantTag;
+use goose_common::TenantTag;
 use parking_lot::Mutex;
 
 use super::ExpandedFile;
@@ -64,7 +64,7 @@ const MAX_ENTRIES: usize = 16;
 const MAX_METADATA_BYTES: usize = 64 << 20;
 
 fn max_metadata_bytes() -> usize {
-    goose_ir::GlobalContext::current()
+    goose_common::GlobalContext::current()
         .memory_capacity_bytes()
         .map_or(MAX_METADATA_BYTES, |mem| {
             (mem / 64).clamp(4 << 20, 256 << 20)

@@ -1289,11 +1289,15 @@ version = "0.1.0"
 dependencies = [
  "exn",
  "fastant",
+ "goose-common",
  "goose-dataframe",
  "goose-exec",
  "goose-io",
  "goose-ir",
  "goose-test-utils",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "parking_lot 0.13.0",
  "serde",
@@ -1310,11 +1314,15 @@ dependencies = [
  "clap",
  "exn",
  "fastant",
+ "goose-common",
  "goose-control",
  "goose-dataframe",
  "goose-exec",
  "goose-io",
  "goose-ir",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "libc",
  "log",
@@ -1332,6 +1340,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-common"
+version = "0.1.0"
+dependencies = [
+ "hashcrew",
+]
+
+[[package]]
 name = "goose-control"
 version = "0.1.0"
 dependencies = [
@@ -1341,6 +1356,7 @@ dependencies = [
  "exn",
  "fastant",
  "fastrace",
+ "goose-common",
  "goose-dataframe",
  "goose-exec",
  "goose-io",
@@ -1348,6 +1364,9 @@ dependencies = [
  "goose-optimizer",
  "goose-sql",
  "goose-test-utils",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "libc",
  "log",
@@ -1364,12 +1383,16 @@ name = "goose-dataframe"
 version = "0.1.0"
 dependencies = [
  "exn",
+ "goose-common",
  "goose-exec",
  "goose-function",
  "goose-io",
  "goose-ir",
  "goose-optimizer",
  "goose-sql",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "insta",
  "parking_lot 0.13.0",
@@ -1388,12 +1411,16 @@ dependencies = [
  "divan",
  "exn",
  "fastant",
+ "goose-common",
  "goose-dataframe",
  "goose-function",
  "goose-io",
  "goose-ir",
  "goose-optimizer",
  "goose-test-utils",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "parking_lot 0.13.0",
  "proptest",
@@ -1408,8 +1435,11 @@ dependencies = [
  "bytes",
  "crc32fast",
  "exn",
+ "goose-common",
  "goose-function",
  "goose-ir",
+ "goose-types",
+ "goose-value",
  "goose-vector",
  "lz4_flex",
  "rkyv",
@@ -1422,7 +1452,11 @@ version = "0.1.0"
 dependencies = [
  "divan",
  "exn",
+ "goose-common",
  "goose-ir",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "regex",
  "stacksafe",
@@ -1451,10 +1485,14 @@ dependencies = [
  "fastant",
  "flate2",
  "futures-core",
+ "goose-common",
  "goose-format",
  "goose-function",
  "goose-ir",
  "goose-parquet",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "http",
  "icu_normalizer",
@@ -1493,7 +1531,10 @@ dependencies = [
 name = "goose-ir"
 version = "0.1.0"
 dependencies = [
- "hashcrew",
+ "goose-common",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "stacksafe",
 ]
 
@@ -1501,8 +1542,12 @@ dependencies = [
 name = "goose-optimizer"
 version = "0.1.0"
 dependencies = [
+ "goose-common",
  "goose-function",
  "goose-ir",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "insta",
  "stacksafe",
@@ -1516,8 +1561,12 @@ dependencies = [
  "arrow-schema",
  "bytes",
  "exn",
+ "goose-common",
  "goose-function",
  "goose-ir",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "parking_lot 0.13.0",
  "parquet",
@@ -1532,8 +1581,11 @@ name = "goose-sql"
 version = "0.1.0"
 dependencies = [
  "exn",
+ "goose-common",
  "goose-function",
  "goose-ir",
+ "goose-types",
+ "goose-value",
  "insta",
  "nom",
  "nom-rule",
@@ -1557,6 +1609,7 @@ name = "goose-test-utils"
 version = "0.1.0"
 dependencies = [
  "exn",
+ "goose-common",
  "goose-dataframe",
  "goose-exec",
  "goose-function",
@@ -1564,6 +1617,9 @@ dependencies = [
  "goose-ir",
  "goose-optimizer",
  "goose-sql",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "goose-vector",
  "serde_json",
  "stacksafe",
@@ -1571,11 +1627,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-types"
+version = "0.1.0"
+dependencies = [
+ "goose-common",
+]
+
+[[package]]
+name = "goose-value"
+version = "0.1.0"
+dependencies = [
+ "goose-common",
+ "goose-types",
+ "goose-variant",
+]
+
+[[package]]
+name = "goose-variant"
+version = "0.1.0"
+dependencies = [
+ "goose-common",
+ "goose-types",
+ "stacksafe",
+]
+
+[[package]]
 name = "goose-vector"
 version = "0.1.0"
 dependencies = [
  "exn",
+ "goose-common",
  "goose-ir",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "macroweave",
 ]
 

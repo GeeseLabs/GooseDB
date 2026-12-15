@@ -18,12 +18,8 @@ use std::sync::Arc;
 use goose_exec::*;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_ir::DataType;
-use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
@@ -32,6 +28,10 @@ use goose_ir::sum;
 use goose_test_utils::comparison::Comparison;
 use goose_test_utils::comparison::FloatIdentity;
 use goose_test_utils::comparison::compare_values;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -225,7 +225,7 @@ fn collected_result_holds_its_memory_across_input_batches() {
     let pool = MemoryPool::new(4096);
     let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
     let err = execute_physical_plan(&plan, &ctx).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
@@ -260,7 +260,7 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
     let pool = MemoryPool::new(80 * 1024);
     let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
     let err = execute_physical_plan(&plan, &ctx).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(pool.reserved_bytes(), 0);
 
     let pool = MemoryPool::new(256 * 1024);
@@ -284,7 +284,7 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
     let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(small.clone());
     assert_eq!(
         execute_physical_plan(&plan, &ctx).unwrap_err().code,
-        goose_ir::ErrorCode::MemoryLimitExceeded
+        goose_common::ErrorCode::MemoryLimitExceeded
     );
     assert_eq!(small.reserved_bytes(), 0);
     let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
@@ -304,8 +304,8 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
 
 #[test]
 fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
+    use goose_common::ErrorCode;
     use goose_exec::MemoryPool;
-    use goose_ir::ErrorCode;
     use goose_ir::SortExpr;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFunc;
@@ -454,8 +454,8 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
 
 #[test]
 fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
+    use goose_common::ErrorCode;
     use goose_ir::AggFunc;
-    use goose_ir::ErrorCode;
     use goose_ir::Expr;
     use goose_ir::count;
 
@@ -637,7 +637,7 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
 
 #[test]
 fn coordinator_memory_limit_propagates_over_wire_to_tcp_worker() {
-    use goose_ir::ErrorCode;
+    use goose_common::ErrorCode;
 
     let n = 40_000i64;
     let schema = Schema::new(vec![
@@ -878,7 +878,7 @@ fn physical_pull_stream_backpressures_project_filter_limit_and_cleans_up_on_drop
     assert_eq!(pool.reserved_bytes(), 0);
 
     let error = execute_physical_plan(&plan, &ctx).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
@@ -1004,7 +1004,7 @@ fn pull_hash_aggregation_spills_multi_million_groups_under_16_mib() {
     let error = stream
         .find_map(Result::err)
         .expect("large hash aggregation requires spill");
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
     drop(stream);
     assert_eq!(pool.reserved_bytes(), 0);
 }
@@ -1473,7 +1473,7 @@ fn blocking_pull_defers_work_and_releases_results_on_cancel_drop_and_exhaustion(
     unopened.cancel_handle().cancel();
     assert_eq!(
         unopened.next().unwrap().unwrap_err().code,
-        goose_ir::ErrorCode::Cancelled
+        goose_common::ErrorCode::Cancelled
     );
     assert!(unopened.next().is_none() && unopened.profile().is_none());
     assert_eq!(pool.peak_bytes(), 0);
@@ -1487,7 +1487,7 @@ fn blocking_pull_defers_work_and_releases_results_on_cancel_drop_and_exhaustion(
     interrupted.cancel_handle().cancel();
     assert_eq!(
         interrupted.next().unwrap().unwrap_err().code,
-        goose_ir::ErrorCode::Cancelled
+        goose_common::ErrorCode::Cancelled
     );
     assert!(interrupted.profile().is_none());
     assert_eq!(pool.reserved_bytes(), 0);
@@ -1541,7 +1541,7 @@ fn pull_stream_observes_ambient_query_deadline_and_shared_cancel() {
             .expect("expired deadline fails"),
         Err(err) => err,
     };
-    assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(err.code, goose_common::ErrorCode::Cancelled);
     drop(_guard);
 
     let shared_cancel = Arc::new(AtomicBool::new(false));
@@ -1553,7 +1553,7 @@ fn pull_stream_observes_ambient_query_deadline_and_shared_cancel() {
     let cancelled = stream
         .find_map(Result::err)
         .expect("shared cancel flag stops running pull stream");
-    assert_eq!(cancelled.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(cancelled.code, goose_common::ErrorCode::Cancelled);
 }
 
 #[test]
@@ -1562,7 +1562,7 @@ fn cancelled_result_worker_completes_the_next_scan_on_the_same_thread() {
     use std::sync::atomic::Ordering;
 
     // Isolate the engine's idle list from other queries in the parallel test suite.
-    let global = goose_ir::GlobalContext::builder_from_host()
+    let global = goose_common::GlobalContext::builder_from_host()
         .parallelism(1)
         .build();
     let _global = global.enter();
@@ -1589,7 +1589,7 @@ fn cancelled_result_worker_completes_the_next_scan_on_the_same_thread() {
     cancelled.store(true, Ordering::Release);
     assert_eq!(
         first.find_map(Result::err).unwrap().code,
-        goose_ir::ErrorCode::Cancelled
+        goose_common::ErrorCode::Cancelled
     );
     drop(first);
 
@@ -1657,7 +1657,7 @@ fn oversized_group_key_and_partial_are_rejected_before_any_spill_write() {
             .with_memory_pool(pool.clone())
             .with_spill_runtime(runtime.clone());
         let error = execute_physical_plan(&plan, &ctx).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(error.code, goose_common::ErrorCode::MemoryLimitExceeded);
         assert!(error.message.contains(expected), "{error}");
         assert_eq!(runtime.files_created(), 0);
         assert_eq!(pool.reserved_bytes(), 0);
@@ -1760,12 +1760,12 @@ fn spill_replay_releases_sort_and_aggregate_reservations_on_cancellation_or_erro
         .with_morsel_size(1024)
         .with_batch_size(256);
     for (plan, size, expected) in [
-        (&sort, None, goose_ir::ErrorCode::Cancelled),
-        (&agg, None, goose_ir::ErrorCode::Cancelled),
+        (&sort, None, goose_common::ErrorCode::Cancelled),
+        (&agg, None, goose_common::ErrorCode::Cancelled),
         (
             &agg,
             Some(1024 * 1024),
-            goose_ir::ErrorCode::MemoryLimitExceeded,
+            goose_common::ErrorCode::MemoryLimitExceeded,
         ),
     ] {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2182,7 +2182,7 @@ fn streaming_partial_hashagg_flushes_under_tight_pool_and_merges_exactly() {
     let pool = MemoryPool::new(LIMIT);
     let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(Arc::clone(&pool));
     let err = execute_physical_plan(&partial, &ctx).unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert_eq!(pool.reserved_bytes(), 0);
 
     let dir = crate::common::TestDir::new("bounded_partial");
@@ -2307,7 +2307,7 @@ fn streaming_partial_hashagg_rejects_indivisible_state_and_releases_memory() {
     );
     let mut stream = execute_physical_plan_stream(&large, &ctx).unwrap();
     let err = stream.next().unwrap().unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(err.code, goose_common::ErrorCode::MemoryLimitExceeded);
     assert!(err.message.contains("HashAggStreamingPartial"), "{err}");
     assert!(stream.next().is_none());
     assert_eq!(pool.reserved_bytes(), 0);
@@ -2726,7 +2726,7 @@ fn abandoned_tail_queues_stop_peers_and_release_prepaid_memory() {
                 Failure::Panic => assert!(result.is_err()),
                 Failure::Cancel => assert_eq!(
                     result.unwrap().unwrap_err().code,
-                    goose_ir::ErrorCode::Cancelled
+                    goose_common::ErrorCode::Cancelled
                 ),
             }
             assert!(source.failed.load(Ordering::Acquire));

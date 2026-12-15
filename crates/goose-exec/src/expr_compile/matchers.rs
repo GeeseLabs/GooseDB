@@ -15,10 +15,10 @@
 use std::borrow::Borrow;
 use std::hash::Hash;
 
-use goose_ir::VariantValue;
-use goose_ir::hash::TableSet;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
+use goose_common::hash::TableSet;
+use goose_types::types::canonical_f32_bits;
+use goose_types::types::canonical_f64_bits;
+use goose_variant::VariantValue;
 use goose_vector::DictionaryVector;
 use goose_vector::MutableBitmap;
 
@@ -159,7 +159,7 @@ fn number_key(value: &ScalarValue) -> Option<i128> {
         ScalarValue::Float64(v) => i128::from(canonical_f64_bits(*v)),
         ScalarValue::Date32(v) => i128::from(*v),
         ScalarValue::TimestampMicros(v) => i128::from(*v),
-        _ => goose_ir::decimal::coefficient(value)?.0,
+        _ => goose_value::decimal::coefficient(value)?.0,
     })
 }
 
@@ -226,7 +226,7 @@ impl CompiledInSet {
                 continue;
             }
             if input_type.is_integer() || matches!(input_type, DataType::Decimal(..)) {
-                goose_ir::decimal::coefficient(v)?;
+                goose_value::decimal::coefficient(v)?;
                 let cast = v.cast_to(input_type).ok()?;
                 if !v.sql_partial_cmp(&cast)?.is_eq() {
                     return None;

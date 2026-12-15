@@ -14,8 +14,8 @@
 
 use std::borrow::Cow;
 
-use goose_ir::Field;
 use goose_ir::UnaryOp;
+use goose_types::Field;
 
 use super::*;
 
@@ -242,11 +242,11 @@ pub(super) fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<E
         Expr::Literal(value) => {
             match value {
                 ScalarValue::Decimal128(coeff, p, s) => {
-                    goose_ir::decimal::checked_coefficient(*coeff, *p, *s)
+                    goose_types::decimal::checked_coefficient(*coeff, *p, *s)
                         .map_err(|e| exn::Exn::new(ExecError::from(e)))?;
                 }
                 ScalarValue::Null(DataType::Decimal(p, s)) => {
-                    goose_ir::decimal::decimal_type((*p).into(), (*s).into())
+                    goose_types::decimal::decimal_type((*p).into(), (*s).into())
                         .map_err(|e| exn::Exn::new(ExecError::from(e)))?;
                 }
                 _ => {}
@@ -373,7 +373,7 @@ pub(super) fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<E
                 && let (DataType::Decimal(dp, ds), DataType::Decimal(_, ns)) =
                     (data_type, &native_ty)
                 && ds == ns
-                && goose_ir::decimal::decimal_type((*dp).into(), (*ds).into()).is_ok()
+                && goose_types::decimal::decimal_type((*dp).into(), (*ds).into()).is_ok()
                 && let Expr::BinaryExpr {
                     data_type: ref mut out_dt,
                     ..
@@ -715,7 +715,7 @@ pub(super) fn validate_inputs(
 ) -> exn::Result<(), ExecError> {
     for field in &schema.fields {
         if let DataType::Decimal(p, s) = field.data_type {
-            goose_ir::decimal::decimal_type(p.into(), s.into())
+            goose_types::decimal::decimal_type(p.into(), s.into())
                 .map_err(|e| exn::Exn::new(ExecError::from(e)))?;
         }
     }

@@ -76,12 +76,12 @@ fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
     use std::time::Duration;
 
     use fastant::Instant;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::GlobalContext;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
-    use goose_ir::TenantTag;
+    use goose_common::GlobalContext;
+    use goose_common::TenantTag;
+    use goose_types::DataType;
+    use goose_types::Field;
+    use goose_types::Schema;
+    use goose_value::ScalarValue;
     use goose_vector::CustomMorsel;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
