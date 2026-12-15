@@ -846,6 +846,17 @@ pub enum WireMessage {
     FetchShuffleChunkReply {
         resp: FetchChunkResponse,
     },
+    /// Guided Self-Scheduling dynamic work-lease request sent over `RpcLane::Control`.
+    LeaseWork {
+        job_id: u64,
+        stage_id: u64,
+        worker_id: u32,
+    },
+    /// Guided Self-Scheduling work-lease reply containing leased split/slice IDs.
+    WorkLeaseReply {
+        unit_ids: Vec<u32>,
+        exhausted: bool,
+    },
 }
 
 fn write_stage_scans(w: &mut BufWriter, scans: &[EncodedStageScan]) {
@@ -1688,6 +1699,8 @@ impl WireMessage {
     const OPEN_DATA_CHANNEL_ACK_TAG: u8 = 89;
     const FETCH_SHUFFLE_CHUNK_TAG: u8 = 90;
     pub(crate) const FETCH_SHUFFLE_CHUNK_REPLY_TAG: u8 = 91;
+    const LEASE_WORK_TAG: u8 = 92;
+    const WORK_LEASE_REPLY_TAG: u8 = 93;
 
     pub(crate) fn decode_owned(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
@@ -2348,6 +2361,24 @@ impl WireMessage {
                     w.bytes(chunk);
                 }
             }
+            WireMessage::LeaseWork {
+                job_id,
+                stage_id,
+                worker_id,
+            } => {
+                w.u8(Self::LEASE_WORK_TAG);
+                w.u64(*job_id);
+                w.u64(*stage_id);
+                w.u32(*worker_id);
+            }
+            WireMessage::WorkLeaseReply {
+                unit_ids,
+                exhausted,
+            } => {
+                w.u8(Self::WORK_LEASE_REPLY_TAG);
+                w.bool(*exhausted);
+                w.write_slice(unit_ids, |w, &id| w.u32(id));
+            }
         }
         if self.carries_layout() {
             w.u32(WORKER_LAYOUT);
@@ -2853,6 +2884,19 @@ impl WireMessage {
                         next_offset,
                         status,
                     },
+                })
+            }
+            Self::LEASE_WORK_TAG => Ok(WireMessage::LeaseWork {
+                job_id: r.u64()?,
+                stage_id: r.u64()?,
+                worker_id: r.u32()?,
+            }),
+            Self::WORK_LEASE_REPLY_TAG => {
+                let exhausted = r.bool()?;
+                let unit_ids = r.read_vec(BufReader::u32)?;
+                Ok(WireMessage::WorkLeaseReply {
+                    unit_ids,
+                    exhausted,
                 })
             }
             t => Err(exn::Exn::new(DistributedError::data_corruption(format!(

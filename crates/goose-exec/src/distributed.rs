@@ -26,6 +26,7 @@ use goose_vector::report_from_exn_frame;
 use crate::error::ExecError;
 
 pub mod cluster;
+pub mod event_dag;
 #[cfg(test)]
 mod fault_matrix;
 pub mod partition_store;
@@ -39,6 +40,7 @@ pub use slots::SlotAction;
 pub use slots::worker_capacity;
 mod stage_sessions;
 pub mod transport;
+pub mod work_lease;
 
 pub use cluster::Coordinator;
 pub use cluster::WorkerNode;
