@@ -12,34 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod conditional;
+//! Single-expression convenience facade over [`crate::expr_compile`].
+//!
+//! All scalar and filter evaluation executes through the unified compiled DAG
+//! evaluator in [`crate::expr_compile`], with O(1) fast paths for bare columns
+//! and literals.
+
 use std::sync::Arc;
 
-pub(crate) use conditional::eval_on_rows;
-pub(crate) use conditional::simple_predicate;
-use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
-#[cfg(test)]
-use goose_ir::Schema;
-use goose_ir::UnaryOp;
-use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::eval_between_selection;
 use goose_vector::eval_cmp_selection_with_active;
-use goose_vector::eval_is_null;
-use goose_vector::eval_memory;
 use goose_vector::select_boolean;
 use stacksafe::stacksafe;
 
 use crate::error::ExecError;
-use crate::expr_compile::CompiledInSet;
+use crate::expr_compile::ExprCompiler;
+use crate::expr_compile::active_safe_filter_expr;
+use crate::expr_compile::literal_vector;
+pub(crate) use crate::expr_compile::simple_predicate;
+use crate::expr_compile::widen_column;
 
 /// Exact identity for eager integer and decimal arithmetic within one batch and active mask.
 /// Logical expression equality also equates some differently typed expressions
@@ -146,626 +144,93 @@ pub(crate) fn adjusted_decimal_product(
     try_operand(0).or_else(|| try_operand(1))
 }
 
-/// Admit the decoded concat peak before materializing any branch. Reordering
-/// shares its slabs and arena, so only their retained payload outlives concat.
-pub(crate) fn assemble_case(
-    target: &DataType,
-    parts: &[Arc<Vector>],
-    order: &[u32],
-) -> exn::Result<Arc<Vector>, ExecError> {
-    let mut scratch = eval_memory::EvalScratchGuard::default();
-    if eval_memory::is_active() {
-        scratch
-            .try_reserve_total(crate::operators::window::concat_workspace_bytes(parts))
-            .map_err(ExecError::from_vector)?;
+fn strip_alias(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias { expr: inner, .. } = expr {
+        expr = inner;
     }
-    let vectors: Vec<_> = parts.iter().map(Arc::as_ref).collect();
-    let joined = Arc::new(Vector::concat(target, &vectors).map_err(ExecError::from_vector)?);
-    if joined.len() == order.len() && matches!(joined.as_ref(), Vector::Constant(_)) {
-        scratch.transfer_to_scope();
-        return Ok(joined);
-    }
-    let out = joined
-        .gather_with_indices(order, &mut None)
-        .map_err(ExecError::from_vector)?;
-    let retained = match &out {
-        Vector::Flat(FlatVector::Variant { arena, .. }) => arena.len(),
-        Vector::Flat(FlatVector::Utf8 { .. } | FlatVector::Binary { .. }) => parts
-            .iter()
-            .map(|p| crate::operators::window::peeled_constant_payload_bytes(p))
-            .sum(),
-        _ => 0,
-    };
-    drop(joined);
-    scratch
-        .try_resize(retained)
-        .map_err(ExecError::from_vector)?;
-    scratch.transfer_to_scope();
-    Ok(Arc::new(out))
+    expr
 }
 
-/// Evaluates an expression directly into a `Vector`.
-pub fn eval_expr(expr: &Expr, batch: &RowVector) -> exn::Result<Arc<Vector>, ExecError> {
-    eval_expr_with_active(expr, batch, batch.selection.as_ref())
-}
-
-/// Evaluates an expression directly into a `Vector`, propagating an optional active-row
-/// [`SelectivityVector`] into `goose-function`'s active-lane-aware vectorization combinators.
-#[stacksafe]
-pub fn eval_expr_with_active(
-    expr: &Expr,
-    batch: &RowVector,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<Arc<Vector>, ExecError> {
-    let n = batch.num_rows;
-    let reg = FuncRegistry::get();
-    match expr {
+fn eval_trivial(expr: &Expr, batch: &RowVector) -> Option<exn::Result<Arc<Vector>, ExecError>> {
+    match strip_alias(expr) {
         Expr::Column {
             id,
             qualifier,
             name,
             ..
         } => {
-            let idx = batch
-                .schema
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .ok_or_else(|| {
-                    ExecError::invalid_sql(format!(
-                        "Column '{name}' not found in batch schema {}",
-                        batch.schema
-                    ))
-                })?;
-            let col = &batch.columns[idx];
-            if let DataType::Decimal(precision, scale) = batch.schema.field(idx).data_type {
-                match col.as_ref() {
-                    Vector::Flat(FlatVector::Int64 { values, nulls }) => {
-                        goose_vector::eval_memory::try_reserve_eval_bytes(
-                            values.len().saturating_mul(size_of::<i128>()),
-                        )
-                        .map_err(ExecError::from_vector)?;
-                        let widened = goose_vector::AlignedBuffer::from_fn(values.len(), |i| {
-                            i128::from(values[i])
-                        });
-                        return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
-                            values: widened,
-                            precision,
-                            scale,
-                            nulls: nulls.clone(),
-                        })));
-                    }
-                    Vector::Dictionary(dict) => {
-                        if let Vector::Flat(FlatVector::Int64 { values, nulls }) =
-                            dict.values.as_ref()
-                        {
-                            goose_vector::eval_memory::try_reserve_eval_bytes(
-                                values.len().saturating_mul(size_of::<i128>()),
-                            )
-                            .map_err(ExecError::from_vector)?;
-                            let widened = goose_vector::AlignedBuffer::from_fn(values.len(), |i| {
-                                i128::from(values[i])
-                            });
-                            return Ok(Arc::new(Vector::Dictionary(
-                                goose_vector::DictionaryVector {
-                                    indices: dict.indices.clone(),
-                                    values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
-                                        values: widened,
-                                        precision,
-                                        scale,
-                                        nulls: nulls.clone(),
-                                    })),
-                                    nulls: dict.nulls.clone(),
-                                },
-                            )));
-                        }
-                    }
-                    Vector::Constant(c) => match c.value {
-                        ScalarValue::Int64(v) => {
-                            return Ok(Arc::new(Vector::new_constant(
-                                ScalarValue::Decimal128(i128::from(v), precision, scale),
-                                c.len,
-                            )));
-                        }
-                        ScalarValue::Null(DataType::Int64) => {
-                            return Ok(Arc::new(Vector::new_constant(
-                                ScalarValue::Null(DataType::Decimal(precision, scale)),
-                                c.len,
-                            )));
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-            Ok(Arc::clone(col))
-        }
-        Expr::Literal(sv) => literal_vector(sv, n).map(Arc::new),
-        Expr::Alias { expr, .. } => eval_expr_with_active(expr, batch, active),
-        Expr::Cast { expr, data_type } => {
-            let v = eval_expr_with_active(expr, batch, active)?;
-            Ok(Arc::new(
-                reg.eval_cast(&v, active, data_type)
-                    .map_err(ExecError::from_function)?,
+            let Some(idx) = batch.schema.resolve_column(*id, qualifier.as_deref(), name) else {
+                return Some(Err(exn::Exn::new(ExecError::invalid_sql(format!(
+                    "Column '{name}' not found in batch schema {}",
+                    batch.schema
+                )))));
+            };
+            Some(widen_column(
+                &batch.columns[idx],
+                &batch.schema.field(idx).data_type,
             ))
         }
-        Expr::TryCast { expr, data_type } => {
-            let v = eval_expr_with_active(expr, batch, active)?;
-            Ok(Arc::new(
-                reg.eval_try_cast(&v, active, data_type)
-                    .map_err(ExecError::from_function)?,
-            ))
-        }
-        Expr::Try(inner) => eval_try(inner, batch, active),
-        Expr::UnaryExpr {
-            op,
-            expr,
-            data_type,
-        } => {
-            let v = eval_expr_with_active(expr, batch, active)?;
-            let out_dt = if *data_type != DataType::Null {
-                data_type.clone()
-            } else {
-                v.data_type()
-            };
-            Ok(Arc::new(
-                reg.eval_unary(*op, &v, active, &out_dt)
-                    .map_err(ExecError::from_function)?,
-            ))
-        }
-        Expr::BinaryExpr {
-            left,
-            op,
-            right,
-            data_type,
-        } => {
-            if *op == BinaryOp::Mul
-                && matches!(data_type, DataType::Decimal(..))
-                && let Some(v) =
-                    adjusted_decimal_product([left, right], [None, None], data_type, batch, active)
-            {
-                return Ok(Arc::new(v));
-            }
-            let lv = eval_expr_with_active(left, batch, active)?;
-            let rv = if matches!(op, BinaryOp::And | BinaryOp::Or)
-                && !goose_function::expr_is_infallible(right, Some(&batch.schema))
-            {
-                // TRUE determines OR; FALSE determines AND. A NULL left value
-                // determines neither, so its right value is still evaluated.
-                let settled = select_boolean(&lv, *op == BinaryOp::Or, active)
-                    .map_err(ExecError::from_vector)?;
-                let remaining = active
-                    .unwrap_or(&SelectivityVector::all(n))
-                    .difference(&settled);
-                eval_expr_with_active(right, batch, Some(&remaining))?
-            } else if matches!(
-                (&**left, &**right),
-                (Expr::BinaryExpr { .. }, Expr::BinaryExpr { .. })
-            ) && same_fixed_point_operand(left, right)
-            {
-                Arc::clone(&lv)
-            } else {
-                eval_expr_with_active(right, batch, active)?
-            };
-            Ok(Arc::new(
-                reg.eval_binary(*op, &lv, &rv, active, data_type)
-                    .map_err(ExecError::from_function)?,
-            ))
-        }
-        Expr::IsNull(inner) => {
-            let v = eval_expr_with_active(inner, batch, active)?;
-            Ok(Arc::new(eval_is_null(&v, false)))
-        }
-        Expr::IsNotNull(inner) => {
-            let v = eval_expr_with_active(inner, batch, active)?;
-            Ok(Arc::new(eval_is_null(&v, true)))
-        }
-        Expr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => {
-            let v = eval_expr_with_active(expr, batch, active)?;
-            let lo = eval_expr_with_active(low, batch, active)?;
-            let hi = eval_expr_with_active(high, batch, active)?;
-            let ge = reg
-                .eval_binary(BinaryOp::GtEq, &v, &lo, active, &DataType::Boolean)
-                .map_err(ExecError::from_function)?;
-            let le = reg
-                .eval_binary(BinaryOp::LtEq, &v, &hi, active, &DataType::Boolean)
-                .map_err(ExecError::from_function)?;
-            let between = reg
-                .eval_binary(BinaryOp::And, &ge, &le, active, &DataType::Boolean)
-                .map_err(ExecError::from_function)?;
-            if *negated {
-                Ok(Arc::new(
-                    reg.eval_unary(UnaryOp::Not, &between, active, &DataType::Boolean)
-                        .map_err(ExecError::from_function)?,
-                ))
-            } else {
-                Ok(Arc::new(between))
-            }
-        }
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => {
-            let v = eval_expr_with_active(expr, batch, active)?;
-            if let Some(set) = CompiledInSet::try_new(&v.data_type(), list, *negated) {
-                return Ok(Arc::new(set.eval_vector(&v, active)));
-            }
-            let mut item_vecs = Vec::with_capacity(list.len());
-            for item in list {
-                item_vecs.push(eval_expr_with_active(item, batch, active)?);
-            }
-            let mut scalars = Vec::with_capacity(n);
-            for r in 0..n {
-                if active.is_some_and(|s| !s.is_selected(r)) {
-                    scalars.push(ScalarValue::Null(DataType::Boolean));
-                    continue;
-                }
-                let sv = v.get_scalar(r);
-                if sv.is_null() {
-                    scalars.push(ScalarValue::Null(DataType::Boolean));
-                    continue;
-                }
-                let mut found = false;
-                let mut saw_null = false;
-                for iv in &item_vecs {
-                    let item_sv = iv.get_scalar(r);
-                    if item_sv.is_null() {
-                        saw_null = true;
-                    } else if sv.sql_partial_cmp(&item_sv).is_some_and(|o| o.is_eq()) {
-                        found = true;
-                        break;
-                    }
-                }
-                if found {
-                    scalars.push(ScalarValue::Boolean(!*negated));
-                } else if saw_null {
-                    scalars.push(ScalarValue::Null(DataType::Boolean));
-                } else {
-                    scalars.push(ScalarValue::Boolean(*negated));
-                }
-            }
-            Ok(Arc::new(
-                Vector::from_scalars(&DataType::Boolean, &scalars)
-                    .map_err(ExecError::from_vector)?,
-            ))
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-            data_type,
-        } => {
-            let target = if *data_type != DataType::Null {
-                data_type.clone()
-            } else {
-                expr.data_type(&batch.schema).map_err(ExecError::from)?
-            };
-            let masked_batch;
-            let case_batch = match active {
-                Some(sel) => {
-                    let selected = batch
-                        .selection
-                        .as_ref()
-                        .map_or_else(|| sel.clone(), |existing| existing.intersect(sel));
-                    masked_batch = batch.clone().with_selection(selected);
-                    &masked_batch
-                }
-                _ => batch,
-            };
-            let first = match (operand, when_then.as_slice()) {
-                (None, [(when, then)]) => conditional::filtered_branch(
-                    case_batch,
-                    &target,
-                    when,
-                    then,
-                    else_expr.as_deref(),
-                )?,
-                _ => None,
-            };
-            conditional::case(
-                case_batch,
-                &target,
-                operand.as_deref(),
-                when_then,
-                else_expr.as_deref(),
-                first,
-            )
-        }
-        Expr::ScalarFunction {
-            func,
-            args,
-            data_type,
-        } => {
-            let dt = if *data_type != DataType::Null {
-                data_type.clone()
-            } else {
-                expr.data_type(&batch.schema).map_err(ExecError::from)?
-            };
-            if matches!(
-                func,
-                ScalarFunc::VariantGetField | ScalarFunc::VariantGetFieldStr
-            ) && matches!(
-                args.first(),
-                Some(Expr::ScalarFunction {
-                    func: ScalarFunc::VariantGetField,
-                    ..
-                })
-            ) && let Some((root, fields, text)) = expr.exact_variant_path()
-                && fields.len() > 1
-            {
-                let input = eval_expr_with_active(root, batch, active)?;
-                return goose_function::variant::eval_variant_field_path(
-                    &input, &fields, text, active,
-                )
-                .map(Arc::new)
-                .map_err(ExecError::from_function);
-            }
-            if let (
-                ScalarFunc::Like,
-                [
-                    Expr::ScalarFunction {
-                        func: ScalarFunc::Lower,
-                        args: lower_args,
-                        ..
-                    },
-                    Expr::Literal(ScalarValue::Utf8(pattern)),
-                ],
-            ) = (func, args.as_slice())
-                && let [source] = lower_args.as_slice()
-            {
-                let input = eval_expr_with_active(source, batch, active)?;
-                if let Some(text) = input.downcast::<goose_vector::Utf8Type>() {
-                    return goose_function::string::match_literal_like(
-                        &text, pattern, true, active,
-                    )
-                    .map(Arc::new)
-                    .map_err(ExecError::from_function);
-                }
-            }
-            let mut arg_vecs = Vec::with_capacity(args.len());
-            if *func == ScalarFunc::Coalesce && args.iter().skip(1).any(|a| !a.is_infallible()) {
-                let domain = active.or(batch.selection.as_ref());
-                let mut remaining = domain.cloned().unwrap_or_else(|| SelectivityVector::all(n));
-                for arg in args {
-                    if remaining.active_count() == 0 {
-                        break;
-                    }
-                    let values = eval_expr_with_active(arg, batch, Some(&remaining))?;
-                    let valid = values.null_bitmap();
-                    arg_vecs.push(values);
-                    let Some(valid) = valid else {
-                        break;
-                    };
-                    let nulls = valid.bitwise_not();
-                    remaining = SelectivityVector::from_bitmap(
-                        remaining
-                            .bitmap()
-                            .map_or_else(|| nulls.clone(), |mask| mask.bitwise_and(&nulls)),
-                    );
-                }
-                if arg_vecs.is_empty() {
-                    return Ok(Arc::new(Vector::new_null(dt, n)));
-                }
-            } else {
-                for a in args {
-                    arg_vecs.push(eval_expr_with_active(a, batch, active)?);
-                }
-            }
-            let refs: Vec<&Vector> = arg_vecs.iter().map(Arc::as_ref).collect();
-            Ok(Arc::new(
-                reg.eval_scalar(*func, &refs, active, &dt, n)
-                    .map_err(ExecError::from_function)?,
-            ))
-        }
-        other => Err(exn::Exn::new(ExecError::invalid_sql(format!(
-            "Unsupported expression in eval_expr: {other}"
-        )))),
+        Expr::Literal(sv) => Some(literal_vector(sv, batch.num_rows).map(Arc::new)),
+        _ => None,
     }
 }
 
-/// Evaluates a predicate directly into a `SelectivityVector`, short-circuiting `AND`
-/// and evaluating comparisons without intermediate Boolean allocations.
+/// Evaluates an expression directly into a `Vector` through [`ExprCompiler`].
+pub fn eval_expr(expr: &Expr, batch: &RowVector) -> exn::Result<Arc<Vector>, ExecError> {
+    eval_expr_with_active(expr, batch, batch.selection.as_ref())
+}
+
+/// Evaluates an expression directly into a `Vector` through [`ExprCompiler`],
+/// propagating an optional active-row [`SelectivityVector`].
+pub fn eval_expr_with_active(
+    expr: &Expr,
+    batch: &RowVector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Arc<Vector>, ExecError> {
+    if let Some(result) = eval_trivial(expr, batch) {
+        return result;
+    }
+    let program = ExprCompiler::compile_one_untrusted_decimals(expr, Arc::clone(&batch.schema))?;
+    program.eval_one_checked_active(batch, active)
+}
+
+/// Evaluates an expression on a subset of row indices through [`ExprCompiler`].
+pub(crate) fn eval_on_rows(
+    expr: &Expr,
+    batch: &RowVector,
+    rows: &[u32],
+) -> exn::Result<Arc<Vector>, ExecError> {
+    if rows.len() == batch.num_rows {
+        return eval_expr(expr, batch);
+    }
+    match strip_alias(expr) {
+        Expr::Literal(sv) => literal_vector(sv, rows.len()).map(Arc::new),
+        Expr::Column { .. } => eval_expr(expr, batch)?
+            .gather_with_indices(rows, &mut None)
+            .map(Arc::new)
+            .map_err(ExecError::from_vector),
+        _ => {
+            let program =
+                ExprCompiler::compile_one_untrusted_decimals(expr, Arc::clone(&batch.schema))?;
+            program.eval_one_on_rows_checked(batch, rows)
+        }
+    }
+}
+
+/// Evaluates a predicate directly into a `SelectivityVector` through [`ExprCompiler`].
 pub fn eval_filter(expr: &Expr, batch: &RowVector) -> exn::Result<SelectivityVector, ExecError> {
     eval_filter_with_active(expr, batch, batch.selection.as_ref())
 }
 
 /// Evaluates a predicate while propagating an optional active-row `SelectivityVector`
-/// so subsequent `AND` conjuncts skip 64-row blocks that were already filtered out.
+/// through [`ExprCompiler`].
 pub fn eval_filter_with_active(
     expr: &Expr,
     batch: &RowVector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<SelectivityVector, ExecError> {
-    filter_with(expr, batch, active, &mut |e, active| {
-        eval_expr_with_active(e, batch, active)
-    })
-}
-
-pub(crate) fn literal_vector(value: &ScalarValue, len: usize) -> exn::Result<Vector, ExecError> {
-    let bytes = match value {
-        ScalarValue::Utf8(s) => s.len(),
-        ScalarValue::Binary(b) => b.len(),
-        ScalarValue::Variant(v) => v.as_bytes().len(),
-        _ => 0,
-    };
-    eval_memory::try_reserve_eval_bytes(bytes).map_err(ExecError::from_vector)?;
-    Ok(Vector::new_constant(value.clone(), len))
-}
-
-fn eval_try(
-    expr: &Expr,
-    batch: &RowVector,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<Arc<Vector>, ExecError> {
-    let both;
-    let active = match (batch.selection.as_ref(), active) {
-        (Some(batch_mask), Some(mask)) if !std::ptr::eq(batch_mask, mask) => {
-            both = batch_mask.intersect(mask);
-            Some(&both)
-        }
-        (batch_mask, mask) => mask.or(batch_mask),
-    };
-    let data_type = expr.data_type(&batch.schema).map_err(ExecError::from)?;
-    let len = batch.num_rows;
-    if active.is_some_and(SelectivityVector::is_empty_selection) || len == 0 {
-        return Ok(Arc::new(Vector::new_null(data_type, len)));
-    }
-    let mark = eval_memory::held_bytes();
-    match eval_expr_with_active(expr, batch, active) {
-        Ok(vector) => Ok(vector),
-        Err(error) if error.code.is_try_recoverable() => {
-            eval_memory::release_eval_bytes(eval_memory::held_bytes().saturating_sub(mark));
-            let mut guard = eval_memory::EvalScratchGuard::default();
-            let count = active.map_or(len, SelectivityVector::active_count);
-            guard
-                .try_reserve_total(count * size_of::<u32>() + len * size_of::<ScalarValue>())
-                .map_err(ExecError::from_vector)?;
-            let rows = active.map_or_else(
-                || SelectivityVector::all(len).to_indices(),
-                SelectivityVector::to_indices,
-            );
-            gather_try_result(expr, batch, data_type, &rows, &mut guard)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) fn copy_try_rows(
-    values: &Vector,
-    rows: &[u32],
-    out: &mut [ScalarValue],
-    out_guard: &mut eval_memory::EvalScratchGuard,
-) -> exn::Result<(), ExecError> {
-    for (i, &row) in rows.iter().enumerate() {
-        // Peel dictionaries without cloning constant payloads. NULL
-        // rows already have a typed placeholder in the recovery buffer.
-        let Some((source, index)) = values.decoded_row(i) else {
-            continue;
-        };
-        let bytes = match source {
-            Vector::Constant(c) => match &c.value {
-                ScalarValue::Utf8(s) => s.len(),
-                ScalarValue::Binary(b) => b.len(),
-                ScalarValue::Variant(v) => v.as_bytes().len(),
-                _ => 0,
-            },
-            Vector::Flat(FlatVector::Utf8 { views, .. }) => views[index].len as usize,
-            Vector::Flat(FlatVector::Binary { views, .. }) => views[index].0.len as usize,
-            Vector::Flat(FlatVector::Variant { slices, .. }) => slices[index].len as usize,
-            _ => 0,
-        };
-        out_guard
-            .try_reserve_additional(bytes)
-            .map_err(ExecError::from_vector)?;
-        out[row as usize] = source.get_scalar(index);
-    }
-    Ok(())
-}
-
-fn gather_try_result(
-    expr: &Expr,
-    batch: &RowVector,
-    data_type: DataType,
-    rows: &[u32],
-    guard: &mut eval_memory::EvalScratchGuard,
-) -> exn::Result<Arc<Vector>, ExecError> {
-    fn fill(
-        expr: &Expr,
-        batch: &RowVector,
-        rows: &[u32],
-        out: &mut [ScalarValue],
-        deadline: goose_vector::QueryDeadline,
-        known_failed: bool,
-        guard: &mut eval_memory::EvalScratchGuard,
-    ) -> exn::Result<(), ExecError> {
-        if deadline.remaining_ms() == Some(0) {
-            exn::bail!(ExecError::cancelled("Query deadline exceeded"));
-        }
-        if !known_failed {
-            let mark = eval_memory::held_bytes();
-            match eval_on_rows(expr, batch, rows) {
-                Ok(values) => {
-                    copy_try_rows(&values, rows, out, guard)?;
-                    drop(values);
-                    eval_memory::release_eval_bytes(eval_memory::held_bytes().saturating_sub(mark));
-                    return Ok(());
-                }
-                Err(error) if error.code.is_try_recoverable() => {
-                    eval_memory::release_eval_bytes(eval_memory::held_bytes().saturating_sub(mark))
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if rows.len() > 1 {
-            let (left, right) = rows.split_at(rows.len() / 2);
-            fill(expr, batch, left, out, deadline, false, guard)?;
-            fill(expr, batch, right, out, deadline, false, guard)?;
-        }
-        Ok(())
-    }
-
-    let deadline = goose_vector::QueryDeadline::current();
-    let mut out = vec![ScalarValue::Null(data_type.clone()); batch.num_rows];
-    fill(
-        expr,
-        batch,
-        rows,
-        &mut out,
-        deadline,
-        rows.len() == batch.num_rows,
-        guard,
-    )?;
-    Vector::from_scalars(&data_type, &out)
-        .map(Arc::new)
-        .map_err(ExecError::from_vector)
-}
-
-/// Returns `true` when evaluating `expr` through `eval_expr_with_active(..., active)`
-/// never triggers a runtime error on unselected rows.
-#[stacksafe]
-fn active_safe_arith_value(expr: &Expr, schema: &goose_ir::Schema) -> bool {
-    match expr {
-        Expr::Column { .. } | Expr::Literal(_) => true,
-        Expr::BinaryExpr {
-            left, op, right, ..
-        } if op.is_arithmetic() => {
-            // `arith::eval_binary` masks unselected lanes to NULL before executing
-            // checked arithmetic, division, modulo, or decimal overflow checks.
-            active_safe_arith_value(left, schema) && active_safe_arith_value(right, schema)
-        }
-        _ => goose_function::expr_is_infallible(expr, Some(schema)),
-    }
-}
-
-/// Returns `true` when `filter_with` can evaluate `expr` directly on `active` without
-/// cloning and compacting the whole `RowVector` batch first.
-pub(crate) fn active_safe_filter_expr(expr: &Expr, schema: &goose_ir::Schema) -> bool {
-    match expr {
-        Expr::BinaryExpr {
-            left, op, right, ..
-        } if op.is_comparison() || op.is_distinct_comparison() => {
-            let ty = |e: &Expr| e.data_type(schema).ok();
-            let untyped_null =
-                |e: &Expr| matches!(e, Expr::Literal(ScalarValue::Null(DataType::Null)));
-            let cmp_total = match (ty(left), ty(right)) {
-                (Some(a), Some(b)) => {
-                    a == b
-                        || (a.is_numeric() && b.is_numeric())
-                        || untyped_null(left)
-                        || untyped_null(right)
-                }
-                _ => false,
-            };
-            cmp_total
-                && active_safe_arith_value(left, schema)
-                && active_safe_arith_value(right, schema)
-        }
-        _ => false,
-    }
+    let program = ExprCompiler::compile_filter_untrusted_decimals(expr, Arc::clone(&batch.schema))?;
+    program.eval_filter_checked_active(batch, active)
 }
 
 #[stacksafe]
@@ -877,6 +342,10 @@ pub(crate) fn filter_with<'a>(
 
 #[cfg(test)]
 mod arithmetic_tests {
+    use goose_function::FuncRegistry;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+
     use super::*;
 
     #[test]
@@ -1083,7 +552,172 @@ mod arithmetic_tests {
 
 #[cfg(test)]
 mod case_tests {
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_ir::lit;
     use goose_vector::Bitmap;
+
+    use super::*;
+
+    fn membership(values: Vector, list: &[Expr], negated: bool) -> Arc<Vector> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", values.data_type(), true)]));
+        let batch = RowVector::new(schema, vec![Arc::new(values)]).unwrap();
+        let expr = Expr::InList {
+            expr: Box::new(col("v")),
+            list: list.to_vec(),
+            negated,
+        };
+        eval_expr(&expr, &batch).unwrap()
+    }
+
+    #[test]
+    fn masked_case_binds_qualified_columns_with_dots_before_gathering() {
+        let ty = DataType::Int64;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("q.a.b", ty.clone(), false),
+            Field::new("a.b", ty.clone(), false),
+        ]));
+        let values =
+            |a: i64, b: i64| Arc::new(Vector::from_scalars(&ty, &[a.into(), b.into()]).unwrap());
+        let batch = RowVector::new(schema, vec![values(0, 2), values(9, 9)]).unwrap();
+        let column = goose_ir::qualified_col("q", "a.b");
+        let expr = Expr::Case {
+            operand: None,
+            when_then: vec![
+                (column.clone().eq(lit(0i64)), lit(-1i64)),
+                (
+                    lit(true),
+                    goose_ir::binary(lit(6i64), BinaryOp::IntDiv, column),
+                ),
+            ],
+            else_expr: None,
+            data_type: DataType::Int64,
+        };
+        let value = eval_expr(&expr, &batch).unwrap();
+        assert_eq!(
+            [value.get_scalar(0), value.get_scalar(1)],
+            [(-1i64).into(), 3i64.into()]
+        );
+    }
+
+    #[test]
+    fn native_literal_membership_matches_predicate_equality_for_each_type() {
+        use ScalarValue::*;
+        for (a, b, miss) in [
+            (Boolean(true), Boolean(false), Boolean(true)),
+            (Date32(-4), Date32(0), Date32(3)),
+            (TimestampMicros(-1), TimestampMicros(9), TimestampMicros(12)),
+            (Float32(-0.), Float32(f32::NAN), Float32(3.)),
+            (
+                Float64(-0.),
+                Float64(f64::from_bits(0xfff8000000000001)),
+                Float64(3.),
+            ),
+        ] {
+            let ty = a.data_type();
+            let positive_zero = match &a {
+                Float32(_) => Float32(0.),
+                Float64(_) => Float64(0.),
+                _ => a.clone(),
+            };
+            let values = [positive_zero, b.clone(), miss, Null(ty.clone())];
+            let keys = [a, b, Null(ty.clone())];
+            let items: Vec<_> = keys.iter().cloned().map(lit).collect();
+            for negate in [false, true] {
+                let output =
+                    membership(Vector::from_scalars(&ty, &values).unwrap(), &items, negate);
+                for (r, v) in values.iter().enumerate() {
+                    let found = keys
+                        .iter()
+                        .any(|k| k.sql_partial_cmp(v).is_some_and(|o| o.is_eq()));
+                    let expected = if found {
+                        Boolean(!negate)
+                    } else {
+                        Null(DataType::Boolean)
+                    };
+                    assert_eq!(output.get_scalar(r), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_case_masks_inactive_rows_and_skips_their_errors() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let null = ScalarValue::Null(DataType::Int64);
+        let vals = vec![0i64.into(), 1i64.into(), 2i64.into(), null.clone()];
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+            )],
+        )
+        .unwrap()
+        .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+            false, true, true, true,
+        ])));
+        let safe = col("v").eq(lit(1i64));
+        let guarded = goose_ir::binary(lit(4i64), BinaryOp::IntDiv, col("v")).eq(lit(4i64));
+        for predicate in [safe, guarded] {
+            for otherwise in [Some(lit(7i64)), None] {
+                let miss = otherwise
+                    .as_ref()
+                    .map_or_else(|| null.clone(), |_| 7i64.into());
+                let expr = Expr::Case {
+                    operand: None,
+                    when_then: vec![(predicate.clone(), col("v"))],
+                    else_expr: otherwise.map(Box::new),
+                    data_type: DataType::Int64,
+                };
+                let result = eval_expr(&expr, &batch).unwrap();
+                assert_eq!(
+                    (0..4).map(|i| result.get_scalar(i)).collect::<Vec<_>>(),
+                    [null.clone(), 1i64.into(), miss.clone(), miss]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn literal_membership_preserves_unknown_and_lossy_casts() {
+        let input = Vector::from_scalars(
+            &DataType::Int32,
+            &[1i32.into(), 2i32.into(), ScalarValue::Null(DataType::Int32)],
+        )
+        .unwrap();
+        let null = ScalarValue::Null(DataType::Boolean);
+        for negated in [false, true] {
+            let list = [lit(1i64), lit(ScalarValue::Null(DataType::Int64))];
+            let result = membership(input.clone(), &list, negated);
+            assert_eq!(
+                (0..3).map(|i| result.get_scalar(i)).collect::<Vec<_>>(),
+                [(!negated).into(), null.clone(), null.clone()]
+            );
+        }
+        // 1.5 has no exact INT32 value, so no row can equal it.
+        let lossy = membership(input, &[lit(ScalarValue::Decimal128(15, 2, 1))], false);
+        assert_eq!(
+            (0..3).map(|i| lossy.get_scalar(i)).collect::<Vec<_>>(),
+            [false.into(), false.into(), null]
+        );
+        let longs = ["alpha_longer_than_inline", "missing_long_literal"];
+        let strings = Vector::from_scalars(
+            &DataType::Utf8,
+            &longs
+                .iter()
+                .map(|v| ScalarValue::Utf8(v.to_string()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let list = ["a", "b", "c", "d", longs[0]].map(lit);
+        let v = membership(strings, &list, false);
+        assert_eq!(
+            [v.get_scalar(0), v.get_scalar(1)],
+            [true.into(), false.into()]
+        );
+    }
 
     #[test]
     fn filter_or_only_evaluates_unresolved_active_rows() {
@@ -1185,12 +819,6 @@ mod case_tests {
         assert!(result.is_null(2));
     }
 
-    use goose_ir::Field;
-    use goose_ir::Schema;
-    use goose_ir::col;
-    use goose_ir::lit;
-
-    use super::*;
     #[test]
     fn try_bisects_value_errors_and_leaves_invalid_schema_errors_visible() {
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));

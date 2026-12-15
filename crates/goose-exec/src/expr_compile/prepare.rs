@@ -34,6 +34,116 @@ impl BoundSlot {
     }
 }
 
+pub(super) fn expr_may_compute_decimal(expr: &Expr) -> bool {
+    let mut found = false;
+    expr.any_expr(&mut |node| {
+        let touches_decimal = matches!(node.get_type(), DataType::Decimal(..));
+        let is_compute = match node {
+            Expr::BinaryExpr {
+                left, op, right, ..
+            } => {
+                !op.is_comparison()
+                    && !op.is_distinct_comparison()
+                    && !op.is_logical()
+                    && (touches_decimal
+                        || matches!(left.get_type(), DataType::Decimal(..))
+                        || matches!(right.get_type(), DataType::Decimal(..)))
+            }
+            Expr::UnaryExpr { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::TryCast { expr: inner, .. } => {
+                touches_decimal || matches!(inner.get_type(), DataType::Decimal(..))
+            }
+            Expr::ScalarFunction { args, .. } => {
+                touches_decimal
+                    || args
+                        .iter()
+                        .any(|a| matches!(a.get_type(), DataType::Decimal(..)))
+            }
+            _ => false,
+        };
+        if is_compute {
+            found = true;
+            return true;
+        }
+        false
+    });
+    found
+}
+
+#[stacksafe::stacksafe]
+fn active_safe_arith_value(expr: &Expr, schema: &Schema) -> bool {
+    match expr {
+        Expr::Column { .. } | Expr::Literal(_) => true,
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_arithmetic() => {
+            // `arith::eval_binary` masks unselected lanes to NULL before executing
+            // checked arithmetic, division, modulo, or decimal overflow checks.
+            active_safe_arith_value(left, schema) && active_safe_arith_value(right, schema)
+        }
+        _ => goose_function::expr_is_infallible(expr, Some(schema)),
+    }
+}
+
+/// Returns `true` when a filter expression can be evaluated directly on `active` without
+/// cloning and compacting the whole `RowVector` batch first.
+pub(crate) fn active_safe_filter_expr(expr: &Expr, schema: &Schema) -> bool {
+    match expr {
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_comparison() || op.is_distinct_comparison() => {
+            let ty = |e: &Expr| e.data_type(schema).ok();
+            let untyped_null =
+                |e: &Expr| matches!(e, Expr::Literal(ScalarValue::Null(DataType::Null)));
+            let cmp_total = match (ty(left), ty(right)) {
+                (Some(a), Some(b)) => {
+                    a == b
+                        || (a.is_numeric() && b.is_numeric())
+                        || untyped_null(left)
+                        || untyped_null(right)
+                }
+                _ => false,
+            };
+            cmp_total
+                && active_safe_arith_value(left, schema)
+                && active_safe_arith_value(right, schema)
+        }
+        _ => false,
+    }
+}
+
+// These expressions can be evaluated speculatively on a masked batch. A type-dependent
+// comparison error still falls back to evaluation on selected rows only.
+#[stacksafe::stacksafe]
+pub(crate) fn simple_predicate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { .. } | Expr::Literal(_) => true,
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_comparison()
+            || op.is_logical()
+            || matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) =>
+        {
+            simple_predicate(left) && simple_predicate(right)
+        }
+        Expr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => simple_predicate(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => simple_predicate(expr) && simple_predicate(low) && simple_predicate(high),
+        Expr::InList { expr, list, .. } => {
+            simple_predicate(expr) && list.iter().all(|e| matches!(e, Expr::Literal(_)))
+        }
+        _ => false,
+    }
+}
+
 #[stacksafe::stacksafe]
 pub(super) fn collect_decimal_compute_slots(
     expr: &Expr,
@@ -372,7 +482,7 @@ pub(super) fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<E
             if supports_widening
                 && let (DataType::Decimal(dp, ds), DataType::Decimal(_, ns)) =
                     (data_type, &native_ty)
-                && ds == ns
+                && (ds == ns || (*op == BinaryOp::Mul && ds < ns))
                 && goose_ir::decimal::decimal_type((*dp).into(), (*ds).into()).is_ok()
                 && let Expr::BinaryExpr {
                     data_type: ref mut out_dt,

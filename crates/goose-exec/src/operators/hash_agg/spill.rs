@@ -914,6 +914,12 @@ impl DistinctAggregation<'_> {
                             .collect(),
                     ))
                 };
+                let prepared_exprs: Vec<_> = exprs
+                    .iter()
+                    .map(|_| {
+                        crate::operators::exchange::PreparedValue::new(self.resources.pool.as_ref())
+                    })
+                    .collect();
                 let mut schema = None;
                 let mut values = self.resources.collector(1);
                 raw.visit_batches(self.resources.pool.as_ref(), |b| {
@@ -924,8 +930,9 @@ impl DistinctAggregation<'_> {
                     }
                     let columns = exprs
                         .iter()
-                        .map(|expr| {
-                            let column = crate::expr_eval::eval_expr(expr, &b)?;
+                        .zip(&prepared_exprs)
+                        .map(|(expr, prepared)| {
+                            let column = prepared.eval(expr, &b, b.selection.as_ref())?;
                             Ok(match column.as_ref() {
                                 Vector::Flat(_) => column,
                                 other => Arc::new(Vector::Flat(other.to_flat())),
@@ -1053,11 +1060,13 @@ impl DistinctAggregation<'_> {
             self.resources.spill.clone(),
             self.resources.metrics.clone(),
         );
+        let prepared_arg =
+            crate::operators::exchange::PreparedValue::new(self.resources.pool.as_ref());
         let mut count = 0;
         raw.visit_batches(self.resources.pool.as_ref(), |batch| {
             check_cancelled(self.cancelled, self.parent_cancelled)?;
             let batch = select_input(batch, spec)?;
-            let values = crate::expr_eval::eval_expr(arg, &batch)?;
+            let values = prepared_arg.eval(arg, &batch, batch.selection.as_ref())?;
             let indices = (0..values.len())
                 .filter(|&i| !values.is_null(i))
                 .map(|i| i as u32)
@@ -1145,6 +1154,12 @@ impl DistinctAggregation<'_> {
         let mut prefixes = [0_u64; 2];
         let mut ranks = [0_usize; 2];
         let mut fraction = 0.0;
+        let expr = spec
+            .arg_expr
+            .as_ref()
+            .ok_or_else(|| ExecError::internal("Missing quantile argument"))?;
+        let prepared_arg =
+            crate::operators::exchange::PreparedValue::new(self.resources.pool.as_ref());
         for shift in (0..=56).rev().step_by(8) {
             counts.iter_mut().for_each(|b| b.fill(0));
             raw.visit_batches(self.resources.pool.as_ref(), |batch| {
@@ -1153,11 +1168,7 @@ impl DistinctAggregation<'_> {
                 if batch.num_rows == 0 {
                     return Ok(());
                 }
-                let expr = spec
-                    .arg_expr
-                    .as_ref()
-                    .ok_or_else(|| ExecError::internal("Missing quantile argument"))?;
-                let values = crate::expr_eval::eval_expr(expr, &batch)?;
+                let values = prepared_arg.eval(expr, &batch, batch.selection.as_ref())?;
                 for row in 0..values.len() {
                     let Some(value) = super::extended::quantile_sample(&values.get_scalar(row))
                     else {

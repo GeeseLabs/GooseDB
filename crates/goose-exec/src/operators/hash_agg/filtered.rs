@@ -431,11 +431,6 @@ impl CompiledPredicate {
             ));
         }
         let program = ExprCompiler::compile_filter(expr, schema, None).ok()?;
-        // Interpreted `filter_with` does not unwrap `Expr::Alias` around logical
-        // operators; avoid compiled/interpreted divergence on aliased fallible trees.
-        if !program.is_infallible() && expr.any_expr(&mut |n| matches!(n, Expr::Alias { .. })) {
-            return None;
-        }
         let use_filter = program.is_infallible() || simple_predicate(expr);
         Some(Self::Leaf {
             program,

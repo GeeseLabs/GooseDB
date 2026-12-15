@@ -376,16 +376,7 @@ impl PreparedFilter {
     ) -> exn::Result<SelectivityVector, ExecError> {
         self.0
             .get(std::slice::from_ref(expr), || {
-                let program =
-                    ExprCompiler::compile_filter_arc(expr, batch.schema.clone(), None).ok()?;
-                // The interpreter evaluates aliased logical operators as values.
-                // A NULL left operand of AND can still require the right operand.
-                if !program.is_infallible()
-                    && expr.any_expr(&mut |n| matches!(n, Expr::Alias { .. }))
-                {
-                    return None;
-                }
-                Some(program)
+                ExprCompiler::compile_filter_arc(expr, batch.schema.clone(), None).ok()
             })?
             .and_then(|p| p.try_eval_filter_trusted(batch, batch.selection.as_ref()))
             .unwrap_or_else(|| eval_filter(expr, batch))
@@ -1324,7 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn aliased_null_conjunction_still_evaluates_fallible_rhs() {
+    fn aliased_null_conjunction_short_circuits_consistently() {
         use goose_ir::BinaryOp;
         use goose_ir::binary;
         use goose_ir::lit;
@@ -1343,12 +1334,12 @@ mod tests {
         let pred = col("p")
             .and(binary(lit(8_i64), BinaryOp::IntDiv, col("d")).gt(lit(0_i64)))
             .alias("a");
-        let expected = super::eval_filter(&pred, &batch).unwrap_err();
-        assert_eq!(expected.code, goose_ir::ErrorCode::DivisionByZero);
+        let expected = super::eval_filter(&pred, &batch).unwrap();
+        assert!(expected.is_empty_selection());
         let actual = super::PreparedFilter::default()
             .eval(&pred, &batch)
-            .unwrap_err();
-        assert_eq!(actual.code, expected.code);
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

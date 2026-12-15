@@ -22,7 +22,10 @@ mod prepare;
 
 use std::sync::Arc;
 
+use dag::CompileOptions;
 use dag::DagBlock;
+pub(crate) use eval::literal_vector;
+pub(crate) use eval::widen_column;
 use filter::CompiledFilter;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
@@ -35,14 +38,16 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-pub(crate) use matchers::CompiledInSet;
 use prepare::BoundSlot;
+pub(crate) use prepare::active_safe_filter_expr;
 use prepare::collect_bound_slots;
 pub(crate) use prepare::expr_decimal_inputs_in_contract;
 use prepare::prepare_scalar_expr;
 use prepare::resolve_active;
+pub(crate) use prepare::simple_predicate;
 
 use crate::ExecError;
+#[cfg(test)]
 use crate::expr_eval;
 
 /// Trusted logical optimizer proofs for the exact compiled input schema and output list.
@@ -302,6 +307,40 @@ impl CompiledProgram {
             filter.eval_with_active(batch, active)
         })())
     }
+
+    pub(crate) fn eval_one_checked_active(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Arc<Vector>, ExecError> {
+        self.check_single()?;
+        self.block.one(batch, active, false)
+    }
+
+    pub(crate) fn eval_filter_checked_active(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<SelectivityVector, ExecError> {
+        let filter = self.checked_filter()?;
+        filter.eval_with_active(batch, active)
+    }
+
+    pub(crate) fn eval_one_on_rows_checked(
+        &self,
+        batch: &RowVector,
+        rows: &[u32],
+    ) -> exn::Result<Arc<Vector>, ExecError> {
+        self.check_single()?;
+        self.block.on_rows(
+            eval::Frame {
+                batch,
+                slots: None,
+                preserve_dictionaries: false,
+            },
+            rows,
+        )
+    }
 }
 
 /// Resolves expression types and computes infallibility once per program.
@@ -321,6 +360,48 @@ impl ExprCompiler {
         schema: Arc<Schema>,
         hints: Option<&CompileHints>,
     ) -> exn::Result<CompiledProgram, ExecError> {
+        Self::compile_with_options(exprs, schema, hints, CompileOptions::default())
+    }
+
+    pub(crate) fn compile_one_untrusted_decimals(
+        expr: &Expr,
+        schema: Arc<Schema>,
+    ) -> exn::Result<CompiledProgram, ExecError> {
+        Self::compile_with_options(
+            std::slice::from_ref(expr),
+            schema,
+            None,
+            CompileOptions::untrusted_decimals(),
+        )
+    }
+
+    pub(crate) fn compile_filter_untrusted_decimals(
+        predicate: &Expr,
+        schema: Arc<Schema>,
+    ) -> exn::Result<CompiledProgram, ExecError> {
+        let program = Self::compile_one_untrusted_decimals(predicate, schema)?;
+        if !matches!(program.output_types(), [DataType::Boolean | DataType::Null]) {
+            exn::bail!(ExecError::type_mismatch(
+                "Filter must return BOOLEAN or NULL"
+            ));
+        }
+        Ok(program)
+    }
+
+    #[cfg(test)]
+    fn compile_unspecialized(
+        exprs: &[Expr],
+        schema: Arc<Schema>,
+    ) -> exn::Result<CompiledProgram, ExecError> {
+        Self::compile_with_options(exprs, schema, None, CompileOptions::unspecialized())
+    }
+
+    fn compile_with_options(
+        exprs: &[Expr],
+        schema: Arc<Schema>,
+        hints: Option<&CompileHints>,
+        options: CompileOptions,
+    ) -> exn::Result<CompiledProgram, ExecError> {
         prepare::validate_inputs(exprs, &schema, hints)?;
         let mut bound_slots = Vec::new();
         let mut checked_exprs = Vec::with_capacity(exprs.len());
@@ -332,10 +413,10 @@ impl ExprCompiler {
             // unbound references so a rename with the same ID invalidates them.
             collect_bound_slots(expr, &schema, &mut bound_slots)?;
             output_types.push(checked.get_type());
-            output_infallible.push(
-                goose_function::expr_is_infallible(&checked, Some(&schema))
-                    || hints.is_some_and(|h| h.is_output_infallible(i)),
-            );
+            let infallible = goose_function::expr_is_infallible(&checked, Some(&schema))
+                && (options.trust_decimal_precision
+                    || !prepare::expr_may_compute_decimal(&checked));
+            output_infallible.push(infallible || hints.is_some_and(|h| h.is_output_infallible(i)));
             checked_exprs.push(checked);
         }
         bound_slots.sort_unstable();
@@ -351,7 +432,7 @@ impl ExprCompiler {
         }
         decimal_bound_slots.sort_unstable();
         decimal_bound_slots.dedup();
-        let block = DagBlock::compile(&checked_exprs, &schema)?;
+        let block = DagBlock::compile_with_options(&checked_exprs, &schema, options)?;
         let filter = matches!(
             output_types.as_slice(),
             [DataType::Boolean | DataType::Null]
