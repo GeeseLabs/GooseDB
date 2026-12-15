@@ -234,6 +234,20 @@ pub use sink::new_run_id;
 pub use sink::staging_dir_for;
 pub use sink::staging_dir_for_location;
 pub use spill::DiskSpillRuntime;
+pub use spill::governor::DeviceAccountingSnapshot;
+pub use spill::governor::QuerySpillAccount;
+pub use spill::governor::ReclaimOutcome;
+pub use spill::governor::SpillCapacityPolicy;
+pub use spill::governor::SpillExtentReservation;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use spill::governor::SpillFaultHook;
+pub use spill::governor::SpillGovernor;
+pub use spill::governor::SpillPressureState;
+pub use spill::governor::SpillSpaceReclaimer;
+pub use spill::volume::OsVolumeProbe;
+pub use spill::volume::SpillVolumeProbe;
+pub use spill::volume::SpillVolumeSnapshot;
 pub use stage_scan::encode_custom_stage_source;
 pub use stage_scan::encode_custom_stage_source_with_options;
 pub use storage_provider::IoStorageProvider;
@@ -270,7 +284,27 @@ pub fn local_access_error(path: &std::path::Path, error: std::io::Error) -> IoEr
     match error.kind() {
         std::io::ErrorKind::NotFound => IoError::table_not_found(message),
         std::io::ErrorKind::PermissionDenied => IoError::auth_required(message),
+        std::io::ErrorKind::StorageFull => {
+            IoError::new(goose_ir::ErrorCode::QuotaExceeded, message)
+        }
+        _ if is_disk_full_os_error(&error) => {
+            IoError::new(goose_ir::ErrorCode::QuotaExceeded, message)
+        }
         _ => IoError::transport(message),
+    }
+}
+
+pub(crate) fn is_disk_full_os_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
     }
 }
 

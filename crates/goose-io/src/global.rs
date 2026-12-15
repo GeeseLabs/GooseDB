@@ -116,6 +116,8 @@ pub struct IoGlobalContext {
     pub(crate) shared_provider: Arc<IoStorageProvider>,
     run_counter: AtomicU64,
     uncertain_publishes: Mutex<UncertainPublishes>,
+    spill_governor: Arc<crate::spill::governor::SpillGovernor>,
+    spill_io_pool: OnceLock<Arc<crate::spill::async_writer::SpillIoPool>>,
 }
 
 impl Default for IoGlobalContext {
@@ -149,6 +151,8 @@ impl IoGlobalContext {
             shared_provider: Arc::new(IoStorageProvider::default()),
             run_counter: AtomicU64::new(1),
             uncertain_publishes: Mutex::default(),
+            spill_governor: Arc::new(crate::spill::governor::SpillGovernor::default()),
+            spill_io_pool: OnceLock::new(),
         }
     }
 }
@@ -225,6 +229,33 @@ impl IoGlobalContext {
     pub fn with_local_io_concurrency(mut self, capacity: usize) -> Self {
         self.devices = Arc::new(goose_vector::io_scheduler::DeviceQueues::new(capacity));
         self
+    }
+
+    /// Returns the host-wide local spill capacity governor.
+    pub fn spill_governor(&self) -> &Arc<crate::spill::governor::SpillGovernor> {
+        &self.spill_governor
+    }
+
+    /// Configures a custom [`crate::spill::governor::SpillGovernor`] for this host context.
+    pub fn with_spill_governor(
+        mut self,
+        governor: Arc<crate::spill::governor::SpillGovernor>,
+    ) -> Self {
+        self.spill_governor = governor;
+        self
+    }
+
+    pub(crate) fn spill_io_pool(&self) -> Arc<crate::spill::async_writer::SpillIoPool> {
+        self.spill_io_pool
+            .get_or_init(|| {
+                let global = GlobalContext::global();
+                let process = global.extension_or_init(Self::for_host);
+                if !std::ptr::eq(self, process.as_ref()) {
+                    return process.spill_io_pool();
+                }
+                Arc::new(crate::spill::async_writer::SpillIoPool::new())
+            })
+            .clone()
     }
 
     pub fn with_runtime(runtime: Runtime) -> Self {

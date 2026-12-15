@@ -78,8 +78,16 @@ impl Drop for IoMemoryCharge {
     }
 }
 
-pub(crate) fn memory_backed(file: &std::fs::File) -> std::io::Result<bool> {
-    #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VolumeStatFs {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    pub available_inodes: Option<u64>,
+    pub memory_backed: bool,
+}
+
+pub(crate) fn statfs_file(file: &std::fs::File) -> std::io::Result<Option<VolumeStatFs>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::fd::AsRawFd;
         let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -89,15 +97,43 @@ pub(crate) fn memory_backed(file: &std::fs::File) -> std::io::Result<bool> {
         }
         // SAFETY: fstatfs succeeded and initialized the structure.
         let stat = unsafe { stat.assume_init() };
-        const TMPFS_MAGIC: i128 = 0x0102_1994; // linux/magic.h
-        const RAMFS_MAGIC: i128 = 0x8584_58f6; // linux/magic.h
-        // glibc defines `statfs.f_type` as signed while musl defines it as unsigned.
-        let magic = i128::from(stat.f_type);
-        Ok(magic == TMPFS_MAGIC || magic == RAMFS_MAGIC)
+        let block_size = u64::try_from(i128::from(stat.f_bsize).max(0)).unwrap_or(0);
+        let available_bytes = u64::try_from(u128::from(stat.f_bavail))
+            .unwrap_or(u64::MAX)
+            .saturating_mul(block_size);
+        let total_bytes = u64::try_from(u128::from(stat.f_blocks))
+            .unwrap_or(u64::MAX)
+            .saturating_mul(block_size);
+        if total_bytes == 0 {
+            return Ok(None);
+        }
+        let total_inodes = u64::try_from(u128::from(stat.f_files)).unwrap_or(u64::MAX);
+        let available_inodes =
+            (total_inodes > 0).then(|| u64::try_from(u128::from(stat.f_ffree)).unwrap_or(u64::MAX));
+        #[cfg(target_os = "linux")]
+        let memory_backed = {
+            const TMPFS_MAGIC: i128 = 0x0102_1994; // linux/magic.h
+            const RAMFS_MAGIC: i128 = 0x8584_58f6; // linux/magic.h
+            // glibc defines `statfs.f_type` as signed while musl defines it as unsigned.
+            let magic = i128::from(stat.f_type);
+            magic == TMPFS_MAGIC || magic == RAMFS_MAGIC
+        };
+        #[cfg(target_os = "macos")]
+        let memory_backed = false;
+        Ok(Some(VolumeStatFs {
+            available_bytes,
+            total_bytes,
+            available_inodes,
+            memory_backed,
+        }))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = file;
-        Ok(false)
+        Ok(None)
     }
+}
+
+pub(crate) fn memory_backed(file: &std::fs::File) -> std::io::Result<bool> {
+    Ok(statfs_file(file)?.is_some_and(|s| s.memory_backed))
 }
