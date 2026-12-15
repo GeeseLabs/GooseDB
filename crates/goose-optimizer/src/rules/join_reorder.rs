@@ -1172,6 +1172,8 @@ struct Candidate {
 
 /// Compare a flattened candidate with delayed bridge filters against single-pass
 /// opaque baselines (each delayed bridge individually, plus all together).
+/// A candidate is eligible to win only when every bridge it delays has a measured
+/// known baseline (`protected ∪ {d}`).
 fn select_bridges(
     best: Candidate,
     flat: f64,
@@ -1184,31 +1186,43 @@ fn select_bridges(
     if best.delayed.len() > 1 {
         trials.push(best.delayed.clone());
     }
-    let mut missing = false;
-    let mut winner: Option<(Candidate, f64, usize)> =
-        best.unknown.is_empty().then_some((best, flat, 0));
-    for nodes in trials {
-        let count = nodes.len();
-        let set: PlanNodes = nodes.into_iter().collect();
-        let trial = search(&set)?;
-        let known = trial.as_ref().is_some_and(|(c, _)| c.unknown.is_empty());
-        if count == 1 && !known {
-            missing = true;
-        }
-        if let Some((candidate, cost)) = trial
+    let mut known_masks: Vec<Vec<*const LogicalPlan>> = Vec::with_capacity(trials.len());
+    let mut candidates: Vec<(Vec<*const LogicalPlan>, Candidate, f64)> =
+        Vec::with_capacity(trials.len() + 1);
+    if best.unknown.is_empty() {
+        candidates.push((Vec::new(), best, flat));
+    }
+    for mut nodes in trials {
+        nodes.sort_unstable();
+        let set: PlanNodes = nodes.iter().copied().collect();
+        if let Some((candidate, cost)) = search(&set)?
             && candidate.unknown.is_empty()
-            && winner
-                .as_ref()
-                .is_none_or(|(_, price, prot)| cost < *price || (cost == *price && count > *prot))
+        {
+            known_masks.push(nodes.clone());
+            candidates.push((nodes, candidate, cost));
+        }
+    }
+    let mut winner: Option<(Candidate, f64, usize)> = None;
+    for (protected, candidate, cost) in candidates {
+        let justified = candidate.delayed.iter().all(|&d| {
+            let mut key = protected.clone();
+            key.push(d);
+            key.sort_unstable();
+            key.dedup();
+            known_masks.contains(&key)
+        });
+        if !justified {
+            continue;
+        }
+        let count = protected.len();
+        if winner
+            .as_ref()
+            .is_none_or(|(_, price, prot)| cost < *price || (cost == *price && count > *prot))
         {
             winner = Some((candidate, cost, count));
         }
     }
-    Ok(winner.and_then(|(plan, cost, protected)| {
-        // An unprotected winner with a delayed bridge requires every individual
-        // bridge baseline to have been measured.
-        (protected > 0 || !missing).then_some((plan, cost))
-    }))
+    Ok(winner.map(|(plan, cost, _)| (plan, cost)))
 }
 
 /// None records a visited, unchanged leaf. Its original tree remains available.

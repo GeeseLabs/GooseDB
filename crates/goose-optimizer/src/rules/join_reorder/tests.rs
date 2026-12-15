@@ -1916,6 +1916,37 @@ fn admission_cannot_use_a_delay_without_a_baseline() {
 }
 
 #[test]
+fn protected_trial_cannot_win_with_unmeasured_delay() {
+    let nodes = std::array::from_fn::<_, 3, _>(|_| crate::test_utils::scan("t", &["k"]));
+    let candidate = |mask: u8| Candidate {
+        plan: nodes[0].clone(),
+        guard_cost: true,
+        delayed: nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, node)| std::ptr::from_ref(node))
+            .collect(),
+        unknown: PlanNodes::new(),
+    };
+    let result = select_bridges(candidate(0b111), 100.0, |protected| {
+        let mut mask = 0u8;
+        for (i, node) in nodes.iter().enumerate() {
+            if protected.contains(&std::ptr::from_ref(node)) {
+                mask |= 1 << i;
+            }
+        }
+        Ok(match mask {
+            // Protecting bridge 0 still delays bridge 2, whose {0, 2} baseline was not measured.
+            0b001 => Some((candidate(0b100), 90.0)),
+            _ => None,
+        })
+    })
+    .unwrap();
+    assert!(result.is_none());
+}
+
+#[test]
 fn sibling_bridges_keep_both_selective_products() {
     use crate::test_utils::MockStats;
     use crate::test_utils::filter;
