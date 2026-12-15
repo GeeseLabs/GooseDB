@@ -40,6 +40,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
+use crate::engine::ProfileStart;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
@@ -371,7 +372,7 @@ pub(super) fn rank_complete_groups(
                 .is_none_or(|pool| !pool.is_bounded());
         let coordinated = spill.filter(|s| s.handles_finalization(&parts));
         let consume = |batch: RowVector| {
-            let started = Instant::now();
+            let started = ProfileStart::now();
             ctx.check_cancelled()?;
             let columns = projection
                 .iter()
@@ -385,7 +386,7 @@ pub(super) fn rank_complete_groups(
                 aggregate_metrics.add_rows_out(projected.num_rows as u64);
                 aggregate_metrics.add_batches_out(1);
             }
-            metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
+            metrics.add_wall_ns(started.elapsed_ns());
             let ingested = if parallel {
                 let mut heap = heaps.lock().pop().unwrap_or_else(make_heap);
                 let ingested = heap.ingest(&projected);
@@ -394,10 +395,7 @@ pub(super) fn rank_complete_groups(
             } else {
                 heaps.lock()[0].ingest(&projected)
             };
-            consumed_ns.fetch_add(
-                started.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            consumed_ns.fetch_add(started.elapsed_ns(), std::sync::atomic::Ordering::Relaxed);
             ingested?;
             Ok(None)
         };
@@ -411,7 +409,7 @@ pub(super) fn rank_complete_groups(
             )?;
         } else {
             let (states, reservations): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
-            let finalize = Instant::now();
+            let finalize = ProfileStart::now();
             exec.finalize_with_sink(
                 states,
                 config.num_drivers,
@@ -419,7 +417,8 @@ pub(super) fn rank_complete_groups(
                 Some(&consume),
             )?;
             aggregate_metrics.add_wall_ns(
-                (finalize.elapsed().as_nanos() as u64)
+                finalize
+                    .elapsed_ns()
                     .saturating_sub(consumed_ns.load(std::sync::atomic::Ordering::Relaxed)),
             );
             drop(reservations);

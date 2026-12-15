@@ -1849,7 +1849,7 @@ pub(crate) fn merge_topn_states(
     mut states: Vec<LocalTopNState>,
     params: FinishSortParams<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
-    let start = Instant::now();
+    let start = crate::engine::ProfileStart::now();
     let metrics = Arc::clone(params.metrics);
     let mut counters = TopNCounters::default();
     for state in &mut states {
@@ -1857,7 +1857,7 @@ pub(crate) fn merge_topn_states(
         state.release_cutoff();
     }
     let merged = merge_topn_candidates(states, &params, &mut counters);
-    counters.merge_ns = start.elapsed().as_nanos() as u64;
+    counters.merge_ns = start.elapsed_ns();
     metrics.add_wall_ns(counters.ingest_ns.saturating_add(counters.merge_ns));
     metrics.record_topn(&counters);
     match merged? {
