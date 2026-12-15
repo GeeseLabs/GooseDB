@@ -355,6 +355,12 @@ impl Tree<'_, '_> {
             )
             .unwrap();
         }
+        if m.topn.recorded() {
+            let summary = m.topn.summary();
+            for line in summary.split(", ").collect::<Vec<_>>().chunks(3) {
+                writeln!(self.out, "{prefix}    {}", line.join("   ")).unwrap();
+            }
+        }
         if m.scan_timing.recorded() {
             let summary = m.scan_timing.summary();
             for line in summary.split(", ").collect::<Vec<_>>().chunks(2) {

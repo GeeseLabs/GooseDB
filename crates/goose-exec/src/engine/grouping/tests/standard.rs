@@ -105,6 +105,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
             infallible_filters: true,
             metrics: OperatorMetrics::new_arc(),
             name: "ScanExec (t)".into(),
+            topn: None,
         }
     };
 

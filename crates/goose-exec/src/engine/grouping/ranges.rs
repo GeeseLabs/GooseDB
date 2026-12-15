@@ -133,6 +133,7 @@ pub(super) fn try_execute(
         infallible_filters,
         metrics,
         name: scan_name,
+        topn: None,
     } = source
     else {
         return Ok(None);
@@ -231,6 +232,7 @@ pub(super) fn try_execute(
             infallible_filters: *infallible_filters,
             metrics: scan_metrics.clone(),
             name: scan_name.clone(),
+            topn: None,
         };
         let owner = Ownership {
             component: domain,

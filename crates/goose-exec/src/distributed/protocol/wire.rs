@@ -1352,7 +1352,8 @@ fn read_shuffle_counters(
 /// X3MB adds scan credit leases and refunds.
 /// X3MC adds per-exchange object-store routing and two-tier shuffle segment coalescing RPCs.
 /// X3MD carries the completeness of file pruning counts in worker profiles.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MD");
+/// X3ME adds TopN work counters to profile nodes.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3ME");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

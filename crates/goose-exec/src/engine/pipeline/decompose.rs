@@ -18,9 +18,9 @@
 use std::sync::Arc;
 
 use goose_ir::JoinType;
-use goose_ir::SortExpr;
 use goose_vector::RuntimeFilter;
 
+use super::Rank;
 use super::join_build::BuiltJoin;
 use super::join_build::GraceProbeInput;
 use super::join_build::attach_built_join;
@@ -56,7 +56,7 @@ pub(super) fn decompose_for_sink<'plan>(
     plan: &'plan PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     mut runtime_filters: Vec<RuntimeFilter>,
-    rank: Option<(usize, &[SortExpr])>,
+    rank: Option<Rank<'_>>,
 ) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
     let mut plan = plan;
     let mut rev_nodes: Vec<&PhysicalPlan> = Vec::new();

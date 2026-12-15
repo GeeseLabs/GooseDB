@@ -1971,6 +1971,17 @@ pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
     w.bool(p.metrics.file_counts_incomplete);
     w.u64(p.metrics.spilled_bytes);
     w.u64(p.metrics.spill_files);
+    let topn = &p.metrics.topn;
+    for counter in [
+        topn.ingest_ns,
+        topn.merge_ns,
+        topn.comparisons,
+        topn.replacements,
+        topn.payload_copies,
+        topn.pruned_splits,
+    ] {
+        w.u64(counter);
+    }
     w.write_opt(p.metrics.output_schedule.as_deref(), |w, t| {
         w.u64(t.runs);
         w.u64(t.finish_only_runs);
@@ -2069,6 +2080,14 @@ fn decode_profile_node_body(
         file_counts_incomplete: r.bool()?,
         spilled_bytes: r.u64()?,
         spill_files: r.u64()?,
+        topn: crate::metrics::TopNCounters {
+            ingest_ns: r.u64()?,
+            merge_ns: r.u64()?,
+            comparisons: r.u64()?,
+            replacements: r.u64()?,
+            payload_copies: r.u64()?,
+            pruned_splits: r.u64()?,
+        },
         output_schedule: r.read_opt(|r| {
             Ok(Box::new(crate::metrics::OutputSchedule {
                 runs: r.u64()?,

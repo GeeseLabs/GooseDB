@@ -111,10 +111,12 @@ pub(super) fn build_driver_sink<'a>(
         PipelineSinkKind::GroupedTopK(spec) => Ok(DriverSink::GroupedTopK(
             crate::engine::grouped_topk::Candidates::new(*spec, ctx),
         )),
-        PipelineSinkKind::TopN(fetch, schema, programs, topn_metrics) => Ok(DriverSink::TopN(
-            topn_state(*fetch, schema, programs, topn_metrics, ctx),
-            Arc::clone(topn_metrics),
-        )),
+        PipelineSinkKind::TopN(fetch, schema, programs, topn_metrics, cutoff) => {
+            Ok(DriverSink::TopN(
+                topn_state(*fetch, schema, programs, topn_metrics, ctx).with_cutoff(cutoff.clone()),
+                Arc::clone(topn_metrics),
+            ))
+        }
 
         PipelineSinkKind::Sort(schema, programs, sort_metrics) => Ok(DriverSink::Sort(
             LocalSortState::with_programs(

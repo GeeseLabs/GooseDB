@@ -1958,6 +1958,19 @@ impl TableSource for ParquetTableSource {
         }
     }
 
+    fn arm_morsels_ranked(
+        &self,
+        morsels: &[IoMorsel],
+        skip: &[Option<goose_vector::SplitSkipCheck>],
+        cancelled: &dyn Fn() -> bool,
+    ) {
+        if self.object_store.is_some()
+            && crate::parquet_reader::plan_parquet_prefetch(morsels, skip, cancelled)
+        {
+            crate::parquet_reader::arm_parquet_prefetch(morsels);
+        }
+    }
+
     fn scan_tail_rows(&self, split: &IoMorsel) -> usize {
         tail_morsel(split).map_or(0, |(m, _)| m.num_rows)
     }
@@ -2276,6 +2289,41 @@ impl TableSource for ParquetTableSource {
             return None;
         }
         planned.inner.integer_bounds(output)
+    }
+
+    fn split_sort_bounds(
+        &self,
+        split: &IoMorsel,
+        output: usize,
+        reserve: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<goose_vector::SplitSortBounds> {
+        // Batch filters only remove rows, so the stored bounds still enclose the output.
+        let split = inner_morsel(split);
+        if let Some(m) = split.downcast_custom::<ParquetMorsel>() {
+            return m.sort_bounds(output, reserve);
+        }
+        let planned = split.downcast_custom::<PlannedParquetMorsel>()?;
+        if planned.alignment.is_some() || planned.arrow_cache.is_some() {
+            return None;
+        }
+        planned.inner.sort_bounds(output, reserve)
+    }
+
+    /// Retires the split's prefetch slot as consumed. An untouched ticket dropped later
+    /// would otherwise stop speculative reads for every remaining split of the scan.
+    fn release_morsel(&self, morsel: &IoMorsel) {
+        let morsel = inner_morsel(morsel);
+        let parquet = morsel.downcast_custom::<ParquetMorsel>().or_else(|| {
+            morsel
+                .downcast_custom::<PlannedParquetMorsel>()
+                .map(|planned| &planned.inner)
+        });
+        if let Some(ticket) = parquet
+            .and_then(|m| m.object_store.as_ref())
+            .and_then(|ctx| ctx.prefetch_ticket.as_ref())
+        {
+            ticket.release();
+        }
     }
 
     fn row_count_upper_bound(&self) -> Option<u64> {
@@ -2815,18 +2863,66 @@ impl LocalScanPrefetcher for ParquetLocalPrefetcher {
 }
 
 /// A planned scan shares one prefetch hub across its row-group tickets.
+fn prefetch_ticket(morsel: &IoMorsel) -> Option<&Arc<crate::prefetch::PrefetchMorselTicket>> {
+    let m = inner_morsel(morsel);
+    let parquet = m.downcast_custom::<ParquetMorsel>().or_else(|| {
+        m.downcast_custom::<PlannedParquetMorsel>()
+            .map(|planned| &planned.inner)
+    })?;
+    parquet.object_store.as_ref()?.prefetch_ticket.as_ref()
+}
+
 pub(crate) fn arm_parquet_prefetch(morsels: &[IoMorsel]) {
-    let ticket = morsels.iter().find_map(|m| {
-        let m = inner_morsel(m);
-        let parquet = m.downcast_custom::<ParquetMorsel>().or_else(|| {
-            m.downcast_custom::<PlannedParquetMorsel>()
-                .map(|planned| &planned.inner)
-        })?;
-        parquet.object_store.as_ref()?.prefetch_ticket.as_ref()
-    });
-    if let Some(ticket) = ticket {
+    if let Some(ticket) = morsels.iter().find_map(prefetch_ticket) {
         ticket.arm();
     }
+}
+
+/// Orders each hub's read-ahead by the first appearance of its row groups in `morsels`, and
+/// lets it pass over a row group while the check of its first split holds. Splits of one
+/// row group share its statistics, so one check covers them all. Returns false, with no
+/// further hub planned, once `cancelled` holds; it is polled every 256 morsels and hubs.
+pub(crate) fn plan_parquet_prefetch(
+    morsels: &[IoMorsel],
+    skip: &[Option<goose_vector::SplitSkipCheck>],
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    struct HubPlan<'a> {
+        ticket: &'a crate::prefetch::PrefetchMorselTicket,
+        order: Vec<usize>,
+        checks: HashMap<usize, goose_vector::SplitSkipCheck>,
+        seen: HashSet<usize>,
+    }
+    // Sized by the morsels given, never by a hub's full slot count.
+    let mut hubs: HashMap<usize, HubPlan<'_>> = HashMap::new();
+    for (index, morsel) in morsels.iter().enumerate() {
+        if index % 256 == 255 && cancelled() {
+            return false;
+        }
+        let Some(ticket) = prefetch_ticket(morsel) else {
+            continue;
+        };
+        let hub = hubs.entry(ticket.hub_id()).or_insert_with(|| HubPlan {
+            ticket,
+            order: Vec::new(),
+            checks: HashMap::new(),
+            seen: HashSet::new(),
+        });
+        let slot = ticket.slot_id();
+        if hub.seen.insert(slot) {
+            hub.order.push(slot);
+            if let Some(check) = skip.get(index).cloned().flatten() {
+                hub.checks.insert(slot, check);
+            }
+        }
+    }
+    for (step, hub) in hubs.into_values().enumerate() {
+        if step % 256 == 255 && cancelled() {
+            return false;
+        }
+        hub.ticket.plan_speculation(hub.order, hub.checks);
+    }
+    true
 }
 
 pub(crate) fn stream_parquet_or_hive(

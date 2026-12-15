@@ -3490,3 +3490,319 @@ fn narrow_bloom_and_prefix_page_index_skip_scan_work() {
         10
     );
 }
+
+/// Split bounds are exact footer values per row group: NULLs and NaN widen them, an
+/// all-NULL group has no values, and a byte-array bound is never a truncated prefix.
+#[test]
+fn parquet_split_sort_bounds_report_exact_row_group_values() {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::SplitSortBounds;
+    use goose_vector::Vector;
+
+    use crate::table_source::TableSource;
+
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+        Field::new("s", DataType::Utf8, true),
+    ]);
+    let rows = 32_i64;
+    let k: Vec<_> = (0..rows)
+        .map(|i| match i {
+            9 => ScalarValue::Null(DataType::Int64),
+            16..24 => ScalarValue::Null(DataType::Int64),
+            i => ScalarValue::Int64(i * 10),
+        })
+        .collect();
+    let f: Vec<_> = (0..rows)
+        .map(|i| match i {
+            3 => ScalarValue::Float64(f64::NAN),
+            i => ScalarValue::Float64(i as f64),
+        })
+        .collect();
+    // Long strings exceed any bound truncation a writer may apply.
+    let long = |i: i64| format!("{}{i:04}", "x".repeat(200));
+    let s: Vec<_> = (0..rows).map(|i| ScalarValue::Utf8(long(i))).collect();
+    let column = |data_type: &DataType, values: &[ScalarValue]| {
+        Arc::new(Vector::from_scalars(data_type, values).unwrap())
+    };
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            column(&DataType::Int64, &k),
+            column(&DataType::Float64, &f),
+            column(&DataType::Utf8, &s),
+        ],
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounds.parquet");
+    crate::write_parquet_file(&path, &schema, &[batch], 8).unwrap();
+    let table = super::ParquetTableSource::open("t", vec![path]).unwrap();
+    let (splits, _) = table.plan_morsels(Some(&[2, 0, 1]), &[], 8).unwrap();
+    assert_eq!(splits.len(), 4);
+    let bounds = |split, output| table.split_sort_bounds(split, output, &mut |_| true);
+    let ints = |lo: i64, hi: i64, nulls| SplitSortBounds {
+        values: Some((ScalarValue::Int64(lo), ScalarValue::Int64(hi))),
+        may_contain_nulls: nulls,
+    };
+    // Output 1 is `k`: group 1 holds a NULL, group 2 holds only NULLs.
+    assert_eq!(bounds(&splits[0], 1), Some(ints(0, 70, false)));
+    assert_eq!(bounds(&splits[1], 1), Some(ints(80, 150, true)));
+    assert_eq!(
+        bounds(&splits[2], 1),
+        Some(SplitSortBounds {
+            values: None,
+            may_contain_nulls: true,
+        })
+    );
+    assert_eq!(bounds(&splits[3], 1), Some(ints(240, 310, false)));
+    // Output 2 is `f`: NaN sorts above every value, so it replaces the footer maximum
+    // unless the footer proves that the group holds no NaN.
+    let floats = |split| match bounds(split, 2) {
+        Some(SplitSortBounds {
+            values: Some((ScalarValue::Float64(lo), ScalarValue::Float64(hi))),
+            may_contain_nulls: false,
+        }) => (lo, hi),
+        other => panic!("float bounds {other:?}"),
+    };
+    let (lo, hi) = floats(&splits[0]);
+    assert_eq!(lo, 0.0);
+    assert!(hi.is_nan());
+    let (lo, hi) = floats(&splits[1]);
+    assert_eq!(lo, 8.0);
+    assert!(hi == 15.0 || hi.is_nan(), "{hi}");
+    // Output 0 is `s`: either the exact stored values or no bounds.
+    for (group, split) in splits.iter().enumerate() {
+        let first = group as i64 * 8;
+        if let Some(found) = bounds(split, 0) {
+            assert_eq!(
+                found.values,
+                Some((
+                    ScalarValue::Utf8(long(first)),
+                    ScalarValue::Utf8(long(first + 7))
+                ))
+            );
+        }
+    }
+    assert_eq!(bounds(&splits[0], 3), None);
+}
+
+/// Truncated byte-array bounds yield no bounds, while unsigned, decimal and floating-point
+/// bounds keep SQL order: high-bit unsigned values sort last, signed zeros are peers, and
+/// infinities enclose every finite value.
+#[test]
+fn parquet_split_sort_bounds_reject_truncated_bounds_and_keep_sql_order() {
+    use std::sync::Arc;
+
+    use arrow_array::Decimal128Array;
+    use arrow_array::Float64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use arrow_array::UInt64Array;
+    use arrow_schema::DataType as ArrowType;
+    use arrow_schema::Field as ArrowField;
+    use arrow_schema::Schema as ArrowSchema;
+    use goose_vector::SplitSortBounds;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+
+    use crate::table_source::TableSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inexact.parquet");
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("u", ArrowType::UInt64, false),
+        ArrowField::new("d", ArrowType::Decimal128(18, 2), false),
+        ArrowField::new("f", ArrowType::Float64, false),
+        ArrowField::new("long", ArrowType::Utf8, false),
+        ArrowField::new("short", ArrowType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_statistics_truncate_length(Some(8))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        schema.clone(),
+        Some(props),
+    )
+    .unwrap();
+    let floats = [
+        vec![-0.0, 0.0, -0.0, 0.0],
+        vec![f64::NEG_INFINITY, 1.5, f64::INFINITY, -2.0],
+    ];
+    for (group, float_values) in floats.into_iter().enumerate() {
+        let base = group as u64 * 4;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![
+                    u64::MAX - base,
+                    1 << 63,
+                    base + 1,
+                    u64::MAX - 7,
+                ])),
+                Arc::new(
+                    Decimal128Array::from(vec![-12_345, 99, 0, 1_000_000 + base as i128])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+                Arc::new(Float64Array::from(float_values)),
+                Arc::new(StringArray::from(vec![
+                    format!("{}a", "z".repeat(30)),
+                    format!("{}b", "y".repeat(30)),
+                    format!("{}c", "x".repeat(30)),
+                    format!("{}d", "w".repeat(30)),
+                ])),
+                Arc::new(StringArray::from(vec!["b", "a", "d", "c"])),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let table = super::ParquetTableSource::open("t", vec![path]).unwrap();
+    let (splits, _) = table.plan_morsels(None, &[], 4).unwrap();
+    assert_eq!(splits.len(), 2);
+    let bounds = |split, output| table.split_sort_bounds(split, output, &mut |_| true);
+    let exact = |lo: ScalarValue, hi: ScalarValue| {
+        Some(SplitSortBounds {
+            values: Some((lo, hi)),
+            may_contain_nulls: false,
+        })
+    };
+    for (group, split) in splits.iter().enumerate() {
+        let base = group as u64 * 4;
+        // Unsigned order puts values with the high bit set above smaller values.
+        assert_eq!(
+            bounds(split, 0),
+            exact(
+                ScalarValue::UInt64(base + 1),
+                ScalarValue::UInt64(u64::MAX - base)
+            )
+        );
+        assert_eq!(
+            bounds(split, 1),
+            exact(
+                ScalarValue::Decimal128(-12_345, 18, 2),
+                ScalarValue::Decimal128(1_000_000 + i128::from(base), 18, 2)
+            )
+        );
+        // Truncated to eight bytes, so neither bound is a value of the column.
+        assert_eq!(bounds(split, 3), None);
+        assert_eq!(
+            bounds(split, 4),
+            exact(ScalarValue::Utf8("a".into()), ScalarValue::Utf8("d".into()))
+        );
+        // Byte-array bounds are offered for reservation before they are copied, and a
+        // refused reservation yields no bounds; fixed-width bounds copy no bytes.
+        let mut offered = Vec::new();
+        let refused = table.split_sort_bounds(split, 4, &mut |bytes| {
+            offered.push(bytes);
+            false
+        });
+        assert_eq!((refused, offered), (None, vec![2]));
+        let mut offered = Vec::new();
+        assert!(
+            table
+                .split_sort_bounds(split, 0, &mut |bytes| {
+                    offered.push(bytes);
+                    false
+                })
+                .is_some()
+        );
+        assert!(offered.is_empty());
+    }
+    let float_bounds = |split| match bounds(split, 2) {
+        Some(SplitSortBounds {
+            values: Some((ScalarValue::Float64(lo), ScalarValue::Float64(hi))),
+            may_contain_nulls: false,
+        }) => (lo, hi),
+        other => panic!("float bounds {other:?}"),
+    };
+    // Signed zeros are peers in SQL order; NaN widening applies without a NaN count.
+    let (lo, hi) = float_bounds(&splits[0]);
+    assert_eq!(lo, 0.0);
+    assert!(hi == 0.0 || hi.is_nan(), "{hi}");
+    let (lo, hi) = float_bounds(&splits[1]);
+    assert_eq!(lo, f64::NEG_INFINITY);
+    assert!(hi == f64::INFINITY || hi.is_nan(), "{hi}");
+}
+
+/// UUID bounds decode from 16 stored bytes to 36-byte text, and their reservation covers
+/// the decoded text: a reservation that refuses it yields no bounds.
+#[test]
+fn parquet_split_sort_bounds_reserve_decoded_uuid_text() {
+    use std::sync::Arc;
+
+    use goose_vector::SplitSortBounds;
+    use parquet::data_type::FixedLenByteArray;
+    use parquet::data_type::FixedLenByteArrayType;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    use crate::table_source::TableSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uuid.parquet");
+    let schema = Arc::new(
+        parse_message_type("message m { required fixed_len_byte_array(16) id (UUID); }").unwrap(),
+    );
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(&path).unwrap(),
+        schema,
+        Arc::new(WriterProperties::builder().build()),
+    )
+    .unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    let values: Vec<FixedLenByteArray> = [0x11_u8, 0x22, 0xab]
+        .iter()
+        .map(|&byte| FixedLenByteArray::from(vec![byte; 16]))
+        .collect();
+    column
+        .typed::<FixedLenByteArrayType>()
+        .write_batch(&values, None, None)
+        .unwrap();
+    column.close().unwrap();
+    group.close().unwrap();
+    writer.close().unwrap();
+
+    let table = super::ParquetTableSource::open("t", vec![path]).unwrap();
+    let (splits, _) = table.plan_morsels(None, &[], 4).unwrap();
+    assert_eq!(splits.len(), 1);
+    let mut offered = Vec::new();
+    let bounds = table.split_sort_bounds(&splits[0], 0, &mut |bytes| {
+        offered.push(bytes);
+        true
+    });
+    let text = |byte: &str| {
+        let hex = byte.repeat(16);
+        format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        )
+    };
+    assert_eq!(
+        bounds,
+        Some(SplitSortBounds {
+            values: Some((ScalarValue::Utf8(text("11")), ScalarValue::Utf8(text("ab")))),
+            may_contain_nulls: false,
+        })
+    );
+    assert_eq!(offered, vec![72]);
+    // Room for the stored bytes is not room for the decoded text.
+    let refused = table.split_sort_bounds(&splits[0], 0, &mut |bytes| bytes <= 32);
+    assert_eq!(refused, None);
+}

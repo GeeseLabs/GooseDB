@@ -606,11 +606,13 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
             scan_pass,
             morsels,
             scan_schema_override,
+            topn,
         } => run_table_source(
             tbl_src,
             morsels,
             scan_schema_override,
             scan_pass,
+            topn,
             &source_metrics,
             &steps,
             ordered,

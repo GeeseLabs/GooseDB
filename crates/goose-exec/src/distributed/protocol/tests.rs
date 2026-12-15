@@ -794,7 +794,8 @@ mod profile_tests {
             fixture.extend(8u64.to_le_bytes());
             fixture.extend([0; 10 * 8]); // counters through pruned files
             fixture.push(u8::from(incomplete));
-            fixture.extend([0; 2 * 8 + 1 + 4]); // spills, absent output schedule and zero children
+            // spills, TopN counters, absent output schedule and zero children
+            fixture.extend([0; 2 * 8 + 6 * 8 + 1 + 4]);
             assert_eq!(w.buf, fixture, "{kind:?}");
             let mut measured = node.clone();
             measured.metrics.scan_timing.cpu_samples = 1;
@@ -835,6 +836,41 @@ mod profile_tests {
             );
         }
     }
+}
+
+#[test]
+fn topn_profile_counters_survive_the_wire() {
+    use crate::metrics::TopNCounters;
+
+    let mut node = ExecutionProfileNode {
+        kind: ProfileOperatorKind::Other,
+        rf_meta: Default::default(),
+        operator: "TopNExec".into(),
+        metrics: Default::default(),
+        children: vec![],
+    };
+    node.metrics.wall_time_ns = 99;
+    node.metrics.topn = TopNCounters {
+        ingest_ns: 1,
+        merge_ns: 2,
+        comparisons: 3,
+        replacements: 4,
+        payload_copies: 5,
+        pruned_splits: u64::MAX,
+    };
+    let mut scan = node.clone();
+    scan.operator = "MorselScanExec".into();
+    scan.metrics.topn = TopNCounters::default();
+    scan.metrics.spill_files = 7;
+    node.children.push(scan);
+    let mut w = BufWriter::new();
+    encode_profile_node(&mut w, &node);
+    let read = decode_profile_node(&mut BufReader::new(&w.buf)).unwrap();
+    assert_eq!(read.metrics.topn, node.metrics.topn);
+    assert_eq!(read.metrics.wall_time_ns, 99);
+    assert_eq!(read.children[0].metrics.topn, TopNCounters::default());
+    assert_eq!(read.children[0].metrics.spill_files, 7);
+    assert!(read.metrics.topn.recorded());
 }
 
 #[test]

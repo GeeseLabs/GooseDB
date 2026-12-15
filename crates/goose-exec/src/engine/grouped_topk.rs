@@ -36,6 +36,7 @@ use super::PipelineSinkKind;
 use super::bare_column_index;
 use super::run_streaming_pipeline;
 use crate::ProfileOperatorKind;
+use crate::engine::ProfileStart;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
@@ -347,7 +348,10 @@ pub(super) fn rank_complete_groups(
         super::grouping::configure_parallel_groups(&mut exec, &source.schema(), ctx);
         let exec = Arc::new(exec);
         let spill = super::grouping::aggregate_spill_coordinator(&exec, ctx);
-        let start = Instant::now();
+        // This operator's wall time is its own work only: projecting each finished group
+        // batch, and the heap ingestion and merge `merge_topn_states` records. The scan and
+        // the aggregation keep theirs, and finalizing groups is the aggregation's work.
+        let consumed_ns = std::sync::atomic::AtomicU64::new(0);
         let pipe = run_streaming_pipeline(
             source,
             PipelineSinkKind::HashAgg(exec.clone(), spill.clone()),
@@ -368,6 +372,7 @@ pub(super) fn rank_complete_groups(
                 .is_none_or(|pool| !pool.is_bounded());
         let coordinated = spill.filter(|s| s.handles_finalization(&parts));
         let consume = |batch: RowVector| {
+            let started = ProfileStart::now();
             ctx.check_cancelled()?;
             let columns = projection
                 .iter()
@@ -381,13 +386,17 @@ pub(super) fn rank_complete_groups(
                 aggregate_metrics.add_rows_out(projected.num_rows as u64);
                 aggregate_metrics.add_batches_out(1);
             }
-            if parallel {
+            metrics.add_wall_ns(started.elapsed_ns());
+            let ingested = if parallel {
                 let mut heap = heaps.lock().pop().unwrap_or_else(make_heap);
-                heap.ingest(&projected)?;
+                let ingested = heap.ingest(&projected);
                 heaps.lock().push(heap);
+                ingested
             } else {
-                heaps.lock()[0].ingest(&projected)?;
-            }
+                heaps.lock()[0].ingest(&projected)
+            };
+            consumed_ns.fetch_add(started.elapsed_ns(), std::sync::atomic::Ordering::Relaxed);
+            ingested?;
             Ok(None)
         };
         if let Some(spill) = &coordinated {
@@ -400,12 +409,18 @@ pub(super) fn rank_complete_groups(
             )?;
         } else {
             let (states, reservations): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+            let finalize = ProfileStart::now();
             exec.finalize_with_sink(
                 states,
                 config.num_drivers,
                 config.batch_size,
                 Some(&consume),
             )?;
+            aggregate_metrics.add_wall_ns(
+                finalize
+                    .elapsed_ns()
+                    .saturating_sub(consumed_ns.load(std::sync::atomic::Ordering::Relaxed)),
+            );
             drop(reservations);
         }
         let stream = super::merge_topn_states(
@@ -424,7 +439,6 @@ pub(super) fn rank_complete_groups(
                 metrics: &metrics,
             },
         )?;
-        metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
         Ok((
             stream,
             ExecutionProfileNode {

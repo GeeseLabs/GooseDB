@@ -65,12 +65,67 @@ impl ScanTiming {
     }
 }
 
+/// Work done by a global TopN, also carried in distributed profiles.
+///
+/// Ingest time sums every driver's ingestion calls, including a switch to the spill
+/// fallback. Merge time covers combining the driver candidates and preparing any spilled
+/// merge. Both are part of the operator's wall time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TopNCounters {
+    pub ingest_ns: u64,
+    pub merge_ns: u64,
+    /// Sort-key comparisons that decide which rows are kept: one per threshold an input row is
+    /// tested against (the shared cutoff and the retained `fetch`-th row count separately), one
+    /// per comparator call while ranking a batch's survivors, one per survivor tested
+    /// against the heap root, and one per candidate tested during the cross-driver merge.
+    /// Comparisons that only maintain heap order, sort the final candidates or run inside a
+    /// spilled sort are not counted.
+    pub comparisons: u64,
+    /// Retained candidates evicted by a better row, during ingestion or the merge. A batch
+    /// whose memory charge is refused evicts none.
+    pub replacements: u64,
+    /// Input rows whose keys and output values were copied into a driver's candidate set,
+    /// including copies discarded when a later charge of the same batch is refused. The
+    /// merge moves candidates without copying them.
+    pub payload_copies: u64,
+    /// Scan splits skipped because no row in them can reach the result.
+    pub pruned_splits: u64,
+}
+
+impl TopNCounters {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.ingest_ns = self.ingest_ns.saturating_add(other.ingest_ns);
+        self.merge_ns = self.merge_ns.saturating_add(other.merge_ns);
+        self.comparisons = self.comparisons.saturating_add(other.comparisons);
+        self.replacements = self.replacements.saturating_add(other.replacements);
+        self.payload_copies = self.payload_copies.saturating_add(other.payload_copies);
+        self.pruned_splits = self.pruned_splits.saturating_add(other.pruned_splits);
+    }
+
+    pub fn recorded(&self) -> bool {
+        *self != Self::default()
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "topn_ingest_ms={:.3}, topn_merge_ms={:.3}, comparisons={}, replacements={}, payload_copies={}, topn_pruned_splits={}",
+            self.ingest_ns as f64 / 1e6,
+            self.merge_ns as f64 / 1e6,
+            self.comparisons,
+            self.replacements,
+            self.payload_copies,
+            self.pruned_splits
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct OperatorMetrics {
     pub(crate) join_id: u64,
     profile_id: std::sync::OnceLock<u64>,
     flow_op: AtomicU32,
     scan_timing: parking_lot::Mutex<ScanTiming>,
+    topn: parking_lot::Mutex<TopNCounters>,
     pub wall_time_ns: AtomicU64,
     pub rows_in: AtomicU64,
     pub rows_out: AtomicU64,
@@ -124,6 +179,10 @@ impl OperatorMetrics {
 
     pub(crate) fn record_scan_timing(&self, timing: &ScanTiming) {
         self.scan_timing.lock().merge(timing);
+    }
+
+    pub(crate) fn record_topn(&self, counters: &TopNCounters) {
+        self.topn.lock().merge(counters);
     }
 
     pub(crate) fn record_claim_ns(&self, ns: u64) {
@@ -210,6 +269,7 @@ impl OperatorMetrics {
             incomplete_local_cost: false,
             local_operator_ids: self.profile_id.get().copied().into_iter().collect(),
             scan_timing: *self.scan_timing.lock(),
+            topn: *self.topn.lock(),
             wall_time_ns: self.wall_time_ns.load(Ordering::Relaxed),
             rows_in: self.rows_in.load(Ordering::Relaxed),
             rows_out: self.rows_out.load(Ordering::Relaxed),
@@ -312,6 +372,7 @@ pub struct MetricsSnapshot {
     /// Some work contributing to this snapshot has no process-local cost identity.
     pub incomplete_local_cost: bool,
     pub scan_timing: ScanTiming,
+    pub topn: TopNCounters,
     pub wall_time_ns: u64,
     pub rows_in: u64,
     pub rows_out: u64,
@@ -353,6 +414,7 @@ impl MetricsSnapshot {
                 .merge(output);
         }
         self.scan_timing.merge(&other.scan_timing);
+        self.topn.merge(&other.topn);
         self.wall_time_ns += other.wall_time_ns;
         self.rows_in += other.rows_in;
         self.rows_out += other.rows_out;
@@ -599,6 +661,9 @@ impl ExecutionProfile {
         }
         if let Some(t) = &m.output_schedule {
             extras.push(t.to_string());
+        }
+        if m.topn.recorded() {
+            extras.push(m.topn.summary());
         }
         if m.morsels_processed > 0 {
             extras.push(format!("morsels={}", m.morsels_processed));

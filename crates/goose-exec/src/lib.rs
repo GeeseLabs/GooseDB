@@ -71,6 +71,7 @@ pub use metrics::ProfileRuntimeFilterMeta;
 pub use metrics::RemoteStageMemory;
 pub use metrics::ScanTiming;
 pub use metrics::StageExecutionSummary;
+pub use metrics::TopNCounters;
 pub use metrics::WorkerStageSample;
 pub use operators::hash_agg::HashAggMode;
 #[cfg(feature = "bench-internals")]

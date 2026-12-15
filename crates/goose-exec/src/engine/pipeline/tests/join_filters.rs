@@ -164,7 +164,7 @@ fn mixed_committed_and_worker_local_filters_keep_every_shared_row_once() {
                 let PipelineSource::Table {
                     morsels: ScanMorsels::Fixed(splits),
                     ..
-                } = build_scan_source(&spec, &mut vec![], filters, &ctx).unwrap()
+                } = build_scan_source(&spec, &mut vec![], filters, None, &ctx).unwrap()
                 else {
                     panic!("expected a fixed stage scan");
                 };

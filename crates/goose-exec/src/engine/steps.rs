@@ -75,6 +75,8 @@ pub(super) enum PipelineSource<'plan> {
         infallible_filters: bool,
         metrics: Arc<OperatorMetrics>,
         name: String,
+        /// The global TopN reading this scan, when splits can be ordered and skipped.
+        topn: Option<super::pipeline::ScanTopN>,
     },
     ExchangeStream {
         exchange_id: u64,

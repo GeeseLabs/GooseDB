@@ -574,6 +574,25 @@ pub trait MorselCursor: Send + Sync {
     ) -> exn::Result<Option<(IoMorsel, usize)>, IoError>;
 }
 
+/// Whether a consumer has ruled out every row of one split; see
+/// [`TableSource::arm_morsels_ranked`].
+pub type SplitSkipCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Conservative statistics bounds of one output column over the stored rows of a split.
+///
+/// Every stored value lies inside the bounds, which need not be attained. A floating-point
+/// upper bound is widened to NaN, which sorts above every other value, unless storage
+/// proves that the split holds no NaN. The bounds hold before any filter, so they also
+/// enclose every row a filter keeps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitSortBounds {
+    /// Inclusive enclosing range of the non-NULL values in SQL order. `None` when the split
+    /// holds no non-NULL value.
+    pub values: Option<(goose_ir::ScalarValue, goose_ir::ScalarValue)>,
+    /// The split may hold NULLs.
+    pub may_contain_nulls: bool,
+}
+
 pub enum ScanMorsels {
     Fixed(Vec<IoMorsel>),
     Deferred(Box<dyn MorselCursor>),
@@ -669,6 +688,22 @@ pub trait TableSource: Send + Sync {
     /// Implement only for replayable, immutable input. Local grouping validates the observed
     /// keys and replays the ordinary scan if a certificate is contradicted.
     fn replayable_integer_bounds(&self, _morsel: &IoMorsel, _output: usize) -> Option<(i64, i64)> {
+        None
+    }
+
+    /// Conservative bounds of one output column of `split` from resident storage statistics,
+    /// without any read. Return `None` when a bound is missing, truncated or stored in an
+    /// order other than SQL order. Variable-width bounds must be stored exactly; fixed-width
+    /// bounds only need to enclose every stored value.
+    ///
+    /// Before copying variable-width bound values, the source passes their byte size to
+    /// `reserve` and returns `None` if it refuses.
+    fn split_sort_bounds(
+        &self,
+        _split: &IoMorsel,
+        _output: usize,
+        _reserve: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<SplitSortBounds> {
         None
     }
 
@@ -929,6 +964,19 @@ pub trait TableSource: Send + Sync {
 
     /// Start lookahead for the retained splits after worker ownership is known.
     fn arm_morsels(&self, _morsels: &[IoMorsel]) {}
+
+    /// [`Self::arm_morsels`] for splits listed in the order they should be read. While
+    /// `skip[i]` returns true, no row of `morsels[i]` is wanted, so read-ahead may pass over
+    /// it. Checks only ever turn from false to true. Planning memory follows `morsels`, and
+    /// planning stops, leaving lookahead unarmed, once `cancelled` holds.
+    fn arm_morsels_ranked(
+        &self,
+        morsels: &[IoMorsel],
+        _skip: &[Option<SplitSkipCheck>],
+        _cancelled: &dyn Fn() -> bool,
+    ) {
+        self.arm_morsels(morsels);
+    }
 
     /// Optional hint allowing the source to release prefetched data associated with a morsel
     /// (for example when a query hits `LIMIT` early or is cancelled).

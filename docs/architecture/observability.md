@@ -22,6 +22,8 @@ Execution counts appear even when the planned count is unavailable. If a skipped
 
 In structured profiles and query history, `file_counts_incomplete=true` means `pruned_files` is a lower bound. The query total carries this flag if any scan reports incomplete counts.
 
+A global TopN node carries a `topn` object in structured profiles and query history with its ingest and merge time (`ingest_ns`, `merge_ns`), key comparisons, replacements, payload copies and pruned scan splits. Nodes without TopN work omit it, and profiles recorded before it existed read as having none.
+
 ## Measured cost per node
 
 A local capture records exclusive thread CPU time and waits for each physical operator instance. The renderer sums the instances behind each plan node. It divides CPU time by input rows, or by output rows for sources.

@@ -60,6 +60,7 @@ pub(super) enum DriverSourcePlan<'plan> {
         morsels: ScanMorsels,
         scan_schema_override: Option<Arc<Schema>>,
         scan_pass: Option<goose_vector::ScanPass>,
+        topn: Option<super::ScanTopN>,
     },
     ExchangeStream {
         stream: Arc<dyn ExchangeBatchStream>,
@@ -114,6 +115,7 @@ pub(super) fn prepare_driver_source<'plan>(
             infallible_filters: _,
             metrics,
             name,
+            topn,
         } => {
             let prof = ExecutionProfileNode {
                 kind: Kind::Scan {
@@ -130,6 +132,7 @@ pub(super) fn prepare_driver_source<'plan>(
                     morsels,
                     scan_schema_override: Some(output_schema),
                     scan_pass,
+                    topn,
                 },
                 metrics,
                 None,
