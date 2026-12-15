@@ -21,7 +21,8 @@ pub struct ThreadCpuClock(i32);
 
 impl GlobalContext {
     pub fn executor_thread_clock(&self) -> Option<ThreadCpuClock> {
-        if matches!(self.host, HostMode::Hermetic) {
+        // A thread CPU clock reads the host, which a simulation never does.
+        if matches!(self.host, HostMode::Hermetic) || self.simulation().is_some() {
             return None;
         }
         thread_local! { static CLOCK: Option<ThreadCpuClock> = ThreadCpuClock::current(); }

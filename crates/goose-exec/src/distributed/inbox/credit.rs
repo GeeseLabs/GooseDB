@@ -528,7 +528,7 @@ mod tests {
             .capacity_wait
             .as_mut()
             .unwrap()
-            .deadline = fastant::Instant::now();
+            .deadline_ns = goose_ir::GlobalContext::current().monotonic_ns();
         inbox.cv.notify_all();
         let error = push(3).unwrap_err();
         assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);

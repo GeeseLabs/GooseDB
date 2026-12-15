@@ -1296,3 +1296,660 @@ fn large_filter_keys_share_one_bloom_across_concurrent_drivers() {
         .collect();
     assert_eq!(decoded, expected);
 }
+
+/// Takes at most one batch from `stream` every simulated millisecond until it ends,
+/// with `poll_batch`, which never waits on the host.
+fn consume_every_ms(
+    runtime: &goose_ir::runtime::SimRuntime,
+    stream: Arc<dyn crate::ExchangeBatchStream>,
+    rows: Arc<Mutex<Vec<Vec<ScalarValue>>>>,
+) {
+    use goose_ir::runtime::EventKind;
+    use goose_ir::runtime::SimEvent;
+    match stream.poll_batch() {
+        Ok(std::task::Poll::Ready(None)) | Err(_) => return,
+        Ok(std::task::Poll::Ready(Some(batch))) => {
+            let batch = batch.compact();
+            rows.lock()
+                .extend((0..batch.num_rows).map(|i| batch.get_row(i)));
+        }
+        Ok(std::task::Poll::Pending) => {}
+    }
+    runtime.schedule_after(
+        1_000_000,
+        SimEvent::new(EventKind::Workload, "consumer", 0),
+        move |runtime| consume_every_ms(runtime, stream, rows),
+    );
+}
+
+/// A simulated stage writing into a real worker inbox through a one-byte credit
+/// window, consumed by `consume_every_ms`.
+struct InboxStage {
+    runtime: Arc<goose_ir::runtime::SimRuntime>,
+    inbox: Arc<super::super::inbox::WorkerInbox>,
+    rows: Arc<Mutex<Vec<Vec<ScalarValue>>>>,
+    /// Drivers inside inbox admission. While a simulated driver runs, every other one
+    /// counted here is suspended waiting for credit.
+    admitting: Arc<AtomicUsize>,
+}
+
+const INBOX_JOB: u64 = 1;
+const INBOX_EXCHANGE: u64 = 7;
+
+impl InboxStage {
+    /// Opens the exchange and schedules the consumer's first poll one millisecond in.
+    fn open(runtime: &Arc<goose_ir::runtime::SimRuntime>) -> Self {
+        let inbox = Arc::new(super::super::inbox::WorkerInbox::default());
+        inbox.open(INBOX_JOB);
+        // A one-byte window admits a single chunk until the consumer takes it.
+        inbox
+            .open_stream_exchange(INBOX_JOB, INBOX_EXCHANGE, 1, 1)
+            .unwrap();
+        let stream = inbox
+            .open_stream(
+                INBOX_JOB,
+                INBOX_EXCHANGE,
+                None,
+                false,
+                MemoryPool::unbounded(),
+            )
+            .unwrap();
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let consumer = rows.clone();
+        runtime.schedule_after(
+            1_000_000,
+            goose_ir::runtime::SimEvent::new(goose_ir::runtime::EventKind::Workload, "consumer", 0),
+            move |runtime| consume_every_ms(runtime, stream, consumer),
+        );
+        Self {
+            runtime: runtime.clone(),
+            inbox,
+            rows,
+            admitting: Arc::default(),
+        }
+    }
+
+    /// Runs `plan` as a local streaming stage into the inbox, finishes the producer and
+    /// lets the consumer drain the exchange.
+    fn run(
+        &self,
+        plan: &crate::PhysicalPlan,
+        ctx: &crate::ExecutionContext<'_>,
+    ) -> Result<(crate::ExecutionProfileNode, Vec<BucketStat>), DistributedError> {
+        let mut ex = OutgoingExchange::for_targets(
+            INBOX_EXCHANGE,
+            Partitioning::Single,
+            vec!["local".into()],
+            1,
+            None,
+            crate::ShuffleWireCompression::Always,
+        );
+        ex.local_target_idx = Some(0);
+        let staged = with_streaming_shuffle(
+            &ex,
+            INBOX_JOB,
+            &AtomicBool::new(false),
+            |bucket, batch| {
+                self.admitting.fetch_add(1, Ordering::AcqRel);
+                let pushed = self.inbox.push_local(
+                    INBOX_JOB,
+                    INBOX_EXCHANGE,
+                    bucket,
+                    vec![batch],
+                    usize::MAX,
+                );
+                self.admitting.fetch_sub(1, Ordering::AcqRel);
+                pushed
+            },
+            |s| crate::engine::execute_streaming_stage(plan, ctx, s),
+        );
+        if staged.is_ok() {
+            self.inbox
+                .finish_stream_producer(INBOX_JOB, INBOX_EXCHANGE, 0)
+                .unwrap();
+            self.runtime.run_until_idle().unwrap();
+        }
+        staged
+    }
+
+    fn rows(&self) -> Vec<Vec<ScalarValue>> {
+        self.rows.lock().clone()
+    }
+}
+
+/// Runs `test` on its own thread inside a fresh simulation. A regression that waits on
+/// a host condition variable only the simulated consumer could signal never returns;
+/// the watchdog reports it as a failure instead of hanging the suite.
+fn simulated_with_watchdog<T: Send + 'static>(
+    seed: u64,
+    test: impl FnOnce(&Arc<goose_ir::runtime::SimRuntime>) -> T + Send + 'static,
+) -> T {
+    simulated_with_config(goose_ir::runtime::SimConfig::new(seed), test)
+}
+
+/// [`simulated_with_watchdog`] with a runtime built from `config`, such as one that
+/// injects faults or limits its event budget.
+fn simulated_with_config<T: Send + 'static>(
+    config: goose_ir::runtime::SimConfig,
+    test: impl FnOnce(&Arc<goose_ir::runtime::SimRuntime>) -> T + Send + 'static,
+) -> T {
+    let (done, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = goose_ir::runtime::SimRuntime::new(config);
+        let context = goose_ir::GlobalContext::isolated()
+            .simulation(runtime.clone())
+            .parallelism(2)
+            .build();
+        let _entered = context.enter();
+        let _deadline = goose_vector::QueryDeadline::after_ms(Some(60_000)).enter();
+        let _ = done.send(test(&runtime));
+    });
+    outcome
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the simulated stage waited on the host or panicked")
+}
+
+#[test]
+fn a_simulated_blocking_sort_releases_each_frame_on_the_virtual_consumer() {
+    use goose_ir::SortExpr;
+    use goose_ir::col;
+
+    use crate::ExecutionConfig;
+    use crate::ExecutionContext;
+    use crate::PhysicalPlan;
+
+    const ROWS: i32 = 24;
+    let (admitted, batches, rows, now, failure) = simulated_with_watchdog(31, |runtime| {
+        let stage = InboxStage::open(runtime);
+        let schema = Schema::new(vec![Field::new("x", DataType::Int32, false)]);
+        // A blocking root: the sort emits its ordered result in two-row batches.
+        let plan = PhysicalPlan::Sort {
+            input: Box::new(PhysicalPlan::Values {
+                schema,
+                rows: (0..ROWS)
+                    .rev()
+                    .map(|v| vec![ScalarValue::Int32(v)])
+                    .collect(),
+            }),
+            exprs: vec![SortExpr::new(col("x"), true, false)],
+        };
+        let cfg = ExecutionConfig::default().with_batch_size(2);
+        let catalog = Default::default();
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let (profile, _) = stage.run(&plan, &ctx).unwrap();
+        let schedule = profile
+            .metrics
+            .output_schedule
+            .expect("blocking-root output");
+        (
+            schedule.admitted,
+            schedule.batches,
+            stage.rows(),
+            runtime.now_ns(),
+            runtime.failure(),
+        )
+    });
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(admitted, 1);
+    assert!(batches > 1, "{batches}");
+    assert_eq!(
+        rows,
+        (0..ROWS)
+            .map(|v| vec![ScalarValue::Int32(v)])
+            .collect::<Vec<_>>()
+    );
+    // The first frame is admitted at once; each later one waits for the consumer's next
+    // millisecond.
+    assert!(now >= (batches - 1) * 1_000_000, "{now}");
+}
+
+/// Reads two nullable `Int32` columns, so outer-join rows compare without the null's type.
+fn int32_pairs(rows: &[Vec<ScalarValue>]) -> Vec<(Option<i32>, Option<i32>)> {
+    let value = |v: &ScalarValue| match v {
+        ScalarValue::Int32(v) => Some(*v),
+        v if v.is_null() => None,
+        v => panic!("unexpected value {v:?}"),
+    };
+    let mut pairs: Vec<_> = rows
+        .iter()
+        .map(|row| (value(&row[0]), value(&row[1])))
+        .collect();
+    pairs.sort_unstable();
+    pairs
+}
+
+#[test]
+fn simulated_unmatched_build_rows_suspend_on_the_virtual_consumer() {
+    use goose_ir::JoinType;
+    use goose_ir::col;
+
+    use crate::ExecutionConfig;
+    use crate::ExecutionContext;
+    use crate::PhysicalPlan;
+
+    const BUILD: i32 = 24;
+    const BATCH: usize = 2;
+    // Probe keys 0 and 1 match; -1 has no build row and survives only a FULL join.
+    const PROBE: [i32; 3] = [-1, 0, 1];
+    const UNMATCHED_BATCHES: u64 = (BUILD as u64 - 2).div_ceil(BATCH as u64);
+    for (seed, join_type) in [(37, JoinType::Right), (41, JoinType::Full)] {
+        let (rows, now, failure) = simulated_with_watchdog(seed, move |runtime| {
+            let stage = InboxStage::open(runtime);
+            let side = |name: &str, keys: Vec<i32>| PhysicalPlan::Values {
+                schema: Schema::new(vec![Field::new(name, DataType::Int32, false)]),
+                rows: keys
+                    .into_iter()
+                    .map(|k| vec![ScalarValue::Int32(k)])
+                    .collect(),
+            };
+            // Every build row past the probe keys reaches the exchange only after the
+            // probe drivers returned, in two-row batches.
+            let plan = PhysicalPlan::HashJoin {
+                build_side: crate::planner::BuildSide::Right,
+                left: Box::new(side("p", PROBE.to_vec())),
+                right: Box::new(side("b", (0..BUILD).collect())),
+                join_type,
+                on: vec![(col("p"), col("b"))],
+                null_equals_null: vec![],
+                filter: None,
+                schema: Schema::new(vec![
+                    Field::new("p", DataType::Int32, true),
+                    Field::new("b", DataType::Int32, true),
+                ]),
+                output_projection: None,
+            };
+            let cfg = ExecutionConfig::default().with_batch_size(BATCH);
+            let catalog = Default::default();
+            let ctx = ExecutionContext::local(&cfg, &catalog);
+            stage.run(&plan, &ctx).unwrap();
+            (stage.rows(), runtime.now_ns(), runtime.failure())
+        });
+        assert!(failure.is_none(), "{join_type:?}: {failure:?}");
+        let mut expected: Vec<_> = (0..BUILD)
+            .map(|k| ((k < 2).then_some(k), Some(k)))
+            .collect();
+        if join_type == JoinType::Full {
+            expected.push((Some(-1), None));
+        }
+        expected.sort_unstable();
+        assert_eq!(int32_pairs(&rows), expected, "{join_type:?}");
+        // Each unmatched batch after the first waits for the consumer's next millisecond.
+        assert!(
+            now >= (UNMATCHED_BATCHES - 1) * 1_000_000,
+            "{join_type:?}: {now}"
+        );
+    }
+}
+
+#[test]
+fn a_simulated_streaming_partial_releases_its_final_flush_on_the_virtual_consumer() {
+    use goose_ir::col;
+    use goose_ir::count_star;
+
+    use crate::ExecutionConfig;
+    use crate::ExecutionContext;
+    use crate::HashAggMode;
+    use crate::PhysicalPlan;
+
+    const GROUPS: i32 = 24;
+    let (operator, batches, rows, now, failure) = simulated_with_watchdog(43, |runtime| {
+        let stage = InboxStage::open(runtime);
+        let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
+        // Every key arrives twice; an unbounded pool keeps all groups until the final
+        // flush, which emits them in two-row batches after the drivers returned.
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Values {
+                schema: schema.clone(),
+                rows: (0..2 * GROUPS)
+                    .map(|v| vec![ScalarValue::Int32(v % GROUPS)])
+                    .collect(),
+            }),
+            group_exprs: vec![col("k")],
+            aggr_exprs: vec![count_star().alias("cnt")],
+            default_groups: vec![],
+            default_key_positions: vec![],
+            mode: HashAggMode::Partial,
+            schema: Schema::new(vec![
+                schema.field(0).clone(),
+                Field::new("cnt", DataType::Int64, false),
+            ]),
+        };
+        let cfg = ExecutionConfig::default().with_batch_size(2);
+        let catalog = Default::default();
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let (profile, _) = stage.run(&plan, &ctx).unwrap();
+        (
+            profile.operator,
+            profile.metrics.batches_out,
+            stage.rows(),
+            runtime.now_ns(),
+            runtime.failure(),
+        )
+    });
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(operator.contains("StreamingPartial"), "{operator}");
+    assert!(batches > 1, "{batches}");
+    // Drivers may each hold part of a group; the partial counts add up per key.
+    let mut counts = vec![0i64; GROUPS as usize];
+    for row in &rows {
+        let [ScalarValue::Int32(key), ScalarValue::Int64(count)] = row[..] else {
+            panic!("unexpected aggregate output {row:?}")
+        };
+        counts[key as usize] += count;
+    }
+    assert!(counts.iter().all(|&c| c == 2), "{counts:?}");
+    // Each flushed batch after the first waits for the consumer's next millisecond.
+    assert!(now >= (batches - 1) * 1_000_000, "{now}");
+}
+
+const SPLIT_BATCHES: usize = 256;
+const SPLIT_ROWS: usize = 2;
+
+/// One of the two splits of [`SplitSource`].
+#[derive(Debug)]
+struct Split {
+    failing: bool,
+}
+
+impl goose_vector::CustomMorsel for Split {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn estimated_rows(&self) -> usize {
+        SPLIT_BATCHES * SPLIT_ROWS
+    }
+}
+
+/// Emits two-row batches. The failing split emits one, then fails with a storage
+/// error the first time it runs while its sibling waits in inbox admission.
+struct SplitCursor {
+    schema: Arc<Schema>,
+    failing: bool,
+    emitted: usize,
+    admitting: Arc<AtomicUsize>,
+}
+
+impl goose_vector::MorselBatchCursor for SplitCursor {
+    fn poll_next_batch(&mut self) -> exn::Result<goose_vector::MorselPoll, goose_vector::IoError> {
+        if self.failing && self.emitted != 0 && self.admitting.load(Ordering::Acquire) != 0 {
+            exn::bail!(goose_vector::IoError::data_corruption(
+                "storage failed while a sibling waited for credit"
+            ));
+        }
+        if self.emitted == SPLIT_BATCHES {
+            return Ok(goose_vector::MorselPoll::Done);
+        }
+        self.emitted += 1;
+        let value = ScalarValue::Int32(self.emitted as i32);
+        let column = Vector::from_scalars(&DataType::Int32, &vec![value; SPLIT_ROWS]).unwrap();
+        Ok(goose_vector::MorselPoll::Batch(
+            RowVector::new(self.schema.clone(), vec![Arc::new(column)]).unwrap(),
+        ))
+    }
+}
+
+/// A table of two splits for two scan drivers; one of them fails mid-scan.
+struct SplitSource {
+    schema: Schema,
+    admitting: Arc<AtomicUsize>,
+}
+
+impl goose_vector::TableSource for SplitSource {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn name(&self) -> &str {
+        "split"
+    }
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        Some(4096)
+    }
+    fn plan_morsels(
+        &self,
+        _projection: Option<&[usize]>,
+        _filters: &[goose_ir::Expr],
+        _morsel_size: usize,
+    ) -> exn::Result<
+        (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
+        goose_vector::IoError,
+    > {
+        let morsels = [false, true]
+            .map(|failing| goose_vector::IoMorsel::custom(Split { failing }))
+            .to_vec();
+        Ok((morsels, goose_vector::ScanPlanStats::default()))
+    }
+    fn open_morsel_cursor(
+        &self,
+        morsel: &goose_vector::IoMorsel,
+        _batch_size: usize,
+        _max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, goose_vector::IoError> {
+        let split = morsel.downcast_custom::<Split>().expect("a split");
+        Ok(Some(Box::new(SplitCursor {
+            schema: Arc::new(self.schema.clone()),
+            failing: split.failing,
+            emitted: 0,
+            admitting: self.admitting.clone(),
+        })))
+    }
+    fn read_morsel(
+        &self,
+        _morsel: &goose_vector::IoMorsel,
+        _batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
+        unreachable!("the scan uses open_morsel_cursor")
+    }
+}
+
+#[test]
+fn a_storage_error_survives_the_retirement_of_a_sibling_waiting_for_credit() {
+    use goose_ir::TableScanSpec;
+    use goose_vector::TableSource;
+
+    use crate::ExecutionConfig;
+    use crate::ExecutionContext;
+    use crate::PhysicalPlan;
+
+    for seed in [47, 53, 59] {
+        let (error, failure) = simulated_with_watchdog(seed, |runtime| {
+            let stage = InboxStage::open(runtime);
+            let schema = Schema::new(vec![Field::new("v", DataType::Int32, false)]);
+            let source = Arc::new(SplitSource {
+                schema: schema.clone(),
+                admitting: stage.admitting.clone(),
+            });
+            let catalog = std::collections::HashMap::from([(
+                "split".to_owned(),
+                source as Arc<dyn TableSource>,
+            )]);
+            let plan = PhysicalPlan::Scan {
+                spec: TableScanSpec::new("split", schema),
+            };
+            let cfg = ExecutionConfig::default()
+                .with_num_drivers(2)
+                .with_batch_size(SPLIT_ROWS);
+            let ctx = ExecutionContext::local(&cfg, &catalog);
+            // The scope retires the waiting sibling, whose admission then stops.
+            let error = stage
+                .run(&plan, &ctx)
+                .expect_err("the failing split fails the stage");
+            (error, runtime.failure())
+        });
+        assert!(failure.is_none(), "seed {seed}: {failure:?}");
+        assert_eq!(
+            error.code,
+            goose_ir::ErrorCode::DataCorruption,
+            "seed {seed}: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("storage failed"),
+            "seed {seed}: {}",
+            error.message
+        );
+    }
+}
+
+/// A batch of `rows` consecutive `Int64` values from `start` in its own allocation.
+fn int64_batch(start: i64, rows: usize) -> RowVector {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let values: Vec<_> = (start..).take(rows).map(ScalarValue::Int64).collect();
+    let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+    RowVector::new(schema, vec![Arc::new(column)]).unwrap()
+}
+
+#[test]
+fn an_event_budget_exhausted_inside_inbox_admission_leaves_no_ledger_charge() {
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+
+    use goose_ir::runtime::FailureKind;
+    use goose_ir::runtime::FaultPoint;
+    use goose_ir::runtime::SimConfig;
+    use goose_ir::runtime::SimFailure;
+
+    let pool = MemoryPool::new(1 << 20);
+    let inbox = Arc::new(super::super::inbox::WorkerInbox::with_pool(pool.clone()));
+    inbox.open(INBOX_JOB);
+    let batch = int64_batch(0, 64);
+    // A chunk queued before the simulation holds the slab the next admission shares.
+    inbox
+        .push_local(
+            INBOX_JOB,
+            INBOX_EXCHANGE,
+            0,
+            vec![batch.slice(0, 32)],
+            usize::MAX,
+        )
+        .unwrap();
+    let queued = (
+        inbox.tracked_bytes(),
+        inbox.tracked_allocations_len(),
+        pool.reserved_bytes(),
+    );
+    assert!(queued.0 > 0 && queued.1 > 0, "{queued:?}");
+    // Every reservation fires a fault, and recording it exhausts the event budget, so
+    // the physical reservation of the next chunk unwinds out of admission.
+    let config = SimConfig::new(61)
+        .fault(FaultPoint::MemoryReserve, 1_000_000)
+        .max_events(0);
+    let (kind, unwound, cleared) = simulated_with_config(config, {
+        let (inbox, pool) = (inbox.clone(), pool.clone());
+        move |_| {
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                inbox.push_local(
+                    INBOX_JOB,
+                    INBOX_EXCHANGE,
+                    0,
+                    vec![batch.slice(32, 32)],
+                    usize::MAX,
+                )
+            }))
+            .expect_err("an exhausted event budget unwinds");
+            let kind = payload
+                .downcast::<SimFailure>()
+                .expect("a simulation failure")
+                .kind;
+            let unwound = (
+                inbox.tracked_bytes(),
+                inbox.tracked_allocations_len(),
+                pool.reserved_bytes(),
+            );
+            inbox.clear(INBOX_JOB).unwrap();
+            let cleared = (
+                inbox.tracked_bytes(),
+                inbox.tracked_allocations_len(),
+                pool.reserved_bytes(),
+            );
+            (kind, unwound, cleared)
+        }
+    });
+    assert_eq!(kind, FailureKind::Livelock);
+    // The unwound admission left exactly the queued chunk's charge behind.
+    assert_eq!(unwound, queued);
+    assert_eq!(cleared, (0, 0, 0));
+}
+
+#[test]
+fn a_simulated_credit_wait_outside_a_continuation_fails_instead_of_waiting_on_the_host() {
+    let error = simulated_with_watchdog(67, |_| {
+        let inbox = super::super::inbox::WorkerInbox::default();
+        inbox.open(INBOX_JOB);
+        inbox
+            .open_stream_exchange(INBOX_JOB, INBOX_EXCHANGE, 1, 1)
+            .unwrap();
+        let push = |start| {
+            inbox.push_local(
+                INBOX_JOB,
+                INBOX_EXCHANGE,
+                0,
+                vec![int64_batch(start, 8)],
+                usize::MAX,
+            )
+        };
+        push(0).unwrap();
+        // The window is full and no continuation can suspend: only the simulated
+        // consumer could return credit, and it never runs while this thread waits.
+        push(8).unwrap_err()
+    });
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::Internal,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("outside a cooperative continuation"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_simulated_capacity_wait_times_out_on_the_virtual_clock() {
+    let timeout = crate::distributed::transport::FRAME_TIMEOUT.as_nanos() as u64;
+    let (error, waited, failure) = simulated_with_watchdog(71, |runtime| {
+        // Room for one 8 KiB chunk, and an unlimited window: the second chunk waits for
+        // backing memory that no consumer ever returns.
+        let pool = MemoryPool::new(12 << 10);
+        let inbox = super::super::inbox::WorkerInbox::with_pool(pool);
+        inbox.open(INBOX_JOB);
+        inbox
+            .open_stream_exchange(INBOX_JOB, INBOX_EXCHANGE, 1, usize::MAX)
+            .unwrap();
+        let started = runtime.now_ns();
+        let error = crate::pool::credit::cooperative(|| {
+            for start in [0, 1024] {
+                inbox
+                    .push_local(
+                        INBOX_JOB,
+                        INBOX_EXCHANGE,
+                        0,
+                        vec![int64_batch(start, 1024)],
+                        usize::MAX,
+                    )
+                    .map_err(ExecError::from)?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        (
+            (error.code, error.message.clone()),
+            runtime.now_ns() - started,
+            runtime.failure(),
+        )
+    });
+    assert!(failure.is_none(), "{failure:?}");
+    let (code, message) = error;
+    assert_eq!(code, goose_ir::ErrorCode::MemoryLimitExceeded, "{message}");
+    assert!(message.contains("No additional capacity"), "{message}");
+    // The scheduler wakes the blocked driver at the frame timeout, well before the
+    // query deadline.
+    assert!(
+        (timeout..timeout + 1_000_000_000).contains(&waited),
+        "{waited}"
+    );
+}

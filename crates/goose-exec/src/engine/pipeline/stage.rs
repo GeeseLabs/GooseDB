@@ -23,6 +23,7 @@ use parking_lot::Mutex;
 
 use super::PipelineSinkKind;
 use super::driver_source::DriverSourcePlan;
+use super::driver_source::emit_after_drivers;
 use super::driver_source::emit_unmatched_right_rows;
 use super::driver_source::prepare_driver_source;
 use super::driver_source::run_exchange_stream_source;
@@ -464,16 +465,24 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                     Ok(true)
                 },
             )?;
-            let mut scratches: Vec<_> = steps.iter().map(|_| JoinProbeScratch::default()).collect();
-            for part in retry.into_inner() {
-                if pipeline_limit_exhausted(&steps) {
-                    break;
-                }
-                // A parallel partition can give back its readers only before emitting its first
-                // row.
-                source.push_partition(part, &grace_ctx, false, &mut |batch| {
-                    ctx.check_cancelled()?;
-                    apply_steps_and_feed(batch, &steps, &mut scratches, &mut sinks[0], ctx)
+            let retry = retry.into_inner();
+            if !retry.is_empty() {
+                let sink = &mut sinks[0];
+                emit_after_drivers(&sink_kind, || {
+                    let mut scratches: Vec<_> =
+                        steps.iter().map(|_| JoinProbeScratch::default()).collect();
+                    for part in retry {
+                        if pipeline_limit_exhausted(&steps) {
+                            break;
+                        }
+                        // A parallel partition can give back its readers only before emitting
+                        // its first row.
+                        source.push_partition(part, &grace_ctx, false, &mut |batch| {
+                            ctx.check_cancelled()?;
+                            apply_steps_and_feed(batch, &steps, &mut scratches, sink, ctx)
+                        })?;
+                    }
+                    Ok(())
                 })?;
             }
             sinks

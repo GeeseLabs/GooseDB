@@ -573,6 +573,7 @@ impl WorkerInbox {
                 limit
             };
             let mut stalled = false;
+            let mut capacity_deadline = None;
             // Legacy wire pushes can retry via backpressure. A mux reader already
             // owns its frame and must be able to publish behind a pending slot.
             if queue.pending_writes != 0 && wire && remote.is_none() {
@@ -590,12 +591,12 @@ impl WorkerInbox {
                 match admission {
                     Ok(added) => {
                         drop(accounts);
-                        queue.capacity_wait = None;
-                        if let Some(c) = remote.as_mut() {
-                            c.ingress.take();
-                        }
+                        // The adopted ingress bytes now belong to the ledger.
+                        let ingress = remote.as_mut().and_then(|c| c.ingress.take());
+                        // The queued charge owns the admission from here on: dropping it,
+                        // even while unwinding, returns the bytes and the window credit.
                         ex.hot_bytes.fetch_add(added, Ordering::Relaxed);
-                        queue.entries.push_back(Entry::Hot(Arc::new(HotCharge {
+                        let hot = Arc::new(HotCharge {
                             chunk,
                             ledger: ledger.clone(),
                             credit: added,
@@ -603,7 +604,10 @@ impl WorkerInbox {
                             wake_credit: self.cv.clone(),
                             profile: peer,
                             _remote: if streaming { remote.take() } else { None },
-                        })));
+                        });
+                        drop(ingress);
+                        queue.capacity_wait = None;
+                        queue.entries.push_back(Entry::Hot(hot));
                         ex.available(Some(bucket_id));
                         self.cv.notify_all();
                         return Ok(true);
@@ -615,7 +619,10 @@ impl WorkerInbox {
                                 .pool
                                 .as_ref()
                                 .map_or(logical, |pool| logical.min(pool.available_bytes()));
-                            stalled = queue.stalled(available, fastant::Instant::now());
+                            let now_ns = goose_ir::GlobalContext::current().monotonic_ns();
+                            let deadline_ns = queue.capacity_deadline(available, now_ns);
+                            stalled = now_ns >= deadline_ns;
+                            capacity_deadline = Some(deadline_ns);
                         }
                         Some(refusal)
                     }
@@ -692,10 +699,23 @@ impl WorkerInbox {
                 return Ok(false);
             }
             drop(inner);
-            let ticket = crate::pool::DriverTicket::new(&self.cv.drivers, observed);
+            let mut ticket = crate::pool::DriverTicket::new(&self.cv.drivers, observed);
+            if let Some(deadline_ns) = capacity_deadline {
+                // A simulated scheduler wakes the driver when the frame times out.
+                ticket = ticket.until_ns(deadline_ns);
+            }
             let resumed = match crate::pool::credit::wait_for_credit(Some(ticket)) {
                 crate::pool::credit::CreditWait::Resumed => true,
-                crate::pool::credit::CreditWait::Blocking => false,
+                crate::pool::credit::CreditWait::Blocking => {
+                    // Only a suspended continuation lets the simulated consumer run.
+                    // A host wait here would hold the only thread forever.
+                    if crate::pool::simulation_active() {
+                        return Err(DistributedError::internal(
+                            "Shuffle credit wait outside a cooperative continuation under simulation",
+                        ));
+                    }
+                    false
+                }
                 crate::pool::credit::CreditWait::Stopped => {
                     return Err(DistributedError::cancelled("Shuffle driver stopped"));
                 }
@@ -925,12 +945,12 @@ impl WorkerInbox {
     }
 
     #[cfg(test)]
-    fn tracked_bytes(&self) -> usize {
+    pub(in crate::distributed) fn tracked_bytes(&self) -> usize {
         self.inner.lock().ledger.lock().bytes
     }
 
     #[cfg(test)]
-    fn tracked_allocations_len(&self) -> usize {
+    pub(in crate::distributed) fn tracked_allocations_len(&self) -> usize {
         self.inner.lock().ledger.lock().allocations.len()
     }
 

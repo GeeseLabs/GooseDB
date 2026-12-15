@@ -43,6 +43,21 @@ jobs:
           path: crates/goose-exec/proptest-regressions
           if-no-files-found: ignore
 
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Sweep deterministic simulation seeds
+        env:
+          GOOSE_DST_SEEDS: 500
+        run: |
+          export GOOSE_DST_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_DST_SEEDS ))
+          echo "Replay one seed with GOOSE_DST_SEED=<seed> cargo run -p goose-test-utils --bin goose-dst"
+          cargo run --locked --release -p goose-test-utils --bin goose-dst > dst.log || { tail -n 40 dst.log; exit 1; }
+          tail -n 4 dst.log
+
   build:
     runs-on: ubuntu-24.04
     outputs:

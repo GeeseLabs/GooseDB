@@ -555,12 +555,36 @@ fn is_async_test_attribute(tokens: &[Token<'_>]) -> bool {
     starts_with(tokens, &["#", "[", "tokio", ":", ":", "test"])
 }
 
+/// Returns the index after the arguments of the inert macro invocation at `index`,
+/// such as `stringify!(..)`, or `None` when no inert macro starts there.
+fn inert_macro_end(tokens: &[Token<'_>], index: usize) -> Option<usize> {
+    if !INERT_MACROS.contains(&text_at(tokens, index)) || text_at(tokens, index + 1) != "!" {
+        return None;
+    }
+    let open = text_at(tokens, index + 2);
+    let close = match open {
+        "(" => ")",
+        "[" => "]",
+        "{" => "}",
+        _ => return None,
+    };
+    Some(after_pair(tokens, index + 2, open, close))
+}
+
+/// Production tokens of `source`: test-only items are removed. The arguments of an
+/// inert macro are kept verbatim, so an attribute or item written inside
+/// `stringify!(..)` never removes the code around it.
 fn production_tokens(source: &str) -> Vec<Token<'_>> {
     let raw = rust_tokens(source, false);
     let mut production = Vec::with_capacity(raw.len());
     let mut blocks = Vec::new();
     let mut index = 0;
     while index < raw.len() {
+        if let Some(end) = inert_macro_end(&raw, index) {
+            production.extend_from_slice(&raw[index..end]);
+            index = end;
+            continue;
+        }
         let remaining = &raw[index..];
         let cfg = test_cfg(remaining);
         if let Some((_, true)) = cfg {
@@ -768,6 +792,807 @@ fn check_host_source(path: &str, source: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A host service that a simulation runtime cannot replay unless it is read through
+/// `GlobalContext`, the cooperative morsel pool, or the simulation runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unmanaged {
+    Clock,
+    Entropy,
+    Spawn,
+}
+
+impl Unmanaged {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Clock => {
+                "unmanaged clock or sleep; read time through GlobalContext::monotonic_ns or schedule a simulation timer"
+            }
+            Self::Entropy => {
+                "unmanaged entropy; draw from GlobalContext::entropy_u64 or a simulation entropy domain"
+            }
+            Self::Spawn => {
+                "unmanaged thread or task spawn; run work on MorselThreadPool or a reviewed host adapter"
+            }
+        }
+    }
+}
+
+/// Files that implement a host service for everything else. They read the host
+/// directly and are exempt from the unmanaged clock, entropy and spawn checks.
+const RUNTIME_ADAPTERS: &[&str] = &[
+    "crates/goose-ir/src/global.rs",
+    "crates/goose-ir/src/global/",
+    "crates/goose-ir/src/runtime/",
+];
+
+/// Shipping crates whose production sources must route time, randomness and
+/// concurrency through the runtime boundary, plus the simulation harness itself.
+const MANAGED_CRATES: &[&str] = &[
+    "goose-ir",
+    "goose-vector",
+    "goose-function",
+    "goose-optimizer",
+    "goose-sql",
+    "goose-format",
+    "goose-io",
+    "goose-parquet",
+    "goose-exec",
+    "goose-dataframe",
+    "goose-control",
+    "goose-cli",
+];
+const MANAGED_HARNESS: &[&str] = &[
+    "crates/goose-test-utils/src/dst",
+    "crates/goose-test-utils/src/bin/goose-dst.rs",
+];
+
+/// Reviewed production call sites that read the host clock, host entropy or spawn
+/// host threads directly: `(path, clock, entropy, spawn)`. The ratchet is per file and
+/// covers only the sources that `counts_unmanaged` accepts: the production sources
+/// under `src/` of the managed crates and the simulation harness, without the runtime
+/// adapters and test-only modules. Each count is exact for its file, so a new call site
+/// in a counted file fails the policy, and so does a removed one until its entry is
+/// lowered or, at zero, deleted. Call sites are found per file by `unmanaged_sites`,
+/// which resolves the imports of that file only. Never raise an entry without review.
+/// The morsel pool, result workers and storage and network runtimes are the host
+/// adapters for spawning; the remaining clock reads time metrics and I/O timeouts.
+const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
+    ("crates/goose-cli/src/client.rs", 5, 0, 1),
+    ("crates/goose-cli/src/execution_log.rs", 4, 0, 1),
+    ("crates/goose-cli/src/flock.rs", 0, 0, 1),
+    ("crates/goose-cli/src/flock/managed.rs", 7, 0, 2),
+    ("crates/goose-cli/src/profile/export/heap.rs", 0, 0, 2),
+    ("crates/goose-cli/src/profile/memory.rs", 0, 0, 1),
+    ("crates/goose-cli/src/profile/recorder.rs", 1, 0, 0),
+    ("crates/goose-cli/src/profile/samples.rs", 0, 0, 1),
+    ("crates/goose-cli/src/repl/progress.rs", 1, 0, 0),
+    ("crates/goose-cli/src/serve.rs", 6, 0, 6),
+    ("crates/goose-cli/src/sql.rs", 5, 0, 3),
+    ("crates/goose-cli/src/worker.rs", 11, 0, 2),
+    ("crates/goose-control/src/cluster.rs", 5, 0, 1),
+    ("crates/goose-control/src/execution.rs", 2, 0, 0),
+    ("crates/goose-control/src/http_protocol.rs", 1, 0, 0),
+    ("crates/goose-control/src/http_server.rs", 3, 0, 1),
+    ("crates/goose-control/src/jobs.rs", 3, 0, 2),
+    ("crates/goose-control/src/jobs/live.rs", 2, 0, 2),
+    ("crates/goose-control/src/lib.rs", 0, 0, 1),
+    ("crates/goose-control/src/pool.rs", 13, 0, 1),
+    ("crates/goose-control/src/worker_channel.rs", 4, 0, 3),
+    ("crates/goose-dataframe/src/context/optimize.rs", 0, 0, 1),
+    ("crates/goose-dataframe/src/stream.rs", 0, 0, 1),
+    ("crates/goose-exec/src/distributed/cluster.rs", 1, 1, 1),
+    (
+        "crates/goose-exec/src/distributed/cluster/coordinator.rs",
+        9,
+        0,
+        3,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/coordinator/local.rs",
+        2,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/coordinator/rpc.rs",
+        0,
+        0,
+        1,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/exchange_stream.rs",
+        1,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/exchange_stream/committed.rs",
+        6,
+        0,
+        1,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/exchange_stream/peer_feedback.rs",
+        2,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/stage_dag.rs",
+        0,
+        0,
+        1,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/stage_recovery.rs",
+        1,
+        0,
+        1,
+    ),
+    (
+        "crates/goose-exec/src/distributed/cluster/worker.rs",
+        1,
+        0,
+        0,
+    ),
+    ("crates/goose-exec/src/distributed/inbox.rs", 4, 0, 1),
+    ("crates/goose-exec/src/distributed/inbox/credit.rs", 4, 0, 0),
+    ("crates/goose-exec/src/distributed/inbox/stream.rs", 1, 0, 0),
+    ("crates/goose-exec/src/distributed/shuffle.rs", 0, 0, 1),
+    (
+        "crates/goose-exec/src/distributed/shuffle/outbox.rs",
+        2,
+        0,
+        0,
+    ),
+    ("crates/goose-exec/src/distributed/slots.rs", 9, 0, 0),
+    (
+        "crates/goose-exec/src/distributed/stage_sessions.rs",
+        0,
+        0,
+        1,
+    ),
+    (
+        "crates/goose-exec/src/distributed/transport/client.rs",
+        3,
+        0,
+        1,
+    ),
+    (
+        "crates/goose-exec/src/distributed/transport/framing.rs",
+        7,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/distributed/transport/listener.rs",
+        4,
+        0,
+        3,
+    ),
+    (
+        "crates/goose-exec/src/distributed/transport/mux.rs",
+        2,
+        0,
+        3,
+    ),
+    (
+        "crates/goose-exec/src/distributed/transport/mux_client.rs",
+        10,
+        0,
+        3,
+    ),
+    (
+        "crates/goose-exec/src/distributed/transport/reactor.rs",
+        6,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/distributed/transport/tunnel.rs",
+        4,
+        0,
+        0,
+    ),
+    ("crates/goose-exec/src/engine.rs", 8, 0, 0),
+    ("crates/goose-exec/src/engine/grouped_topk.rs", 2, 0, 0),
+    (
+        "crates/goose-exec/src/engine/grouping/dictionary.rs",
+        4,
+        0,
+        0,
+    ),
+    ("crates/goose-exec/src/engine/grouping/execute.rs", 1, 0, 0),
+    ("crates/goose-exec/src/engine/grouping/partial.rs", 1, 0, 0),
+    ("crates/goose-exec/src/engine/grouping/standard.rs", 2, 0, 0),
+    (
+        "crates/goose-exec/src/engine/grouping/streaming.rs",
+        1,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/engine/grouping/unique_bypass.rs",
+        1,
+        0,
+        0,
+    ),
+    ("crates/goose-exec/src/engine/not_in.rs", 2, 0, 0),
+    (
+        "crates/goose-exec/src/engine/pipeline/driver_source.rs",
+        1,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/engine/pipeline/join_build.rs",
+        1,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/engine/pipeline/scheduling.rs",
+        0,
+        0,
+        2,
+    ),
+    ("crates/goose-exec/src/engine/pipeline/sink.rs", 1, 0, 0),
+    ("crates/goose-exec/src/engine/pipeline/stage.rs", 2, 0, 0),
+    ("crates/goose-exec/src/engine/pipeline/union.rs", 1, 0, 0),
+    ("crates/goose-exec/src/engine/result_worker.rs", 0, 0, 1),
+    ("crates/goose-exec/src/engine/steps.rs", 6, 0, 0),
+    ("crates/goose-exec/src/engine/witness.rs", 4, 0, 0),
+    (
+        "crates/goose-exec/src/engine/witness/final_extrema.rs",
+        3,
+        0,
+        0,
+    ),
+    ("crates/goose-exec/src/engine/witness/stacked.rs", 2, 0, 0),
+    ("crates/goose-exec/src/flow.rs", 1, 0, 1),
+    ("crates/goose-exec/src/operators/expand.rs", 1, 0, 0),
+    ("crates/goose-exec/src/operators/filter.rs", 1, 0, 0),
+    (
+        "crates/goose-exec/src/operators/hash_agg/copartition_join.rs",
+        2,
+        0,
+        0,
+    ),
+    ("crates/goose-exec/src/operators/hash_agg/exec.rs", 2, 0, 0),
+    ("crates/goose-exec/src/operators/hash_agg/spill.rs", 3, 0, 0),
+    (
+        "crates/goose-exec/src/operators/hash_join/build.rs",
+        3,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/operators/hash_join/probe.rs",
+        3,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-exec/src/operators/hash_join/spill.rs",
+        2,
+        0,
+        0,
+    ),
+    ("crates/goose-exec/src/operators/limit.rs", 1, 0, 0),
+    ("crates/goose-exec/src/operators/project.rs", 1, 0, 0),
+    ("crates/goose-exec/src/operators/sort.rs", 1, 0, 0),
+    ("crates/goose-exec/src/operators/sort/merge.rs", 2, 0, 0),
+    ("crates/goose-exec/src/operators/unnest.rs", 1, 0, 0),
+    ("crates/goose-exec/src/pool.rs", 10, 0, 1),
+    ("crates/goose-exec/src/pool/credit.rs", 1, 0, 2),
+    ("crates/goose-format/src/stripe.rs", 0, 0, 2),
+    ("crates/goose-io/src/adaptive_encoder.rs", 1, 0, 0),
+    ("crates/goose-io/src/auth.rs", 1, 0, 0),
+    ("crates/goose-io/src/caching.rs", 3, 0, 0),
+    ("crates/goose-io/src/caching/refill.rs", 4, 0, 0),
+    ("crates/goose-io/src/global.rs", 2, 0, 1),
+    ("crates/goose-io/src/goose_db/scan/cursor.rs", 1, 0, 0),
+    ("crates/goose-io/src/iceberg/compact/commit.rs", 4, 0, 0),
+    ("crates/goose-io/src/iceberg/compact/execute.rs", 2, 0, 0),
+    (
+        "crates/goose-io/src/iceberg/compact/maintenance.rs",
+        5,
+        0,
+        0,
+    ),
+    ("crates/goose-io/src/iceberg/reader/prefetch.rs", 0, 0, 4),
+    ("crates/goose-io/src/iceberg/rest_client.rs", 2, 0, 0),
+    ("crates/goose-io/src/iceberg/writer/prepare.rs", 0, 1, 0),
+    ("crates/goose-io/src/object_store.rs", 2, 0, 3),
+    ("crates/goose-io/src/object_store/meta_pipeline.rs", 0, 0, 4),
+    ("crates/goose-io/src/object_store/sim.rs", 7, 0, 1),
+    ("crates/goose-io/src/object_store/wire_reads.rs", 1, 0, 0),
+    ("crates/goose-io/src/opendal_store.rs", 9, 0, 1),
+    ("crates/goose-io/src/opendal_store/transport.rs", 8, 0, 0),
+    ("crates/goose-io/src/parquet_reader/cursor.rs", 1, 0, 0),
+    ("crates/goose-io/src/parquet_reader/metadata.rs", 0, 0, 2),
+    ("crates/goose-io/src/parquet_reader/morsel.rs", 1, 0, 0),
+    ("crates/goose-io/src/parquet_reader/planning.rs", 0, 0, 2),
+    ("crates/goose-io/src/shuffle_store.rs", 5, 0, 1),
+    ("crates/goose-io/src/sink/lock.rs", 2, 0, 0),
+];
+
+/// Path rules `(kind, scope, names)`: a path names an unmanaged service when the
+/// segments of `scope` are followed directly by one of `names`, as in `thread::spawn`,
+/// `Instant::now` or `tokio::time::sleep`.
+const UNMANAGED_PATHS: &[(Unmanaged, &[&str], &[&str])] = &[
+    (Unmanaged::Clock, &["Instant"], &["now"]),
+    (Unmanaged::Clock, &["SystemTime"], &["now"]),
+    (Unmanaged::Clock, &["thread"], &["sleep", "park_timeout"]),
+    (
+        Unmanaged::Clock,
+        &["tokio", "time"],
+        &[
+            "sleep",
+            "sleep_until",
+            "timeout",
+            "timeout_at",
+            "interval",
+            "interval_at",
+        ],
+    ),
+    (Unmanaged::Entropy, &["RandomState"], &["new", "default"]),
+    (
+        Unmanaged::Entropy,
+        &["rand"],
+        &["rng", "random", "thread_rng"],
+    ),
+    (
+        Unmanaged::Spawn,
+        &["thread"],
+        &["spawn", "Builder", "scope"],
+    ),
+    (Unmanaged::Spawn, &["tokio"], &["spawn"]),
+    (
+        Unmanaged::Spawn,
+        &["task"],
+        &["spawn", "spawn_blocking", "spawn_local"],
+    ),
+];
+
+/// Names that read the host clock or host entropy wherever they appear in a path.
+const UNMANAGED_NAMES: &[(Unmanaged, &[&str])] = &[
+    (Unmanaged::Clock, &["park_timeout", "sleep_until"]),
+    (Unmanaged::Entropy, &["thread_rng", "getrandom", "OsRng"]),
+];
+
+/// Methods that spawn a thread or task on their receiver: a runtime handle, a thread
+/// builder or a scope.
+const UNMANAGED_METHODS: &[&str] = &["spawn", "spawn_scoped", "spawn_blocking", "spawn_local"];
+
+/// Built-in macros that expand their arguments to text, configuration or file contents
+/// at compile time, so a path written inside them never runs.
+const INERT_MACROS: &[&str] = &[
+    "cfg",
+    "compile_error",
+    "concat",
+    "concat_bytes",
+    "env",
+    "include_bytes",
+    "include_str",
+    "option_env",
+    "stringify",
+];
+
+/// Names that the `use` declarations of a file bring into scope: `(local name, import
+/// path)` bindings and the paths of glob imports. Every binding applies to the whole
+/// file, whatever block or module declares it. Imports resolve within the file only: a
+/// name re-exported by another module of the crate is not followed.
+#[derive(Default)]
+struct Imports<'a> {
+    names: Vec<(&'a str, Vec<&'a str>)>,
+    globs: Vec<Vec<&'a str>>,
+}
+
+impl<'a> Imports<'a> {
+    /// Collects the bindings of every `use` item in `tokens`. A `use` written inside an
+    /// inert macro such as `stringify!` binds nothing.
+    fn collect(tokens: &[Token<'a>]) -> Self {
+        let mut imports = Self::default();
+        let mut index = 0;
+        while let Some(token) = tokens.get(index) {
+            if let Some(end) = inert_macro_end(tokens, index) {
+                index = end;
+                continue;
+            }
+            if token.text == "use"
+                && let Some(end) = use_item_end(tokens, index)
+            {
+                imports.tree(&tokens[index + 1..end], 0, Vec::new());
+                index = end + 1;
+                continue;
+            }
+            index += 1;
+        }
+        imports
+    }
+
+    /// Records the bindings of the use tree at `tokens[index..]` under `path` and
+    /// returns the index after the tree.
+    fn tree(&mut self, tokens: &[Token<'a>], mut index: usize, mut path: Vec<&'a str>) -> usize {
+        while let Some(token) = tokens.get(index) {
+            match token.text {
+                ":" => index += 1,
+                "*" => {
+                    self.globs.push(path);
+                    return index + 1;
+                }
+                "{" => {
+                    index += 1;
+                    while let Some(token) = tokens.get(index) {
+                        match token.text {
+                            "}" => return index + 1,
+                            "," => index += 1,
+                            _ => {
+                                let next = self.tree(tokens, index, path.clone());
+                                if next == index {
+                                    return tokens.len();
+                                }
+                                index = next;
+                            }
+                        }
+                    }
+                    return index;
+                }
+                _ if is_word(token) => {
+                    // `self` in a group binds the path that leads to the group.
+                    if token.text != "self" || path.is_empty() {
+                        path.push(token.text);
+                    }
+                    index += 1;
+                    if text_at(tokens, index) == ":" {
+                        continue;
+                    }
+                    let mut name = path.last().copied();
+                    if text_at(tokens, index) == "as" {
+                        name = tokens.get(index + 1).map(|token| token.text);
+                        index += 2;
+                    }
+                    if let Some(name) = name.filter(|name| *name != "_") {
+                        self.names.push((name, path));
+                    }
+                    return index;
+                }
+                _ => return index,
+            }
+        }
+        index
+    }
+
+    /// Full paths that `path` may stand for.
+    ///
+    /// The first segment resolves through every binding of that name, hop by hop, so
+    /// after `use std::thread as a; use a as b;` the path `b::spawn` stands for
+    /// `std::thread::spawn`. A leading `self` is dropped before each hop, and a binding
+    /// never resolves the first segment of its own import path, as in `use log::log;`. A
+    /// first segment that no binding names resolves once through each glob import, and
+    /// the joined path resolves on. A chain without a cycle uses each binding at most
+    /// once, so the walk stops after one hop more than there are bindings and a cycle
+    /// such as `use a as b; use b as a;` ends there without a full path.
+    fn expand(&self, path: &[&'a str]) -> Vec<Vec<&'a str>> {
+        let mut seen = BTreeSet::from([path.to_vec()]);
+        // `(path, whether a glob import may still resolve it, binding that produced it)`.
+        let mut frontier = vec![(path.to_vec(), true, None)];
+        let mut expanded = Vec::new();
+        for _ in 0..=self.names.len() + 1 {
+            let mut next = Vec::new();
+            for (mut path, glob, via) in frontier {
+                if path.len() > 1 && path[0] == "self" {
+                    path.remove(0);
+                }
+                let before = next.len();
+                for (binding, (name, full)) in self.names.iter().enumerate() {
+                    if *name == path[0] && via != Some(binding) {
+                        next.push(([full.as_slice(), &path[1..]].concat(), glob, Some(binding)));
+                    }
+                }
+                if next.len() > before {
+                    continue;
+                }
+                if glob {
+                    for prefix in &self.globs {
+                        next.push(([prefix.as_slice(), &path].concat(), false, None));
+                    }
+                }
+                expanded.push(path);
+            }
+            next.retain(|(path, ..)| seen.insert(path.clone()));
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        expanded
+    }
+}
+
+fn is_word(token: &Token<'_>) -> bool {
+    token
+        .text
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii())
+}
+
+fn text_at<'a>(tokens: &[Token<'a>], index: usize) -> &'a str {
+    tokens.get(index).map_or("", |token| token.text)
+}
+
+/// Returns the index of the `;` that ends the `use` item at `start`, or `None` when the
+/// keyword does not start an import, as in a `use<..>` capture bound.
+fn use_item_end(tokens: &[Token<'_>], start: usize) -> Option<usize> {
+    let next = tokens.get(start + 1)?;
+    if !is_word(next) && !matches!(next.text, ":" | "{" | "*") {
+        return None;
+    }
+    let mut depth = 0_usize;
+    for (index, token) in tokens.iter().enumerate().skip(start + 1) {
+        match token.text {
+            "{" => depth += 1,
+            "}" => depth = depth.checked_sub(1)?,
+            ";" if depth == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Classifies a full path by the unmanaged path rules and names.
+fn unmanaged_path(path: &[&str]) -> Option<Unmanaged> {
+    let rule = UNMANAGED_PATHS.iter().find(|(_, scope, names)| {
+        path.windows(scope.len() + 1)
+            .any(|window| window[..scope.len()] == **scope && names.contains(&window[scope.len()]))
+    });
+    let name = || {
+        UNMANAGED_NAMES
+            .iter()
+            .find(|(_, names)| path.iter().any(|segment| names.contains(segment)))
+            .map(|&(kind, _)| kind)
+    };
+    rule.map(|&(kind, ..)| kind).or_else(name)
+}
+
+/// Returns the index after the generic argument list whose `<` is at `open`, or `None`
+/// when the list does not close before its expression does. The tokenizer splits `->`
+/// and `>>` into single characters, so a `>` after `-` is an arrow and `>>` closes two
+/// lists.
+fn after_generics(tokens: &[Token<'_>], open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut index = open;
+    while let Some(token) = tokens.get(index) {
+        index = match token.text {
+            "<" => {
+                depth += 1;
+                index + 1
+            }
+            ">" if tokens[index - 1].text != "-" => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+                index + 1
+            }
+            "(" => after_pair(tokens, index, "(", ")"),
+            "[" => after_pair(tokens, index, "[", "]"),
+            "{" => after_pair(tokens, index, "{", "}"),
+            ")" | "]" | "}" | ";" => return None,
+            _ => index + 1,
+        };
+    }
+    None
+}
+
+/// Returns the index of the `(` that calls the path or method ending before `end`,
+/// directly or after a turbofish as in `spawn::<F, T>(f)`. A path that continues after
+/// its turbofish, as in `Vec::<u8>::new()`, is not a call of the segments before it.
+fn call_open(tokens: &[Token<'_>], end: usize) -> Option<usize> {
+    let open = if starts_with(tokens.get(end..)?, &[":", ":", "<"]) {
+        after_generics(tokens, end + 2)?
+    } else {
+        end
+    };
+    (text_at(tokens, open) == "(").then_some(open)
+}
+
+/// Marks the method calls chained onto the expression that ends before `index`, so
+/// `thread::Builder::new().name(..).spawn(..)` counts once.
+fn mark_chain(tokens: &[Token<'_>], mut index: usize, chained: &mut BTreeSet<usize>) {
+    while let Some(token) = tokens.get(index) {
+        index = match token.text {
+            "(" => after_pair(tokens, index, "(", ")"),
+            "[" => after_pair(tokens, index, "[", "]"),
+            "?" => index + 1,
+            "." if tokens.get(index + 1).is_some_and(is_word) => {
+                chained.insert(index);
+                call_open(tokens, index + 2).unwrap_or(index + 2)
+            }
+            _ => return,
+        };
+    }
+}
+
+/// Finds the unmanaged call sites in production tokens as `(offset, kind)` in source
+/// order.
+///
+/// A path counts once however many rules it matches, and a method chain counts once
+/// for the path or method that starts it. The first segment of a path resolves through
+/// the `use` declarations of the same file (see `Imports::expand`), so a renamed,
+/// re-aliased, grouped or glob import counts where it is used; a single imported name
+/// counts only where it is called, directly or through a turbofish. Paths in `use`
+/// items, attributes and inert macros such as `stringify!` do not count.
+fn unmanaged_sites(tokens: &[Token<'_>]) -> Vec<(usize, Unmanaged)> {
+    let imports = Imports::collect(tokens);
+    let mut chained = BTreeSet::new();
+    let mut sites = Vec::new();
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if token.text == "#" {
+            let open = index + 1 + usize::from(text_at(tokens, index + 1) == "!");
+            if text_at(tokens, open) == "[" {
+                index = after_pair(tokens, open, "[", "]");
+                continue;
+            }
+        }
+        if let Some(end) = inert_macro_end(tokens, index) {
+            index = end;
+            continue;
+        }
+        if token.text == "use"
+            && let Some(end) = use_item_end(tokens, index)
+        {
+            index = end + 1;
+            continue;
+        }
+        if token.text == "." && tokens.get(index + 1).is_some_and(is_word) {
+            let method = tokens[index + 1];
+            let call = call_open(tokens, index + 2);
+            let kind = if UNMANAGED_METHODS.contains(&method.text) && call.is_some() {
+                Some(Unmanaged::Spawn)
+            } else {
+                unmanaged_path(&[method.text])
+            };
+            if let Some(kind) = kind
+                && !chained.contains(&index)
+            {
+                sites.push((method.offset, kind));
+                mark_chain(tokens, call.unwrap_or(index + 2), &mut chained);
+            }
+            index += 2;
+            continue;
+        }
+        // A path after `::` is rooted, so the imports of the file do not apply to it.
+        let start = if is_word(token) {
+            index
+        } else if token.text == ":"
+            && text_at(tokens, index + 1) == ":"
+            && tokens.get(index + 2).is_some_and(is_word)
+        {
+            index + 2
+        } else {
+            index += 1;
+            continue;
+        };
+        let mut path = vec![tokens[start].text];
+        let mut end = start + 1;
+        while text_at(tokens, end) == ":"
+            && text_at(tokens, end + 1) == ":"
+            && tokens.get(end + 2).is_some_and(is_word)
+        {
+            path.push(tokens[end + 2].text);
+            end += 3;
+        }
+        // The path stops before a turbofish. The generic arguments are scanned like any
+        // other types, and the segments after them start a path that the imports of the
+        // file do not resolve.
+        let call = call_open(tokens, end).filter(|_| {
+            start
+                .checked_sub(1)
+                .is_none_or(|prev| tokens[prev].text != "fn")
+        });
+        let kind = unmanaged_path(&path).or_else(|| {
+            if start != index || (path.len() == 1 && call.is_none()) {
+                return None;
+            }
+            imports
+                .expand(&path)
+                .iter()
+                .find_map(|full| unmanaged_path(full))
+        });
+        if let Some(kind) = kind {
+            sites.push((tokens[start].offset, kind));
+            mark_chain(tokens, call.unwrap_or(end), &mut chained);
+        }
+        index = end;
+    }
+    sites
+}
+
+/// Whether the policy counts unmanaged call sites in `path`: a production source of a
+/// managed crate or of the simulation harness, outside the runtime adapters.
+fn counts_unmanaged(path: &str, test_only: bool) -> bool {
+    let mut parts = path.split('/');
+    let (Some("crates"), Some(package), Some("src")) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !test_only
+        && (MANAGED_CRATES.contains(&package)
+            || MANAGED_HARNESS
+                .iter()
+                .any(|prefix| path.starts_with(prefix)))
+        && !RUNTIME_ADAPTERS.iter().any(|adapter| {
+            path == *adapter || (adapter.ends_with('/') && path.starts_with(adapter))
+        })
+}
+
+/// Rejects a counted production source whose unmanaged clock, entropy or spawn call
+/// sites differ from its reviewed allowance in `UNMANAGED_ALLOWLIST`, or from zero
+/// without an entry. A new site fails where it appears; a removed site fails until the
+/// allowance is lowered to match.
+fn check_unmanaged(path: &str, source: &str, tokens: &[Token<'_>]) -> Result<(), String> {
+    let allowed = UNMANAGED_ALLOWLIST
+        .iter()
+        .find(|(entry, ..)| *entry == path)
+        .map_or([0; 3], |&(_, clock, entropy, spawn)| {
+            [clock, entropy, spawn]
+        });
+    let mut found = [0_usize; 3];
+    for (offset, kind) in unmanaged_sites(tokens) {
+        let slot = kind as usize;
+        found[slot] += 1;
+        if found[slot] > allowed[slot] {
+            return Err(source_violation(
+                path,
+                source,
+                offset,
+                &format!(
+                    "{} ({} reviewed in this file; see UNMANAGED_ALLOWLIST in xtask/src/policy.rs)",
+                    kind.describe(),
+                    allowed[slot]
+                ),
+            ));
+        }
+    }
+    if found == allowed {
+        return Ok(());
+    }
+    let [clock, entropy, spawn] = found;
+    let fix = if found == [0; 3] {
+        "remove the entry".to_owned()
+    } else {
+        format!("lower the entry to (\"{path}\", {clock}, {entropy}, {spawn})")
+    };
+    Err(format!(
+        "{path}: {clock} clock, {entropy} entropy and {spawn} spawn call sites remain, fewer than the {allowed:?} reviewed in UNMANAGED_ALLOWLIST in xtask/src/policy.rs; {fix}"
+    ))
+}
+
+/// Rejects an allowlist entry that names no counted production source or reviews no
+/// call site, so a deleted, renamed or test-only file cannot keep an allowance.
+fn check_unmanaged_allowlist(
+    allowlist: &[(&str, usize, usize, usize)],
+    counted: &BTreeSet<&str>,
+) -> Result<(), String> {
+    for &(path, clock, entropy, spawn) in allowlist {
+        if !counted.contains(path) {
+            return Err(format!(
+                "{path}: UNMANAGED_ALLOWLIST in xtask/src/policy.rs names a file that is missing or whose call sites the policy does not count; remove the entry"
+            ));
+        }
+        if clock + entropy + spawn == 0 {
+            return Err(format!(
+                "{path}: UNMANAGED_ALLOWLIST in xtask/src/policy.rs reviews no call site; remove the entry"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn check_source(path: &str, source: &str) -> Result<(), String> {
     check_file(path, source, false)
@@ -789,10 +1614,13 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
     if test_only || parts.next() != Some("src") {
         return Ok(());
     }
+    let tokens = production_tokens(source);
+    if counts_unmanaged(path, test_only) {
+        check_unmanaged(path, source, &tokens)?;
+    }
     let library = LIBRARIES.contains(&package);
     let std_locks = STD_LOCKS.contains(&package);
     let portable_core = PORTABLE_CORE.contains(&package);
-    let tokens = production_tokens(source);
     for (index, token) in tokens.iter().enumerate() {
         let remaining = &tokens[index..];
         let violation = match remaining {
@@ -897,6 +1725,10 @@ fn test_module_paths(path: &str, source: &str) -> Vec<String> {
     let mut depth = 0_usize;
     let mut index = 0;
     while index < tokens.len() {
+        if let Some(end) = inert_macro_end(&tokens, index) {
+            index = end;
+            continue;
+        }
         if depth > 0 || !starts_with(&tokens[index..], &["#", "["]) {
             match tokens[index].text {
                 "{" => depth += 1,
@@ -966,12 +1798,17 @@ fn check_repository() -> Result<(), String> {
         .iter()
         .flat_map(|(path, source)| test_module_paths(path, source))
         .collect();
+    let mut counted = BTreeSet::new();
     for (path, source) in &sources {
         let test_only = test_modules.iter().any(|module| {
             module == path || (module.ends_with('/') && path.starts_with(module.as_str()))
         });
         check_file(path, source, test_only)?;
+        if counts_unmanaged(path, test_only) {
+            counted.insert(path.as_str());
+        }
     }
+    check_unmanaged_allowlist(UNMANAGED_ALLOWLIST, &counted)?;
     for path in git_files(&[
         "--cached",
         "--others",
@@ -1261,7 +2098,7 @@ mod tests {
                 "{source}"
             );
             assert!(
-                check_source("crates/goose-cli/src/profile/memory.rs", source).is_ok(),
+                check_source("crates/goose-cli/src/profile.rs", source).is_ok(),
                 "{source}"
             );
             assert!(check_file(LIB, source, true).is_ok(), "{source}");
@@ -1334,6 +2171,462 @@ mod tests {
                     "{path} accepts {source}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rejects_new_unmanaged_clock_entropy_and_spawn_outside_runtime_adapters() {
+        let leaks = [
+            (
+                "fn f() { let _ = fastant::Instant::now(); }",
+                "unmanaged clock",
+            ),
+            (
+                "async fn f() { tokio::time::sleep(DELAY).await; }",
+                "unmanaged clock",
+            ),
+            ("fn f() { std::thread::sleep(DELAY); }", "unmanaged clock"),
+            (
+                "fn f() { let _ = std::hash::RandomState::new(); }",
+                "unmanaged entropy",
+            ),
+            (
+                "fn f() { let _ = RandomState::default(); }",
+                "unmanaged entropy",
+            ),
+            ("fn f() { let _ = rand::rng(); }", "unmanaged entropy"),
+            (
+                "fn f() { std::thread::spawn(|| {}); }",
+                "unmanaged thread or task spawn",
+            ),
+            (
+                "fn f() { std::thread::Builder::new(); }",
+                "unmanaged thread or task spawn",
+            ),
+            (
+                "fn f() { tokio::spawn(work()); }",
+                "unmanaged thread or task spawn",
+            ),
+            (
+                "fn f() { handle.spawn_blocking(work); }",
+                "unmanaged thread or task spawn",
+            ),
+        ];
+        for (source, message) in leaks {
+            for path in [
+                LIB,
+                "crates/goose-io/src/new_module.rs",
+                "crates/goose-cli/src/main.rs",
+                "crates/goose-test-utils/src/dst/scenario.rs",
+                "crates/goose-test-utils/src/bin/goose-dst.rs",
+            ] {
+                let error = check_source(path, source).unwrap_err();
+                assert!(error.contains(message), "{path}: {source}: {error}");
+                assert!(error.starts_with(&format!("{path}:1: ")), "{error}");
+            }
+            for path in [
+                "crates/goose-ir/src/global.rs",
+                "crates/goose-ir/src/global/cpu_clock.rs",
+                "crates/goose-ir/src/runtime/sim.rs",
+                "crates/goose-exec/tests/a.rs",
+                "crates/goose-bench/src/lib.rs",
+                "crates/goose-test-utils/src/fixtures.rs",
+            ] {
+                assert!(check_source(path, source).is_ok(), "{path}: {source}");
+            }
+            let in_test = format!("#[cfg(test)] mod tests {{ {source} }} #[test] {source}");
+            assert!(check_source(LIB, &in_test).is_ok(), "{source}");
+        }
+        assert!(check_source(LIB, "fn f() { ctx.monotonic_ns(); ctx.entropy_u64(d); }").is_ok());
+    }
+
+    #[test]
+    fn reviewed_files_keep_existing_unmanaged_sites_but_cannot_add_one() {
+        assert!(
+            UNMANAGED_ALLOWLIST
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0),
+            "sorted without duplicates"
+        );
+        let &(path, clock, entropy, spawn) = UNMANAGED_ALLOWLIST
+            .iter()
+            .find(|(_, clock, entropy, spawn)| *clock > 0 && *entropy > 0 && *spawn > 0)
+            .unwrap();
+        let existing = reviewed_sites(clock, entropy, spawn);
+        assert!(check_source(path, &existing).is_ok());
+        for extra in [
+            "fn d() { Instant::now(); }",
+            "fn d() { RandomState::new(); }",
+            "fn d() { thread::scope(|_| {}); }",
+        ] {
+            assert!(
+                check_source(path, &format!("{existing}{extra}")).is_err(),
+                "{extra}"
+            );
+        }
+    }
+
+    /// A source with the given numbers of clock, entropy and spawn call sites.
+    fn reviewed_sites(clock: usize, entropy: usize, spawn: usize) -> String {
+        [
+            "fn a() { Instant::now(); }".repeat(clock),
+            "fn b() { RandomState::new(); }".repeat(entropy),
+            "fn c() { thread::scope(|_| {}); }".repeat(spawn),
+        ]
+        .concat()
+    }
+
+    fn unmanaged_kinds(source: &str) -> Vec<Unmanaged> {
+        unmanaged_sites(&production_tokens(source))
+            .into_iter()
+            .map(|(_, kind)| kind)
+            .collect()
+    }
+
+    #[test]
+    fn resolves_aliased_grouped_and_glob_imports_of_unmanaged_services() {
+        use Unmanaged::Clock;
+        use Unmanaged::Entropy;
+        use Unmanaged::Spawn;
+        for (source, expected) in [
+            (
+                "use std::thread as th; fn f() { th::spawn(|| {}); }",
+                vec![Spawn],
+            ),
+            (
+                "use std::thread::{self as t, spawn}; fn f() { spawn(|| {}); t::sleep(D); }",
+                vec![Spawn, Clock],
+            ),
+            (
+                "use std::thread::{self}; fn f() { thread::Builder::new(); }",
+                vec![Spawn],
+            ),
+            (
+                "use std::thread::spawn as go; fn f() { go(|| {}); }",
+                vec![Spawn],
+            ),
+            (
+                "use std::time::{Instant as Clock}; fn f() { Clock::now(); }",
+                vec![Clock],
+            ),
+            (
+                "use std::hash::RandomState as Rs; fn f() { Rs::new(); }",
+                vec![Entropy],
+            ),
+            (
+                "use tokio::{spawn as run, time}; async fn f() { run(work()); time::sleep(D).await; }",
+                vec![Spawn, Clock],
+            ),
+            (
+                "use ::std::{thread::Builder as B, time::*}; fn f() { B::new(); }",
+                vec![Spawn],
+            ),
+            (
+                "use tokio::time::*; async fn f() { timeout(D, work()).await; }",
+                vec![Clock],
+            ),
+            (
+                "fn f() { use std::thread::scope as s; s(|_| {}); }",
+                vec![Spawn],
+            ),
+        ] {
+            assert_eq!(unmanaged_kinds(source), expected, "{source}");
+        }
+        let source = "use std::thread::spawn as go;\nfn f() { go(|| {}); }";
+        let error = check_source(LIB, source).unwrap_err();
+        assert!(
+            error.starts_with(&format!("{LIB}:2: unmanaged thread or task spawn")),
+            "{error}"
+        );
+        // An import is not a call site, and an imported name counts only where it is called.
+        for source in [
+            "use std::thread::{self, spawn}; use std::time::Instant as Clock;",
+            "use std::thread::Builder; fn f(builder: Builder) -> Builder { builder }",
+            "use std::thread::scope; fn spawn(scope: &Scope) {}",
+            "use tokio::time::Instant; struct S { deadline: Instant }",
+            "fn f() -> impl Sized + use<> {}",
+        ] {
+            assert!(unmanaged_kinds(source).is_empty(), "{source}");
+            assert!(check_source(LIB, source).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn resolves_chained_import_aliases() {
+        use Unmanaged::Clock;
+        use Unmanaged::Spawn;
+        for (source, expected) in [
+            (
+                "use std::thread as a; use a as b; fn f() { b::spawn(|| {}); }",
+                vec![Spawn],
+            ),
+            (
+                "use std::thread::spawn as go; use go as run; fn f() { run(|| {}); }",
+                vec![Spawn],
+            ),
+            (
+                "use std::time::Instant as A; use A as B; use B as C; fn f() { C::now(); }",
+                vec![Clock],
+            ),
+            (
+                "use std::thread as a; use self::a as b; use b::spawn as go; fn f() { go(|| {}); }",
+                vec![Spawn],
+            ),
+            (
+                "use self::{a::sleep as nap}; use std::thread as a; fn f() { nap(D); }",
+                vec![Clock],
+            ),
+            (
+                "use std::thread as th; fn f() { self::th::spawn(|| {}); }",
+                vec![Spawn],
+            ),
+            (
+                "fn f() { use run as go; go(|| {}); } use std::thread::spawn as run;",
+                vec![Spawn],
+            ),
+            (
+                "use std::thread as th; use th::*; fn f() { spawn(|| {}); }",
+                vec![Spawn],
+            ),
+            (
+                "use std::thread::*; use spawn as go; fn f() { go(|| {}); }",
+                vec![Spawn],
+            ),
+        ] {
+            assert_eq!(unmanaged_kinds(source), expected, "{source}");
+        }
+        for source in [
+            "use a as b; use b as a; fn f() { b::spawn(|| {}); a(); b(); }",
+            "use a as a; fn f() { a::spawn(|| {}); a(); }",
+            "use a as b; use b as c; use c as a; use std::thread::*; fn f() { c(|| {}); }",
+            "use a::x as b; use b::y as a; fn f() { a::spawn(|| {}); }",
+            "use log::log; use std::thread as log2; fn f() { log(x); log::spawn(x); }",
+        ] {
+            assert!(unmanaged_kinds(source).is_empty(), "{source}");
+            assert!(check_source(LIB, source).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn counts_turbofish_calls_of_imported_and_full_paths() {
+        use Unmanaged::Spawn;
+        for (source, expected) in [
+            (
+                "use std::thread::spawn; fn f() { spawn::<_, ()>(|| ()); }",
+                vec![Spawn],
+            ),
+            (
+                "use std::thread::spawn as go; fn f() { go::<F, T>(f); }",
+                vec![Spawn],
+            ),
+            (
+                "use std::thread::spawn as go; use go as run; fn f() { run::<F, T>(f); }",
+                vec![Spawn],
+            ),
+            ("fn f() { thread::spawn::<F, T>(f); }", vec![Spawn]),
+            (
+                "fn f() { std::thread::spawn::<_, Box<dyn Fn() -> Vec<Vec<u8>>>>(f).join(); }",
+                vec![Spawn],
+            ),
+            (
+                "use tokio::task::spawn_blocking as block; async fn f() { block::<_, Result<(), E>>(w).await; }",
+                vec![Spawn],
+            ),
+            (
+                "use std::thread::scope; fn f() { scope::<_, ()>(|s| { s.spawn(a); }); }",
+                vec![Spawn; 2],
+            ),
+            (
+                "fn f() { handle.spawn_blocking::<_, u8>(work); }",
+                vec![Spawn],
+            ),
+            (
+                "fn f() { std::thread::Builder::new().spawn::<_, ()>(work)?.join(); }",
+                vec![Spawn],
+            ),
+            (
+                "fn f() { std::thread::Builder::new().name::<String>(n).spawn(work); }",
+                vec![Spawn],
+            ),
+        ] {
+            assert_eq!(unmanaged_kinds(source), expected, "{source}");
+        }
+        let source = "use std::thread::spawn;\nfn f() { spawn::<_, ()>(|| ()); }";
+        let error = check_source(LIB, source).unwrap_err();
+        assert!(
+            error.starts_with(&format!("{LIB}:2: unmanaged thread or task spawn")),
+            "{error}"
+        );
+        // A turbofish in a type, a path that continues after its turbofish and a function
+        // item that is not called are not call sites.
+        for source in [
+            "use std::thread::{spawn, Builder}; fn f() { let x: Vec::<u8> = Vec::new(); let b: Builder::<> = make(); }",
+            "use std::thread::spawn as go; fn f() { let x = go::<F, T>::OUTPUT; go::<F>::new(); }",
+            "use std::thread::scope; fn f(x: Wrapper::<scope>) -> Option::<u8> { None }",
+            "use std::thread::spawn; fn f() { let g = spawn::<F, T>; }",
+            "use std::thread::spawn; fn f() { let x = spawn::<(u8,) ; }",
+            "fn f() { let s = handle.spawn::<u8>; }",
+        ] {
+            assert!(unmanaged_kinds(source).is_empty(), "{source}");
+            assert!(check_source(LIB, source).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn counts_each_unmanaged_call_path_once() {
+        use Unmanaged::Clock;
+        use Unmanaged::Entropy;
+        use Unmanaged::Spawn;
+        for (source, expected) in [
+            ("fn f() { tokio::time::Instant::now(); }", vec![Clock]),
+            (
+                "async fn f() { tokio::time::sleep_until(t).await; }",
+                vec![Clock],
+            ),
+            (
+                "fn f() { rand::thread_rng(); getrandom::getrandom(&mut b); }",
+                vec![Entropy, Entropy],
+            ),
+            (
+                "fn f() { std::thread::Builder::new().name(n).spawn(work)?.join(); }",
+                vec![Spawn],
+            ),
+            ("fn f() { Handle::current().spawn(work()); }", vec![Spawn]),
+            (
+                "fn f() { std::thread::scope(|s| { s.spawn(a); s.spawn(b); }); }",
+                vec![Spawn; 3],
+            ),
+        ] {
+            assert_eq!(unmanaged_kinds(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn ignores_unmanaged_paths_that_never_run() {
+        for source in [
+            "const NAME: &str = stringify!(std::thread::spawn);",
+            "const NAME: &str = concat!(\"at \", stringify!(Instant::now()));",
+            "const DOC: &str = include_str!(\"thread/spawn.md\");",
+            "fn f() -> bool { cfg!(feature = \"rand\") }",
+            "#[doc = \"tokio::spawn\"] #[instrument(skip(std::thread::spawn))] fn f() {}",
+            "#![attribute(rand::rng, Instant::now)]",
+            "/// Calls `std::thread::spawn`.\nfn f() {}",
+        ] {
+            assert!(unmanaged_kinds(source).is_empty(), "{source}");
+            assert!(check_source(LIB, source).is_ok(), "{source}");
+        }
+        for source in [
+            "fn f() { log::info!(\"{:?}\", Instant::now()); }",
+            "fn f() { let handles = vec![std::thread::spawn(work)]; }",
+        ] {
+            assert_eq!(unmanaged_kinds(source).len(), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn inert_macro_bodies_never_register_imports_or_test_scopes() {
+        use Unmanaged::Spawn;
+        for (source, expected) in [
+            // A `use` written as text binds nothing, so `t::spawn` is not `std::thread::spawn`.
+            (
+                "const S: &str = stringify!(use std::thread as t;); fn f() { t::spawn(w); }",
+                vec![],
+            ),
+            (
+                "const S: &str = concat!(stringify!(use std::thread::*;)); fn f() { spawn(w); }",
+                vec![],
+            ),
+            // A test attribute written as text removes none of the code around it.
+            (
+                "fn f() { stringify!(#![cfg(test)]); std::thread::spawn(w); }",
+                vec![Spawn],
+            ),
+            (
+                "stringify! { #[cfg(test)] } fn f() { std::thread::spawn(w); }",
+                vec![Spawn],
+            ),
+            (
+                "const S: &str = stringify!(#[test]); fn f() { std::thread::spawn(w); }",
+                vec![Spawn],
+            ),
+        ] {
+            assert_eq!(unmanaged_kinds(source), expected, "{source}");
+        }
+        let hidden = "fn f() { stringify!(#![cfg(test)]); println!(\"no\"); }";
+        assert!(check_source(LIB, hidden).is_err(), "{hidden}");
+        assert_eq!(
+            test_module_paths(
+                "crates/goose-io/src/lib.rs",
+                "const S: &str = stringify!(#[cfg(test)] mod hidden;); #[cfg(test)] mod tests;",
+            ),
+            ["crates/goose-io/src/tests.rs", "crates/goose-io/src/tests/"]
+        );
+    }
+
+    #[test]
+    fn counts_spawn_local_method_calls_as_spawns() {
+        for source in [
+            "fn f(local: &LocalSet) { local.spawn_local(work()); }",
+            "fn f() { tokio::task::LocalSet::new().spawn_local(work()); }",
+            "fn f(local: &LocalSet) { local.spawn_local::<F>(work()); }",
+        ] {
+            assert_eq!(unmanaged_kinds(source), [Unmanaged::Spawn], "{source}");
+            let error = check_source(LIB, source).unwrap_err();
+            assert!(error.contains("unmanaged thread or task spawn"), "{error}");
+        }
+        assert!(unmanaged_kinds("fn f(s: &S) -> bool { s.spawn_local }").is_empty());
+    }
+
+    #[test]
+    fn reviewed_counts_are_exact_and_name_counted_sources() {
+        let &(path, clock, entropy, spawn) = UNMANAGED_ALLOWLIST
+            .iter()
+            .find(|(_, clock, entropy, spawn)| *clock > 0 && *entropy > 0 && *spawn > 0)
+            .unwrap();
+        for lowered in [
+            (clock - 1, entropy, spawn),
+            (clock, entropy - 1, spawn),
+            (clock, entropy, spawn - 1),
+        ] {
+            let (clock, entropy, spawn) = lowered;
+            let error = check_source(path, &reviewed_sites(clock, entropy, spawn)).unwrap_err();
+            let fix = format!("lower the entry to (\"{path}\", {clock}, {entropy}, {spawn})");
+            assert!(error.starts_with(&format!("{path}: ")), "{error}");
+            assert!(error.contains(&fix), "{error}");
+        }
+        let error = check_source(path, "fn f() {}").unwrap_err();
+        assert!(error.ends_with("remove the entry"), "{error}");
+
+        let counted: BTreeSet<_> = UNMANAGED_ALLOWLIST.iter().map(|(path, ..)| *path).collect();
+        assert!(check_unmanaged_allowlist(UNMANAGED_ALLOWLIST, &counted).is_ok());
+        let stale = [
+            (path, clock, entropy, spawn),
+            ("crates/goose-io/src/gone.rs", 1, 0, 0),
+        ];
+        let error = check_unmanaged_allowlist(&stale, &counted).unwrap_err();
+        assert!(
+            error.starts_with("crates/goose-io/src/gone.rs: "),
+            "{error}"
+        );
+        assert!(error.contains("remove the entry"), "{error}");
+        let empty = [(path, 0, 0, 0)];
+        assert!(check_unmanaged_allowlist(&empty, &counted).is_err());
+
+        for path in [
+            "crates/goose-exec/src/pool.rs",
+            "crates/goose-test-utils/src/dst/mod.rs",
+        ] {
+            assert!(counts_unmanaged(path, false), "{path}");
+            assert!(!counts_unmanaged(path, true), "{path}");
+        }
+        for path in [
+            "crates/goose-ir/src/runtime/sim.rs",
+            "crates/goose-ir/src/global.rs",
+            "crates/goose-exec/tests/a.rs",
+            "crates/goose-bench/src/lib.rs",
+            "xtask/src/policy.rs",
+        ] {
+            assert!(!counts_unmanaged(path, false), "{path}");
         }
     }
 }

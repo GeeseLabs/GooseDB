@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Differential row-by-row reference oracle, `.slt` SQL logic test runner, and deterministic
-//! TPC-H dataset fixtures for verifying SQL and execution parity.
+//! Differential row-by-row reference oracle, `.slt` SQL logic test runner, deterministic
+//! TPC-H dataset fixtures for verifying SQL and execution parity, and single-seed
+//! deterministic simulation scenarios (`goose-dst`).
 
 pub mod comparison;
 pub mod data_gen;
+pub mod dst;
 pub mod error;
 pub mod fixtures;
 pub mod fuzz;

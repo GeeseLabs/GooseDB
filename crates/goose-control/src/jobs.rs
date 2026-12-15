@@ -19,8 +19,6 @@ mod store;
 pub(crate) mod view;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -58,14 +56,30 @@ pub fn new_job_id() -> String {
     static STATE: Mutex<(u64, u16, u64)> = Mutex::new((0, 0, 0));
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+    let context = goose_ir::GlobalContext::current();
+    if let Some(runtime) = context.simulation() {
+        // Virtual time, a per-run tag, and the run's own sequence: replayable for a
+        // seed and ordered by creation, independent of other runs in the process.
+        let tag = goose_ir::runtime::EntropyDomain::Ids.derive_seed(runtime.seed()) as u16;
+        let ms = u64::try_from(context.now_unix_millis()).unwrap_or(0);
+        return encode_job_id(
+            (u128::from(ms) << 80)
+                | (u128::from(tag) << 64)
+                | u128::from(runtime.next_sequence(goose_ir::runtime::EntropyDomain::Ids)),
+        );
+    }
     let now = now_epoch_ms();
     let mut state = STATE.lock();
     let (last_ms, hi, lo) = &mut *state;
     if now > *last_ms || (*last_ms, *hi, *lo) == (0, 0, 0) {
-        let time = goose_ir::GlobalContext::current().now_system_time();
         let mut hash = blake3::Hasher::new();
         // Include a random seed even if two hosts report identical clocks and process IDs.
-        hash.update(&RandomState::new().hash_one(time).to_le_bytes());
+        hash.update(
+            &context
+                .entropy_u64(goose_ir::runtime::EntropyDomain::Ids)
+                .to_le_bytes(),
+        );
+        hash.update(&context.now_unix_nanos().to_le_bytes());
         hash.update(&std::process::id().to_le_bytes());
         hash.update(&SEQUENCE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
         hash.update(goose_io::new_run_id().as_bytes());
@@ -84,6 +98,10 @@ pub fn new_job_id() -> String {
     }
     let bits = (u128::from(*last_ms) << 80) | (u128::from(*hi) << 64) | u128::from(*lo);
     drop(state);
+    encode_job_id(bits)
+}
+
+fn encode_job_id(bits: u128) -> String {
     let mut id = String::with_capacity(30);
     id.push_str("job_");
     for shift in (0..26).rev() {
@@ -2333,3 +2351,25 @@ fn default_input_limit_scales_with_memory_capacity() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod simulated_ids {
+    use goose_ir::GlobalContext;
+    use goose_ir::runtime::SimRuntime;
+
+    #[test]
+    fn simulated_job_ids_replay_by_seed_and_sort_by_creation() {
+        let ids = |seed| {
+            let context = GlobalContext::isolated()
+                .simulation(SimRuntime::from_seed(seed))
+                .build();
+            let _entered = context.enter();
+            (0..4).map(|_| super::new_job_id()).collect::<Vec<_>>()
+        };
+        let first = ids(5);
+        assert_eq!(first, ids(5));
+        assert_ne!(first, ids(6));
+        assert!(first.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(first.iter().all(|id| super::is_valid_job_id(id)));
+    }
+}

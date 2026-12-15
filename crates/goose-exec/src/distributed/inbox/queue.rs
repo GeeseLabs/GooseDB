@@ -279,20 +279,26 @@ pub(super) struct BucketQueue {
 /// for the frame. Unrelated wakeups must not restart the frame timeout.
 pub(super) struct CapacityWait {
     pub(super) available: usize,
-    pub(super) deadline: fastant::Instant,
+    /// On the context's monotonic clock, so the timeout follows virtual time under
+    /// a simulation runtime.
+    pub(super) deadline_ns: u64,
 }
 
 impl BucketQueue {
-    pub(super) fn stalled(&mut self, available: usize, now: fastant::Instant) -> bool {
-        let wait = self.capacity_wait.get_or_insert_with(|| CapacityWait {
+    /// Records the capacity available to a refused frame at `now_ns` and returns the
+    /// instant its wait times out unless more capacity appears first.
+    pub(super) fn capacity_deadline(&mut self, available: usize, now_ns: u64) -> u64 {
+        let timeout = crate::distributed::transport::FRAME_TIMEOUT.as_nanos() as u64;
+        let deadline_ns = now_ns.saturating_add(timeout);
+        let wait = self.capacity_wait.get_or_insert(CapacityWait {
             available,
-            deadline: now + crate::distributed::transport::FRAME_TIMEOUT,
+            deadline_ns,
         });
         if available > wait.available {
             wait.available = available;
-            wait.deadline = now + crate::distributed::transport::FRAME_TIMEOUT;
+            wait.deadline_ns = deadline_ns;
         }
-        now >= wait.deadline
+        wait.deadline_ns
     }
 
     pub(super) fn take_spill_stats(&mut self) -> (u64, u64) {
@@ -424,7 +430,8 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
-    /// Commit the payload and its physical reservation together or roll back both.
+    /// Commit the payload and its physical reservation together or roll back both,
+    /// including when the physical reservation unwinds.
     pub(super) fn try_charge(
         &mut self,
         chunk: &HotChunk,
@@ -432,22 +439,27 @@ impl Ledger {
         donor: Option<&mut MemoryReservation>,
     ) -> Result<usize, AdmissionRefusal> {
         let added = self.charge_hot(chunk, true);
-        let attempted = self.bytes;
-        let failure = if attempted > limit {
-            AdmissionRefusal::InboxLimit { attempted }
-        } else {
-            let result = match (&mut self.reservation, donor) {
-                (Some(r), Some(donor)) => r.try_adopt(donor, attempted),
-                (Some(r), None) => r.try_resize(attempted),
-                (None, _) => Ok(()),
-            };
-            match result {
-                Ok(()) => return Ok(added),
-                Err(error) => AdmissionRefusal::Backing { attempted, error },
-            }
+        let mut provisional = ProvisionalCharge {
+            ledger: self,
+            chunk,
+            committed: false,
         };
-        self.charge_hot(chunk, false);
-        Err(failure)
+        let attempted = provisional.ledger.bytes;
+        if attempted > limit {
+            return Err(AdmissionRefusal::InboxLimit { attempted });
+        }
+        let result = match (&mut provisional.ledger.reservation, donor) {
+            (Some(r), Some(donor)) => r.try_adopt(donor, attempted),
+            (Some(r), None) => r.try_resize(attempted),
+            (None, _) => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                provisional.committed = true;
+                Ok(added)
+            }
+            Err(error) => Err(AdmissionRefusal::Backing { attempted, error }),
+        }
     }
 
     pub(super) fn release(&mut self) {
@@ -505,6 +517,23 @@ impl Ledger {
                 }
                 cost
             }
+        }
+    }
+}
+
+/// A logical ledger charge that is undone on drop unless the physical reservation
+/// admitted it, so a refusal or an unwinding reservation leaves no phantom bytes or
+/// allocation references behind.
+struct ProvisionalCharge<'a> {
+    ledger: &'a mut Ledger,
+    chunk: &'a HotChunk,
+    committed: bool,
+}
+
+impl Drop for ProvisionalCharge<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.ledger.charge_hot(self.chunk, false);
         }
     }
 }

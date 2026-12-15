@@ -15,6 +15,8 @@
 // The build scripts also load global.rs by path, which changes the child module directory.
 #[path = "global/cpu_clock.rs"]
 mod cpu_clock;
+#[path = "runtime/mod.rs"]
+pub mod runtime;
 use std::any::Any;
 use std::any::TypeId;
 use std::cell::RefCell;
@@ -29,6 +31,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::task::Context;
@@ -38,6 +41,9 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 pub use cpu_clock::ThreadCpuClock;
+use runtime::Clock;
+use runtime::EntropyDomain;
+use runtime::SimRuntime;
 
 #[derive(Clone, Copy)]
 enum HostMode {
@@ -49,6 +55,7 @@ enum HostMode {
 // the same configuration and make deterministic overrides in tests.
 #[expect(
     clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "GlobalContext is the sole host OS boundary"
 )]
 impl HostMode {
@@ -64,6 +71,21 @@ impl HostMode {
             Self::System => SystemTime::now(),
             Self::Hermetic => UNIX_EPOCH,
         }
+    }
+
+    /// Elapsed time is not a host input, so isolated contexts read it too:
+    /// deadlines must expire even when wall-clock time is fixed.
+    fn monotonic_ns(self) -> u64 {
+        static ORIGIN: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+        // Start at 1 so a reading is never mistaken for an unset deadline.
+        u64::try_from(ORIGIN.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    fn entropy(self, domain: EntropyDomain) -> u64 {
+        use std::hash::BuildHasher;
+        std::hash::RandomState::new().hash_one(domain)
     }
 
     fn parallelism(self) -> usize {
@@ -231,6 +253,8 @@ pub struct GlobalContext {
     home: Option<PathBuf>,
     working_dir: Option<PathBuf>,
     clock: Option<SystemTime>,
+    monotonic: Option<Arc<dyn Clock>>,
+    simulation: Option<Arc<SimRuntime>>,
     parallelism: Option<usize>,
     cgroup_limit: Option<Option<usize>>,
     open_file_limit: Option<Option<usize>>,
@@ -273,6 +297,8 @@ impl GlobalContext {
             home: self.home.clone(),
             working_dir: self.working_dir.clone(),
             clock: self.clock,
+            monotonic: self.monotonic.clone(),
+            simulation: self.simulation.clone(),
             parallelism: self.parallelism,
             cgroup_limit: self.cgroup_limit,
             open_file_limit: self.open_file_limit,
@@ -376,8 +402,46 @@ impl GlobalContext {
         }
     }
 
+    /// Wall-clock time. Under a simulation runtime it is the fixed start time (or the
+    /// Unix epoch) plus elapsed virtual time.
     pub fn now_system_time(&self) -> SystemTime {
+        if let Some(runtime) = &self.simulation {
+            let start = self.clock.unwrap_or(UNIX_EPOCH);
+            // Virtual time is at most `u64::MAX` nanoseconds (about 584 years). A platform
+            // that cannot represent the sum has no meaningful wall-clock answer.
+            return start
+                .checked_add(Duration::from_nanos(runtime.now_ns()))
+                .expect("virtual time exceeds the platform's wall-clock range");
+        }
         self.clock.unwrap_or_else(|| self.host.now())
+    }
+
+    /// Monotonic nanoseconds for deadlines and timeouts. Unlike
+    /// [`now_system_time`](Self::now_system_time), it advances under a fixed wall clock.
+    /// A simulation runtime is the only clock while installed, so deadlines and the
+    /// cooperative scheduler always read the same virtual time.
+    pub fn monotonic_ns(&self) -> u64 {
+        if let Some(runtime) = &self.simulation {
+            return runtime.now_ns();
+        }
+        match &self.monotonic {
+            Some(clock) => clock.now_ns(),
+            None => self.host.monotonic_ns(),
+        }
+    }
+
+    /// The simulation runtime installed on this context, if any.
+    pub fn simulation(&self) -> Option<&Arc<SimRuntime>> {
+        self.simulation.as_ref()
+    }
+
+    /// A 64-bit value from `domain`: seeded under a simulation runtime, otherwise
+    /// drawn from host randomness.
+    pub fn entropy_u64(&self, domain: EntropyDomain) -> u64 {
+        match &self.simulation {
+            Some(runtime) => runtime.next_u64(domain),
+            None => self.host.entropy(domain),
+        }
     }
 
     pub fn now_unix_secs(&self) -> i64 {
@@ -405,8 +469,13 @@ impl GlobalContext {
         }
     }
 
-    /// CPU time consumed by the calling thread when provided by this host.
+    /// CPU time consumed by the calling thread when provided by this host. Under a
+    /// simulation runtime every logical driver runs on one thread, so this is virtual
+    /// time and never the host's thread clock.
     pub fn thread_cpu_time_ns(&self) -> Option<u64> {
+        if let Some(runtime) = &self.simulation {
+            return Some(runtime.now_ns());
+        }
         if matches!(self.host, HostMode::Hermetic) {
             return None;
         }
@@ -699,6 +768,8 @@ impl GlobalContextBuilder {
             home: None,
             working_dir: None,
             clock: None,
+            monotonic: None,
+            simulation: None,
             parallelism: None,
             cgroup_limit: None,
             open_file_limit: None,
@@ -743,6 +814,20 @@ impl GlobalContextBuilder {
         } else {
             UNIX_EPOCH + offset
         })
+    }
+
+    /// Replaces the monotonic clock used for deadlines and timeouts. A simulation
+    /// runtime, if one is installed, takes precedence regardless of call order.
+    pub fn monotonic_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.0.monotonic = Some(clock);
+        self
+    }
+
+    /// Runs every component that reads this context under `runtime`: virtual time,
+    /// seeded entropy and hashing, and the cooperative single-thread scheduler.
+    pub fn simulation(mut self, runtime: Arc<SimRuntime>) -> Self {
+        self.0.simulation = Some(runtime);
+        self
     }
 
     pub fn parallelism(mut self, parallelism: usize) -> Self {
@@ -843,6 +928,77 @@ mod tests {
             assert!(outer.extension::<u64>().is_none());
         }
         assert!(Arc::ptr_eq(&GlobalContext::current(), &ambient));
+    }
+
+    #[test]
+    fn monotonic_time_advances_under_a_fixed_wall_clock() {
+        let fixed = GlobalContext::isolated().unix_micros(7).build();
+        let first = fixed.monotonic_ns();
+        assert!(first > 0);
+        assert!(fixed.monotonic_ns() >= first);
+        assert_eq!(fixed.now_unix_micros(), 7);
+        let clock = Arc::new(runtime::SimClock::new(5));
+        let manual = GlobalContext::isolated()
+            .monotonic_clock(clock.clone())
+            .build();
+        clock.advance_by(10);
+        assert_eq!(manual.monotonic_ns(), 15);
+        assert_eq!(manual.fork_extensions().monotonic_ns(), 15);
+    }
+
+    #[test]
+    fn a_simulation_runtime_supplies_time_entropy_and_no_cpu_clock() {
+        let context = |seed| {
+            GlobalContext::isolated()
+                .unix_micros(1_000)
+                .simulation(SimRuntime::from_seed(seed))
+                .build()
+        };
+        let sim = context(11);
+        let runtime = sim.simulation().unwrap().clone();
+        assert_eq!(sim.monotonic_ns(), 0);
+        runtime.advance_by(2_000_000);
+        assert_eq!(sim.monotonic_ns(), 2_000_000);
+        assert_eq!(sim.now_unix_micros(), 3_000);
+        assert_eq!(sim.thread_cpu_time_ns(), Some(2_000_000));
+        assert!(sim.executor_thread_clock().is_none());
+        let draws = |context: &GlobalContext| {
+            [
+                EntropyDomain::Ids,
+                EntropyDomain::Ids,
+                EntropyDomain::Network,
+            ]
+            .map(|domain| context.entropy_u64(domain))
+        };
+        assert_eq!(draws(&context(11)), draws(&context(11)));
+        assert_ne!(draws(&context(11)), draws(&context(12)));
+        let forked = sim.fork_extensions();
+        assert!(Arc::ptr_eq(forked.simulation().unwrap(), &runtime));
+        assert!(GlobalContext::isolated().build().simulation().is_none());
+    }
+
+    #[test]
+    fn a_simulation_is_the_only_monotonic_clock_regardless_of_builder_order() {
+        let runtime = SimRuntime::from_seed(1);
+        let other = Arc::new(runtime::SimClock::new(1_000_000));
+        let before = GlobalContext::isolated()
+            .simulation(runtime.clone())
+            .monotonic_clock(other.clone())
+            .build();
+        let after = GlobalContext::isolated()
+            .monotonic_clock(other.clone())
+            .simulation(runtime.clone())
+            .build();
+        runtime.advance_by(7);
+        other.advance_by(1);
+        assert_eq!(before.monotonic_ns(), 7);
+        assert_eq!(after.monotonic_ns(), 7);
+        // A system-host context forked with a simulation never reads host CPU clocks.
+        let host = GlobalContext::builder_from_host()
+            .simulation(runtime.clone())
+            .build();
+        assert_eq!(host.thread_cpu_time_ns(), Some(7));
+        assert!(host.executor_thread_clock().is_none());
     }
 
     #[test]

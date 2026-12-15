@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use fastant::Instant;
 use goose_ir::GlobalContext;
 
+use crate::engine::ProfileStart;
 use crate::metrics::ScanTiming;
 
 // Shift the sampled interval across morsels. Typical short morsels get at most
@@ -23,7 +23,9 @@ const INTERVAL_STRIDE: u64 = 32;
 
 pub(super) struct ScanReadTimer {
     phase: u64,
-    since: Instant,
+    /// Under a simulation runtime this is virtual time, so a simulated profile
+    /// never carries a host timestamp.
+    since: ProfileStart,
     cpu_start: Option<u64>,
     pub(super) timing: ScanTiming,
 }
@@ -33,7 +35,7 @@ impl ScanReadTimer {
         let phase = sequence.wrapping_mul(13);
         Self {
             phase,
-            since: Instant::now(),
+            since: ProfileStart::now(),
             cpu_start: Self::sample_cpu(phase),
             timing: ScanTiming::default(),
         }
@@ -48,12 +50,12 @@ impl ScanReadTimer {
     }
 
     pub(super) fn start(&mut self) {
-        self.since = Instant::now();
+        self.since = ProfileStart::now();
         self.cpu_start = Self::sample_cpu(self.phase);
     }
 
     pub(super) fn stop(&mut self) -> u64 {
-        let wall_ns = self.since.elapsed().as_nanos() as u64;
+        let wall_ns = self.since.elapsed_ns();
         self.timing.read_intervals += 1;
         if self.phase.is_multiple_of(INTERVAL_STRIDE) {
             let cpu = self.cpu_start.take().and_then(|start| {
@@ -99,6 +101,31 @@ mod tests {
         assert_eq!(timing.sampled_cpu_ns, 0);
         assert_eq!(timing.sampled_wall_ns, 0);
         assert!(timing.summary().contains("cpu_ms=unavailable"));
+    }
+
+    #[test]
+    fn simulated_scan_intervals_report_only_virtual_time() {
+        let runtime = goose_ir::runtime::SimRuntime::from_seed(7);
+        let context = GlobalContext::isolated()
+            .simulation(runtime.clone())
+            .build();
+        let _entered = context.enter();
+        let mut timer = ScanReadTimer::new(0);
+        runtime.advance_by(1_500);
+        assert_eq!(timer.stop(), 1_500);
+        timer.start();
+        // An interval without virtual progress is empty however long the host takes.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(timer.stop(), 0);
+        assert_eq!(timer.timing.read_intervals, 2);
+        assert_eq!(timer.timing.cpu_samples, 1);
+        assert_eq!(timer.timing.sampled_wall_ns, 1_500);
+        assert_eq!(timer.timing.sampled_cpu_ns, 1_500);
+
+        let started = ProfileStart::now();
+        assert!(matches!(started, ProfileStart::Virtual(_)));
+        runtime.advance_by(250);
+        assert_eq!(started.elapsed_ns(), 250);
     }
 
     #[test]

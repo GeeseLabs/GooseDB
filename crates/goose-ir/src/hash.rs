@@ -35,23 +35,96 @@ pub fn hash_value(value: impl Hash) -> u64 {
     hasher.digest()
 }
 
-/// Local maps use a process-specific seed. Keep the derived secret out of each map.
+/// Seed for process-local tables: random per process, or derived from the master seed
+/// when the calling thread runs under a simulation runtime.
+fn ambient_seed() -> Option<u64> {
+    if !crate::runtime::simulation_installed() {
+        return None;
+    }
+    crate::GlobalContext::current()
+        .simulation()
+        .map(|runtime| runtime.hash_seed())
+}
+
+fn process_builder() -> &'static Xxh3_64Builder {
+    static BUILDER: LazyLock<Xxh3_64Builder> = LazyLock::new(|| {
+        Xxh3_64Builder::with_seed(
+            crate::GlobalContext::global().entropy_u64(crate::runtime::EntropyDomain::Hash),
+        )
+    });
+    &BUILDER
+}
+
+fn seeded_hasher(seed: Option<u64>) -> Xxh3_64 {
+    match seed {
+        None => process_builder().build_hasher(),
+        Some(seed) => {
+            // Deriving the XXH3 secret is costly, so keep the last simulation seed's builder.
+            thread_local! {
+                static SEEDED: std::cell::Cell<Option<(u64, Xxh3_64Builder)>> =
+                    const { std::cell::Cell::new(None) };
+            }
+            SEEDED.with(|cached| {
+                let builder = match cached.get() {
+                    Some((cached_seed, builder)) if cached_seed == seed => builder,
+                    _ => {
+                        let builder = Xxh3_64Builder::with_seed(seed);
+                        cached.set(Some((seed, builder)));
+                        builder
+                    }
+                };
+                builder.build_hasher()
+            })
+        }
+    }
+}
+
+/// Hashes with the process seed, which never changes for the life of the process.
+/// A map, probe table or fingerprint built under one context therefore agrees with
+/// lookups from any other context, including one with a simulation runtime. Being a
+/// unit value it cannot carry a simulation seed, so use it only where the seed never
+/// reaches a result (lookups and equality). Tables whose iteration order is observable
+/// use [`TableHashState`], which captures a simulation's seed at construction.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TableHashBuilder;
 
 impl BuildHasher for TableHashBuilder {
     type Hasher = Xxh3_64;
 
+    #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        static BUILDER: LazyLock<Xxh3_64Builder> = LazyLock::new(|| {
-            Xxh3_64Builder::with_seed(std::hash::RandomState::new().hash_one(0_u8))
-        });
-        BUILDER.build_hasher()
+        process_builder().build_hasher()
     }
 }
 
-pub type TableMap<K, V> = std::collections::HashMap<K, V, TableHashBuilder>;
-pub type TableSet<K> = std::collections::HashSet<K, TableHashBuilder>;
+/// Table hasher captured at construction: the process seed, or the simulation seed
+/// when the table was created under a simulation runtime. A table never changes
+/// hashers after construction, even if it moves to another thread or context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableHashState {
+    /// Zero selects the process seed; simulation seeds are never zero.
+    seed: u64,
+}
+
+impl Default for TableHashState {
+    fn default() -> Self {
+        Self {
+            seed: ambient_seed().unwrap_or(0),
+        }
+    }
+}
+
+impl BuildHasher for TableHashState {
+    type Hasher = Xxh3_64;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        seeded_hasher((self.seed != 0).then_some(self.seed))
+    }
+}
+
+pub type TableMap<K, V> = std::collections::HashMap<K, V, TableHashState>;
+pub type TableSet<K> = std::collections::HashSet<K, TableHashState>;
 
 #[cfg(test)]
 mod tests {
@@ -63,5 +136,66 @@ mod tests {
         assert_eq!(hash_bytes(b"abc"), 0x78af_5f94_892f_3950);
         assert_eq!(hash_u64(42), 0xd5a6_f8c8_38df_27c8);
         assert_eq!(hash_u64(u64::MAX), 0x5111_c7e4_7d78_4413);
+    }
+
+    #[test]
+    fn simulated_tables_hash_by_seed_and_keep_their_hasher() {
+        use crate::GlobalContext;
+        use crate::runtime::SimRuntime;
+
+        let digest = |seed: u64| {
+            let context = GlobalContext::isolated()
+                .simulation(SimRuntime::from_seed(seed))
+                .build();
+            let _entered = context.enter();
+            let table: TableSet<u64> = (0..64).collect();
+            let order: Vec<_> = table.iter().copied().collect();
+            (TableHashState::default().hash_one(42_u64), order, table)
+        };
+        let (first, order, table) = digest(9);
+        let (second, replay, _) = digest(9);
+        assert_eq!(first, second);
+        assert_eq!(order, replay);
+        assert_ne!(first, digest(10).0);
+        // The table was built under the simulation and is probed outside it.
+        assert!((0..64).all(|key| table.contains(&key)));
+        assert_eq!(table.iter().copied().collect::<Vec<_>>(), order);
+        assert_eq!(TableHashState::default(), TableHashState { seed: 0 });
+    }
+
+    #[test]
+    fn unit_builder_maps_keep_their_keys_across_context_boundaries() {
+        use std::collections::HashMap;
+
+        use crate::GlobalContext;
+        use crate::runtime::SimRuntime;
+
+        let simulated = |seed: u64| {
+            GlobalContext::isolated()
+                .simulation(SimRuntime::from_seed(seed))
+                .build()
+        };
+        let fingerprint = TableHashBuilder.hash_one("token");
+        let mut outside: HashMap<u64, u64, TableHashBuilder> = HashMap::default();
+        outside.extend((0..256).map(|key| (key, key * 2)));
+        let inside = {
+            let context = simulated(9);
+            let _entered = context.enter();
+            // Built outside, probed inside two different runtimes.
+            assert!((0..256).all(|key| outside.get(&key) == Some(&(key * 2))));
+            assert_eq!(TableHashBuilder.hash_one("token"), fingerprint);
+            let mut inside: HashMap<u64, u64, TableHashBuilder> = HashMap::default();
+            inside.extend((0..256).map(|key| (key, key + 1)));
+            inside
+        };
+        {
+            let context = simulated(10);
+            let _entered = context.enter();
+            assert!((0..256).all(|key| inside.get(&key) == Some(&(key + 1))));
+            assert_eq!(TableHashBuilder.hash_one("token"), fingerprint);
+        }
+        // Built inside a runtime, probed outside after it ended.
+        assert!((0..256).all(|key| inside.get(&key) == Some(&(key + 1))));
+        assert_eq!(TableHashBuilder.hash_one("token"), fingerprint);
     }
 }
