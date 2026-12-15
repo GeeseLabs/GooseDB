@@ -734,7 +734,6 @@ export function App() {
             style={{
               background: "var(--surface)",
               border: "var(--bw) solid var(--border)",
-              boxShadow: "var(--shadow-sm)",
               color: "var(--ink)",
             }}
           >
