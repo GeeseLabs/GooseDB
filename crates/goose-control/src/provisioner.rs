@@ -116,36 +116,22 @@ impl WorkerProvisioner for WebhookProvisioner {
         plan: &'a ProvisioningPlan,
     ) -> BoxFuture<'a, exn::Result<(), ControlError>> {
         Box::pin(async move {
-            let response = if let Some(ref tok) = self.token {
-                let body = serde_json::to_vec(plan)
-                    .map_err(|e| ControlError::internal(format!("Webhook encode error: {e}")))?;
-                let auth = format!("Bearer {tok}");
-                crate::http_request(
-                    "POST",
-                    &self.url,
-                    Some(&body),
-                    &[
-                        ("Authorization", auth.as_str()),
-                        ("Content-Type", "application/json"),
-                    ],
-                )
+            let body = serde_json::to_vec(plan)
+                .map_err(|e| ControlError::internal(format!("Webhook encode error: {e}")))?;
+            let auth = self.token.as_ref().map(|tok| format!("Bearer {tok}"));
+            let mut headers = Vec::with_capacity(2);
+            if let Some(auth) = auth.as_deref() {
+                headers.push(("Authorization", auth));
+            }
+            headers.push(("Content-Type", "application/json"));
+            let response = crate::http_request("POST", &self.url, Some(&body), &headers)
                 .await
                 .map_err(|error| {
                     ControlError::transport(format!(
                         "Pool webhook unavailable: {}",
                         goose_io::redact_uri_in_text(&error.message)
                     ))
-                })?
-            } else {
-                crate::http_post_json(&self.url, plan)
-                    .await
-                    .map_err(|error| {
-                        ControlError::transport(format!(
-                            "Pool webhook unavailable: {}",
-                            goose_io::redact_uri_in_text(&error.message)
-                        ))
-                    })?
-            };
+                })?;
             if (200..300).contains(&response.status) {
                 Ok(())
             } else {

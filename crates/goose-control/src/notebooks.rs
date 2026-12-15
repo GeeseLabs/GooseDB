@@ -343,8 +343,7 @@ fn version_for_source(
         };
     }
 
-    if let Some(pq) = any.downcast_ref::<ParquetTableSource>() {
-        let keys = pq.keys();
+    let stamped_version = |kind: &str, keys: &[String]| {
         let locs: Vec<String> = if !keys.is_empty() {
             keys.to_vec()
         } else if let Some(loc) = location.filter(|l| !l.is_empty()) {
@@ -353,16 +352,20 @@ fn version_for_source(
             Vec::new()
         };
         let (etag, mtime_ms, size_bytes, digest) = stamp_locations(&locs, credentials);
-        return SourceVersionDto {
-            table: redacted_table,
-            kind: "parquet".into(),
+        SourceVersionDto {
+            table: redacted_table.clone(),
+            kind: kind.into(),
             location: location.filter(|l| !l.is_empty()).map(goose_io::redact_uri),
             snapshot_id: None,
             etag,
             mtime_ms,
             size_bytes: size_bytes.or_else(|| source.estimated_size_bytes()),
-            fingerprint: format!("parquet:{digest}"),
-        };
+            fingerprint: format!("{kind}:{digest}"),
+        }
+    };
+
+    if let Some(pq) = any.downcast_ref::<ParquetTableSource>() {
+        return stamped_version("parquet", pq.keys());
     }
 
     if let Some(text) = any.downcast_ref::<goose_io::TextTableSource>() {
@@ -371,43 +374,11 @@ fn version_for_source(
             goose_io::TextFormat::Tsv => "tsv",
             goose_io::TextFormat::Jsonl => "jsonl",
         };
-        let keys = text.keys();
-        let locs: Vec<String> = if !keys.is_empty() {
-            keys.to_vec()
-        } else if let Some(loc) = location.filter(|l| !l.is_empty()) {
-            vec![loc.to_owned()]
-        } else {
-            Vec::new()
-        };
-        let (etag, mtime_ms, size_bytes, digest) = stamp_locations(&locs, credentials);
-        return SourceVersionDto {
-            table: redacted_table,
-            kind: kind.into(),
-            location: location.filter(|l| !l.is_empty()).map(goose_io::redact_uri),
-            snapshot_id: None,
-            etag,
-            mtime_ms,
-            size_bytes: size_bytes.or_else(|| source.estimated_size_bytes()),
-            fingerprint: format!("{kind}:{digest}"),
-        };
+        return stamped_version(kind, text.keys());
     }
 
     if any.is::<goose_io::GooseTableSource>() {
-        let locs: Vec<String> = location
-            .filter(|l| !l.is_empty())
-            .map(|l| vec![l.to_owned()])
-            .unwrap_or_default();
-        let (etag, mtime_ms, size_bytes, digest) = stamp_locations(&locs, credentials);
-        return SourceVersionDto {
-            table: redacted_table,
-            kind: "goose".into(),
-            location: location.filter(|l| !l.is_empty()).map(goose_io::redact_uri),
-            snapshot_id: None,
-            etag,
-            mtime_ms,
-            size_bytes: size_bytes.or_else(|| source.estimated_size_bytes()),
-            fingerprint: format!("goose:{digest}"),
-        };
+        return stamped_version("goose", &[]);
     }
 
     if any.is::<goose_io::SampleTableSource>() || any.is::<goose_io::SampleMetadataSource>() {
@@ -542,33 +513,27 @@ pub(crate) fn check_source_versions(
             &prev.table,
             crate::TableAccess::Show,
         )?;
+        let lookup_ver = |catalog: &ControlCatalog, record: &crate::TableRecord| {
+            let state = catalog.read_state();
+            let eff = state.session.effective_catalog();
+            eff.get(&record.name).map(|src| {
+                version_for_source(
+                    &prev.table,
+                    src.as_ref(),
+                    Some(&record.location),
+                    &record.storage_credentials(),
+                )
+            })
+        };
         let mut current_ver = None;
         if let Some(record) = probe.catalog.get_table(&prev.table) {
             let staged =
                 ControlCatalog::from_session(probe.catalog.read_session().registration_context());
             if let Ok(Some(refreshed)) = staged.refresh_source(&record) {
-                let staged_state = staged.read_state();
-                let eff = staged_state.session.effective_catalog();
-                if let Some(src) = eff.get(&refreshed.name) {
-                    current_ver = Some(version_for_source(
-                        &prev.table,
-                        src.as_ref(),
-                        Some(&refreshed.location),
-                        &refreshed.storage_credentials(),
-                    ));
-                }
+                current_ver = lookup_ver(&staged, &refreshed);
             }
             if current_ver.is_none() {
-                let state = probe.catalog.read_state();
-                let eff = state.session.effective_catalog();
-                if let Some(src) = eff.get(&record.name) {
-                    current_ver = Some(version_for_source(
-                        &prev.table,
-                        src.as_ref(),
-                        Some(&record.location),
-                        &record.storage_credentials(),
-                    ));
-                }
+                current_ver = lookup_ver(&probe.catalog, &record);
             }
         } else if let Ok(resolved) = probe.resolve_catalog_table(&prev.table)
             && let Some(source) = resolved.source
@@ -888,12 +853,15 @@ pub(crate) async fn route(
         let Some(dir) = notebooks_dir else {
             return HttpOut::json(200, &json!({ "enabled": false, "notebooks": [] }));
         };
-        return match crate::spawn_blocking(move || safe_fs::list_notebooks(&dir)).await {
-            Ok(Ok(notebooks)) => {
+        return match spawn_checked("Notebook list failed", move || {
+            safe_fs::list_notebooks(&dir)
+        })
+        .await
+        {
+            Ok(notebooks) => {
                 HttpOut::json(200, &json!({ "enabled": true, "notebooks": notebooks }))
             }
-            Ok(Err(e)) => HttpOut::error(&e),
-            Err(e) => HttpOut::error(&ControlError::internal(e.to_string())),
+            Err(e) => HttpOut::error(&e),
         };
     }
 
@@ -912,8 +880,12 @@ pub(crate) async fn route(
     };
 
     if req.method == "GET" {
-        return match crate::spawn_blocking(move || safe_fs::read_notebook(&dir, &name)).await {
-            Ok(Ok((content, updated_at_ms, size_bytes))) => {
+        return match spawn_checked("Notebook read failed", move || {
+            safe_fs::read_notebook(&dir, &name)
+        })
+        .await
+        {
+            Ok((content, updated_at_ms, size_bytes)) => {
                 let etag = notebook_etag(&content);
                 HttpOut::json(
                     200,
@@ -927,8 +899,7 @@ pub(crate) async fn route(
                 )
                 .with_header("ETag", etag)
             }
-            Ok(Err(e)) => HttpOut::error(&e),
-            Err(e) => HttpOut::error(&ControlError::internal(e.to_string())),
+            Err(e) => HttpOut::error(&e),
         };
     }
     if !matches!(req.method.as_str(), "PUT" | "DELETE") {
