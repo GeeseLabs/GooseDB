@@ -25,7 +25,6 @@ use goose_ir::ErrorFrame;
 use goose_ir::ErrorReport;
 use goose_ir::IrError;
 use goose_sql::SqlError;
-use goose_vector::VectorError;
 use goose_vector::report_from_exn_frame;
 
 /// Structured execution origin metadata serialized in HTTP / job `error_detail`.
@@ -210,22 +209,6 @@ impl ControlError {
         Self::new(ErrorCode::TableNotFound, message)
     }
 
-    pub fn ambiguous_column(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::AmbiguousColumn, message)
-    }
-
-    pub fn type_mismatch(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::TypeMismatch, message)
-    }
-
-    pub fn overflow(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::Overflow, message)
-    }
-
-    pub fn division_by_zero(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::DivisionByZero, message)
-    }
-
     pub fn access_denied(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::AccessDenied, message)
     }
@@ -254,10 +237,6 @@ impl ControlError {
         Self::new(ErrorCode::Transport, message)
     }
 
-    pub fn data_corruption(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::DataCorruption, message)
-    }
-
     pub fn expired(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Expired, message)
     }
@@ -266,16 +245,24 @@ impl ControlError {
         Self::new(ErrorCode::Internal, message)
     }
 
-    pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.to_string();
-        let report = report_from_exn_frame(code, message.clone(), err.frame());
+    fn raise_with_report<E: std::error::Error + Send + Sync + 'static>(
+        err: Exn<E>,
+        code: ErrorCode,
+        message: String,
+        report: Option<ErrorReport>,
+    ) -> Exn<Self> {
+        let report =
+            report.unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
         err.raise(Self::new(code, message).with_report(report))
     }
 
+    pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
+        let (code, message) = (err.code, err.to_string());
+        Self::raise_with_report(err, code, message, None)
+    }
+
     pub(crate) fn from_statement(err: Exn<SqlError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.to_string();
+        let (code, message) = (err.code, err.to_string());
         let report = report_from_exn_frame(code, message.clone(), err.frame());
         let mut error = Self::new(code, message).with_report(report);
         error.sql_location = SqlLocation::from_sql(&err).map(Box::new);
@@ -298,50 +285,35 @@ impl ControlError {
     }
 
     pub fn from_io(err: Exn<IoError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = report_from_exn_frame(code, message.clone(), err.frame());
-        err.raise(Self::new(code, message).with_report(report))
+        let (code, message) = (err.code, err.message.clone());
+        Self::raise_with_report(err, code, message, None)
     }
 
     pub fn from_exec(err: Exn<ExecError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = err
-            .report
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
-        err.raise(Self::new(code, message).with_report(report))
+        let (code, message, report) = (
+            err.code,
+            err.message.clone(),
+            err.report.as_deref().cloned(),
+        );
+        Self::raise_with_report(err, code, message, report)
     }
 
     pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = err
-            .report
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
-        err.raise(Self::new(code, message).with_report(report))
-    }
-
-    pub fn from_vector(err: Exn<VectorError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = report_from_exn_frame(code, message.clone(), err.frame());
-        err.raise(Self::new(code, message).with_report(report))
+        let (code, message, report) = (
+            err.code,
+            err.message.clone(),
+            err.report.as_deref().cloned(),
+        );
+        Self::raise_with_report(err, code, message, report)
     }
 
     pub fn from_dataframe(err: Exn<DataFrameError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = err
-            .report
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
-        err.raise(Self::new(code, message).with_report(report))
+        let (code, message, report) = (
+            err.code,
+            err.message.clone(),
+            err.report.as_deref().cloned(),
+        );
+        Self::raise_with_report(err, code, message, report)
     }
 }
 

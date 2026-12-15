@@ -333,12 +333,7 @@ fn cancelling_queued_or_provisioning_work_prevents_execution() {
 
 #[test]
 fn inline_lru_and_spill_page_boundaries() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     use goose_vector::RowVector;
-    use goose_vector::Vector;
     let probe = ControlPlane::new(Default::default());
     let response = probe
         .jobs
@@ -368,18 +363,14 @@ fn inline_lru_and_spill_page_boundaries() {
             .page(&c.jobs.store.get(&second).unwrap(), 0, 1)
             .is_err()
     );
-    let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
-    let v = Vector::from_scalars(
-        &DataType::Int64,
-        &(0..9000).map(ScalarValue::Int64).collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let b = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(v)]).unwrap();
-    c.catalog.register_memory("nums", schema, vec![b]);
+    register_int_table(&c, "nums", 0..9000, 9000);
     let sql = "select i, i as i, NULL as z from nums order by i";
     let error = c.jobs.execute(&c, sql, None).unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
     assert!(error.message.contains("stream_arrow"));
+    let failed = c.jobs.store.list(None, 1).pop().unwrap();
+    assert_eq!(failed.state, JobState::Failed);
+    assert!(failed.result_uri.is_none());
     let response = c.execute_sql(sql, None).unwrap();
     let returned = crate::batches_to_json_rows(&response.schema, &response.batches, 9000).1;
     drop(c);
@@ -398,14 +389,7 @@ fn inline_lru_and_spill_page_boundaries() {
     let c_disk = ControlPlane::new(Default::default())
         .with_job_store(Arc::new(MemoryJobStore::new(1)), disk_opts)
         .unwrap();
-    let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
-    let v = Vector::from_scalars(
-        &DataType::Int64,
-        &(0..9000).map(ScalarValue::Int64).collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let b = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(v)]).unwrap();
-    c_disk.catalog.register_memory("nums", schema, vec![b]);
+    register_int_table(&c_disk, "nums", 0..9000, 9000);
     let disk_resp = c_disk
         .jobs
         .execute(
@@ -495,22 +479,22 @@ fn inline_lru_and_spill_page_boundaries() {
     std::fs::remove_dir_all(&scratch_dir).unwrap();
 }
 
-#[test]
-fn ordered_parallel_project_with_duplicate_labels_keeps_all_9000_rows_in_order() {
+fn register_int_table(
+    control: &ControlPlane,
+    name: &str,
+    values: impl IntoIterator<Item = i64>,
+    chunk_size: usize,
+) {
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_vector::RowVector;
     use goose_vector::Vector;
-    let control = ControlPlane::new(crate::ControlPlaneConfig {
-        num_threads: 16,
-        ..Default::default()
-    });
     let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
-    let values: Vec<_> = (0..9000).rev().map(ScalarValue::Int64).collect();
-    let batches = values
-        .chunks(512)
+    let scalars: Vec<_> = values.into_iter().map(ScalarValue::Int64).collect();
+    let batches = scalars
+        .chunks(chunk_size.max(1))
         .map(|chunk| {
             RowVector::new(
                 Arc::new(schema.clone()),
@@ -521,7 +505,16 @@ fn ordered_parallel_project_with_duplicate_labels_keeps_all_9000_rows_in_order()
             .unwrap()
         })
         .collect();
-    control.catalog.register_memory("nums", schema, batches);
+    control.catalog.register_memory(name, schema, batches);
+}
+
+#[test]
+fn ordered_parallel_project_with_duplicate_labels_keeps_all_9000_rows_in_order() {
+    let control = ControlPlane::new(crate::ControlPlaneConfig {
+        num_threads: 16,
+        ..Default::default()
+    });
+    register_int_table(&control, "nums", (0..9000).rev(), 512);
     for _ in 0..12 {
         let result = control
             .execute_sql(
@@ -534,43 +527,6 @@ fn ordered_parallel_project_with_duplicate_labels_keeps_all_9000_rows_in_order()
             assert_eq!(row, &vec![json!(i), json!(i), Value::Null]);
         }
     }
-}
-
-#[test]
-fn memory_only_result_over_the_inline_limit_fails_the_job() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
-    use goose_vector::RowVector;
-    use goose_vector::Vector;
-
-    let opts = JobOptions {
-        scratch_dir: None,
-        max_inline_result_bytes: 32,
-        max_cached_result_bytes: 512,
-        ..Default::default()
-    };
-    let c = ControlPlane::new(Default::default())
-        .with_job_store(Arc::new(MemoryJobStore::new(20)), opts)
-        .unwrap();
-    let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
-    let v = Vector::from_scalars(
-        &DataType::Int64,
-        &(0..200).map(ScalarValue::Int64).collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let b = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(v)]).unwrap();
-    c.catalog.register_memory("nums_spill", schema, vec![b]);
-
-    let error = c
-        .jobs
-        .execute(&c, "select i from nums_spill order by i", None)
-        .unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
-    let record = c.jobs.store.list(None, 1).pop().unwrap();
-    assert_eq!(record.state, JobState::Failed);
-    assert!(record.result_uri.is_none());
 }
 
 #[cfg(unix)]

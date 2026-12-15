@@ -1461,12 +1461,6 @@ impl JobManager {
     ) -> Result<Vec<Vec<Value>>, results::PageError> {
         self.results.page(r, cursor, limit)
     }
-    pub fn column_stats(
-        &self,
-        r: &JobRecord,
-    ) -> Result<results::JobColumnStats, results::PageError> {
-        self.results.column_stats(r)
-    }
 
     pub(crate) fn query_view(
         &self,
@@ -1940,11 +1934,10 @@ impl JobManager {
         })?;
         self.run(control, &record.job_id, req, max_rows, false)
     }
-    pub(crate) fn waiting(
+    fn update_active(
         &self,
         id: &str,
-        need: usize,
-        state: JobState,
+        mutate: impl FnOnce(&mut Active, &mut JobRecord),
     ) -> exn::Result<(), ControlError> {
         let mut active = self.active.lock();
         let a = active
@@ -1958,14 +1951,24 @@ impl JobManager {
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
         a.observe_pool_wait(&mut j.progress);
-        a.pool_wait = Some((state, Instant::now()));
-        j.state = state;
-        j.progress.routing_reason = None;
-        j.progress.active_workers = 0;
-        j.progress.phase = format!("{state:?}").to_ascii_lowercase();
-        j.needed_workers = need;
-        j.routing_mode = Some(RoutingMode::DistributedCluster);
+        mutate(a, &mut j);
         self.hot.update(&j)
+    }
+    pub(crate) fn waiting(
+        &self,
+        id: &str,
+        need: usize,
+        state: JobState,
+    ) -> exn::Result<(), ControlError> {
+        self.update_active(id, |a, j| {
+            a.pool_wait = Some((state, Instant::now()));
+            j.state = state;
+            j.progress.routing_reason = None;
+            j.progress.active_workers = 0;
+            j.progress.phase = format!("{state:?}").to_ascii_lowercase();
+            j.needed_workers = need;
+            j.routing_mode = Some(RoutingMode::DistributedCluster);
+        })
     }
     pub(crate) fn routed(
         &self,
@@ -1975,29 +1978,18 @@ impl JobManager {
         estimated_bytes: Option<u64>,
         reason: &'static str,
     ) -> exn::Result<(), ControlError> {
-        let mut active = self.active.lock();
-        let a = active
-            .get_mut(id)
-            .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
-        if let Some(reason) = a.reason {
-            exn::bail!(reason.error());
-        }
-        let mut j = self
-            .hot
-            .get(id)
-            .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
-        a.observe_pool_wait(&mut j.progress);
-        a.pool_wait = None;
-        j.progress.routing_reason = Some(reason.into());
-        j.state = JobState::Running;
-        j.progress.phase = "running".into();
-        j.progress.active_workers = workers;
-        if estimated_bytes.is_some() {
-            j.progress.estimated_scan_bytes = estimated_bytes;
-        }
-        j.routing_mode = Some(mode);
-        j.needed_workers = workers;
-        self.hot.update(&j)
+        self.update_active(id, |a, j| {
+            a.pool_wait = None;
+            j.progress.routing_reason = Some(reason.into());
+            j.state = JobState::Running;
+            j.progress.phase = "running".into();
+            j.progress.active_workers = workers;
+            if estimated_bytes.is_some() {
+                j.progress.estimated_scan_bytes = estimated_bytes;
+            }
+            j.routing_mode = Some(mode);
+            j.needed_workers = workers;
+        })
     }
     fn run(
         &self,

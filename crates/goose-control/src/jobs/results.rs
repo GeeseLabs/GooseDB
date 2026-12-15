@@ -251,24 +251,21 @@ impl Results {
             exn::bail!(ControlError::internal("Results are not ready"));
         }
         if filters.is_empty() && sort.is_none() {
-            let data = self.open(r).map_err(page_err_to_control)?;
+            let data = self.open(r).map_err(ControlError::from)?;
             return Ok((data, r.total_rows));
         }
-        let schema = logical_schema(&r.columns).map_err(page_err_to_control)?;
+        let schema = logical_schema(&r.columns).map_err(ControlError::from)?;
         let compiled = super::view::compile_view(&r.job_id, &schema, filters, sort)?;
         if !self.is_available(r) {
             self.views.lock().remove_job(&r.job_id);
-            exn::bail!(ControlError::new(
-                goose_ir::ErrorCode::Expired,
-                "Results expired"
-            ));
+            exn::bail!(ControlError::expired("Results expired"));
         }
         if let Some((cached_schema, batches, total_rows)) =
             self.views.lock().get(&compiled.cache_key)
         {
             return Ok((ResultData::from_inline(cached_schema, batches), total_rows));
         }
-        let data = self.open(r).map_err(page_err_to_control)?;
+        let data = self.open(r).map_err(ControlError::from)?;
         let view = super::view::execute_view(
             data,
             &compiled,
@@ -362,7 +359,7 @@ impl Results {
         if filters.is_empty() {
             return self
                 .column_stats(r)
-                .map_err(|e| page_err_to_control(e).into());
+                .map_err(|e| ControlError::from(e).into());
         }
         let (data, _) = self.query_view(r, filters, None, max_rows, max_bytes)?;
         let schema = Arc::clone(&data.schema);
@@ -375,14 +372,16 @@ impl Results {
                 Arc::clone(&batches),
             ))
         })
-        .map_err(|e| page_err_to_control(e).into())
+        .map_err(|e| ControlError::from(e).into())
     }
 }
 
-fn page_err_to_control(err: PageError) -> ControlError {
-    match err {
-        PageError::Expired => ControlError::new(goose_ir::ErrorCode::Expired, "Results expired"),
-        PageError::Io(msg) => ControlError::internal(msg),
+impl From<PageError> for ControlError {
+    fn from(err: PageError) -> Self {
+        match err {
+            PageError::Expired => Self::expired("Results expired"),
+            PageError::Io(msg) => Self::internal(msg),
+        }
     }
 }
 
@@ -656,7 +655,7 @@ impl ColStatsAcc {
         } else {
             0.0
         };
-        if self.numeric {
+        let (distinct, min, max, avg, histogram, top_values) = if self.numeric {
             let has_num = self.non_null > 0 && self.num_min.is_finite() && self.num_max.is_finite();
             let histogram = if has_num && !self.hist_counts.is_empty() {
                 let bins = self.hist_counts.len();
@@ -683,20 +682,14 @@ impl ColStatsAcc {
             } else {
                 None
             };
-            ColumnStatsDto {
-                name: self.name,
-                data_type: self.data_type,
-                non_null: self.non_null,
-                null_count: self.null_count,
-                null_pct,
-                distinct: self.num_distinct.len(),
-                distinct_capped: self.distinct_capped,
-                min: has_num.then(|| fmt_num_stat(self.num_min)),
-                max: has_num.then(|| fmt_num_stat(self.num_max)),
-                avg: has_num.then(|| self.num_sum / (self.non_null as f64)),
+            (
+                self.num_distinct.len(),
+                has_num.then(|| fmt_num_stat(self.num_min)),
+                has_num.then(|| fmt_num_stat(self.num_max)),
+                has_num.then(|| self.num_sum / (self.non_null as f64)),
                 histogram,
-                top_values: None,
-            }
+                None,
+            )
         } else {
             let distinct = self.cat_freq.len();
             let mut entries: Vec<(String, usize)> = self.cat_freq.into_iter().collect();
@@ -714,20 +707,21 @@ impl ColStatsAcc {
                     },
                 })
                 .collect();
-            ColumnStatsDto {
-                name: self.name,
-                data_type: self.data_type,
-                non_null: self.non_null,
-                null_count: self.null_count,
-                null_pct,
-                distinct,
-                distinct_capped: self.distinct_capped,
-                min: None,
-                max: None,
-                avg: None,
-                histogram: None,
-                top_values: Some(top_values),
-            }
+            (distinct, None, None, None, None, Some(top_values))
+        };
+        ColumnStatsDto {
+            name: self.name,
+            data_type: self.data_type,
+            non_null: self.non_null,
+            null_count: self.null_count,
+            null_pct,
+            distinct,
+            distinct_capped: self.distinct_capped,
+            min,
+            max,
+            avg,
+            histogram,
+            top_values,
         }
     }
 }
@@ -1022,17 +1016,20 @@ impl TableSource for MaterializedParquetTableSource {
                 None => self.schema.clone(),
             };
             if projected_schema.fields.len() == batch.columns.len() {
-                batch.schema = projected_schema.clone();
-                for (i, f) in projected_schema.fields.iter().enumerate() {
-                    if f.data_type == DataType::Null {
-                        batch.columns[i] =
-                            Arc::new(Vector::new_null(DataType::Null, batch.num_rows));
-                    }
-                }
+                normalize_null_columns(batch, projected_schema);
             }
         }
         Ok(batches)
     }
+}
+
+fn normalize_null_columns(batch: &mut RowVector, schema: Arc<Schema>) {
+    for (i, f) in schema.fields.iter().enumerate() {
+        if f.data_type == DataType::Null {
+            batch.columns[i] = Arc::new(Vector::new_null(DataType::Null, batch.num_rows));
+        }
+    }
+    batch.schema = schema;
 }
 
 impl ResultData {
@@ -1156,13 +1153,7 @@ impl ResultData {
                         continue;
                     }
                     for mut b in src.read_morsel(&m, 4096)? {
-                        b.schema = self.schema.clone();
-                        for (i, f) in self.schema.fields.iter().enumerate() {
-                            if f.data_type == DataType::Null {
-                                b.columns[i] =
-                                    Arc::new(Vector::new_null(DataType::Null, b.num_rows));
-                            }
-                        }
+                        normalize_null_columns(&mut b, self.schema.clone());
                         emit(&b, &mut offset, &mut remaining)?;
                         if remaining == 0 {
                             break;
