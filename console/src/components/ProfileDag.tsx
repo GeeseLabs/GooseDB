@@ -851,7 +851,6 @@ export function ProfileDag({
                           }`,
                           borderLeft: `4px solid ${en.accent}`,
                           borderRadius: "var(--radius)",
-                          boxShadow: selected ? "var(--shadow-md)" : "var(--shadow-soft)",
                           padding: "9px 11px",
                           textAlign: "left",
                           display: "flex",

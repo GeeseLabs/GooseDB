@@ -84,9 +84,6 @@ function HatchDefs({ prefix }: { prefix: string }) {
       <pattern id={`${prefix}-mint`} width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
         <line x1="0" y1="0" x2="0" y2="5" stroke="var(--chart-hatch-mint)" strokeWidth="1.6" />
       </pattern>
-      <pattern id={`${prefix}-blue`} width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
-        <line x1="0" y1="0" x2="0" y2="5" stroke="var(--chart-hatch-blue)" strokeWidth="1.6" />
-      </pattern>
     </defs>
   );
 }
@@ -95,39 +92,24 @@ function PeakCallout({
   plot,
   rawX,
   label,
-  tone,
-  pointer = false,
 }: {
   plot: PlotMetrics;
   rawX: number;
   label: string;
-  tone: "mint" | "ink";
-  pointer?: boolean;
 }) {
   const badgeW = Math.max(76, label.length * 6.5 + 16);
   const cx = clamp(rawX, plot.padL + badgeW / 2 + 2, plot.w - plot.padR - badgeW / 2 - 2);
-  const isMint = tone === "mint";
   return (
     <g>
-      {pointer && (
-        <line
-          x1={rawX}
-          y1={plot.padT - 4}
-          x2={rawX}
-          y2={plot.padT + 2}
-          stroke="var(--chart-frame)"
-          strokeWidth="1.2"
-        />
-      )}
       <rect
         x={cx - badgeW / 2}
         y={4}
         width={badgeW}
         height={17}
         rx="3"
-        fill={isMint ? "var(--chart-peak-bg)" : "var(--chart-callout-bg)"}
-        stroke={isMint ? "var(--chart-frame)" : undefined}
-        strokeWidth={isMint ? "1.2" : undefined}
+        fill="var(--chart-peak-bg)"
+        stroke="var(--chart-frame)"
+        strokeWidth="1.2"
       />
       <text
         x={cx}
@@ -135,8 +117,8 @@ function PeakCallout({
         textAnchor="middle"
         fontFamily="var(--font-mono)"
         fontSize="9.5"
-        fontWeight={isMint ? "800" : "700"}
-        fill={isMint ? "var(--chart-peak-ink)" : "var(--chart-callout-ink)"}
+        fontWeight="800"
+        fill="var(--chart-peak-ink)"
       >
         {label}
       </text>
@@ -163,7 +145,6 @@ function ChartTooltip({
         right: !alignLeft ? 20 : undefined,
         background: "var(--surface)",
         border: "var(--bw) solid var(--border)",
-        boxShadow: "var(--shadow-sm)",
         color: "var(--ink)",
         minWidth,
       }}
@@ -502,7 +483,7 @@ export function PerWorkerTimeSeriesChart({
                 {peakNote && (
                   <g>
                     <circle cx={xAt(peakNote.idx)} cy={yScale(peakNote.val)} r="4" fill="var(--chart-peak-bg)" stroke="var(--chart-1)" strokeWidth="2" />
-                    <PeakCallout plot={plot} rawX={xAt(peakNote.idx)} label={peakNote.label} tone="mint" />
+                    <PeakCallout plot={plot} rawX={xAt(peakNote.idx)} label={peakNote.label} />
                   </g>
                 )}
                 {hoverIdx != null && (
