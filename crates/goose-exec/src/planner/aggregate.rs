@@ -17,6 +17,7 @@
 use goose_ir::AggFunc;
 
 use super::*;
+use crate::config::AggregatePhases;
 
 pub(super) struct RollupWindowHint {
     pub(super) local_win: goose_ir::WindowExpr,
@@ -90,7 +91,10 @@ impl PhysicalPlanner<'_> {
         })?;
         goose_ir::plan::validate_default_groups(default_groups, group_exprs, &inp.schema(), schema)
             .map_err(ExecError::from)?;
-        if default_groups.is_empty()
+        let phases = self.config.plan_overrides.aggregate_phases;
+        let multi_phase = phases != AggregatePhases::Single;
+        if multi_phase
+            && default_groups.is_empty()
             && !group_exprs.is_empty()
             && let Some(key) = distinct_count_key(aggr_exprs)
         {
@@ -133,7 +137,8 @@ impl PhysicalPlanner<'_> {
             positions.clear();
             already_partitioned = true;
         }
-        if num_workers > 1
+        if multi_phase
+            && num_workers > 1
             && default_groups.is_empty()
             && !already_partitioned
             && !matches!(input, LogicalPlan::Expand { .. })
@@ -157,15 +162,26 @@ impl PhysicalPlanner<'_> {
             matches!(expression, Expr::Aggregate { func, distinct, .. }
                 if *distinct || func.is_holistic())
         });
-        let (input, mode) = if let Some(eager) = eager::plan(
-            &inp,
-            group_exprs,
-            aggr_exprs,
-            schema,
-            num_workers,
-            self.catalog,
-            self.stats,
-        )? {
+        let eager = if multi_phase {
+            eager::plan(
+                &inp,
+                group_exprs,
+                aggr_exprs,
+                schema,
+                num_workers,
+                self.catalog,
+                self.stats,
+            )?
+        } else {
+            None
+        };
+        let single_phase = requires_single_phase
+            || match phases {
+                AggregatePhases::CostBased => num_workers == 1 || already_partitioned,
+                AggregatePhases::Single => true,
+                AggregatePhases::Split => false,
+            };
+        let (input, mode) = if let Some(eager) = eager {
             if num_workers > 1 && matches!(eager.1, HashAggMode::Final) {
                 let mut stream = eager.0;
                 if let Some(hint) = window_hint {
@@ -221,7 +237,7 @@ impl PhysicalPlanner<'_> {
             } else {
                 eager
             }
-        } else if num_workers == 1 || requires_single_phase || already_partitioned {
+        } else if single_phase {
             (inp, HashAggMode::Single)
         } else {
             let (partial, _) = partial(inp, group_exprs.to_vec(), aggr_exprs, None)?;

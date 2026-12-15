@@ -381,6 +381,21 @@ inspect the diff and the adjacent `.snap.new` file. To accept an intentional pla
 change, run the affected test with `INSTA_UPDATE=always`, review the resulting
 `.snap` diff, and commit it with the optimizer change.
 
+The real-statistics suite plans the TPC-H and TPC-DS queries from the SF1 statistics in
+`tests/optimizer/real_stats/` for one, four and sixteen workers. Each case in
+`crates/goose-dataframe/tests/snapshots/` shows the SQL above its physical plans. Run
+`cargo test -p goose-dataframe --test behavior physical_plans`.
+
+### Physical plan alternatives
+
+`ExecutionConfig::plan_overrides` ([config.rs](crates/goose-exec/src/config.rs)) forces a
+join distribution, reverses join build sides, or fixes the number of aggregation phases. These
+overrides are diagnostic and default to the cost-based choice.
+`cargo test -p goose-test-utils --test physical_differential` runs the 22 TPC-H queries over the
+SF 0.01 sample on one and four workers under each override. Every result must equal the
+cost-based result exactly, and each override must change at least one plan. When a planner
+choice gains a new alternative, add an override and a case there.
+
 ## Documentation and release notes
 
 Follow the [documentation style guide](docs/contributing/doc-style.md) when writing guides, architecture pages, and changelog entries.

@@ -15,6 +15,7 @@
 //! Join orientation, key coercion and input distribution.
 
 use super::*;
+use crate::config::JoinDistribution;
 
 impl PhysicalPlanner<'_> {
     pub(super) fn plan_asof_join(
@@ -449,12 +450,31 @@ impl PhysicalPlanner<'_> {
                 && matches!(join_type, JoinType::Inner | JoinType::Right))
             .then(|| broadcast_cost(l_est.broadcast_bytes, rbytes))
             .flatten();
-            // Only construct the inverted tree if it can beat the known legal alternatives.
-            let flipped = left_cost
-                .filter(|c| {
-                    right_cost.is_none_or(|r| *c < r) && repart_cost.is_none_or(|h| *c <= h)
-                })
-                .and_then(|_| {
+            let forced =
+                if right_already_broadcast || (join_type == JoinType::LeftMarkIn && !can_hash) {
+                    // Reuse an already-broadcasted build (e.g. a shared Broadcast CTE) directly
+                    // even if the probe is already hash-partitioned, and without a hashable
+                    // correlation key every LeftMarkIn probe needs the full domain.
+                    Some(size::Strategy::BroadcastRight)
+                } else {
+                    forced_join_distribution(
+                        self.config.plan_overrides.join_distribution,
+                        join_type,
+                        can_hash,
+                        l_est.broadcast_bytes,
+                        r_est.broadcast_bytes,
+                    )
+                };
+            // Only construct the inverted tree if it is forced or can beat the known legal
+            // alternatives.
+            let broadcast_left = match forced {
+                Some(strategy) => strategy == size::Strategy::BroadcastLeft,
+                None => left_cost.is_some_and(|c| {
+                    right_cost.is_none_or(|r| c < r) && repart_cost.is_none_or(|h| c <= h)
+                }),
+            };
+            let flipped = broadcast_left
+                .then(|| {
                     flip_join(
                         &p_left,
                         &p_right,
@@ -466,36 +486,33 @@ impl PhysicalPlanner<'_> {
                         None,
                         Some(num_workers),
                     )
-                });
-            let strategy =
-                if right_already_broadcast || (join_type == JoinType::LeftMarkIn && !can_hash) {
-                    // Reuse an already-broadcasted build (e.g. a shared Broadcast CTE) directly
-                    // even if the probe is already hash-partitioned, and without a hashable
-                    // correlation key every LeftMarkIn probe needs the full domain.
-                    Some(size::Strategy::BroadcastRight)
-                } else {
-                    sizes.choose_cost(
-                        "join distribution (exchange bytes)",
-                        &[
-                            (
-                                size::Strategy::BroadcastRight,
-                                right_cost.map(|c| {
-                                    size::Cost::broadcast(c, r_est.broadcast_bytes, num_workers)
-                                }),
-                            ),
-                            (
-                                size::Strategy::BroadcastLeft,
-                                flipped.as_ref().and(left_cost).map(|c| {
-                                    size::Cost::broadcast(c, l_est.broadcast_bytes, num_workers)
-                                }),
-                            ),
-                            (
-                                size::Strategy::Repartition,
-                                repart_cost.map(|c| size::Cost::repartition(c, rbytes)),
-                            ),
-                        ],
-                    )
-                };
+                })
+                .flatten();
+            let strategy = if forced.is_some() {
+                forced
+            } else {
+                sizes.choose_cost(
+                    "join distribution (exchange bytes)",
+                    &[
+                        (
+                            size::Strategy::BroadcastRight,
+                            right_cost.map(|c| {
+                                size::Cost::broadcast(c, r_est.broadcast_bytes, num_workers)
+                            }),
+                        ),
+                        (
+                            size::Strategy::BroadcastLeft,
+                            flipped.as_ref().and(left_cost).map(|c| {
+                                size::Cost::broadcast(c, l_est.broadcast_bytes, num_workers)
+                            }),
+                        ),
+                        (
+                            size::Strategy::Repartition,
+                            repart_cost.map(|c| size::Cost::repartition(c, rbytes)),
+                        ),
+                    ],
+                )
+            };
             if let (Some(size::Strategy::BroadcastLeft), Some(flipped)) = (strategy, flipped) {
                 return Ok(flipped);
             }
@@ -563,7 +580,8 @@ impl PhysicalPlanner<'_> {
                         l_est,
                         r_est,
                     )
-                    || should_flip_semi_join(join_type, &filter, l_est, r_est));
+                    || should_flip_semi_join(join_type, &filter, l_est, r_est))
+                    != self.config.plan_overrides.flip_join_build;
                 if flip_co_partitioned
                     && let Some(flipped) = flip_join(
                         &p_left,
@@ -610,6 +628,7 @@ impl PhysicalPlanner<'_> {
                     r_est,
                 )
                 || should_flip_semi_join(join_type, &filter, l_est, r_est))
+                != self.config.plan_overrides.flip_join_build
                 && let Some(flipped) = flip_join(
                     &p_left,
                     &p_right,
@@ -881,6 +900,30 @@ fn filtered_group_keys(input: &LogicalPlan, on: &[(Expr, Expr)]) -> bool {
             on.iter()
                 .any(|(key, _)| goose_ir::properties::direct_slot(key, schema) == Some(slot))
         })
+}
+
+/// Apply a diagnostic distribution override where the join type admits it. A forced
+/// broadcast replicates the smaller legal input, so an inner or right join may flip.
+fn forced_join_distribution(
+    policy: JoinDistribution,
+    join_type: JoinType,
+    can_hash: bool,
+    left_bytes: u64,
+    right_bytes: u64,
+) -> Option<size::Strategy> {
+    match policy {
+        JoinDistribution::CostBased => None,
+        JoinDistribution::Repartition => can_hash.then_some(size::Strategy::Repartition),
+        JoinDistribution::BroadcastSmaller => {
+            let right = !matches!(join_type, JoinType::Right | JoinType::Full);
+            let left = matches!(join_type, JoinType::Inner | JoinType::Right);
+            if left && (!right || left_bytes < right_bytes) {
+                Some(size::Strategy::BroadcastLeft)
+            } else {
+                right.then_some(size::Strategy::BroadcastRight)
+            }
+        }
+    }
 }
 
 fn should_flip_local_join(

@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Plan both worker topologies from SF1 metadata alone. Small on-disk tables
-//! separately exercise ingestion and pruning through the public SQL path.
+//! Plan one, four and sixteen workers from SF1 metadata alone. Each snapshot case
+//! shows the SQL beside its physical plans. Small on-disk tables separately exercise
+//! ingestion and pruning through the public SQL path.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -298,7 +299,8 @@ impl RealStatsCatalog {
         else {
             panic!("{id} expected a query");
         };
-        for workers in [1, 16] {
+        writeln!(out, "== {id}\n{}", sql.trim()).unwrap();
+        for workers in [1, 4, 16] {
             let config = ExecutionConfig {
                 num_drivers: 8,
                 hash_partitions: 32,
@@ -330,7 +332,7 @@ impl RealStatsCatalog {
             verify_plan_layouts(&plan, workers, &self.sources)
                 .unwrap_or_else(|e| panic!("{id} w={workers} layout: {e}\n{tree}"));
 
-            writeln!(out, "=== {id} w={workers} ===").unwrap();
+            writeln!(out, "---- physical plan, workers={workers}").unwrap();
             // Derived expressions can refer to process-global column IDs. Keep the
             // operators, scan projections, pushed predicates and join residuals.
             for line in tree.lines() {
@@ -347,14 +349,14 @@ impl RealStatsCatalog {
                 };
                 writeln!(out, "{summary}").unwrap();
             }
-            out.push('\n');
         }
+        out.push('\n');
     }
 }
 
 fn assert_plans(name: &str, plans: String) {
     insta::with_settings!({
-        snapshot_path => "../../../../tests/optimizer/real_stats",
+        snapshot_path => "../snapshots",
         prepend_module_to_snapshot => false,
         omit_expression => true
     }, {
@@ -363,7 +365,7 @@ fn assert_plans(name: &str, plans: String) {
 }
 
 #[test]
-fn tpch_sf1_real_stats_plans_22q() {
+fn tpch_sf1_physical_plans_22q() {
     let catalog = RealStatsCatalog::load(
         include_str!("../../../../tests/optimizer/real_stats/tpch_sf1_stats.json"),
         8,
@@ -371,11 +373,14 @@ fn tpch_sf1_real_stats_plans_22q() {
     let queries: Vec<_> = (1..=22)
         .map(|n| (format!("Q{n:02}"), lookup_sample_query("tpch", n).unwrap()))
         .collect();
-    assert_plans("tpch_sf1_22q", catalog.render_suite(&queries));
+    assert_plans(
+        "physical_plans_tpch_sf1_22q",
+        catalog.render_suite(&queries),
+    );
 }
 
 #[test]
-fn tpcds_sf1_real_stats_plans_99q() {
+fn tpcds_sf1_physical_plans_99q() {
     let catalog = RealStatsCatalog::load(
         include_str!("../../../../tests/optimizer/real_stats/tpcds_sf1_stats.json"),
         24,
@@ -396,7 +401,10 @@ fn tpcds_sf1_real_stats_plans_99q() {
             (id, sql)
         })
         .collect();
-    assert_plans("tpcds_sf1_99q", catalog.render_suite(&ordered));
+    assert_plans(
+        "physical_plans_tpcds_sf1_99q",
+        catalog.render_suite(&ordered),
+    );
 }
 
 fn events(ids: std::ops::Range<i64>) -> (Schema, RowVector) {

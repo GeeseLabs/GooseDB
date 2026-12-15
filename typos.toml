@@ -30,7 +30,7 @@ extend-exclude = [
   "/docs/.vitepress/theme/components/blog/data/perfSql.ts",
   # Extracted TPC-H/TPC-DS Parquet column stats and SQL/plan snapshots contain upstream benchmark strings.
   "/tests/optimizer/real_stats/*.json",
-  "/tests/optimizer/real_stats/*.snap",
+  "/crates/goose-dataframe/tests/snapshots/physical_plans_*.snap",
 ]
 ignore-hidden = false
 
