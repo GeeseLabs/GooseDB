@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_exec::FastPathSet;
 use goose_test_utils::Comparison;
 use serde::Deserialize;
 use serde::Serialize;
@@ -213,8 +214,10 @@ impl QuerySuite {
         root: &Path,
         scratch: &Path,
         threads: usize,
+        disabled_fast_paths: FastPathSet,
     ) -> exn::Result<SessionContext, BenchError> {
         let cfg = ExecutionConfig::default()
+            .with_disabled_fast_paths(disabled_fast_paths)
             .with_num_drivers(threads.max(1))
             .with_memory_limit_bytes(Some(self.memory_limit_bytes));
         let mut ctx = SessionContext::with_config(cfg).with_spill_dir(scratch);

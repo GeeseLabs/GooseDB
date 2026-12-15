@@ -97,11 +97,12 @@ impl PhysicalPlanner<'_> {
             // The compact grouped set needs a single table locally. Pair
             // materialization pays for itself when it reduces network rows
             // or the estimated working set requires spillable deduplication.
-            if num_workers > 1
+            if (num_workers > 1
                 || self
                     .config
                     .memory_limit_bytes
-                    .is_some_and(|limit| sizes.size(input).est_bytes >= (limit / 2) as u64)
+                    .is_some_and(|limit| sizes.size(input).est_bytes >= (limit / 2) as u64))
+                && self.config.fast_paths.select(FastPath::AggPairCount)
             {
                 return plan_pair_count(inp, group_exprs, key, schema, num_workers, &positions);
             }
@@ -139,6 +140,10 @@ impl PhysicalPlanner<'_> {
             && !matches!(input, LogicalPlan::Expand { .. })
             && let Some(spec) =
                 analyze_distributed_distinct(group_exprs, aggr_exprs, &inp.schema(), schema)?
+            && self
+                .config
+                .fast_paths
+                .select(FastPath::AggDistributedDistinct)
         {
             return plan_distributed_distinct(
                 inp,
@@ -157,15 +162,18 @@ impl PhysicalPlanner<'_> {
             matches!(expression, Expr::Aggregate { func, distinct, .. }
                 if *distinct || func.is_holistic())
         });
-        let (input, mode) = if let Some(eager) = eager::plan(
-            &inp,
-            group_exprs,
-            aggr_exprs,
-            schema,
-            num_workers,
-            self.catalog,
-            self.stats,
-        )? {
+        let eager = self.config.fast_paths.try_attempt(FastPath::AggEager, || {
+            eager::plan(
+                &inp,
+                group_exprs,
+                aggr_exprs,
+                schema,
+                num_workers,
+                self.catalog,
+                self.stats,
+            )
+        })?;
+        let (input, mode) = if let Some(eager) = eager {
             if num_workers > 1 && matches!(eager.1, HashAggMode::Final) {
                 let mut stream = eager.0;
                 if let Some(hint) = window_hint {

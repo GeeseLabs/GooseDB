@@ -191,7 +191,8 @@ pub(super) fn prepare_streaming_distinct_grouping(
         ctx.config.aggregate_partitions(),
         dedup_metrics,
     )?
-    .with_memory_pool(ctx.memory_pool.as_ref());
+    .with_memory_pool(ctx.memory_pool.as_ref())
+    .with_fast_paths(&ctx.config.fast_paths);
     configure_parallel_groups(&mut dedup_exec, input_schema, ctx);
 
     let parent_group_exprs: Vec<Expr> = dedup_schema.fields[..num_groups]
@@ -208,7 +209,8 @@ pub(super) fn prepare_streaming_distinct_grouping(
         ctx.config.aggregate_partitions(),
         parent_metrics,
     )?
-    .with_memory_pool(ctx.memory_pool.as_ref());
+    .with_memory_pool(ctx.memory_pool.as_ref())
+    .with_fast_paths(&ctx.config.fast_paths);
     configure_parallel_groups(&mut parent_exec, &dedup_schema, ctx);
 
     Ok(Some(StreamingDistinctPlan {

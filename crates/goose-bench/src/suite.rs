@@ -16,6 +16,7 @@
 //! `cargo x bench`.
 
 mod blindspot;
+pub mod fast_paths;
 mod input;
 
 use std::fmt::Write as _;
@@ -30,6 +31,7 @@ use goose_dataframe::QueryStream;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
+use goose_exec::FastPathSet;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -105,7 +107,10 @@ pub struct BenchConfig {
     pub compare_baseline: Option<PathBuf>,
     pub allow_cross_config: bool,
     pub max_regression_pct: f64,
+    /// Comma-separated substrings; a workload runs when its name contains any of them.
     pub filter: Option<String>,
+    /// Diagnostic only: specialized execution paths to replace with their generic equivalents.
+    pub disabled_fast_paths: FastPathSet,
 }
 
 impl Default for BenchConfig {
@@ -126,6 +131,7 @@ impl Default for BenchConfig {
             allow_cross_config: false,
             max_regression_pct: DEFAULT_MAX_REGRESSION_PCT,
             filter: None,
+            disabled_fast_paths: FastPathSet::default(),
         }
     }
 }
@@ -167,6 +173,9 @@ pub struct WorkloadResult {
     pub spilled_bytes: u64,
     pub pruned_row_groups: u64,
     pub samples_ms: Vec<f64>,
+    /// Fast paths whose selection condition held during the first run of this workload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_paths: Vec<String>,
 }
 
 /// Hash used for the canonical, length-delimited result cells in this report.
@@ -194,6 +203,8 @@ pub struct BenchReport {
     pub warmup: usize,
     pub iterations: usize,
     pub dataset_bytes: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disabled_fast_paths: String,
     pub workloads: Vec<WorkloadResult>,
 }
 
@@ -1249,8 +1260,10 @@ fn build_context(
     threads: usize,
     spill_dir: Option<&Path>,
     memory_limit_bytes: Option<usize>,
+    disabled_fast_paths: FastPathSet,
 ) -> exn::Result<SessionContext, BenchError> {
     let mut cfg = ExecutionConfig::default()
+        .with_disabled_fast_paths(disabled_fast_paths)
         .with_num_drivers(threads.max(1))
         .with_morsel_size(32_768)
         .with_batch_size(4_096);
@@ -1334,7 +1347,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                 spill_workload: false,
             }));
             external_tolerances.extend(suite.tolerances());
-            let ctx = suite.context(root, spill_dir, cfg.threads)?;
+            let ctx = suite.context(root, spill_dir, cfg.threads, cfg.disabled_fast_paths)?;
             (
                 ctx,
                 None,
@@ -1368,7 +1381,8 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                         cfg.row_group_size,
                     )?;
 
-                    let normal_ctx = build_context(&dataset, cfg.threads, None, None)?;
+                    let normal_ctx =
+                        build_context(&dataset, cfg.threads, None, None, cfg.disabled_fast_paths)?;
                     // Scale spill memory cap so q08_external_lz4_spill reliably triggers
                     // DiskSpillRuntime across quick (100k), default (500k), and small test (4k)
                     // row counts!
@@ -1384,6 +1398,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                         cfg.threads.min(4),
                         Some(spill_dir),
                         Some(spill_mem_limit),
+                        cfg.disabled_fast_paths,
                     )?;
 
                     (
@@ -1403,8 +1418,12 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                         cfg.rows,
                         cfg.row_group_size,
                     )?;
-                    let normal_ctx =
-                        blindspot::build_blindspot_context(&dataset, cfg.threads, Some(spill_dir))?;
+                    let normal_ctx = blindspot::build_blindspot_context(
+                        &dataset,
+                        cfg.threads,
+                        Some(spill_dir),
+                        cfg.disabled_fast_paths,
+                    )?;
                     (
                         normal_ctx,
                         None,
@@ -1423,7 +1442,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
 
     for wl in workloads {
         if let Some(ref f) = cfg.filter
-            && !wl.name.contains(f.as_str())
+            && !f.split(',').any(|part| wl.name.contains(part))
         {
             continue;
         }
@@ -1447,12 +1466,16 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         let tolerance = tolerance_for(tolerances, wl.name);
         let comparison = tolerance.map(|t| t.comparison);
         let mut expected: Option<ResultSignature> = None;
+        let selections = ctx.config().fast_paths.selections();
+        let mut fast_paths = None;
         for _ in 0..cfg.warmup {
             let started = Instant::now();
             let stream = session
                 .query(wl.sql, &[])
                 .map_err(BenchError::from_dataframe)?;
             let (sig, _, _) = consume_benchmark_result(stream, &plan, started, wl, tolerance)?;
+            fast_paths
+                .get_or_insert_with(|| ctx.config().fast_paths.selections().since(&selections));
             if let Some(prev) = &expected {
                 if !prev.agrees(&sig, comparison) {
                     exn::bail!(BenchError::internal(format!(
@@ -1475,6 +1498,8 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                 .map_err(BenchError::from_dataframe)?;
             let (sig, profile, elapsed_ms) =
                 consume_benchmark_result(stream, &plan, t0, wl, tolerance)?;
+            fast_paths
+                .get_or_insert_with(|| ctx.config().fast_paths.selections().since(&selections));
             if let Some(prev) = &expected {
                 if !prev.agrees(&sig, comparison) {
                     exn::bail!(BenchError::internal(format!(
@@ -1525,6 +1550,11 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
             spilled_bytes: last_spilled,
             pruned_row_groups: last_pruned,
             samples_ms,
+            fast_paths: fast_paths
+                .unwrap_or_default()
+                .iter()
+                .map(|path| path.id().to_owned())
+                .collect(),
         });
     }
 
@@ -1558,6 +1588,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         warmup: cfg.warmup,
         iterations,
         dataset_bytes: total_bytes,
+        disabled_fast_paths: cfg.disabled_fast_paths.to_string(),
         workloads: results,
     };
 
@@ -1637,6 +1668,12 @@ pub fn compare_reports_with_options(
         if old != new {
             config_mismatches.push(format!("{name} differs (baseline {old}, current {new})"));
         }
+    }
+    if baseline.disabled_fast_paths != current.disabled_fast_paths {
+        config_mismatches.push(format!(
+            "disabled fast paths differ (baseline '{}', current '{}')",
+            baseline.disabled_fast_paths, current.disabled_fast_paths
+        ));
     }
     let same_suite =
         baseline.query_suite == current.query_suite && baseline.suite_kind == current.suite_kind;

@@ -63,6 +63,7 @@ fn build_sparse_int64_join(
         None,
         None,
         &[false],
+        &crate::config::FastPathSwitches::default(),
     )
     .unwrap();
     // Sparse Int64 keys force Storage::DomainU64 { layout: NarrowDomain::SingleInt }.

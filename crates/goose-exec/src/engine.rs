@@ -73,6 +73,7 @@ use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::ExecutionConfig;
+use crate::config::FastPath;
 use crate::distributed::shuffle::StreamingShuffle;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
@@ -729,6 +730,7 @@ fn execute_subquery_join(
             .fields
             .last()
             .is_some_and(|f| subquery_join::is_fixed_width_scalar_type(&f.data_type))
+        && ctx.config.fast_paths.select(FastPath::JoinScalarConstant)
     {
         let build_rows = build.active_rows();
         if build_rows > 1 && probe.num_rows() > 0 {
@@ -768,6 +770,7 @@ fn execute_subquery_join(
         ctx.config.num_drivers,
         ctx.config.batch_size,
         ctx.memory_pool.clone(),
+        &ctx.config.fast_paths,
     )?;
     let mut output = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
@@ -986,6 +989,10 @@ fn execute_cascading_rollup(
                     bare_column_index(e, child_schema)
                         .is_some_and(|idx| idx < child_groups.len() && seen.insert(idx))
                 })
+                && ctx
+                    .config
+                    .fast_paths
+                    .select(FastPath::AggRollupGroupedInput)
         }
         _ => false,
     };
@@ -1836,10 +1843,15 @@ fn execute_node_stream(
         } => {
             if let Some(grouped) = grouped_topk::GroupedTopK::plan(plan, input, exprs, *fetch, ctx)
             {
+                ctx.config.fast_paths.record(FastPath::AggGroupedTopK);
                 return grouped.execute(ctx);
             }
-            if let Some(result) =
-                grouped_topk::rank_complete_groups(plan, input, exprs, *fetch, ctx)
+            if let Some(result) = ctx
+                .config
+                .fast_paths
+                .attempt(FastPath::AggTopKCompleteGroups, || {
+                    grouped_topk::rank_complete_groups(plan, input, exprs, *fetch, ctx)
+                })
             {
                 return result;
             }

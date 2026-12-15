@@ -28,11 +28,15 @@ use goose_bench::suite::DEFAULT_ROW_GROUP_SIZE;
 use goose_bench::suite::DEFAULT_WARMUP;
 use goose_bench::suite::QUICK_BENCH_ROWS;
 use goose_bench::suite::compare_reports_with_options;
+use goose_bench::suite::fast_paths::print_fast_path_matrix;
+use goose_bench::suite::fast_paths::run_fast_path_matrix;
 use goose_bench::suite::load_baseline;
 use goose_bench::suite::print_comparison_table;
 use goose_bench::suite::print_report_table;
 use goose_bench::suite::run_benchmark;
 use goose_bench::suite::save_baseline;
+use goose_exec::FastPath;
+use goose_exec::FastPathSet;
 
 fn print_usage() {
     println!(
@@ -56,9 +60,38 @@ OPTIONS:
     --compare-baseline <PATH>     Compare against baseline JSON and fail on regression
     --allow-cross-config          Allow differing configurations and new workloads
     --max-regression-pct <PCT>    Regression threshold % (default: {DEFAULT_MAX_REGRESSION_PCT})
-    --filter <SUBSTR>             Run only workloads whose name contains SUBSTR
-    -h, --help                    Show this help message"
+    --filter <SUBSTR>[,<SUBSTR>]  Run only workloads whose name contains one of the SUBSTRs
+    --disable-fast-path <ID>[,<ID>]
+                                  Diagnostic: replace these specialized paths with generic ones
+    --fast-path-matrix <all|ID[,ID]>
+                                  Run a baseline, then each path disabled in turn on the
+                                  workloads that selected it, and print a Markdown table
+    -h, --help                    Show this help message
+
+FAST PATH IDS (see docs/fast-paths.md):
+    {}",
+        FastPath::ALL
+            .iter()
+            .map(|path| path.id())
+            .collect::<Vec<_>>()
+            .join("\n    ")
     );
+}
+
+fn parse_fast_paths(list: &str) -> exn::Result<FastPathSet, BenchError> {
+    if list == "all" {
+        return Ok(FastPath::ALL.iter().copied().collect());
+    }
+    list.split(',')
+        .map(|id| {
+            FastPath::from_id(id.trim()).ok_or_else(|| {
+                BenchError::internal(format!(
+                    "Unknown fast path '{id}'; run with --help to list valid ids"
+                ))
+                .into()
+            })
+        })
+        .collect()
 }
 
 fn parse_u64_arg(s: &str) -> exn::Result<u64, BenchError> {
@@ -71,8 +104,9 @@ fn parse_u64_arg(s: &str) -> exn::Result<u64, BenchError> {
     }
 }
 
-fn parse_args() -> exn::Result<Option<BenchConfig>, BenchError> {
+fn parse_args() -> exn::Result<Option<(BenchConfig, Option<FastPathSet>)>, BenchError> {
     let mut cfg = BenchConfig::default();
+    let mut matrix = None;
     let mut explicit_rows = false;
     let mut explicit_iters = false;
 
@@ -129,6 +163,17 @@ fn parse_args() -> exn::Result<Option<BenchConfig>, BenchError> {
                 cfg.max_regression_pct = parse_next_arg(&args, &mut i, "--max-regression-pct")?;
             }
             "--filter" => cfg.filter = Some(next_arg(&args, &mut i, "--filter")?.to_owned()),
+            "--disable-fast-path" => {
+                let paths = parse_fast_paths(next_arg(&args, &mut i, "--disable-fast-path")?)?;
+                cfg.disabled_fast_paths = cfg.disabled_fast_paths.union(paths);
+            }
+            "--fast-path-matrix" => {
+                matrix = Some(parse_fast_paths(next_arg(
+                    &args,
+                    &mut i,
+                    "--fast-path-matrix",
+                )?)?);
+            }
             other => {
                 return Err(BenchError::internal(format!("Unknown flag '{other}'")).into());
             }
@@ -136,13 +181,33 @@ fn parse_args() -> exn::Result<Option<BenchConfig>, BenchError> {
         i += 1;
     }
 
-    Ok(Some(cfg))
+    if matrix.is_some() && cfg.compare_baseline.is_some() {
+        exn::bail!(BenchError::internal(
+            "--fast-path-matrix cannot be combined with --compare-baseline"
+        ));
+    }
+    Ok(Some((cfg, matrix)))
 }
 
 fn run() -> exn::Result<ExitCode, BenchError> {
-    let Some(cfg) = parse_args()? else {
+    let Some((cfg, matrix)) = parse_args()? else {
         return Ok(ExitCode::SUCCESS);
     };
+    if let Some(paths) = matrix {
+        let matrix = run_fast_path_matrix(&cfg, paths)?;
+        print_report_table(&matrix.baseline, true);
+        print_fast_path_matrix(&matrix);
+        if let Some(ref save_path) = cfg.save_baseline {
+            save_baseline(save_path, &matrix.baseline)?;
+            println!("\nSaved baseline JSON to {}", save_path.display());
+        }
+        return Ok(if matrix.results_match() {
+            ExitCode::SUCCESS
+        } else {
+            println!("\nA disabled fast path changed query results.");
+            ExitCode::FAILURE
+        });
+    }
     let (report, cache_reused) = run_benchmark(&cfg)?;
     print_report_table(&report, cache_reused);
 

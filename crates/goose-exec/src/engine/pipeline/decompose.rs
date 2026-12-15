@@ -33,6 +33,7 @@ use super::plan_is_simple_single_stage;
 use super::scheduling::run_driver_tasks;
 use super::source::build_pipeline_source;
 use super::stage::seal_pipeline_output;
+use crate::config::FastPath;
 use crate::engine::ExecutionContext;
 use crate::engine::semi;
 use crate::engine::steps::PipelineSource;
@@ -73,8 +74,12 @@ pub(super) fn decompose_for_sink<'plan>(
                     PhysicalPlan::Project { .. } | PhysicalPlan::Filter { .. }
                 )
             })
-            && let Some((source, step)) =
-                crate::engine::witness::final_extrema::try_build(plan, ctx)?
+            && let Some((source, step)) = ctx
+                .config
+                .fast_paths
+                .try_attempt(FastPath::FinalExtremaJoin, || {
+                    crate::engine::witness::final_extrema::try_build(plan, ctx)
+                })?
         {
             let mut steps: Vec<_> = step.into_iter().collect();
             for node in rev_nodes.into_iter().rev() {
@@ -94,16 +99,21 @@ pub(super) fn decompose_for_sink<'plan>(
             } = plan
         {
             use crate::planner::LeftBuild;
-            let admitted = match build {
-                LeftBuild::Witness(spec) => crate::engine::witness::admitted(spec, ctx),
-                LeftBuild::Membership { replay_bytes, .. } => {
-                    ctx.spill_runtime.is_none()
-                        || ctx
-                            .memory_pool
-                            .as_ref()
-                            .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
-                }
+            let path = match build {
+                LeftBuild::Witness(_) => FastPath::JoinWitness,
+                LeftBuild::Membership { .. } => FastPath::JoinReversedMembership,
             };
+            let admitted = ctx.config.fast_paths.enabled(path)
+                && match build {
+                    LeftBuild::Witness(spec) => crate::engine::witness::admitted(spec, ctx),
+                    LeftBuild::Membership { replay_bytes, .. } => {
+                        ctx.spill_runtime.is_none()
+                            || ctx
+                                .memory_pool
+                                .as_ref()
+                                .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
+                    }
+                };
             if !admitted {
                 let _event =
                     goose_ir::timeline::phase("candidate build fallback: insufficient headroom");
@@ -116,6 +126,7 @@ pub(super) fn decompose_for_sink<'plan>(
             let nested_grouped = *join_type == JoinType::Inner
                 && rev_nodes.iter().any(|node| enclosing_join_may_filter(node));
             if admitted && !nested_grouped {
+                ctx.config.fast_paths.record(path);
                 preserved_build = Some(build);
                 break;
             }
@@ -123,7 +134,9 @@ pub(super) fn decompose_for_sink<'plan>(
         if crate::engine::ordered_range(plan, ctx) {
             break;
         }
-        if let Some(spec) = crate::engine::not_in::Spec::new(plan) {
+        if ctx.config.fast_paths.enabled(FastPath::JoinNotInFused)
+            && let Some(spec) = crate::engine::not_in::Spec::new(plan)
+        {
             // Collect the membership subtree before an enclosing LIMIT can stop
             // reading it: the historical mark evaluates the whole probe input.
             if !runtime_filters.is_empty()
@@ -163,8 +176,12 @@ pub(super) fn decompose_for_sink<'plan>(
                     && !rev_nodes
                         .iter()
                         .any(|n| matches!(n, PhysicalPlan::HashJoin { .. }))
-                    && let Some(prepared) =
-                        super::copartitioned_join::prepare_copartitioned_agg_join(plan, ctx)?
+                    && let Some(prepared) = ctx
+                        .config
+                        .fast_paths
+                        .try_attempt(FastPath::CopartitionAggJoin, || {
+                            super::copartitioned_join::prepare_copartitioned_agg_join(plan, ctx)
+                        })?
                 {
                     copartitioned_plan = Some(prepared);
                     break;

@@ -34,6 +34,7 @@ use super::run_pipeline_with_filters;
 use super::stage::run_decomposed_pipeline;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
+use crate::config::FastPath;
 use crate::engine::ExecutionContext;
 use crate::engine::execute_node;
 use crate::engine::steps::GlobalSinkResult;
@@ -250,6 +251,10 @@ pub(super) fn build_one_join(
     let spilled_membership = scan_table_source
         .filter(|s| {
             can_elide
+                && ctx
+                    .config
+                    .fast_paths
+                    .enabled(FastPath::JoinGraceExactMembership)
                 && right_schema.len() == 1
                 && matches!(build_keys.as_slice(), [Expr::Column { .. }])
                 && s.supports_unprojected_filters()
@@ -269,6 +274,9 @@ pub(super) fn build_one_join(
                 || ctx.check_cancelled(),
             )? && source.supports_exact_runtime_filter(&rf)
             {
+                ctx.config
+                    .fast_paths
+                    .record(FastPath::JoinGraceExactMembership);
                 join_metrics.add_rows_in(rows as u64);
                 join_metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
                 return Ok(BuiltJoin::ElidedExactRf {
@@ -347,18 +355,23 @@ pub(super) fn build_one_join(
         };
 
     if can_elide
-        && let Some(elided) = try_build_elided_exact_rf(
-            scan_table_source,
-            scan_proj_schema,
-            keys,
-            right,
-            &on[0].1,
-            *join_type,
-            &build_batches,
-            &join_metrics,
-            &right_prof,
-            ctx,
-        )?
+        && let Some(elided) =
+            ctx.config
+                .fast_paths
+                .try_attempt(FastPath::JoinElidedExactFilter, || {
+                    try_build_elided_exact_rf(
+                        scan_table_source,
+                        scan_proj_schema,
+                        keys,
+                        right,
+                        &on[0].1,
+                        *join_type,
+                        &build_batches,
+                        &join_metrics,
+                        &right_prof,
+                        ctx,
+                    )
+                })?
     {
         return Ok(elided);
     }
@@ -398,6 +411,7 @@ pub(super) fn build_one_join(
                     retained: retain_for_grace,
                 }),
             null_equals_null,
+            &ctx.config.fast_paths,
         )
     };
     let mut ht = match build_result {

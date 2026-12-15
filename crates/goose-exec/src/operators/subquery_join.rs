@@ -31,6 +31,8 @@ use super::hash_join::lookup::LookupUse;
 use super::hash_join::lookup::Probe;
 use super::hash_join::lookup::equal_value;
 use super::hash_join::take_with_null_sentinel;
+use crate::config::FastPath;
+use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
 use crate::expr_eval::eval_filter;
@@ -185,6 +187,7 @@ pub(crate) struct SubqueryJoin<'a> {
     domain: Lookup,
     membership: Option<Membership>,
     residual: Option<ResidualProjection<'a>>,
+    fast_paths: FastPathSwitches,
     _charges: Vec<MemoryReservation>,
 }
 
@@ -204,8 +207,17 @@ pub(crate) fn reserved_lookup(
     drivers: usize,
     memory: Option<Arc<MemoryPool>>,
     donor: Option<&mut MemoryReservation>,
+    fast_paths: &FastPathSwitches,
 ) -> exn::Result<(Lookup, MemoryReservation), ExecError> {
-    lookup_for(keys, rows, drivers, memory, donor, LookupUse::Rows(&[]))
+    lookup_for(
+        keys,
+        rows,
+        drivers,
+        memory,
+        donor,
+        LookupUse::Rows(&[]),
+        fast_paths,
+    )
 }
 
 fn lookup_for(
@@ -215,6 +227,7 @@ fn lookup_for(
     memory: Option<Arc<MemoryPool>>,
     donor: Option<&mut MemoryReservation>,
     usage: LookupUse<'_>,
+    fast_paths: &FastPathSwitches,
 ) -> exn::Result<(Lookup, MemoryReservation), ExecError> {
     let mut charge = MemoryReservation::new(memory.clone(), "SubqueryJoinLookup");
     let slabs = key_slabs(&keys);
@@ -226,6 +239,7 @@ fn lookup_for(
         drivers,
         super::hash_join::direct_memory_budget_from_pool(memory.as_ref()),
         usage,
+        fast_paths,
         |total| charge.try_resize(total.saturating_sub(key_bytes)),
     )?;
     // A bitmap does not retain key slabs. Its complete size is already reserved.
@@ -298,6 +312,7 @@ impl<'a> SubqueryJoin<'a> {
         drivers: usize,
         batch_size: usize,
         memory: Option<Arc<MemoryPool>>,
+        fast_paths: &FastPathSwitches,
     ) -> exn::Result<Self, ExecError> {
         let pool = MorselThreadPool::global();
         let drivers = drivers.max(1);
@@ -339,10 +354,12 @@ impl<'a> SubqueryJoin<'a> {
             memory.clone(),
             None,
             usage,
+            fast_paths,
         )?;
         let mut charges = vec![build_keys, domain_charge];
         let mut lookup = |keys, rows| {
-            let (index, charge) = reserved_lookup(keys, rows, drivers, memory.clone(), None)?;
+            let (index, charge) =
+                reserved_lookup(keys, rows, drivers, memory.clone(), None, fast_paths)?;
             charges.push(charge);
             Ok::<_, exn::Exn<ExecError>>(index)
         };
@@ -355,6 +372,7 @@ impl<'a> SubqueryJoin<'a> {
             && residual
                 .as_ref()
                 .is_none_or(|projection| !projection.fallible)
+            && fast_paths.select(FastPath::JoinInMembershipIndex)
         {
             let mut null_rows_charge =
                 MemoryReservation::new(memory.clone(), "SubqueryJoinNullRows");
@@ -399,6 +417,7 @@ impl<'a> SubqueryJoin<'a> {
             domain,
             membership,
             residual,
+            fast_paths: fast_paths.clone(),
             _charges: charges,
         })
     }
@@ -412,6 +431,7 @@ impl<'a> SubqueryJoin<'a> {
                 .fields
                 .last()
                 .is_some_and(|f| is_fixed_width_scalar_type(&f.data_type))
+            && self.fast_paths.select(FastPath::JoinScalarConstant)
         {
             let right_rows = self.right.active_rows();
             let has_left_rows = left.iter().any(|b| b.active_rows() > 0);
@@ -600,6 +620,7 @@ pub(crate) fn execute(
         drivers,
         batch_size,
         None,
+        &FastPathSwitches::default(),
     )?
     .probe(&left)
 }
@@ -679,6 +700,7 @@ mod tests {
             2,
             64,
             Some(pool.clone()),
+            &FastPathSwitches::default(),
         )
         .unwrap();
         let (min, _, bits, _) = join.domain.int_bitset_info().unwrap();
@@ -728,6 +750,7 @@ mod tests {
                 1,
                 64,
                 None,
+                &FastPathSwitches::default(),
             )
             .unwrap();
             assert!(join.domain.int_bitset_info().is_none());
@@ -769,6 +792,7 @@ mod tests {
                 2,
                 64,
                 Some(pool),
+                &FastPathSwitches::default(),
             )
         };
         let pool = MemoryPool::unbounded();

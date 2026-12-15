@@ -36,6 +36,7 @@ use super::PipelineSinkKind;
 use super::bare_column_index;
 use super::run_streaming_pipeline;
 use crate::ProfileOperatorKind;
+use crate::config::FastPath;
 use crate::engine::ProfileStart;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
@@ -70,6 +71,9 @@ impl<'a> GroupedTopK<'a> {
         fetch: usize,
         ctx: &ExecutionContext<'_>,
     ) -> Option<Self> {
+        if !ctx.config.fast_paths.enabled(FastPath::AggGroupedTopK) {
+            return None;
+        }
         let [sort] = sorts else { return None };
         let (agg, project) = match input {
             PhysicalPlan::Project {
@@ -344,7 +348,8 @@ pub(super) fn rank_complete_groups(
             config.aggregate_partitions(),
             aggregate_metrics.clone(),
         )?
-        .with_memory_pool(ctx.memory_pool.as_ref());
+        .with_memory_pool(ctx.memory_pool.as_ref())
+        .with_fast_paths(&ctx.config.fast_paths);
         super::grouping::configure_parallel_groups(&mut exec, &source.schema(), ctx);
         let exec = Arc::new(exec);
         let spill = super::grouping::aggregate_spill_coordinator(&exec, ctx);

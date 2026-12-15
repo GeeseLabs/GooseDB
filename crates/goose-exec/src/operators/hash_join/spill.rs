@@ -45,6 +45,7 @@ use super::JoinProbeScratch;
 use super::ProbeSpec;
 use super::assemble::projected_batch;
 use super::hash_u64;
+use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -1164,6 +1165,7 @@ impl GraceSource {
             memory_pool: ctx.memory_pool.clone(),
             cancelled: ctx.cancelled,
             parent_cancelled: ctx.parent_cancelled,
+            fast_paths: ctx.fast_paths,
         };
         check_cancelled(params.cancelled, params.parent_cancelled)?;
         execute_single_partition(build, probe, 0, parallel, &params, emit)
@@ -1176,6 +1178,7 @@ pub(crate) struct GracePartitionContext<'a> {
     pub(crate) memory_pool: Option<Arc<MemoryPool>>,
     pub(crate) cancelled: Option<&'a AtomicBool>,
     pub(crate) parent_cancelled: Option<&'a AtomicBool>,
+    pub(crate) fast_paths: &'a FastPathSwitches,
 }
 
 type Emit<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a;
@@ -1187,6 +1190,7 @@ struct GraceJoinParams<'a> {
     memory_pool: Option<Arc<MemoryPool>>,
     cancelled: Option<&'a AtomicBool>,
     parent_cancelled: Option<&'a AtomicBool>,
+    fast_paths: &'a FastPathSwitches,
 }
 impl std::ops::Deref for GraceJoinParams<'_> {
     type Target = GraceSource;
@@ -1381,6 +1385,7 @@ fn execute_single_partition(
                         retained: false,
                     }),
                     &params.null_equals_null,
+                    params.fast_paths,
                 ) {
                     Ok(table) => Some(table),
                     // A partition beyond the row-ID range repartitions like one
@@ -1631,6 +1636,7 @@ fn chunked_join(
                     retained: false,
                 }),
                 &params.null_equals_null,
+                params.fast_paths,
             )?;
             charge.shrink(charge.bytes());
             probe_charge.try_grow(probe_reserve)?;
@@ -2796,6 +2802,7 @@ mod arbitration_tests {
             memory_pool: None,
             cancelled: None,
             parent_cancelled: None,
+            fast_paths: &FastPathSwitches::default(),
         };
         let mut rows = vec![];
         for (b, p) in spill(build, key("b"))
@@ -2904,6 +2911,7 @@ mod arbitration_tests {
                 memory_pool: pool.clone(),
                 cancelled: None,
                 parent_cancelled: None,
+                fast_paths: &FastPathSwitches::default(),
             };
             let (mut rows, mut matched) = (0, 0);
             chunked_join(&*build, &*probe, &params, &mut |batch| {
@@ -2997,6 +3005,7 @@ mod arbitration_tests {
             memory_pool: Some(pool.clone()),
             cancelled: None,
             parent_cancelled: None,
+            fast_paths: &FastPathSwitches::default(),
         };
         // Each probe row with key 1 meets every build row once; key 2 is unmatched.
         let mut seen = vec![0; ROWS];
@@ -3108,6 +3117,7 @@ mod arbitration_tests {
             memory_pool: Some(pool.clone()),
             cancelled: None,
             parent_cancelled: None,
+            fast_paths: &FastPathSwitches::default(),
         };
         let mut matched = 0usize;
         let mut unmatched = 0usize;

@@ -31,6 +31,7 @@ use super::standard::configure_parallel_groups;
 use super::standard::finalize_standard_grouping_states;
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
+use crate::config::FastPath;
 use crate::engine::ExecutionContext;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::UnionSemiFilterSpec;
@@ -174,7 +175,8 @@ pub(super) fn try_execute_streaming_child_grouping<'plan>(
         ctx.config.aggregate_partitions(),
         Arc::clone(&child_metrics),
     )?
-    .with_memory_pool(ctx.memory_pool.as_ref());
+    .with_memory_pool(ctx.memory_pool.as_ref())
+    .with_fast_paths(&ctx.config.fast_paths);
     child_exec_inner.positional_groups = child_spec.positional_groups;
     if child_exec_inner.needs_raw_spill() {
         return Ok(None);
@@ -193,9 +195,10 @@ pub(super) fn try_execute_streaming_child_grouping<'plan>(
             ctx.config.aggregate_partitions(),
             Arc::clone(metrics),
         )?
-        .with_memory_pool(ctx.memory_pool.as_ref()),
+        .with_memory_pool(ctx.memory_pool.as_ref())
+        .with_fast_paths(&ctx.config.fast_paths),
     );
-    if parent_exec.needs_raw_spill() {
+    if parent_exec.needs_raw_spill() || !ctx.config.fast_paths.select(FastPath::AggStreamingChild) {
         return Ok(None);
     }
 
@@ -203,7 +206,8 @@ pub(super) fn try_execute_streaming_child_grouping<'plan>(
         Some(StreamStep::Filter { op, .. })
             if !parent_exec.group_exprs.is_empty()
                 && parent_exec.mode == HashAggMode::Single
-                && op.can_filter_final_groups(req.schema) =>
+                && op.can_filter_final_groups(req.schema)
+                && ctx.config.fast_paths.select(FastPath::AggHavingFusion) =>
         {
             Some(op)
         }

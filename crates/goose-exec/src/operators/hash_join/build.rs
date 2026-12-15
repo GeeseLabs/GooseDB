@@ -47,6 +47,8 @@ use super::filter::fill_exact_bitset_chunks;
 use super::filter::visit_int_chunk;
 use super::lookup::Lookup;
 use super::rf_memory_budget_from_pool;
+use crate::config::FastPath;
+use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -1049,6 +1051,7 @@ fn try_build_existence_int_bitset(
             unmatched_build: None,
             drivers,
             rf_memory_budget,
+            fast_paths: FastPathSwitches::default(),
             join_type,
             metrics: Arc::clone(metrics),
             _reservation: placeholder_res,
@@ -1102,6 +1105,7 @@ fn try_build_existence_int_bitset(
         unmatched_build: None,
         drivers,
         rf_memory_budget,
+        fast_paths: FastPathSwitches::default(),
         join_type,
         metrics: Arc::clone(metrics),
         _reservation: placeholder_res,
@@ -1260,6 +1264,7 @@ impl HashJoinTable {
             memory_pool,
             None,
             null_equals_null,
+            &FastPathSwitches::default(),
         )
     }
 
@@ -1278,6 +1283,7 @@ impl HashJoinTable {
         memory_pool: Option<Arc<MemoryPool>>,
         input_charge: Option<InputCharge<'_>>,
         null_equals_null: &[bool],
+        fast_paths: &FastPathSwitches,
     ) -> exn::Result<Self, ExecError> {
         let drivers = drivers.max(1).min(MorselThreadPool::global().num_workers());
         let t0 = Instant::now();
@@ -1302,6 +1308,7 @@ impl HashJoinTable {
             && right_output_indices == Some(&[])
             && build_key_exprs.len() == 1
             && !null_equals_null.first().copied().unwrap_or(false)
+            && fast_paths.enabled(FastPath::JoinExistenceBitset)
             && let Some(table) = optional_build(try_build_existence_int_bitset(
                 &batches,
                 &build_schema,
@@ -1321,8 +1328,10 @@ impl HashJoinTable {
             let final_bytes = table.index.as_ref().map_or(0, Lookup::approx_memory_bytes);
             drop(batches);
             let final_res = reservation.finish(final_bytes)?;
+            fast_paths.record(FastPath::JoinExistenceBitset);
             return Ok(Self {
                 _reservation: final_res,
+                fast_paths: fast_paths.clone(),
                 ..table
             });
         }
@@ -1719,6 +1728,7 @@ impl HashJoinTable {
                 unmatched_build: (join_type == JoinType::RightSemi).then(|| AtomicUsize::new(n)),
                 drivers,
                 rf_memory_budget,
+                fast_paths: fast_paths.clone(),
                 join_type,
                 metrics,
                 _reservation: reservation,
@@ -1788,6 +1798,7 @@ impl HashJoinTable {
                             .saturating_add(bytes.saturating_sub(shared)),
                     )
                 },
+                fast_paths,
             )?
         };
         let index = (!lookup.is_all_null_single_int()).then_some(lookup);
@@ -1825,6 +1836,7 @@ impl HashJoinTable {
             unmatched_build,
             drivers,
             rf_memory_budget,
+            fast_paths: fast_paths.clone(),
             join_type,
             metrics,
             _reservation: reservation,

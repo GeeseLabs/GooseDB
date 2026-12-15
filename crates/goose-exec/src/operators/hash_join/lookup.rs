@@ -38,6 +38,8 @@ use super::filter::IntKeySource;
 use super::filter::fill_exact_bitset_chunks;
 use super::hash_bucket_count;
 use super::hash_u64;
+use crate::config::FastPath;
+use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::pool::MorselThreadPool;
 
@@ -353,7 +355,15 @@ impl Lookup {
         drivers: usize,
         max_direct_bytes: usize,
     ) -> exn::Result<Self, ExecError> {
-        Self::build_reserved(keys, rows, drivers, max_direct_bytes, &[], |_| Ok(()))
+        Self::build_reserved(
+            keys,
+            rows,
+            drivers,
+            max_direct_bytes,
+            &[],
+            |_| Ok(()),
+            &FastPathSwitches::default(),
+        )
     }
 
     pub(crate) fn build_reserved(
@@ -363,6 +373,7 @@ impl Lookup {
         max_direct_bytes: usize,
         null_equals_null: &[bool],
         reserve: impl FnMut(usize) -> exn::Result<(), ExecError>,
+        fast_paths: &FastPathSwitches,
     ) -> exn::Result<Self, ExecError> {
         Self::build_for(
             keys,
@@ -370,6 +381,7 @@ impl Lookup {
             drivers,
             max_direct_bytes,
             LookupUse::Rows(null_equals_null),
+            fast_paths,
             reserve,
         )
     }
@@ -380,6 +392,7 @@ impl Lookup {
         drivers: usize,
         max_direct_bytes: usize,
         usage: LookupUse<'_>,
+        fast_paths: &FastPathSwitches,
         mut reserve: impl FnMut(usize) -> exn::Result<(), ExecError>,
     ) -> exn::Result<Self, ExecError> {
         let null_equals_null = match usage {
@@ -454,6 +467,7 @@ impl Lookup {
             // Reuse the bounds that drive direct and hashed lookup selection.
             // Sparse domains must not pay for a second pass over the keys.
             if matches!(usage, LookupUse::Exists)
+                && fast_paths.enabled(FastPath::JoinExistenceBitset)
                 && let Some(bytes) =
                     existence_bitset_bytes(min.abs_diff(max), valid_cnt, max_direct_bytes)
                 && reserve(key_bytes.saturating_add(bytes)).is_ok()
@@ -472,6 +486,7 @@ impl Lookup {
                 if let Some(words) =
                     fill_exact_bitset_chunks(&chunks, (min, max), false, false, workers > 1, None)
                 {
+                    fast_paths.record(FastPath::JoinExistenceBitset);
                     return Ok(Self::from_int_bitset(
                         min,
                         max,
@@ -482,6 +497,9 @@ impl Lookup {
                 }
             }
             let direct = (|| {
+                if !fast_paths.enabled(FastPath::JoinDirectLookup) {
+                    return None;
+                }
                 let span = i128::from(max) - i128::from(min);
                 let num_slots = (span as u128).checked_add(1)?;
                 let direct_bytes = num_slots.checked_mul(std::mem::size_of::<u32>() as u128)?;
@@ -506,6 +524,7 @@ impl Lookup {
                 // portion once uniqueness has been established from the input itself.
                 match reserve(cost(slots, 0)) {
                     Ok(()) => {
+                        fast_paths.record(FastPath::JoinDirectLookup);
                         let (buckets, next, distinct) = with_int_slice!(&keys[0], |s| {
                             build_direct(s, valid.as_ref(), min, slots, workers, valid_cnt)
                         });
@@ -550,6 +569,11 @@ impl Lookup {
                         unique_single_int: OnceLock::new(),
                     });
                 }
+                Some(_) if !fast_paths.enabled(FastPath::JoinPackedKeys) => {
+                    reserve(cost(hashed_slots, 8))?;
+                    let hashes = fill_chunks(rows, workers, |start, out| hashed(&keys, start, out));
+                    Storage::Generic(hashes)
+                }
                 Some(bounds) => {
                     let (fields, total_bits) = build_domain_fields(&bounds);
                     reserve(cost(
@@ -560,6 +584,9 @@ impl Lookup {
                             8
                         },
                     ))?;
+                    if total_bits <= 128 {
+                        fast_paths.record(FastPath::JoinPackedKeys);
+                    }
                     if total_bits <= 64 {
                         let values: Vec<u64> = fill_chunks(rows, workers, |start, out| {
                             pack_domain_build(&keys, &fields, start, out)
@@ -583,6 +610,7 @@ impl Lookup {
         } else {
             reserve(cost(hashed_slots, 8))?;
             let layout = match &keys[..] {
+                _ if !fast_paths.enabled(FastPath::JoinNarrowKey) => None,
                 [_] if null_equals_null.contains(&true) => None,
                 [FlatVector::Utf8 { views, .. }] => match &valid {
                     Some(bits) => short_text_domain(bits.iter_set_bits().map(|row| &views[row])),
@@ -613,6 +641,7 @@ impl Lookup {
                 _ => None,
             };
             if let Some(layout) = layout {
+                fast_paths.record(FastPath::JoinNarrowKey);
                 let values = fill_chunks(rows, workers, |start, out| match (&layout, &keys[0]) {
                     (NarrowDomain::Text(text), FlatVector::Utf8 { views, .. }) => {
                         pack_short_text(&views.as_slice()[start..], text.prefix, out)
@@ -639,7 +668,8 @@ impl Lookup {
         };
         let retained = cost(slots, packed_width);
         let shard_workers = workers.min(MAX_SHARD_WORKERS);
-        let sharded = if rows > 131_072
+        let sharded = if fast_paths.enabled(FastPath::JoinShardedBuild)
+            && rows > 131_072
             && shard_workers > 1
             && slots >= shard_workers
             && u32::try_from(slots - 1).is_ok()
@@ -654,7 +684,10 @@ impl Lookup {
                         .saturating_mul(3 * size_of::<usize>()),
                 );
             match reserve(retained.saturating_add(workspace)) {
-                Ok(()) => true,
+                Ok(()) => {
+                    fast_paths.record(FastPath::JoinShardedBuild);
+                    true
+                }
                 Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => false,
                 Err(e) => return Err(e),
             }

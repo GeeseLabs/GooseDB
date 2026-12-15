@@ -67,6 +67,7 @@ use goose_vector::TableSource;
 pub use size::FanoutEstimate;
 
 use crate::config::ExecutionConfig;
+use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::HashAggMode;
@@ -602,7 +603,9 @@ impl<'a> PhysicalPlanner<'a> {
             LogicalPlan::Distinct { input } => {
                 let mut input = self.plan_node(input, num_workers, sizes)?;
                 if let Some(pushed) =
-                    eager::plan_distinct(&input, num_workers, self.catalog, self.stats)?
+                    self.config.fast_paths.try_attempt(FastPath::AggEager, || {
+                        eager::plan_distinct(&input, num_workers, self.catalog, self.stats)
+                    })?
                 {
                     input = pushed;
                 }
@@ -618,7 +621,10 @@ impl<'a> PhysicalPlanner<'a> {
                     .iter()
                     .map(|c| self.plan_node(c, num_workers, sizes))
                     .collect::<Result<Vec<_>, _>>()?;
-                if !*all && can_lower_set_operation_to_join(&children, schema) {
+                if !*all
+                    && can_lower_set_operation_to_join(&children, schema)
+                    && self.config.fast_paths.select(FastPath::SetOpJoin)
+                {
                     return Ok(self.lower_set_operation_to_join(
                         inputs,
                         children,

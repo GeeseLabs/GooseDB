@@ -26,6 +26,7 @@ use super::GroupingRequest;
 use super::dictionary::GroupDictionary;
 use crate::ProfileHashAggMode;
 use crate::ProfileOperatorKind;
+use crate::config::FastPath;
 use crate::distributed::shuffle::DriverShuffleWriter;
 use crate::distributed::shuffle::StreamingShuffle;
 use crate::engine::ExecutionContext;
@@ -90,9 +91,12 @@ pub(in crate::engine) fn try_streaming_partial(
             ctx.config.aggregate_partitions(),
             Arc::clone(&metrics),
         )?
-        .with_memory_pool(ctx.memory_pool.as_ref()),
+        .with_memory_pool(ctx.memory_pool.as_ref())
+        .with_fast_paths(&ctx.config.fast_paths),
     );
-    if !exec.can_streaming_partial_flush() {
+    if !exec.can_streaming_partial_flush()
+        || !ctx.config.fast_paths.select(FastPath::AggStreamingPartial)
+    {
         return Ok(None);
     }
 

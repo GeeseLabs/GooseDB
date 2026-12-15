@@ -71,6 +71,7 @@ impl<'a> Spec<'a> {
                     ctx.config.num_drivers,
                     ctx.memory_pool.clone(),
                     Some(&mut decode),
+                    &ctx.config.fast_paths,
                 )?;
                 State::Keys(Box::new((index, charge)))
             }

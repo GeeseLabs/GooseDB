@@ -12,7 +12,288 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
 pub use goose_ir::StageExecutionMode;
+
+macro_rules! fast_paths {
+    ($($(#[$doc:meta])* $variant:ident => $id:literal,)*) => {
+        /// Specialized execution path that a diagnostic run can replace with a generic path
+        /// producing identical results. `docs/fast-paths.md` lists each selection point.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum FastPath {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl FastPath {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            /// Stable kebab-case identifier used by `--disable-fast-path`.
+            pub const fn id(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $id,)*
+                }
+            }
+        }
+    };
+}
+
+fast_paths! {
+    /// Planner: grouped `COUNT(DISTINCT x)` as a two-level aggregate over `(groups, x)`.
+    AggPairCount => "agg-pair-count",
+    /// Planner: distributed DISTINCT aggregates split across an exchange.
+    AggDistributedDistinct => "agg-distributed-distinct",
+    /// Planner: aggregate pushed below joins (eager aggregation), including DISTINCT.
+    AggEager => "agg-eager",
+    /// Planner: INTERSECT/EXCEPT lowered to a semi/anti join.
+    SetOpJoin => "setop-join",
+    /// Child DISTINCT or grouped aggregate finalizes straight into its parent aggregate.
+    AggStreamingChild => "agg-streaming-child",
+    /// Final aggregate over provably unique partial groups finalizes row by row.
+    AggUniqueFinal => "agg-unique-final",
+    /// Ungrouped MIN/MAX answered from column endpoints the table proves.
+    AggExtremaWitness => "agg-extrema-witness",
+    /// Group-key semi-filter ahead of several left joins sharing a probe key.
+    AggUnionSemiFilter => "agg-union-semi-filter",
+    /// Group keys functionally dependent on a unique join key are recovered after grouping.
+    AggDeferredKeys => "agg-deferred-keys",
+    /// Text group keys from a unique join build are grouped as integer codes.
+    AggGroupDictionary => "agg-group-dictionary",
+    /// Input collected and grouped by projection once its key is proven unique.
+    AggUniqueKeyPassthrough => "agg-unique-key-passthrough",
+    /// Distributed partial aggregate over near-unique keys forwards rows unaggregated.
+    AggPartialPassthrough => "agg-partial-passthrough",
+    /// Distinct aggregates over one argument deduplicate first, then aggregate.
+    AggStreamingDistinct => "agg-streaming-distinct",
+    /// Integer keys with disjoint per-split ranges aggregate each split independently.
+    AggDisjointRanges => "agg-disjoint-ranges",
+    /// Ungrouped aggregates computed by the scan.
+    AggScanPushdown => "agg-scan-pushdown",
+    /// Narrow decimal columns delivered to an aggregate as 64-bit integers.
+    AggNarrowDecimalScan => "agg-narrow-decimal-scan",
+    /// HAVING applied while finalizing groups instead of as a separate filter.
+    AggHavingFusion => "agg-having-fusion",
+    /// `ORDER BY MIN|MAX(..) LIMIT n` over one group key keeps only candidate groups.
+    AggGroupedTopK => "agg-grouped-topk",
+    /// Top-N over a COUNT/SUM aggregate ranks each finalized partition separately.
+    AggTopKCompleteGroups => "agg-topk-complete-groups",
+    /// Distributed partial aggregate flushes repeated keys into the shuffle.
+    AggStreamingPartial => "agg-streaming-partial",
+    /// ROLLUP reuses an already grouped input for its finest level.
+    AggRollupGroupedInput => "agg-rollup-grouped-input",
+    /// Fused single-pass decimal SUM/AVG/COUNT(*) for at most 16 groups.
+    AggFusedDecimal => "agg-fused-decimal",
+    /// A majority integer key is folded in registers before probing.
+    AggFoldMajority => "agg-fold-majority",
+    /// Runs of equal keys are folded before radix staging of a decimal SUM.
+    AggRadixRunFold => "agg-radix-run-fold",
+    /// Multi-driver high-cardinality grouping through lock-free radix partitions.
+    AggRadix => "agg-radix",
+    /// Radix staging of locally pre-aggregated partial states.
+    AggPreAgg => "agg-preagg",
+    /// Two dictionary-encoded keys grouped by code pair.
+    AggDictionaryPairs => "agg-dictionary-pairs",
+    /// Two short text keys grouped by their packed bytes.
+    AggShortUtf8Pairs => "agg-short-utf8-pairs",
+    /// A few short text keys matched inline without hashing.
+    AggUtf8Inline => "agg-utf8-inline",
+    /// Dictionary-encoded text key mapped once per dictionary code.
+    AggUtf8DictionaryCache => "agg-utf8-dictionary-cache",
+    /// Driver-local tables merged pairwise in parallel during finalization.
+    AggParallelLocalMerge => "agg-parallel-local-merge",
+    /// Join of two pure deduplicating aggregates as co-partitioned radix aggregation.
+    CopartitionAggJoin => "copartition-agg-join",
+    /// Distributed join to a grouped integer MIN/MAX keeps state only for probed keys.
+    FinalExtremaJoin => "final-extrema-join",
+    /// Single integer build key stored in a direct-mapped array.
+    JoinDirectLookup => "join-direct-lookup",
+    /// Vectorized probe of a unique direct-mapped build.
+    JoinDirectProbe => "join-direct-probe",
+    /// Existence-only integer build stored as an exact bitset.
+    JoinExistenceBitset => "join-existence-bitset",
+    /// Several integer build keys packed into one 64- or 128-bit word.
+    JoinPackedKeys => "join-packed-keys",
+    /// Single short text, decimal or small scalar build key packed into 64 bits.
+    JoinNarrowKey => "join-narrow-key",
+    /// Large builds bucketed by parallel shards.
+    JoinShardedBuild => "join-sharded-build",
+    /// Prefetching block probe of large packed builds.
+    JoinBlockProbe => "join-block-probe",
+    /// Dictionary-encoded probe keys looked up once per dictionary value.
+    JoinDictionaryProbe => "join-dictionary-probe",
+    /// Right semi join stops reading its probe once every build row matched.
+    JoinRightSemiEarlyStop => "join-right-semi-early-stop",
+    /// Join replaced by an exact runtime filter on the probe scan.
+    JoinElidedExactFilter => "join-elided-exact-filter",
+    /// Spilled build turned into an exact runtime filter on the probe scan.
+    JoinGraceExactMembership => "join-grace-exact-membership",
+    /// Small preserved side materialized first to filter the build scan.
+    JoinReversedMembership => "join-reversed-membership",
+    /// Semi/anti join with an inequality residual via per-key MIN/MAX witnesses.
+    JoinWitness => "join-witness",
+    /// Nested witness semi/anti joins over the same table fused into one scan.
+    JoinWitnessStacked => "join-witness-stacked",
+    /// `NOT IN` evaluated as a probe-side filter instead of a mark join.
+    JoinNotInFused => "join-not-in-fused",
+    /// Uncorrelated scalar subquery appended as a constant column.
+    JoinScalarConstant => "join-scalar-constant",
+    /// `IN` mark join keeps a second lookup over full keys and NULL rows.
+    JoinInMembershipIndex => "join-in-membership-index",
+}
+
+const FAST_PATH_COUNT: usize = FastPath::ALL.len();
+const _: () = assert!(FAST_PATH_COUNT <= u64::BITS as usize);
+
+impl FastPath {
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|path| path.id() == id)
+    }
+}
+
+/// Set of [`FastPath`]s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FastPathSet(u64);
+
+impl FastPathSet {
+    pub const fn with(self, path: FastPath) -> Self {
+        Self(self.0 | 1 << path as u32)
+    }
+
+    pub const fn contains(self, path: FastPath) -> bool {
+        self.0 & 1 << path as u32 != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = FastPath> {
+        FastPath::ALL
+            .iter()
+            .copied()
+            .filter(move |&path| self.contains(path))
+    }
+}
+
+impl FromIterator<FastPath> for FastPathSet {
+    fn from_iter<I: IntoIterator<Item = FastPath>>(iter: I) -> Self {
+        iter.into_iter().fold(Self::default(), Self::with)
+    }
+}
+
+impl std::fmt::Display for FastPathSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, path) in self.iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            f.write_str(path.id())?;
+        }
+        Ok(())
+    }
+}
+
+/// Diagnostic only: specialized paths to bypass, and how often each enabled path was selected.
+/// Clones share the counters, so a session and the queries it runs report into one place.
+#[derive(Debug, Clone)]
+pub struct FastPathSwitches {
+    pub disabled: FastPathSet,
+    selections: Arc<[AtomicU64; FAST_PATH_COUNT]>,
+}
+
+impl Default for FastPathSwitches {
+    fn default() -> Self {
+        Self {
+            disabled: FastPathSet::default(),
+            selections: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+        }
+    }
+}
+
+/// Point-in-time copy of [`FastPathSwitches`] selection counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastPathSelections([u64; FAST_PATH_COUNT]);
+
+impl FastPathSelections {
+    pub fn count(&self, path: FastPath) -> u64 {
+        self.0[path as usize]
+    }
+
+    /// Paths selected between `earlier` and this snapshot.
+    pub fn since(&self, earlier: &Self) -> FastPathSet {
+        FastPath::ALL
+            .iter()
+            .copied()
+            .filter(|&path| self.count(path) > earlier.count(path))
+            .collect()
+    }
+}
+
+impl FastPathSwitches {
+    pub fn disabling(disabled: FastPathSet) -> Self {
+        Self {
+            disabled,
+            ..Self::default()
+        }
+    }
+
+    pub fn selections(&self) -> FastPathSelections {
+        FastPathSelections(std::array::from_fn(|index| {
+            self.selections[index].load(Ordering::Relaxed)
+        }))
+    }
+
+    pub(crate) fn enabled(&self, path: FastPath) -> bool {
+        !self.disabled.contains(path)
+    }
+
+    /// Counts one selection of `path`, which the caller has already checked is enabled.
+    pub(crate) fn record(&self, path: FastPath) {
+        self.selections[path as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Call once the selection condition of `path` holds: returns whether the path may run and
+    /// counts the selection when it may.
+    pub(crate) fn select(&self, path: FastPath) -> bool {
+        let enabled = self.enabled(path);
+        if enabled {
+            self.record(path);
+        }
+        enabled
+    }
+
+    /// Runs `attempt` unless `path` is disabled, counting a selection when it returns `Some`.
+    pub(crate) fn attempt<T>(
+        &self,
+        path: FastPath,
+        attempt: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let selected = if self.enabled(path) { attempt() } else { None };
+        if selected.is_some() {
+            self.record(path);
+        }
+        selected
+    }
+
+    /// [`Self::attempt`] for a fallible attempt.
+    pub(crate) fn try_attempt<T, E>(
+        &self,
+        path: FastPath,
+        attempt: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        let selected = if self.enabled(path) { attempt()? } else { None };
+        if selected.is_some() {
+            self.record(path);
+        }
+        Ok(selected)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionMode {
@@ -148,6 +429,10 @@ pub struct ExecutionConfig {
     pub distributed_worker_cores: Option<usize>,
     /// Optional git commit identifier emitted in execution flow sampling headers.
     pub build_commit: Option<String>,
+    /// Diagnostic only: specialized execution paths to replace with their generic equivalents
+    /// when measuring what each one is worth. Applies to operators this configuration runs;
+    /// TCP workers use their own configuration. Leave at the default otherwise.
+    pub fast_paths: FastPathSwitches,
 }
 
 // Overpartition each driver so skewed hash buckets can be scheduled independently.
@@ -239,6 +524,7 @@ impl Default for ExecutionConfig {
             query_hash: None,
             distributed_worker_cores: None,
             build_commit: None,
+            fast_paths: FastPathSwitches::default(),
         }
     }
 }
@@ -368,6 +654,12 @@ impl ExecutionConfig {
 
     pub fn with_memory_limit_bytes(mut self, limit: Option<usize>) -> Self {
         self.memory_limit_bytes = limit;
+        self
+    }
+
+    /// Diagnostic only: see [`ExecutionConfig::fast_paths`].
+    pub fn with_disabled_fast_paths(mut self, disabled: FastPathSet) -> Self {
+        self.fast_paths = FastPathSwitches::disabling(disabled);
         self
     }
 

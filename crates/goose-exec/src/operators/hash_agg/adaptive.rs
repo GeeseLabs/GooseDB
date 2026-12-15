@@ -31,6 +31,7 @@ use super::table::GroupKeyStore;
 use super::table::I64KeyStore;
 use super::table::RowKeyStore;
 use super::table::Utf8KeyStore;
+use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::SharedSlabs;
@@ -445,7 +446,10 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             };
             let merge_workers =
                 MorselThreadPool::effective_workers(total_local_groups, 128, num_drivers);
-            if merge_workers > 1 && states.len() >= 4 {
+            if merge_workers > 1
+                && states.len() >= 4
+                && exec.fast_paths.select(FastPath::AggParallelLocalMerge)
+            {
                 while states.len() > 1 {
                     let mut iter = states.into_iter();
                     let pairs: Vec<_> =
