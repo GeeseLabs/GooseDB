@@ -13,20 +13,17 @@
 // limitations under the License.
 
 //! Local-disk operator spill runtime (`DiskSpillRuntime`) backed by 64-byte-aligned
-//! [`GooseFrame`] encoding, `lz4_flex` block compression, CRC32 integrity verification,
-//! positional [`PreadFile`] reads, and RAII directory cleanup on `Drop`.
+//! [`goose_vector::GooseFrame`] encoding, `lz4_flex` block compression, CRC32 integrity
+//! verification, positional [`PreadFile`] reads, and RAII directory cleanup on `Drop`.
 
 use std::fs::File;
-use std::io::BufWriter;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use goose_vector::GooseFrame;
-use goose_vector::MutableAlignedSlab;
+use goose_ir::ErrorCode;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
@@ -38,11 +35,24 @@ use crate::error::IoError;
 use crate::memory::IoMemoryCharge;
 use crate::pread::PreadFile;
 
-/// Maximum uncompressed bytes per LZ4 compression block (`4 MiB`).
-const SPILL_LZ4_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-const SPILL_BUF_WRITER_BYTES: usize = 256 * 1024;
-/// Sequential buffer per coalesced exchange spill shard (bounded to <=16 MiB across 256 shards).
-const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 64 * 1024;
+pub(crate) mod async_writer;
+mod codec;
+pub mod governor;
+pub mod volume;
+
+use codec::BatchIndex;
+use codec::ChunkIndex;
+use governor::QuerySpillAccount;
+use governor::SpillGovernor;
+
+/// Double-buffered staging + in-flight async cap per operator spill writer (`128 KiB + 128 KiB =
+/// 256 KiB`).
+const SPILL_BUF_WRITER_BYTES: usize = 128 * 1024;
+const SPILL_ASYNC_QUEUE_BYTES: usize = 128 * 1024;
+/// Double-buffered staging + in-flight async cap per exchange/inbox spill shard (`32 KiB + 32 KiB =
+/// 64 KiB`).
+const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 32 * 1024;
+const EXCHANGE_SPILL_ASYNC_QUEUE_BYTES: usize = 32 * 1024;
 /// Fallback LRU cache size of open positional readers per query spill directory when the host
 /// open-file descriptor limit is unavailable.
 const MAX_READ_CACHE_FDS: usize = 16;
@@ -55,10 +65,13 @@ fn read_cache_fd_limit() -> usize {
 const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
 const COALESCE_MAX_SPAN_BYTES: u64 = 8 * 1024 * 1024;
 
-const SPILL_DIR_PREFIX: &str = ".goose-spill-";
+pub(crate) const SPILL_DIR_PREFIX: &str = ".goose-spill-";
 
 struct SpillQueryDir {
     dir: PathBuf,
+    governor: Arc<SpillGovernor>,
+    account: Arc<QuerySpillAccount>,
+    pool: Arc<async_writer::SpillIoPool>,
     read_cache: Mutex<Vec<(PathBuf, PreadFile)>>,
     owner: Mutex<Option<SpillOwner>>,
     bytes_spilled: AtomicU64,
@@ -108,36 +121,12 @@ fn lock_spill_directory(path: &Path) -> std::io::Result<File> {
 impl Drop for SpillQueryDir {
     fn drop(&mut self) {
         if self.owner.get_mut().is_some() {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            if self.governor.has_pending_cleanup_under(&self.dir) {
+                let _ = std::fs::remove_dir(&self.dir);
+            } else {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ChunkIndex {
-    file_offset: u64,
-    compressed_len: u32,
-    uncompressed_len: u32,
-    crc32: u32,
-}
-
-#[derive(Debug, Clone)]
-enum BatchIndex {
-    Wire(ChunkIndex),
-    Rows {
-        rows: usize,
-        total_uncompressed_len: usize,
-        chunks: Vec<ChunkIndex>,
-    },
-}
-
-impl BatchIndex {
-    fn compressed_scratch_bytes(chunks: &[ChunkIndex]) -> usize {
-        chunks
-            .iter()
-            .map(|c| c.compressed_len as usize)
-            .max()
-            .unwrap_or(0)
     }
 }
 
@@ -155,13 +144,37 @@ impl DiskSpillRuntime {
     /// Creates a new isolated per-query spill runtime under `spill_root` (typically
     /// `<scratch_dir>/spill`). Does not touch disk until `create_spill_file` is called.
     pub fn new(spill_root: impl Into<PathBuf>) -> Self {
+        Self::new_with_account(spill_root, QuerySpillAccount::anonymous())
+    }
+
+    /// Creates a new per-query spill runtime attached to a shared [`QuerySpillAccount`]
+    /// and the current host [`SpillGovernor`].
+    pub fn new_with_account(
+        spill_root: impl Into<PathBuf>,
+        account: Arc<QuerySpillAccount>,
+    ) -> Self {
+        let io = crate::IoGlobalContext::current();
+        Self::with_governor(spill_root, Arc::clone(io.spill_governor()), account)
+    }
+
+    /// Creates a per-query spill runtime backed by an explicit [`SpillGovernor`] and
+    /// [`QuerySpillAccount`].
+    pub fn with_governor(
+        spill_root: impl Into<PathBuf>,
+        governor: Arc<SpillGovernor>,
+        account: Arc<QuerySpillAccount>,
+    ) -> Self {
         crate::storage_provider::ensure_wire_chunk_compression();
         let dir = spill_root
             .into()
             .join(format!("{SPILL_DIR_PREFIX}{}", crate::new_run_id()));
+        let pool = crate::IoGlobalContext::current().spill_io_pool();
         Self {
             inner: Arc::new(SpillQueryDir {
                 dir,
+                governor,
+                account,
+                pool,
                 read_cache: Mutex::default(),
                 owner: Mutex::default(),
                 bytes_spilled: AtomicU64::new(0),
@@ -170,6 +183,14 @@ impl DiskSpillRuntime {
                 next_file_seq: AtomicU64::new(1),
             }),
         }
+    }
+
+    pub fn account(&self) -> &Arc<QuerySpillAccount> {
+        &self.inner.account
+    }
+
+    pub fn governor(&self) -> &Arc<SpillGovernor> {
+        &self.inner.governor
     }
 
     /// Reclaims scratch directories left by interrupted processes. Other processes can
@@ -224,6 +245,9 @@ impl DiskSpillRuntime {
         }
         #[cfg(not(unix))]
         let _ = root;
+        let _ = crate::IoGlobalContext::current()
+            .spill_governor()
+            .initialize_root(root);
         Ok(())
     }
 
@@ -236,6 +260,7 @@ impl DiskSpillRuntime {
     /// inspect the on-disk file path).
     pub fn create_disk_spill_file(&self, tag: &str) -> exn::Result<DiskSpillFileWriter, IoError> {
         self.inner.ensure_created()?;
+        let device_id = self.inner.governor.admit_file_creation(&self.inner.dir)?;
         let file_seq = self.inner.next_file_seq.fetch_add(1, Ordering::Relaxed);
         let safe_tag: String = tag
             .chars()
@@ -257,20 +282,28 @@ impl DiskSpillRuntime {
                 "operator_spill"
             };
             crate::execution_log::resource_error(category, "create", &e);
-            exn::Exn::new(IoError::internal(format!(
+            let message = format!(
                 "Failed to create spill file {}: {e} [resource={category}]",
                 path.display()
-            )))
+            );
+            if crate::is_disk_full_os_error(&e) {
+                exn::Exn::new(IoError::new(ErrorCode::QuotaExceeded, message))
+            } else {
+                exn::Exn::new(IoError::internal(message))
+            }
         })?;
         let mut budget = goose_vector::ContainerMemory::current();
         // Each open radix partition has a writer. In containers keep just a small
         // sequential buffer per partition and return larger frame buffers after use.
-        let buffer_capacity = if budget.is_some() {
-            64 << 10
-        } else if tag == "exchange" {
-            EXCHANGE_SPILL_BUF_WRITER_BYTES
+        let (buffer_capacity, max_queued_bytes) = if budget.is_some() {
+            (64 << 10, 0)
+        } else if tag == "exchange" || tag.starts_with("inbox_") {
+            (
+                EXCHANGE_SPILL_BUF_WRITER_BYTES,
+                EXCHANGE_SPILL_ASYNC_QUEUE_BYTES,
+            )
         } else {
-            SPILL_BUF_WRITER_BYTES
+            (SPILL_BUF_WRITER_BYTES, SPILL_ASYNC_QUEUE_BYTES)
         };
         let mut buffers = IoMemoryCharge::spill_workspace(budget.clone());
         buffers.grow_to(buffer_capacity, "Spill writer buffers")?;
@@ -282,19 +315,31 @@ impl DiskSpillRuntime {
         }
         let file = crate::local_io::AdmittedFile::new_spill(file)
             .map_err(|e| crate::local_access_error(&path, e))?;
+        let committed_bytes = Arc::new(AtomicU64::new(0));
+        let sink = async_writer::AsyncSpillFile::new(
+            Arc::clone(&self.inner.pool),
+            path.clone(),
+            file,
+            Arc::clone(&self.inner.governor),
+            Arc::clone(&committed_bytes),
+            buffer_capacity,
+            max_queued_bytes,
+        );
         self.inner.files_created.fetch_add(1, Ordering::Relaxed);
         Ok(DiskSpillFileWriter {
+            index_chunks_bytes: 0,
+            sink,
+            buffers,
             file: SpillFile {
                 query_dir: Arc::clone(&self.inner),
                 path,
+                device_id,
                 pages: IoMemoryCharge::new(budget),
                 live_bytes: 0,
+                committed_bytes,
             },
-            writer: BufWriter::with_capacity(buffer_capacity, file),
-            buffers,
             file_pos: 0,
             index: Vec::new(),
-            index_chunks_bytes: 0,
             frame_scratch: Vec::new(),
             uncompressed_bytes: 0,
             compressed_bytes: 0,
@@ -325,8 +370,10 @@ impl SpillRuntime for DiskSpillRuntime {
 struct SpillFile {
     query_dir: Arc<SpillQueryDir>,
     path: PathBuf,
+    device_id: u64,
     pages: IoMemoryCharge,
     live_bytes: u64,
+    committed_bytes: Arc<AtomicU64>,
 }
 
 impl SpillFile {
@@ -386,14 +433,25 @@ impl Drop for SpillFile {
                         Some(v.saturating_sub(n))
                     });
         }
-        let _ = std::fs::remove_file(&self.path);
+        let unlink_result = self.query_dir.governor.unlink_path(&self.path);
+        let committed = self.committed_bytes.load(Ordering::Acquire);
+        self.query_dir.governor.release_file(
+            self.device_id,
+            &self.path,
+            &self.query_dir.account,
+            committed,
+            unlink_result,
+        );
     }
 }
 
-/// Sequential buffered writer compressing 64-byte-aligned [`GooseFrame`] batches with `lz4_flex`.
+/// Sequential buffered writer compressing 64-byte-aligned [`goose_vector::GooseFrame`] batches with
+/// `lz4_flex`.
 pub struct DiskSpillFileWriter {
     index_chunks_bytes: usize,
-    writer: BufWriter<crate::local_io::AdmittedFile>,
+    // Declared BEFORE `file` so `AsyncSpillFile::drop` drains active async writes and closes
+    // the OS file descriptor before `SpillFile::drop` unlinks `&self.file.path`.
+    sink: async_writer::AsyncSpillFile,
     buffers: IoMemoryCharge,
     file: SpillFile,
     file_pos: u64,
@@ -416,26 +474,27 @@ impl DiskSpillFileWriter {
         self.compressed_bytes
     }
 
-    pub fn finish_disk(mut self) -> exn::Result<DiskSpillFileReader, IoError> {
-        {
-            let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
-            self.writer
-                .flush()
-                .map_err(|e| exn::Exn::new(crate::local_access_error(&self.file.path, e)))?;
-        }
-        drop(self.writer);
+    pub fn finish_disk(self) -> exn::Result<DiskSpillFileReader, IoError> {
+        let Self {
+            sink, file, index, ..
+        } = self;
+        sink.finish()?;
         // Queued runs retain the file and index. Reads share the runtime’s bounded descriptor
         // cache.
-        Ok(DiskSpillFileReader {
-            file: self.file,
-            index: self.index,
-        })
+        Ok(DiskSpillFileReader { file, index })
     }
 }
 
 impl DiskSpillFileWriter {
-    fn append_block(&mut self, bytes: &[u8], decoded: u32) -> exn::Result<ChunkIndex, IoError> {
-        let offset = self.file_pos;
+    fn append_block_parts(
+        sink: &mut async_writer::AsyncSpillFile,
+        file: &mut SpillFile,
+        file_pos: &mut u64,
+        bytes: &[u8],
+        decoded: u32,
+        crc32: u32,
+    ) -> exn::Result<ChunkIndex, IoError> {
+        let offset = *file_pos;
         let len = u32::try_from(bytes.len())
             .map_err(|_| IoError::overflow("Spill block exceeds u32::MAX"))?;
         let end = offset.saturating_add(u64::from(len));
@@ -443,99 +502,109 @@ impl DiskSpillFileWriter {
             .checked_next_multiple_of(4096)
             .and_then(|b| usize::try_from(b).ok())
             .unwrap_or(usize::MAX);
-        self.file.pages.grow_to(pages, "Memory-backed spill")?;
-        {
-            let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
-            self.writer
-                .write_all(bytes)
-                .map_err(|e| crate::local_access_error(&self.file.path, e))?;
-        }
-        self.file_pos = end;
+        file.pages.grow_to(pages, "Memory-backed spill")?;
+        let reservation = file.query_dir.governor.reserve(
+            file.device_id,
+            &file.path,
+            &file.query_dir.account,
+            u64::from(len),
+        )?;
+        sink.append(bytes, reservation)?;
+        *file_pos = end;
         let added = u64::from(len);
-        self.file.live_bytes = self.file.live_bytes.saturating_add(added);
-        self.file
-            .query_dir
+        file.live_bytes = file.live_bytes.saturating_add(added);
+        file.query_dir
             .live_bytes
             .fetch_add(added, Ordering::Relaxed);
         Ok(ChunkIndex {
             file_offset: offset,
             compressed_len: len,
             uncompressed_len: decoded,
-            crc32: crc32fast::hash(bytes),
+            crc32,
         })
     }
 
+    fn append_block(
+        &mut self,
+        bytes: &[u8],
+        decoded: u32,
+        crc32: u32,
+    ) -> exn::Result<ChunkIndex, IoError> {
+        Self::append_block_parts(
+            &mut self.sink,
+            &mut self.file,
+            &mut self.file_pos,
+            bytes,
+            decoded,
+            crc32,
+        )
+    }
+
     fn append(&mut self, batch: &RowVector, streaming: bool) -> exn::Result<u64, IoError> {
-        let mut workspace = self.buffers.temporary_workspace();
-        if workspace.is_metered() {
-            let bound = GooseFrame::encode_workspace_bound(batch);
-            if let Err(error) = workspace.grow_to(bound, "Spill frame encoding") {
-                if !streaming || batch.active_rows() <= 1 {
-                    return Err(error);
+        let Self {
+            sink,
+            buffers,
+            file,
+            file_pos,
+            index,
+            index_chunks_bytes,
+            frame_scratch,
+            uncompressed_bytes,
+            compressed_bytes,
+        } = self;
+        let query_dir = Arc::clone(&file.query_dir);
+        let mut emitted_blocks = 0usize;
+        let mut emit_block = |compressed: &[u8], uncompressed_len: u32, crc32: u32| {
+            let res =
+                Self::append_block_parts(sink, file, file_pos, compressed, uncompressed_len, crc32);
+            match res {
+                Ok(block) => {
+                    emitted_blocks += 1;
+                    Ok(block)
                 }
-                // Only subdivide before any part of this frame is appended.
-                // Readers stream the resulting frames in their original row order.
-                let middle = batch.num_rows / 2;
-                let mut written = 0;
-                for (offset, len) in [(0, middle), (middle, batch.num_rows - middle)] {
-                    let part = batch.slice(offset, len);
-                    if part.active_rows() != 0 {
-                        written += self.append(&part, true)?;
+                Err(err) => {
+                    // Once at least one block of a multi-block batch has been appended,
+                    // poison the writer so a subsequent `finish_disk()` cannot expose an
+                    // incomplete physical record.
+                    if emitted_blocks > 0 {
+                        sink.latch_error((*err).clone());
                     }
+                    Err(err)
                 }
-                return Ok(written);
             }
-        }
-        let mut frame = std::mem::take(&mut self.frame_scratch);
-        frame.clear();
-        GooseFrame::try_encode_batch_into(batch, &mut frame).map_err(IoError::from_vector)?;
-        let total_uncompressed = frame.len();
-        let chunk_bytes = total_uncompressed.min(SPILL_LZ4_CHUNK_BYTES);
-        // The LZ4 block encoder uses a 4K-entry lookup table and allocates a
-        // worst-case output buffer before shrinking it to the compressed length.
-        let compression_bytes = frame
-            .capacity()
-            .saturating_add(lz4_flex::block::get_maximum_output_size(chunk_bytes))
-            .saturating_add(4096 * std::mem::size_of::<u32>());
-        workspace.shrink_to(compression_bytes);
-        workspace.grow_to(compression_bytes, "Spill compression")?;
-        let mut chunks = Vec::with_capacity(total_uncompressed.div_ceil(SPILL_LZ4_CHUNK_BYTES));
-        let mut batch_compressed_bytes = 0u64;
-
-        for slice in frame.chunks(SPILL_LZ4_CHUNK_BYTES) {
-            let compressed = lz4_flex::block::compress(slice);
-            let block = self.append_block(&compressed, slice.len() as u32)?;
-            batch_compressed_bytes += u64::from(block.compressed_len);
-            chunks.push(block);
-        }
-
-        if !workspace.is_metered() {
-            self.frame_scratch = frame;
-        }
-        self.uncompressed_bytes = self
-            .uncompressed_bytes
-            .saturating_add(total_uncompressed as u64);
-        self.compressed_bytes = self.compressed_bytes.saturating_add(batch_compressed_bytes);
-        goose_vector::ScanByteBudget::current().observe_spill(batch_compressed_bytes);
-        self.file
-            .query_dir
-            .bytes_spilled
-            .fetch_add(batch_compressed_bytes, Ordering::Relaxed);
-        self.index_chunks_bytes = self
-            .index_chunks_bytes
-            .saturating_add(chunks.capacity() * size_of::<ChunkIndex>());
-        self.index.push(BatchIndex::Rows {
-            rows: batch.active_rows(),
-            total_uncompressed_len: total_uncompressed,
-            chunks,
-        });
-        Ok(batch_compressed_bytes)
+        };
+        let mut finish_batch = |rows: usize,
+                                total_uncompressed: usize,
+                                chunks: Vec<ChunkIndex>,
+                                batch_compressed_bytes: u64| {
+            *uncompressed_bytes = uncompressed_bytes.saturating_add(total_uncompressed as u64);
+            *compressed_bytes = compressed_bytes.saturating_add(batch_compressed_bytes);
+            goose_vector::ScanByteBudget::current().observe_spill(batch_compressed_bytes);
+            query_dir
+                .bytes_spilled
+                .fetch_add(batch_compressed_bytes, Ordering::Relaxed);
+            *index_chunks_bytes =
+                index_chunks_bytes.saturating_add(chunks.capacity() * size_of::<ChunkIndex>());
+            index.push(BatchIndex::Rows {
+                rows,
+                total_uncompressed_len: total_uncompressed,
+                chunks,
+            });
+        };
+        codec::encode_row_batch(
+            batch,
+            streaming,
+            frame_scratch,
+            buffers,
+            &mut emit_block,
+            &mut finish_batch,
+        )
     }
 }
 impl SpillFileWriter for DiskSpillFileWriter {
     fn retained_bytes(&self) -> usize {
-        self.writer
-            .capacity()
+        self.sink
+            .buffer_capacity()
             .saturating_add(self.frame_scratch.capacity())
             .saturating_add(self.index.capacity() * size_of::<BatchIndex>())
             .saturating_add(self.index_chunks_bytes)
@@ -552,7 +621,8 @@ impl SpillFileWriter for DiskSpillFileWriter {
     fn write_wire_chunk(&mut self, bytes: &[u8]) -> exn::Result<u64, IoError> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| IoError::overflow("Spill chunk exceeds u32::MAX"))?;
-        let block = self.append_block(bytes, len)?;
+        let crc = crc32fast::hash(bytes);
+        let block = self.append_block(bytes, len, crc)?;
         self.index.push(BatchIndex::Wire(block));
         let written = u64::from(len);
         self.compressed_bytes += written;
@@ -589,33 +659,15 @@ impl SpillFileReader for DiskSpillFileReader {
     }
 
     fn batch_rows(&self, idx: usize) -> Option<usize> {
-        match self.index.get(idx)? {
-            BatchIndex::Wire(_) => None,
-            BatchIndex::Rows { rows, .. } => Some(*rows),
-        }
+        self.index.get(idx)?.batch_rows()
     }
 
     fn decoded_batch_bytes(&self, idx: usize) -> Option<usize> {
-        match self.index.get(idx)? {
-            BatchIndex::Wire(block) => Some(block.uncompressed_len as usize),
-            BatchIndex::Rows {
-                total_uncompressed_len,
-                ..
-            } => Some(*total_uncompressed_len),
-        }
+        Some(self.index.get(idx)?.decoded_batch_bytes())
     }
 
     fn read_working_bytes(&self, idx: usize) -> Option<usize> {
-        match self.index.get(idx)? {
-            BatchIndex::Wire(block) => Some(block.uncompressed_len as usize),
-            BatchIndex::Rows {
-                total_uncompressed_len,
-                chunks,
-                ..
-            } => Some(
-                total_uncompressed_len.saturating_add(BatchIndex::compressed_scratch_bytes(chunks)),
-            ),
-        }
+        Some(self.index.get(idx)?.read_working_bytes())
     }
 
     fn read_wire_chunk(&self, idx: usize) -> exn::Result<Vec<u8>, IoError> {
@@ -629,9 +681,7 @@ impl SpillFileReader for DiskSpillFileReader {
                 .reader()?
                 .read_exact_at(block.file_offset, &mut bytes)?;
         }
-        if crc32fast::hash(&bytes) != block.crc32 {
-            exn::bail!(IoError::data_corruption("Spill wire chunk CRC32 mismatch"));
-        }
+        codec::verify_wire_chunk(&bytes, block.crc32)?;
         Ok(bytes)
     }
 
@@ -692,9 +742,7 @@ impl SpillFileReader for DiskSpillFileReader {
                 let rel = (block.file_offset - span_start) as usize;
                 let len = block.uncompressed_len as usize;
                 let slice = &buf[rel..rel + len];
-                if crc32fast::hash(slice) != block.crc32 {
-                    exn::bail!(IoError::data_corruption("Spill wire chunk CRC32 mismatch"));
-                }
+                codec::verify_wire_chunk(slice, block.crc32)?;
                 ranges.push(rel..rel + len);
             }
             out.push(WireChunkSpan { bytes: buf, ranges });
@@ -718,47 +766,16 @@ impl SpillFileReader for DiskSpillFileReader {
         else {
             exn::bail!(IoError::data_corruption("Expected a spilled batch"));
         };
-        let mut slab = MutableAlignedSlab::zeroed(*total_uncompressed_len);
-        let dst_all = slab.as_mut_slice();
-        let mut dst_pos = 0usize;
-        let mut compressed = Vec::with_capacity(BatchIndex::compressed_scratch_bytes(chunks));
         let pread = self.file.reader()?;
-        for chunk in chunks {
-            let comp_len = chunk.compressed_len as usize;
-            let ulen = chunk.uncompressed_len as usize;
-            compressed.resize(comp_len, 0);
-            {
+        codec::decode_row_batch(
+            self.file.path.display(),
+            *total_uncompressed_len,
+            chunks,
+            |offset, dst| {
                 let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
-                pread.read_exact_at(chunk.file_offset, &mut compressed)?;
-            }
-            let actual_crc = crc32fast::hash(&compressed);
-            if actual_crc != chunk.crc32 {
-                exn::bail!(IoError::data_corruption(format!(
-                    "Spill block CRC32 mismatch in {} at offset {} (expected {:#010x}, got {:#010x})",
-                    self.file.path.display(),
-                    chunk.file_offset,
-                    chunk.crc32,
-                    actual_crc
-                )));
-            }
-            let written = lz4_flex::block::decompress_into(
-                &compressed,
-                &mut dst_all[dst_pos..dst_pos + ulen],
-            )
-            .map_err(|e| {
-                exn::Exn::new(IoError::data_corruption(format!(
-                    "LZ4 decompression failed for spill block in {}: {e}",
-                    self.file.path.display()
-                )))
-            })?;
-            if written != ulen {
-                exn::bail!(IoError::data_corruption(format!(
-                    "LZ4 decompressed length {written} != expected {ulen}"
-                )));
-            }
-            dst_pos += ulen;
-        }
-        GooseFrame::mount_slab_trusted(slab.freeze()).map_err(IoError::from_vector)
+                pread.read_exact_at(offset, dst)
+            },
+        )
     }
 }
 
@@ -766,6 +783,7 @@ impl SpillFileReader for DiskSpillFileReader {
 mod tests {
     use std::io::Seek;
     use std::io::SeekFrom;
+    use std::io::Write;
     use std::sync::Arc;
 
     use goose_ir::DataType;

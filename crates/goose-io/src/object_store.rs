@@ -70,7 +70,7 @@ pub(crate) fn spawn_blocking_io<T: Send + 'static>(
     let host = goose_ir::GlobalContext::current();
     let tenant = goose_ir::TenantTag::current();
     let deadline = io_deadline();
-    tokio::task::spawn_blocking(move || {
+    io_runtime().spawn_blocking(move || {
         let _host = host.enter();
         let _tenant = tenant.enter();
         let _deadline = deadline.replace();
