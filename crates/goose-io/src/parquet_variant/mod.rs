@@ -170,9 +170,9 @@ pub(crate) fn read_arrow_rows(
         if let Some(t) = os_ctx.prefetch_ticket.as_ref() {
             t.release();
         }
-        let chunk_reader = crate::object_store::ObjectStoreChunkReader::new(
-            Arc::clone(&os_ctx.store),
-            &*morsel.file_key,
+        let chunk_reader = crate::CachedChunkReader::new(
+            crate::CachedObjectReader::new(Arc::clone(&os_ctx.store), &*morsel.file_key)
+                .without_scan_byte_budget(),
             os_ctx.file_len,
         )
         .with_small_chunks(

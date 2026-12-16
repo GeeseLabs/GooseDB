@@ -118,152 +118,36 @@ where
         + 'static,
     DecodeFn: Fn(&Item, Raw) -> exn::Result<Out, IoError> + Sync,
 {
-    if items.is_empty() {
+    let total = items.len();
+    if total == 0 {
         return Ok(Vec::new());
     }
-    let total = items.len();
-    let io_workers = io_concurrency.max(1).min(total);
-    let cpu_workers = if total == 1 || io_workers == 1 {
-        1
-    } else {
-        metadata_decode_threads(total)
-    };
-    let max_buffered = io_workers.clamp(8, 128);
-
-    let items = Arc::new(items);
-    let ctx = Arc::new(ctx);
-    let fetch = Arc::new(fetch);
-    let shared_err = Arc::new(SharedError::new());
-    let next_idx = Arc::new(AtomicUsize::new(0));
-    let (tx, rx) = bounded_io_channel::<exn::Result<(usize, Raw), IoError>>(max_buffered);
-
-    let scan_budget = query_scan();
-    let deadline = io_deadline();
-    let producer = {
-        let items = Arc::clone(&items);
-        let ctx = Arc::clone(&ctx);
-        let fetch = Arc::clone(&fetch);
-        let shared_err = Arc::clone(&shared_err);
-        let next_idx = Arc::clone(&next_idx);
-        spawn_io(async move {
-            let run = query_read(&scan_budget, deadline, async {
-                let worker = || {
-                    let items = Arc::clone(&items);
-                    let ctx = Arc::clone(&ctx);
-                    let fetch = Arc::clone(&fetch);
-                    let shared_err = Arc::clone(&shared_err);
-                    let next_idx = Arc::clone(&next_idx);
-                    let tx = tx.clone();
-                    async move {
-                        loop {
-                            if shared_err.is_failed() || tx.is_closed() {
-                                return Ok(());
-                            }
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= items.len() {
-                                return Ok(());
-                            }
-                            let fetched = tokio::select! {
-                                biased;
-                                () = shared_err.cancel.wait() => return Ok(()),
-                                res = fetch(&ctx, &items[idx]) => res,
-                            };
-                            match fetched {
-                                Ok(raw) => {
-                                    let sent = tokio::select! {
-                                        biased;
-                                        () = shared_err.cancel.wait() => false,
-                                        ok = tx.send(Ok((idx, raw))) => ok.is_ok(),
-                                    };
-                                    if !sent {
-                                        return Ok(());
-                                    }
-                                }
-                                Err(err) => {
-                                    shared_err.record(err);
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                };
-                let workers: Vec<BoxFuture<'static, exn::Result<(), IoError>>> = (0..io_workers)
-                    .map(|_| Box::pin(worker()) as BoxFuture<'static, _>)
-                    .collect();
-                drop(tx);
-                JoinAllResults::new(workers).await?;
-                Ok(())
-            })
-            .await;
-            if let Err(err) = run {
-                shared_err.record(err);
-            }
-        })
-    };
-    rx.attach_abort(producer.abort_handle());
-
+    let jobs: Vec<(usize, Item)> = items.into_iter().enumerate().collect();
     let results: Mutex<Vec<Option<Out>>> = Mutex::new((0..total).map(|_| None).collect());
-    let run_consumer = |rx: IoReceiver<exn::Result<(usize, Raw), IoError>>| {
-        while let Some(msg) = rx.recv_blocking() {
-            if shared_err.is_failed() {
-                rx.close_and_abort();
-                break;
-            }
-            match msg {
-                Ok((idx, raw)) => match decode(&items[idx], raw) {
-                    Ok(decoded) => {
-                        results.lock()[idx] = Some(decoded);
-                    }
-                    Err(err) => {
-                        shared_err.record(err);
-                        rx.close_and_abort();
-                        break;
-                    }
-                },
-                Err(err) => {
-                    shared_err.record(err);
-                    rx.close_and_abort();
-                    break;
-                }
-            }
-        }
-    };
-
-    if cpu_workers <= 1 {
-        run_consumer(rx);
-    } else {
-        let host = goose_ir::GlobalContext::current();
-        let tenant = goose_ir::TenantTag::current();
-        std::thread::scope(|scope| {
-            for _ in 0..cpu_workers.saturating_sub(1) {
-                let rx_worker = rx.clone();
-                let host = host.clone();
-                let tenant = tenant.clone();
-                let run_ref = &run_consumer;
-                scope.spawn(move || {
-                    let _host = host.enter();
-                    let _tenant = tenant.enter();
-                    let _deadline = deadline.replace();
-                    run_ref(rx_worker);
-                });
-            }
-            run_consumer(rx);
-        });
-    }
-
-    if let Some(err) = shared_err.take() {
-        return Err(err);
-    }
-    let mut out = Vec::with_capacity(total);
-    for slot in results.into_inner() {
-        let Some(val) = slot else {
-            return Err(exn::Exn::new(IoError::internal(
-                "Async metadata fetch pipeline terminated before producing all items",
-            )));
-        };
-        out.push(val);
-    }
-    Ok(out)
+    run_staged_pipeline_inner(
+        ctx,
+        jobs,
+        Vec::new(),
+        io_concurrency.max(1).min(total),
+        total,
+        move |ctx, (_, item)| fetch(ctx, item),
+        |(idx, item), raw, _| {
+            let decoded = decode(&item, raw)?;
+            results.lock()[idx] = Some(decoded);
+            Ok(())
+        },
+    )?;
+    results
+        .into_inner()
+        .into_iter()
+        .map(|slot| {
+            slot.ok_or_else(|| {
+                exn::Exn::new(IoError::internal(
+                    "Async metadata fetch pipeline terminated before producing all items",
+                ))
+            })
+        })
+        .collect()
 }
 
 struct StagedQueueState<Job> {
@@ -382,6 +266,37 @@ where
     DecodeFn: Fn(Job, Raw, &mut dyn FnMut(Job)) -> exn::Result<(), IoError> + Sync,
 {
     let total_initial = initial_high.len() + initial_low.len();
+    run_staged_pipeline_inner(
+        ctx,
+        initial_high,
+        initial_low,
+        io_concurrency,
+        total_initial.max(4),
+        fetch,
+        decode,
+    )
+}
+
+fn run_staged_pipeline_inner<Ctx, Job, Raw, FetchFn, DecodeFn>(
+    ctx: Ctx,
+    initial_high: Vec<Job>,
+    initial_low: Vec<Job>,
+    io_concurrency: usize,
+    cpu_hint: usize,
+    fetch: FetchFn,
+    decode: DecodeFn,
+) -> exn::Result<(), IoError>
+where
+    Ctx: Send + Sync + 'static,
+    Job: Send + 'static,
+    Raw: Send + 'static,
+    FetchFn: for<'a> Fn(&'a Ctx, &'a Job) -> BoxFuture<'a, exn::Result<Raw, IoError>>
+        + Send
+        + Sync
+        + 'static,
+    DecodeFn: Fn(Job, Raw, &mut dyn FnMut(Job)) -> exn::Result<(), IoError> + Sync,
+{
+    let total_initial = initial_high.len() + initial_low.len();
     if total_initial == 0 {
         return Ok(());
     }
@@ -389,7 +304,7 @@ where
     let cpu_workers = if io_workers == 1 {
         1
     } else {
-        metadata_decode_threads(total_initial.max(4))
+        metadata_decode_threads(cpu_hint)
     };
     let max_buffered = io_workers.clamp(8, 128);
 

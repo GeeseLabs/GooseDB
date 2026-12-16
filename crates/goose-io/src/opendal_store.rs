@@ -208,7 +208,7 @@ mod http_range;
 #[cfg(test)]
 mod tests;
 mod transport;
-mod uri;
+pub(crate) mod uri;
 
 use uri::ParsedLocation;
 use uri::ParsedScheme;
@@ -1232,24 +1232,6 @@ impl OpenDalObjectStore {
             Ok(out)
         })
         .await
-    }
-
-    /// Recursively lists `.parquet` object URIs under `prefix_uri`.
-    pub async fn list_parquet_keys(&self, prefix_uri: &str) -> exn::Result<Vec<String>, IoError> {
-        let entries = self.list_entries(prefix_uri, true).await?;
-        let mut keys: Vec<String> = entries
-            .into_iter()
-            .filter(|e| {
-                !e.is_dir
-                    && e.uri
-                        .rsplit('.')
-                        .next()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
-            })
-            .map(|e| e.uri)
-            .collect();
-        keys.sort();
-        Ok(keys)
     }
 
     pub(crate) async fn segment_writer(

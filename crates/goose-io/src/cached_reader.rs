@@ -26,6 +26,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use goose_vector::QueryDeadline;
 use goose_vector::ScanByteBudget;
+use parking_lot::Mutex;
 use parquet::errors::ParquetError;
 use parquet::errors::Result as ParquetResult;
 use parquet::file::reader::ChunkReader;
@@ -44,7 +45,6 @@ use crate::object_store::io_deadline;
 use crate::object_store::run_io;
 use crate::object_store::scope_io;
 use crate::object_store::validate_range_batch;
-use crate::object_store::validate_range_len;
 use crate::object_store::verify_pinned_ranges;
 use crate::secrets::SecretRegistry;
 
@@ -156,7 +156,6 @@ impl CachedObjectReader {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn without_scan_byte_budget(mut self) -> Self {
         self.scan_budget = ScanBudgetMode::Disabled;
         self
@@ -166,11 +165,6 @@ impl CachedObjectReader {
     pub fn with_pinned_metadata(mut self, metadata: ObjectReadMetadata) -> Self {
         self.pinned = Some(metadata);
         self
-    }
-
-    /// The metadata that subsequent reads must match, when pinned.
-    pub fn pinned_metadata(&self) -> Option<ObjectReadMetadata> {
-        self.pinned
     }
 
     pub fn with_read_options(mut self, options: ReadOptions) -> Self {
@@ -188,18 +182,29 @@ impl CachedObjectReader {
         self.bytes_read.load(Ordering::Relaxed)
     }
 
-    pub fn file_len(&self) -> impl Future<Output = exn::Result<u64, IoError>> + Send + '_ {
+    fn pinned_or_fetch<'a, T: 'a, F>(
+        &'a self,
+        from_pinned: impl FnOnce(ObjectReadMetadata) -> T + Send + 'a,
+        fetch: impl FnOnce(&'a dyn ObjectStore, &'a str) -> F + Send + 'a,
+    ) -> impl Future<Output = exn::Result<T, IoError>> + Send + 'a
+    where
+        F: Future<Output = exn::Result<T, IoError>> + Send + 'a,
+    {
         let deadline = io_deadline();
         scope_io(
             deadline,
             before_deadline(deadline, async move {
                 if let Some(metadata) = self.pinned {
                     self.store.authorize_read(&self.location)?;
-                    return Ok(metadata.length);
+                    return Ok(from_pinned(metadata));
                 }
-                self.store.file_len(&self.location).await
+                fetch(self.store.as_ref(), &self.location).await
             }),
         )
+    }
+
+    pub fn file_len(&self) -> impl Future<Output = exn::Result<u64, IoError>> + Send + '_ {
+        self.pinned_or_fetch(|m| m.length, |store, loc| store.file_len(loc))
     }
 
     pub fn file_len_sync(&self) -> exn::Result<u64, IoError> {
@@ -211,16 +216,9 @@ impl CachedObjectReader {
     pub fn version(
         &self,
     ) -> impl Future<Output = exn::Result<Option<(u64, u64)>, IoError>> + Send + '_ {
-        let deadline = io_deadline();
-        scope_io(
-            deadline,
-            before_deadline(deadline, async move {
-                if let Some(metadata) = self.pinned {
-                    self.store.authorize_read(&self.location)?;
-                    return Ok(metadata.version.map(|version| (metadata.length, version)));
-                }
-                self.store.version(&self.location).await
-            }),
+        self.pinned_or_fetch(
+            |m| m.version.map(|v| (m.length, v)),
+            |store, loc| store.version(loc),
         )
     }
 
@@ -232,8 +230,7 @@ impl CachedObjectReader {
     pub fn file_metadata(
         &self,
     ) -> impl Future<Output = exn::Result<ObjectReadMetadata, IoError>> + Send + '_ {
-        let deadline = io_deadline();
-        scope_io(deadline, self.file_metadata_inner(deadline))
+        self.pinned_or_fetch(|m| m, |store, loc| store.file_metadata(loc))
     }
 
     pub fn file_metadata_sync(&self) -> exn::Result<ObjectReadMetadata, IoError> {
@@ -401,41 +398,10 @@ impl CachedObjectReader {
         deadline: QueryDeadline,
         budget: ScanByteBudget,
     ) -> exn::Result<Bytes, IoError> {
-        range.checked_end()?;
-        before_deadline(deadline, async {
-            if range.len == 0 {
-                self.store.authorize_read(&self.location)?;
-                if let Some(expected) = self.pinned {
-                    verify_pinned_ranges(std::slice::from_ref(&range), expected)?;
-                }
-                return Ok(Bytes::new());
-            }
-            budget.charge(range.len)?;
-            let bytes = if let Some(expected) = self.pinned {
-                let ranges = [range];
-                let mut buffers = self
-                    .store
-                    .get_ranges_pinned_with_hint(
-                        &self.location,
-                        &ranges,
-                        self.read_options.coalesce,
-                        hint,
-                        expected,
-                    )
-                    .await?;
-                validate_range_batch(&ranges, &buffers)?;
-                buffers.pop().expect("validated range batch")
-            } else {
-                self.store
-                    .get_with_hint(&self.location, range.start, range.len, hint)
-                    .await?
-            };
-            validate_range_len(range, bytes.len())?;
-            self.bytes_read
-                .fetch_add(range.len as u64, Ordering::Relaxed);
-            Ok(bytes)
-        })
-        .await
+        let mut buffers = self
+            .read_ranges_inner(std::slice::from_ref(&range), hint, deadline, budget)
+            .await?;
+        Ok(buffers.pop().expect("validated single range"))
     }
 
     async fn read_ranges_inner(
@@ -476,25 +442,43 @@ impl CachedObjectReader {
                 &filtered
             };
             budget.charge(total)?;
+            let io = crate::IoGlobalContext::current();
             let buffers = if let Some(expected) = self.pinned {
-                self.store
-                    .get_ranges_pinned_with_hint(
+                io.read(
+                    self.store.as_ref(),
+                    total as u64,
+                    self.store.get_ranges_pinned_with_hint(
                         &self.location,
                         requested,
                         self.read_options.coalesce,
                         hint,
                         expected,
+                    ),
+                )
+                .await?
+            } else if requested.len() == 1 {
+                let r = requested[0];
+                vec![
+                    io.read(
+                        self.store.as_ref(),
+                        r.len as u64,
+                        self.store
+                            .get_with_hint(&self.location, r.start, r.len, hint),
                     )
-                    .await?
+                    .await?,
+                ]
             } else {
-                self.store
-                    .get_ranges_coalesced_with_hint(
+                io.read(
+                    self.store.as_ref(),
+                    total as u64,
+                    self.store.get_ranges_coalesced_with_hint(
                         &self.location,
                         requested,
                         self.read_options.coalesce,
                         hint,
-                    )
-                    .await?
+                    ),
+                )
+                .await?
             };
             validate_range_batch(requested, &buffers)?;
             self.bytes_read.fetch_add(total as u64, Ordering::Relaxed);
@@ -547,6 +531,7 @@ pub struct CachedObjectStream {
     file_len: u64,
     position: u64,
     buffer: Bytes,
+    small_chunks: Option<Arc<SmallColumnChunks>>,
 }
 
 impl CachedObjectStream {
@@ -556,6 +541,7 @@ impl CachedObjectStream {
             file_len,
             position: 0,
             buffer: Bytes::new(),
+            small_chunks: None,
         }
     }
 }
@@ -584,18 +570,21 @@ impl BufRead for CachedObjectStream {
             // Object length is already known. Refill within the allowance, or request one byte
             // at exhaustion so the budget rejects the refill before issuing a GET.
             let cap = budget.remaining().map_or(u64::MAX, |left| left.max(1));
+            let chunk_limit = self
+                .small_chunks
+                .as_ref()
+                .and_then(|chunks| chunks.remaining(self.position))
+                .unwrap_or(self.reader.read_options.stream_buffer_bytes.max(1));
             let len = (self.file_len - self.position)
-                .min(self.reader.read_options.stream_buffer_bytes.max(1) as u64)
+                .min(chunk_limit as u64)
                 .min(cap) as usize;
-            let deadline = io_deadline();
-            let reader = self.reader.clone();
-            let pos = self.position;
-            let hint = self.reader.default_hint;
-            self.buffer = run_io(async move {
-                reader
-                    .read_range_inner(ByteRange::new(pos, len), hint, deadline, budget)
-                    .await
-            })
+            self.buffer = load_range_with_small_chunks(
+                &self.reader,
+                self.position,
+                len,
+                budget,
+                self.small_chunks.as_deref(),
+            )
             .map_err(stream_error)?;
         }
         Ok(&self.buffer)
@@ -630,16 +619,105 @@ impl Seek for CachedObjectStream {
     }
 }
 
+struct SmallColumnChunks {
+    ranges: Box<[ByteRange]>,
+    recent: Mutex<Option<(u64, Bytes, goose_vector::RetainedBuffer)>>,
+}
+
+impl SmallColumnChunks {
+    fn remaining(&self, offset: u64) -> Option<usize> {
+        let index = self
+            .ranges
+            .partition_point(|range| range.start <= offset)
+            .checked_sub(1)?;
+        let end = self.ranges[index].end()?;
+        (offset < end).then(|| (end - offset) as usize)
+    }
+
+    fn cached(&self, start: u64, length: usize) -> Option<Bytes> {
+        let recent = self.recent.lock();
+        let (base, data, _) = recent.as_ref()?;
+        let offset = usize::try_from(start.checked_sub(*base)?).ok()?;
+        let end = offset.checked_add(length)?;
+        (end <= data.len()).then(|| data.slice(offset..end))
+    }
+}
+
+fn load_range_with_small_chunks(
+    reader: &CachedObjectReader,
+    start: u64,
+    len: usize,
+    budget: ScanByteBudget,
+    small_chunks: Option<&SmallColumnChunks>,
+) -> exn::Result<Bytes, IoError> {
+    if let Some(hit) = small_chunks.and_then(|chunks| chunks.cached(start, len)) {
+        reader.store.authorize_read(&reader.location)?;
+        return Ok(hit);
+    }
+    let deadline = io_deadline();
+    let cloned = reader.clone();
+    let hint = reader.default_hint;
+    let bytes = run_io(async move {
+        cloned
+            .read_range_inner(ByteRange::new(start, len), hint, deadline, budget)
+            .await
+    })?;
+    if let Some(chunks) = small_chunks.filter(|chunks| chunks.remaining(start) == Some(len)) {
+        let mut recent = chunks.recent.lock();
+        *recent = None;
+        if let Some(lease) = goose_vector::ContainerMemory::try_retain_buffer(
+            goose_vector::ContainerMemory::current(),
+            len,
+        ) {
+            *recent = Some((start, bytes.clone(), lease));
+        }
+    }
+    Ok(bytes)
+}
+
 /// Parquet's synchronous chunk interface over a cached object.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CachedChunkReader {
     reader: CachedObjectReader,
     file_len: u64,
+    small_chunks: Option<Arc<SmallColumnChunks>>,
+}
+
+impl fmt::Debug for CachedChunkReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedChunkReader")
+            .field("reader", &self.reader)
+            .field("file_len", &self.file_len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CachedChunkReader {
     pub fn new(reader: CachedObjectReader, file_len: u64) -> Self {
-        Self { reader, file_len }
+        Self {
+            reader,
+            file_len,
+            small_chunks: None,
+        }
+    }
+
+    /// A page header and its body are requested separately by the structural reader.
+    /// Keep at most one buffer-sized column chunk for those two reads.
+    pub(crate) fn with_small_chunks(mut self, ranges: impl Iterator<Item = ByteRange>) -> Self {
+        let max_len = self.reader.read_options.stream_buffer_bytes.max(1);
+        let mut ranges: Vec<_> = ranges
+            .filter(|r| {
+                r.len > 0 && r.len <= max_len && r.end().is_some_and(|end| end <= self.file_len)
+            })
+            .collect();
+        if !ranges.is_empty() {
+            ranges.sort_unstable_by_key(|r| r.start);
+            self.small_chunks = Some(Arc::new(SmallColumnChunks {
+                ranges: ranges.into_boxed_slice(),
+                recent: Mutex::default(),
+            }));
+        }
+        self
     }
 }
 
@@ -661,6 +739,7 @@ impl ChunkReader for CachedChunkReader {
         }
         let mut stream = CachedObjectStream::new(self.reader.clone(), self.file_len);
         stream.position = start;
+        stream.small_chunks = self.small_chunks.clone();
         Ok(stream)
     }
 
@@ -672,9 +751,14 @@ impl ChunkReader for CachedChunkReader {
                 self.file_len
             )));
         }
-        self.reader
-            .read_range_sync(start, length)
-            .map_err(|error| ParquetError::External(Box::new((*error).clone())))
+        load_range_with_small_chunks(
+            &self.reader,
+            start,
+            length,
+            self.reader.budget(),
+            self.small_chunks.as_deref(),
+        )
+        .map_err(|error| ParquetError::External(Box::new((*error).clone())))
     }
 }
 

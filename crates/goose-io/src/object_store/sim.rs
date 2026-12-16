@@ -30,17 +30,15 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
-use tokio::task::JoinSet;
 
 use super::BoxFuture;
 use super::ByteRange;
 use super::CoalesceOptions;
+use super::JoinAllResults;
 use super::ObjectStore;
 use super::ObjectStoreMetrics;
-use super::io_deadline;
 use super::prepare_coalesced_requests;
 use super::reassemble_span_into_outputs;
-use super::scope_io;
 use crate::error::IoError;
 use crate::pread::PreadFile;
 
@@ -417,60 +415,31 @@ impl ObjectStore for SimulatedObjectStore {
             else {
                 return Ok(outputs);
             };
-
-            // Single physical request fast path (no JoinSet spawn overhead)
-            if plan.requests.len() == 1 {
-                let (span_idx, _stripe_idx, s_start, s_len) = plan.requests[0];
-                let buf = inner
-                    .execute_physical_get(path_buf, s_start, s_len, false)
-                    .await?;
-                let stripes = [(s_start, buf)];
-                reassemble_span_into_outputs(&plan.spans[span_idx], &stripes, &mut outputs)?;
-                return Ok(outputs);
+            let meta: Vec<(usize, u64)> = plan
+                .requests
+                .iter()
+                .map(|&(span_idx, _, s_start, _)| (span_idx, s_start))
+                .collect();
+            let futs: Vec<BoxFuture<'static, exn::Result<Bytes, IoError>>> = plan
+                .requests
+                .into_iter()
+                .map(|(_, _, s_start, s_len)| {
+                    let inner_c = Arc::clone(&inner);
+                    let p_c = path_buf.clone();
+                    Box::pin(async move {
+                        inner_c
+                            .execute_physical_get(p_c, s_start, s_len, false)
+                            .await
+                    }) as BoxFuture<'static, _>
+                })
+                .collect();
+            let buffers = JoinAllResults::new(futs).await?;
+            let mut per_span: Vec<Vec<(u64, Bytes)>> = vec![Vec::new(); plan.spans.len()];
+            for ((span_idx, s_start), buf) in meta.into_iter().zip(buffers) {
+                per_span[span_idx].push((s_start, buf));
             }
-
-            // Parallel multi-stream dispatch via tokio::task::JoinSet (auto-aborts on drop/cancel!)
-            let mut per_span: Vec<Vec<Option<(u64, Bytes)>>> = vec![Vec::new(); plan.spans.len()];
-            for &(span_idx, ..) in &plan.requests {
-                per_span[span_idx].push(None);
-            }
-            let mut join_set: JoinSet<exn::Result<(usize, usize, u64, Bytes), IoError>> =
-                JoinSet::new();
-            for (span_idx, stripe_idx, s_start, s_len) in plan.requests {
-                let inner_c = Arc::clone(&inner);
-                let p_c = path_buf.clone();
-                join_set.spawn(scope_io(io_deadline(), async move {
-                    let buf = inner_c
-                        .execute_physical_get(p_c, s_start, s_len, false)
-                        .await?;
-                    Ok((span_idx, stripe_idx, s_start, buf))
-                }));
-            }
-
-            while let Some(joined) = join_set.join_next().await {
-                match joined {
-                    Ok(Ok((span_idx, stripe_idx, s_start, buf))) => {
-                        per_span[span_idx][stripe_idx] = Some((s_start, buf));
-                    }
-                    Ok(Err(err)) => {
-                        join_set.abort_all();
-                        return Err(err);
-                    }
-                    Err(join_err) => {
-                        join_set.abort_all();
-                        exn::bail!(IoError::transport(format!(
-                            "ObjectStore stripe task failed: {join_err}"
-                        )));
-                    }
-                }
-            }
-
-            for (span, stripe_opts) in plan.spans.iter().zip(per_span) {
-                let stripes: Vec<(u64, Bytes)> = stripe_opts
-                    .into_iter()
-                    .map(|s| s.expect("completed stripe missing"))
-                    .collect();
-                reassemble_span_into_outputs(span, &stripes, &mut outputs)?;
+            for (span, stripes) in plan.spans.iter().zip(&per_span) {
+                reassemble_span_into_outputs(span, stripes, &mut outputs)?;
             }
 
             Ok(outputs)

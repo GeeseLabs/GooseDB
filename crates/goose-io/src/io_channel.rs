@@ -77,9 +77,9 @@ pub(crate) enum PollAsyncSlot<T> {
     },
 }
 
-struct CatchUnwindSlotFuture<F>(Pin<Box<F>>);
+pub(crate) struct CatchUnwindFuture<F>(pub(crate) Pin<Box<F>>);
 
-impl<F: Future> Future for CatchUnwindSlotFuture<F> {
+impl<F: Future> Future for CatchUnwindFuture<F> {
     type Output = std::thread::Result<F::Output>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -104,7 +104,7 @@ impl<T: Send + 'static> AsyncIoFutureSlot<T> {
         let res_bg = Arc::clone(&result);
         let sig_bg = Arc::clone(&signal);
         let handle = crate::object_store::spawn_io(async move {
-            let out = CatchUnwindSlotFuture(Box::pin(fut)).await;
+            let out = CatchUnwindFuture(Box::pin(fut)).await;
             *res_bg.lock() = Some(out);
             sig_bg.notify();
         });

@@ -21,8 +21,6 @@ mod host;
 pub mod rotation_fixture;
 pub(crate) mod transport;
 
-use std::path::Path;
-
 use reqsign_aws_v4::SharedConfig;
 use reqsign_core::Context;
 
@@ -132,7 +130,7 @@ pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredenti
     profile_identity(&selected)
 }
 
-pub fn resolve_aws_region() -> Option<String> {
+fn resolve_aws_region() -> Option<String> {
     let host = goose_ir::GlobalContext::current();
     host.non_empty_env("AWS_REGION")
         .or_else(|| host.non_empty_env("AWS_DEFAULT_REGION"))
@@ -159,11 +157,6 @@ fn environment_identity(
     }
 }
 
-pub fn resolve_aws_environment() -> exn::Result<AwsCredentials, IoError> {
-    environment_identity(&goose_ir::GlobalContext::current())?
-        .ok_or_else(|| IoError::auth_required("Missing AWS environment credentials").into())
-}
-
 fn profile_identity(p: &reqsign_aws_v4::Profile) -> exn::Result<AwsCredentials, IoError> {
     let required = |key| {
         p.get(key)
@@ -177,20 +170,4 @@ fn profile_identity(p: &reqsign_aws_v4::Profile) -> exn::Result<AwsCredentials, 
         session_token: p.get("aws_session_token").map(str::to_owned),
         region: p.region().map(str::to_owned),
     })
-}
-
-pub fn aws_credentials_from_file(
-    path: &Path,
-    profile: Option<&str>,
-) -> exn::Result<AwsCredentials, IoError> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| IoError::auth_required("Invalid AWS credentials file path"))?;
-    let loader = SharedConfig::new()
-        .with_profile(profile.unwrap_or("default"))
-        .with_credentials_file(path);
-    let ctx = Context::new().with_file_read(host::HostFiles(goose_ir::GlobalContext::current()));
-    let selected = crate::object_store::run_io(async move { loader.load(&ctx).await })
-        .map_err(|_| IoError::auth_required("Cannot read AWS profile"))?;
-    profile_identity(&selected)
 }

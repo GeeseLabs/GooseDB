@@ -22,6 +22,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use base64::Engine as _;
+
 use crate::HttpUrlPolicy;
 use crate::IoError;
 use crate::aws_credentials::AwsCredentials;
@@ -577,7 +579,10 @@ impl SecretSpec {
                 } else if let Some(path) = self.option("credential_path").map(str::to_owned) {
                     put(
                         "gcs.credential",
-                        Some(base64(&read_credential_file(Path::new(&path))?)),
+                        Some(
+                            base64::engine::general_purpose::STANDARD
+                                .encode(read_credential_file(Path::new(&path))?),
+                        ),
                     );
                 }
                 put(
@@ -617,11 +622,7 @@ impl SecretSpec {
 fn scope_match(scope: &str, location: &str) -> Option<usize> {
     let scope = canonicalize_location_for_prefix(scope)?;
     let location = canonicalize_location_for_prefix(location)?;
-    (scope == location
-        || location
-            .strip_prefix(&scope)
-            .is_some_and(|rest| rest.starts_with('/')))
-    .then_some(scope.len())
+    crate::credentials::path_within_prefix(&location, &scope).then_some(scope.len())
 }
 
 /// Session-owned definitions. The registry stores no materialized environment or file values.
@@ -715,29 +716,6 @@ fn read_credential_file(path: &Path) -> exn::Result<Vec<u8>, IoError> {
         exn::bail!(IoError::auth_required("Invalid credential file size"));
     }
     Ok(bytes)
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = chunk.get(1).copied().unwrap_or(0);
-        let c = chunk.get(2).copied().unwrap_or(0);
-        encoded.push(ALPHABET[(a >> 2) as usize] as char);
-        encoded.push(ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize] as char);
-        encoded.push(if chunk.len() >= 2 {
-            ALPHABET[(((b & 15) << 2) | (c >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        encoded.push(if chunk.len() == 3 {
-            ALPHABET[(c & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    encoded
 }
 
 #[cfg(test)]
